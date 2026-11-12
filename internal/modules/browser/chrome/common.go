@@ -1,0 +1,262 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+// Package chrome implements kangal collection modules for Chrome-family browsers.
+package chrome
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
+
+	"kangal/internal/modules/browser"
+	"kangal/internal/types"
+)
+
+// Seconds between Chrome epoch (1601-01-01) and Unix epoch (1970-01-01).
+const chromeToUnixEpochOffset int64 = 11644473600
+
+// chromeTimeToUTC converts Chrome timestamp (microseconds since 1601-01-01) to time.Time.
+func chromeTimeToUTC(chromeMicros int64) time.Time {
+	chromeSecs := chromeMicros / 1_000_000
+	remainingMicros := chromeMicros % 1_000_000
+	unixSecs := chromeSecs - chromeToUnixEpochOffset
+	nanos := remainingMicros * 1000
+	return time.Unix(unixSecs, nanos).UTC()
+}
+
+// chromeHomesOverride is an unexported seam for tests that need to redirect home
+// discovery without touching the process environment. Production code leaves it empty.
+var chromeHomesOverride string
+
+// newUserIterator creates a new iterator over user home directories.
+func newUserIterator() browser.UserIterator {
+	return browser.NewUserIterator(chromeHomesOverride)
+}
+
+// profileInfo contains information about a Chrome profile.
+type profileInfo struct {
+	username           string
+	hostname           string
+	profilePath        string
+	profileName        string // Directory name (e.g., "Default", "Profile 1")
+	browserName        string // Browser variant (e.g., "Chrome", "Chrome Canary")
+	profileDisplayName string // User-configured display name from Preferences
+	profileEmail       string // Google account email if signed in
+	profileGaiaID      string // Google account ID if signed in
+}
+
+// chromeVariant pairs an Application Support sub-path with a human-readable
+// browser name used in the chrome_profile.browser output field.
+type chromeVariant struct {
+	dir  string // relative to ~/Library/Application Support/
+	name string // human-readable browser name
+}
+
+// chromeVariants lists all Chrome-family browser installations to probe.
+// Each variant stores profiles in the same internal layout.
+var chromeVariants = []chromeVariant{
+	{"Google/Chrome", "Chrome"},
+	{"Google/Chrome Canary", "Chrome Canary"},
+	{"Google/Chrome Beta", "Chrome Beta"},
+	{"Chromium", "Chromium"},
+}
+
+// profileLocation pairs a profile directory path with its browser variant name.
+type profileLocation struct {
+	path        string
+	browserName string
+}
+
+// findProfilesContext returns all Chrome-family profile directories for a given home.
+// Profiles are identified by the presence of a Preferences file, which every Chrome
+// profile contains regardless of browsing history. This avoids missing profiles
+// whose History file was deleted. Only context errors are returned; unreadable
+// variant directories are logged and skipped.
+func findProfilesContext(ctx context.Context, home string) ([]profileLocation, error) {
+	appSupportBase := filepath.Join(home, "Library", "Application Support")
+	var profiles []profileLocation
+
+	for _, variant := range chromeVariants {
+		if err := ctx.Err(); err != nil {
+			return profiles, err
+		}
+		chromeDir := filepath.Join(appSupportBase, variant.dir)
+		// Verify the resolved path stays within appSupportBase. filepath.Join
+		// calls Clean internally, so a dir value containing ".." could escape;
+		// this check makes the invariant explicit and satisfies static analysis.
+		if !strings.HasPrefix(chromeDir, appSupportBase+string(filepath.Separator)) {
+			continue
+		}
+		entries, err := readDirNoFollow(chromeDir)
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return profiles, ctxErr
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			log.Debug().Str("path", chromeDir).Err(err).Msg("chrome: failed to read Chrome directory")
+			continue
+		}
+
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return profiles, err
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				// Do not follow profile symlinks.
+				log.Debug().Str("path", chromeDir).Msg("chrome: symlinked profile directory entry skipped; not traversing")
+				continue
+			} else if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			profilePath := filepath.Join(chromeDir, name)
+			prefsPath := filepath.Join(profilePath, "Preferences")
+
+			if _, err := os.Stat(prefsPath); err == nil {
+				profiles = append(profiles, profileLocation{
+					path:        profilePath,
+					browserName: variant.name,
+				})
+				log.Debug().Str("path", prefsPath).Msg("chrome: found profile")
+			} else if ctxErr := ctx.Err(); ctxErr != nil {
+				return profiles, ctxErr
+			}
+		}
+	}
+	return profiles, nil
+}
+
+func readDirNoFollow(path string) ([]os.DirEntry, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open directory %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("failed to wrap directory fd for %s", path)
+	}
+	defer func() { _ = f.Close() }()
+	return f.ReadDir(-1)
+}
+
+// forEachProfile calls fn for each Chrome-family profile found in the iterator's
+// user homes. It stops at and returns the first context or fn error.
+func forEachProfile(ctx context.Context, iter browser.UserIterator, fn func(info profileInfo) error) error {
+	return iter.ForEach(ctx, func(home, username, hostname string) error {
+		locations, err := findProfilesContext(ctx, home)
+		if err != nil {
+			return err
+		}
+		for _, loc := range locations {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			displayName, email, gaiaID := readProfileMetadata(loc.path)
+			info := profileInfo{
+				username:           username,
+				hostname:           hostname,
+				profilePath:        loc.path,
+				profileName:        filepath.Base(loc.path),
+				browserName:        loc.browserName,
+				profileDisplayName: displayName,
+				profileEmail:       email,
+				profileGaiaID:      gaiaID,
+			}
+			if err := fn(info); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// readProfileMetadata reads the Preferences JSON file to extract profile display name and account info.
+func readProfileMetadata(profilePath string) (string, string, string) {
+	prefsPath := filepath.Join(profilePath, "Preferences")
+	data, err := os.ReadFile(prefsPath)
+	if err != nil {
+		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to read Preferences")
+		return "", "", ""
+	}
+
+	var prefs map[string]any
+	if err := json.Unmarshal(data, &prefs); err != nil {
+		log.Debug().Str("path", prefsPath).Msg("chrome: failed to parse Preferences")
+		return "", "", ""
+	}
+
+	var displayName, email, gaiaID string
+
+	if profile, ok := prefs["profile"].(map[string]any); ok {
+		if name, ok := profile["name"].(string); ok {
+			displayName = name
+		}
+	}
+
+	if accountInfo, ok := prefs["account_info"].([]any); ok && len(accountInfo) > 0 {
+		if firstAccount, ok := accountInfo[0].(map[string]any); ok {
+			if e, ok := firstAccount["email"].(string); ok {
+				email = e
+			}
+			if g, ok := firstAccount["gaia"].(string); ok {
+				gaiaID = g
+			}
+			if displayName == "" {
+				if fullName, ok := firstAccount["full_name"].(string); ok {
+					displayName = fullName
+				}
+			}
+		}
+	}
+
+	log.Debug().Str("path", prefsPath).Msg("chrome: read profile metadata")
+
+	return displayName, email, gaiaID
+}
+
+// recordBuilder wraps browser.RecordBuilder with Chrome-specific profile enrichment.
+type recordBuilder struct {
+	browser.RecordBuilder
+}
+
+// newRecordBuilder creates a new record builder for Chrome.
+func newRecordBuilder(moduleName string) recordBuilder {
+	return recordBuilder{
+		RecordBuilder: browser.NewRecordBuilder(moduleName, "browser"),
+	}
+}
+
+// buildRecord creates a Record with Chrome profile information added.
+func (rb recordBuilder) buildRecord(sourcePath, hostname, username string, info profileInfo, eventTime time.Time, eventTimeDesc string, data map[string]any) types.Record {
+	// Add Chrome profile information as a nested object
+	profileData := map[string]any{
+		"directory": info.profileName,
+		"browser":   info.browserName,
+	}
+	if info.profileDisplayName != "" {
+		profileData["name"] = info.profileDisplayName
+	}
+	if info.profileEmail != "" {
+		profileData["email"] = info.profileEmail
+	}
+	if info.profileGaiaID != "" {
+		profileData["gaia_id"] = info.profileGaiaID
+	}
+	data["chrome_profile"] = profileData
+
+	return rb.RecordBuilder.BuildRecord(sourcePath, hostname, username, eventTime, eventTimeDesc, data)
+}

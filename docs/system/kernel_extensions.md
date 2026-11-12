@@ -1,0 +1,750 @@
+# Kernel Extensions
+
+**Category**: System<br>
+**Evidence type**: Filesystem + `kmutil showloaded` + KextPolicy SQLite + codesign/notarization<br>
+**Default paths**: `/Library/Extensions`, `/Library/StagedExtensions`, `/System/Library/Extensions`<br>
+**Source code**: `internal/modules/system/kernel_extensions.go`<br>
+**Last updated**: 2026-10-22
+
+## Description
+
+### Evidence context
+
+Kernel extensions add code to the kernel. Installed bundles, reported load state, and approval policy are different evidence. None alone proves who installed a bundle or that its code ran. Policy values are not a user-action log.[^approval]
+
+### What Kangal collects
+
+Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. The collection uses canonical bundle targets; path and assessment checks do not prove benign code.[^source]
+
+There is no terminal status record. Directory failures, policy iteration errors, and malformed load lines can leave gaps without evidence records. Empty output does not prove that no extensions exist.
+
+## Tables used
+
+The module reads every column from `kext_policy` and `kext_policy_mdm` in
+`/var/db/SystemPolicyConfiguration/KextPolicy`. It groups rows by `bundle_id`.
+These are implementation details, not a public Apple schema.[^source]
+
+## Record kinds
+
+This module emits no record discriminator.
+
+### Bundle record
+
+One extension bundle with file, plist, load, policy, and assessment evidence.
+
+### Stat-failure placeholder
+
+One bundle whose metadata could not be read. The record keeps the failure and null source fields.
+
+### Policy anomaly record
+
+One policy row with a scan error or unusable bundle identifier. Its data contains policy evidence instead of bundle data.
+
+## Data formatting
+
+Policy `modified_time` has no documented epoch in this module. For integer
+values, Kangal keeps the raw seconds and supplies both Unix and Cocoa
+interpretations. Use other evidence to select an epoch. The date alone
+does not show which epoch applies.[^source]
+
+Load state, policy rows, path tags, and assessment results are separate evidence.
+Apple describes approval requirements in TN2459. That document does not define
+all columns collected from KextPolicy.[^approval]
+
+- An empty policy array means no match in the collected table results. Those results can be partial.
+- A policy value such as `allowed: 0` does not show that a user clicked Deny.
+- `staged_custom` comes from the path. It does not predict activation after a reboot.
+- A `false` result with an assessment error does not show a completed assessment. Read the error with the Boolean.
+
+An ad hoc signature has no signing identity.[^adhoc] It does not show a machine-specific certificate
+or malicious intent. Use other evidence to investigate it.
+
+Kangal reads only regular plist files and follows symlinks that point to regular files.
+It keeps at most 8 MiB. Kangal does not parse a larger plist.
+Devices and FIFOs cause a read error without a content read.
+
+Failed reads keep the available prefix. Failed parses keep all bytes read.
+When the decoded plist makes the record too large, Kangal sets `plist` to `null`
+and keeps the file bytes instead. Large records use
+[linked chunk events](../ARCHITECTURE.md#large-output-records).
+
+## Field reference
+
+### `event_time`
+
+**Source:** Bundle-path metadata
+
+Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`.
+
+### `event_time_desc`
+
+**Source:** Bundle-path metadata
+
+`kext bundle directory creation time`, `kext bundle directory modification time`, `kext bundle directory stat error`, or `kext policy anomaly`, for that shape.
+
+### `data.bundle_id`
+
+**Source:** Info.plist — `CFBundleIdentifier`, or policy anomaly classification
+
+Bundle identifier; empty if unavailable. Policy anomaly records use `<kext-policy-anomaly>`.
+
+### `data.bundle_name`
+
+**Source:** Info.plist — `CFBundleName`
+
+`Info.plist.CFBundleName`. Empty if unavailable.
+
+### `data.bundle_version`
+
+**Source:** Info.plist — `CFBundleVersion`
+
+`Info.plist.CFBundleVersion`. Empty if unavailable.
+
+### `data.path`
+
+**Source:** Discovered bundle path
+
+Discovered bundle path.
+
+### `data.tag`
+
+**Source:** Derived — bundle path and identifier
+
+These rules are applicable in this order.
+
+| Value | Condition |
+|---|---|
+| `system_builtin` | Path is under `/System/Library/Extensions/`. |
+| `staged_custom` | Path is under `/Library/StagedExtensions/`. |
+| `apple_builtin` | Identifier starts with `com.apple.`. |
+| `custom` | No earlier rule applies. |
+
+### `data.load_status`
+
+**Source:** Derived — `kmutil` result
+
+Load-state classification.
+
+| Value | Condition |
+|---|---|
+| `loaded` | A parsed load record matches the bundle. |
+| `not_loaded` | The command succeeded without a parsed match. |
+| `unknown` | Missing bundle ID, command failure, or stat placeholder. |
+
+### `data.kmutil_error`
+
+**Source:** `kmutil` command or bundle-ID check
+
+Command or missing-ID diagnostic. `null` when no error applies. A stat placeholder uses `stat failed, load status assessment skipped`.
+
+### `data.file`
+
+**Source:** Bundle-path `Lstat`
+
+Bundle path metadata. `null` on stat failure. See File metadata.
+
+### `data.signing`
+
+**Source:** Bundle code-signing display
+
+Bundle signing display. A stat placeholder contains only `error: "stat failed, signing assessment skipped"`.
+
+### `data.notarization`
+
+**Source:** Bundle `spctl --type kext` result
+
+Bundle `spctl --type kext` result. A stat placeholder contains only `error: "stat failed, notarization assessment skipped"`.
+
+### `data.kmutil`
+
+**Source:** Parsed `kmutil showloaded` row
+
+Parsed load record when matched. Otherwise `null`. See Load record.
+
+### `data.user_approval`
+
+**Source:** KextPolicy — `kext_policy`
+
+Each `data.user_approval[]` item is a source row. Collected source policy rows. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Unknown columns and source nulls are kept; byte values become base64. `allowed` is policy evidence, not a user-action log. Null means the table was unavailable; an empty list means no collected match, but table results can be partial.
+
+### `data.mdm_approval`
+
+**Source:** KextPolicy — `kext_policy_mdm`
+
+Each `data.mdm_approval[]` item is a source row. Collected source policy rows. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Unknown columns and source nulls are kept; byte values become base64. `allowed` is policy evidence, not a user-action log. Null means the table was unavailable; an empty list means no collected match, but table results can be partial.
+
+### `data.binary`
+
+**Source:** Validated `CFBundleExecutable`
+
+Inner executable data. `null` if `CFBundleExecutable` is missing, empty, or rejected for a separator or `..`.
+
+### `data.plist`
+
+**Source:** Full decoded `Info.plist`
+
+Full decoded `Info.plist`. Known keys include `CFBundleExecutable`, `OSBundleRequired`, and `IOKitPersonalities`. Kangal keeps unknown source keys. `null` on decode failure. Nested bytes use base64 and dates use RFC3339 strings. These values have no type tag to distinguish them from source text.
+
+### `data.plist_sha1`
+
+**Source:** Read plist bytes
+
+SHA-1 of nonempty raw plist bytes, with decode failures. Otherwise `null`.
+
+### `data.plist_error`
+
+**Source:** Plist acquisition and decoding
+
+Plist read/decode error. Otherwise `null`.
+
+### `data.stat_error`
+
+**Source:** Bundle-path `Lstat`
+
+Only on a bundle stat failure placeholder. An access change or deletion can cause this error. It does not show a rootkit.
+
+### `data.file.path`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Path of the observed file. Included when file metadata is available.
+
+### `data.file.mode`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+File mode bits. Included when file metadata is available.
+
+### `data.file.hostname`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Host name for the metadata observation. Included when file metadata is available.
+
+### `data.file.size`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+File size in bytes. Included when file metadata is available.
+
+### `data.file.uid`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Numeric file-owner user ID. Included when file metadata is available.
+
+### `data.file.gid`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Numeric file-owner group ID. Included when file metadata is available.
+
+### `data.file.owner_user`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Resolved file-owner account name. Empty when lookup fails. Included when file metadata is available.
+
+### `data.file.owner_group`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Resolved file-owner group name. Empty when lookup fails. Included when file metadata is available.
+
+### `data.file.mod_time`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+UTC RFC3339Nano modification time. Always. Included when file metadata is available.
+
+### `data.file.birth_time`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+UTC RFC3339Nano creation time. Only if available.
+
+### `data.file.symlink_target`
+
+**Source:** Bundle-path `Lstat` and owner lookup
+
+Only after a successful, nonempty `Readlink` result.
+
+### `data.signing.signed`
+
+**Source:** Code-signing display; not signature verification
+
+Whether the signing tool reported certificate authorities. Always except bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
+
+### `data.signing.authorities`
+
+**Source:** Code-signing display; not signature verification
+
+Reported authority chain. Only when nonempty.
+
+### `data.signing.identifier`
+
+**Source:** Code-signing display; not signature verification
+
+Reported code identifier. Included only when non-empty.
+
+### `data.signing.team_id`
+
+**Source:** Code-signing display; not signature verification
+
+Reported team identifier. Included only when non-empty.
+
+### `data.signing.source`
+
+**Source:** Code-signing display; not signature verification
+
+Signing inspection source. Included only when non-empty.
+
+### `data.signing.error`
+
+**Source:** Code-signing display; not signature verification
+
+Signing diagnostic. Included only when non-empty.
+
+### `data.binary.signing.signed`
+
+**Source:** Code-signing display; not signature verification
+
+Whether the signing tool reported certificate authorities. Always except bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
+
+### `data.binary.signing.authorities`
+
+**Source:** Code-signing display; not signature verification
+
+Reported authority chain. Only when nonempty.
+
+### `data.binary.signing.identifier`
+
+**Source:** Code-signing display; not signature verification
+
+Reported code identifier. Included only when non-empty.
+
+### `data.binary.signing.team_id`
+
+**Source:** Code-signing display; not signature verification
+
+Reported team identifier. Included only when non-empty.
+
+### `data.binary.signing.source`
+
+**Source:** Code-signing display; not signature verification
+
+Signing inspection source. Included only when non-empty.
+
+### `data.binary.signing.error`
+
+**Source:** Code-signing display; not signature verification
+
+Signing diagnostic. Included only when non-empty.
+
+### `data.notarization.notarized`
+
+**Source:** Bundle kext assessment
+
+Legacy assessment Boolean. Always except stat placeholders. It stays `false` on assessment errors.
+
+### `data.notarization.source`
+
+**Source:** Bundle kext assessment
+
+Assessment source, when non-empty.
+
+### `data.notarization.error`
+
+**Source:** Bundle kext assessment
+
+Assessment diagnostic, when non-empty.
+
+### `data.binary.path`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+Attempted executable path. Always in a non-null object.
+
+### `data.binary.size`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+File bytes. Only when greater than zero.
+
+### `data.binary.sha1`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+SHA-1 hex digest. Only when available.
+
+### `data.binary.stat_error`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+Executable observation error, when non-empty.
+
+### `data.binary.checksum_error`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+Executable digest error, when non-empty.
+
+### `data.binary.signing`
+
+**Source:** Validated `CFBundleExecutable` and shared executable services
+
+Signing fields above. Always. No `binary.notarization` is emitted.
+
+### `data.kmutil.index`
+
+**Source:** `kmutil showloaded` output
+
+Parsed load index. This is not a durable identity.
+
+### `data.kmutil.refs`
+
+**Source:** `kmutil showloaded` output
+
+Parsed reference count.
+
+### `data.kmutil.address`
+
+**Source:** `kmutil showloaded` output
+
+Source load-address token.
+
+### `data.kmutil.size`
+
+**Source:** `kmutil showloaded` output
+
+Source memory-size token.
+
+### `data.kmutil.wired`
+
+**Source:** `kmutil showloaded` output
+
+Source wired-memory token.
+
+### `data.kmutil.version`
+
+**Source:** `kmutil showloaded` output
+
+Reported version.
+
+### `data.kmutil.uuid`
+
+**Source:** `kmutil showloaded` output
+
+Reported UUID.
+
+### `data.kmutil.linked_against`
+
+**Source:** `kmutil showloaded` output
+
+Resolved dependency IDs, or unresolved index strings. Can be empty.
+
+### `data.kmutil.source`
+
+**Source:** `kmutil showloaded` output
+
+`kmutil showloaded`.
+
+### `data.kmutil.load_time_note`
+
+**Source:** `kmutil showloaded` output
+
+`macOS exposes no per-kext load timestamp`.
+
+### `data.user_approval[].modified_time_raw`
+
+**Source:** KextPolicy — `modified_time`
+
+Source value kept instead of the modified-time column. Included when the column exists.
+
+### `data.user_approval[].modified_time_unix`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+
+### `data.user_approval[].modified_time_cocoa`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is an integer. This alternative does not prove the epoch.
+
+### `data.mdm_approval[].modified_time_raw`
+
+**Source:** KextPolicy — `modified_time`
+
+Source value kept instead of the modified-time column. Included when the column exists.
+
+### `data.mdm_approval[].modified_time_unix`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+
+### `data.mdm_approval[].modified_time_cocoa`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is an integer. This alternative does not prove the epoch.
+
+### `data.row.modified_time_raw`
+
+**Source:** KextPolicy — `modified_time`
+
+Source value kept instead of the modified-time column. Included when the column exists.
+
+### `data.row.modified_time_unix`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+
+### `data.row.modified_time_cocoa`
+
+**Source:** Derived — KextPolicy `modified_time`
+
+UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is an integer. This alternative does not prove the epoch.
+
+### `data.row.scan_error`
+
+**Source:** Policy row scan
+
+Scan diagnostic. The partial row has only non-null values already read, without the usual column transformations.
+
+### `data.row.parse_error`
+
+**Source:** Policy row parsing
+
+`bundle_id is empty` on an empty-ID anomaly.
+
+### `data.kext_policy_table`
+
+**Source:** Policy anomaly classification
+
+`user` or `mdm`, naming the source table group.
+
+### `data.sentinel_key`
+
+**Source:** Policy anomaly classification
+
+`<scan_error>`, `<empty_bundle_id>`, or `<empty_bundle_id>:<teamID>`. Source IDs that start with `<` can also reach this shape.
+
+### `data.row`
+
+**Source:** KextPolicy source row
+
+Full collected anomaly row, with unknown source columns and any scan or parse diagnostic.
+
+### `data.plist_raw_base64`
+
+**Source:** Plist file read
+
+File bytes in base64, present on a failed read, a failed parse or a record above the size limit.
+A partial read keeps at most 8 MiB.
+
+### `data.plist_raw_sha1`
+
+**Source:** Full plist file bytes
+
+SHA-1 of the full bytes read. Absent for a partial read.
+
+### `data.plist_raw_prefix_sha1`
+
+**Source:** Plist prefix that Kangal kept
+
+SHA-1 of the prefix that Kangal kept. This is not a hash of the full file.
+
+### `data.plist_raw_original_length`
+
+**Source:** `Fstat` for a partial read, or the full byte count for a finished read
+
+File size in bytes. A concurrent change can make the initial `Fstat` size stale.
+
+### `data.plist_raw_truncated`
+
+**Source:** Bounded plist read
+
+`true` when the bytes are only a prefix of the file.
+
+### `data.evidence_partial`
+
+**Source:** Plist read or parse error
+
+`true` when Kangal cannot read or parse the full plist.
+Splitting a full record into chunks does not set this field.
+
+### `data.plist_truncated`
+
+**Source:** Encoded record size check
+
+`true` when Kangal omits the decoded plist and keeps its file bytes instead.
+
+### `data.plist_encoded_length`
+
+**Source:** JSON encoding of the decoded plist
+
+Byte count of the decoded plist field that Kangal omitted for size.
+
+### `data.parse_error`
+
+**Source:** JSON encoding of the record
+
+Error text when Kangal cannot encode the record with the decoded plist.
+
+Source: [`plist.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plist.go).
+
+## Example output
+
+These are illustrative selected-field excerpts. No collection evidence is available for these examples.
+The excerpts do not show all fields, such as `collection_id`.
+
+### Loaded bundle
+
+```json
+{
+  "module": "kernel_extensions",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "root",
+  "collected": "2026-06-05T14:22:10.847291Z",
+  "event_time": "2026-01-15T09:03:44Z",
+  "event_time_desc": "kext bundle directory creation time",
+  "source_path": "/Library/Extensions/com.vendor.SensorKext.kext",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "bundle_id": "com.vendor.SensorKext",
+    "bundle_name": "VendorSensorKext",
+    "bundle_version": "4.2.1",
+    "path": "/Library/Extensions/com.vendor.SensorKext.kext",
+    "tag": "custom",
+    "load_status": "loaded",
+    "kmutil_error": null,
+    "file": {
+      "birth_time": "2026-01-15T09:03:44Z",
+      "gid": 0,
+      "hostname": "john-mac",
+      "mod_time": "2026-01-15T09:03:44Z",
+      "mode": "0755",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/Extensions/com.vendor.SensorKext.kext",
+      "size": 4096,
+      "uid": 0
+    },
+    "signing": {
+      "signed": true,
+      "authorities": [
+        "Developer ID Application: Vendor Inc (TEAMID12345)",
+        "Developer ID Certification Authority",
+        "Apple Root CA"
+      ],
+      "identifier": "com.vendor.SensorKext",
+      "team_id": "TEAMID12345",
+      "source": "codesign --display --verbose=4"
+    },
+    "notarization": {
+      "notarized": true,
+      "source": "Notarized Developer ID"
+    },
+    "kmutil": {
+      "index": 42,
+      "refs": 0,
+      "address": "0xfffffe0007a1c000",
+      "size": "0x12000",
+      "wired": "0x12000",
+      "version": "4.2.1",
+      "uuid": "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
+      "linked_against": ["com.apple.kpi.bsd", "com.apple.kpi.iokit"],
+      "source": "kmutil showloaded",
+      "load_time_note": "macOS exposes no per-kext load timestamp"
+    },
+    "user_approval": [
+      {
+        "team_id": "TEAMID12345",
+        "bundle_id": "com.vendor.SensorKext",
+        "allowed": 1,
+        "developer_name": "Vendor Inc",
+        "flags": 0,
+        "modified_time_raw": 1705305824,
+        "modified_time_unix": "2024-01-15T08:03:44Z",
+        "modified_time_cocoa": "2055-01-15T08:03:44Z"
+      }
+    ],
+    "mdm_approval": [],
+    "binary": {
+      "path": "/Library/Extensions/com.vendor.SensorKext.kext/Contents/MacOS/SensorKext",
+      "size": 98304,
+      "sha1": "a3f5d2e1b4c7890f2a3d4e5f6a7b8c9d0e1f2a3b",
+      "signing": {
+        "signed": true,
+        "authorities": [
+          "Developer ID Application: Vendor Inc (TEAMID12345)",
+          "Developer ID Certification Authority",
+          "Apple Root CA"
+        ],
+        "identifier": "com.vendor.SensorKext",
+        "team_id": "TEAMID12345",
+        "source": "codesign --display --verbose=4"
+      }
+    },
+    "plist": {
+      "CFBundleExecutable": "SensorKext",
+      "CFBundleIdentifier": "com.vendor.SensorKext",
+      "CFBundleName": "VendorSensorKext",
+      "CFBundleVersion": "4.2.1",
+      "OSBundleRequired": "Root",
+      "IOKitPersonalities": {}
+    },
+    "plist_sha1": "b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3",
+    "plist_error": null
+  }
+}
+```
+
+### Bundle not in parsed load results
+
+This excerpt shows `not_loaded` after a successful `kmutil` command with no parsed
+match. It does not show why the bundle is not in the command results.
+
+```json
+{
+  "module": "kernel_extensions",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "root",
+  "collected": "2026-06-08T10:00:00.000000Z",
+  "event_time": "2026-03-01T12:00:00Z",
+  "event_time_desc": "kext bundle directory creation time",
+  "source_path": "/Library/Extensions/com.unknown.driver.kext",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "bundle_id": "com.unknown.driver",
+    "bundle_name": "UnknownDriver",
+    "bundle_version": "1.0.0",
+    "path": "/Library/Extensions/com.unknown.driver.kext",
+    "tag": "custom",
+    "load_status": "not_loaded",
+    "kmutil_error": null,
+    "kmutil": null,
+    "user_approval": null,
+    "mdm_approval": null,
+    "plist": {
+      "CFBundleIdentifier": "com.unknown.driver",
+      "CFBundleVersion": "1.0.0"
+    },
+    "plist_error": null
+  }
+}
+```
+
+## References
+
+[^source]: [Kangal kernel extension collector](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/kernel_extensions.go) and [shared enrichment](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/enrichment.go) — collection fields and limits.
+[^approval]: [Apple TN2459: User-Approved Kernel Extension Loading](https://developer.apple.com/library/archive/technotes/tn2459/_index.html) — approval mechanism. It is not a policy-column specification.
+[^adhoc]: [Apple: ad hoc signature flag](https://developer.apple.com/documentation/security/seccodesignatureflags/adhoc) — signing without an identity.

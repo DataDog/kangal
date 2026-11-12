@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="780" viewBox="0 0 1040 780" role="img" aria-labelledby="title description">
+  <title id="title">Filesystem timeline startup-disk scope</title>
+  <desc id="description">The timeline starts at the root directory. One mount snapshot and one firmlink-map read define scope. Local APFS mounts from the startup disk family, normal logical paths, and unique Data paths remain in scope. Unrelated mounts and validated duplicate Data-side firmlink targets are emitted as boundary entries but are not traversed. A firmlink that cannot be validated is not suppressed, and its problem is emitted as a coverage error.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+    <style>
+      .box { fill: #ffffff; stroke: #64748b; stroke-width: 2; rx: 10; }
+      .root { fill: #f5f3ff; stroke: #7c3aed; }
+      .control { fill: #eff6ff; stroke: #2563eb; }
+      .include { fill: #f0fdf4; stroke: #16a34a; }
+      .boundary { fill: #fff7ed; stroke: #ea580c; }
+      .line { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .branch { fill: none; stroke: #475569; stroke-width: 2; }
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .h { font-size: 22px; font-weight: 700; }
+      .t { font-size: 15px; font-weight: 700; }
+      .s { font-size: 13px; fill: #475569; }
+      .label { font-size: 12px; font-weight: 700; letter-spacing: 0.5px; }
+    </style>
+  </defs>
+
+  <rect width="1040" height="780" fill="#ffffff"/>
+  <text x="520" y="36" text-anchor="middle" class="h">Filesystem timeline scope: collect the startup disk once</text>
+  <text x="520" y="61" text-anchor="middle" class="s">Darwin only · live namespace · every excluded directory remains a visible boundary entry</text>
+
+  <rect x="335" y="88" width="370" height="72" class="box root"/>
+  <text x="520" y="116" text-anchor="middle" class="t">Start at /</text>
+  <text x="520" y="139" text-anchor="middle" class="s">One fstat per opened directory; bulk metadata for files</text>
+
+  <path d="M520 160 L520 195" class="line"/>
+  <rect x="245" y="196" width="550" height="92" class="box control"/>
+  <text x="520" y="224" text-anchor="middle" class="label">READ SMALL SCOPE CONTROL DATA ONCE</text>
+  <text x="520" y="248" text-anchor="middle" class="t">Mount snapshot + /usr/share/firmlinks</text>
+  <text x="520" y="271" text-anchor="middle" class="s">Define descent boundaries only; do not enrich entry records</text>
+
+  <path d="M520 288 L520 325" class="branch"/>
+  <path d="M250 325 L790 325" class="branch"/>
+  <path d="M250 325 L250 360" class="line"/>
+  <path d="M790 325 L790 360" class="line"/>
+
+  <rect x="75" y="361" width="350" height="88" class="box include"/>
+  <text x="250" y="390" text-anchor="middle" class="t">In scope: enter and enumerate</text>
+  <text x="250" y="414" text-anchor="middle" class="s">Normal logical paths</text>
+  <text x="250" y="434" text-anchor="middle" class="s">Local APFS mounts from the startup disk family</text>
+
+  <rect x="615" y="361" width="350" height="88" class="box boundary"/>
+  <text x="790" y="390" text-anchor="middle" class="t">Boundary: emit, but do not enter</text>
+  <text x="790" y="414" text-anchor="middle" class="s">Network, removable, image, devfs, and other mounts</text>
+  <text x="790" y="434" text-anchor="middle" class="s">Validated duplicate Data-side firmlink targets</text>
+
+  <path d="M250 449 L250 486" class="line"/>
+  <path d="M790 449 L790 486" class="line"/>
+
+  <rect x="75" y="487" width="350" height="112" class="box include"/>
+  <text x="250" y="516" text-anchor="middle" class="t">Data volume handling</text>
+  <text x="250" y="540" text-anchor="middle" class="s">Collect unique /System/Volumes/Data paths</text>
+  <text x="250" y="561" text-anchor="middle" class="s">Collect mapped content through its logical path</text>
+  <text x="250" y="582" text-anchor="middle" class="s">Do not repeat the validated Data-side subtree</text>
+
+  <rect x="615" y="487" width="350" height="112" class="box boundary"/>
+  <text x="790" y="516" text-anchor="middle" class="t">Fail-safe scope behavior</text>
+  <text x="790" y="540" text-anchor="middle" class="s">Mount snapshot failure: stop descent at /</text>
+  <text x="790" y="561" text-anchor="middle" class="s">Unverified firmlink: do not suppress its Data path</text>
+  <text x="790" y="582" text-anchor="middle" class="s">Emit each scope problem as a coverage error</text>
+
+  <path d="M250 599 L250 636" class="line"/>
+  <path d="M790 599 L790 636" class="line"/>
+  <rect x="170" y="637" width="700" height="76" class="box control"/>
+  <text x="520" y="666" text-anchor="middle" class="t">One streamed namespace inventory</text>
+  <text x="520" y="690" text-anchor="middle" class="s">Boundary counters distinguish mount exclusions from firmlink duplicate suppression</text>
+
+  <text x="520" y="752" text-anchor="middle" class="s">Directory symlinks are records, not traversal edges; their targets are not opened</text>
+</svg>

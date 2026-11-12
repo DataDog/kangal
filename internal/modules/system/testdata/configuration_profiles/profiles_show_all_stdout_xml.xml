@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>_computerlevel</key>
+	<array>
+		<dict>
+			<key>ProfileDescription</key>
+			<string>Scrubbed managed preference profile</string>
+			<key>ProfileDisplayName</key>
+			<string>Scrubbed Settings Profile</string>
+			<key>ProfileIdentifier</key>
+			<string>com.example.scrubbed.profile</string>
+			<key>ProfileInstallDate</key>
+			<string>2026-02-19 10:27:33 +0000</string>
+			<key>ProfileItems</key>
+			<array>
+				<dict>
+					<key>PayloadContent</key>
+					<dict>
+						<key>PayloadContentManagedPreferences</key>
+						<dict>
+							<key>com.example.app</key>
+							<dict>
+								<key>Forced</key>
+								<array>
+									<dict>
+										<key>mcx_preference_settings</key>
+										<dict>
+											<key>ExampleEnabled</key>
+											<false/>
+										</dict>
+									</dict>
+								</array>
+							</dict>
+						</dict>
+					</dict>
+					<key>PayloadDisplayName</key>
+					<string>Custom Settings</string>
+					<key>PayloadIdentifier</key>
+					<string>com.example.scrubbed.payload</string>
+					<key>PayloadOrganization</key>
+					<string>Example Org</string>
+					<key>PayloadType</key>
+					<string>com.apple.ManagedClient.preferences</string>
+					<key>PayloadUUID</key>
+					<string>00000000-0000-4000-8000-000000000001</string>
+					<key>PayloadVersion</key>
+					<integer>1</integer>
+				</dict>
+			</array>
+			<key>ProfileOrganization</key>
+			<string>Example Org</string>
+			<key>ProfileRemovalDisallowed</key>
+			<string>true</string>
+			<key>ProfileType</key>
+			<string>Configuration</string>
+			<key>ProfileUUID</key>
+			<string>00000000-0000-4000-8000-000000000002</string>
+			<key>ProfileVerificationState</key>
+			<string>verified</string>
+			<key>ProfileVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+</dict>
+</plist>
+There are 1 configuration profile installed

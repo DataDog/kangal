@@ -1,0 +1,92 @@
+name: release
+
+# Manual trigger only until release.yml moves to dd-octo-sts. The follow-up
+# restores the push trigger on main (with the same paths-ignore list).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      # keychain_items uses a Security.framework cgo bridge. Go disables cgo
+      # by default when the target architecture differs from the runner.
+      CGO_ENABLED: "1"
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+
+      - name: Get version info
+        id: version
+        run: |
+          GITHASH=$(git rev-parse --short=6 HEAD)
+          echo "githash=${GITHASH}" >> $GITHUB_OUTPUT
+          echo "date=$(date -u +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
+          echo "tag=v${GITHASH}" >> $GITHUB_OUTPUT
+
+      - name: Build for macOS (amd64)
+        run: |
+          GOOS=darwin GOARCH=amd64 go build -trimpath \
+            -ldflags "-X kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
+            -o kangal-darwin-amd64 \
+            ./cmd/kangal
+
+      - name: Build for macOS (arm64)
+        run: |
+          GOOS=darwin GOARCH=arm64 go build -trimpath \
+            -ldflags "-X kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
+            -o kangal-darwin-arm64 \
+            ./cmd/kangal
+
+      - name: Create universal binary
+        run: |
+          lipo -create -output kangal-darwin-universal \
+            kangal-darwin-amd64 \
+            kangal-darwin-arm64
+          chmod +x kangal-darwin-universal
+
+      - name: Verify universal binary
+        run: |
+          echo "Universal binary architectures:"
+          lipo -info kangal-darwin-universal
+          echo ""
+          echo "Version check:"
+          ./kangal-darwin-universal version || true
+
+      - name: Package binary and licenses
+        run: |
+          mkdir -p release-package
+          cp kangal-darwin-universal LICENSE NOTICE LICENSE-3rdparty.csv release-package/
+          cp THIRD_PARTY_LICENSES.txt release-package/
+          go mod verify
+          tar -czf kangal-darwin-universal.tar.gz -C release-package .
+
+      - name: Create Release
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes "**Kangal Release**
+
+          - **Version**: \`${{ steps.version.outputs.githash }}\`
+          - **Commit**: ${{ github.sha }}
+          - **Date**: ${{ steps.version.outputs.date }}
+
+          ### Universal macOS Binary
+          Extract kangal-darwin-universal.tar.gz to get the binary for Intel (x86_64) and Apple Silicon (arm64) Macs, license notices.
+
+          ### Changes
+          See commit history: https://github.com/${{ github.repository }}/commit/${{ github.sha }}" \
+            kangal-darwin-universal.tar.gz
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

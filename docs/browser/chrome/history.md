@@ -1,0 +1,613 @@
+# Chrome History 
+
+**Category**: Browser<br>
+**Evidence type**: SQLite<br>
+**Default paths**: The collector scans all four Chrome-family installations below. `[Profile]` is a profile directory such as `Default` or `Profile 1`.<br>
+
+- `~/Library/Application Support/Google/Chrome/[Profile]/History` (Chrome)<br>
+- `~/Library/Application Support/Google/Chrome Canary/[Profile]/History` (Chrome Canary)<br>
+- `~/Library/Application Support/Google/Chrome Beta/[Profile]/History` (Chrome Beta)<br>
+- `~/Library/Application Support/Chromium/[Profile]/History` (Chromium)<br>
+
+**Source code**: `internal/modules/browser/chrome/history.go`<br>
+**Last updated**: 2026-10-22
+
+## Description
+
+### Evidence context
+
+Chrome history contains visit rows and URL metadata. These rows do not show all browser activity.
+
+### What Kangal collects
+
+Kangal reads inner-joined `visits` and `urls` rows from Chrome-family profiles at the default paths. Unmatched visit and URL rows are outside this collection.
+
+## Tables used
+
+This collector reads from the following tables in `History`:
+
+- `urls` (alias `u`)
+  - Canonical URL row for a visited resource
+  - All columns are dynamically collected and prefixed with `u_` in the output
+- `visits` (alias `v`)
+  - Individual visit entries and visit metadata
+  - All columns are dynamically collected and prefixed with `v_` in the output
+
+Join performed: `visits.url = urls.id` to produce a complete record with both URL and visit information.
+
+## Record kinds
+
+### Joined visit rows
+
+One record contains a visit joined to its URL row and `data.chrome_profile`. There is no `record_kind` field, terminal status, or durable error record.
+
+## Data formatting
+
+The collector applies special formatting to certain data types:
+
+- **Binary data**: Exported as objects containing:
+  - `hex`: Hexadecimal representation
+  - `base64`: Base64-encoded string
+  - `length`: Size in bytes
+  - `value`: Byte data converted to a JSON string; not a lossless byte encoding
+
+  Use `hex` or `base64` for exact bytes. NULL BLOBs have null `value`, `hex`,
+  and `base64`, with `length=0`. Empty non-null bytes have empty strings and
+  `length=0`.
+  
+- **Timestamps** (e.g., `v_visit_time`): Exported as objects containing:
+  - `value`: Original Chrome epoch timestamp (microseconds since 1601-01-01)
+  - `formatted`: RFC3339Nano UTC timestamp
+  
+- **Transition** (`v_transition`): Exported as an object containing:
+  - `value`: Integer value
+  - `hex`: Hexadecimal representation (e.g., `0x10000001`)
+  - `core_type`: Decoded transition type (see [Transition types](#transition-types))
+  - `qualifiers`: Array of strings, or null when no recognised flags are set
+
+  The transition object is created only for integer source values. Other source
+  types are unchanged. Unknown core types use `unknown(N)`.
+
+**Joined visit rows collection conditions**
+
+One record contains a visit joined to its URL row and `data.chrome_profile`.
+There is no `record_kind` field, terminal status, or durable error record.
+Unreadable source files, failed copies, database open failures, and failed queries
+can skip profiles. Failed row scans skip rows. Debug logs contain available
+query and row diagnostics. Empty output does not prove an empty artifact.
+
+Discovery uses standard Chrome-family roots and requires `Preferences`. Unreadable
+roots and linked profile directories can be skipped; custom paths are outside
+this search. Database and sidecar copies are sequential, not an atomic snapshot.
+A sidecar copy failure can leave a readable main copy. Some sidecar checks have
+no log message. A return without an error does not prove full coverage.
+
+No current live-test field inventory is available. This reference uses source
+and tests. No current live provenance record is available for this example.
+
+## Field reference
+
+### `module`
+
+**Source:** Module registration
+
+Module name
+
+### `category`
+
+**Source:** Module registration
+
+`browser`
+
+### `collection_id`
+
+**Source:** Kangal collection context
+
+Collection identifier; can be empty without that context
+
+### `hostname`
+
+**Source:** Host lookup
+
+Collected host name
+
+### `username`
+
+**Source:** Home directory
+
+User name associated with the source path; does not identify the actor
+
+The username is extracted from the home directory path containing the Chrome History file. For example, if the database is located at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/History`, the username is set to `john.doe`.
+
+### `collected`
+
+**Source:** Record builder clock
+
+Record creation time in RFC3339Nano UTC
+
+### `source_path`
+
+**Source:** Source path
+
+Source path for this record. The key is missing when the path is empty.
+
+### `tool`
+
+**Source:** Record builder
+
+`kangal`
+
+### `tool_version`
+
+**Source:** Build version
+
+Kangal version, or `dev`
+
+### `data`
+
+**Source:** Module
+
+Evidence and source context
+
+Below, key fields are documented as subsections. Note that **all columns** from both tables are dynamically collected, so additional fields may appear in the output depending on the Chrome schema version.
+
+SQLite columns can have values that differ from their declared type. Other source values can stay a string,
+number, null, or binary object. Columns missing from the source schema are not included.
+Other source columns keep their source names. These rules also apply to
+unknown source columns.
+
+Other `urls` and `visits` columns keep their names with `u_` and `v_`
+prefixes. Kangal includes them if they exist in the source schema. This includes legacy
+columns; it does not require current Chromium to define every old column.
+
+### `data.chrome_profile`
+
+**Source:** Derived — Preferences JSON file
+
+The collector creates this object; it is not a copy of a source object.
+
+The collector does not add empty optional strings. Unreadable or invalid `Preferences` leaves
+only `directory` and `browser`. Saved account metadata does not identify the
+person who caused an event.
+
+### `data.chrome_profile.directory`
+
+**Source:** Profile directory name
+
+Source profile directory
+
+### `data.chrome_profile.browser`
+
+**Source:** Matched browser root
+
+Chrome-family browser name
+
+### `data.chrome_profile.name`
+
+**Source:** `Preferences.profile.name`; fallback `account_info[0].full_name`
+
+Nonempty profile display name; can exist without an account
+
+### `data.chrome_profile.email`
+
+**Source:** `Preferences.account_info[0].email`
+
+Nonempty saved account email
+
+### `data.chrome_profile.gaia_id`
+
+**Source:** `Preferences.account_info[0].gaia`
+
+Nonempty saved Google account ID
+
+### `data.u_id`
+
+**Source:** History - `urls.id`
+
+Primary key for the URL entry. Used as foreign key by `visits.url` to join visits to URLs.[^3]
+
+### `data.u_url`
+
+**Source:** History - `urls.url`
+
+Full URL of the visited resource. Can be used to establish what URL/IP Address that was accessed.
+
+### `data.u_title`
+
+**Source:** History - `urls.title`
+
+Page title captured for this URL. May be updated on subsequent visits.[^3]
+
+### `data.u_visit_count`
+
+**Source:** History - `urls.visit_count`
+
+Stored visit count used for autocomplete ranking. It can differ from the
+number of visit rows because Chrome excludes some transitions from this count.[^3]
+
+### `data.u_typed_count`
+
+**Source:** History - `urls.typed_count`
+
+Stored typed count for this URL. This counter alone does not show the
+person or exact input action. Compare the visit transitions.[^1]
+
+### `data.u_last_visit_time`
+
+**Source:** History - `urls.last_visit_time`
+
+Chrome epoch timestamp (microseconds since 1601-01-01) of the most recent visit to this URL. Exported as an object containing:
+
+- `value`: Original Chrome epoch timestamp
+- `formatted`: RFC3339Nano UTC timestamp
+
+Set to `null` when the original value is 0.
+
+The timestamp object members exist only when the timestamp object exists.
+For `u_last_visit_time`, integer zero becomes null; non-integer values stay
+unchanged. The `v_visit_time` fallback differs as described above.
+
+### `data.u_hidden`
+
+**Source:** History - `urls.hidden`
+
+Stored flag for hiding this URL from autocomplete. It is not a person or
+intent indicator.[^3]
+
+### `data.v_id`
+
+**Source:** History - `visits.id`
+
+Primary key for a specific visit entry. Stable handle to correlate visit relationships such as `from_visit`.[^2]
+
+### `data.v_url`
+
+**Source:** History - `visits.url`
+
+Foreign key referencing `urls.id`. Links this visit to its canonical URL entry.[^2]
+
+### `data.v_visit_time`
+
+**Source:** History - `visits.visit_time`
+
+Chrome epoch timestamp (microseconds since 1601-01-01). Exported as an object containing:
+
+- `value`: Original Chrome epoch timestamp
+- `formatted`: RFC3339Nano UTC timestamp
+
+For a nonzero integer, the formatted timestamp also supplies `event_time`. Zero
+or any non-integer source value produces `data.v_visit_time=null` and
+`event_time=1601-01-01T00:00:00Z`. The parser overwrites a malformed raw value.
+The description stays `browser visit time`. This is a conversion fallback,
+not evidence of a visit in 1601.
+
+### `data.v_from_visit`
+
+**Source:** History - `visits.from_visit`
+
+Local referring or redirecting visit ID. Zero means no recorded local referring
+visit; it does not prove direct entry or typing. Inspect `v_external_referrer_url`
+for a referrer without a visit row. Originator IDs refer to another device and
+must not be joined directly to local visit IDs.[^2]
+
+### `data.v_transition`
+
+**Source:** History - `visits.transition`
+
+Bitfield encoding how the user navigated to this URL. Exported as an object containing:
+
+- `value`: Raw integer value
+- `hex`: Hexadecimal representation
+- `core_type`: Decoded transition type (link, typed, bookmark, etc.)
+- `qualifiers`: Array of applicable qualifier flags
+
+See [Transition types](#transition-types) and [Transition qualifiers](#transition-qualifiers) for complete decoding reference.
+
+### `data.v_segment_id`
+
+**Source:** History - `visits.segment_id`
+
+References the segments table for grouping related visits. Used internally by Chrome for visit clustering.
+
+### `data.v_visit_duration`
+
+**Source:** History - `visits.visit_duration`
+
+Recorded visit duration in microseconds. It includes active and inactive time
+during the visit. Duration alone does not show focus.[^2]
+
+### `data.v_incremented_omnibox_typed_score`
+
+**Source:** History - `visits.incremented_omnibox_typed_score`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Boolean indicating if this visit contributed to omnibox (address bar) typed score. Used for autocomplete ranking.[^2]
+
+### `data.v_opener_visit`
+
+**Source:** History - `visits.opener_visit`
+
+ID of the visit that opened this page (e.g., via window.open or target="_blank"). Different from `from_visit` which tracks navigation origin.[^2]
+
+### `data.v_originator_cache_guid`
+
+**Source:** History - `visits.originator_cache_guid`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Saved client ID for a visit from another device. It is not proof that sync
+is currently enabled or that the event occurred on this host.[^2]
+
+### `data.v_originator_visit_id`
+
+**Source:** History - `visits.originator_visit_id`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Visit ID on the originating device. Use it with `originator_cache_guid`, not
+as a local visit ID. Older sync clients can supply zero.[^2]
+
+### `data.v_originator_from_visit`
+
+**Source:** History - `visits.originator_from_visit`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Referring-visit ID on the originating device. It refers to originator visit
+IDs, not local visit IDs.[^2]
+
+### `data.v_originator_opener_visit`
+
+**Source:** History - `visits.originator_opener_visit`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Opener-visit ID on the originating device. It refers to originator visit IDs,
+not local visit IDs.[^2]
+
+### `data.v_is_known_to_sync`
+
+**Source:** History - `visits.is_known_to_sync`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Stored flag for a visit known to Chrome Sync. It can identify a remote visit
+received here or a local visit sent to sync.[^2]
+
+### `data.v_consider_for_ntp_most_visited`
+
+**Source:** History - `visits.consider_for_ntp_most_visited`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Stored flag for consideration in New Tab Page Most Visited tiles. Other
+requirements apply; this flag does not prove that a tile was shown.[^2]
+
+### `data.v_publicly_routable`
+
+**Source:** History - `visits.publicly_routable`
+
+<span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
+
+Legacy source field with an unresolved version-specific meaning. The field
+name alone does not prove network reachability. Further research is needed.
+
+### `event_time`
+
+**Source:** Derived — `visits.visit_time`
+
+Time from a nonzero integer `visits.visit_time`. Otherwise it is the 1601
+conversion fallback described under `data.v_visit_time`. It is not collection
+time and does not show a visit in 1601.
+
+### `event_time_desc`
+
+**Source:** Derived
+
+Label describing `event_time` (always set to "browser visit time" for Chrome history records).
+
+### `data.v_app_id`
+
+**Source:** `History.visits.app_id`
+
+Saved app package name for an Android Custom Tab, when known; does not show a local macOS app launch[^2]
+
+### `data.v_external_referrer_url`
+
+**Source:** `History.visits.external_referrer_url`
+
+Referrer URL without a corresponding visit row; use when a local referring visit is absent[^2]
+
+### `data.v_visited_link_id`
+
+**Source:** `History.visits.visited_link_id`
+
+Link to VisitedLinkDatabase; several visits can share this ID[^2]
+
+### `data.v_visit_time.value`
+
+**Source:** Corresponding source timestamp
+
+Nonzero Chrome-epoch microseconds
+
+### `data.u_last_visit_time.value`
+
+**Source:** Corresponding source timestamp
+
+Nonzero Chrome-epoch microseconds
+
+### `data.v_visit_time.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC
+
+### `data.u_last_visit_time.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC
+
+### `data.v_transition.value`
+
+**Source:** `visits.transition`
+
+Stored transition bitfield
+
+### `data.v_transition.hex`
+
+**Source:** Low 32 bits of transition
+
+Eight uppercase hexadecimal digits with `0x` prefix
+
+### `data.v_transition.core_type`
+
+
+**Source:** Low eight bits
+
+Decoded label for the low eight bits, or `unknown(N)` for an unknown core type.
+
+<span id="transition-types"></span>
+
+**Transition types**
+
+Chrome encodes how a user navigated to a URL in the lower 8 bits of the `transition` field. The collector decodes these into strings.[^1]
+
+| Value | Core Type | Description |
+|-------|-----------|-------------|
+| 0 | `link` | User clicked a link |
+| 1 | `typed` | Typed URL or another explicit navigation action; not proof of literal typing[^1] |
+| 2 | `auto_bookmark` | User navigated via a bookmark or similar UI element |
+| 3 | `auto_subframe` | Subframe navigation not requested by user (e.g., ad frames) |
+| 4 | `manual_subframe` | User explicitly requested subframe navigation |
+| 5 | `generated` | URL was generated (e.g., from typing a search query) |
+| 6 | `auto_toplevel` | Page was auto-loaded (e.g., homepage on startup) |
+| 7 | `form_submit` | User submitted a form |
+| 8 | `reload` | Reload, session restore, or undo tab close; not proof of a manual reload[^1] |
+| 9 | `keyword` | URL generated from a keyword search |
+| 10 | `keyword_generated` | URL generated from a keyword search with replacement |
+
+### `data.v_transition.qualifiers`
+
+
+**Source:** Recognised high bits
+
+Decoded high-bit flags; null when no recognised flags exist.
+
+<span id="transition-qualifiers"></span>
+
+**Transition qualifiers**
+
+Higher bits of the `transition` field encode additional navigation context as flags:
+
+| Flag | Hex Value | Qualifier | Description |
+|------|-----------|-----------|-------------|
+| Blocked | `0x00800000` | `blocked` | Navigation was blocked |
+| Forward/Back | `0x01000000` | `forward_back` | User used forward/back buttons |
+| From Address Bar | `0x02000000` | `from_address_bar` | User started navigation from address bar |
+| Home Page | `0x04000000` | `home_page` | Navigation to homepage |
+| From API | `0x08000000` | `from_api` | Navigation initiated via API |
+| Chain Start | `0x10000000` | `chain_start` | First navigation in a redirect chain |
+| Chain End | `0x20000000` | `chain_end` | Last navigation in a redirect chain |
+| Client Redirect | `0x40000000` | `client_redirect` | Client-side redirect (JavaScript, meta refresh) |
+| Server Redirect | `0x80000000` | `server_redirect` | Server-side redirect (HTTP 3xx) |
+
+### `data.<BLOB column>.value`
+
+**Source:** Source BLOB bytes
+
+JSON string conversion; not a lossless byte encoding
+
+### `data.<BLOB column>.hex`
+
+**Source:** Source BLOB bytes
+
+Exact uppercase hexadecimal bytes
+
+### `data.<BLOB column>.base64`
+
+**Source:** Source BLOB bytes
+
+Exact base64 bytes
+
+### `data.<BLOB column>.length`
+
+**Source:** Source byte count
+
+Zero for both NULL and empty bytes
+
+## Example output
+
+This illustrative example uses anonymised account and collection values.
+No current live provenance record is available for this example. These values do not
+describe a real user or device. Public extension and protocol identifiers are kept
+where they explain the format.
+
+```json
+{
+  "module": "chrome_history",
+  "collection_id": "00000000-0000-4000-8000-000000000302",
+  "category": "browser",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-01-07T19:06:51.630517Z",
+  "event_time": "2025-09-25T13:45:51.295622Z",
+  "event_time_desc": "browser visit time",
+  "source_path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 4/History",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "chrome_profile": {
+      "browser": "Chrome",
+      "directory": "Profile 4",
+      "email": "john.doe@example.org",
+      "gaia_id": "100000000000000000001",
+      "name": "Example"
+    },
+    "u_hidden": 1,
+    "u_id": 1,
+    "u_last_visit_time": {
+      "formatted": "2025-09-25T13:45:51.295622Z",
+      "value": 13403281551295622
+    },
+    "u_title": "Example page",
+    "u_typed_count": 1,
+    "u_url": "https://example.org/history-example",
+    "u_visit_count": 1,
+    "v_app_id": "",
+    "v_consider_for_ntp_most_visited": 1,
+    "v_external_referrer_url": "",
+    "v_from_visit": 0,
+    "v_id": 1,
+    "v_incremented_omnibox_typed_score": 1,
+    "v_is_known_to_sync": 0,
+    "v_opener_visit": 0,
+    "v_originator_cache_guid": "",
+    "v_originator_from_visit": 0,
+    "v_originator_opener_visit": 0,
+    "v_originator_visit_id": 0,
+    "v_segment_id": 1,
+    "v_transition": {
+      "core_type": "typed",
+      "hex": "0x12000001",
+      "qualifiers": ["from_address_bar", "chain_start"],
+      "value": 301989889
+    },
+    "v_url": 1,
+    "v_visit_duration": 0,
+    "v_visit_time": {
+      "formatted": "2025-09-25T13:45:51.295622Z",
+      "value": 13403281551295622
+    },
+    "v_visited_link_id": 0
+  }
+}
+```
+
+## References
+
+[^1]: [Chromium page transition types](https://chromium.googlesource.com/chromium/src/+/main/ui/base/page_transition_types.h) — core types and qualifier flags.
+[^2]: [Chromium VisitRow](https://chromium.googlesource.com/chromium/src/+/main/components/history/core/browser/history_types.h) — visit duration, local relationships, originator IDs, external referrers, and app/link fields. [Visit database](https://chromium.googlesource.com/chromium/src/+/main/components/history/core/browser/visit_database.cc) maps these fields to source columns.
+
+[^3]: [Chromium URLRow](https://chromium.googlesource.com/chromium/src/+/main/components/history/core/browser/url_row.h) — saved URL metadata, autocomplete counters, and hidden flag. [URL database](https://chromium.googlesource.com/chromium/src/+/main/components/history/core/browser/url_database.cc) maps these values to source columns.

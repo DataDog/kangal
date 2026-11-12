@@ -1,0 +1,89 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDirectoryReportRawSnapshotAndErrors(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "failure"}[fail], func(t *testing.T) {
+			raw := "Modules:\nUnknown Column\nexample /arbitrary/path\n\xff"
+			sentinel := errors.New("fixture command failure")
+			data := collectDirectoryReport(t.Context(), func(ctx context.Context, stdout, stderr io.Writer) error {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > 5*time.Second {
+					t.Fatal("missing bounded command deadline")
+				}
+				if _, err := io.WriteString(stdout, raw); err != nil {
+					return err
+				}
+				if fail {
+					if _, err := io.WriteString(stderr, "fixture diagnostic"); err != nil {
+						return err
+					}
+					return sentinel
+				}
+				return nil
+			})
+			out := data["stdout"].(map[string]any)
+			bytes, err := base64.StdEncoding.DecodeString(out["base64"].(string))
+			if err != nil || string(bytes) != raw || out["stream_sha1"] != sha1Sum([]byte(raw)) || out["stream_length"] != int64(len(raw)) || out["truncated"] != false || out["capture_completed"] != true {
+				t.Fatalf("raw evidence=%v", out)
+			}
+			if data["partial"] != fail || data["command_metadata"] == nil || data["finished_at"] == nil {
+				t.Fatalf("report=%v", data)
+			}
+			if fail && (data["exit_code"] != -1 || len(data["errors"].([]string)) == 0) {
+				t.Fatal("failed command hidden")
+			}
+			if !fail && data["exit_code"] != 0 {
+				t.Fatal("wrong successful exit")
+			}
+		})
+	}
+}
+func TestDirectoryReportCombinedBoundAndWholeHashes(t *testing.T) {
+	first := strings.Repeat("a", directoryReportLimit-4)
+	last := strings.Repeat("z", 1024)
+	data := collectDirectoryReport(t.Context(), func(_ context.Context, stdout, stderr io.Writer) error {
+		if _, err := io.WriteString(stdout, first); err != nil {
+			return err
+		}
+		_, err := io.WriteString(stderr, last)
+		return err
+	})
+	out, diagnostic := data["stdout"].(map[string]any), data["stderr"].(map[string]any)
+	if out["retained_length"].(int)+diagnostic["retained_length"].(int) != directoryReportLimit || diagnostic["retained_length"] != 4 || diagnostic["stream_length"] != int64(1024) || diagnostic["stream_sha1"] != sha1Sum([]byte(last)) || diagnostic["truncated"] != true || data["partial"] != true {
+		t.Fatal("combined prefix/hash limit failed")
+	}
+}
+func TestDirectoryReportCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	called := false
+	data := collectDirectoryReport(ctx, func(context.Context, io.Writer, io.Writer) error { called = true; return nil })
+	if called || data["partial"] != true || data["stdout"] != nil {
+		t.Fatal("pre-cancelled command ran")
+	}
+	ctx, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	data = collectDirectoryReport(ctx, func(_ context.Context, stdout, _ io.Writer) error {
+		_, err := io.WriteString(stdout, "partial snapshot")
+		cancel()
+		return err
+	})
+	if data["partial"] != true || data["stdout"].(map[string]any)["capture_completed"] != false || len(data["errors"].([]string)) == 0 {
+		t.Fatal("interrupted stream appears complete")
+	}
+}

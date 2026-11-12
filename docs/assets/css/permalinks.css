@@ -1,0 +1,71 @@
+/*
+ * Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+ * This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+ */
+
+article :is(h1, h2, h3, h4, h5, h6),
+article :not(pre) > code {
+  overflow-wrap: anywhere;
+}
+
+/* Style for heading permalinks */
+h1 a[href^="#"],
+h2 a[href^="#"],
+h3 a[href^="#"],
+h4 a[href^="#"],
+h5 a[href^="#"],
+h6 a[href^="#"] {
+  text-decoration: none;
+  margin-left: 0.35rem;
+  opacity: 0.5;
+}
+
+h1:hover a[href^="#"],
+h2:hover a[href^="#"],
+h3:hover a[href^="#"],
+h4:hover a[href^="#"],
+h5:hover a[href^="#"],
+h6:hover a[href^="#"] {
+  opacity: 1;
+}
+
+/* Copied tooltip */
+h1 a[href^="#"][data-copied]::after,
+h2 a[href^="#"][data-copied]::after,
+h3 a[href^="#"][data-copied]::after,
+h4 a[href^="#"][data-copied]::after,
+h5 a[href^="#"][data-copied]::after,
+h6 a[href^="#"][data-copied]::after {
+  content: 'Copied';
+  font-size: 0.75rem;
+  color: #16a34a; /* green */
+  margin-left: 0.4rem;
+}
+
+
+/* Chip badges */
+.chip {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1;
+  border-radius: 9999px;
+  background-color: #e5e7eb; /* gray-200 */
+  color: #111827; /* gray-900 */
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.chip--yes {
+  background-color: #dcfce7; /* green-100 */
+  color: #166534; /* green-800 */
+  border-color: rgba(22, 101, 52, 0.2);
+}
+
+.chip--no {
+  background-color: #fee2e2; /* red-100 */
+  color: #991b1b; /* red-800 */
+  border-color: rgba(153, 27, 27, 0.2);
+}
+

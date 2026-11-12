@@ -1,0 +1,77 @@
+<svg width="820" height="920" viewBox="0 0 820 920" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+  <title id="title">Kangal module scheduling during execution</title>
+  <desc id="description">A top-down scheduling view shows the scheduler continuing while selected source preparation runs outside the module limit, pending work without goroutines or permits, independent and atomic-cohort admission, the Stream-call boundary, and permit release after source detachment and result publication.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="purpleArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <rect width="820" height="920" rx="12" fill="#f8fafc"/>
+  <text x="410" y="34" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">Execution view: schedule modules with one visible limit</text>
+  <text x="410" y="58" text-anchor="middle" font-size="13" fill="#475569">Scheduler active now · source paths activate as modules migrate · output drains concurrently</text>
+  <line x1="40" y1="74" x2="780" y2="74" stroke="#e2e8f0"/>
+
+  <text x="70" y="99" font-size="12" font-weight="700" fill="#6d28d9" letter-spacing="1.1">SCHEDULER AND SELECTED SOURCE PREPARE START TOGETHER</text>
+  <rect x="90" y="114" width="640" height="118" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+  <rect x="112" y="139" width="176" height="48" rx="6" fill="#ffffff" stroke="#a78bfa"/>
+  <text x="200" y="159" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Scheduler event loop</text>
+  <text x="200" y="178" text-anchor="middle" font-size="12" fill="#5b21b6">starts immediately</text>
+  <rect x="322" y="139" width="176" height="48" rx="6" fill="#ffffff" stroke="#a78bfa"/>
+  <text x="410" y="159" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Filesystem Prepare</text>
+  <text x="410" y="178" text-anchor="middle" font-size="12" fill="#5b21b6">only when selected</text>
+  <rect x="532" y="139" width="176" height="48" rx="6" fill="#ffffff" stroke="#a78bfa"/>
+  <text x="620" y="159" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Unified Log Prepare</text>
+  <text x="620" y="178" text-anchor="middle" font-size="12" fill="#5b21b6">only when selected</text>
+  <text x="410" y="211" text-anchor="middle" font-size="13" fill="#5b21b6">Prepare calls run concurrently; scheduler keeps admitting unrelated modules</text>
+
+  <line x1="410" y1="232" x2="410" y2="261" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <text x="425" y="251" font-size="12" fill="#475569">terminal readiness updates</text>
+
+  <rect x="90" y="263" width="640" height="90" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.6"/>
+  <text x="410" y="289" text-anchor="middle" font-size="15" font-weight="700" fill="#334155">Scheduler continuously admits eligible work</text>
+  <text x="410" y="316" text-anchor="middle" font-size="13" fill="#475569">Independent modules do not wait for source preparation.</text>
+  <text x="410" y="338" text-anchor="middle" font-size="13" font-weight="600" fill="#475569">A source cohort waits with no goroutine or permit until its Prepare result is final.</text>
+
+  <line x1="410" y1="353" x2="410" y2="382" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+
+  <text x="70" y="404" font-size="12" font-weight="700" fill="#334155" letter-spacing="1.1">ADMISSION PATHS</text>
+  <rect x="70" y="419" width="315" height="190" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text x="227" y="448" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">Ready independent module</text>
+  <rect x="105" y="471" width="245" height="48" rx="6" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="227" y="501" text-anchor="middle" font-size="13" fill="#1e40af">Reserve one ordinary permit</text>
+  <line x1="227" y1="519" x2="227" y2="541" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="105" y="543" width="245" height="44" rx="6" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="227" y="570" text-anchor="middle" font-size="13" font-weight="600" fill="#1e40af">Launch its Stream goroutine</text>
+
+  <rect x="435" y="419" width="315" height="190" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+  <text x="592" y="448" text-anchor="middle" font-size="15" font-weight="700" fill="#4c1d95">Ready live-source cohort</text>
+  <rect x="470" y="469" width="245" height="52" rx="6" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="592" y="490" text-anchor="middle" font-size="13" fill="#5b21b6">Wait until every member fits;</text>
+  <text x="592" y="509" text-anchor="middle" font-size="13" fill="#5b21b6">then reserve all permits atomically</text>
+  <line x1="592" y1="521" x2="592" y2="541" stroke="#7c3aed" stroke-width="1.5" marker-end="url(#purpleArrow)"/>
+  <rect x="470" y="543" width="245" height="44" rx="6" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="592" y="562" text-anchor="middle" font-size="12" font-weight="600" fill="#4c1d95">Launch every consumer; scheduler waits</text>
+  <text x="592" y="578" text-anchor="middle" font-size="12" font-weight="600" fill="#4c1d95">until all reach the Stream-call boundary</text>
+
+  <line x1="227" y1="609" x2="227" y2="641" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="592" y1="609" x2="592" y2="641" stroke="#7c3aed" stroke-width="1.6"/>
+  <line x1="227" y1="641" x2="592" y2="641" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="410" y1="641" x2="410" y2="665" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+
+  <rect x="90" y="667" width="640" height="82" rx="9" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.7"/>
+  <text x="410" y="695" text-anchor="middle" font-size="15" font-weight="700" fill="#14532d">Each admitted module holds one ordinary permit</text>
+  <text x="410" y="721" text-anchor="middle" font-size="13" fill="#166534">After one cohort reaches the Stream-call boundary, start its healthy source once.</text>
+  <text x="410" y="741" text-anchor="middle" font-size="12" fill="#166534">Source workers are explicit shared resources outside the numeric module limit.</text>
+
+  <line x1="410" y1="749" x2="410" y2="778" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+
+  <rect x="90" y="780" width="640" height="105" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.6"/>
+  <text x="410" y="808" text-anchor="middle" font-size="15" font-weight="700" fill="#334155">Completion makes the slot reusable</text>
+  <text x="410" y="835" text-anchor="middle" font-size="13" fill="#475569">Stream returns → detach or release source queues → publish module result</text>
+  <text x="410" y="858" text-anchor="middle" font-size="13" fill="#475569">The scheduler receives the result, frees that module permit, and admits more work.</text>
+  <text x="410" y="877" text-anchor="middle" font-size="12" font-weight="600" fill="#475569">A cohort that cannot fit never consumes partial capacity.</text>
+</svg>

@@ -1,0 +1,290 @@
+---
+alpha: true
+---
+# VS Code extensions
+
+**Category**: Apps<br>
+**Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
+**Default paths**: `~/.vscode/extensions` (and user-specific equivalents)<br>
+**Source code**: `internal/modules/apps/ide/vscode.go`<br>
+**Last updated**: 2026-10-22
+
+## Description
+
+### Evidence context
+
+VS Code extension manifests contain extension identity and function information.[^manifest] They do not prove that an extension ran.
+
+### What Kangal collects
+
+Kangal reads manifests, matching index entries and directory metadata from fixed VS Code extension roots. Each record contains fields for one extension directory.
+
+## Record kinds
+
+The module emits one extension record for each manifest that it can read and decode.
+It does not emit status, error, partial, or chunk records.
+Unreadable directories and unreadable or invalid manifests produce debug logs but no records.
+If the index cannot be read or decoded, extension records have no index enrichment.
+An empty result does not prove that no extensions exist.
+The module can read extension directories and manifests through symbolic links.
+
+## Data formatting
+
+The module copies all manifest keys into `data`, then adds the fields described below.
+Other source keys keep their names and decoded JSON values.
+Collector assignments replace source values with the same names.
+Index matching is case-sensitive and uses `identifier.id` with the computed extension identifier.
+
+A matching index entry replaces both `vscode_metadata` and `__metadata` with the same full object.
+It replaces `version_index` only when the index version is a string.
+It replaces `vscode_installed_timestamp` only when the parsed installed time is nonzero.
+Without these assignments, same-name manifest values can stay with any JSON type.
+The types below distinguish these source values from collector values.
+
+The module interprets numeric `metadata.installedTimestamp` values as Unix milliseconds.
+It formats derived times as UTC RFC3339Nano strings.
+Unavailable directory times use the zero time, `0001-01-01T00:00:00Z`.
+
+## Field reference
+
+### `username`
+
+**Source:** Derived — filesystem ownership
+
+The directory owner name. The value is an empty string if file metadata or account-name lookup fails.
+
+### `event_time`
+
+**Source:** Derived — `extensions.json.metadata.installedTimestamp`, `data.dir_created` or `data.dir_modified`
+
+Canonical event timestamp. Precedence:
+
+1. Installed timestamp from `extensions.json.metadata.installedTimestamp` when present
+2. Directory creation time
+3. Directory modification time
+
+Emitted in UTC RFC3339/RFC3339Nano.
+
+These directory times do not prove an installation event. Copying, moving or replacing a directory can change them.
+
+### `event_time_desc`
+
+**Source:** Derived
+
+Describes which timestamp was used for `event_time`. One of:
+
+- "vscode installed timestamp"
+- "directory creation time"
+- "directory modification time"
+
+### `data.path_installed`
+
+**Source:** Derived — filesystem path
+
+Absolute path to the extension directory on disk.
+
+### `data.dir_created`
+
+**Source:** Derived — directory creation time (birth time)
+
+Directory creation timestamp retrieved from the filesystem (birth time) when available. Emitted as UTC RFC3339Nano. May be zero/unavailable on some systems.
+
+### `data.dir_modified`
+
+**Source:** Derived — directory modification time
+
+Directory modification timestamp from filesystem metadata. Emitted as UTC RFC3339Nano.
+
+### `data.extension_id`
+
+**Source:** Derived — computed
+
+The VS Code extension identifier. Computed as `publisher.name` from `package.json` when available; otherwise inferred from the directory name prefix before the trailing `-<version>` if it contains a dot.
+
+### `data.version_pkg`
+
+**Source:** package.json - `version`
+
+The extension version declared in `package.json`.
+
+### `data.version_index`
+
+**Source:** extensions.json - `version`
+
+A string from the matching index entry when its `version` is a string. Otherwise Kangal can keep a same-name manifest value.
+
+### `data.vscode_installed_timestamp`
+
+**Source:** extensions.json - `metadata.installedTimestamp`
+
+A UTC RFC3339Nano string from the matching index timestamp when parsing gives a nonzero time. Otherwise Kangal can keep a same-name manifest value.
+
+### `data.__metadata`
+
+**Source:** extensions.json - full entry
+
+With a matching index entry, this is an object identical to `vscode_metadata`. It keeps all source keys, including `identifier`, `relativeLocation`, and `metadata` (e.g., `source`, `publisherDisplayName`, `installedTimestamp`).
+
+### `data.vscode_metadata`
+
+**Source:** extensions.json - full entry
+
+The full matching index object. Kangal keeps other source keys unchanged. Known keys include `identifier`, `relativeLocation`, and `metadata` (e.g., `source`, `publisherDisplayName`).
+
+### `data.publisher`
+
+**Source:** package.json - `publisher`
+
+Publisher name from the extension manifest.
+
+### `data.name`
+
+**Source:** package.json - `name`
+
+Extension name from the manifest.
+
+### `data.displayName`
+
+**Source:** package.json - `displayName`
+
+Human-readable display name from the manifest, when provided.
+
+### `data.description`
+
+**Source:** package.json - `description`
+
+Extension description from the manifest.
+
+### `data.activationEvents`
+
+**Source:** package.json - `activationEvents`
+
+Array of activation events that trigger the extension, as declared in the manifest.
+
+### `data.contributes`
+
+**Source:** package.json - `contributes`
+
+Contributions the extension makes to VS Code (views, commands, languages, etc.) as declared in the manifest.
+
+## Example output
+
+This illustrative record corrects the earlier example structure. Its live provenance is unverified.
+
+```json
+{
+  "module": "vscode_extensions",
+  "category": "apps",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2025-11-13T14:39:43.735669Z",
+  "event_time": "2024-11-28T11:01:07.161Z",
+  "event_time_desc": "vscode installed timestamp",
+  "source_path": "/Users/john.doe/.vscode/extensions/clemenspeters.format-json-1.0.3",
+  "data": {
+    "__metadata": {
+      "identifier": {
+        "id": "ClemensPeters.format-json"
+      },
+      "version": "1.0.3",
+      "metadata": {
+        "hasPreReleaseVersion": false,
+        "id": "4c6c3577-adb4-4059-8588-3a1be7883e98",
+        "installedTimestamp": 1732791667161,
+        "isApplicationScoped": false,
+        "isPreReleaseVersion": false,
+        "pinned": false,
+        "preRelease": false,
+        "publisherDisplayName": "Clemens Peters",
+        "publisherId": "8d7d8b28-8993-4047-8b3d-42ba5ead02bb",
+        "size": 2709248,
+        "source": "gallery",
+        "targetPlatform": "undefined"
+      }
+    },
+    "activationEvents": [
+      "onCommand:extension.formatJSON"
+    ],
+    "author": {
+      "name": "Clemens Peters"
+    },
+    "categories": [
+      "Formatters"
+    ],
+    "contributes": {
+      "commands": [
+        {
+          "command": "extension.formatJSON",
+          "title": "Format JSON"
+        }
+      ]
+    },
+    "description": "Convert file to file type json and format content.",
+    "devDependencies": {
+      "@types/mocha": "^2.2.32",
+      "@types/node": "^14.14.6",
+      "@types/vscode": "^1.44.0",
+      "mocha": "^2.3.3",
+      "typescript": "^4.0.5",
+      "vsce": "^2.15.0"
+    },
+    "dir_created": "2024-11-28T11:01:07.163831492Z",
+    "dir_modified": "2024-11-28T11:01:07.182730288Z",
+    "displayName": "JSON formatter",
+    "engines": {
+      "vscode": "^1.44.0"
+    },
+    "extension_id": "ClemensPeters.format-json",
+    "galleryBanner": {
+      "color": "#C80000",
+      "theme": "dark"
+    },
+    "homepage": "https://github.com/clemenspeters/vscode-extension-format-json/blob/master/README.md",
+    "icon": "images/icon.png",
+    "license": "ISC",
+    "main": "./out/extension",
+    "name": "format-json",
+    "path_installed": "/Users/john.doe/.vscode/extensions/clemenspeters.format-json-1.0.3",
+    "publisher": "ClemensPeters",
+    "repository": {
+      "type": "git",
+      "url": "https://github.com/clemenspeters/vscode-extension-format-json.git"
+    },
+    "scripts": {
+      "compile": "tsc -watch -p ./",
+      "vscode:prepublish": "tsc -p ./"
+    },
+    "version": "1.0.3",
+    "version_pkg": "1.0.3",
+    "vscode_installed_timestamp": "2024-11-28T11:01:07.161Z",
+    "vscode_metadata": {
+      "identifier": {
+        "id": "ClemensPeters.format-json"
+      },
+      "version": "1.0.3",
+      "metadata": {
+        "hasPreReleaseVersion": false,
+        "id": "4c6c3577-adb4-4059-8588-3a1be7883e98",
+        "installedTimestamp": 1732791667161,
+        "isApplicationScoped": false,
+        "isPreReleaseVersion": false,
+        "pinned": false,
+        "preRelease": false,
+        "publisherDisplayName": "Clemens Peters",
+        "publisherId": "8d7d8b28-8993-4047-8b3d-42ba5ead02bb",
+        "size": 2709248,
+        "source": "gallery",
+        "targetPlatform": "undefined"
+      }
+    },
+    "version_index": "1.0.3"
+  },
+  "tool": "kangal",
+  "tool_version": "0.1.0",
+  "collection_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+## References
+
+[^manifest]: [Visual Studio Code, Extension Manifest](https://code.visualstudio.com/api/references/extension-manifest) — manifest fields and declared extension functions.

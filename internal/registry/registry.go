@@ -1,0 +1,311 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+package registry
+
+import (
+	"context"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+
+	"kangal/internal/collection"
+	"kangal/internal/types"
+
+	"github.com/rs/zerolog/log"
+)
+
+// Module describes a collection module.
+type Module interface {
+	Name() string
+	Description() string
+	Category() string
+	Plan() collection.ModulePlan
+	// Stream calls fn for each record. If fn returns an error, streaming stops.
+	Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error
+}
+
+// GroupDiagnostics describes problems found while expanding a group.
+type GroupDiagnostics struct {
+	UnknownModules []UnknownGroupModule
+	Cycles         []GroupCycle
+}
+
+// UnknownGroupModule is a module name referenced by a group but not registered.
+type UnknownGroupModule struct {
+	Group  string
+	Module string
+}
+
+// GroupCycle is a cyclic group expansion path.
+type GroupCycle struct {
+	Group string
+	Path  []string
+}
+
+var (
+	regMu   sync.RWMutex
+	modules = make(map[string]Module)
+	groups  = make(map[string][]string)
+)
+
+func init() {
+	// Static groups are defined here
+	// Note: Groups can reference other groups for composition
+	groups["triage"] = []string{
+		"forensic/persistence",
+		"chrome_cookies",
+		"chrome_downloads",
+		"chrome_history",
+		"keychain_items",
+		"safari_downloads",
+		"safari_history",
+		"shell_history",
+		"utmpx",
+	}
+
+	// Cross-cutting attached-device / peripheral investigation for the
+	// KVM-over-IP / device-colocation hunt. Modules land across stacking PRs
+	// (connected_devices → wireless → network); each PR adds its module here.
+	groups["forensic/peripherals"] = []string{
+		"connected_devices",
+	}
+
+	// Cross-cutting persistence investigations (modules remain in their source category).
+	groups["forensic/persistence"] = []string{
+		"at_jobs",
+		"authorization_plugins",
+		"btm_login_items",
+		"chrome_extensions",
+		"chrome_notifications",
+		"configuration_profiles",
+		"cron_jobs",
+		"cursor_extensions",
+		"dyld_environment",
+		"emond",
+		"git_hooks",
+		"ide_automation",
+		"kernel_extensions",
+		"launch_items",
+		"login_hooks",
+		"preference_panes",
+		"quicklook_plugins",
+		"directory_service_plugins",
+		"safari_extensions",
+		"safari_notifications",
+		"shell_startup_files",
+		"spotlight_importers",
+		"system_extensions",
+		"tal_apps_relaunch",
+		"vscode_extensions",
+	}
+
+	// Dynamic groups based on folder structure are built automatically
+	// when modules are registered (see Register function)
+}
+
+// Register adds a module to the registry. Should be called from init() in module packages.
+// Automatically builds groups based on the module's package path.
+func Register(m Module) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	name := m.Name()
+	_, alreadyRegistered := modules[name]
+	modules[name] = m
+	if !alreadyRegistered {
+		groups["all"] = append(groups["all"], name)
+	}
+
+	// Extract package path from module type to build groups dynamically
+	modulePath := getModulePackagePath(m)
+	if modulePath != "" {
+		// Parse path like "kangal/internal/modules/browser/safari" -> "browser/safari"
+		if idx := strings.Index(modulePath, "/internal/modules/"); idx != -1 {
+			groupPath := modulePath[idx+len("/internal/modules/"):]
+			// Build nested groups: "browser/safari" and "browser"
+			parts := strings.Split(groupPath, "/")
+
+			// Add to each level of the hierarchy
+			for i := 1; i <= len(parts); i++ {
+				groupName := strings.Join(parts[:i], "/")
+				if !containsString(groups[groupName], name) {
+					groups[groupName] = append(groups[groupName], name)
+				}
+			}
+		}
+	}
+}
+
+// getModulePackagePath extracts the package path from a module using reflection.
+func getModulePackagePath(m Module) string {
+	t := reflect.TypeOf(m)
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	pkgPath := t.PkgPath()
+	return pkgPath
+}
+
+// containsString checks if a slice contains a string.
+func containsString(slice []string, s string) bool {
+	for _, item := range slice {
+		if item == s {
+			return true
+		}
+	}
+	return false
+}
+
+// Get returns a module by name.
+func Get(name string) (Module, bool) {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	m, ok := modules[name]
+	return m, ok
+}
+
+// GetGroup returns module names for a group, or nil if group doesn't exist.
+func GetGroup(name string) ([]string, bool) {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	g, ok := groups[name]
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), g...), true
+}
+
+// GroupMembers returns a group's resolved member names sorted alphabetically.
+func GroupMembers(name string) ([]string, bool) {
+	out, _, ok := GroupMembersWithDiagnostics(name)
+	return out, ok
+}
+
+// GroupMembersWithDiagnostics returns resolved group member names plus expansion diagnostics.
+func GroupMembersWithDiagnostics(name string) ([]string, GroupDiagnostics, bool) {
+	regMu.RLock()
+	if _, ok := groups[name]; !ok {
+		regMu.RUnlock()
+		return nil, GroupDiagnostics{}, false
+	}
+	out, diagnostics := resolveModulesLocked([]string{name})
+	regMu.RUnlock()
+	sort.Strings(out)
+	return out, diagnostics, true
+}
+
+// ResolveModules takes a list of names (which can be individual modules or groups)
+// and returns the resolved list of module names with recursive group expansion.
+func ResolveModules(names []string) []string {
+	regMu.RLock()
+	out, diagnostics := resolveModulesLocked(names)
+	regMu.RUnlock()
+	logGroupDiagnostics(diagnostics)
+	return out
+}
+
+func resolveModulesLocked(names []string) ([]string, GroupDiagnostics) {
+	resolved := make([]string, 0)
+	diagnostics := GroupDiagnostics{}
+	seenModules := make(map[string]struct{})
+	seenUnknowns := make(map[UnknownGroupModule]struct{})
+	seenCycles := make(map[string]struct{})
+	visitingGroups := make(map[string]int)
+
+	// Recursive helper function to expand groups
+	var expandName func(name string, depth int, stack []string)
+	expandName = func(name string, depth int, stack []string) {
+		// Prevent infinite recursion
+		if depth > 10 {
+			log.Warn().Str("name", name).Int("depth", depth).Msg("max recursion depth reached during group expansion")
+			return
+		}
+
+		// Check if it's a group first
+		if groupModules, ok := groups[name]; ok {
+			if cycleStart, ok := visitingGroups[name]; ok {
+				cyclePath := append([]string{}, stack[cycleStart:]...)
+				cyclePath = append(cyclePath, name)
+				cycleKey := strings.Join(cyclePath, "\x00")
+				if _, ok := seenCycles[cycleKey]; !ok {
+					diagnostics.Cycles = append(diagnostics.Cycles, GroupCycle{
+						Group: name,
+						Path:  cyclePath,
+					})
+					seenCycles[cycleKey] = struct{}{}
+				}
+				return
+			}
+
+			visitingGroups[name] = len(stack)
+			stack = append(stack, name)
+			for _, modName := range groupModules {
+				// Recursively expand in case the group contains other groups
+				expandName(modName, depth+1, stack)
+			}
+			delete(visitingGroups, name)
+			return
+		}
+
+		if _, ok := modules[name]; !ok && len(stack) > 0 {
+			unknown := UnknownGroupModule{Group: stack[len(stack)-1], Module: name}
+			if _, ok := seenUnknowns[unknown]; !ok {
+				diagnostics.UnknownModules = append(diagnostics.UnknownModules, unknown)
+				seenUnknowns[unknown] = struct{}{}
+			}
+		}
+
+		// It's an individual module (or unknown, let caller handle).
+		if _, ok := seenModules[name]; !ok {
+			resolved = append(resolved, name)
+			seenModules[name] = struct{}{}
+		}
+	}
+
+	// Expand each name
+	for _, name := range names {
+		expandName(name, 0, nil)
+	}
+
+	return resolved, diagnostics
+}
+
+func logGroupDiagnostics(diagnostics GroupDiagnostics) {
+	for _, unknown := range diagnostics.UnknownModules {
+		log.Warn().
+			Str("group", unknown.Group).
+			Str("module", unknown.Module).
+			Msg("unknown module referenced by group")
+	}
+	for _, cycle := range diagnostics.Cycles {
+		log.Warn().
+			Str("group", cycle.Group).
+			Strs("expansion_path", cycle.Path).
+			Msg("cycle detected during group expansion")
+	}
+}
+
+// All returns all registered modules sorted by name.
+func All() []Module {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	out := make([]Module, 0, len(modules))
+	for _, m := range modules {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
+	return out
+}
+
+// AllGroups returns all registered group names sorted.
+func AllGroups() []string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	out := make([]string, 0, len(groups))
+	for name := range groups {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}

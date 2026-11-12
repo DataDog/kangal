@@ -1,0 +1,11 @@
+article table:not(.codehilitetable) {
+  width: 100%;
+  min-width: 40rem;
+  table-layout: fixed;
+}
+
+article table:not(.codehilitetable) > :is(thead, tbody, tfoot) > tr > :is(th, td) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}

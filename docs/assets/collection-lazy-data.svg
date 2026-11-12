@@ -1,0 +1,104 @@
+<svg width="920" height="900" viewBox="0 0 920 900" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+  <title id="title">Lazy enrichment data flow</title>
+  <desc id="description">Three separate flows show file enrichment from a safe file reference, bundle metadata from an Info.plist read, and bundle-level code-signing or notarization commands. Only compact completed file results and validated executable names or stable bundle errors are retained.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="blueArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="greenArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#16a34a"/>
+    </marker>
+  </defs>
+
+  <rect width="920" height="900" rx="12" fill="#f8fafc"/>
+  <text x="460" y="36" text-anchor="middle" font-size="21" font-weight="700" fill="#0f172a">Data flow: lazy artifact enrichment</text>
+  <text x="460" y="61" text-anchor="middle" font-size="13" fill="#475569">The Run carries typed handles and compact state. It carries no source bytes or records.</text>
+
+  <text x="45" y="104" font-size="12" font-weight="700" fill="#1e40af" letter-spacing="1.1">FILE ENRICHMENT</text>
+  <rect x="35" y="119" width="850" height="235" rx="10" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.6"/>
+
+  <rect x="60" y="153" width="155" height="70" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="137" y="179" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">Module</text>
+  <text x="137" y="201" text-anchor="middle" font-size="12" fill="#1e40af">absolute artifact path</text>
+
+  <line x1="215" y1="188" x2="253" y2="188" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <rect x="255" y="143" width="185" height="90" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="347" y="169" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">SHA1.Observe</text>
+  <text x="347" y="192" text-anchor="middle" font-size="12" fill="#1e40af">safe no-follow open</text>
+  <text x="347" y="214" text-anchor="middle" font-size="12" fill="#1e40af">returns FileReference</text>
+
+  <line x1="440" y1="188" x2="478" y2="188" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <rect x="480" y="133" width="205" height="110" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="582" y="159" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">Selected enrichment handle</text>
+  <text x="582" y="183" text-anchor="middle" font-size="12" fill="#1e40af">CodeSign.Inspect or</text>
+  <text x="582" y="205" text-anchor="middle" font-size="12" fill="#1e40af">Notarization.Assess</text>
+  <text x="582" y="227" text-anchor="middle" font-size="12" fill="#1e40af">identity check + compact cache</text>
+
+  <line x1="685" y1="188" x2="723" y2="188" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <rect x="725" y="153" width="135" height="70" rx="7" fill="#ecfdf5" stroke="#4ade80"/>
+  <text x="792" y="179" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">Compact result</text>
+  <text x="792" y="201" text-anchor="middle" font-size="12" fill="#166534">or visible error</text>
+
+  <path d="M792 223 L792 287 L137 287 L137 225" fill="none" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <text x="465" y="277" text-anchor="middle" font-size="12" font-weight="600" fill="#166534">synchronous return to the same module call</text>
+
+  <rect x="255" y="299" width="430" height="46" rx="6" fill="#dbeafe" stroke="#93c5fd"/>
+  <text x="470" y="318" text-anchor="middle" font-size="12" fill="#1e40af">SHA1.Digest is a separate request.</text>
+  <text x="470" y="336" text-anchor="middle" font-size="12" fill="#1e40af">Run it only when the record needs a SHA-1 value.</text>
+
+  <text x="45" y="398" font-size="12" font-weight="700" fill="#6d28d9" letter-spacing="1.1">BUNDLE METADATA</text>
+  <rect x="35" y="413" width="850" height="220" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+
+  <rect x="60" y="452" width="155" height="70" rx="7" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="137" y="478" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Module</text>
+  <text x="137" y="500" text-anchor="middle" font-size="12" fill="#5b21b6">canonical bundle path</text>
+
+  <line x1="215" y1="487" x2="253" y2="487" stroke="#7c3aed" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="255" y="437" width="250" height="100" rx="7" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="380" y="463" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Bundle.Metadata</text>
+  <text x="380" y="486" text-anchor="middle" font-size="12" fill="#5b21b6">safe Info.plist read</text>
+  <text x="380" y="508" text-anchor="middle" font-size="12" fill="#5b21b6">use only CFBundleExecutable</text>
+  <text x="380" y="530" text-anchor="middle" font-size="12" fill="#5b21b6">validate executable basename</text>
+
+  <line x1="505" y1="487" x2="543" y2="487" stroke="#7c3aed" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="545" y="437" width="315" height="100" rx="7" fill="#ffffff" stroke="#c4b5fd"/>
+  <text x="702" y="463" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">BundleMetadata result</text>
+  <text x="702" y="486" text-anchor="middle" font-size="12" fill="#5b21b6">safe executable FileReference</text>
+  <text x="702" y="508" text-anchor="middle" font-size="12" fill="#5b21b6">cache keeps only the name or a stable error</text>
+  <text x="702" y="530" text-anchor="middle" font-size="12" fill="#5b21b6">no plist bytes or full plist map retained</text>
+
+  <path d="M702 537 L702 580 L137 580 L137 524" fill="none" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <text x="420" y="570" text-anchor="middle" font-size="12" font-weight="600" fill="#166534">module can pass the returned executable reference to file enrichment</text>
+
+  <text x="45" y="675" font-size="12" font-weight="700" fill="#9a3412" letter-spacing="1.1">BUNDLE COMMAND ASSESSMENT</text>
+  <rect x="35" y="690" width="850" height="145" rx="10" fill="#fff7ed" stroke="#fb923c" stroke-width="1.6"/>
+
+  <rect x="60" y="716" width="155" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="137" y="742" text-anchor="middle" font-size="13" font-weight="700" fill="#7c2d12">Module</text>
+  <text x="137" y="764" text-anchor="middle" font-size="12" fill="#9a3412">canonical bundle path</text>
+
+  <line x1="215" y1="751" x2="253" y2="751" stroke="#ea580c" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="255" y="706" width="235" height="90" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="372" y="732" text-anchor="middle" font-size="13" font-weight="700" fill="#7c2d12">Typed bundle commands</text>
+  <text x="372" y="751" text-anchor="middle" font-size="12" fill="#9a3412">CodeSign.InspectBundle</text>
+  <text x="372" y="767" text-anchor="middle" font-size="12" fill="#9a3412">CodeSign.VerifyAppleBundle</text>
+  <text x="372" y="783" text-anchor="middle" font-size="12" fill="#9a3412">Notarization.AssessBundle</text>
+
+  <line x1="490" y1="751" x2="528" y2="751" stroke="#ea580c" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="530" y="716" width="140" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="600" y="742" text-anchor="middle" font-size="13" font-weight="700" fill="#7c2d12">Shared gate</text>
+  <text x="600" y="764" text-anchor="middle" font-size="12" fill="#9a3412">four command slots</text>
+
+  <line x1="670" y1="751" x2="708" y2="751" stroke="#ea580c" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="710" y="716" width="150" height="70" rx="7" fill="#ecfdf5" stroke="#4ade80"/>
+  <text x="785" y="742" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">Compact result</text>
+  <text x="785" y="764" text-anchor="middle" font-size="12" fill="#166534">or visible error</text>
+
+  <text x="460" y="818" text-anchor="middle" font-size="12" font-weight="600" fill="#9a3412">Each bundle command runs independently. No in-flight or completed result is shared.</text>
+
+  <rect x="145" y="854" width="630" height="30" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="460" y="874" text-anchor="middle" font-size="12" font-weight="600" fill="#475569">Retained caches are compact; active plist reads and command output have fixed caps.</text>
+</svg>

@@ -1,0 +1,696 @@
+# Kangal module conventions
+
+This reference is the authoring standard for Kangal modules. It is derived
+from the existing modules and records the patterns new and fixed code must
+follow. Read it before writing or fixing module code.
+
+**Ownership.**
+- This file owns the technical rules below. LANG delegates language rules to
+  the [writing standards](kangal-writing-standards.md). Skills and reviewers
+  link to the owner. Do not copy its rules.
+- Severity is not defined here. `kangal-common-pitfalls.md` and the review
+  agents own severity.
+- Each rule has one enforcing reviewer, listed in
+  [Lane ownership](../commands/kangal-review.md#lane-ownership). Full and fix
+  reviews apply the same rules.
+- When a skill, reviewer prompt or example disagrees with this file, this file
+  wins. Report the disagreement as a runbook defect.
+
+Existing modules may deviate; do not copy a deviation into new code, and touch
+it only when triage scopes it. PR121's record discriminators and SHA-256 shapes
+are not migrated. That preserves output shape, not correctness obligations (safe
+acquisition, durable evidence, stopping after callback rejection). Known
+deviations that new code must not reuse:
+- nested `{value, formatted}` timestamps (use FIELD `_time` and `_raw`);
+- `{value, hex, base64, length}` blobs from `browser.FormatBinaryData` (use
+  OUT-6);
+- `browser.NewUserIterator`, `userHomes` in `system/launchd.go`,
+  `CandidateHomes` in `apps/ide/common.go` (`/Users` only) and
+  `resolveShellHistoryHomesWith` in `execution/shell_history.go` (`dscl` or a
+  filesystem fallback, never merged) for home discovery (use ACQ-6);
+- `fileMetadata.toMap` and `buildFileMetadata` in `system/shared.go`
+  (`os.Readlink`, `mod_time` without `_raw`; use ACQ-2 and FIELD), and its
+  `canonicalPath` (`filepath.EvalSymlinks`; use ACQ-2) and `copyFile` /
+  `copyDBWithSidecars` (`os.Open`, no `O_EXCL`; use ACQ-3);
+- the `browser` copy helpers `CopyFile` and its sidecar variant (`os.Open`;
+  use ACQ-3);
+- `browser.RecordBuilder.BuildRecord` (`time.Now()` per record; use OUT-1);
+- existing environment overrides such as `browser.BuildCandidateHomes`
+  (pitfall C1; never add one);
+- module-specific prefixes on source keys (for example `hi_`, `hv_`; use
+  FIELD);
+- the file-metadata copies in `ai/claude/transcripts.go` and
+  `fileMeta.toMap` in `filesystem/fsevents.go` (`os.Readlink`, `mod_time`;
+  use ACQ-2 and FIELD), and in `transcripts.go` `applyEnvelope` (Kangal keys
+  inside the source map; use FIELD), `candidateHomes` (`/Users` only,
+  basenames, `os.UserHomeDir`; use ACQ-6) and the `testHomeDirs` seam (also in
+  `system/tal_apps_relaunch.go`), whose name carries no stem (use ACQ-8 and
+  NAME);
+- `discoverPluginHomes` in `system/plugin_users.go` (basename usernames; use
+  ACQ-6), the `os.ReadFile` reads in `system/launchd.go`, and `decodePlist` in
+  `system/plist.go` (`os.ReadFile`, then a whole-buffer normalizer retry; use
+  ACQ-2 and ACQ-4);
+- the `os.Stat` and `os.Open` reads in `browser/safari` (`downloads.go`, and
+  `decodePlist` in `common.go`; use ACQ-2);
+- npm's output shape: manifest keys mirrored at the top level, `manifest_raw`
+  with an encoding key, and npm-only counters such as
+  `unexpanded_package_link_records` and `scope_container_records` (use FIELD,
+  OUT-4 and OUT-6), and its 1,024-entry parent-name cache (a limit outside
+  BOUNDS; a new module takes its limits from BOUNDS or records an exception);
+- `emitStatus` in `logs/unifiedlogs.go` (a `log.Warn`, `source_count_raw` and
+  `count_mismatch`; use ACQ-9, FIELD and OUT-4), and the `device_log_`-prefixed
+  summary keys in `system/connected_devices.go` (use OUT-4's Unified Log keys);
+- `filesystem_timeline`'s `coverage_error` records for terminal provider
+  phases, and the flat phase keys on the status record (`prepare_error`, `walk_error`,
+  `start_error`, `read_error`, `wait_error`, `acquisition_error`,
+  `consume_error`) in it, `execution/git_hooks.go`, `packages/npm.go`,
+  `apps/ide/ide_automation.go` and `logs/unifiedlogs.go` (use OUT-7's
+  provider-failure rule).
+
+## FIELD: field naming
+
+Keys that Kangal defines are `snake_case`, built from full words. Keys copied
+from a parsed source structure, in any format (plist, JSON, SQLite column
+names, command output), keep their source spelling under a Kangal-named key.
+Never rename, case-fold or merge source keys: `fooBar` and `foo_bar` are two
+pieces of evidence.
+
+Name a field after what it holds, then add at most one suffix from this
+vocabulary so the same meaning always has the same name:
+
+| Suffix | Meaning | Example |
+|---|---|---|
+| `_path` | An absolute filesystem path | `source_path` |
+| `_target` | Where a symlink points, read without following it | `symlink_target` |
+| `_time` | A formatted timestamp (`time.RFC3339Nano` in UTC: trailing zero fraction digits trimmed) | `install_time` |
+| `_raw` | The original value of a converted timestamp (an enum or bitfield keeps its code in `<name>`, OUT-8) | `last_modified_raw` |
+| `_base64` | Raw bytes, base64-encoded | `raw_line_base64` |
+| `_sha1` | SHA-1 of the complete original value | `content_sha1` |
+| `_prefix_sha1` | SHA-1 of a retained prefix only | `content_prefix_sha1` |
+| `_original_length` | Length in bytes of the complete source value | `content_original_length` |
+| `_encoded_length` | Length in bytes of the JSON encoding of a decoded structure omitted for size (BOUNDS) | `entry_encoded_length` |
+| `_truncated` | `true` when the value was cut; present only when it was | `content_truncated` |
+| `_error` | A failure while acquiring or decoding this item, as text (OUT-2's out-of-range `<name>_error` is a value error, not a `<stage>_error`) | `read_error`, `parse_error` |
+| `_count` | A number of items | `grant_count` |
+| `_emitted` / `_skipped` / `_errors` | Status counters: records written, items skipped, failures | `records_emitted` |
+| `source_errors` | The one non-counter `_errors` key: a map from source name to error text, in the status record | `source_errors` |
+| `_label` | A human-readable decoding of the raw code kept in `<name>` | `auth_value_label` |
+| `_chunk_index` / `_chunk_count` | Position and total of an OUT-6 chunk | `content_chunk_index` |
+| `_values` | Per-leaf details for stand-in values inside a source container, keyed by JSON Pointer (see below) | `manifest_values` |
+| `evidence_partial` | `true` when this record's evidence is incomplete, and required on every record that carries a `<stage>_error` (OUT-7); present only when it is `true` (the status record uses `partial`). With OUT-6's `evidence_chunked` and `evidence_id`, the only `evidence_` keys | `evidence_partial` |
+
+Rules:
+
+- Do not invent a synonym for a meaning in the table (`_size`, `_len`,
+  `_b64`, `_hash`, `_cap`).
+- A field that only exists for one record kind still follows the vocabulary.
+- A converted timestamp is two flat keys: `<name>_time` (formatted) and
+  `<name>_raw` (the original value), for example `last_modified_time` and
+  `last_modified_raw`. Do not nest `{value, formatted}`.
+- Source keys sit under one Kangal-named key (for example `manifest`), at the
+  depth the source has. Do not flatten them into dotted keys or prefix them.
+- A leaf inside a source structure that JSON cannot carry faithfully (raw
+  bytes, a NaN/±Inf float, a date outside years 0–9999) is replaced in place
+  by an encodable stand-in: bytes become their base64 string; a NaN/±Inf
+  float becomes its raw string form (the OUT-2 string); an out-of-range date
+  becomes its UTC RFC 3339 string as `time.Format(time.RFC3339Nano)` writes it
+  (for example a five-digit year). Its details go in one top-level
+  Kangal key, `<container>_values`: a map from the leaf's JSON Pointer path
+  (RFC 6901, for example `/items/3/lastUsed`) to an entry with `value_type`
+  (`"bytes"`, `"float"` or `"date"`), plus `sha1` and `original_length` of
+  the bytes (OUT-6 values), or `error: "out of range"` (OUT-2). This map is
+  the one nested shape FIELD allows. An in-range date stays a date string (RFC 3339
+  with nanoseconds, UTC).
+- Source structures stay verbatim: never add Kangal keys inside them. Convert
+  only the source values the specification promotes to the record's top
+  level; `<name>` is the source key in `snake_case` (`lastUsed` →
+  `last_used_time`, `last_used_raw`).
+
+## OUT: output contract
+
+### OUT-1 Record construction
+
+- Build records through one constructor per module, or a compliant
+  constructor the package already shares. When the package shares one, the
+  module's constructor wraps it instead of rebuilding `types.Record` (pitfall
+  E5; for example `newRecord` in `system/shared.go`).
+- The envelope always sets `Module`, `Category`, `Hostname`, `Username`,
+  `Collected`, `EventTime`, `EventTimeDesc`, `SourcePath`, `Tool: "kangal"`,
+  `ToolVersion` and `Data`.
+- `Collected` is one run-level `collectedAt`, not `time.Now()` per record.
+- `Hostname` comes from `run.Snapshot().Hostname()`.
+- Leave `CollectionID` to the writer; it overwrites the field.
+
+### OUT-2 Event time
+
+- `EventTime` is never zero.
+- With a source timestamp, `EventTimeDesc` names the artifact field and what
+  it means, with a caveat when it is not the event itself. Example:
+  `"bundle entry modification time; not installation or execution time"`.
+- Without one, set `EventTime` to `collectedAt` and start `EventTimeDesc` with
+  the token `collection_time`, followed by the reason in parentheses:
+  `collection_time (file modification time unavailable)`. Status records use
+  `collection_time (status record)`.
+- A source timestamp counts only when it converts to a year within 0–9999,
+  which is the range `encoding/json` can encode (pitfall A9). Otherwise treat
+  it as unavailable: keep `<name>_raw`, omit `<name>_time`, and set
+  `<name>_error: "out of range"` (the one fixed error text; OUT-7 otherwise
+  requires `err.Error()`). This is a value error, not an OUT-7 `<stage>_error`:
+  the raw value is kept, so it sets neither `evidence_partial` nor `partial`
+  (OUT-4).
+- A float that is NaN or ±Inf is emitted as the string `"NaN"`, `"+Inf"` or
+  `"-Inf"`. As a timestamp it is out of range: `<name>_raw` holds that string,
+  `<name>_time` is omitted, and `<name>_error` is `"out of range"`.
+
+### OUT-3 Record kind
+
+- Every record carries `data["record_kind"]`, a `snake_case` string.
+- The terminal status record is `record_kind: "collection_status"`.
+- Source-level failures use `record_kind: "collection_error"` (OUT-7).
+- `source_type` may add a second axis. `kind` is reserved for issue kinds.
+- Do not use `record_type`, `evidence_kind`, `entry_type` or `type` as the
+  record discriminator.
+
+### OUT-4 Terminal status record
+
+**When it is emitted.**
+- Exactly one status record on every exit path: completion, source failure,
+  and cancellation.
+- The only exception is after the sink callback itself returned an error.
+  The callback is never invoked again after that.
+- After cancellation, emission is best effort. The production sink rejects
+  records once the context is done. Treat that rejection as the cancellation,
+  not as a sink failure: do not call `fn` again and return
+  `context.Cause(ctx)` (`context.DeadlineExceeded` maps to
+  `termination: "cancelled"`).
+- On CLI interrupt the status may not reach output; a provider may skip its
+  summary on cancellation, but the module still attempts its own.
+
+**Fields.**
+- `record_kind: "collection_status"`.
+- `termination`: `"completed"`, `"cancelled"` or `"failed"`. `failed` means
+  the module returned a non-cancellation error. A source failure the module
+  survives is `completed` with `partial: true`.
+- `partial`: `true` when any omission or failure was surfaced in this run.
+  These are the only exceptions; each keeps the complete evidence, so it does
+  not set `partial` alone:
+  - an out-of-range or NaN/±Inf value whose raw form is kept (OUT-2, and
+    the FIELD stand-in rule);
+  - a decoded structure omitted for size while the file or line bytes are
+    chunked (BOUNDS);
+  - a discovery issue that loses no evidence: `shared_home`,
+    `home_without_account`, and the `accounts_skipped` and `homes_skipped`
+    counts (ACQ-6);
+  - an absent artifact counted in `artifacts_skipped` (nothing to collect);
+  - a routed item the specification excludes from the module's scope,
+    counted in a `_skipped` counter;
+  - a full issue list (`source_issues_truncated`): an omitted issue that
+    loses evidence still sets `partial` itself;
+  - a scope boundary the shared filesystem provider reports by design: a
+    pruned directory, a symlink not followed, or a mount or validated
+    firmlink boundary not descended (`pruned_directories`,
+    `symlinks_not_followed`, `mount_boundaries_not_descended`,
+    `firmlink_duplicates_not_descended`;
+    [orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)).
+- Counters with the FIELD suffixes (`*_emitted`, `*_skipped`, `*_errors`).
+  `records_emitted` is always present: every record emitted before the status
+  record, `evidence_chunk` records included.
+- `source_errors`: a map from source name to error text, when a source
+  failed.
+- `source_issues`: a list of `{kind, path, error}`, capped at the issue limit
+  (BOUNDS), with `source_issues_truncated`.
+- Consumers of the shared filesystem walker emit its summary under one key
+  set, an exception to the FIELD suffix vocabulary: `source_roots`,
+  `source_entries`, `source_directories`, `routed_candidates`,
+  `pruned_directories`, `symlinks_not_followed`,
+  `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`,
+  `source_issue_count`, `queue_capacity`, `backpressure_events` and
+  `backpressure_duration_ms`.
+  The walker's issues join `source_issues` under the one issue limit, and its
+  truncated issue list sets `source_issues_truncated`.
+- Unified Log consumers emit the query and the provider summary under one key
+  set, also an exception to the FIELD suffix vocabulary: `query_scope`,
+  `query_end`, `invocation`, `source_lines_read`, `source_entries`,
+  `source_malformed`, `source_trailers`, `routed_lines`, `routed_entries`,
+  `routed_malformed`, `routed_trailers`, `unroutable_malformed`,
+  `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`; plus
+  `source_reported_count` when the source reported one, and `stderr` and
+  `stderr_truncated` when set.
+
+**Implementation.**
+- One finalize helper per module owns the exit-path rule.
+
+### OUT-5 Bounded values
+
+When a value is capped (BOUNDS), keep the bounded part and add:
+
+- `<field>_truncated: true`, and `evidence_partial: true` on the record
+  (FIELD);
+- `<field>_original_length`;
+- `<field>_sha1` over the complete original. When only a prefix could be
+  hashed, use `<field>_prefix_sha1`. Never label a prefix hash as the whole.
+
+Use SHA-1 for evidence identity, matching the shared SHA-1 service.
+
+### OUT-6 Raw evidence
+
+- Raw bytes in a field Kangal defines use flat FIELD keys (a leaf inside a
+  source container follows the FIELD stand-in rule instead): `<field>_base64`, `<field>_sha1` and
+  `<field>_original_length`. When the bytes are valid UTF-8 text, also add the
+  printable `<field>`; this is the only second encoding allowed.
+- Do not add `hex`, `value` or a nested object.
+- Oversized content is chunked, never cut silently:
+  - each chunk record has `record_kind: "evidence_chunk"` and carries
+    `evidence_chunked: true`, `evidence_id`, `<field>_chunk_index` and
+    `<field>_chunk_count`;
+  - chunks follow the chunk size in BOUNDS;
+  - the parent keeps the complete length and SHA-1, the same `evidence_id`,
+    and `evidence_chunked: true`;
+  - chunk size counts raw bytes before base64; only `<field>_base64` is
+    chunked, and the printable `<field>` is omitted from a chunked value.
+
+### OUT-7 Errors as evidence
+
+- An item is one thing the module emits a record for (an artifact file, row,
+  entry or line). A source is an input the module gets items from (a
+  directory listing, a database, a command, a store). A stat, open or read
+  failure on one artifact file is an item failure, not a source failure.
+- An item that partly fails is still emitted, with an inline `<stage>_error`
+  field (`read_error`, `parse_error`, `stat_error`) and
+  `evidence_partial: true` (required on every record that carries a
+  `<stage>_error`).
+- A whole source that fails produces a `collection_error` record with
+  `source`, `error`, and `path` when there is one. Add an entry for it to the
+  status record's `source_errors` map.
+- A shared provider declared in `Plan()` is not a module source. When the
+  provider fails, it reports its own typed source error to the scheduler,
+  which marks the module failed. `Consume` then returns the terminal summary,
+  counters intact and the failed phase's error field set, with a nil error.
+  The module records the failure only in its
+  status record (a `source_errors` entry keyed by the provider name, such as
+  `filesystem`, whose text is `<phase>: <error>`: `<phase>` names the
+  summary's failed field (`prepare`, `walk`, `start`, `read`, `wait`) and
+  `<error>` is its text; and `partial: true`, `termination: "completed"` unless the run was
+  cancelled; the scheduler's failed mark lives in run statistics), and does not
+  emit a `collection_error` or return that provider error again (pitfalls A5
+  and A6, orchestration contract). Its own handle, callback,
+  context and processing errors are returned normally.
+- Error text is `err.Error()` verbatim.
+- Status notes are full sentences that tell the analyst what to do next.
+- Never leave a failure only in the logs.
+
+### OUT-8 Faithful values
+
+- Decode every timestamp with its source epoch and unit (Unix, Cocoa 2001,
+  WebKit/Chrome 1601 µs, FILETIME 100 ns; seconds, milliseconds,
+  microseconds), keep `<name>_raw`, and never lose integer precision (JSON:
+  `UseNumber`, ACQ-4).
+- An enum or bitfield keeps its raw code in `<name>` (no `<name>_raw`) and
+  adds `<name>_label` (FIELD).
+- `EventTime` is the most forensically meaningful timestamp the artifact
+  offers, as the specification records it (OUT-2).
+
+## BOUNDS: limits
+
+BOUNDS governs limits a module owns, including a module's own directory walk.
+Shared providers own theirs in the orchestration contract's
+[filesystem](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)
+and [Unified Log](kangal-collection-orchestration/unified-log.md#unified-log-streaming)
+files.
+
+Choose limits from this table at the specification gate. A module that needs
+a different value records it as a named exception with its reason in the
+specification. Inside a fix, a new kind of limit (one with no row below) or
+a value other than its row's is a user decision: a specification exception, or
+a row in the fix ledger's "Decisions" table when there is no specification.
+Never add one silently.
+
+| Limit | Value |
+|---|---|
+| Encoded record size, measured on the JSON line | 920 KiB (`920 << 10`) |
+| Chunk size when content is split across records | 192 KiB |
+| Retained command output not parsed as an artifact | 256 KiB |
+| Raw diagnostic excerpt | 64 KiB |
+| Preview of a value repeated across records (joins, identifiers) | 4 KiB |
+| Bytes read to parse one artifact file | 8 MiB |
+| One unit of a streamed store (page, fragment) | 64 MiB |
+| Directory walk depth / reference-following depth | 16 / 8 |
+| Items per artifact / issues listed / enrichments per record | 4096 / 256 / 32 |
+| Runs of one tool that no shared handle covers, per run (pitfall B6) | 4096 |
+| Subprocess timeout: lookup tools (`dscl`, `id`) / inventory tools | 5 s / 30 s |
+| Subprocess stdout the module parses (artifact or discovery output) | 8 MiB (the parse limit) |
+| Subprocess stderr retained | 64 KiB |
+| Subprocess `cmd.WaitDelay` | 5 s |
+
+Rules:
+
+- **Limit hit.** Never drop data silently; count every omission in the
+  status record. The handling depends on the limit type:
+  - a byte limit: OUT-5 for a capped value, OUT-6 for chunked content;
+  - a count or depth limit (walk or reference depth, items, enrichments):
+    stop, and count the rest in a `_skipped` counter (the issue list sets
+    `source_issues_truncated` instead, OUT-4);
+  - a subprocess timeout, or truncated discovery output (ACQ-6): a failed
+    source (OUT-7).
+- **Artifact retention.** These four rules cover files a module reads into
+  memory to parse (plist, JSON, text); staged SQLite stores follow ACQ-3.
+  - A fully decoded artifact keeps the decoded structure plus the file's
+    `<field>_sha1` and `<field>_original_length` (a relaxed-plist retry also
+    keeps the bytes, ACQ-4).
+  - When decoding fails or is incomplete, its bytes, up to the parse limit,
+    are kept in full per OUT-6 with the `parse_error`: inline as
+    `<field>_base64`, chunked only when the record would exceed the encoded
+    record size. The raw diagnostic excerpt applies only to diagnostics such
+    as stderr (OUT-5).
+  - An artifact over the parse limit is not decoded: keep its first
+    parse-limit bytes chunked (OUT-6), set `<field>_truncated: true`,
+    `<field>_original_length` from `Fstat`, and `<field>_sha1` over the whole
+    file: either computed locally while the module's own read streams to the
+    end of the file (retaining only the parse limit), or through `run.SHA1`
+    (ACQ-7; declare the SHA-1 service in `Plan()`) after checking that the
+    identity the service reports matches the module's own `Fstat` (ACQ-2),
+    when the module stops reading at the limit; count it in the status record.
+  - When the decoded structure would push a record over the encoded record
+    size, omit it, emit the file bytes chunked (OUT-6) instead, and set
+    `<container>_truncated: true` with `<container>_encoded_length`. The
+    chunks keep the complete evidence, so this sets neither
+    `evidence_partial` nor `partial` (OUT-4 exceptions).
+- Do not write custom depth or nesting pre-parsers for JSON or plist. The byte
+  cap and the real decoder's errors are the only gate.
+- 920 KiB keeps records under the streamed-record limit (quoted as both 1 MiB
+  and 1,000,000 bytes).
+- These values become shared constants when the shared-helpers work lands.
+  Until then, define them in the module with the values above.
+
+## ACQ: acquisition and runtime
+
+### ACQ-1 Module skeleton
+
+- `//go:build darwin` on every file.
+- Value-receiver methods `Name`, `Description`, `Category`, `Plan` and
+  `Stream(ctx, run, fn)`. `Name` and `Category` return package constants.
+- `func init() { registry.Register(xModule{}) }`.
+- `var _ registry.Module = xModule{}`.
+- `Plan()` is a pure literal declaring every shared resource `Stream` may use,
+  including one used only on some paths (for example `run.SHA1` for an
+  over-limit artifact, BOUNDS).
+
+### ACQ-2 Reading user-writable paths
+
+- Open with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, walking path
+  components with `Openat` when any ancestor is user-writable.
+- After opening, confirm `Fstat` reports the expected type (a regular file,
+  or a directory for a directory open) and compare it with the baseline
+  source, recording a mismatch as an integrity issue:
+  - a path the module enumerated itself: dev, inode, uid, gid and size from
+    its earlier `Lstat`;
+  - a shared-walker candidate: the available walker fields in the module's
+    stable comparison set before the read, and the descriptor again after the
+    read ([orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
+  - a known path opened by name has no earlier observation: the type check
+    is the whole check.
+- Cap the retained bytes at the parse limit (BOUNDS); an over-limit read
+  follows the BOUNDS `_sha1` rule.
+- Record a symlink in `symlink_target`; never follow it implicitly. Only when
+  artifact semantics require resolution, keep the original link evidence and
+  acquire the resolved non-symlink target, within the artifact's boundary, as a
+  new path with the same no-follow and identity checks (never
+  `filepath.EvalSymlinks`, `os.ReadFile` or `os.Open` on user-writable paths).
+  Provider and hashing rules: the orchestration contract's
+  [file identity and SHA-1 enrichment](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment).
+- Reference implementation: `openPathUsing` in
+  [plugin_bundles.go](../../internal/modules/system/plugin_bundles.go).
+
+### ACQ-3 SQLite
+
+- Stage the database and every sidecar into a private `os.MkdirTemp`
+  directory, with no-follow opens and `O_EXCL` copies. Records made from the
+  copy carry, per staged file, `<file>_sha1` and `<file>_original_length` of
+  its copied bytes, where `<file>` is `database`, `wal`, `shm` or `journal`
+  (the BOUNDS artifact-retention keys do not apply to SQLite).
+- A failed sidecar copy fails the acquisition and is surfaced.
+- Open only the private copy, never the live source.
+- Capture every column dynamically: `SELECT *` with `rows.Columns()`, or
+  `PRAGMA table_info` with identifier validation.
+- Reference implementation: `stageDownloads` in
+  [chrome/downloads.go](../../internal/modules/browser/chrome/downloads.go).
+  This is a checked byte-copy acquisition, not an atomic SQLite snapshot. Its
+  nested `acquisition.files` map predates the per-file keys above; do not copy
+  it.
+
+### ACQ-4 Plist and JSON
+
+- **Plist.** Read the bytes with ACQ-2, decode with `howett.net/plist`, retry
+  once through the relaxed-XML normalizer, and record a decode failure as
+  `parse_error` while emission continues. A successful retry sets
+  `plist_normalized: true` and keeps the raw bytes per OUT-6. The retry step is
+  `normalizeXMLHeader` in
+  [plugin_bundles.go](../../internal/modules/system/plugin_bundles.go): it
+  repairs only the header and wraps `normalizeRelaxedAppleXMLPlist`
+  (`system/plist.go`), which alone also rewrites matching text in the body.
+  Outside the `system` package, copy both unchanged, names included, until a shared helper
+  exists (a tracked follow-up). Reference for the retry: `decodePluginPlist`
+  in the same file (decoder panics contained as errors); its
+  `info_plist_decode_mode` key predates `plist_normalized`.
+- **JSON.** Decode into `any` (a top-level array or scalar is valid) with
+  `json.NewDecoder` and `UseNumber()`, then a second `Decode` that
+  must return `io.EOF`. A second value or malformed trailing bytes are a
+  `parse_error`, and the original bytes are kept (BOUNDS). Trailing whitespace
+  is valid. Decode into `map[string]any` instead only when the format
+  requires an object; any other value, including `null` (which decodes into a
+  nil map without an error), is then a `parse_error`. Reference for the
+  trailing check only (its envelope merge is a deviation): `handleLine` in
+  [transcripts.go](../../internal/modules/ai/claude/transcripts.go).
+
+### ACQ-5 Subprocesses
+
+- An absolute tool path, always (pitfall B5).
+- `exec.CommandContext` under a timeout from BOUNDS, with `cmd.WaitDelay` set.
+- A fixed environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C`,
+  `LANG=C`, `HOME=/var/empty`) and `cmd.Dir = "/"`.
+- Bounded stdout and stderr (BOUNDS).
+
+### ACQ-6 Users and homes
+
+- Use both sources and merge them: `/usr/bin/dscl -plist . -readall /Users
+  RecordName UniqueID NFSHomeDirectory` (a lookup tool, ACQ-5; add attributes
+  only when the specification lists them), and a no-follow `/Users`
+  enumeration.
+- `NFSHomeDirectory` can hold several values (`/var/root /private/var/root`):
+  use each. Deduplicate homes by path in its `/private` form (`/var`, `/etc`
+  and `/tmp` are root-owned symlinks into `/private`; map the prefix, never
+  resolve a user-writable path). A home shared by several accounts is collected once, as the account
+with the lowest `UniqueID`, with one `shared_home` issue per other account;
+each issue carries that account's `RecordName` in its `account` field (not
+`partial`, OUT-4).
+- Until a shared home-discovery helper exists (a tracked follow-up), each
+  module implements this itself.
+- A `dscl` failure, timeout or truncated output is a failed source (OUT-7: a
+  `collection_error` record and a `source_errors` entry, `partial: true`).
+  Its stdout is discovery output, not an artifact: the BOUNDS
+  artifact-retention rules do not keep its bytes, and the `collection_error`
+  carries the error text. Continue with the `/Users` homes, each with
+  `Username: ""` and no `home_without_account` issue. Neither source is enough
+  alone: `/Users` misses homes stored elsewhere, and the directory service
+  misses home directories with no account record.
+- Use the directory service's account name (the first `RecordName` value),
+  never a home directory's basename. One exception applies to the home of the
+  user that runs Kangal. When the fallback gives this home, it keeps the
+  account-database name of that user (`user.Current`). This rule also applies
+  when `dscl` failed or Kangal could not list `/Users`.
+- These accounts are not homes; count each in `accounts_skipped`, with no
+  issue entry (not `partial`, OUT-4):
+  - no `NFSHomeDirectory` value;
+  - `/var/empty`, in either spelling;
+  - a value outside the filesystem, that is, not an absolute path;
+  - a path that does not exist (`ENOENT` from the no-follow `Lstat`).
+- `/Users/Shared`, and a `/Users` entry that is neither a directory nor a
+  symlink (stock macOS has a `.localized` file), are not homes either
+  (`homes_skipped`).
+- Any other record that cannot become a home (for example a symlinked
+  `/Users` entry, a directory-service home that is a symlink or not a
+  directory, or an `Lstat` failure other than `ENOENT`) is a `source_issues`
+  entry and sets `partial`: that home's evidence is not collected.
+- A home found only under `/Users`, with no account record, has `Username: ""`
+  and a `home_without_account` issue in the status record. That home is still
+  collected (not `partial`, OUT-4). The status record's `Username` is `""`.
+- The shared filesystem provider's root discovery does not use the directory
+  service: a named exception in the
+  [orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming),
+  not a pattern to copy.
+
+### ACQ-7 Shared services
+
+- Hash files the module does not own through `run.SHA1`, passing a canonical
+  path as the
+  [orchestration contract](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment)
+  defines it. The one owned file that goes through it is an over-limit
+  artifact the module stops reading at the parse limit (BOUNDS artifact
+  retention).
+- Code signing, notarization and bundle metadata go through their handles.
+- Hash with local `crypto/sha1` only for bytes the module itself reads.
+- Broad filesystem discovery and Unified Log data come only from the shared
+  providers declared in `Plan()`. Reads of known artifact paths and home
+  enumeration (ACQ-6) are module-owned and follow ACQ-2.
+
+### ACQ-8 Context, callbacks, seams, configuration
+
+- Check `ctx.Err()` in loops, and return `context.Cause(ctx)` unwrapped so a
+  custom cause survives.
+- A callback error stops the module immediately, with no further callback
+  calls. Wrap it in a typed error so per-item fail-open handling cannot
+  swallow it, and return the callback's own error, unwrapped from that type
+  and with no `%w` around it, while the context is still live. A rejection of
+  the status record itself is returned wrapped with `%w`. After
+  cancellation, return `context.Cause(ctx)` instead (OUT-4).
+- `%w` around `context.Cause(ctx)` or a data record's callback error belongs
+  only in non-module code; the status-record rejection above is the one
+  wrapped case.
+- Test seams are unexported package variables named per NAME, restored with
+  `t.Cleanup`, or unexported fields set when the module value is constructed
+  (a struct literal in tests).
+- No environment-variable, flag or configuration knobs that change what is
+  collected (pitfall C1).
+
+### ACQ-9 Logging
+
+This is the single logging policy; `go-logging-reviewer` enforces it.
+
+- The global zerolog `log`, at Debug only, in module code. No Info, Warn or
+  Error. Context loggers (`log.Ctx(ctx)`, `zerolog.Ctx(ctx)`) and sub-loggers
+  (`log.With()…Logger()`) are not the global `log`; module code does not use
+  them.
+- Logs are optional diagnostics. The durable record (OUT-4, OUT-7) is the
+  contract; a missing log line is never a defect on its own.
+- Prefix every message with `"<module_name>: "`. A helper shared by several
+  modules in one package uses the package name.
+- The only allowed structured fields are values Kangal derives: `module`, counts,
+  `err` (set with `.Err()`), the path Kangal opened (`path`, `db`,
+  `src_path`), and the directory service account name (`user`, ACQ-6).
+- Never log artifact content or values parsed from it (profile display names,
+  URLs, keys, values, command output other than the ACQ-6 account name); they
+  belong in records. Error text that
+  quotes artifact content (`url.Parse`, `strconv`) counts: keep it in the
+  record's `<stage>_error` and do not log it.
+
+## TEST: tests
+
+### TEST-1 Structure
+
+- One top-level `Test<Stem><Behavior>` function per scenario (NAME). Variants of
+  one scenario (for example with and without cancellation) may be subtests.
+- Table tests for small parsers and classifiers, and one table test per
+  acquisition rule (TEST-3; for ACQ-4, one per format the module decodes),
+  one row per case.
+- Fixtures go in a temp directory resolved with
+  `filepath.EvalSymlinks(t.TempDir())` (`/var` is a symlink, and ACQ-2 refuses
+  symlinked ancestors) with `write*` helpers, or inline constants for
+  command output; binary samples go in `testdata/`.
+- Use `t.Context()` everywhere.
+
+### TEST-2 Running a module in a test
+
+- Build the run from the module's exact `Plan()`: `plans, err :=
+  collection.WithModulePlans(map[string]collection.ModulePlan{name: m.Plan()})`,
+  one option per declared handle (`collection.WithFilesystemHandles(...)` and
+  so on, each returning `(RunOption, error)`; check every `err`), then
+  `collection.NewRun(snapshot, append([]collection.RunOption{plans}, handles...)...)`
+  (or list each option argument). Never a run built from the
+  snapshot alone (pitfall C4). The one exception is the missing-handle test,
+  which leaves out exactly one declared handle to prove `Stream` fails with
+  one `failed` status.
+- The run helper takes `t` and fails the test on error.
+- Collect records through a sink helper that returns `(records, err)`.
+
+### TEST-3 What tests must prove
+
+- Write one test per behavior or risk. Never one test per review finding;
+  several findings often share one behavior.
+- A test for a fix must fail before the fix and pass after it.
+- Test doubles follow the real contracts: a zero summary with every error
+  return ([orchestration contract](kangal-collection-orchestration.md#completion-failure-and-cancellation));
+  on terminal delivery, a source failure included, the summary (counters and
+  failed phase) with a nil error (OUT-7).
+- Cover:
+  - the plan;
+  - the happy path;
+  - empty or missing sources;
+  - malformed input that keeps the raw evidence;
+  - first-call and midstream callback rejection, with exact attempt counts and
+    no later callbacks, including status;
+  - cancellation, with the permissive sink and with a sink that mirrors
+    production (rejects after cancellation), preserving a custom cause: cancel
+    a `context.WithCancelCause` context with `cancel(stopErr)` and assert
+    `errors.Is(err, stopErr)`;
+  - status counters, and exactly one status per exit path (OUT-4);
+  - the edges of every limit the module declares;
+  - each acquisition rule the module uses, for example ACQ-4 trailing JSON
+    data and ACQ-6 merged and account-less homes;
+  - OUT-8 conversions, each with a known raw input and expected output, an
+    unexpected extra column or key (still emitted), and records after a
+    corrupt middle entry (still emitted).
+
+## LANG: user-facing language
+
+The [writing standards](kangal-writing-standards.md) own language rules,
+loading instructions, author scope, and author checks. AI agents use LANG during module design,
+implementation, documentation, and review. `kangal-reviewer` enforces LANG
+through the [docs review component](../review-components/kangal-review-docs/README.md#language-review).
+Technical contracts keep their owners. Use the
+[protected-text guidance](kangal-writing-standards.md#kangal-terms-and-protected-text) for language changes.
+
+## DOC: documentation
+
+- [`kangal-document-module`](../skills/kangal-document-module/SKILL.md) owns
+  the page template and the writing steps.
+- The [docs review README](../review-components/kangal-review-docs/README.md)
+  owns the review procedure. LANG owns the language rules.
+
+## NAME: identifiers
+
+- **Module-specific limits.** Named constants: `max<Stem><Subject><Unit>`
+  (`maxHistoryRowBytes`) and `<stem><Tool>Timeout` (`historyDsclTimeout`).
+  Avoid `*Limit`, `*Cap`, `*Size` and `<stem>Max*`. Never an inline literal.
+- **Identifiers.** Prefer at most three words; a type name such as
+  `UnifiedLog` counts as one. A longer name is a suggestion, not a required
+  refactor, until a lint gate enforces it. Test function names are exempt
+  (TEST-1).
+- **Package-level identifiers.** A package holds several modules, so
+  package-level names carry the module's stem, anywhere in the identifier
+  (`historyModule`, `historyName`, `historyStats`, `newHistoryRecord`,
+  `finalizeHistory`). The stem is the part of `Name()` after a leading package
+  name: `history` for `safari_history`, not `safariHistory`; otherwise the
+  whole `Name()` (`launch_items` gives `launchItems`). A helper shared by
+  several modules of the package (in `common.go` or `shared.go`, such as
+  `sha1Sum`) carries no stem, and its log prefix is the package name (ACQ-9);
+  neither does a helper copied unchanged per ACQ-4 (`normalizeXMLHeader`,
+  `normalizeRelaxedAppleXMLPlist`). Elsewhere, "module
+  name" means the full `Name()` value (the ACQ-9 log prefix).
+- **Receivers and parameters.** Module receivers are `m`. The Stream callback
+  parameter is `fn`.
+- **Errors.** Package sentinels are `err<Thing>`; local errors are
+  `<what>Err`.
+- Limit and timeout names, helpers whose stem pushes them past three words,
+  and helpers copied unchanged per ACQ-4 may exceed the three-word
+  preference; the pattern above wins.
+
+Commit messages are author guidance, not a review rule: conventional commits
+with the module as scope (`fix(<module>): …`, `feat(<module>): …`,
+`docs(<module>): …`).
+
+## CHECKS: deterministic checks
+
+Load [`kangal-checks.sh`](../scripts/kangal-checks.sh) as its header shows; the
+header documents the interface, and exit 2 is never a pass.
+`kangal_fix_checks` reports these candidates on lines a fix adds. They are
+regex candidates, not an exhaustive check; reviewers still enforce the rule
+(a type-aware lint is a tracked follow-up):
+
+| ID | Hit means | Convention |
+|---|---|---|
+| CHK-1 | A tool launched by a string-literal name without an absolute path, as the first argument or after one identifier argument (`ctx`, `m.ctx`). It also flags `exec.Command(tool, "-x")`, a false candidate; a call expression before the name, or a raw-string tool name, is not detected | ACQ-5, pitfall B5 |
+| CHK-2 | A path-based read, stat, walk or resolution, which follows symlinked ancestors and, for some calls, the final component; allowed only for root-owned system paths or the ACQ-3 private staged copy, with the reason in the fix ledger (or, in the pre-review self-check, the decision log) | ACQ-2, pitfall B1 |
+| CHK-3 | A log level other than Debug in module code, through the global `log`, `log.Logger`, `log.Ctx(ctx)` or `zerolog.Ctx(ctx)` (a sub-logger held in a variable is not detected) | ACQ-9 |
+| CHK-4 | An environment knob in module code | ACQ-8, pitfall C1 |
+| CHK-5 | A new `const`, `var` or `=` line assigning a decimal numeric or duration literal (`<<` and `*` forms included): confirm it is not a limit, or that it is its BOUNDS row's value; a kind with no row, or a value other than its row's, needs a specification exception or a user decision ID. Not detected: `:=`, selector targets, multi-name declarations, hex, float, converted (`int64(8 << 20)`), parenthesised and inline literals, and `time.Second * 5` order | BOUNDS, pitfall B7 |
+| CHK-6 | A non-standard record discriminator key (`record_type`, `evidence_kind`, `entry_type`; `type` is not detected because typed-value maps and source keys use it) | OUT-3 |

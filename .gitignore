@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Build artifacts
+/kangal
+/kangal-profile
+/kangal-darwin-*
+
+# AI-assisted module worktrees and local planning state
+/.worktrees/
+/.kangal/

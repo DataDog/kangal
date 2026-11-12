@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="820" viewBox="0 0 1040 820" role="img" aria-labelledby="title description">
+  <title id="title">Filesystem timeline streaming and record flow</title>
+  <desc id="description">One shared Darwin worker reads directory metadata in getattrlistbulk batches. It normalizes each observation and streams entry observations and non-symlink coverage failures through the timeline route's capacity-64 queue. The module immediately emits filesystem entry and coverage error records. When collection ends without an error, the module emits one collection status record. Cancellation or output failure can stop the stream without that status. Back-pressure is bounded, and neither the provider nor module retains a complete filesystem catalog, file content, or disk spool.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+    <style>
+      .box { fill: #ffffff; stroke: #64748b; stroke-width: 2; rx: 10; }
+      .source { fill: #eff6ff; stroke: #2563eb; }
+      .queue { fill: #fff7ed; stroke: #ea580c; }
+      .module { fill: #f0fdf4; stroke: #16a34a; }
+      .record { fill: #f5f3ff; stroke: #7c3aed; }
+      .note { fill: #f8fafc; stroke: #64748b; }
+      .line { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+      .branch { fill: none; stroke: #475569; stroke-width: 2; }
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .h { font-size: 22px; font-weight: 700; }
+      .t { font-size: 15px; font-weight: 700; }
+      .s { font-size: 13px; fill: #475569; }
+      .label { font-size: 12px; font-weight: 700; letter-spacing: 0.5px; }
+    </style>
+  </defs>
+
+  <rect width="1040" height="820" fill="#ffffff"/>
+  <text x="520" y="36" text-anchor="middle" class="h">Filesystem timeline data: observe, route, emit</text>
+  <text x="520" y="61" text-anchor="middle" class="s">Records move while the walk continues; no full-scan wait or catalog phase</text>
+
+  <rect x="245" y="88" width="550" height="90" class="box source"/>
+  <text x="520" y="116" text-anchor="middle" class="label">ONE SHARED DARWIN SOURCE WORKER</text>
+  <text x="520" y="141" text-anchor="middle" class="t">getattrlistbulk(2) · four readers · 64 KiB per reader</text>
+  <text x="520" y="162" text-anchor="middle" class="s">Many child entries and their requested metadata per system call</text>
+
+  <path d="M520 178 L520 211" class="line"/>
+  <rect x="210" y="212" width="620" height="110" class="box source"/>
+  <text x="520" y="241" text-anchor="middle" class="t">Normalize one complete observation</text>
+  <text x="520" y="265" text-anchor="middle" class="s">path · type · device/inode · mode · UID/GID · logical size · flags · four timestamps</text>
+  <text x="520" y="286" text-anchor="middle" class="s">Unavailable values stay null · zero stays valid · symlink text is evidence only</text>
+  <text x="520" y="307" text-anchor="middle" class="s">Rare missing type: parent-relative fstatat classification with no symlink following</text>
+
+  <path d="M520 322 L520 355" class="line"/>
+  <rect x="260" y="356" width="520" height="82" class="box queue"/>
+  <text x="520" y="386" text-anchor="middle" class="t">Timeline route · capacity 64</text>
+  <text x="520" y="410" text-anchor="middle" class="s">Entry observations and non-symlink coverage failures share one ordered stream</text>
+  <text x="520" y="429" text-anchor="middle" class="s">A full queue applies measured back-pressure to the walk</text>
+
+  <path d="M520 438 L520 471" class="line"/>
+  <rect x="280" y="472" width="480" height="78" class="box module"/>
+  <text x="520" y="502" text-anchor="middle" class="t">filesystem_timeline handles one delivery</text>
+  <text x="520" y="526" text-anchor="middle" class="s">No path open · no content read · no enrichment · no catalog retention</text>
+
+  <path d="M520 550 L520 580" class="branch"/>
+  <path d="M180 580 L860 580" class="branch"/>
+  <path d="M180 580 L180 613" class="line"/>
+  <path d="M520 580 L520 613" class="line"/>
+  <path d="M860 580 L860 613" class="line"/>
+
+  <rect x="40" y="614" width="280" height="98" class="box record"/>
+  <text x="180" y="644" text-anchor="middle" class="t">filesystem_entry</text>
+  <text x="180" y="668" text-anchor="middle" class="s">Emit one complete observation</text>
+  <text x="180" y="689" text-anchor="middle" class="s">Use mtime, else collection time</text>
+
+  <rect x="380" y="614" width="280" height="98" class="box record"/>
+  <text x="520" y="644" text-anchor="middle" class="t">coverage_error</text>
+  <text x="520" y="668" text-anchor="middle" class="s">Emit each source coverage failure</text>
+  <text x="520" y="689" text-anchor="middle" class="s">Attach the observation when available</text>
+
+  <rect x="720" y="614" width="280" height="98" class="box record"/>
+  <text x="860" y="644" text-anchor="middle" class="t">collection_status</text>
+  <text x="860" y="668" text-anchor="middle" class="s">Emit once after the terminal summary</text>
+  <text x="860" y="689" text-anchor="middle" class="s">Counts scope, pressure, and gaps</text>
+
+  <rect x="260" y="736" width="520" height="58" class="box note"/>
+  <text x="520" y="761" text-anchor="middle" class="t">Bounded result queues; uncapped pending directories</text>
+  <text x="520" y="782" text-anchor="middle" class="s">No complete path catalog · no file bytes · no disk spool</text>
+</svg>

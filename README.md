@@ -1,2 +1,21 @@
-# kangal
-Kangal is a modular macOS forensic triage tool. It collects artifacts via pluggable modules and emits gzip-compressed JSONL files by default, or streams plain JSONL to a TCP endpoint. We built this tool internally, however we are getting ready to make it public. https://github.com/ddoghq/kangal - Repository managed by GRM
+# Kangal
+
+Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host.
+
+Modules collect artifacts and live system data. File output uses gzip-compressed JSONL by default. Kangal can also write plain JSONL or stream it over TCP to localhost.
+
+## Quick start
+
+Collect browser artifacts:
+
+```bash
+kangal collect -m browser
+```
+
+Kangal writes the results to a timestamped directory, with files grouped by module category. Some sources require root access or Full Disk Access.
+
+## Documentation
+
+- [Overview](https://scaling-chainsaw-77rmeyw.pages.github.io/)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Build and contribute](docs/CONTRIBUTING.md)

@@ -1,0 +1,1415 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package packages
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+
+	"kangal/internal/collection"
+	"kangal/internal/types"
+)
+
+type fakeNPMFilesystemHandle struct {
+	candidates []collection.FilesystemCandidate
+	summary    collection.FilesystemSummary
+	err        error
+	before     func(int)
+}
+
+func (h *fakeNPMFilesystemHandle) Consume(ctx context.Context, callbacks collection.FilesystemCallbacks) (collection.FilesystemSummary, error) {
+	if err := context.Cause(ctx); err != nil {
+		return collection.FilesystemSummary{}, err
+	}
+	for index, candidate := range h.candidates {
+		if err := context.Cause(ctx); err != nil {
+			return collection.FilesystemSummary{}, err
+		}
+		if h.before != nil {
+			h.before(index)
+		}
+		if err := callbacks.Candidate(candidate); err != nil {
+			return collection.FilesystemSummary{}, err
+		}
+	}
+	if h.err != nil {
+		return collection.FilesystemSummary{}, h.err
+	}
+	return h.summary, nil
+}
+
+func TestNPMPlan(t *testing.T) {
+	plan := module{}.Plan()
+	want := []collection.FilesystemInterest{collection.FilesystemInterestNPMManifests}
+	if !slices.Equal(plan.Filesystem, want) || len(plan.UnifiedLog) != 0 || len(plan.Lazy) != 0 {
+		t.Fatalf("Plan() = %+v, want only npm_manifests", plan)
+	}
+}
+
+func TestNPMStreamProcessesMixedPackageCandidatesWithoutOrderDependency(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "project")
+	anchor := filepath.Join(project, "node_modules")
+	dependency := filepath.Join(anchor, "dep")
+	nested := filepath.Join(dependency, "node_modules", "nested")
+	writeNPMManifest(t, project, `{"name":"project-name","version":"1.0.0","custom_project":true}`)
+	writeNPMManifest(t, dependency, `{"name":"dep-name","version":"2.0.0","dependencies":{"nested":"3"},"custom_dep":{"kept":true}}`)
+	writeNPMManifest(t, nested, `{"name":"nested-name","version":"3.0.0","custom_nested":[1,2]}`)
+
+	globalRoot := filepath.Join(t.TempDir(), "node_modules")
+	globalPackage := filepath.Join(globalRoot, "global-package")
+	scopedPackage := filepath.Join(globalRoot, "@scope", "scoped")
+	writeNPMManifest(t, globalPackage, `{"name":"global-name","version":"4.0.0","custom_global":"yes"}`)
+	writeNPMManifest(t, scopedPackage, `{"name":"@scope/scoped","version":"5.0.0"}`)
+
+	childCandidate := newNPMTestCandidate(t, home, nested, "")
+	globalCandidate := newNPMTestCandidate(t, globalRoot, globalPackage, "")
+	anchorCandidate := newNPMTestCandidate(t, home, anchor, "")
+	scopedCandidate := newNPMTestCandidate(t, globalRoot, scopedPackage, "")
+	dependencyCandidate := newNPMTestCandidate(t, home, dependency, "")
+	summary := collection.FilesystemSummary{Roots: []string{home, globalRoot}, SourceEntries: 42, SourceDirectories: 21,
+		RoutedCandidates: 5, QueueCapacity: 64, BackpressureEvents: 2, BackpressureDuration: 3 * time.Millisecond}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		// The nested dependency arrives before its parent candidate on purpose.
+		candidates: []collection.FilesystemCandidate{childCandidate, globalCandidate, anchorCandidate, scopedCandidate, dependencyCandidate},
+		summary:    summary,
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	packages, status := splitNPMRecords(records)
+	if len(packages) != 5 || len(status) != 1 {
+		t.Fatalf("records = %d packages and %d status, want 5 and 1", len(packages), len(status))
+	}
+
+	byName := npmRecordsByName(packages)
+	assertNPMContext(t, byName["project-name"], false, "", project)
+	assertNPMAnchorPaths(t, byName["project-name"], anchorCandidate, anchor, project)
+	assertNPMContext(t, byName["global-name"], false, "", globalPackage)
+	assertNPMContext(t, byName["@scope/scoped"], false, "", scopedPackage)
+	assertNPMContext(t, byName["dep-name"], true, "project-name", dependency)
+	assertNPMContext(t, byName["nested-name"], true, "dep-name", nested)
+	if got := byName["global-name"].Data["custom_global"]; got != "yes" {
+		t.Errorf("custom_global = %#v, want yes", got)
+	}
+	if got := byName["dep-name"].Data["custom_dep"]; !reflect.DeepEqual(got, map[string]any{"kept": true}) {
+		t.Errorf("custom_dep = %#v", got)
+	}
+	if got := byName["nested-name"].Data["custom_nested"]; !reflect.DeepEqual(got, []any{json.Number("1"), json.Number("2")}) {
+		t.Errorf("custom_nested = %#v", got)
+	}
+	if got := byName["nested-name"].Data["filesystem_observation"]; !reflect.DeepEqual(got, childCandidate.ObservationData()) {
+		t.Errorf("filesystem_observation = %#v, want complete candidate observation", got)
+	}
+	if byName["global-name"].Hostname != "test-host" {
+		t.Errorf("hostname = %q, want snapshot hostname", byName["global-name"].Hostname)
+	}
+	if byName["global-name"].Username == "" || byName["global-name"].EventTime.IsZero() {
+		t.Errorf("record attribution is incomplete: %+v", byName["global-name"])
+	}
+	statusData := status[0].Data
+	if statusData["source_entries"] != 42 || statusData["package_records"] != 5 || statusData["backpressure_events"] != 2 {
+		t.Errorf("status = %#v", statusData)
+	}
+	if statusData["partial"] != false {
+		t.Errorf("status partial = %#v, want false", statusData["partial"])
+	}
+}
+
+func TestNPMStreamKeepsAnchorPathUntilParentIsIdentified(t *testing.T) {
+	t.Run("incomplete anchor metadata", func(t *testing.T) {
+		base := t.TempDir()
+		project := filepath.Join(base, "project")
+		anchor := filepath.Join(project, "node_modules")
+		writeNPMManifest(t, project, `{"name":"project","version":"1"}`)
+		if err := os.MkdirAll(anchor, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		candidate := newNPMTestCandidateWithFields(
+			t,
+			base,
+			anchor,
+			npmAllTestMetadataFields()&^collection.FilesystemMetadataInode,
+			"bulk metadata incomplete",
+		)
+
+		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+			candidates: []collection.FilesystemCandidate{candidate},
+		}))
+		if err != nil {
+			t.Fatalf("Stream() error = %v", err)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || len(statuses) != 1 {
+			t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+		}
+		assertNPMAnchorPaths(t, ordinary[0], candidate, anchor, anchor)
+		if ordinary[0].EventTimeDesc != "observed filesystem entry creation time" {
+			t.Errorf("event_time_desc = %q, want neutral entry creation label", ordinary[0].EventTimeDesc)
+		}
+		if ordinary[0].Data["observation_error"] == nil {
+			t.Errorf("record = %#v, want incomplete-observation evidence", ordinary[0].Data)
+		}
+	})
+
+	t.Run("parent identification failure", func(t *testing.T) {
+		preserveNPMTestOperations(t)
+		base := t.TempDir()
+		project := filepath.Join(base, "project")
+		anchor := filepath.Join(project, "node_modules")
+		writeNPMManifest(t, project, `{"name":"project","version":"1"}`)
+		if err := os.MkdirAll(anchor, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		candidate := newNPMTestCandidate(t, base, anchor, "")
+		realFstat := npmFstat
+		calls := 0
+		injected := errors.New("injected parent identification failure")
+		npmFstat = func(fd int, stat *unix.Stat_t) error {
+			calls++
+			if calls == 2 {
+				return injected
+			}
+			return realFstat(fd, stat)
+		}
+
+		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+			candidates: []collection.FilesystemCandidate{candidate},
+		}))
+		if err != nil {
+			t.Fatalf("Stream() error = %v", err)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || len(statuses) != 1 {
+			t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+		}
+		assertNPMAnchorPaths(t, ordinary[0], candidate, anchor, anchor)
+		openError, ok := ordinary[0].Data["open_error"].(string)
+		if !ok || !strings.Contains(openError, injected.Error()) {
+			t.Errorf("open_error = %#v, want injected parent identification failure", ordinary[0].Data["open_error"])
+		}
+		if statuses[0].Data["open_errors"] != 1 {
+			t.Errorf("status = %#v, want one open error", statuses[0].Data)
+		}
+	})
+}
+
+func TestNPMStreamPreservesCollectorFieldsWhenManifestKeysCollide(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node_modules")
+	packagePath := filepath.Join(root, "collision-package")
+	manifestContent := []byte(`{
+		"name":"collision-package",
+		"version":"1.0.0",
+		"filesystem_observation":"manifest observation",
+		"path_installed":"/manifest/path",
+		"record_kind":"manifest kind",
+		"manifest_sha1":"manifest digest",
+		"evidence_partial":true
+	}`)
+	writeNPMManifest(t, packagePath, string(manifestContent))
+	candidate := newNPMTestCandidate(t, root, packagePath, "")
+
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{candidate},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	packages, status := splitNPMRecords(records)
+	if len(packages) != 1 || len(status) != 1 {
+		t.Fatalf("records = %d packages and %d status, want 1 and 1", len(packages), len(status))
+	}
+	record := packages[0]
+	wantDigest := sha1.Sum(manifestContent) // #nosec G401 -- SHA-1 is the required forensic evidence contract.
+	if got := record.Data["filesystem_observation"]; !reflect.DeepEqual(got, candidate.ObservationData()) {
+		t.Errorf("filesystem_observation = %#v, want collector observation", got)
+	}
+	if got := record.Data["path_installed"]; got != packagePath {
+		t.Errorf("path_installed = %#v, want %q", got, packagePath)
+	}
+	if got := record.Data["record_kind"]; got != npmPackageRecordKind {
+		t.Errorf("record_kind = %#v, want %q", got, npmPackageRecordKind)
+	}
+	if got := record.Data["manifest_sha1"]; got != hex.EncodeToString(wantDigest[:]) {
+		t.Errorf("manifest_sha1 = %#v, want collector digest", got)
+	}
+	if got := record.Data["evidence_partial"]; got != false {
+		t.Errorf("evidence_partial = %#v, want false", got)
+	}
+	manifest, ok := record.Data["manifest"].(map[string]any)
+	if !ok {
+		t.Fatalf("manifest = %#v, want complete dynamic map", record.Data["manifest"])
+	}
+	for key, want := range map[string]any{
+		"filesystem_observation": "manifest observation",
+		"path_installed":         "/manifest/path",
+		"record_kind":            "manifest kind",
+		"manifest_sha1":          "manifest digest",
+		"evidence_partial":       true,
+	} {
+		if got := manifest[key]; got != want {
+			t.Errorf("manifest[%q] = %#v, want %#v", key, got, want)
+		}
+	}
+}
+
+func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
+	collectorKeys := []string{
+		"record_kind",
+		"filesystem_observation",
+		"path_installed",
+		"evidence_partial",
+		"observation_error",
+		"discovery_role",
+		"node_modules_path",
+		"scope_packages_unexpanded",
+		"scope_container_records",
+		"target_packages_unexpanded",
+		"unexpanded_package_link_records",
+		"non_regular_reason",
+		"open_error",
+		"symlink_resolution_error",
+		"symlink",
+		"symlink_target",
+		"resolved_package_path",
+		"target_followed",
+		"dir_created",
+		"dir_modified",
+		"directory_identity",
+		"is_dependency",
+		"installed_by",
+		"installed_by_lookup_error",
+		"manifest",
+		"manifest_path",
+		"manifest_bytes",
+		"manifest_sha1",
+		"manifest_truncated",
+		"manifest_retained_bytes",
+		"manifest_raw",
+		"manifest_raw_encoding",
+		"read_error",
+		"directory_post_stat_error",
+		"candidate_post_stat_error",
+		"candidate_post_lstat_error",
+		"symlink_post_lstat_error",
+		"symlink_post_readlink_error",
+		"close_error",
+		"parse_error",
+		"validation_errors",
+		"integrity_error",
+		"integrity_issues",
+	}
+	manifest := make(map[string]any, len(collectorKeys)+1)
+	for _, key := range collectorKeys {
+		manifest[key] = "source:" + key
+	}
+	manifest["custom_unreserved"] = "mirrored"
+
+	data := make(map[string]any)
+	addNPMManifestData(data, manifest)
+	for _, key := range collectorKeys {
+		if key == "manifest" {
+			continue
+		}
+		if value, exists := data[key]; exists {
+			t.Errorf("collector-owned key %q was promoted with value %#v", key, value)
+		}
+	}
+	if got := data["custom_unreserved"]; got != "mirrored" {
+		t.Errorf("custom_unreserved = %#v, want mirrored", got)
+	}
+	retained, ok := data["manifest"].(map[string]any)
+	if !ok {
+		t.Fatalf("manifest = %#v, want complete source map", data["manifest"])
+	}
+	for _, key := range collectorKeys {
+		if got, want := retained[key], "source:"+key; got != want {
+			t.Errorf("manifest[%q] = %#v, want %#v", key, got, want)
+		}
+	}
+}
+
+func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "node_modules")
+	target := filepath.Join(base, "store", "real-package")
+	alias := filepath.Join(root, "alias")
+	writeNPMManifest(t, target, `{"name":"linked-name","version":"1.2.3"}`)
+	writeNPMManifest(t, filepath.Join(target, "node_modules", "child"), `{"name":"child","version":"1"}`)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "store", "real-package"), alias); err != nil {
+		t.Fatal(err)
+	}
+	candidate := newNPMTestCandidate(t, root, alias, "")
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	packages, statuses := splitNPMRecords(records)
+	if len(packages) != 1 {
+		t.Fatalf("package records = %d, want 1: %#v", len(packages), records)
+	}
+	data := packages[0].Data
+	resolved, err := filepath.EvalSymlinks(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data["symlink"] != true || data["target_followed"] != true || data["resolved_package_path"] != resolved {
+		t.Errorf("symlink evidence = %#v", data)
+	}
+	if data["filesystem_observation"] == nil || packages[0].SourcePath != alias || data["path_installed"] != alias {
+		t.Errorf("symlink provenance = %#v", packages[0])
+	}
+	if data["evidence_partial"] != true || data["target_packages_unexpanded"] != true {
+		t.Errorf("linked-package coverage evidence = %#v", data)
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("status records = %d, want 1", len(statuses))
+	}
+	status := statuses[0].Data
+	if status["package_records"] != 1 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
+		status["unexpanded_package_link_records"] != 1 || status["partial"] != true {
+		t.Errorf("status = %#v, want one partial package symlink with unexpanded children", status)
+	}
+}
+
+func TestNPMStreamReportsUnexpandedPackageLinkWhenManifestIsMissing(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "node_modules")
+	target := filepath.Join(base, "store", "real-package")
+	alias := filepath.Join(root, "alias")
+	for _, directory := range []string{root, target} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join("..", "store", "real-package"), alias); err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := newNPMTestCandidate(t, root, alias, "")
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{candidate},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	data := ordinary[0].Data
+	if data["target_followed"] != true || data["target_packages_unexpanded"] != true || data["evidence_partial"] != true {
+		t.Errorf("linked-package coverage evidence = %#v", data)
+	}
+	if readError, ok := data["read_error"].(string); !ok || !strings.Contains(readError, "open package.json") {
+		t.Errorf("read_error = %#v, want missing package.json error", data["read_error"])
+	}
+	status := statuses[0].Data
+	if status["package_records"] != 0 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
+		status["unexpanded_package_link_records"] != 1 || status["read_errors"] != 1 || status["partial"] != true {
+		t.Errorf("status = %#v, want one partial package symlink with a missing manifest", status)
+	}
+}
+
+func TestNPMStreamEmitsSymlinkScopeContainerWithoutExpansion(t *testing.T) {
+	preserveNPMTestOperations(t)
+	base := t.TempDir()
+	root := filepath.Join(base, "node_modules")
+	target := filepath.Join(base, "scope-target")
+	writeNPMManifest(t, filepath.Join(target, "child"), `{"name":"@scope/child","version":"1"}`)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scopePath := filepath.Join(root, "@scope")
+	linkText := filepath.Join("..", "scope-target")
+	if err := os.Symlink(linkText, scopePath); err != nil {
+		t.Fatal(err)
+	}
+	candidate := newNPMTestCandidate(t, root, scopePath, "")
+	npmLstat = func(string, *unix.Stat_t) error {
+		t.Error("scope container was inspected after provider observation")
+		return errors.New("unexpected lstat")
+	}
+	npmReadlink = func(string) (string, error) {
+		t.Error("scope container target was read by the module")
+		return "", errors.New("unexpected readlink")
+	}
+
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{candidate},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	data := ordinary[0].Data
+	if data["discovery_role"] != "scope_container" || data["target_followed"] != false ||
+		data["scope_packages_unexpanded"] != true || data["evidence_partial"] != true {
+		t.Errorf("scope evidence = %#v", data)
+	}
+	if data["symlink"] != true || data["symlink_target"] != linkText || data["resolved_package_path"] != nil {
+		t.Errorf("scope link evidence = %#v", data)
+	}
+	if got := data["filesystem_observation"]; !reflect.DeepEqual(got, candidate.ObservationData()) {
+		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
+	}
+	status := statuses[0].Data
+	if status["scope_container_records"] != 1 || status["partial_records"] != 1 || status["non_regular_records"] != 1 {
+		t.Errorf("status = %#v, want one partial scope container", status)
+	}
+}
+
+func TestNPMStreamEmitsNonDirectoryScopeContainer(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scopePath := filepath.Join(root, "@scope")
+	if err := os.WriteFile(scopePath, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	candidate := newNPMTestCandidate(t, root, scopePath, "")
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{candidate},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	data := ordinary[0].Data
+	if data["discovery_role"] != "scope_container" || data["target_followed"] != false ||
+		data["scope_packages_unexpanded"] != true || data["evidence_partial"] != true || data["symlink"] != nil {
+		t.Errorf("scope evidence = %#v", data)
+	}
+	if got := data["filesystem_observation"]; !reflect.DeepEqual(got, candidate.ObservationData()) {
+		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
+	}
+	if statuses[0].Data["scope_container_records"] != 1 {
+		t.Errorf("status = %#v, want one scope container", statuses[0].Data)
+	}
+}
+
+func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
+	root := t.TempDir()
+	missingManifest := filepath.Join(root, "node_modules", "missing-manifest")
+	malformed := filepath.Join(root, "node_modules", "malformed")
+	missingFields := filepath.Join(root, "node_modules", "missing-fields")
+	regularFile := filepath.Join(root, "node_modules", "not-a-directory")
+	for _, path := range []string{missingManifest, malformed, missingFields} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(malformed, npmManifestName), []byte(`{"name":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeNPMManifest(t, missingFields, `{"description":"kept despite missing identity fields"}`)
+	if err := os.WriteFile(regularFile, []byte("not a package directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	validForMissingIdentity := filepath.Join(root, "node_modules", "missing-identity")
+	writeNPMManifest(t, validForMissingIdentity, `{"name":"hidden","version":"1"}`)
+	missingIdentityCandidate := newNPMTestCandidateWithFields(t, root, validForMissingIdentity,
+		npmAllTestMetadataFields()&^collection.FilesystemMetadataInode, "bulk metadata incomplete")
+	candidates := []collection.FilesystemCandidate{
+		missingIdentityCandidate,
+		newNPMTestCandidate(t, root, missingManifest, ""),
+		newNPMTestCandidate(t, root, malformed, ""),
+		newNPMTestCandidate(t, root, missingFields, ""),
+		newNPMTestCandidate(t, root, regularFile, ""),
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 5 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 5 and 1", len(ordinary), len(statuses))
+	}
+	fields := map[string]bool{}
+	for _, record := range ordinary {
+		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != true {
+			t.Errorf("partial record lacks complete provenance: %#v", record.Data)
+		}
+		for _, field := range []string{"observation_error", "read_error", "parse_error", "validation_errors", "non_regular_reason"} {
+			if _, ok := record.Data[field]; ok {
+				fields[field] = true
+			}
+		}
+	}
+	for _, field := range []string{"observation_error", "read_error", "parse_error", "validation_errors", "non_regular_reason"} {
+		if !fields[field] {
+			t.Errorf("no partial record has %s", field)
+		}
+	}
+	status := statuses[0].Data
+	if status["partial"] != true || status["partial_records"] != 5 || status["parse_errors"] != 1 || status["validation_errors"] != 1 {
+		t.Errorf("status = %#v", status)
+	}
+	observationError, ok := ordinary[0].Data["observation_error"].(string)
+	if !ok || !strings.Contains(observationError, "bulk metadata incomplete") || !strings.Contains(observationError, "inode") {
+		t.Errorf("observation_error = %#v, want provider error and missing identity detail", ordinary[0].Data["observation_error"])
+	}
+}
+
+func TestNPMStreamUsesArtifactAccurateTimestampDescriptions(t *testing.T) {
+	tests := []struct {
+		name      string
+		directory bool
+		fields    collection.FilesystemMetadataField
+		wantDesc  string
+		wantTime  string
+	}{
+		{
+			name:     "non-directory birth time",
+			fields:   collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataBirthTime,
+			wantDesc: "observed filesystem entry creation time",
+			wantTime: "birth",
+		},
+		{
+			name:     "non-directory modification fallback",
+			fields:   collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataModificationTime,
+			wantDesc: "observed filesystem entry modification time",
+			wantTime: "modification",
+		},
+		{
+			name:     "non-directory collection fallback",
+			fields:   collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode,
+			wantDesc: "collection time (observed filesystem entry timestamps unavailable)",
+			wantTime: "collection",
+		},
+		{
+			name:      "opened package directory",
+			directory: true,
+			fields:    npmAllTestMetadataFields(),
+			wantDesc:  "directory creation time",
+			wantTime:  "birth",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "node_modules")
+			path := filepath.Join(root, "timestamp-package")
+			if test.directory {
+				writeNPMManifest(t, path, `{"name":"timestamp-package","version":"1"}`)
+			} else {
+				if err := os.MkdirAll(root, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("not a directory"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			candidate := newNPMTestCandidateWithFields(t, root, path, test.fields, "")
+
+			records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+				candidates: []collection.FilesystemCandidate{candidate},
+			}))
+			if err != nil {
+				t.Fatalf("Stream() error = %v", err)
+			}
+			ordinary, _ := splitNPMRecords(records)
+			if len(ordinary) != 1 {
+				t.Fatalf("ordinary records = %d, want 1", len(ordinary))
+			}
+			record := ordinary[0]
+			if record.EventTimeDesc != test.wantDesc {
+				t.Errorf("event_time_desc = %q, want %q", record.EventTimeDesc, test.wantDesc)
+			}
+			identity := candidate.Identity()
+			var wantTime time.Time
+			switch test.wantTime {
+			case "birth":
+				wantTime = time.Unix(identity.BTimeSec, identity.BTimeNsec).UTC()
+			case "modification":
+				wantTime = time.Unix(identity.MTimeSec, identity.MTimeNsec).UTC()
+			case "collection":
+				wantTime = record.Collected
+			default:
+				t.Fatalf("unknown test time source %q", test.wantTime)
+			}
+			if !record.EventTime.Equal(wantTime) {
+				t.Errorf("event_time = %s, want %s", record.EventTime, wantTime)
+			}
+		})
+	}
+}
+
+func TestNPMStreamRetainsBoundedPrefixAndHashesWholeManifest(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node_modules")
+	directory := filepath.Join(root, "oversized")
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("x"), npmManifestRetainedBytes-1)
+	content = append(content, []byte("€")...)
+	content = append(content, bytes.Repeat([]byte("y"), 12345)...)
+	if err := os.WriteFile(filepath.Join(directory, npmManifestName), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	candidate := newNPMTestCandidate(t, root, directory, "")
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, _ := splitNPMRecords(records)
+	if len(ordinary) != 1 {
+		t.Fatalf("ordinary records = %d, want 1", len(ordinary))
+	}
+	data := ordinary[0].Data
+	digest := sha1.Sum(content) // #nosec G401 -- independent expected SHA-1 evidence.
+	if data["manifest_sha1"] != hex.EncodeToString(digest[:]) || data["manifest_bytes"] != int64(len(content)) {
+		t.Errorf("whole-stream evidence = sha1 %#v bytes %#v", data["manifest_sha1"], data["manifest_bytes"])
+	}
+	retained := content[:npmManifestRetainedBytes]
+	if utf8.Valid(retained) {
+		t.Fatal("test retained prefix is valid UTF-8, want a prefix that ends inside a rune")
+	}
+	if data["manifest_retained_bytes"] != npmManifestRetainedBytes {
+		t.Errorf("retained evidence is not bounded: %#v", data)
+	}
+	assertNPMSerializedManifestRaw(t, ordinary[0], retained, "base64")
+	if _, exists := data["sha256"]; exists {
+		t.Error("unexpected SHA-256 field")
+	}
+}
+
+func TestNPMStreamRejectsAndPreservesInvalidUTF8Manifest(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node_modules")
+	directory := filepath.Join(root, "invalid-utf8")
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := append([]byte(`{"name":"pack`), 0xff)
+	content = append(content, []byte(`age","version":"1"}`)...)
+	if err := os.WriteFile(filepath.Join(directory, npmManifestName), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	candidate := newNPMTestCandidate(t, root, directory, "")
+
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{candidate},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	parseError, ok := ordinary[0].Data["parse_error"].(string)
+	if !ok || !strings.Contains(parseError, "not valid UTF-8") {
+		t.Errorf("parse_error = %#v, want invalid UTF-8 error", ordinary[0].Data["parse_error"])
+	}
+	if _, exists := ordinary[0].Data["manifest"]; exists {
+		t.Errorf("manifest = %#v, want no silently repaired parsed manifest", ordinary[0].Data["manifest"])
+	}
+	assertNPMSerializedManifestRaw(t, ordinary[0], content, "base64")
+	if statuses[0].Data["parse_errors"] != 1 || statuses[0].Data["partial"] != true {
+		t.Errorf("status = %#v, want one partial parse error", statuses[0].Data)
+	}
+}
+
+func TestNPMManifestRawSerializationKeepsValidUTF8AsText(t *testing.T) {
+	raw := []byte(`{"name":"incomplete"`)
+	data := map[string]any{}
+	addNPMManifestRaw(data, raw)
+	record := types.Record{Data: data}
+
+	assertNPMSerializedManifestRaw(t, record, raw, "utf-8")
+}
+
+func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) {
+	t.Run("handle acquisition", func(t *testing.T) {
+		plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{npmModuleName: module{}.Plan()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := collection.NewRun(testNPMSnapshot(), plans)
+		var records []types.Record
+		err = module{}.Stream(t.Context(), run, func(record types.Record) error { records = append(records, record); return nil })
+		if err == nil {
+			t.Fatal("Stream() error = nil, want missing handle error")
+		}
+		_, statuses := splitNPMRecords(records)
+		if len(statuses) != 1 || statuses[0].Data["acquisition_error"] == "" {
+			t.Errorf("records = %#v", records)
+		}
+	})
+
+	t.Run("callback", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "node_modules")
+		directory := filepath.Join(root, "pkg")
+		writeNPMManifest(t, directory, `{"name":"pkg","version":"1"}`)
+		run := newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{newNPMTestCandidate(t, root, directory, "")}})
+		sentinel := errors.New("stop output")
+		calls := 0
+		err := module{}.Stream(t.Context(), run, func(types.Record) error { calls++; return sentinel })
+		if !errors.Is(err, sentinel) || calls != 1 {
+			t.Fatalf("error = %v calls = %d, want sentinel and one", err, calls)
+		}
+	})
+
+	t.Run("pre-canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		calls := 0
+		err := module{}.Stream(ctx, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), func(types.Record) error { calls++; return nil })
+		if !errors.Is(err, context.Canceled) || calls != 0 {
+			t.Fatalf("error = %v calls = %d", err, calls)
+		}
+	})
+
+	t.Run("provider failure is status", func(t *testing.T) {
+		summary := collection.FilesystemSummary{PrepareError: "prepare failed", WalkError: "walk failed", IssueCount: 1,
+			Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/root", Error: "denied"}}}
+		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{summary: summary}))
+		if err != nil {
+			t.Fatalf("Stream() error = %v", err)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 0 || len(statuses) != 1 || statuses[0].Data["partial"] != true || statuses[0].Data["walk_error"] != "walk failed" {
+			t.Errorf("records = %#v", records)
+		}
+	})
+}
+
+func TestNPMStreamDetectsCandidateChangeBeforeRead(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "node_modules")
+	directory := filepath.Join(root, "changed")
+	writeNPMManifest(t, directory, `{"name":"changed","version":"1"}`)
+	candidate := newNPMTestCandidate(t, root, directory, "")
+	if err := os.Chmod(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, _ := splitNPMRecords(records)
+	if len(ordinary) != 1 || ordinary[0].Data["integrity_error"] == nil || ordinary[0].Data["filesystem_observation"] == nil {
+		t.Errorf("records = %#v", records)
+	}
+}
+
+func TestNPMStreamPreservesPostReadOperationErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		anchor  bool
+		symlink bool
+		issue   string
+		field   string
+		install func(error)
+	}{
+		{
+			name:   "candidate fstat",
+			anchor: true,
+			issue:  "candidate_post_stat_failed",
+			field:  "candidate_post_stat_error",
+			install: func(injected error) {
+				npmCandidatePostFstat = func(int, *unix.Stat_t) error { return injected }
+			},
+		},
+		{
+			name:  "candidate lstat",
+			issue: "candidate_post_lstat_failed",
+			field: "candidate_post_lstat_error",
+			install: func(injected error) {
+				npmCandidatePostLstat = func(string, *unix.Stat_t) error { return injected }
+			},
+		},
+		{
+			name:    "symlink lstat",
+			symlink: true,
+			issue:   "symlink_post_lstat_failed",
+			field:   "symlink_post_lstat_error",
+			install: func(injected error) {
+				npmCandidatePostLstat = func(string, *unix.Stat_t) error { return injected }
+			},
+		},
+		{
+			name:    "symlink readlink",
+			symlink: true,
+			issue:   "symlink_post_readlink_failed",
+			field:   "symlink_post_readlink_error",
+			install: func(injected error) {
+				npmCandidatePostReadlink = func(string) (string, error) { return "", injected }
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			preserveNPMTestOperations(t)
+			base := t.TempDir()
+			root := filepath.Join(base, "node_modules")
+			packagePath := filepath.Join(root, "package")
+			if test.anchor {
+				root = base
+				packagePath = filepath.Join(base, "project", "node_modules")
+				writeNPMManifest(t, filepath.Dir(packagePath), `{"name":"project","version":"1"}`)
+				if err := os.MkdirAll(packagePath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else if test.symlink {
+				target := filepath.Join(base, "store", "package")
+				writeNPMManifest(t, target, `{"name":"package","version":"1"}`)
+				if err := os.MkdirAll(root, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join("..", "store", "package"), packagePath); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeNPMManifest(t, packagePath, `{"name":"package","version":"1"}`)
+			}
+			candidate := newNPMTestCandidate(t, root, packagePath, "")
+			injected := errors.New("injected " + test.name + " failure")
+			test.install(injected)
+
+			records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+				candidates: []collection.FilesystemCandidate{candidate},
+			}))
+			if err != nil {
+				t.Fatalf("Stream() error = %v", err)
+			}
+			packages, statuses := splitNPMRecords(records)
+			if len(packages) != 1 || len(statuses) != 1 {
+				t.Fatalf("records = %d packages and %d status, want 1 and 1", len(packages), len(statuses))
+			}
+			data := packages[0].Data
+			issues, ok := data["integrity_issues"].([]string)
+			if !ok || !slices.Contains(issues, test.issue) {
+				t.Errorf("integrity_issues = %#v, want %q", data["integrity_issues"], test.issue)
+			}
+			detail, ok := data[test.field].(string)
+			if !ok || !strings.Contains(detail, injected.Error()) || !strings.Contains(detail, packagePath) {
+				t.Errorf("%s = %#v, want operation error and path", test.field, data[test.field])
+			}
+			if statuses[0].Data["integrity_errors"] != 1 {
+				t.Errorf("status = %#v, want one integrity error", statuses[0].Data)
+			}
+		})
+	}
+}
+
+func TestReadNPMManifestJoinsCloseErrorAfterCancellation(t *testing.T) {
+	preserveNPMTestOperations(t)
+	packagePath := filepath.Join(t.TempDir(), "package")
+	writeNPMManifest(t, packagePath, `{"name":"package","version":"1"}`)
+	directory, _, err := openNPMDirectory(packagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realClose := npmFileClose
+	t.Cleanup(func() { _ = realClose(directory) })
+	closeFailure := errors.New("injected manifest close failure")
+	npmFileClose = func(file *os.File) error {
+		closeErr := realClose(file)
+		if file.Name() == npmManifestName {
+			return errors.Join(closeErr, closeFailure)
+		}
+		return closeErr
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errors.New("injected cancellation"))
+
+	_, _, _, err = readNPMManifest(ctx, directory)
+	if !errors.Is(err, context.Cause(ctx)) || !errors.Is(err, closeFailure) {
+		t.Fatalf("readNPMManifest() error = %v, want cancellation and close failure", err)
+	}
+}
+
+func TestOpenNPMPackageCandidateJoinsCloseErrorAfterIntegrityMismatch(t *testing.T) {
+	preserveNPMTestOperations(t)
+	root := filepath.Join(t.TempDir(), "node_modules")
+	packagePath := filepath.Join(root, "changed")
+	writeNPMManifest(t, packagePath, `{"name":"changed","version":"1"}`)
+	candidate := newNPMTestCandidate(t, root, packagePath, "")
+	if err := os.Chmod(packagePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realClose := npmFileClose
+	closeFailure := errors.New("injected candidate close failure")
+	npmFileClose = func(file *os.File) error {
+		closeErr := realClose(file)
+		if file.Name() == packagePath {
+			return errors.Join(closeErr, closeFailure)
+		}
+		return closeErr
+	}
+
+	access, field, err := openNPMPackageCandidate(candidate, false)
+	if access != nil || field != "integrity_error" || !errors.Is(err, closeFailure) {
+		t.Fatalf("openNPMPackageCandidate() = %#v, %q, %v, want integrity and close failure", access, field, err)
+	}
+}
+
+func TestNPMStreamPreservesCachedInstalledByLookupFailures(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "project")
+	firstPackage := filepath.Join(project, "node_modules", "first")
+	secondPackage := filepath.Join(project, "node_modules", "second")
+	writeNPMManifest(t, project, `{malformed`)
+	writeNPMManifest(t, firstPackage, `{"name":"first","version":"1"}`)
+	writeNPMManifest(t, secondPackage, `{"name":"second","version":"1"}`)
+
+	handle := &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{
+			newNPMTestCandidate(t, home, firstPackage, ""),
+			newNPMTestCandidate(t, home, secondPackage, ""),
+		},
+		before: func(index int) {
+			if index != 1 {
+				return
+			}
+			// A repeated lookup would now succeed. Both records must retain the
+			// first cached failure instead.
+			writeNPMManifest(t, project, `{"name":"repaired-project","version":"1"}`)
+		},
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, handle))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	packages, statuses := splitNPMRecords(records)
+	if len(packages) != 2 || len(statuses) != 1 {
+		t.Fatalf("records = %d packages and %d status, want 2 and 1", len(packages), len(statuses))
+	}
+	firstError, ok := packages[0].Data["installed_by_lookup_error"].(string)
+	if !ok || firstError == "" {
+		t.Fatalf("first installed_by_lookup_error = %#v", packages[0].Data["installed_by_lookup_error"])
+	}
+	for _, record := range packages {
+		if got := record.Data["installed_by"]; got != "project" {
+			t.Errorf("installed_by = %#v, want project", got)
+		}
+		if got := record.Data["installed_by_lookup_error"]; got != firstError {
+			t.Errorf("installed_by_lookup_error = %#v, want cached %q", got, firstError)
+		}
+		if got := record.Data["evidence_partial"]; got != true {
+			t.Errorf("evidence_partial = %#v, want true", got)
+		}
+	}
+	status := statuses[0].Data
+	if status["installed_by_lookup_errors"] != 2 || status["partial_records"] != 2 || status["partial"] != true {
+		t.Errorf("status = %#v, want two cached lookup failures", status)
+	}
+}
+
+func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testing.T) {
+	tests := []struct {
+		name        string
+		parentFirst bool
+	}{
+		{name: "parent before child", parentFirst: true},
+		{name: "child before parent"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			home := t.TempDir()
+			project := filepath.Join(home, "project")
+			anchor := filepath.Join(project, "node_modules")
+			child := filepath.Join(anchor, "child")
+			oversizedName := strings.Repeat("p", npmInstalledByNameBytes+1)
+			writeNPMManifest(t, project, `{"name":"`+oversizedName+`","version":"1"}`)
+			writeNPMManifest(t, child, `{"name":"child","version":"1"}`)
+
+			parentCandidate := newNPMTestCandidate(t, home, anchor, "")
+			childCandidate := newNPMTestCandidate(t, home, child, "")
+			candidates := []collection.FilesystemCandidate{childCandidate, parentCandidate}
+			if test.parentFirst {
+				candidates[0], candidates[1] = candidates[1], candidates[0]
+			}
+			records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+			if err != nil {
+				t.Fatalf("Stream() error = %v", err)
+			}
+			packages, statuses := splitNPMRecords(records)
+			if len(packages) != 2 || len(statuses) != 1 {
+				t.Fatalf("records = %d packages and %d status, want 2 and 1", len(packages), len(statuses))
+			}
+
+			byName := npmRecordsByName(packages)
+			parent := byName[oversizedName]
+			if parent.Data == nil {
+				t.Fatal("parent package record is absent")
+			}
+			manifest, ok := parent.Data["manifest"].(map[string]any)
+			if !ok || manifest["name"] != oversizedName || parent.Data["name"] != oversizedName {
+				t.Error("parent name was not preserved in the complete manifest and record")
+			}
+			if parent.Data["evidence_partial"] != false || parent.Data["installed_by_lookup_error"] != nil {
+				t.Errorf("parent evidence = %#v, want a complete parent record", parent.Data)
+			}
+
+			childRecord := byName["child"]
+			if childRecord.Data == nil {
+				t.Fatal("child package record is absent")
+			}
+			lookupError, ok := childRecord.Data["installed_by_lookup_error"].(string)
+			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != true ||
+				!ok || !strings.Contains(lookupError, "installed-by cache limit") {
+				t.Errorf("child attribution evidence = %#v, want bounded path fallback", childRecord.Data)
+			}
+			if strings.Contains(lookupError, oversizedName) {
+				t.Error("installed-by lookup error retained the oversized parent name")
+			}
+
+			status := statuses[0].Data
+			if status["package_records"] != 2 || status["partial_records"] != 1 ||
+				status["installed_by_lookup_errors"] != 1 || status["partial"] != true {
+				t.Errorf("status = %#v, want one partial child attribution", status)
+			}
+		})
+	}
+}
+
+func TestNPMInstalledByNameChecksParentDirectoryAfterRead(t *testing.T) {
+	tests := []struct {
+		name          string
+		install       func(error)
+		wantErrorText string
+	}{
+		{
+			name: "post-read stat failure",
+			install: func(injected error) {
+				npmParentDirectoryPostFstat = func(int, *unix.Stat_t) error { return injected }
+			},
+			wantErrorText: "fstat parent package directory",
+		},
+		{
+			name: "post-read identity change",
+			install: func(_ error) {
+				npmParentDirectoryPostFstat = func(fd int, stat *unix.Stat_t) error {
+					if err := unix.Fstat(fd, stat); err != nil {
+						return err
+					}
+					stat.Mtim.Nsec++
+					return nil
+				}
+			},
+			wantErrorText: "mtime_changed",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			preserveNPMTestOperations(t)
+			project := filepath.Join(t.TempDir(), "project")
+			writeNPMManifest(t, project, `{"name":"real-project","version":"1"}`)
+			injected := errors.New("injected parent post-read stat failure")
+			test.install(injected)
+			cache := newNPMBoundedCache[npmInstalledByCacheEntry](2)
+
+			name, err := npmInstalledByName(t.Context(), project, "fallback-project", cache)
+			if name != "fallback-project" || err == nil {
+				t.Fatalf("npmInstalledByName() = %q, %v, want fallback and error", name, err)
+			}
+			if !strings.Contains(err.Error(), project) || !strings.Contains(err.Error(), test.wantErrorText) {
+				t.Errorf("error = %q, want path and %q", err, test.wantErrorText)
+			}
+
+			npmParentDirectoryPostFstat = func(int, *unix.Stat_t) error {
+				t.Error("cached parent result performed another post-read stat")
+				return nil
+			}
+			cachedName, cachedErr := npmInstalledByName(t.Context(), project, "different-fallback", cache)
+			if cachedName != name || cachedErr == nil || cachedErr.Error() != err.Error() {
+				t.Errorf("cached result = %q, %v, want %q, %v", cachedName, cachedErr, name, err)
+			}
+		})
+	}
+}
+
+func TestNPMInstalledByNameSurfacesParentDirectoryCloseFailure(t *testing.T) {
+	preserveNPMTestOperations(t)
+	project := filepath.Join(t.TempDir(), "project")
+	writeNPMManifest(t, project, `{"name":"real-project","version":"1"}`)
+	closeFailure := errors.New("injected parent directory close failure")
+	realClose := npmFileClose
+	npmFileClose = func(file *os.File) error {
+		closeErr := realClose(file)
+		if file.Name() == project {
+			return errors.Join(closeErr, closeFailure)
+		}
+		return closeErr
+	}
+
+	name, err := npmInstalledByName(
+		t.Context(),
+		project,
+		"fallback-project",
+		newNPMBoundedCache[npmInstalledByCacheEntry](2),
+	)
+	if name != "fallback-project" || err == nil || !strings.Contains(err.Error(), closeFailure.Error()) {
+		t.Fatalf("npmInstalledByName() = %q, %v, want fallback and close failure", name, err)
+	}
+}
+
+func TestNPMInstalledByNameBoundsCachedName(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "project")
+	writeNPMManifest(t, project, `{"name":"`+strings.Repeat("x", npmInstalledByNameBytes+1)+`","version":"1"}`)
+	cache := newNPMBoundedCache[npmInstalledByCacheEntry](2)
+
+	name, err := npmInstalledByName(t.Context(), project, "fallback-project", cache)
+	if name != "fallback-project" || err == nil || !strings.Contains(err.Error(), "installed-by cache limit") {
+		t.Fatalf("npmInstalledByName() = %q, %v, want bounded fallback and error", name, err)
+	}
+	entry, ok := cache.get(project)
+	if !ok || entry.name != "fallback-project" || strings.Contains(entry.errorText, strings.Repeat("x", npmInstalledByNameBytes)) {
+		t.Fatalf("cached entry = %#v, %v, want bounded fallback evidence", entry, ok)
+	}
+}
+
+func TestNPMInstalledByNameAcceptsMaximumCachedName(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "project")
+	want := strings.Repeat("x", npmInstalledByNameBytes)
+	writeNPMManifest(t, project, `{"name":"`+want+`","version":"1"}`)
+	cache := newNPMBoundedCache[npmInstalledByCacheEntry](2)
+
+	name, err := npmInstalledByName(t.Context(), project, "fallback-project", cache)
+	if err != nil {
+		t.Fatalf("npmInstalledByName() error = %v", err)
+	}
+	if name != want {
+		t.Fatalf("npmInstalledByName() length = %d, want %d", len(name), len(want))
+	}
+	entry, ok := cache.get(project)
+	if !ok || entry.name != want || entry.errorText != "" {
+		t.Fatalf("cached entry length = %d, error = %q, present = %v; want complete maximum-length name", len(entry.name), entry.errorText, ok)
+	}
+}
+
+func TestNPMBoundedCacheIsBounded(t *testing.T) {
+	cache := newNPMBoundedCache[string](2)
+	cache.put("a", "one")
+	cache.put("b", "two")
+	cache.put("c", "three")
+	if len(cache.values) != 2 {
+		t.Fatalf("cache size = %d, want 2", len(cache.values))
+	}
+	if _, ok := cache.get("a"); ok {
+		t.Error("oldest entry was not evicted")
+	}
+}
+
+func preserveNPMTestOperations(t *testing.T) {
+	t.Helper()
+	fstat := npmFstat
+	lstat := npmLstat
+	readlink := npmReadlink
+	fileClose := npmFileClose
+	descriptorClose := npmDescriptorClose
+	parentDirectoryPostFstat := npmParentDirectoryPostFstat
+	candidatePostFstat := npmCandidatePostFstat
+	candidatePostLstat := npmCandidatePostLstat
+	candidatePostReadlink := npmCandidatePostReadlink
+	t.Cleanup(func() {
+		npmFstat = fstat
+		npmLstat = lstat
+		npmReadlink = readlink
+		npmFileClose = fileClose
+		npmDescriptorClose = descriptorClose
+		npmParentDirectoryPostFstat = parentDirectoryPostFstat
+		npmCandidatePostFstat = candidatePostFstat
+		npmCandidatePostLstat = candidatePostLstat
+		npmCandidatePostReadlink = candidatePostReadlink
+	})
+}
+
+func writeNPMManifest(t *testing.T, directory, content string) {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", directory, err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, npmManifestName), []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile(package.json): %v", err)
+	}
+}
+
+func newNPMTestCandidate(t *testing.T, root, path, observationError string) collection.FilesystemCandidate {
+	t.Helper()
+	return newNPMTestCandidateWithFields(t, root, path, npmAllTestMetadataFields(), observationError)
+}
+
+func newNPMTestCandidateWithFields(t *testing.T, root, path string, fields collection.FilesystemMetadataField, observationError string) collection.FilesystemCandidate {
+	t.Helper()
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		t.Fatalf("Lstat(%q): %v", path, err)
+	}
+	identity := npmIdentityFromStat(stat)
+	metadata, err := collection.NewFilesystemMetadata("lstat", identity, 0, 0, fields)
+	if err != nil {
+		t.Fatalf("NewFilesystemMetadata(): %v", err)
+	}
+	var mode os.FileMode
+	switch uint32(stat.Mode) & uint32(unix.S_IFMT) {
+	case uint32(unix.S_IFDIR):
+		mode = fs.ModeDir
+	case uint32(unix.S_IFLNK):
+		mode = fs.ModeSymlink
+	default:
+		mode = 0
+	}
+	linkTarget := ""
+	if mode&fs.ModeSymlink != 0 {
+		linkTarget, _ = os.Readlink(path)
+	}
+	candidate, err := collection.NewFilesystemCandidateWithMetadata(root, path, mode, metadata, linkTarget, observationError,
+		[]collection.FilesystemInterest{collection.FilesystemInterestNPMManifests})
+	if err != nil {
+		t.Fatalf("NewFilesystemCandidateWithMetadata(): %v", err)
+	}
+	return candidate
+}
+
+func npmAllTestMetadataFields() collection.FilesystemMetadataField {
+	return collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataStatGeneration |
+		collection.FilesystemMetadataAccessMask | collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+		collection.FilesystemMetadataUID | collection.FilesystemMetadataGID | collection.FilesystemMetadataLogicalSize |
+		collection.FilesystemMetadataFlags | collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+		collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+}
+
+func testNPMSnapshot() collection.Snapshot {
+	return collection.NewSnapshot("test-collection", time.Unix(1, 0).UTC(), "test-host")
+}
+
+func newNPMTestRun(t *testing.T, handle collection.FilesystemHandle) *collection.Run {
+	t.Helper()
+	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{npmModuleName: module{}.Plan()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handles, err := collection.WithFilesystemHandles(map[string]collection.FilesystemHandle{npmModuleName: handle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return collection.NewRun(testNPMSnapshot(), plans, handles)
+}
+
+func streamNPMTest(ctx context.Context, run *collection.Run) ([]types.Record, error) {
+	var records []types.Record
+	err := module{}.Stream(ctx, run, func(record types.Record) error { records = append(records, record); return nil })
+	return records, err
+}
+
+func splitNPMRecords(records []types.Record) ([]types.Record, []types.Record) {
+	var ordinary, status []types.Record
+	for _, record := range records {
+		if record.Data["record_kind"] == npmStatusRecordKind {
+			status = append(status, record)
+		} else {
+			ordinary = append(ordinary, record)
+		}
+	}
+	return ordinary, status
+}
+
+func npmRecordsByName(records []types.Record) map[string]types.Record {
+	result := make(map[string]types.Record, len(records))
+	for _, record := range records {
+		if name, ok := record.Data["name"].(string); ok {
+			result[name] = record
+		}
+	}
+	return result
+}
+
+func assertNPMAnchorPaths(
+	t *testing.T,
+	record types.Record,
+	candidate collection.FilesystemCandidate,
+	anchorPath, installedPath string,
+) {
+	t.Helper()
+	if record.SourcePath != installedPath || record.Data["path_installed"] != installedPath {
+		t.Errorf(
+			"installed path = source %q data %#v, want %q",
+			record.SourcePath,
+			record.Data["path_installed"],
+			installedPath,
+		)
+	}
+	if record.Data["node_modules_path"] != anchorPath {
+		t.Errorf("node_modules_path = %#v, want %q", record.Data["node_modules_path"], anchorPath)
+	}
+	observation, ok := record.Data["filesystem_observation"].(map[string]any)
+	if !ok {
+		t.Fatalf("filesystem_observation = %#v, want map", record.Data["filesystem_observation"])
+	}
+	if !reflect.DeepEqual(observation, candidate.ObservationData()) || observation["path"] != anchorPath {
+		t.Errorf("filesystem_observation = %#v, want complete anchor observation for %q", observation, anchorPath)
+	}
+}
+
+func assertNPMSerializedManifestRaw(t *testing.T, record types.Record, want []byte, wantEncoding string) {
+	t.Helper()
+	line, err := record.JSONLine()
+	if err != nil {
+		t.Fatalf("JSONLine() error = %v", err)
+	}
+	var decoded types.Record
+	if err := json.Unmarshal(line, &decoded); err != nil {
+		t.Fatalf("Unmarshal(JSONLine()) error = %v", err)
+	}
+	if got := decoded.Data["manifest_raw_encoding"]; got != wantEncoding {
+		t.Fatalf("manifest_raw_encoding = %#v, want %q", got, wantEncoding)
+	}
+	raw, ok := decoded.Data["manifest_raw"].(string)
+	if !ok {
+		t.Fatalf("manifest_raw = %#v, want string", decoded.Data["manifest_raw"])
+	}
+	got := []byte(raw)
+	if wantEncoding == "base64" {
+		got, err = base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			t.Fatalf("DecodeString(manifest_raw) error = %v", err)
+		}
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("serialized manifest bytes differ: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func assertNPMContext(t *testing.T, record types.Record, dependency bool, installedBy, path string) {
+	t.Helper()
+	if record.Data == nil {
+		t.Fatalf("record for %q is absent", path)
+	}
+	if record.Data["is_dependency"] != dependency || record.Data["installed_by"] != installedBy || record.Data["path_installed"] != path || record.SourcePath != path {
+		t.Errorf("package context = %#v source=%q", record.Data, record.SourcePath)
+	}
+	if !strings.HasSuffix(record.Data["manifest_path"].(string), npmManifestName) || record.Data["manifest_sha1"] == "" {
+		t.Errorf("manifest evidence = %#v", record.Data)
+	}
+}

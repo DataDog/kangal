@@ -1,0 +1,11 @@
+#!/bin/sh
+# atrun uid=501 gid=20
+# mail jsmith 0
+umask 22
+PATH=/usr/local/bin:/usr/bin:/bin; export PATH
+HOME=/Users/jsmith; export HOME
+cd /Users/jsmith || {
+	echo 'Cannot cd to /Users/jsmith' 1>&2
+	exit 1
+}
+/usr/bin/logger -t maintenance-task completed
