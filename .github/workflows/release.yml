@@ -1,15 +1,9 @@
 name: release
 
+# Manual trigger only until release.yml moves to dd-octo-sts. The follow-up
+# restores the push trigger on main (with the same paths-ignore list).
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.gitignore'
-      - 'mkdocs.yml'
-      - 'requirements-docs.txt'
+  workflow_dispatch:
 
 permissions:
   contents: write
