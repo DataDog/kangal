@@ -1,12 +1,26 @@
+version: "2"
 run:
   timeout: 5m
 linters:
+  # The default "standard" set: errcheck, govet, ineffassign, staticcheck, unused.
+  settings:
+    staticcheck:
+      # Keep the v1 scope (staticcheck + gosimple). The style (ST) and
+      # quick-fix (QF) checks were separate linters in v1 and were not enabled.
+      checks:
+        - all
+        - -ST*
+        - -QF*
+    govet:
+      disable:
+        # New in Go 1.27 vet; not part of the v1 scope.
+        - inline
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+formatters:
   enable:
-    - errcheck
-    - gosimple
-    - staticcheck
-    - unused
     - gofmt
-    - govet
-
-
