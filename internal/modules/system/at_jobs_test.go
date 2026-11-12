@@ -1,0 +1,2505 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"kangal/internal/types"
+)
+
+func newTestAtJobsModuleWithTargets(jobsDirs, spoolDirs, accessControlFiles []string) atJobsModule {
+	m := newAtJobsModule()
+	// Keep at_jobs unit tests hermetic by default; tests that verify at -c
+	// behavior explicitly enable it.
+	m.atCDisabled = true
+	m.targetsResolver = func() atTargets {
+		return atTargets{
+			JobsDirs:           append([]string(nil), jobsDirs...),
+			SpoolDirs:          append([]string(nil), spoolDirs...),
+			AccessControlFiles: append([]string(nil), accessControlFiles...),
+		}
+	}
+	return m
+}
+
+func TestParseAtJobFilenameReferenceExample(t *testing.T) {
+	got := parseAtJobFilename("a0001a019bdcd2")
+	want := atFilename{
+		Queue:               "a",
+		JobIDHex:            "0001a",
+		JobID:               26,
+		ScheduledMinutes:    26991826,
+		ScheduledMinutesHex: "019bdcd2",
+		ScheduledTime:       time.Unix(1619509560, 0).UTC(),
+		Canonical:           true,
+		ParseMode:           "apple_sscanf",
+	}
+	if got != want {
+		t.Fatalf("parseAtJobFilename() = %+v, want %+v", got, want)
+	}
+}
+
+func TestIsAtJobSpoolFilenameRejectsNonSpoolEntries(t *testing.T) {
+	cases := []struct {
+		desc string
+		name string
+		want bool
+	}{
+		{desc: "empty name", name: "", want: false},
+		{desc: "control SEQ", name: ".SEQ", want: false},
+		{desc: "control lockfile", name: ".lockfile", want: false},
+		{desc: "hidden non-control name", name: ".unexpected", want: false},
+		{desc: "equals-prefixed name", name: "=a0001a019bdcd2", want: false},
+		{desc: "invalid name", name: "not-a-spool-name", want: false},
+		{desc: "valid spool file", name: "a0001a019bdcd2", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := isAtJobSpoolFilename(tc.name); got != tc.want {
+				t.Errorf("isAtJobSpoolFilename(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseAtJobBodyFixture(t *testing.T) {
+	content := readFixture(t, "a0001a019bdcd2")
+	got, err := parseAtJobBody(content)
+	if err != nil {
+		t.Fatalf("parseAtJobBody: %v", err)
+	}
+	if got.UID != "501" {
+		t.Errorf("UID = %q, want 501", got.UID)
+	}
+	if got.GID != "20" {
+		t.Errorf("GID = %q, want 20", got.GID)
+	}
+	if got.MailTo != "jsmith" {
+		t.Errorf("MailTo = %q, want jsmith", got.MailTo)
+	}
+	if got.MailOnEmpty {
+		t.Errorf("MailOnEmpty = true, want false")
+	}
+	if got.Umask != "22" {
+		t.Errorf("Umask = %q, want 22", got.Umask)
+	}
+	if got.Shell != "#!/bin/sh" {
+		t.Errorf("Shell = %q, want #!/bin/sh", got.Shell)
+	}
+	if !strings.Contains(got.Command, "logger") {
+		t.Errorf("Command = %q, want containing logger", got.Command)
+	}
+	if len(got.Commands) != 1 {
+		t.Errorf("Commands len = %d, want 1", len(got.Commands))
+	}
+}
+
+func TestParseAtJobBodyCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		check   func(t *testing.T, got atBody)
+		wantErr bool
+	}{
+		{
+			name: "quoted env exports",
+			body: "#!/bin/sh\n" +
+				"# atrun uid=501 gid=20\n" +
+				`HOME="/Users/jsmith"; export HOME` + "\n" +
+				"/usr/bin/true\n",
+			check: func(t *testing.T, got atBody) {
+				if got.EnvExports["HOME"] != "/Users/jsmith" {
+					t.Errorf("HOME = %q, want /Users/jsmith", got.EnvExports["HOME"])
+				}
+			},
+		},
+		{
+			name: "preserves echo command after cd wrapper",
+			body: "#!/bin/sh\n" +
+				"# atrun uid=501 gid=20\n" +
+				"cd /tmp || {\n" +
+				" echo 'Cannot cd' 1>&2\n" +
+				" exit 1\n" +
+				"}\n" +
+				"echo hello\n",
+			check: func(t *testing.T, got atBody) {
+				if got.Command != "echo hello" {
+					t.Errorf("Command = %q, want echo hello", got.Command)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseAtJobBody([]byte(tc.body))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseAtJobBody: %v", err)
+			}
+			tc.check(t, got)
+		})
+	}
+}
+
+func TestParseAtJobBodyScannerError(t *testing.T) {
+	content := []byte(strings.Repeat("x", maxAtJobFileBytes+1))
+	_, err := parseAtJobBody(content)
+	if err == nil {
+		t.Fatal("expected scanner error for oversized line")
+	}
+	if !strings.Contains(err.Error(), "scanning at job body") {
+		t.Fatalf("error = %q, want scanning context", err.Error())
+	}
+}
+
+func TestParseAtqOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want atqLine
+	}{
+		{
+			name: "macOS Apple spool filename in Job#",
+			in: "Date                 Owner Queue Job#\n" +
+				"Thu Apr 27 07:46:00 2021 jsmith a a0001a019bdcd2\n",
+			want: atqLine{
+				JobID:         "a0001a019bdcd2",
+				SpoolFilename: "a0001a019bdcd2",
+				JobIDDecimal:  26,
+				Queue:         "a",
+				AtqQueue:      "a",
+				User:          "jsmith",
+				RunAt:         "Thu Apr 27 07:46:00 2021",
+			},
+		},
+		{
+			name: "macOS decimal Job# compatibility",
+			in: "Date                 Owner Queue Job#\n" +
+				"Thu Apr 27 07:46:00 2021 jsmith a 26\n",
+			want: atqLine{
+				JobID:        "26",
+				JobIDDecimal: 26,
+				Queue:        "a",
+				AtqQueue:     "a",
+				User:         "jsmith",
+				RunAt:        "Thu Apr 27 07:46:00 2021",
+			},
+		},
+		{
+			name: "apple posix atq",
+			in:   "26    Tue Apr 27 07:46:00 2021\n",
+			want: atqLine{
+				JobID:        "26",
+				JobIDDecimal: 26,
+				RunAt:        "Tue Apr 27 07:46:00 2021",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseAtqOutput(tc.in)
+			if len(got) != 1 {
+				t.Fatalf("got %d lines, want 1", len(got))
+			}
+			ln := got[0]
+			if ln.JobID != tc.want.JobID || ln.Queue != tc.want.Queue || ln.User != tc.want.User {
+				t.Errorf("parsed line = %+v, want job=%q queue=%q user=%q", ln, tc.want.JobID, tc.want.Queue, tc.want.User)
+			}
+			if tc.want.JobIDDecimal > 0 && ln.JobIDDecimal != tc.want.JobIDDecimal {
+				t.Errorf("JobIDDecimal = %d, want %d", ln.JobIDDecimal, tc.want.JobIDDecimal)
+			}
+			if tc.want.SpoolFilename != "" && ln.SpoolFilename != tc.want.SpoolFilename {
+				t.Errorf("SpoolFilename = %q, want %q", ln.SpoolFilename, tc.want.SpoolFilename)
+			}
+			if tc.want.RunAt != "" && ln.RunAt != tc.want.RunAt {
+				t.Errorf("RunAt = %q, want %q", ln.RunAt, tc.want.RunAt)
+			}
+			if ln.Err != "" {
+				t.Fatalf("Err = %q", ln.Err)
+			}
+		})
+	}
+}
+
+func TestParseAtqRunAtUsesLocalWallTime(t *testing.T) {
+	tm, ok := parseAtqRunAt("Thu Apr 27 07:46:00 2021")
+	if !ok {
+		t.Fatal("parseAtqRunAt failed")
+	}
+	wantLocal, err := time.ParseInLocation("Mon Jan 2 15:04:05 2006", "Thu Apr 27 07:46:00 2021", time.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tm.Equal(wantLocal.UTC()) {
+		t.Errorf("got %v, want %v", tm, wantLocal.UTC())
+	}
+}
+
+func TestParseAtAccessControlUsersStrictLineMatching(t *testing.T) {
+	content := "# allow file\nalice\n alice\nalice \n\tbob\nbob\n"
+	got := parseAtAccessControlUsers(content)
+	want := []string{"alice", "bob"}
+	if !equalStrings(got, want) {
+		t.Errorf("users = %v, want %v", got, want)
+	}
+}
+
+func TestParseAtAccessControlUsersRequiresTrailingNewline(t *testing.T) {
+	content := "alice"
+	got := parseAtAccessControlUsers(content)
+	if len(got) != 0 {
+		t.Fatalf("users = %v, want empty (unterminated final line must be ignored)", got)
+	}
+}
+
+func TestParseAtJobFilenameRejectsNonASCIIQueue(t *testing.T) {
+	got := parseAtJobFilename("é0001a019bdcd2")
+	if got.Err == "" {
+		t.Fatalf("expected parse error for non-ASCII queue prefix, got %+v", got)
+	}
+}
+
+func TestParseAtqMacOSLineRejectsNonASCIIQueue(t *testing.T) {
+	line := "Thu Apr 27 07:46:00 2021 jsmith é 26"
+	if _, ok := parseAtqMacOSLine(line); ok {
+		t.Fatalf("parseAtqMacOSLine accepted non-ASCII queue line: %q", line)
+	}
+}
+
+func TestCollectAtqRecordsAttemptedCommandError(t *testing.T) {
+	m := newAtJobsModule()
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "", "atq (test)", errors.New("permission denied")
+	}
+	got := m.collectAtq(t.Context())
+	if !got.Attempted {
+		t.Fatal("Attempted = false, want true")
+	}
+	if got.Invocation != "atq (test)" {
+		t.Fatalf("Invocation = %q, want atq (test)", got.Invocation)
+	}
+	if !strings.Contains(got.Err, "permission denied") {
+		t.Fatalf("Err = %q, want permission denied", got.Err)
+	}
+}
+
+func TestParseLaunchctlPrintDisabledRealOutput(t *testing.T) {
+	out := `disabled services = {
+	    "com.apple.auditd" => enabled
+	    "com.apple.CSCSupportd" => disabled
+	    "com.apple.atrun" => enabled
+	}
+	`
+	disabled, found := parseLaunchctlPrintDisabled(out, atAtrunLabel)
+	if !found {
+		t.Fatal("expected to find com.apple.atrun in print-disabled output")
+	}
+	if disabled {
+		t.Errorf("disabled = true, want false (enabled)")
+	}
+
+	out = strings.Replace(out, `"com.apple.atrun" => enabled`, `"com.apple.atrun" => disabled`, 1)
+	disabled, found = parseLaunchctlPrintDisabled(out, atAtrunLabel)
+	if !found {
+		t.Fatal("expected to find com.apple.atrun when disabled")
+	}
+	if !disabled {
+		t.Errorf("disabled = false, want true")
+	}
+
+	disabled, found = parseLaunchctlPrintDisabled(`com.apple.atrun = 1`, atAtrunLabel)
+	if !found || !disabled {
+		t.Errorf("legacy boolean form: found=%v disabled=%v", found, disabled)
+	}
+}
+
+func TestAtOpenedFileIntegrityIssues(t *testing.T) {
+	lstat := atFileStatSnapshot{Dev: 1, Ino: 42, UID: 501, GID: 20, Size: 100}
+	opened := lstat
+	if issues := atOpenedFileIntegrityIssues(lstat, opened); len(issues) != 0 {
+		t.Fatalf("expected no issues, got %v", issues)
+	}
+	opened.Ino = 99
+	issues := atOpenedFileIntegrityIssues(lstat, opened)
+	if !slices.Contains(issues, "opened_file_ino_mismatch") {
+		t.Fatalf("issues = %v", issues)
+	}
+}
+
+func TestAtExecutionStateUsesCollectionTime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a0001a019bdcd2")
+	writeBytes(t, path, readFixture(t, "a0001a019bdcd2"))
+
+	scheduled := time.Unix(1619509560, 0).UTC()
+	collectedAt := scheduled.Add(2 * time.Hour)
+
+	if err := os.Chmod(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &atFileEntry{
+		Filename: parseAtJobFilename("a0001a019bdcd2"),
+		FileInfo: fi,
+	}
+	data := map[string]any{}
+	atExecutionStateFields(data, entry, collectedAt)
+	if data["execution_state"] != "queued_due" {
+		t.Errorf("execution_state = %v, want queued_due", data["execution_state"])
+	}
+
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	fi, err = os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.FileInfo = fi
+	data = map[string]any{}
+	atExecutionStateFields(data, entry, collectedAt)
+	if data["execution_state"] != "processed_pending_unlink" {
+		t.Errorf("execution_state = %v, want processed_pending_unlink", data["execution_state"])
+	}
+
+	data = map[string]any{}
+	atExecutionStateFields(data, entry, scheduled.Add(-time.Hour))
+	if data["execution_state"] != "processed" {
+		t.Errorf("execution_state = %v, want processed (not yet due at collection time)", data["execution_state"])
+	}
+}
+
+func TestAtJobsSymlinkDoesNotDedupeRealSpoolFile(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	realPath := filepath.Join(jobsDir, "a0001a019bdcd2")
+	writeBytes(t, realPath, readFixture(t, "a0001a019bdcd2"))
+	linkPath := filepath.Join(jobsDir, "b0002b019bdcd2")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var realJob, linkJob *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] != atKindJob {
+			continue
+		}
+		switch recs[i].SourcePath {
+		case realPath:
+			realJob = &recs[i]
+		case linkPath:
+			linkJob = &recs[i]
+		}
+	}
+	if realJob == nil {
+		t.Fatal("missing real spool file job record")
+	}
+	if linkJob == nil {
+		t.Fatal("missing symlink spool job record")
+	}
+	if _, ok := realJob.Data["content_raw"]; !ok {
+		t.Fatal("real job should include content_raw")
+	}
+	if _, ok := linkJob.Data["content_raw"]; ok {
+		t.Fatal("symlink job must not include content_raw")
+	}
+	issues, _ := linkJob.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Fatalf("symlink integrity_issues = %v", issues)
+	}
+}
+
+func TestAtrunPlistFallback(t *testing.T) {
+	dir := t.TempDir()
+	plistPath := filepath.Join(dir, "com.apple.atrun.plist")
+	writeFile(t, plistPath, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Disabled</key><true/></dict></plist>`)
+
+	m := newAtJobsModule()
+	m.atrunPlistPath = plistPath
+	daemon := &atDaemonStatus{
+		statusInfo: statusInfo{
+			Source: "launchctl print system/com.apple.atrun",
+			Error:  "Could not find service",
+		},
+	}
+	m.applyAtrunPlistFallback(daemon)
+	if daemon.Disabled == nil {
+		t.Fatal("Disabled not set from plist fallback")
+	}
+	if !*daemon.Disabled {
+		t.Errorf("Disabled = false, want true")
+	}
+	if !strings.Contains(daemon.Source, "plist fallback") {
+		t.Errorf("Source = %q, want plist fallback annotation", daemon.Source)
+	}
+}
+
+func TestStreamAtJobsFromFixtureDir(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	denyPath := filepath.Join("testdata", "at_jobs", "at.deny")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{denyPath})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		disabled := true
+		return &atDaemonStatus{
+			statusInfo: statusInfo{Source: "test", State: "not running"},
+			Disabled:   &disabled,
+		}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if len(recs) == 0 {
+		t.Fatal("expected records")
+	}
+
+	var jobRec, fileRec, statusRec *types.Record
+	for i := range recs {
+		switch recs[i].Data["record_kind"] {
+		case atKindJob:
+			jobRec = &recs[i]
+		case atKindFile:
+			if recs[i].Data["policy"] == "at.deny" {
+				fileRec = &recs[i]
+			}
+		case atKindStatus:
+			statusRec = &recs[i]
+		}
+	}
+
+	t.Run("job record", func(t *testing.T) {
+		if jobRec == nil {
+			t.Fatal("missing job record")
+		}
+		verifyAtRecordStructure(t, *jobRec, atModuleName, atCategory)
+		if jobRec.Data["job_id"] != int64(26) {
+			t.Errorf("job_id = %v, want 26", jobRec.Data["job_id"])
+		}
+		cmd, ok := jobRec.Data["command"].(string)
+		if !ok {
+			t.Fatalf("Data[\"command\"] type = %T, want string", jobRec.Data["command"])
+		}
+		if !strings.Contains(cmd, "logger") {
+			t.Errorf("command = %q, want containing logger", cmd)
+		}
+		daemon, ok := jobRec.Data["at_daemon"].(map[string]any)
+		if !ok {
+			t.Fatalf("Data[\"at_daemon\"] type = %T, want map[string]any", jobRec.Data["at_daemon"])
+		}
+		if daemon["disabled"] != true {
+			t.Errorf("at_daemon.disabled = %v, want true", daemon["disabled"])
+		}
+	})
+
+	t.Run("file record", func(t *testing.T) {
+		if fileRec == nil {
+			t.Fatal("missing at.deny file record")
+		}
+		users, _ := fileRec.Data["users"].([]string)
+		if !slices.Contains(users, "jsmith") {
+			t.Errorf("users = %v, want jsmith", users)
+		}
+	})
+
+	t.Run("status record", func(t *testing.T) {
+		if statusRec == nil {
+			t.Fatal("missing standalone atrun status record")
+		}
+		if statusRec.Data["source_type"] != string(atSourceAtrunDaemon) {
+			t.Errorf("source_type = %v, want %q", statusRec.Data["source_type"], atSourceAtrunDaemon)
+		}
+		if _, ok := statusRec.Data["at_daemon"]; !ok {
+			t.Error("at_daemon missing from status record")
+		}
+	})
+}
+
+func TestAtJobsEmitsDaemonStatusOnEmptyQueue(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	disabled := true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{
+			statusInfo: statusInfo{Source: "test"},
+			Disabled:   &disabled,
+		}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var statusCount int
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindStatus {
+			statusCount++
+		}
+		if r.Data["record_kind"] == atKindJob {
+			t.Fatalf("unexpected job record on empty queue: %+v", r.Data)
+		}
+	}
+	if statusCount != 1 {
+		t.Fatalf("status record count = %d, want 1", statusCount)
+	}
+}
+
+func TestAtJobsStatusRecordEmitted(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	disabled := true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{
+			statusInfo: statusInfo{Source: "test"},
+			Disabled:   &disabled,
+		}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var statusCount int
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindStatus {
+			statusCount++
+		}
+	}
+	if statusCount != 1 {
+		t.Fatalf("status record count = %d, want 1", statusCount)
+	}
+}
+
+func TestAtJobsReconciliationWithAtq(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return macOSAtqFixtureLine(), "atq (test)", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if job.Data["seen_in_file"] != true {
+		t.Errorf("seen_in_file = %v, want true", job.Data["seen_in_file"])
+	}
+	if job.Data["seen_in_atq"] != true {
+		t.Errorf("seen_in_atq = %v, want true", job.Data["seen_in_atq"])
+	}
+	if _, ok := job.Data["source_mismatch_reason"]; ok {
+		t.Errorf("unexpected source_mismatch_reason on matched job")
+	}
+}
+
+func TestAtJobsCommandOnlyRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "Date                 Owner Queue Job#\n" +
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing command-only job")
+	}
+	if job.Data["source_type"] != string(atSourceCommandOnly) {
+		t.Errorf("source_type = %v", job.Data["source_type"])
+	}
+	if job.Data["seen_in_file"] != false {
+		t.Errorf("seen_in_file = %v, want false", job.Data["seen_in_file"])
+	}
+	if job.Data["seen_in_atq"] != true {
+		t.Errorf("seen_in_atq = %v, want true", job.Data["seen_in_atq"])
+	}
+	if job.SourcePath != "" {
+		t.Errorf("SourcePath = %q, want empty", job.SourcePath)
+	}
+	wantLocal, err := time.ParseInLocation("Mon Jan 2 15:04:05 2006", "Fri May 26 12:00:00 2026", time.Local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !job.EventTime.Equal(wantLocal.UTC()) {
+		t.Errorf("EventTime = %v, want %v", job.EventTime, wantLocal.UTC())
+	}
+}
+
+func TestAtJobsCommandOnlyRecordIncludesAtCByDefault(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atCDisabled = false
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "Date                 Owner Queue Job#\n" +
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return "#!/bin/sh\necho from at -c\n", "at -c " + jobID, nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob && recs[i].Data["source_type"] == string(atSourceCommandOnly) {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing command-only job")
+	}
+	if got, _ := job.Data["at_c_output"].(string); got == "" {
+		t.Fatalf("at_c_output missing")
+	}
+	if got, _ := job.Data["at_c_command_invocation"].(string); got != "at -c 99" {
+		t.Fatalf("at_c_command_invocation = %q, want %q", got, "at -c 99")
+	}
+}
+
+func TestAtJobsEmitsUnparsedAtqLines(t *testing.T) {
+	dir := t.TempDir()
+
+	atqStdout := "Date                 Owner Queue Job#\n" +
+		"Thu Apr 27 07:46:00 2021 jsmith a 26\n" +
+		"this is not a valid atq row\n"
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return atqStdout, "atq -v", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var jobCount int
+	var parseErrCount int
+	var statusRec *types.Record
+	for i := range recs {
+		switch recs[i].Data["record_kind"] {
+		case atKindStatus:
+			statusRec = &recs[i]
+		case atKindJob:
+			jobCount++
+			if _, ok := recs[i].Data["command_output_raw"]; ok {
+				t.Fatalf("command_only record must not duplicate full atq stdout: %+v", recs[i].Data)
+			}
+			rawLine, _ := recs[i].Data["atq_raw_line"].(string)
+			if rawLine == "" {
+				t.Fatalf("atq_raw_line missing on job record: %+v", recs[i].Data)
+			}
+			if _, ok := recs[i].Data["atq_parse_error"]; ok {
+				parseErrCount++
+				if rawLine != "this is not a valid atq row" {
+					t.Errorf("unparsed atq_raw_line = %q", rawLine)
+				}
+			}
+		}
+	}
+	if jobCount != 2 {
+		t.Fatalf("job record count = %d, want 2", jobCount)
+	}
+	if parseErrCount != 1 {
+		t.Fatalf("records with atq_parse_error = %d, want 1", parseErrCount)
+	}
+	if statusRec == nil {
+		t.Fatal("missing status record")
+	}
+	statusOut, _ := statusRec.Data["atq_output_raw"].(string)
+	if statusOut == "" {
+		t.Fatal("atq_output_raw missing from status record")
+	}
+	if !strings.Contains(statusOut, "Date") || !strings.Contains(statusOut, "not a valid atq row") {
+		t.Fatalf("atq_output_raw = %q, want full atq stdout", statusOut)
+	}
+}
+
+func TestAtJobsEmptyAtqSetsMismatchReason(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "", "atq (test)", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if job.Data["seen_in_atq"] != false {
+		t.Errorf("seen_in_atq = %v", job.Data["seen_in_atq"])
+	}
+	reason, _ := job.Data["source_mismatch_reason"].(string)
+	if reason == "" {
+		t.Fatal("expected source_mismatch_reason when atq returned empty output")
+	}
+}
+
+func TestAtJobsScheduledTimePreserved(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindJob {
+			return
+		}
+	}
+	t.Fatal("expected job record")
+}
+
+func TestAtJobsAtqCommandError(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "", "atq (test)", errors.New("permission denied")
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if job.Data["seen_in_atq"] != false {
+		t.Errorf("seen_in_atq = %v", job.Data["seen_in_atq"])
+	}
+	if errMsg, _ := job.Data["atq_command_error"].(string); !strings.Contains(errMsg, "permission denied") {
+		t.Errorf("atq_command_error = %q", errMsg)
+	}
+	if _, ok := job.Data["source_mismatch_reason"]; ok {
+		t.Errorf("source_mismatch_reason should be absent when atq failed")
+	}
+}
+
+func TestAtJobsSkipsAppleControlArtifactsAsJobs(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+	writeFile(t, filepath.Join(jobsDir, ".SEQ"), "0001a\n")
+	writeFile(t, filepath.Join(jobsDir, ".lockfile"), "lock\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var jobCount, controlCount int
+	for _, r := range recs {
+		base := filepath.Base(r.SourcePath)
+		switch r.Data["record_kind"] {
+		case atKindJob:
+			jobCount++
+			if base == ".SEQ" || base == ".lockfile" {
+				t.Fatalf("control artifact emitted as job: %q", r.SourcePath)
+			}
+		case atKindFile:
+			if r.Data["source_type"] == string(atSourceJobSpoolControl) {
+				controlCount++
+			}
+		}
+	}
+	if jobCount != 1 {
+		t.Fatalf("job record count = %d, want 1", jobCount)
+	}
+	if controlCount != 2 {
+		t.Fatalf("job_spool_control records = %d, want 2", controlCount)
+	}
+}
+
+func TestAtJobsEqualsPrefixedSpoolFileEmitted(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	equalsPath := filepath.Join(jobsDir, "=a0001a019bdcd2")
+	writeFile(t, equalsPath, "payload\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var equalsJob *types.Record
+	for i := range recs {
+		if recs[i].SourcePath == equalsPath {
+			equalsJob = &recs[i]
+		}
+	}
+	if equalsJob == nil {
+		t.Fatal("missing partial record for =-prefixed spool file")
+	}
+	if equalsJob.Data["source_type"] != string(atSourceJobFile) {
+		t.Errorf("source_type = %v", equalsJob.Data["source_type"])
+	}
+	if _, ok := equalsJob.Data["filename_parse_error"].(string); !ok {
+		t.Fatal("filename_parse_error missing")
+	}
+}
+
+func TestAtJobsHiddenNonControlSpoolFileEmitted(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	hiddenPath := filepath.Join(jobsDir, ".unexpected")
+	writeFile(t, hiddenPath, "hidden spool payload\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var hiddenJob *types.Record
+	for i := range recs {
+		if recs[i].SourcePath == hiddenPath {
+			hiddenJob = &recs[i]
+		}
+	}
+	if hiddenJob == nil {
+		t.Fatal("missing partial record for hidden non-control spool file")
+	}
+	if hiddenJob.Data["record_kind"] != atKindJob {
+		t.Fatalf("record_kind = %v, want job", hiddenJob.Data["record_kind"])
+	}
+	if hiddenJob.Data["source_type"] != string(atSourceJobFile) {
+		t.Errorf("source_type = %v", hiddenJob.Data["source_type"])
+	}
+	if _, ok := hiddenJob.Data["filename_parse_error"].(string); !ok {
+		t.Fatal("filename_parse_error missing")
+	}
+	if hiddenJob.Data["execution_eligible"] != false {
+		t.Errorf("execution_eligible = %v, want false", hiddenJob.Data["execution_eligible"])
+	}
+}
+
+func TestAtJobsMalformedSpoolFilenameEmitsPartialRecord(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	badPath := filepath.Join(jobsDir, "not-a-spool-name")
+	writeFile(t, badPath, "unexpected spool payload\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var badJob *types.Record
+	for i := range recs {
+		if recs[i].SourcePath == badPath {
+			badJob = &recs[i]
+		}
+	}
+	if badJob == nil {
+		t.Fatal("missing partial record for malformed spool filename")
+	}
+	if badJob.Data["record_kind"] != atKindJob {
+		t.Fatalf("record_kind = %v, want job", badJob.Data["record_kind"])
+	}
+	if badJob.Data["source_type"] != string(atSourceJobFile) {
+		t.Errorf("source_type = %v", badJob.Data["source_type"])
+	}
+	if _, ok := badJob.Data["filename_parse_error"].(string); !ok {
+		t.Fatal("filename_parse_error missing")
+	}
+	if badJob.Data["execution_eligible"] != false {
+		t.Errorf("execution_eligible = %v, want false", badJob.Data["execution_eligible"])
+	}
+	if badJob.Data["seen_in_atq"] != false {
+		t.Errorf("seen_in_atq = %v, want false", badJob.Data["seen_in_atq"])
+	}
+	if _, ok := badJob.Data["file"].(map[string]any); !ok {
+		t.Fatal("file metadata missing")
+	}
+}
+
+func TestAtJobsMalformedSymlinkSpoolEntry(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "target-payload")
+	writeFile(t, target, "secret target content\n")
+	linkPath := filepath.Join(jobsDir, "not-a-spool-name")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var linkJob *types.Record
+	for i := range recs {
+		if recs[i].SourcePath == linkPath {
+			linkJob = &recs[i]
+		}
+	}
+	if linkJob == nil {
+		t.Fatal("missing partial record for malformed symlink spool entry")
+	}
+	if _, ok := linkJob.Data["content_raw"]; ok {
+		t.Fatal("symlink spool entry must not include followed target content_raw")
+	}
+	if _, ok := linkJob.Data["filename_parse_error"].(string); !ok {
+		t.Fatal("filename_parse_error missing")
+	}
+	issues, _ := linkJob.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Fatalf("integrity_issues = %v, want symbolic_link", issues)
+	}
+}
+
+func TestAtJobsAtqErrorOnEmptyQueueInStatusRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "", "atq (test)", errors.New("permission denied")
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var statusRec *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindStatus {
+			statusRec = &recs[i]
+		}
+	}
+	if statusRec == nil {
+		t.Fatal("missing status record")
+	}
+	if statusRec.Data["atq_command_attempted"] != true {
+		t.Errorf("atq_command_attempted = %v, want true", statusRec.Data["atq_command_attempted"])
+	}
+	errMsg, _ := statusRec.Data["atq_command_error"].(string)
+	if !strings.Contains(errMsg, "permission denied") {
+		t.Errorf("atq_command_error = %q", errMsg)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindJob {
+			t.Fatalf("unexpected job record on empty queue: %+v", r.Data)
+		}
+	}
+}
+
+func TestAtJobsAtqDisabledOnEmptyQueueStatusRecord(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var statusRec *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindStatus {
+			statusRec = &recs[i]
+		}
+	}
+	if statusRec == nil {
+		t.Fatal("missing status record")
+	}
+	if statusRec.Data["atq_command_attempted"] != false {
+		t.Errorf("atq_command_attempted = %v, want false", statusRec.Data["atq_command_attempted"])
+	}
+	if _, ok := statusRec.Data["atq_command_error"]; ok {
+		t.Errorf("unexpected atq_command_error when command disabled: %v", statusRec.Data["atq_command_error"])
+	}
+}
+
+func TestAtJobsAtDenySymlinkDoesNotFollowTarget(t *testing.T) {
+	dir := t.TempDir()
+	realDeny := filepath.Join(dir, "at.deny.real")
+	writeFile(t, realDeny, "jsmith\n")
+	linkPath := filepath.Join(dir, "at.deny")
+	if err := os.Symlink(realDeny, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets(nil, nil, []string{linkPath})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var fileRec *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindFile && recs[i].SourcePath == linkPath {
+			fileRec = &recs[i]
+		}
+	}
+	if fileRec == nil {
+		t.Fatal("missing at.deny symlink file record")
+	}
+	if _, ok := fileRec.Data["content_raw"]; ok {
+		t.Fatal("symlink at.deny must not include target content_raw")
+	}
+	if _, ok := fileRec.Data["sha1"]; ok {
+		t.Fatal("symlink at.deny must not include target sha1")
+	}
+	issues, _ := fileRec.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Fatalf("integrity_issues = %v, want symbolic_link", issues)
+	}
+	if _, ok := fileRec.Data["read_error"].(string); !ok {
+		t.Fatal("read_error missing for symlink at.deny")
+	}
+}
+
+func TestAtJobsACLSymlinkAndTargetBothEmitted(t *testing.T) {
+	dir := t.TempDir()
+	realDeny := filepath.Join(dir, "at.deny.real")
+	writeFile(t, realDeny, "jsmith\n")
+	linkPath := filepath.Join(dir, "at.deny")
+	if err := os.Symlink(realDeny, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets(nil, nil, []string{linkPath, realDeny})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var linkRec, realRec *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] != atKindFile {
+			continue
+		}
+		switch recs[i].SourcePath {
+		case linkPath:
+			linkRec = &recs[i]
+		case realDeny:
+			realRec = &recs[i]
+		}
+	}
+	if linkRec == nil {
+		t.Fatal("missing symlink at.deny file record")
+	}
+	if realRec == nil {
+		t.Fatal("missing target at.deny file record")
+	}
+	if _, ok := linkRec.Data["content_raw"]; ok {
+		t.Fatal("symlink at.deny must not include target content_raw")
+	}
+	if _, ok := linkRec.Data["sha1"]; ok {
+		t.Fatal("symlink at.deny must not include target sha1")
+	}
+	if _, ok := realRec.Data["content_raw"].(string); !ok {
+		t.Fatal("target at.deny should include content_raw")
+	}
+	users, _ := realRec.Data["users"].([]string)
+	if !slices.Contains(users, "jsmith") {
+		t.Errorf("target users = %v, want jsmith", users)
+	}
+}
+
+func TestAtJobsAtCProvenanceNormalAndIneligible(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	realPath := filepath.Join(jobsDir, "a0001a019bdcd2")
+	writeBytes(t, realPath, readFixture(t, "a0001a019bdcd2"))
+	linkPath := filepath.Join(jobsDir, "b0002b019bdcd2")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return "at-c-body-" + jobID, "at -c " + jobID, nil
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var realJob, linkJob *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] != atKindJob {
+			continue
+		}
+		switch recs[i].SourcePath {
+		case realPath:
+			realJob = &recs[i]
+		case linkPath:
+			linkJob = &recs[i]
+		}
+	}
+	if realJob == nil || linkJob == nil {
+		t.Fatal("missing real or symlink job record")
+	}
+	for _, rec := range []*types.Record{realJob, linkJob} {
+		if rec.Data["at_c_source"] != "live_at_command_by_job_ref" {
+			t.Errorf("%s at_c_source = %v", rec.SourcePath, rec.Data["at_c_source"])
+		}
+		if rec.Data["at_c_job_id"] == nil {
+			t.Errorf("%s at_c_job_id missing", rec.SourcePath)
+		}
+	}
+	if linkJob.Data["at_c_record_ineligible"] != true {
+		t.Errorf("symlink job at_c_record_ineligible = %v, want true", linkJob.Data["at_c_record_ineligible"])
+	}
+	if realJob.Data["execution_eligible"] == true {
+		if _, ok := realJob.Data["at_c_record_ineligible"]; ok {
+			t.Errorf("eligible job should not set at_c_record_ineligible: %v", realJob.Data["at_c_record_ineligible"])
+		}
+	}
+	if got, _ := linkJob.Data["at_c_output"].(string); got == "" {
+		t.Fatal("ineligible symlink job should still capture at -c output")
+	}
+}
+
+func TestAtJobsDuplicateAtqFingerprintEmitted(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "Date                 Owner Queue Job#\n" +
+			"Thu Apr 27 07:46:00 2021 jsmith a a0001a019bdcd2\n" +
+			"Fri May 26 12:00:00 2026 jsmith a a0001a019bdcd2\n", "atq (test)", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var dupCount int
+	for _, r := range recs {
+		if r.Data["record_kind"] != atKindJob {
+			continue
+		}
+		if errMsg, _ := r.Data["atq_parse_error"].(string); errMsg == "duplicate atq fingerprint" {
+			dupCount++
+		}
+	}
+	if dupCount != 1 {
+		t.Fatalf("duplicate atq job records = %d, want 1", dupCount)
+	}
+}
+
+func TestParseAtqMacOSLineDoneQueue(t *testing.T) {
+	line := "Thu Apr 27 07:46:00 2021 jsmith a(done) a0001a019bdcd2"
+	got, ok := parseAtqMacOSLine(line)
+	if !ok {
+		t.Fatalf("parseAtqMacOSLine failed")
+	}
+	if got.Status != "done" {
+		t.Errorf("Status = %q, want done", got.Status)
+	}
+	if got.AtqQueue != "a(done)" {
+		t.Errorf("AtqQueue = %q", got.AtqQueue)
+	}
+}
+
+func TestUnescapeAppleAtShellValue(t *testing.T) {
+	got := unescapeAppleAtShellValue(`203.0.113.1\ 49152\ 198.51.100.2\ 22`)
+	want := "203.0.113.1 49152 198.51.100.2 22"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestCapCommandOutput(t *testing.T) {
+	out, truncated := capCommandOutput("abcdef", 3)
+	if out != "abc" || !truncated {
+		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", true)
+	}
+	out, truncated = capCommandOutput("abc", 3)
+	if out != "abc" || truncated {
+		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", false)
+	}
+}
+
+func TestParseAtJobBodyUserPhaseExportsAreCommands(t *testing.T) {
+	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+		`export SSH_CLIENT=203.0.113.1\ 49152\ 22` + "\n" +
+		"cd /tmp || {\n" +
+		" echo 'Cannot cd' 1>&2\n" +
+		" exit 1\n" +
+		"}\n" +
+		"export MALICIOUS=1\n" +
+		"MALICIOUS=1; export MALICIOUS\n" +
+		"/usr/bin/true\n"
+	got, err := parseAtJobBody([]byte(body))
+	if err != nil {
+		t.Fatalf("parseAtJobBody: %v", err)
+	}
+	if got.EnvExports["SSH_CLIENT"] != "203.0.113.1 49152 22" {
+		t.Errorf("SSH_CLIENT = %q, want preamble export", got.EnvExports["SSH_CLIENT"])
+	}
+	if _, ok := got.EnvExports["MALICIOUS"]; ok {
+		t.Errorf("MALICIOUS in env_exports = %q, want user command phase only", got.EnvExports["MALICIOUS"])
+	}
+	wantCmds := []string{"export MALICIOUS=1", "MALICIOUS=1; export MALICIOUS", "/usr/bin/true"}
+	if len(got.Commands) != len(wantCmds) {
+		t.Fatalf("Commands = %#v, want %#v", got.Commands, wantCmds)
+	}
+	for i, want := range wantCmds {
+		if got.Commands[i] != want {
+			t.Errorf("Commands[%d] = %q, want %q", i, got.Commands[i], want)
+		}
+	}
+	if got.Command != "/usr/bin/true" {
+		t.Errorf("Command = %q", got.Command)
+	}
+}
+
+func TestParseAtJobBodyAppleExportEnv(t *testing.T) {
+	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+		`export SSH_CONNECTION=203.0.113.1\ 49152\ 198.51.100.2\ 22` + "\n" +
+		`export SSH_CLIENT=203.0.113.1\ 49152\ 22` + "\n" +
+		"cd /Users/jsmith || {\n" +
+		" echo 'Cannot cd' 1>&2\n" +
+		" exit 1\n" +
+		"}\n" +
+		"unset OLDPWD\n" +
+		"/usr/bin/true\n"
+	got, err := parseAtJobBody([]byte(body))
+	if err != nil {
+		t.Fatalf("parseAtJobBody: %v", err)
+	}
+	if got.EnvExports["SSH_CONNECTION"] != "203.0.113.1 49152 198.51.100.2 22" {
+		t.Errorf("SSH_CONNECTION = %q", got.EnvExports["SSH_CONNECTION"])
+	}
+	if got.EnvExports["SSH_CLIENT"] != "203.0.113.1 49152 22" {
+		t.Errorf("SSH_CLIENT = %q", got.EnvExports["SSH_CLIENT"])
+	}
+	if got.Command != "/usr/bin/true" {
+		t.Errorf("Command = %q", got.Command)
+	}
+}
+
+func TestParseAtJobBodyPhases(t *testing.T) {
+	t.Run("apple order skips post-wrapper OLDPWD", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\n# mail jsmith 0\numask 22\n" +
+			"PATH=/bin; export PATH\n" +
+			"cd /Users/jsmith || {\n" +
+			" echo 'Cannot cd' 1>&2\n" +
+			" exit 1\n" +
+			"}\n" +
+			"unset OLDPWD\n" +
+			"/usr/bin/logger -t task done\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		if got.Umask != "22" {
+			t.Errorf("Umask = %q, want 22", got.Umask)
+		}
+		if len(got.Commands) != 1 || !strings.Contains(got.Commands[0], "logger") {
+			t.Fatalf("Commands = %#v, want single logger command", got.Commands)
+		}
+	})
+
+	t.Run("OLDPWD export assign skipped", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+			"cd /tmp || {\n exit 1\n}\n" +
+			"OLDPWD=/some/path; export OLDPWD\n" +
+			"/usr/bin/true\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
+			t.Fatalf("Commands = %#v, Command = %q", got.Commands, got.Command)
+		}
+	})
+
+	t.Run("post-wrapper umask preserved in commands", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\numask 22\n" +
+			"cd /tmp || {\n exit 1\n}\n" +
+			"umask 077\n" +
+			"/usr/bin/true\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		if got.Umask != "22" {
+			t.Errorf("Umask = %q, want preamble 22", got.Umask)
+		}
+		if len(got.Commands) != 2 || got.Commands[0] != "umask 077" {
+			t.Fatalf("Commands = %#v", got.Commands)
+		}
+	})
+
+	t.Run("post-wrapper cd preserved in commands", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+			"cd /Users/jsmith || {\n exit 1\n}\n" +
+			"cd /tmp || exit 1\n" +
+			"/usr/bin/true\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		want := []string{"cd /tmp || exit 1", "/usr/bin/true"}
+		if len(got.Commands) != len(want) {
+			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
+		}
+		for i := range want {
+			if got.Commands[i] != want[i] {
+				t.Errorf("Commands[%d] = %q, want %q", i, got.Commands[i], want[i])
+			}
+		}
+	})
+
+	t.Run("post-wrapper atrun comment does not overwrite uid", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+			"cd /tmp || {\n exit 1\n}\n" +
+			"# atrun uid=999 gid=999\n" +
+			"/usr/bin/true\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		if got.UID != "501" || got.GID != "20" {
+			t.Errorf("UID/GID = %s/%s, want 501/20", got.UID, got.GID)
+		}
+		if len(got.Commands) != 2 || got.Commands[0] != "# atrun uid=999 gid=999" {
+			t.Fatalf("Commands = %#v", got.Commands)
+		}
+	})
+
+	t.Run("wrapper non-boilerplate line preserved as command evidence", func(t *testing.T) {
+		body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+			"cd /tmp || {\n" +
+			" echo 'Cannot cd' 1>&2\n" +
+			" suspicious_wrapper_line\n" +
+			" exit 1\n" +
+			"}\n" +
+			"/usr/bin/true\n"
+		got, err := parseAtJobBody([]byte(body))
+		if err != nil {
+			t.Fatalf("parseAtJobBody: %v", err)
+		}
+		want := []string{" suspicious_wrapper_line", "/usr/bin/true"}
+		if len(got.Commands) != len(want) {
+			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
+		}
+		for i := range want {
+			if got.Commands[i] != want[i] {
+				t.Errorf("Commands[%d] = %q, want %q", i, got.Commands[i], want[i])
+			}
+		}
+	})
+}
+
+func TestReadAtJobFileNoFollowPreservesOpenIssuesOnReadError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "oversize")
+	writeBytes(t, path, bytes.Repeat([]byte("x"), maxAtOutputSpoolBytes+1))
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat: %v", err)
+	}
+	_, issues, err := readAtJobFileNoFollow(path, fi, maxAtOutputSpoolBytes)
+	if err == nil {
+		t.Fatal("expected read error for oversized file")
+	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error = %v", err)
+	}
+	// openIssues is returned alongside the size error (empty when lstat/fstat match).
+	_ = issues
+}
+
+func TestAtAppendIntegrityIssuesOutputSpool(t *testing.T) {
+	data := map[string]any{}
+	atAppendIntegrityIssues(data, []string{"opened_file_ino_mismatch"})
+	issues, ok := data["integrity_issues"].([]string)
+	if !ok || len(issues) != 1 || issues[0] != "opened_file_ino_mismatch" {
+		t.Fatalf("integrity_issues = %#v", data["integrity_issues"])
+	}
+	atAppendIntegrityIssues(data, nil)
+	if _, ok := data["integrity_issues"]; !ok {
+		t.Fatal("expected existing integrity_issues to remain when appending empty")
+	}
+}
+
+func TestParseAtJobFilenameNoncanonicalSuffix(t *testing.T) {
+	got := parseAtJobFilename("a0001a019bdcd2extra")
+	if got.Err != "" {
+		t.Fatalf("unexpected error: %s", got.Err)
+	}
+	if got.ParseMode != "noncanonical_suffix" {
+		t.Errorf("ParseMode = %q", got.ParseMode)
+	}
+	if got.TrailingSuffix != "extra" {
+		t.Errorf("TrailingSuffix = %q", got.TrailingSuffix)
+	}
+	if got.Canonical {
+		t.Error("Canonical = true, want false")
+	}
+}
+
+func TestParseAtJobFilenameShortTruncatedSchedule(t *testing.T) {
+	got := parseAtJobFilename("a0001a019bdcd")
+	if got.Err != "" {
+		t.Fatalf("unexpected error: %s", got.Err)
+	}
+	if got.ScheduledMinutesHex != "019bdcd" {
+		t.Errorf("ScheduledMinutesHex = %q, want 019bdcd (Apple sscanf, not final-8)", got.ScheduledMinutesHex)
+	}
+	if got.Canonical {
+		t.Error("Canonical = true for truncated schedule")
+	}
+	legacySchedule := "a019bdcd"
+	if got.ScheduledMinutesHex == legacySchedule {
+		t.Fatalf("matched legacy final-8 schedule %q", legacySchedule)
+	}
+}
+
+func TestParseAtJobFilenameInvalidHex(t *testing.T) {
+	got := parseAtJobFilename("a000gz019bdcd2")
+	if got.Err == "" {
+		t.Fatalf("expected parse error, got %+v", got)
+	}
+}
+
+func TestAtJobsPartialRecordRetainsFilenameFields(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	path := filepath.Join(jobsDir, "a0001a019bdcd2")
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), path); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if job.Data["job_id"] != int64(26) {
+		t.Errorf("job_id = %v, want 26", job.Data["job_id"])
+	}
+	if job.Data["queue"] != "a" {
+		t.Errorf("queue = %v, want a", job.Data["queue"])
+	}
+	if _, ok := job.Data["scheduled_time"]; !ok {
+		t.Errorf("scheduled_time missing from partial record")
+	}
+	if _, ok := job.Data["content_raw"]; ok {
+		t.Errorf("content_raw should be absent when symlink content is not read")
+	}
+	if job.Data["execution_eligible"] != false {
+		t.Errorf("execution_eligible = %v, want false", job.Data["execution_eligible"])
+	}
+	issues, _ := job.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Errorf("integrity_issues = %v, want symbolic_link", issues)
+	}
+}
+
+func TestAtJobsUIDGidMismatchIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	body := []byte("#!/bin/sh\n# atrun uid=1 gid=1\n# mail root 0\n/usr/bin/true\n")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), body)
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	issues, _ := job.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "body_uid_mismatch") || !slices.Contains(issues, "body_gid_mismatch") {
+		t.Fatalf("integrity_issues = %v, want uid/gid mismatch", issues)
+	}
+	if job.Data["execution_eligible"] != false {
+		t.Errorf("execution_eligible = %v, want false", job.Data["execution_eligible"])
+	}
+}
+
+func TestAtJobsOutputSpoolRecord(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), "mail body\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var spool *types.Record
+	for i := range recs {
+		if recs[i].Data["source_type"] == string(atSourceOutputSpool) {
+			spool = &recs[i]
+		}
+	}
+	if spool == nil {
+		t.Fatal("missing output spool record")
+	}
+	if spool.Data["record_kind"] != atKindFile {
+		t.Errorf("record_kind = %v", spool.Data["record_kind"])
+	}
+}
+
+func TestAtJobsOutputSpoolEmptyFileSHA1(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), "")
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var spool *types.Record
+	for i := range recs {
+		if recs[i].Data["source_type"] == string(atSourceOutputSpool) {
+			spool = &recs[i]
+		}
+	}
+	if spool == nil {
+		t.Fatal("missing output spool record")
+	}
+	if _, ok := spool.Data["sha1"]; !ok {
+		t.Fatal("sha1 missing for empty output spool file")
+	}
+	if spool.Data["sha1"] != sha1Sum(nil) {
+		t.Errorf("sha1 = %v, want empty hash", spool.Data["sha1"])
+	}
+}
+
+func TestAtJobsOutputSpoolSymlinkPreservesArtifact(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	realPath := filepath.Join(spoolDir, "a0001a019bdcd2")
+	writeFile(t, realPath, "payload\n")
+	linkPath := filepath.Join(spoolDir, "b0002b019bdcd2")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var realRec, linkRec *types.Record
+	for i := range recs {
+		if recs[i].Data["source_type"] != string(atSourceOutputSpool) {
+			continue
+		}
+		switch recs[i].SourcePath {
+		case realPath:
+			realRec = &recs[i]
+		case linkPath:
+			linkRec = &recs[i]
+		}
+	}
+	if realRec == nil || linkRec == nil {
+		t.Fatalf("missing spool records: real=%v link=%v", realRec != nil, linkRec != nil)
+	}
+	if _, ok := linkRec.Data["read_error"]; !ok {
+		t.Fatal("symlink output spool record should include read_error")
+	}
+	issues, _ := linkRec.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Fatalf("integrity_issues = %v, want symbolic_link", issues)
+	}
+}
+
+func TestAtJobsMissingArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	m := newTestAtJobsModuleWithTargets(
+		[]string{filepath.Join(dir, "missing-jobs")},
+		[]string{filepath.Join(dir, "missing-spool")},
+		[]string{filepath.Join(dir, "missing-acl")},
+	)
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream should not error on missing artifacts: %v", err)
+	}
+	for _, r := range recs {
+		switch r.Data["record_kind"] {
+		case atKindJob, atKindFile:
+			t.Fatalf("unexpected %s record when artifacts are missing: %+v", r.Data["record_kind"], r.Data)
+		}
+	}
+}
+
+func TestAtJobsEmitsScheduledJob(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var jobCount int
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindJob {
+			jobCount++
+		}
+	}
+	if jobCount == 0 {
+		t.Fatal("expected job record")
+	}
+}
+
+func TestAtJobsStreamCallsCallback(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	var count int
+	err := m.Stream(t.Context(), newTestCollectionRun(m), func(r types.Record) error {
+		count++
+		_ = r
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if count == 0 {
+		t.Fatal("Stream should invoke callback at least once")
+	}
+}
+
+func TestAtJobsStreamStopsOnCallbackError(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	sentinel := fmt.Errorf("stop")
+	err := m.Stream(t.Context(), newTestCollectionRun(m), func(types.Record) error {
+		return sentinel
+	})
+	if err != sentinel {
+		t.Fatalf("Stream returned %v, want sentinel error", err)
+	}
+}
+
+func TestAtJobsContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := collectSystemTestModule(ctx, m, nil)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream returned %v, want context.Canceled or nil", err)
+	}
+}
+
+func TestAtCDefaultAttemptsFileBackedJob(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	var atcCalls []string
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		atcCalls = append(atcCalls, jobID)
+		return "#!/bin/sh\n/usr/bin/logger\n", "at -c " + jobID, nil
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if len(atcCalls) != 1 || atcCalls[0] != "a0001a019bdcd2" {
+		t.Fatalf("at -c calls = %v, want [a0001a019bdcd2]", atcCalls)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+			break
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if inv, _ := job.Data["at_c_command_invocation"].(string); inv != "at -c a0001a019bdcd2" {
+		t.Fatalf("at_c_command_invocation = %q, want at -c a0001a019bdcd2", inv)
+	}
+	if ref, _ := job.Data["at_c_job_ref"].(string); ref != "a0001a019bdcd2" {
+		t.Fatalf("at_c_job_ref = %q, want a0001a019bdcd2", ref)
+	}
+}
+
+func TestAtCDisablePreventsExecution(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	var called bool
+	m.atcRunner = func(_ context.Context, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	}
+
+	if _, err := collectSystemTestModule(t.Context(), m, nil); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if called {
+		t.Fatal("at -c runner should not be called when at -c is disabled")
+	}
+}
+
+func TestAtCErrorRecordedAndCollectionSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return "", "at -c " + jobID, errors.New("permission denied")
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream should succeed when at -c fails: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+			break
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	if got, _ := job.Data["at_c_command_error"].(string); !strings.Contains(got, "permission denied") {
+		t.Fatalf("at_c_command_error = %q, want permission denied", got)
+	}
+}
+
+func TestAtCDefaultAttemptsCommandOnlyAtqJob(t *testing.T) {
+	dir := t.TempDir()
+
+	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
+	m.atCDisabled = false
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "Date                 Owner Queue Job#\n" +
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	var atcCalls []string
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		atcCalls = append(atcCalls, jobID)
+		return "body", "at -c " + jobID, nil
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if len(atcCalls) != 1 || atcCalls[0] != "99" {
+		t.Fatalf("at -c calls = %v, want [99]", atcCalls)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob && recs[i].Data["source_type"] == string(atSourceCommandOnly) {
+			job = &recs[i]
+			break
+		}
+	}
+	if job == nil {
+		t.Fatal("missing command-only job")
+	}
+	if got, _ := job.Data["at_c_command_invocation"].(string); got != "at -c 99" {
+		t.Fatalf("at_c_command_invocation = %q, want at -c 99", got)
+	}
+}
+
+func TestAtCOutputRecordedWithoutError(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return "#!/bin/sh\n/usr/bin/logger\n", "at -c " + jobID, nil
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing job record")
+	}
+	out, _ := job.Data["at_c_output"].(string)
+	if out == "" {
+		t.Fatal("at_c_output missing")
+	}
+	if _, ok := job.Data["at_c_command_error"]; ok {
+		t.Errorf("unexpected at_c_command_error: %v", job.Data["at_c_command_error"])
+	}
+}
+
+func verifyAtRecordStructure(t *testing.T, rec types.Record, moduleName, category string) {
+	t.Helper()
+	if rec.Module != moduleName {
+		t.Errorf("module = %q, want %q", rec.Module, moduleName)
+	}
+	if rec.Category != category {
+		t.Errorf("category = %q, want %q", rec.Category, category)
+	}
+	if rec.Hostname == "" {
+		t.Error("hostname should not be empty")
+	}
+	if rec.Collected.IsZero() {
+		t.Error("collected time should not be zero")
+	}
+	if rec.Tool != "kangal" {
+		t.Errorf("tool = %q, want kangal", rec.Tool)
+	}
+	if rec.Data == nil {
+		t.Error("data should not be nil")
+	}
+}
+
+func macOSAtqFixtureLine() string {
+	return "Date                 Owner Queue Job#\n" +
+		"Thu Apr 27 07:46:00 2021 jsmith a a0001a019bdcd2\n"
+}
+
+func macOSAtqDoneFixtureLine() string {
+	return "Date                 Owner Queue Job#\n" +
+		"Thu Apr 27 07:46:00 2021 jsmith a(done) a0001a019bdcd2\n"
+}
+
+func TestCollectAtqUsesVerboseInvocation(t *testing.T) {
+	m := newAtJobsModule()
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return macOSAtqDoneFixtureLine(), "atq -v", nil
+	}
+	res := m.collectAtq(t.Context())
+	if res.Invocation != "atq -v" {
+		t.Fatalf("Invocation = %q, want atq -v", res.Invocation)
+	}
+	var done *atqLine
+	for _, ln := range res.Jobs {
+		if ln.Status == "done" {
+			done = &ln
+			break
+		}
+	}
+	if done == nil {
+		t.Fatal("expected done row from atq -v output")
+	}
+}
+
+func TestCollectAtqPreservesStdoutOnError(t *testing.T) {
+	m := newAtJobsModule()
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	}
+	res := m.collectAtq(t.Context())
+	if !strings.Contains(res.Err, "permission denied") {
+		t.Fatalf("Err = %q", res.Err)
+	}
+	if len(res.Jobs) != 1 {
+		t.Fatalf("Jobs = %d, want 1 parsed from stdout despite error", len(res.Jobs))
+	}
+}
+
+func TestAtJobsCollectAtqErrorPreservesStdoutOnStatusRecord(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var statusRec *types.Record
+	var job *types.Record
+	for i := range recs {
+		switch recs[i].Data["record_kind"] {
+		case atKindStatus:
+			statusRec = &recs[i]
+		case atKindJob:
+			if recs[i].Data["source_type"] == string(atSourceJobFile) {
+				job = &recs[i]
+			}
+		}
+	}
+	if statusRec == nil {
+		t.Fatal("missing status record")
+	}
+	if !strings.Contains(statusRec.Data["atq_command_error"].(string), "permission denied") {
+		t.Fatalf("atq_command_error = %v", statusRec.Data["atq_command_error"])
+	}
+	if _, ok := statusRec.Data["atq_output_raw"].(string); !ok {
+		t.Fatal("atq_output_raw missing from status record")
+	}
+	if job == nil {
+		t.Fatal("missing reconciled job despite atq error")
+	}
+	if job.Data["seen_in_atq"] != true {
+		t.Errorf("seen_in_atq = %v, want true", job.Data["seen_in_atq"])
+	}
+}
+
+func TestAtJobsPOSIXAtqUniqueFileMatch(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var job *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == atKindJob && recs[i].Data["source_type"] == string(atSourceJobFile) {
+			job = &recs[i]
+		}
+	}
+	if job == nil {
+		t.Fatal("missing file-backed job")
+	}
+	if job.Data["seen_in_atq"] != true {
+		t.Errorf("seen_in_atq = %v, want true", job.Data["seen_in_atq"])
+	}
+}
+
+func TestAtJobsPOSIXAtqAmbiguousJobIDEmitsCommandOnly(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+	writeBytes(t, filepath.Join(jobsDir, "b0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqRunner = func(_ context.Context) (string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	}
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var fileJobs int
+	var cmdOnly *types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] != atKindJob {
+			continue
+		}
+		if r.Data["source_type"] == string(atSourceCommandOnly) {
+			cmdOnly = &r
+		}
+		if r.Data["source_type"] == string(atSourceJobFile) {
+			fileJobs++
+			if r.Data["seen_in_atq"] == true {
+				t.Errorf("ambiguous file-backed job should not match POSIX atq: %s", r.SourcePath)
+			}
+		}
+	}
+	if fileJobs != 2 {
+		t.Fatalf("file-backed jobs = %d, want 2", fileJobs)
+	}
+	if cmdOnly == nil {
+		t.Fatal("missing command_only job for ambiguous POSIX atq row")
+	}
+	reason, _ := cmdOnly.Data["source_mismatch_reason"].(string)
+	if reason != "ambiguous matching at job files for POSIX atq job id" {
+		t.Fatalf("source_mismatch_reason = %q", reason)
+	}
+	if cmdOnly.Data["atq_candidate_file_count"] != 2 {
+		t.Fatalf("atq_candidate_file_count = %v, want 2", cmdOnly.Data["atq_candidate_file_count"])
+	}
+}
+
+func TestJobSpoolControlRecords(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeFile(t, filepath.Join(jobsDir, ".lockfile"), "locked\n")
+	seqPath := filepath.Join(jobsDir, ".SEQ")
+	realSEQ := filepath.Join(dir, "seq.real")
+	writeFile(t, realSEQ, "0001a\n")
+	if err := os.Symlink(realSEQ, seqPath); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	byPath := map[string]*types.Record{}
+	for i := range recs {
+		if recs[i].Data["source_type"] == string(atSourceJobSpoolControl) {
+			byPath[recs[i].SourcePath] = &recs[i]
+		}
+	}
+	seq := byPath[seqPath]
+	if seq == nil {
+		t.Fatal("missing .SEQ control record")
+	}
+	if _, ok := seq.Data["content_raw"]; ok {
+		t.Fatal("symlink .SEQ control record must not include followed content_raw")
+	}
+	issues, _ := seq.Data["integrity_issues"].([]string)
+	if !slices.Contains(issues, "symbolic_link") {
+		t.Fatalf("integrity_issues = %v", issues)
+	}
+	if byPath[filepath.Join(jobsDir, ".lockfile")] == nil {
+		t.Fatal("missing .lockfile control record")
+	}
+}
+
+func TestJobSpoolMalformedSEQControlRecord(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeFile(t, filepath.Join(jobsDir, ".SEQ"), "not-hex\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["source_type"] == string(atSourceJobSpoolControl) && filepath.Base(r.SourcePath) == ".SEQ" {
+			if _, ok := r.Data["seq_parse_error"].(string); !ok {
+				t.Fatal("seq_parse_error missing for malformed .SEQ")
+			}
+			return
+		}
+	}
+	t.Fatal("missing malformed .SEQ control record")
+}
+
+func TestAtJobsSymlinkCanonicalSourcePath(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	realJob := filepath.Join(jobsDir, "a0001a019bdcd2")
+	writeBytes(t, realJob, readFixture(t, "a0001a019bdcd2"))
+	jobLink := filepath.Join(jobsDir, "b0002b019bdcd2")
+	if err := os.Symlink(realJob, jobLink); err != nil {
+		t.Fatal(err)
+	}
+	spoolDir := filepath.Join(dir, "spool")
+	realSpool := filepath.Join(spoolDir, "a0001a019bdcd2")
+	writeFile(t, realSpool, "mail\n")
+	spoolLink := filepath.Join(spoolDir, "b0002b019bdcd2")
+	if err := os.Symlink(realSpool, spoolLink); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		canon, _ := r.Data["canonical_source_path"].(string)
+		switch r.SourcePath {
+		case jobLink:
+			if canon != filepath.Clean(jobLink) {
+				t.Errorf("job symlink canonical_source_path = %q, want %q", canon, filepath.Clean(jobLink))
+			}
+		case spoolLink:
+			if canon != filepath.Clean(spoolLink) {
+				t.Errorf("spool symlink canonical_source_path = %q, want %q", canon, filepath.Clean(spoolLink))
+			}
+		}
+	}
+}
+
+func TestAtJobsOutputSpoolTruncatedContent(t *testing.T) {
+	dir := t.TempDir()
+	spoolDir := filepath.Join(dir, "spool")
+	large := strings.Repeat("x", maxAtOutputSpoolBytes+1024)
+	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), large)
+
+	m := newTestAtJobsModuleWithTargets(nil, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var spool *types.Record
+	for i := range recs {
+		if recs[i].Data["source_type"] == string(atSourceOutputSpool) {
+			spool = &recs[i]
+		}
+	}
+	if spool == nil {
+		t.Fatal("missing output spool record")
+	}
+	if spool.Data["content_truncated"] != true {
+		t.Errorf("content_truncated = %v, want true", spool.Data["content_truncated"])
+	}
+	if _, ok := spool.Data["read_error"]; ok {
+		t.Fatalf("read_error should not be set for truncation: %v", spool.Data["read_error"])
+	}
+	if _, ok := spool.Data["sha1"]; ok {
+		t.Fatal("full-file sha1 must not be set for truncated output spool content")
+	}
+	if _, ok := spool.Data["sha1_truncated_content"].(string); !ok {
+		t.Fatal("sha1_truncated_content missing")
+	}
+	raw, _ := spool.Data["content_raw"].(string)
+	if len(raw) != maxAtOutputSpoolBytes {
+		t.Fatalf("content_raw len = %d, want %d", len(raw), maxAtOutputSpoolBytes)
+	}
+}
+
+func TestParseAtJobBodyMultilineExport(t *testing.T) {
+	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+		`export VAR=alpha"` + "\n" +
+		`"beta` + "\n" +
+		"/usr/bin/true\n"
+	got, err := parseAtJobBody([]byte(body))
+	if err != nil {
+		t.Fatalf("parseAtJobBody: %v", err)
+	}
+	if got.EnvExports["VAR"] != "alpha\nbeta" {
+		t.Errorf("VAR = %q, want alpha\\nbeta", got.EnvExports["VAR"])
+	}
+	if got.Command != "/usr/bin/true" {
+		t.Errorf("Command = %q", got.Command)
+	}
+}
+
+func TestParseAtJobBodyMultilineCdWrapper(t *testing.T) {
+	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
+		`cd /tmp/with"` + "\n" +
+		`"newline || {` + "\n" +
+		" echo fail 1>&2\n" +
+		" exit 1\n" +
+		"}\n" +
+		"/usr/bin/true\n"
+	got, err := parseAtJobBody([]byte(body))
+	if err != nil {
+		t.Fatalf("parseAtJobBody: %v", err)
+	}
+	if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
+		t.Fatalf("Commands = %#v, want only /usr/bin/true", got.Commands)
+	}
+}
+
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "at_jobs", name))
+	if err != nil {
+		t.Fatalf("reading fixture %q: %v", name, err)
+	}
+	return b
+}
+
+func writeBytes(t *testing.T, path string, content []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}

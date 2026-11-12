@@ -1,0 +1,95 @@
+<svg width="900" height="1210" viewBox="0 0 900 1210" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+  <title id="title">Shared macOS Unified Log data flow</title>
+  <desc id="description">A top-down flow shows how one Unified Log query serves the selected modules. The planner picks a broad, focused, or OR-combined query. One log show process feeds one bounded line reader and JSON decoder. The decoder routes each item by declared interest. An OR-combined query gives each malformed line to every focused consumer that is reading. On a broad query, a sudo_commands consumer that misses a malformed line gets a payload-free gap control. Each module has a bound handle and queue. Each module builds its own records, receives a terminal summary, and releases its queue. A full queue applies back-pressure.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="blueArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="greenArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#16a34a"/>
+    </marker>
+  </defs>
+
+  <rect width="900" height="1210" rx="12" fill="#f8fafc"/>
+  <text x="450" y="36" text-anchor="middle" font-size="21" font-weight="700" fill="#0f172a">Shared Unified Log: one read, one view per module</text>
+  <text x="450" y="62" text-anchor="middle" font-size="14" fill="#475569">Items move while log show runs. Only selected modules get a queue. Kangal keeps no complete result set.</text>
+
+  <rect x="120" y="84" width="660" height="100" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.7"/>
+  <text x="450" y="111" text-anchor="middle" font-size="15" font-weight="700" fill="#4c1d95">Planner merges selected Unified Log interests</text>
+  <text x="450" y="134" text-anchor="middle" font-size="13" fill="#5b21b6">Any “all” request is broad. One focused interest uses its own predicate.</text>
+  <text x="450" y="154" text-anchor="middle" font-size="13" fill="#5b21b6">Two or more focused interests share one OR-combined predicate.</text>
+  <text x="450" y="174" text-anchor="middle" font-size="12" fill="#5b21b6">A fixed whole-second end is at most one second after the exact snapshot.</text>
+
+  <line x1="450" y1="184" x2="450" y2="212" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="180" y="214" width="540" height="84" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.7"/>
+  <text x="450" y="240" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">One orchestration-owned /usr/bin/log show process</text>
+  <text x="450" y="262" text-anchor="middle" font-size="12" fill="#1d4ed8">--style ndjson --info --debug --end &lt;fixed boundary&gt;</text>
+  <text x="450" y="284" text-anchor="middle" font-size="12" fill="#1d4ed8">[--predicate &lt;devices | sudo | devices OR sudo&gt;] (none when broad)</text>
+
+  <line x1="450" y1="298" x2="450" y2="318" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <rect x="180" y="320" width="540" height="88" rx="9" fill="#ffffff" stroke="#60a5fa" stroke-width="1.7"/>
+  <text x="450" y="348" text-anchor="middle" font-size="15" font-weight="700" fill="#1e3a8a">Read one bounded line and decode JSON once</text>
+  <text x="450" y="373" text-anchor="middle" font-size="13" fill="#334155">Preserve json.Number, raw bytes, malformed input, and trailer metadata.</text>
+  <text x="450" y="395" text-anchor="middle" font-size="12" fill="#475569">An over-limit line keeps a prefix plus original length and SHA-1.</text>
+
+  <line x1="450" y1="408" x2="450" y2="438" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <rect x="90" y="440" width="720" height="192" rx="9" fill="#ecfeff" stroke="#0891b2" stroke-width="1.7"/>
+  <text x="450" y="464" text-anchor="middle" font-size="15" font-weight="700" fill="#164e63">Route the immutable item by declared interest, in source order</text>
+  <text x="450" y="487" text-anchor="middle" font-size="12" fill="#155e75">all: every entry, malformed line, and the source trailer</text>
+  <text x="450" y="507" text-anchor="middle" font-size="12" fill="#155e75">focused query with one interest: every entry, malformed line, and its own trailer</text>
+  <text x="450" y="527" text-anchor="middle" font-size="12" fill="#155e75">broad or OR-combined query: each focused consumer gets only its own candidate entries</text>
+  <text x="450" y="547" text-anchor="middle" font-size="12" fill="#155e75">OR-combined query: every focused consumer still reading gets each malformed line, unclassified</text>
+  <text x="450" y="567" text-anchor="middle" font-size="12" fill="#155e75">each counts it as routed · no gap control · no unroutable count</text>
+  <text x="450" y="592" text-anchor="middle" font-size="12" font-weight="700" fill="#9d174d">broad query, sudo_commands consumer (tcc_sudo): a gap control for each withheld malformed line</text>
+  <text x="450" y="614" text-anchor="middle" font-size="11" fill="#9d174d">same bounded queue, before any later entry · not a routed line · all and device-only consumers get none</text>
+
+  <line x1="450" y1="632" x2="450" y2="650" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="235" y1="650" x2="665" y2="650" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="235" y1="650" x2="235" y2="678" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <line x1="665" y1="650" x2="665" y2="678" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+
+  <rect x="65" y="680" width="340" height="295" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.7"/>
+  <text x="235" y="710" text-anchor="middle" font-size="16" font-weight="700" fill="#1e40af">unifiedlogs</text>
+  <rect x="100" y="726" width="270" height="72" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="235" y="749" text-anchor="middle" font-size="12" fill="#1d4ed8">Run.UnifiedLog("unifiedlogs")</text>
+  <text x="235" y="771" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">fixed-capacity “all” queue</text>
+  <text x="235" y="790" text-anchor="middle" font-size="11" fill="#1d4ed8">full module-bound view</text>
+  <line x1="235" y1="798" x2="235" y2="821" stroke="#2563eb" stroke-width="1.6" marker-end="url(#blueArrow)"/>
+  <rect x="100" y="823" width="270" height="72" rx="7" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="235" y="850" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">Build unified-log records</text>
+  <text x="235" y="873" text-anchor="middle" font-size="12" fill="#1d4ed8">all fields · raw failures · trailer</text>
+  <text x="235" y="916" text-anchor="middle" font-size="12" font-weight="700" fill="#1e40af">Terminal summary → collection_status</text>
+  <text x="235" y="937" text-anchor="middle" font-size="11" fill="#1d4ed8">source-global and routed counters</text>
+  <text x="235" y="955" text-anchor="middle" font-size="11" fill="#1d4ed8">the broad trailer count stays source-global</text>
+
+  <rect x="495" y="680" width="340" height="295" rx="10" fill="#ecfdf5" stroke="#22c55e" stroke-width="1.7"/>
+  <text x="665" y="710" text-anchor="middle" font-size="16" font-weight="700" fill="#14532d">connected_devices</text>
+  <rect x="530" y="726" width="270" height="72" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="665" y="749" text-anchor="middle" font-size="12" fill="#15803d">Run.UnifiedLog("connected_devices")</text>
+  <text x="665" y="771" text-anchor="middle" font-size="13" font-weight="700" fill="#166534">fixed-capacity candidate queue</text>
+  <text x="665" y="790" text-anchor="middle" font-size="11" fill="#15803d">focused module-bound view</text>
+  <line x1="665" y1="798" x2="665" y2="821" stroke="#16a34a" stroke-width="1.6" marker-end="url(#greenArrow)"/>
+  <rect x="530" y="823" width="270" height="72" rx="7" fill="#ffffff" stroke="#86efac"/>
+  <text x="665" y="850" text-anchor="middle" font-size="13" font-weight="700" fill="#166534">Apply the strict device filter</text>
+  <text x="665" y="873" text-anchor="middle" font-size="12" fill="#15803d">classify · preserve fields · emit</text>
+  <text x="665" y="916" text-anchor="middle" font-size="12" font-weight="700" fill="#166534">Terminal summary → collection_status</text>
+  <text x="665" y="937" text-anchor="middle" font-size="11" fill="#15803d">routed and unroutable counters</text>
+  <text x="665" y="955" text-anchor="middle" font-size="11" fill="#15803d">the broad trailer is never a device count</text>
+
+  <line x1="235" y1="975" x2="235" y2="1005" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
+  <line x1="665" y1="975" x2="665" y2="1005" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <rect x="100" y="1007" width="270" height="55" rx="7" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="235" y="1030" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">normal emit callback</text>
+  <text x="235" y="1050" text-anchor="middle" font-size="12" fill="#475569">one ordinary module permit</text>
+  <rect x="530" y="1007" width="270" height="55" rx="7" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="665" y="1030" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">normal emit callback</text>
+  <text x="665" y="1050" text-anchor="middle" font-size="12" fill="#475569">one ordinary module permit</text>
+
+  <rect x="90" y="1085" width="720" height="75" rx="8" fill="#fff7ed" stroke="#f97316" stroke-width="1.5"/>
+  <text x="450" y="1110" text-anchor="middle" font-size="13" font-weight="700" fill="#9a3412">A full queue applies visible back-pressure, gap controls included.</text>
+  <text x="450" y="1132" text-anchor="middle" font-size="12" fill="#9a3412">Early return detaches that queue. The source keeps no complete catalog or disk spool.</text>
+  <text x="450" y="1153" text-anchor="middle" font-size="12" fill="#9a3412">The last detach cancels and reaps log show. There is no hidden consumer worker.</text>
+</svg>

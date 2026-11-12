@@ -1,0 +1,372 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"kangal/internal/collection"
+	"kangal/internal/orchestration"
+	"kangal/internal/output"
+	"kangal/internal/registry"
+	"kangal/internal/types"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
+	"github.com/spf13/cobra"
+)
+
+const defaultModuleConcurrency = 8
+
+func init() {
+	rootCmd.AddCommand(collectCmd)
+	// Flags relevant only to 'collect'
+	collectCmd.Flags().StringP("out", "o", "", "output file path for JSONL records (timestamped multi-file output if empty)")
+	collectCmd.Flags().StringP("tcp", "t", "", "port for tcp writer (connects to localhost)")
+	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
+	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
+	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
+	collectCmd.Flags().Int("concurrency", defaultModuleConcurrency, "maximum number of modules to run concurrently (0 = unlimited)")
+}
+
+var collectCmd = &cobra.Command{
+	Use:   "collect",
+	Short: "Run specified modules to collect artifacts",
+	RunE: func(cmd *cobra.Command, args []string) (err error) {
+		ctx := cmd.Context()
+		opts := FromContext(ctx)
+		if err := validateModuleConcurrency(opts.Concurrency); err != nil {
+			return err
+		}
+
+		collectionID := resolveCollectionID(opts.CollectionID)
+
+		// Add collection_id to logger for all subsequent logs
+		log.Logger = log.Logger.With().Str("collection_id", collectionID).Logger()
+
+		// Resolve modules — do NOT early-return; defer errors so manifests can be emitted.
+		var preflightErr error
+		var unknownModules []string
+		var mods []registry.Module
+		var requestedModules []string
+
+		if len(opts.Modules) == 0 {
+			preflightErr = fmt.Errorf("no modules specified; use --modules/-m with module names or groups (e.g., -m triage)")
+		} else {
+			resolvedNames := registry.ResolveModules(opts.Modules)
+			// requestedModules reflects the expanded list (groups expanded, unknowns
+			// included) so the manifest records what was actually requested, not
+			// the raw --modules flag value.
+			requestedModules = resolvedNames
+			mods = make([]registry.Module, 0, len(resolvedNames))
+			for _, name := range resolvedNames {
+				m, ok := registry.Get(name)
+				if !ok {
+					log.Warn().Str("module", name).Msg("unknown module; skipping")
+					unknownModules = append(unknownModules, name)
+					continue
+				}
+				mods = append(mods, m)
+			}
+			if len(mods) == 0 {
+				preflightErr = fmt.Errorf("no valid modules to run")
+			}
+		}
+
+		// Build resolved module names list
+		resolvedModuleNames := make([]string, 0, len(mods))
+		for _, m := range mods {
+			resolvedModuleNames = append(resolvedModuleNames, m.Name())
+		}
+
+		// Build started-record errors from unknown modules
+		var startedErrors []string
+		for _, name := range unknownModules {
+			startedErrors = append(startedErrors, fmt.Sprintf("%s: unknown_module", name))
+		}
+		stats := orchestration.NewStats(unknownModules)
+		executionPlan, err := orchestration.Build(mods, opts.Concurrency, stats)
+		if err != nil {
+			return fmt.Errorf("plan collection: %w", err)
+		}
+		snapshot := newCollectionSnapshot(collectionID)
+
+		// Create the writer even if preflightErr is set, so manifests can be emitted.
+		w, err := output.NewWriter(output.Config{
+			OutPath:       opts.OutPath,
+			TCPAddr:       opts.TCPAddr,
+			NoCompression: opts.NoCompression,
+		})
+		if err != nil {
+			return err
+		}
+		fallbackLogger := log.Logger
+		defer func() {
+			err = closeOutputWriter(err, w, fallbackLogger)
+		}()
+
+		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
+		// then connect and flush buffered logs
+		if lwp, ok := w.(output.LogWriterProvider); ok && opts.Verbose {
+			tcpLogWriter := lwp.LogWriter()
+			log.Logger = zerolog.New(tcpLogWriter).With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Str("collection_id", collectionID).Logger().Level(zerolog.DebugLevel)
+
+			if ec, ok := w.(output.EarlyConnector); ok {
+				if err := ec.Connect(ctx); err != nil {
+					return fmt.Errorf("tcp connect failed: %w", err)
+				}
+			}
+
+			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
+				if err := flusher.Flush(); err != nil {
+					log.Warn().Err(err).Msg("failed to flush buffered logs")
+				}
+			}
+		}
+
+		// Write the started manifest synchronously before any module runs.
+		startedRec := collection.NewStartedManifest(collectionID, requestedModules, resolvedModuleNames, startedErrors)
+		// Write the started manifest and flush it for process-interruption
+		// recovery. A successful Write may still leave the record buffered
+		// (e.g. in a bufio.Writer), so the flush error is joined with the write
+		// error: a lost started manifest must affect status classification and
+		// the returned command error.
+		startedWriteErr := writeStartedManifest(ctx, w, startedRec)
+		if startedWriteErr != nil {
+			log.Error().Err(startedWriteErr).Msg("failed to write or flush started manifest")
+		}
+
+		// Writer goroutine for module records. Counts reflect records that
+		// were actually written, not merely emitted — a failed write does not
+		// increment the count, so the manifest's total_records is a
+		// delivered-records figure rather than an attempted-records figure.
+		recordsCh := make(chan types.Record, 1024)
+		done := make(chan struct{})
+		var writeErr error
+		var totalRecords int
+		var moduleRecordCounts map[string]int
+		go func() {
+			defer close(done)
+			totalRecords, moduleRecordCounts, writeErr = drainRecords(ctx, recordsCh, w, collectionID)
+		}()
+
+		// Run modules only if preflight succeeded. Outcomes are recorded into
+		// stats by orchestration.Plan.Execute (handleModuleResult), which is
+		// the single source of truth for per-module success/failure.
+		var collectErr error
+		if preflightErr == nil {
+			collectErr = executeCollectionPlan(ctx, executionPlan, snapshot, recordsCh)
+		}
+		close(recordsCh)
+		<-done
+
+		// Flush any buffered module-record writes (e.g. jsonWriter's
+		// bufio.Writer) now, so a delayed flush failure is reflected in
+		// outputErr and the final manifest instead of surfacing only
+		// later, in the deferred Close() after the final manifest already
+		// reports "completed".
+		var flushErr error
+		if flusher, ok := w.(interface{ Flush() error }); ok {
+			flushErr = flusher.Flush()
+			if flushErr != nil {
+				log.Error().Err(flushErr).Msg("failed to flush module records")
+			}
+		}
+
+		// Aggregate output-delivery errors: a lost started manifest is the
+		// same class of failure as a lost module record — neither reaches the
+		// consumer — so both feed status classification and the returned
+		// error. The final-manifest write error is joined after its write
+		// below; it cannot appear in the final manifest itself.
+		outputErr := errors.Join(startedWriteErr, writeErr, flushErr)
+
+		// Classify final status and build the final manifest.
+		finalStatus := classifyFinalStatus(ctx, preflightErr, collectErr, outputErr, stats)
+
+		// Aggregate all lifecycle errors into module-prefixed strings.
+		allErrors := startedErrors
+		allErrors = append(allErrors, collection.FlattenErrors(preflightErr)...)
+		allErrors = append(allErrors, collection.FlattenErrors(collectErr)...)
+		allErrors = append(allErrors, collection.FlattenErrors(writeErr)...)
+		allErrors = append(allErrors, collection.FlattenErrors(startedWriteErr)...)
+		allErrors = append(allErrors, collection.FlattenErrors(flushErr)...)
+
+		// Write the final manifest with a detached bounded context so it is
+		// persisted even when the command context is cancelled. WithoutCancel
+		// detaches cancellation from the parent while retaining its values
+		// (collection_id, tracing, etc.) for the final write.
+		finalCtx, finalCancel := context.WithTimeout(context.WithoutCancel(ctx), collection.FinalManifestTimeout)
+		defer finalCancel()
+
+		finalRec := collection.NewFinalManifest(
+			collectionID, finalStatus,
+			requestedModules, resolvedModuleNames,
+			allErrors,
+			totalRecords,
+			stats.Completed(), stats.Failed(), stats.Unresolved(),
+			moduleRecordCounts,
+		)
+		if err := w.Write(finalCtx, finalRec); err != nil {
+			log.Error().Err(err).Msg("failed to write final manifest")
+			outputErr = errors.Join(outputErr, err)
+		}
+
+		return errors.Join(outputErr, collectErr, preflightErr)
+	},
+}
+
+func resolveCollectionID(customID string) string {
+	if customID != "" {
+		return customID
+	}
+	return uuid.New().String()
+}
+
+func newCollectionSnapshot(collectionID string) collection.Snapshot {
+	startedAt := time.Now().UTC()
+	hostname, err := os.Hostname()
+	if err != nil {
+		log.Debug().Err(err).Msg("collection: hostname lookup failed; snapshot hostname will be empty")
+		hostname = ""
+	}
+
+	return collection.NewSnapshot(collectionID, startedAt, hostname)
+}
+
+// writeStartedManifest writes the started manifest and flushes Kangal's
+// userspace buffers for process-interruption recovery. A successful Write may
+// still leave the record buffered (e.g. in a bufio.Writer), so Flush is what
+// pushes it toward the file or stdout; its error is joined with the write error
+// and returned so a lost started manifest affects status classification and the
+// command result. Writers that do not implement Flush (e.g. the TCP writer)
+// skip the flush step.
+func writeStartedManifest(ctx context.Context, w output.Writer, rec types.Record) error {
+	var errs error
+	if err := w.Write(ctx, rec); err != nil {
+		errs = errors.Join(errs, err)
+	}
+	if flusher, ok := w.(interface{ Flush() error }); ok {
+		if err := flusher.Flush(); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	return errs
+}
+
+// classifyFinalStatus determines the final collection status from lifecycle
+// signals. It is the single layer that sees all four — preflight, collect,
+// output delivery, and per-module outcomes (stats) — so it owns the verdict.
+// Precedence is evaluated top-down; the first matching condition wins.
+// Cancellation/interruption takes priority over everything; preflight failure
+// (no modules / no valid modules) beats output errors; then all-failed
+// (or orchestration failure before any module completed) beats partial;
+// then any failed module, unresolved module, output-delivery error, or
+// non-cancellation collectErr yields completed_partially. Only a clean run
+// yields completed.
+func classifyFinalStatus(ctx context.Context, preflightErr, collectErr, outputErr error, stats *orchestration.Stats) string {
+	if isInterrupted(ctx.Err()) || isInterrupted(collectErr) {
+		return collection.StatusInterrupted
+	}
+	if preflightErr != nil {
+		return collection.StatusFailed
+	}
+
+	completed := stats.Completed()
+	failed := stats.Failed()
+	unresolved := stats.Unresolved()
+
+	// Orchestration failed before any module completed, or every module
+	// failed: the collection did not deliver usable output.
+	if len(completed) == 0 && (len(failed) > 0 || collectErr != nil) {
+		return collection.StatusFailed
+	}
+	// Some modules completed but collection infrastructure failed, a module
+	// failed, a name was unresolved, or a record was lost: partial.
+	if collectErr != nil || outputErr != nil || len(failed) > 0 || len(unresolved) > 0 {
+		return collection.StatusCompletedPartially
+	}
+	return collection.StatusCompleted
+}
+
+// isInterrupted reports whether err represents a cancellation or timeout.
+func isInterrupted(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
+	log.Logger = fallbackLogger
+	closeErr := w.Close()
+	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
+		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
+	}
+	return errors.Join(commandErr, closeErr)
+}
+
+func validateModuleConcurrency(concurrency int) error {
+	if concurrency < 0 {
+		return fmt.Errorf("--concurrency must be greater than or equal to 0")
+	}
+	return nil
+}
+
+// drainRecords reads records from recordsCh, writes them to w, and returns
+// delivery counts. Counts reflect records that were successfully written,
+// not merely emitted — a failed write does not increment the count, so the
+// manifest's total_records is a delivered-records figure. Every write error
+// is joined into writeErr so none are silently dropped.
+func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
+	moduleRecordCounts = make(map[string]int)
+	profileRegion(ctx, "writer", "", func(profileCtx context.Context) {
+		for r := range recordsCh {
+			r.CollectionID = collectionID
+			if err := w.Write(profileCtx, r); err != nil {
+				log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				writeErr = errors.Join(writeErr, err)
+				continue
+			}
+			moduleRecordCounts[r.Module]++
+			totalRecords++
+		}
+	})
+	return totalRecords, moduleRecordCounts, writeErr
+}
+
+// executeCollectionPlan runs the planned modules against the collection
+// snapshot. The runner wrapper records per-module outcomes into stats so the
+// final manifest can classify the run; stats may be nil when the caller does
+// not need outcome tracking.
+func executeCollectionPlan(
+	ctx context.Context,
+	plan *orchestration.Plan,
+	snapshot collection.Snapshot,
+	recordsCh chan<- types.Record,
+) error {
+	emit := func(record types.Record) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case recordsCh <- record:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	runner := func(
+		moduleCtx context.Context,
+		module registry.Module,
+		stream func(context.Context) error,
+	) (streamErr error) {
+		profileRegion(moduleCtx, "collector", module.Name(), func(profileCtx context.Context) {
+			streamErr = stream(profileCtx)
+		})
+		return streamErr
+	}
+	return plan.Execute(ctx, snapshot, emit, runner)
+}

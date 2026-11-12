@@ -1,0 +1,2206 @@
+---
+alpha: true
+---
+# Chrome Notifications
+
+**Category**: Browser<br>
+**Evidence type**: JSON (Preferences), LevelDB WAL (Platform Notifications)<br>
+**Default paths** (scanned for every Chrome-family variant — Chrome, Chrome Canary, Chrome Beta, and Chromium):
+
+- `~/Library/Application Support/Google/Chrome/[Profile]/Preferences`
+- `~/Library/Application Support/Google/Chrome/[Profile]/Platform Notifications/*.log`
+- `~/Library/Application Support/Google/Chrome/[Profile]/Platform Notifications/*.ldb`
+- `~/Library/Application Support/Google/Chrome Canary/[Profile]/Preferences`
+- `~/Library/Application Support/Google/Chrome Canary/[Profile]/Platform Notifications/*.log`
+- `~/Library/Application Support/Google/Chrome Canary/[Profile]/Platform Notifications/*.ldb`
+- `~/Library/Application Support/Google/Chrome Beta/[Profile]/Preferences`
+- `~/Library/Application Support/Google/Chrome Beta/[Profile]/Platform Notifications/*.log`
+- `~/Library/Application Support/Google/Chrome Beta/[Profile]/Platform Notifications/*.ldb`
+- `~/Library/Application Support/Chromium/[Profile]/Preferences`
+- `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.log`
+- `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
+
+**Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
+**Last updated**: 2026-10-22
+
+## Description
+
+### Evidence context
+
+Chrome stores notification permissions and interaction counts in `Preferences`, and platform notification data in LevelDB. Attackers can use notification subscriptions for popups.[^nviso] These records do not show all previous permission changes.
+
+### What Kangal collects
+
+Kangal collects permission settings, interaction counts, raw content settings and LevelDB WAL entries.[^database] It reports unsupported SSTables and detected source or parsing gaps; a missing record does not prove missing activity.
+
+## Record kinds
+
+These kinds use `data.record_kind`.
+
+### `permission`
+
+One record per origin with a permission entry in `Preferences`. Kangal merges matching interaction data into the record.
+
+### `interaction`
+
+One record per origin found only in `notification_interactions`, without an explicit permission entry.
+
+### `content_settings`
+
+When the profile's `content_settings` tree has data, Kangal emits one additional record of this kind. `data.content_settings` keeps notification-scoped entries.
+
+### `parser_diagnostic`
+
+This kind reports Preferences, profile-directory, or WAL parsing and access problems. For Preferences, it reports files that Kangal cannot safely open, read, or parse, and files above the size limit.
+
+### `DATA`
+
+One record per DATA notification entry in the LevelDB WAL. Writes include stored notification content when the protobuf value can be parsed.
+
+### `RESOURCES`
+
+One record per RESOURCES entry in the LevelDB WAL. These records keep the LevelDB key identity and raw key metadata.
+
+### Other parsed WAL prefixes
+
+The WAL parser can keep other parsed prefix strings as `data.record_kind` values. These records keep key identity and raw values.
+
+### `unsupported_sstable`
+
+Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
+
+### `collection_status`
+
+Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
+
+## Data formatting
+
+### Source access and profile metadata
+
+The collector opens each Chrome profile directory relative to the verified Chrome variant directory, and opens `Preferences` plus `Platform Notifications` relative to that pinned profile directory. WAL children are opened relative to the verified `Platform Notifications` directory with `O_NOFOLLOW`. This avoids following final path components and avoids reopening profile-relative artifacts through mutable absolute paths.
+
+The collector also extracts Chrome profile metadata (display name, Google account email, GAIA ID) from the same `Preferences` file and attaches it to every profile-scoped record as `data.chrome_profile`. Chrome variant directory diagnostics that happen before a profile is discovered emit `data.chrome_variant` instead.
+
+### Timestamp storage
+
+Chrome stores these protobuf timestamps as Windows-epoch microseconds.[^conversion] The proto name `creation_time_millis` is misleading; Kangal keeps its output name `creation_time`.
+
+### Binary value formatting
+
+**Artifact:** LevelDB keys, protobuf bytes, and diagnostic raw bytes
+
+Small binary fields use `value`, `hex`, `base64`, and `length` while the record has an available exact-output budget.
+`hex` and `base64` keep exact bytes. Invalid UTF-8 can become replacement characters in the JSON text under `value`. For larger fields, or after a record uses its exact-output budget, Kangal does not include duplicate `value` and `hex` fields.
+It includes exact `base64`, full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`.
+You can reconstruct the bytes from the base64 text. Budget-exhausted fields include `format_reason = "record_exact_output_budget_exhausted"` and `exact_output_budget_bytes`. This applies to resource blobs, `data_payload`, unknown protobuf raw bytes, parser-error raw bytes, and diagnostic `raw`, `raw_fragment`, `raw_current`, and `raw_value` fields. Oversized protobuf text fields use the same exact base64 representation with `encoding = "utf-8"` instead of emitting an unbounded string.
+
+Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file exceeded the read limit or failed mid-read, the collector emits only the captured prefix with `length` set to the full known file size, `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"`, and `capture_reason`.
+
+**Empty results**
+
+A zero-record profile can have empty notification settings. Possible explanations include no previous prompt or removed settings. The records alone cannot show either history. A warning about zero records does not show successful or full collection. Read diagnostics and module status before you interpret missing records.
+
+**content_settings collection conditions**
+
+When the profile's `content_settings` tree has data, Kangal emits one additional record of this kind.
+`data.content_settings` keeps notification-scoped entries. `data.out_of_scope_content_settings` keeps other content-settings subtrees.
+
+**parser_diagnostic collection conditions**
+
+This kind reports Preferences, profile-directory, or WAL parsing and access problems.
+For Preferences, it reports files that Kangal cannot safely open, read, or parse, and files above the size limit.
+It also reports notification subtrees with an incorrect JSON type. Recoverable raw values and status fields identify the evidence limits.
+WAL diagnostics can use `ldb_op = "malformed"`, as well as `write` or `delete`.
+
+For a symlinked profile directory, the record has `status = "symlinked_profile_skipped"`, `phase = "find_notification_profiles"`, `path`, and `entry_name`.
+`path` identifies the Chrome variant directory; `entry_name` identifies the skipped symlink. Other non-directory, non-symlink entries are skipped without a diagnostic.
+
+**DATA collection conditions**
+
+One record per DATA notification entry in the LevelDB WAL.
+Writes include stored notification content when the protobuf value can be parsed.
+Deletes keep the key, operation, sequence, origin, and URL, but have no content fields.
+Kangal merges matching Preferences permission and interaction data when available.
+The event time prefers the protobuf notification timestamp, then creation time, then the WAL file's modification time.
+
+**RESOURCES collection conditions**
+
+One record per RESOURCES entry in the LevelDB WAL. These records keep the LevelDB key identity and raw key metadata.
+They can contain decoded resource bytes without user-visible notification text.
+Kangal merges matching Preferences permission and interaction data when available. The event time uses the WAL file's modification time.
+
+**Other parsed WAL prefixes collection conditions**
+
+The WAL parser can keep other parsed prefix strings as `data.record_kind` values.
+These records keep key identity and raw values. A write with a value has `value_parse_status: "unsupported_record_type"`.
+They use the WAL file's modification time. Kangal can also attach matching Preferences permission and interaction data.
+
+**unsupported_sstable collection conditions**
+
+Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
+These records show that compacted notification data exists outside the parsed WAL window.
+A final-component symlink or other non-regular `.ldb` path produces a diagnostic instead of target metadata.
+
+**collection_status collection conditions**
+
+Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
+The status record has no `source_path`, `data.source` or `data.chrome_profile`.
+Its `event_time` is the module-start time, with `collection time`.
+
+`status = "ok"` means only that the stream has no stored error.
+Handled unreadable artifacts can increase `unreadable` while status stays `ok`. `partial` has an `error` string.
+`records_emitted` excludes the final status record. These values do not prove full parsing or full source coverage.
+
+## Field reference
+
+### `module`
+
+
+**Source:** Kangal envelope
+
+Module identifier: `chrome_notifications`.
+
+### `category`
+
+
+**Source:** Kangal envelope
+
+Module category: `browser`.
+
+### `collection_id`
+
+
+**Source:** Kangal envelope
+
+Identifier for this collection. It can be empty without a collection context.
+
+### `hostname`
+
+
+**Source:** Kangal envelope
+
+Host name for the collection.
+
+### `username`
+
+
+**Source:** Kangal envelope
+
+User name from the home directory path that contains the profile. This does not identify an actor; module status uses an empty string.
+
+### `collected`
+
+
+**Source:** Kangal envelope
+
+Record collection time in UTC RFC3339Nano.
+
+### `event_time`
+
+**Source:** Kangal envelope
+
+Timestamp of the last permission change for the origin. Converted from a Chrome microsecond timestamp (microseconds since 1601-01-01) to RFC3339 UTC.
+
+Falls back to the `Preferences` file mtime when `last_modified` is absent or zero.
+
+For interaction-only records, the `last_modified` from `notification_interactions` is used instead.
+
+For platform notification records, the event time prefers the protobuf `NotificationData.timestamp`, then the protobuf creation time, and falls back to the LevelDB WAL file mtime.
+
+The Chrome microsecond timestamp is parsed once from the artifact and reused as the emitted `event_time` field, avoiding double-parse skew between derived fields.
+
+### `event_time_desc`
+
+**Source:** Kangal envelope
+
+Label describing `event_time`:
+
+- `"notification permission last modified"` — for records with a permission entry
+- `"notification interaction last modified"` — for interaction-only records
+- `"preferences file mtime"` — for raw `content_settings` and readable Preferences diagnostic records
+- `"platform notification timestamp"` — for platform records with a protobuf notification timestamp
+- `"platform notification creation time"` — for platform records with only protobuf creation time
+- `"platform notification log mtime"` — for platform records or diagnostics that fall back to WAL mtime
+- `"artifact file mtime"` — for unsupported `.ldb` SSTable records and non-regular `.ldb` diagnostics where lstat metadata was available
+- `"chrome variant directory mtime"` — for Chrome variant directory open/read diagnostics where directory metadata was available
+- `"profile directory mtime"` — for profile directory open diagnostics where directory metadata was available
+- `"collection time"` — for diagnostics where the artifact mtime could not be determined
+
+### `tool`
+
+
+**Source:** Kangal envelope
+
+Tool name: `kangal`.
+
+### `tool_version`
+
+
+**Source:** Kangal envelope
+
+Kangal build version, or `dev`.
+
+### `source_path`
+
+**Source:** Kangal envelope
+
+Artifact path.
+
+### `data`
+
+**Source:** Kangal
+
+Record fields.
+
+`raw_entry` keeps source `setting` and `last_modified` keys when they exist. `raw_interaction_entry` keeps the matching interaction entry. `interactions[].raw_counts` keeps `display_count`, `click_count` and other source counters. The same rule applies inside `permission.interactions[]`.
+
+`content_settings` keeps notification/push keys and `permission_actions`, including keys inside `exceptions`. `out_of_scope_content_settings` keeps the other siblings. Other source keys are kept verbatim in each source container. Kangal does not assign meanings to unknown source keys.
+
+### `data.source`
+
+
+**Source:** Kangal routing
+
+Source identifier: `preferences` for Preferences records, or `platform_notifications` for platform notification records. Module status has no source field.
+
+### `data.record_kind`
+
+
+**Source:** Kangal routing
+
+Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable` and `collection_status`.
+
+Platform entries keep their parsed prefix, including `DATA` for notification content and `RESOURCES` for resource bytes. Other parsed WAL prefixes can also occur.
+
+### `data.chrome_profile`
+
+
+**Source:** Preferences plus discovery
+
+Profile context on profile-scoped records. This object is missing before profile discovery and on module status. Unreadable or invalid Preferences can leave optional identity fields unavailable.
+
+### `data.chrome_profile.directory`
+
+
+**Source:** Profile discovery
+
+Profile directory name, such as `Default` or `Profile 1`. Included on every profile-scoped record.
+
+### `data.chrome_profile.browser`
+
+
+**Source:** Profile discovery
+
+Chrome-family browser variant, such as `Chrome` or `Chromium`. Included on every profile-scoped record.
+
+### `data.chrome_profile.name`
+
+
+**Source:** Preferences profile/account_info
+
+Profile display name, or the first Google account full name when the profile name is empty. Missing when blank or unavailable.
+
+### `data.chrome_profile.email`
+
+
+**Source:** Preferences profile/account_info
+
+First Google account email address from Preferences. Missing when blank or unavailable.
+
+### `data.chrome_profile.gaia_id`
+
+
+**Source:** Preferences profile/account_info
+
+First Google account GAIA identifier from Preferences. Missing when blank or unavailable.
+
+### `data.chrome_variant`
+
+**Source:** Directory discovery
+
+Browser name before profile discovery.
+
+Browser variant name for diagnostics emitted before a profile directory is available, such as `phase = "chrome_variant_directory_open"` and `phase = "chrome_variant_directory_read"`. These records do not include `data.chrome_profile`.
+
+### `data.profiles_processed`
+
+
+**Source:** Module counters
+
+Number of profiles processed. Included only on module status.
+
+### `data.records_emitted`
+
+
+**Source:** Module counters
+
+Number of records emitted before the final status record. Included only on module status.
+
+### `data.unreadable`
+
+
+**Source:** Module counters
+
+Count of handled unreadable artifacts. Included only on module status; a positive count can occur with `status = "ok"`.
+
+### `data.status`
+
+**Source:** Kangal diagnostic or status
+
+Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+
+Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They preserve parser status for cases such as unreadable/malformed `Preferences` (`raw_preferences` is emitted when JSON bytes were read but parsing failed, and as a capped prefix for size/read failures when bytes were recoverable), `size_limit_exceeded` with `max_size_bytes`, Chrome variant or profile directory open/read failures (`phase = "chrome_variant_directory_open"`, `"chrome_variant_directory_read"`, or `"profile_directory_open"`), wrong-type Preferences subtrees (`unexpected_json_type` with `json_path`, `expected`, `raw_type`, and `raw`), malformed permission settings (`setting_parse_status`, `setting_raw_type`, `setting_raw`), final-component symlink or non-regular files (`non_regular_file` with `mode`), unparseable platform-notification keys, short or malformed WriteBatch payloads, CRC-mismatched physical WAL records (`crc_mismatch` with raw WAL record bytes), trailing partial WAL headers (`trailing_partial_header`), empty-key deletions, per-log WAL parse aborts (`platform_log_parse_aborted`), and unsupported regular `.ldb` SSTables. Common fields include `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `mode`, `phase`, `chrome_variant`, `ldb_op`, `ldb_seq`, `batch_offset`, `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current`, `records_emitted_before_error`, `stat_error`, and `integrity_issues` depending on what was recoverable.
+
+### `data.error`
+
+**Source:** Kangal diagnostic or status
+
+Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+
+### `data.origin`
+
+**Source:** Preferences key or parsed WAL key
+
+Source pattern for Preferences; derived origin for platform records.
+
+The URL pattern identifying the origin.
+
+For **Preferences-based records**, the origin is the raw key from the content settings map as stored by Chrome (e.g., `"https://example.com:443,*"`). The `,*` suffix is Chrome's internal representation of a wildcard subpath.
+
+For **platform notification records**, the origin is derived from Chromium's structured notification ID when present, then falls back to URL-like key suffixes. It is canonicalized for matching: default ports (`:443` for HTTPS, `:80` for HTTP) are removed, while non-default ports are preserved (for example, `"https://example.com:8443"`). The Chrome `,*` suffix used by Preferences keys is never included.
+
+### `data.setting`
+
+**Source:** Preferences setting
+
+Integer enum decoder; missing when no valid setting exists.
+
+Nested object with the permission decision:
+
+- `value`: Integer ContentSetting value (see [ContentSetting values](#contentsetting-values))
+- `name`: Human-readable name (`allow`, `block`, `ask`, `default`, `session_only`, or `unknown`)
+
+Only present for records with a permission entry.
+
+<span id="contentsetting-values"></span>
+
+**ContentSetting values**
+
+Kangal maps integer `setting.value` through the generic ContentSetting enum.[^enum] Chrome documents `allow`, `block` and `ask` for notification settings.[^settings]
+
+| Value | Name | Description |
+|-------|------|-------------|
+| 0 | `default` | No explicit decision; browser default applies |
+| 1 | `allow` | Notifications permitted |
+| 2 | `block` | Notifications blocked |
+| 3 | `ask` | No explicit decision; browser will prompt the user when the site calls `Notification.requestPermission()` |
+| 4 | `session_only` | Generic enum label only. Notification-policy meaning for the source version is not known.[^settings] |
+| (absent) | — | `setting` key not present in the entry; the `setting` field is omitted from the record |
+| (malformed) | — | `setting` key is present but not an integer; `setting_parse_status`, `setting_raw_type`, and `setting_raw` are emitted |
+| (other)  | `unknown` | Setting value present but not one of the documented values above |
+
+The table also gives values for `data.permission.setting`.
+
+### `data.permission.setting`
+
+**Source:** Preferences setting
+
+Integer enum decoder; missing when no valid setting exists.
+
+### `data.setting.value`
+
+**Source:** Preferences setting
+
+Raw integer.
+
+### `data.permission.setting.value`
+
+**Source:** Preferences setting
+
+Raw integer.
+
+### `data.setting.name`
+
+**Source:** Kangal enum decoder
+
+`default`, `allow`, `block`, `ask`, `session_only` or `unknown`; see [setting values](#contentsetting-values).
+
+### `data.permission.setting.name`
+
+**Source:** Kangal enum decoder
+
+`default`, `allow`, `block`, `ask`, `session_only` or `unknown`; see [setting values](#contentsetting-values).
+
+### `data.last_modified`
+
+**Source:** Preferences last_modified
+
+Missing without a positive parsed timestamp.
+
+Nested object with the modification timestamp:
+
+- `value`: Original Chrome microsecond timestamp (integer, microseconds since 1601-01-01)
+- `formatted`: RFC3339Nano UTC timestamp
+
+Absent when no timestamp is recorded for the origin.
+
+### `data.permission.last_modified`
+
+**Source:** Preferences last_modified
+
+Missing without a positive parsed timestamp.
+
+### `data.last_modified.value`
+
+**Source:** Preferences last_modified
+
+Windows-epoch microseconds.
+
+### `data.permission.last_modified.value`
+
+**Source:** Preferences last_modified
+
+Windows-epoch microseconds.
+
+### `data.last_modified.formatted`
+
+**Source:** Kangal conversion
+
+UTC RFC3339Nano.
+
+### `data.permission.last_modified.formatted`
+
+**Source:** Kangal conversion
+
+UTC RFC3339Nano.
+
+### `data.permission`
+
+**Source:** Matched Preferences origin
+
+Included only when a matching permission or interaction block exists.
+
+When permission or interaction data exists in `Preferences` for the same origin as a platform notification record, it is merged here as a nested object:
+
+- `setting`: nested `{value, name}` object (same format as `data.setting` above)
+- `last_modified`: nested `{value, formatted}` object
+- `interactions`: array of daily interaction objects (same format as `data.interactions` above)
+
+Absent when no `Preferences` data matches the notification's origin.
+
+When the merged Preferences entry contains unexpected or malformed values, parse-diagnostic sub-fields are emitted alongside the decoded fields, following the same conventions as the top-level Preference parse-status fields documented under [Preference parse status fields](#preference-parse-status-fields):
+
+- `setting_parse_status`, `setting_raw_type`, `setting_raw` — present when the `setting` value is not a recognized integer type
+- `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, unsupported, or at risk of precision loss
+- `interactions_parse_status`, `interactions_setting_raw_type`, `interactions_parse_error`, `interactions_setting_raw` — present when the `notification_interactions[origin].setting` value is not an object
+
+### `data.interactions`
+
+**Source:** Preferences interaction setting
+
+Missing when no decoded buckets exist.
+
+Array of daily interaction objects, sorted ascending by date. Each object contains:
+
+- `date`: Date string in `YYYY-MM-DD` format
+- `date_unix`: Unix timestamp (seconds) for the start of that day (UTC)
+- `display_count`: Number of notifications displayed that day
+- `click_count`: Number of notifications clicked that day
+- `raw_counts`: Original Chrome bucket value for that day. For normal buckets this is the complete `{display_count, click_count, ...}` map, preserving future or unknown counters.
+
+If Chrome stores a non-integer day key, the collector preserves that bucket with `parse_status = "invalid_day_key"` and `date_raw` instead of dropping the counts.
+
+If Chrome stores a daily bucket that is not an object, the collector emits `parse_status = "unexpected_counts_type"`, `raw_counts`, and `raw_counts_type`; decoded `display_count` and `click_count` are zero in that bucket. If the bucket is an object but an individual count value is non-numeric, the collector emits `parse_status = "unexpected_count_value"`, preserves the full `raw_counts` object, and zeroes only the invalid decoded count. When multiple parse problems affect the same bucket, `parse_statuses` lists all statuses while `parse_status` keeps the first status for compatibility.
+
+Absent when no interaction data exists for the origin.
+
+### `data.interactions[].display_count`
+
+**Source:** Preferences daily bucket
+
+Decoded daily counts. Invalid values become zero; Kangal keeps the raw values.
+
+### `data.interactions[].click_count`
+
+**Source:** Preferences daily bucket
+
+Decoded daily counts. Invalid values become zero; Kangal keeps the raw values.
+
+### `data.interactions[].date`
+
+**Source:** Preferences daily bucket
+
+Valid UTC date or invalid source day key; date_raw replaces date on invalid keys.
+
+### `data.interactions[].date_raw`
+
+**Source:** Preferences daily bucket
+
+Valid UTC date or invalid source day key; date_raw replaces date on invalid keys.
+
+### `data.interactions[].date_unix`
+
+**Source:** Preferences daily bucket
+
+Parsed day key in Unix seconds; missing for invalid keys.
+
+### `data.interactions[].raw_counts`
+
+**Source:** Preferences daily bucket
+
+Full source bucket, including unknown keys.
+
+### `data.interactions[].raw_counts_type`
+
+**Source:** Preferences daily bucket
+
+Conditional type description and first diagnostic status.
+
+### `data.interactions[].parse_status`
+
+**Source:** Preferences daily bucket
+
+Conditional type description and first diagnostic status.
+
+### `data.interactions[].parse_statuses`
+
+**Source:** Preferences daily bucket
+
+Included only for multiple bucket problems.
+
+### `data.setting_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Conditional setting diagnostics for an invalid source value.
+
+### `data.setting_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Conditional setting diagnostics for an invalid source value.
+
+### `data.setting_parse_error`
+
+**Source:** Preferences setting conversion error
+
+Kangal includes this field when a JSON number cannot convert to int64, including fractional numbers and integers outside the int64 range.
+
+<span id="preference-parse-status-fields"></span>
+
+### `data.last_modified_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+Malformed or lossy Preference values are surfaced on the affected record instead of only being logged:
+
+- `last_modified_parse_status`, `last_modified_parse_error`, `last_modified_raw_type`, `last_modified_raw`, and `last_modified_as_int64` describe invalid, non-positive, unsupported, or precision-risky `last_modified` values.
+- `interactions_parse_status`, `interactions_parse_error`, `interactions_setting_raw_type`, and `interactions_setting_raw` describe a present `notification_interactions[origin].setting` value that is not an object.
+
+### `data.last_modified_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+### `data.last_modified_parse_error`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+### `data.last_modified_as_int64`
+
+**Source:** Preferences parse diagnostics
+
+Conditional integer conversion when float64 precision is at risk.
+
+### `data.interactions_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.interactions_setting_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.interactions_parse_error`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.setting_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.last_modified_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.interactions_setting_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.permission.interactions`
+
+**Source:** Preferences interaction setting
+
+Missing when no decoded buckets exist.
+
+### `data.permission.interactions[].display_count`
+
+**Source:** Preferences daily bucket
+
+Decoded daily counts. Invalid values become zero; Kangal keeps the raw values.
+
+### `data.permission.interactions[].click_count`
+
+**Source:** Preferences daily bucket
+
+Decoded daily counts. Invalid values become zero; Kangal keeps the raw values.
+
+### `data.permission.interactions[].date`
+
+**Source:** Preferences daily bucket
+
+Valid UTC date or invalid source day key; date_raw replaces date on invalid keys.
+
+### `data.permission.interactions[].date_raw`
+
+**Source:** Preferences daily bucket
+
+Valid UTC date or invalid source day key; date_raw replaces date on invalid keys.
+
+### `data.permission.interactions[].date_unix`
+
+**Source:** Preferences daily bucket
+
+Parsed day key in Unix seconds; missing for invalid keys.
+
+### `data.permission.interactions[].raw_counts`
+
+**Source:** Preferences daily bucket
+
+Full source bucket, including unknown keys.
+
+### `data.permission.interactions[].raw_counts_type`
+
+**Source:** Preferences daily bucket
+
+Conditional type description and first diagnostic status.
+
+### `data.permission.interactions[].parse_status`
+
+**Source:** Preferences daily bucket
+
+Conditional type description and first diagnostic status.
+
+### `data.permission.interactions[].parse_statuses`
+
+**Source:** Preferences daily bucket
+
+Included only for multiple bucket problems.
+
+### `data.permission.setting_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Conditional setting diagnostics for an invalid source value.
+
+### `data.permission.setting_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Conditional setting diagnostics for an invalid source value.
+
+### `data.permission.setting_parse_error`
+
+**Source:** Preferences setting conversion error
+
+Kangal includes this field when a JSON number cannot convert to int64, including fractional numbers and integers outside the int64 range.
+
+### `data.permission.last_modified_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+### `data.permission.last_modified_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+### `data.permission.last_modified_parse_error`
+
+**Source:** Preferences parse diagnostics
+
+Conditional timestamp diagnostics; parse_error only for conversion errors.
+
+### `data.permission.last_modified_as_int64`
+
+**Source:** Preferences parse diagnostics
+
+Conditional integer conversion when float64 precision is at risk.
+
+### `data.permission.interactions_parse_status`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.permission.interactions_setting_raw_type`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.permission.interactions_parse_error`
+
+**Source:** Preferences parse diagnostics
+
+Included for a non-object interaction setting.
+
+### `data.permission.setting_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.permission.last_modified_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.permission.interactions_setting_raw`
+
+**Source:** Preferences parse diagnostics
+
+Original invalid source value; missing if no corresponding issue.
+
+### `data.raw_entry`
+
+**Source:** Preferences source containers
+
+Full entry or split content-settings subtree. Kangal keeps unknown source keys. Optional when no corresponding data exists.
+
+The complete, unmodified entry map from Chrome's content settings for this origin. For permission records this is `notifications[origin]`; for interaction-only records this is `notification_interactions[origin]`. Preserves all Chrome-internal keys not individually decoded by the collector (expiry, session model, provider metadata, etc.).
+
+### `data.content_settings`
+
+**Source:** Preferences source containers
+
+Full entry or split content-settings subtree. Kangal keeps unknown source keys. Optional when no corresponding data exists.
+
+The notification-scoped content settings subtree when Chrome stores notification-adjacent state outside the normalized `notifications` and `notification_interactions` maps. The collector preserves keys whose names include `notification` or `push`, plus `permission_actions`.
+
+### `data.out_of_scope_content_settings`
+
+**Source:** Preferences source containers
+
+Full entry or split content-settings subtree. Kangal keeps unknown source keys. Optional when no corresponding data exists.
+
+Content-settings siblings that were present beside the notification-scoped subtree but are not parsed by this module, such as geolocation. These values are emitted to make the scoped filtering explicit and avoid silently dropping neighboring Preferences evidence.
+
+### `data.raw_interaction_entry`
+
+**Source:** Preferences source container
+
+Full matching entry, including malformed values and unknown keys.
+
+The complete interaction entry preserved when a permission record is merged with matching interaction data. This keeps interaction-entry keys that are outside the decoded daily `interactions` array.
+
+### `data.raw_interaction_entry_type`
+
+**Source:** Kangal type check
+
+Included when the matching interaction entry is not an object.
+
+### `data.integrity_issues`
+
+**Source:** File metadata checks
+
+Conditional integrity warnings.
+
+Array of source-integrity warnings observed while opening the artifact, such as size, uid, or gid drift between lstat and fstat. Fatal identity mismatches produce diagnostic records instead of parsed evidence.
+
+---
+
+### `data.key`
+
+**Source:** WAL entry
+
+Key bytes; raw_value exists when the entry has a value, including recoverable malformed keys.
+
+Binary formatting of the LevelDB key bytes. Keys at or below the binary exact-output limit are emitted as `value`, `hex`, `base64`, and `length`. Larger or budget-exhausted keys omit duplicate `value` and `hex` fields but still emit reconstructable exact `base64` with full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`. This is emitted for platform records and key-parse diagnostics.
+
+### `data.raw_value`
+
+**Source:** WAL entry
+
+Key bytes; raw_value exists when the entry has a value, including recoverable malformed keys.
+
+### `data.ldb_op`
+
+**Source:** WAL operation
+
+write, delete or malformed.
+
+`"write"` for an insert/update; `"delete"` for a tombstone entry; `"malformed"` for malformed WAL operations.
+
+### `data.ldb_seq`
+
+**Source:** WAL operation
+
+Sequence number; batch_offset is diagnostic-only.
+
+Monotonically increasing sequence number for the WAL entry.
+
+### `data.batch_offset`
+
+**Source:** WAL operation
+
+Sequence number; batch_offset is diagnostic-only.
+
+### `data.key_parts`
+
+**Source:** WAL key parser
+
+Included for a recognised key shape.
+
+Decoded key components when the key matches Chrome's platform-notification key shape:
+
+- `record_type`: key prefix such as `"DATA"` or `"RESOURCES"`
+- `origin_encoded`: Chrome's encoded origin component
+- `type_byte`: binary formatting of the key's type marker byte
+- `notification_url`: suffix after the key type byte and separator
+- `notification_id`: reconstructed key notification ID as `[type_byte]#[notification_url]`
+- `notification_id_parts`: best-effort parse of Chromium's notification ID format, including persistent/non-persistent kind, origin, developer tag or persistent notification ID, shown-by-browser marker, and token when present
+- `origin_from_key`: decoded origin from the `origin_encoded` key component when recognized
+
+### `data.key_parts.record_type`
+
+**Source:** WAL prefix
+
+DATA, RESOURCES or another parsed prefix.
+
+### `data.notification_url`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+The suffix after the key type byte and `#` separator. For modern Chromium this is the remainder of the structured notification ID, not necessarily a clickable URL. Older or malformed-but-usable records may store a bare URL here.
+
+### `data.notification_id`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+The reconstructed notification ID from the key suffix. Chromium notification IDs[^id] are commonly shaped as `p#<origin>#[1|0]<developer-tag-or-persistent-id>` for persistent notifications or `n#<origin>#<token>` for non-persistent notifications. This field is separate from `data.notification_id_from_proto`, which comes from the value protobuf.
+
+### `data.origin_from_key`
+
+**Source:** WAL key parser
+
+Origin decoded from the WAL key component `origin_encoded`. Missing when no origin can be decoded. Large text uses the binary object format.
+
+### `data.key_parts.origin_encoded`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+### `data.key_parts.notification_url`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+### `data.key_parts.notification_id`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+### `data.key_parts.origin_from_key`
+
+**Source:** WAL key parser
+
+Parsed text. Origin fields are missing when unavailable. Oversized text uses the binary object below.
+
+### `data.key_parts.type_byte`
+
+**Source:** WAL key
+
+Exact type-marker bytes.
+
+### `data.origin_mismatch`
+
+**Source:** Kangal comparison
+
+True only when the decoded key origin differs from the origin in the structured notification ID or URL suffix after normalisation. Otherwise missing.
+
+### `data.key_parts.notification_id_parts`
+
+**Source:** Structured notification ID
+
+May be null when ID parts are unavailable.
+
+### `data.key_parts.notification_id_parts.raw`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.prefix`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.kind`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.origin`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.tail`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.tag_flag`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.developer_tag`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.persistent_notification_id`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.token`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.parse_status`
+
+**Source:** Notification ID parser
+
+Conditional parts from the recognised prefix and tail. persistent_notification_id here is text, not the protobuf integer.
+
+### `data.key_parts.notification_id_parts.shown_by_browser`
+
+**Source:** Notification ID parser
+
+Conditional decoded ID flags.
+
+### `data.key_parts.notification_id_parts.has_developer_tag`
+
+**Source:** Notification ID parser
+
+Conditional decoded ID flags.
+
+### `data.title`
+
+**Source:** DATA protobuf
+
+Stored notification title from `NotificationData` field 1.[^proto]
+
+Notification text fields occur only on writes with the corresponding protobuf field. Missing fields and deletions have no text key. Explicit empty text stays `""`; large text uses the binary object format.
+
+### `data.body`
+
+**Source:** DATA protobuf
+
+Stored notification body from `NotificationData` field 4.[^proto] See the [text conditions](#datatitle).
+
+### `data.tag`
+
+**Source:** DATA protobuf
+
+Stored notification tag from `NotificationData` field 5.[^proto] See the [text conditions](#datatitle).
+
+### `data.icon_url`
+
+**Source:** DATA protobuf
+
+Stored notification icon URL from `NotificationData` field 6.[^proto] See the [text conditions](#datatitle).
+
+### `data.lang`
+
+**Source:** DATA protobuf
+
+Kangal includes these fields only when the parser reads them; empty lang is missing. Kangal keeps other explicit empty text.
+
+Populated from proto field 3 of the embedded `NotificationData` message, which Chromium defines as `lang` — the notification's BCP 47 language tag. This field is deprecated in modern Web Notification API usage and is typically empty. The collector therefore emits `lang` **only when it is non-empty**; the key is absent otherwise. Treat its presence as unusual rather than expected.
+
+### `data.image_url`
+
+**Source:** DATA protobuf
+
+Kangal includes these fields only when the parser reads them; empty lang is missing. Kangal keeps other explicit empty text.
+
+### `data.badge_url`
+
+**Source:** DATA protobuf
+
+Kangal includes these fields only when the parser reads them; empty lang is missing. Kangal keeps other explicit empty text.
+
+### `data.notification_id_from_proto`
+
+**Source:** DATA protobuf
+
+Kangal includes these fields only when the parser reads them; empty lang is missing. Kangal keeps other explicit empty text.
+
+### `data.origin_from_proto`
+
+**Source:** DATA protobuf
+
+Kangal includes these fields only when the parser reads them; empty lang is missing. Kangal keeps other explicit empty text.
+
+### `data.persistent_notification_id`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.service_worker_registration_id`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.num_clicks`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.num_action_button_clicks`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.time_until_first_click_millis`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.time_until_last_click_millis`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.time_until_close_millis`
+
+**Source:** DATA protobuf
+
+Decoded source integers; duration fields use milliseconds. Missing when not decoded.
+
+### `data.replaced_existing_notification`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.has_triggered`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.is_shown_by_browser`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.silent`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.renotify`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.require_interaction`
+
+**Source:** DATA protobuf
+
+Decoded flags; missing when not decoded.
+
+### `data.creation_time`
+
+**Source:** DATA protobuf
+
+Decoded Windows-epoch microseconds; value is always included, formatted only for positive values.
+
+### `data.timestamp`
+
+**Source:** DATA protobuf
+
+Decoded Windows-epoch microseconds; value is always included, formatted only for positive values.
+
+### `data.show_trigger_timestamp`
+
+**Source:** DATA protobuf
+
+Decoded Windows-epoch microseconds; value is always included, formatted only for positive values.
+
+### `data.creation_time.value`
+
+**Source:** DATA protobuf
+
+Raw microseconds, including non-positive values.
+
+### `data.timestamp.value`
+
+**Source:** DATA protobuf
+
+Raw microseconds, including non-positive values.
+
+### `data.show_trigger_timestamp.value`
+
+**Source:** DATA protobuf
+
+Raw microseconds, including non-positive values.
+
+### `data.creation_time.formatted`
+
+**Source:** Kangal conversion
+
+UTC RFC3339Nano; missing for non-positive values.
+
+### `data.timestamp.formatted`
+
+**Source:** Kangal conversion
+
+UTC RFC3339Nano; missing for non-positive values.
+
+### `data.show_trigger_timestamp.formatted`
+
+**Source:** Kangal conversion
+
+UTC RFC3339Nano; missing for non-positive values.
+
+### `data.creation_time_parse_status`
+
+**Source:** Kangal protobuf parser
+
+Conditional non_positive or unsupported_record_type diagnostics.
+
+### `data.timestamp_parse_status`
+
+**Source:** Kangal protobuf parser
+
+Conditional non_positive or unsupported_record_type diagnostics.
+
+### `data.value_parse_status`
+
+**Source:** Kangal protobuf parser
+
+Conditional non_positive or unsupported_record_type diagnostics.
+
+### `data.direction`
+
+**Source:** DATA protobuf enum
+
+Decoded numeric and named value.
+
+### `data.closed_reason`
+
+**Source:** DATA protobuf enum
+
+Decoded numeric and named value.
+
+### `data.direction.value`
+
+**Source:** DATA protobuf enum
+
+Raw enum integer.
+
+### `data.closed_reason.value`
+
+**Source:** DATA protobuf enum
+
+Raw enum integer.
+
+### `data.direction.name`
+
+
+**Source:** Kangal enum decoder
+
+Decoded direction: `left_to_right`, `right_to_left`, `auto` or `unknown`.
+
+### `data.closed_reason.name`
+
+
+**Source:** Kangal enum decoder
+
+Decoded close reason: `user`, `developer`, `unknown`, or `unrecognized_` followed by the integer.
+
+### `data.data_payload`
+
+**Source:** DATA bytes or RESOURCES protobuf
+
+Optional decoded byte fields.
+
+### `data.image`
+
+**Source:** DATA bytes or RESOURCES protobuf
+
+Optional decoded byte fields.
+
+For `record_kind = "RESOURCES"` write records, the collector decodes resource blobs from the value protobuf:
+
+- `image`: notification image bytes
+- `notification_icon`: notification icon bytes
+- `badge`: badge bytes
+- `action_icons`: array of action-icon byte blobs
+
+Resource fields follow the upstream schema.[^resources] Resource parser diagnostics use the same `unknown_proto_fields`, `proto_parse_errors`, and truncation marker conventions as `DATA` records.
+
+### `data.notification_icon`
+
+**Source:** DATA bytes or RESOURCES protobuf
+
+Optional decoded byte fields.
+
+### `data.badge`
+
+**Source:** DATA bytes or RESOURCES protobuf
+
+Optional decoded byte fields.
+
+### `data.action_icons`
+
+**Source:** RESOURCES protobuf
+
+Decoded action-icon bytes; missing when empty.
+
+### `data.vibration_pattern`
+
+**Source:** DATA protobuf
+
+Decoded values, with a truncation marker if bounded. A valid empty packed value can produce null.
+
+### `data.actions`
+
+**Source:** DATA protobuf
+
+Decoded actions; missing when empty.
+
+### `data.actions[].action`
+
+**Source:** Action protobuf
+
+Optional decoded text.
+
+### `data.actions[].title`
+
+**Source:** Action protobuf
+
+Optional decoded text.
+
+### `data.actions[].icon_url`
+
+**Source:** Action protobuf
+
+Optional decoded text.
+
+### `data.actions[].placeholder`
+
+**Source:** Action protobuf
+
+Optional decoded text.
+
+### `data.actions[].type`
+
+**Source:** Action protobuf
+
+Optional enum object.
+
+### `data.actions[].type.value`
+
+**Source:** Action protobuf
+
+Raw enum integer.
+
+### `data.actions[].type.name`
+
+**Source:** Kangal enum decoder
+
+button, text or unknown.
+
+### `data.serialized_metadata`
+
+**Source:** DATA metadata map
+
+Keys with exact text become map keys; missing values become null. Duplicate keys replace earlier map values.
+
+### `data.serialized_metadata.<source_key>`
+
+**Source:** Metadata source container
+
+`source_key` is the original metadata key. Kangal keeps unknown source keys; null means a missing entry value.
+
+### `data.serialized_metadata_entries`
+
+**Source:** DATA metadata entries
+
+Every parsed raw entry, including duplicate keys.
+
+### `data.serialized_metadata_entries[].raw`
+
+**Source:** Metadata entry protobuf
+
+Exact entry bytes.
+
+### `data.serialized_metadata_entries[].key`
+
+**Source:** Metadata entry protobuf
+
+Missing if the corresponding source field is missing.
+
+### `data.serialized_metadata_entries[].value`
+
+**Source:** Metadata entry protobuf
+
+Missing if the corresponding source field is missing.
+
+### `data.serialized_metadata_duplicate_keys`
+
+**Source:** Kangal metadata decoder
+
+Repeated exact map keys; missing without duplicates.
+
+### `data.unknown_proto_fields`
+
+**Source:** Protobuf parser
+
+Conditional unknown fields; scope identifies the source message.
+
+When present, the collector emits additional protobuf fields including:
+
+- `notification_id_from_proto`, `persistent_notification_id`, `origin_from_proto`, `service_worker_registration_id`
+- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects with a `value` field (always present) and a `formatted` RFC3339Nano UTC field (present only when `value > 0`; absent when the value is zero or negative). `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
+- `num_clicks`, `num_action_button_clicks`, `time_until_first_click_millis`, `time_until_last_click_millis`, `time_until_close_millis`, `closed_reason`, `has_triggered`, `is_shown_by_browser`
+- `replaced_existing_notification`: boolean (proto field 6 of `NotificationDatabaseDataProto`); `true` when Chrome overwrote an earlier notification carrying the same tag. Relevant for detecting notification-tag persistence patterns where successive writes shadow a prior record.
+- `image_url`, `badge_url`, `direction`, `silent`, `renotify`, `require_interaction`
+- `data_payload` uses the binary formatting described above. `hex` and `base64` keep exact bytes. Invalid UTF-8 can become replacement characters in `value`. Above the exact-output budget, Kangal uses exact base64-only evidence with full `sha1`, full `length`, and `exact_bytes_preserved = true`.
+- `actions` with action ID, title, icon URL, type, and placeholder when present
+- `vibration_pattern` as an integer array or null. A valid empty packed value can produce null.
+- `serialized_metadata` as a key/value map plus `serialized_metadata_entries` preserving every raw metadata entry; `serialized_metadata_duplicate_keys` is emitted when repeated keys are collapsed in the map
+
+Unknown or future protobuf fields are preserved in `unknown_proto_fields` with scope, field number, wire type, raw length, and raw bytes. Malformed protobuf tails are preserved in `proto_parse_errors`. Very large or highly repetitive protobufs are bounded with explicit truncation markers such as `proto_fields_truncated`, `notification_data_fields_truncated`, `actions_truncated`, `vibration_pattern_truncated`, `unknown_proto_fields_truncated`, and `proto_parse_errors_truncated`. If outer `creation_time` or embedded `timestamp` is present but non-positive, the collector still emits the raw `*.value`, adds `creation_time_parse_status = "non_positive"` or `timestamp_parse_status = "non_positive"`, and falls back to the next available timestamp source for the record event time.
+
+### `data.unknown_proto_fields[].scope`
+
+**Source:** Kangal parser
+
+Source message scope.
+
+### `data.unknown_proto_fields[].field`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.unknown_proto_fields[].wire_type`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.unknown_proto_fields[].raw_length`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.unknown_proto_fields[].raw`
+
+**Source:** Protobuf wire data
+
+Original field bytes.
+
+### `data.unknown_proto_fields[].value`
+
+**Source:** Protobuf wire data
+
+Included only for successfully decoded varint or fixed-width numeric wire types.
+
+### `data.unknown_proto_fields_truncated`
+
+**Source:** Kangal bound
+
+Included as true when unknown fields exceed the bound.
+
+### `data.max_unknown_proto_fields`
+
+**Source:** Kangal bound
+
+Limit and omitted-field count; included with truncation.
+
+### `data.unknown_proto_fields_omitted`
+
+**Source:** Kangal bound
+
+Limit and omitted-field count; included with truncation.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields`
+
+**Source:** Protobuf parser
+
+Conditional unknown fields; scope identifies the source message.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].scope`
+
+**Source:** Kangal parser
+
+Source message scope.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].field`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].wire_type`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].raw_length`
+
+**Source:** Protobuf wire data
+
+Field number, wire type and byte length.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].raw`
+
+**Source:** Protobuf wire data
+
+Original field bytes.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields[].value`
+
+**Source:** Protobuf wire data
+
+Included only for successfully decoded varint or fixed-width numeric wire types.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields_truncated`
+
+**Source:** Kangal bound
+
+Included as true when unknown fields exceed the bound.
+
+### `data.serialized_metadata_entries[].max_unknown_proto_fields`
+
+**Source:** Kangal bound
+
+Limit and omitted-field count; included with truncation.
+
+### `data.serialized_metadata_entries[].unknown_proto_fields_omitted`
+
+**Source:** Kangal bound
+
+Limit and omitted-field count; included with truncation.
+
+### `data.proto_parse_errors`
+
+**Source:** Protobuf parser
+
+Conditional malformed tails.
+
+### `data.proto_parse_errors[].scope`
+
+**Source:** Kangal parser
+
+Source message scope.
+
+### `data.proto_parse_errors[].offset`
+
+**Source:** Protobuf parser
+
+Byte offset in that message.
+
+### `data.proto_parse_errors[].raw`
+
+**Source:** Protobuf parser
+
+Unparsed bytes.
+
+### `data.proto_parse_errors_truncated`
+
+**Source:** Kangal bound
+
+True when error entries exceed the bound.
+
+### `data.max_proto_parse_errors`
+
+**Source:** Kangal bound
+
+Limit and omitted-error count.
+
+### `data.proto_parse_errors_omitted`
+
+**Source:** Kangal bound
+
+Limit and omitted-error count.
+
+### `data.proto_fields_truncated`
+
+**Source:** Kangal protobuf bound
+
+Included as true when the field bound stops parsing.
+
+### `data.max_proto_fields`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.remaining_proto_bytes`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.remaining_proto_raw`
+
+**Source:** Protobuf parser
+
+Remaining bytes when the bound stops parsing.
+
+### `data.notification_data_fields_truncated`
+
+**Source:** Kangal protobuf bound
+
+Included as true when the field bound stops parsing.
+
+### `data.max_notification_data_fields`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.notification_data_remaining_bytes`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.notification_data_remaining_raw`
+
+**Source:** Protobuf parser
+
+Remaining bytes when the bound stops parsing.
+
+### `data.resource_fields_truncated`
+
+**Source:** Kangal protobuf bound
+
+Included as true when the field bound stops parsing.
+
+### `data.max_resource_fields`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.resource_remaining_bytes`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count; conditional on the bound.
+
+### `data.resource_remaining_raw`
+
+**Source:** Protobuf parser
+
+Remaining bytes when the bound stops parsing.
+
+### `data.actions[].fields_truncated`
+
+**Source:** Kangal protobuf bound
+
+True when entry field parsing stops at the bound.
+
+### `data.actions[].max_fields`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count.
+
+### `data.actions[].remaining_bytes`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count.
+
+### `data.actions[].remaining_raw`
+
+**Source:** Protobuf parser
+
+Remaining entry bytes.
+
+### `data.serialized_metadata_entries[].fields_truncated`
+
+**Source:** Kangal protobuf bound
+
+True when entry field parsing stops at the bound.
+
+### `data.serialized_metadata_entries[].max_fields`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count.
+
+### `data.serialized_metadata_entries[].remaining_bytes`
+
+**Source:** Kangal protobuf bound
+
+Field limit and remaining-byte count.
+
+### `data.serialized_metadata_entries[].remaining_raw`
+
+**Source:** Protobuf parser
+
+Remaining entry bytes.
+
+### `data.actions_truncated`
+
+**Source:** Kangal repeated-field bound
+
+True when repeated values exceed the bound.
+
+### `data.max_actions`
+
+**Source:** Kangal repeated-field bound
+
+Applicable limit; included with truncation.
+
+### `data.action_icons_truncated`
+
+**Source:** Kangal repeated-field bound
+
+True when repeated values exceed the bound.
+
+### `data.max_action_icons`
+
+**Source:** Kangal repeated-field bound
+
+Applicable limit; included with truncation.
+
+### `data.vibration_pattern_truncated`
+
+**Source:** Kangal repeated-field bound
+
+True when repeated values exceed the bound.
+
+### `data.max_vibration_pattern_values`
+
+**Source:** Kangal repeated-field bound
+
+Applicable limit; included with truncation.
+
+### `data.reason`
+
+
+**Source:** SSTable diagnostic
+
+Kangal does not parse SSTables; compacted records can be absent from WAL output. Included on `unsupported_sstable` records.
+
+### `data.mod_time`
+
+
+**Source:** SSTable diagnostic
+
+SSTable source modification time in UTC RFC3339Nano. Included on `unsupported_sstable` records.
+
+### `data.path`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.mode`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.phase`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.entry_name`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.json_path`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.expected`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.raw_type`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.stat_error`
+
+**Source:** Kangal diagnostic
+
+Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+
+### `data.size_bytes`
+
+**Source:** Kangal diagnostic
+
+Conditional source size, read bound or preceding record count.
+
+### `data.max_size_bytes`
+
+**Source:** Kangal diagnostic
+
+Conditional source size, read bound or preceding record count.
+
+### `data.records_emitted_before_error`
+
+**Source:** Kangal diagnostic
+
+Conditional source size, read bound or preceding record count.
+
+### `data.raw`
+
+**Source:** Preferences diagnostic or WAL parser
+
+Original JSON value for Preferences; binary object for WAL bytes.
+
+### `data.raw_fragment`
+
+**Source:** WAL parser or Preferences reader
+
+Conditional recoverable bytes; raw_preferences can contain a captured prefix only.
+
+### `data.raw_current`
+
+**Source:** WAL parser or Preferences reader
+
+Conditional recoverable bytes; raw_preferences can contain a captured prefix only.
+
+### `data.raw_preferences`
+
+**Source:** WAL parser or Preferences reader
+
+Conditional recoverable bytes; raw_preferences can contain a captured prefix only.
+
+### `data.raw_preferences_capture_status`
+
+**Source:** Preferences reader
+
+Conditional capture result or read error.
+
+### `data.raw_preferences_capture_error`
+
+**Source:** Preferences reader
+
+Conditional capture result or read error.
+
+### `data.raw_preferences_capture_bytes`
+
+**Source:** Preferences reader
+
+Captured byte count when capture status exists.
+
+### `data.<binary_field>`
+
+**Source:** Source artifact
+
+This table applies inside every `binary object` above, including unknown fields, remaining bytes, resource arrays and UTF-8 text objects.
+
+### `data.<binary_field>.value`
+
+**Source:** Kangal record construction
+
+JSON text from the bytes. Invalid UTF-8 can become replacement characters. Empty bytes use an empty string; missing in base64-only objects.
+
+### `data.<binary_field>.hex`
+
+**Source:** Kangal record construction
+
+Exact bytes in hexadecimal text. Empty bytes use an empty string; missing in base64-only objects.
+
+### `data.<binary_field>.base64`
+
+**Source:** Kangal record construction
+
+Exact bytes, or a captured Preferences prefix. Empty bytes use an empty string.
+
+### `data.<binary_field>.length`
+
+**Source:** Kangal record construction
+
+Full byte count, or known source size for a captured prefix.
+
+### `data.<binary_field>.sha1`
+
+**Source:** Kangal record construction
+
+Full-content hash for base64-only exact bytes.
+
+### `data.<binary_field>.exact_bytes_preserved`
+
+**Source:** Kangal record construction
+
+True for exact base64-only bytes; false for a captured prefix. Missing for the small-byte form.
+
+### `data.<binary_field>.exact_encoding`
+
+**Source:** Kangal record construction
+
+`base64` for exact bytes; `base64_prefix` for a captured prefix.
+
+### `data.<binary_field>.value_omitted_reason`
+
+**Source:** Kangal record construction
+
+`large_binary_exact_base64_only` when duplicate forms are missing.
+
+### `data.<binary_field>.hex_omitted_reason`
+
+**Source:** Kangal record construction
+
+`large_binary_exact_base64_only` when duplicate forms are missing.
+
+### `data.<binary_field>.format_reason`
+
+**Source:** Kangal record construction
+
+`record_exact_output_budget_exhausted` when the record budget selects base64-only output.
+
+### `data.<binary_field>.exact_output_budget_bytes`
+
+**Source:** Kangal record construction
+
+Record budget, included with that reason.
+
+### `data.<binary_field>.encoding`
+
+**Source:** Kangal record construction
+
+`utf-8` for text represented as a binary object.
+
+### `data.<binary_field>.captured_length`
+
+**Source:** Kangal record construction
+
+Length of a captured Preferences prefix.
+
+### `data.<binary_field>.captured_sha1`
+
+**Source:** Kangal record construction
+
+Prefix hash, not a full-source hash.
+
+### `data.<binary_field>.truncated`
+
+**Source:** Kangal record construction
+
+True for Preferences output identified as a captured prefix.
+
+### `data.<binary_field>.base64_truncated`
+
+**Source:** Kangal record construction
+
+True for Preferences output identified as a captured prefix.
+
+### `data.<binary_field>.capture_reason`
+
+**Source:** Kangal record construction
+
+Preferences read status for the captured prefix.
+
+## Example output
+
+The examples use `record_kind` in place of the earlier `record_type` field.
+
+**Example provenance:** Existing examples for illustration. No live or fixture provenance is available. These examples are not collection results. Full real DATA and module-status examples are not available.
+
+Permission entry with interaction history:
+
+```json
+{
+  "module": "chrome_notifications",
+  "category": "browser",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-03-10T09:00:00Z",
+  "event_time": "2025-11-14T17:32:08.123456Z",
+  "event_time_desc": "notification permission last modified",
+  "source_path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Preferences",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "source": "preferences",
+    "chrome_profile": {
+      "directory": "Default",
+      "browser": "Chrome",
+      "email": "john.doe@example.org",
+      "gaia_id": "100000000000000000001",
+      "name": "Example"
+    },
+    "origin": "https://news.example.com:443,*",
+    "setting": {
+      "value": 1,
+      "name": "allow"
+    },
+    "last_modified": {
+      "value": 13407615128123456,
+      "formatted": "2025-11-14T17:32:08.123456Z"
+    },
+    "raw_entry": {
+      "setting": 1,
+      "last_modified": "13407615128123456"
+    },
+    "raw_interaction_entry": {
+      "setting": {
+        "1763164800": {
+          "display_count": 4,
+          "click_count": 1
+        },
+        "1763251200": {
+          "display_count": 7,
+          "click_count": 0
+        }
+      },
+      "last_modified": "13407615128123456"
+    },
+    "interactions": [
+      {
+        "date": "2025-11-15",
+        "date_unix": 1763164800,
+        "display_count": 4,
+        "click_count": 1,
+        "raw_counts": {
+          "display_count": 4,
+          "click_count": 1
+        }
+      },
+      {
+        "date": "2025-11-16",
+        "date_unix": 1763251200,
+        "display_count": 7,
+        "click_count": 0,
+        "raw_counts": {
+          "display_count": 7,
+          "click_count": 0
+        }
+      }
+    ],
+    "record_kind": "permission"
+  },
+  "collection_id": ""
+}
+```
+
+Interaction-only record (no explicit permission entry):
+
+```json
+{
+  "module": "chrome_notifications",
+  "category": "browser",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-03-10T09:00:00Z",
+  "event_time": "2025-10-01T08:15:00Z",
+  "event_time_desc": "notification interaction last modified",
+  "source_path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Preferences",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "source": "preferences",
+    "chrome_profile": {
+      "directory": "Default",
+      "browser": "Chrome",
+      "name": "Example"
+    },
+    "origin": "https://updates.example.org:443,*",
+    "last_modified": {
+      "value": 13403780100000000,
+      "formatted": "2025-10-01T08:15:00Z"
+    },
+    "raw_entry": {
+      "last_modified": "13403780100000000",
+      "setting": {
+        "1759276800": {
+          "display_count": 2,
+          "click_count": 2
+        }
+      }
+    },
+    "interactions": [
+      {
+        "date": "2025-10-01",
+        "date_unix": 1759276800,
+        "display_count": 2,
+        "click_count": 2,
+        "raw_counts": {
+          "display_count": 2,
+          "click_count": 2
+        }
+      }
+    ],
+    "record_kind": "interaction"
+  },
+  "collection_id": ""
+}
+```
+
+Platform notification write: selected-field excerpt. The required `data.raw_value` bytes are unavailable. This excerpt is not a full record.
+
+```json
+{
+  "module": "chrome_notifications",
+  "category": "browser",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-03-10T09:00:00Z",
+  "event_time": "2025-11-09T14:22:00Z",
+  "event_time_desc": "platform notification timestamp",
+  "source_path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Platform Notifications/000003.log",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "source": "platform_notifications",
+    "chrome_profile": {
+      "directory": "Default",
+      "browser": "Chrome",
+      "email": "john.doe@example.org",
+      "name": "Example"
+    },
+    "record_kind": "DATA",
+    "origin": "https://news.example.com",
+    "origin_from_key": "https://news.example.com",
+    "notification_url": "https://news.example.com/#1breaking-story-42",
+    "notification_id": "p#https://news.example.com/#1breaking-story-42",
+    "ldb_op": "write",
+    "ldb_seq": 17,
+    "key": {
+      "value": "DATA:https_news.example.com_0\u0000p#https://news.example.com/#1breaking-story-42",
+      "hex": "444154413A68747470735F6E6577732E6578616D706C652E636F6D5F3000702368747470733A2F2F6E6577732E6578616D706C652E636F6D2F2331627265616B696E672D73746F72792D3432",
+      "base64": "REFUQTpodHRwc19uZXdzLmV4YW1wbGUuY29tXzAAcCNodHRwczovL25ld3MuZXhhbXBsZS5jb20vIzFicmVha2luZy1zdG9yeS00Mg==",
+      "length": 76
+    },
+    "key_parts": {
+      "record_type": "DATA",
+      "origin_encoded": "https_news.example.com_0",
+      "type_byte": {
+        "value": "p",
+        "hex": "70",
+        "base64": "cA==",
+        "length": 1
+      },
+      "notification_url": "https://news.example.com/#1breaking-story-42",
+      "notification_id": "p#https://news.example.com/#1breaking-story-42",
+      "notification_id_parts": {
+        "raw": "p#https://news.example.com/#1breaking-story-42",
+        "prefix": "p",
+        "kind": "persistent",
+        "shown_by_browser": false,
+        "origin": "https://news.example.com/",
+        "tag_flag": "1",
+        "has_developer_tag": true,
+        "developer_tag": "breaking-story-42"
+      },
+      "origin_from_key": "https://news.example.com"
+    },
+    "title": "Example notification",
+    "body": "Open the article.",
+    "tag": "breaking-story-42",
+    "icon_url": "https://news.example.com/icon-192.png",
+    "timestamp": {
+      "value": 13407171720000000,
+      "formatted": "2025-11-09T14:22:00Z"
+    },
+    "permission": {
+      "setting": {
+        "value": 1,
+        "name": "allow"
+      },
+      "last_modified": {
+        "value": 13407615128123456,
+        "formatted": "2025-11-14T17:32:08.123456Z"
+      }
+    }
+  },
+  "collection_id": ""
+}
+```
+
+## References
+
+- [Kangal notification parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/chrome/notifications.go) and [WAL parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/chrome/leveldb.go) — emitted keys and parser behaviour.
+[^proto]: [Chromium, notification data schema](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database_data.proto) — protobuf fields and enums.
+[^conversion]: [Chromium, notification database conversions](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database_conversions.cc) — Windows-epoch microseconds, including `creation_time_millis`.
+[^id]: [Chromium, notification ID generator](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_id_generator.cc) — persistent and non-persistent ID shapes.
+[^enum]: [Chromium, ContentSetting enum](https://raw.githubusercontent.com/chromium/chromium/main/components/content_settings/core/common/content_settings.h) — generic enum values.
+[^settings]: [Chrome, contentSettings API](https://developer.chrome.com/docs/extensions/reference/api/contentSettings) — supported notification policies.
+[^resources]: [Chromium, notification resource schema](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database_resources.proto) — stored image and icon fields.
+[^database]: [Chromium, notification database](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database.cc) — LevelDB storage and key prefixes.
+[^nviso]: [NVISO, Hunting Chromium notifications](https://blog.nviso.eu/2024/09/06/hunting-chromium-notifications/) — notification-abuse research; not a schema specification.

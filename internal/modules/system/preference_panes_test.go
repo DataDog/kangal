@@ -1,0 +1,695 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"howett.net/plist"
+	"kangal/internal/collection"
+	"kangal/internal/types"
+)
+
+func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
+	root := prefTestRoot(t)
+	values := prefTestValues()
+	values["large_unknown"] = strings.Repeat("preserved", pluginRecordLimit/4)
+	prefTestBundle(t, root, "Large.prefPane", values, plist.BinaryFormat)
+	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
+		return []preferencePaneRoot{{Path: root, Scope: "builtin"}}, nil
+	}}
+	records, _, err := prefTestRecords(t, m, &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw []byte
+	chunks := 0
+	for _, record := range records {
+		line, err := record.JSONLine()
+		if err != nil || len(line) > pluginRecordLimit {
+			t.Errorf("record %v: encoded = %d bytes, want ≤ %d; encode err = %v", record.Data["record_kind"], len(line), pluginRecordLimit, err)
+		}
+		if record.Data["record_kind"] == "evidence_chunk" {
+			part, err := base64.StdEncoding.DecodeString(record.Data["data_base64"].(string))
+			if err != nil {
+				t.Errorf("evidence chunk %v: decode data_base64: %v", record.Data["chunk_index"], err)
+			}
+			raw = append(raw, part...)
+			chunks++
+		}
+	}
+	var reconstructed map[string]any
+	if err := json.Unmarshal(raw, &reconstructed); err != nil {
+		t.Fatalf("reconstruct chunked Info.plist data: %v", err)
+	}
+	if got, want := reconstructed["info_plist"].(map[string]any)["large_unknown"], values["large_unknown"]; got != want {
+		t.Fatalf("info_plist.large_unknown = %T, want the %d-byte fixture value", got, len(want.(string)))
+	}
+	status := prefTestStatus(t, records)
+	if chunks < 2 || status["evidence_chunk_records"] != chunks || status["bundle_records"] != 1 {
+		t.Errorf("chunks = %d, want ≥ 2; evidence_chunk_records = %v, want %d; bundle_records = %v, want 1", chunks, status["evidence_chunk_records"], chunks, status["bundle_records"])
+	}
+}
+
+type prefTestSHA struct{ observed []string }
+
+func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
+	h.observed = append(h.observed, path)
+	f, e := openPluginPath(ctx, path, false)
+	if e != nil {
+		// Mirror the production service: a refused final link keeps its
+		// identity in the reference, while a refused ancestor link leaves the
+		// reference empty and carries its identity only in the typed error.
+		var link *collection.FileSymlinkError
+		if errors.As(e, &link) {
+			if link.Component == path {
+				return collection.FileReference{Path: path, OriginalPath: path, SymlinkTarget: link.Target, Identity: link.Identity}, e
+			}
+			return collection.FileReference{}, e
+		}
+		return collection.FileReference{OriginalPath: path}, e
+	}
+	defer func() { _ = f.Close() }() // Read-only fixture descriptor.
+	id, e := pluginDescriptorIdentity(f)
+	return collection.FileReference{Path: path, OriginalPath: path, Identity: id}, e
+}
+func (*prefTestSHA) Digest(ctx context.Context, reference collection.FileReference) (collection.SHA1Result, error) {
+	if err := verifyPluginPath(ctx, reference.Path, reference.Identity, false); err != nil {
+		return collection.SHA1Result{}, err
+	}
+	raw, err := os.ReadFile(reference.Path)
+	if err != nil {
+		return collection.SHA1Result{}, err
+	}
+	return collection.SHA1Result{Digest: sha1Sum(raw), Reference: reference}, nil
+}
+
+type prefTestSign struct {
+	calls   []string
+	inspect func(string) (collection.CodeSignResult, error)
+}
+
+func (h *prefTestSign) Inspect(_ context.Context, _ collection.FileReference) (collection.CodeSignResult, error) {
+	return collection.CodeSignResult{}, errors.New("unexpected file signing call")
+}
+func (h *prefTestSign) InspectBundle(_ context.Context, path string) (collection.CodeSignResult, error) {
+	h.calls = append(h.calls, path)
+	if h.inspect != nil {
+		return h.inspect(path)
+	}
+	return collection.CodeSignResult{Signed: true, Authorities: []string{"Fixture authority"}, TeamID: "FIXTURETEAM", Source: "fixture"}, nil
+}
+func prefTestRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+func prefTestBundle(t *testing.T, root, name string, values map[string]any, format int) string {
+	t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(path, "Contents", "MacOS"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := plist.Marshal(values, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "Contents", "MacOS", "fixture"), []byte("safe executable fixture, never executed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+func prefTestValues() map[string]any {
+	return map[string]any{"CFBundleExecutable": "fixture", "CFBundleIdentifier": "example.fixture", "CFBundlePackageType": "dspi", "CFBundleVersion": "1.0", "UnknownFutureKey": map[string]any{"nested": []any{"preserved", true}}, "record_type": "source-native value", "record_kind": "cannot replace envelope"}
+}
+func prefTestRun(t *testing.T, m preferencePanesModule, sha *prefTestSHA, sign *prefTestSign) *collection.Run {
+	t.Helper()
+	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{m.Name(): m.Plan()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaOption, err := collection.WithSHA1Handle(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signOption, err := collection.WithCodeSignHandle(sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyOption, err := collection.WithNotarizationHandle(&prefTestPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return collection.NewRun(collection.NewSnapshot("fixture", time.Unix(0, 0), "fixture-host"), plans, shaOption, signOption, policyOption)
+}
+func prefTestRecords(t *testing.T, m preferencePanesModule, sign *prefTestSign) ([]types.Record, *prefTestSHA, error) {
+	t.Helper()
+	sha := &prefTestSHA{}
+	run := prefTestRun(t, m, sha, sign)
+	var records []types.Record
+	err := m.Stream(t.Context(), run, func(record types.Record) error { records = append(records, record); return nil })
+	return records, sha, err
+}
+func prefTestData(records []types.Record) []types.Record {
+	var data []types.Record
+	for _, r := range records {
+		if r.Data["record_kind"] == "bundle" {
+			data = append(data, r)
+		}
+	}
+	return data
+}
+func prefTestStatus(t *testing.T, records []types.Record) map[string]any {
+	t.Helper()
+	var status map[string]any
+	count := 0
+	for _, r := range records {
+		if r.Data["record_kind"] == "collection_status" {
+			count++
+			status = r.Data
+		}
+	}
+	if count != 1 {
+		t.Fatalf("collection_status records = %d, want 1", count)
+	}
+	return status
+}
+
+type prefTestPolicy struct {
+	calls  []string
+	assess func(string) (collection.NotarizationResult, error)
+}
+
+func (*prefTestPolicy) Assess(context.Context, collection.FileReference, collection.NotarizationAssessment) (collection.NotarizationResult, error) {
+	return collection.NotarizationResult{}, errors.New("unexpected file assessment")
+}
+func (h *prefTestPolicy) AssessBundle(_ context.Context, path string, kind collection.NotarizationAssessment) (collection.NotarizationResult, error) {
+	h.calls = append(h.calls, path)
+	if kind != collection.NotarizationAssessmentExecute {
+		return collection.NotarizationResult{}, errors.New("wrong policy kind")
+	}
+	if h.assess != nil {
+		return h.assess(path)
+	}
+	return collection.NotarizationResult{AssessmentStatus: "notarized", Notarized: true, AssessmentTarget: path, Source: "fixture"}, nil
+}
+func prefRoots(roots ...preferencePaneRoot) preferencePanesModule {
+	return preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) { return roots, nil }}
+}
+func TestPreferencePanesPlan(t *testing.T) {
+	want := collection.ModulePlan{Lazy: []collection.LazyService{collection.LazyServiceSHA1, collection.LazyServiceCodeSign, collection.LazyServiceNotarization}}
+	if got := (preferencePanesModule{}).Plan(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Plan=%v", got)
+	}
+}
+func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
+	for _, format := range []int{plist.XMLFormat, plist.BinaryFormat} {
+		t.Run(prefFormatName(format), func(t *testing.T) {
+			systemRoot, userRoot, otherRoot := prefTestRoot(t), prefTestRoot(t), prefTestRoot(t)
+			for _, root := range []string{systemRoot, userRoot, otherRoot} {
+				prefTestBundle(t, root, "Example.PREFpane", prefTestValues(), format)
+				if err := os.WriteFile(filepath.Join(root, "ignored.txt"), []byte("out of artifact scope"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := prefRoots(preferencePaneRoot{Path: systemRoot, Scope: "system", Username: "root"}, preferencePaneRoot{Path: userRoot, Scope: "user", Username: "fixture-user"}, preferencePaneRoot{Path: otherRoot, Scope: "user", Username: "second-user"})
+			policy := &prefTestPolicy{}
+			run := prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{})
+			option, err := collection.WithNotarizationHandle(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{m.Name(): m.Plan()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			shaOption, err := collection.WithSHA1Handle(&prefTestSHA{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			signOption, err := collection.WithCodeSignHandle(&prefTestSign{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run = collection.NewRun(run.Snapshot(), plans, shaOption, signOption, option)
+			var records []types.Record
+			err = m.Stream(t.Context(), run, func(r types.Record) error { records = append(records, r); return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := prefTestData(records)
+			if len(data) != 3 || len(policy.calls) != 3 {
+				t.Fatalf("data=%d policy=%d", len(data), len(policy.calls))
+			}
+			for _, r := range data {
+				d := r.Data
+				for _, key := range []string{"bundle_path", "bundle_metadata", "source_path"} {
+					if _, exists := d[key]; exists {
+						t.Errorf("bundle %s: repeated field %q present, want it stripped from the record data", r.SourcePath, key)
+					}
+				}
+				entry := d["source_entry"].(map[string]any)
+				if _, exists := entry["path"]; exists {
+					t.Errorf("bundle %s: source_entry.path present, want it stripped from the entry", r.SourcePath)
+				}
+				executable := d["executable_file"].(map[string]any)
+				if _, exists := executable["original_path"]; exists {
+					t.Errorf("bundle %s: executable_file.original_path present, want it stripped from the reference", r.SourcePath)
+				}
+				if d["partial"] != false || d["enrichment_integrity_valid"] != true {
+					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["partial"], d["enrichment_integrity_valid"])
+				}
+				source := d["info_plist"].(map[string]any)
+				if !reflect.DeepEqual(source["UnknownFutureKey"], prefTestValues()["UnknownFutureKey"]) {
+					t.Errorf("bundle %s: info_plist.UnknownFutureKey = %#v, want %#v", r.SourcePath, source["UnknownFutureKey"], prefTestValues()["UnknownFutureKey"])
+				}
+				if d["record_kind"] != "bundle" || d["notarization"].(map[string]any)["assessment_kind"] != "execute" {
+					t.Errorf("bundle %s: record_kind = %v, want bundle; notarization.assessment_kind = %v, want execute", r.SourcePath, d["record_kind"], d["notarization"].(map[string]any)["assessment_kind"])
+				}
+				raw, err := os.ReadFile(filepath.Join(r.SourcePath, "Contents", "Info.plist"))
+				if err != nil {
+					t.Fatalf("bundle %s: read Info.plist: %v", r.SourcePath, err)
+				}
+				if d["info_plist_sha1"] != sha1Sum(raw) {
+					t.Errorf("bundle %s: info_plist_sha1 = %v, want %v", r.SourcePath, d["info_plist_sha1"], sha1Sum(raw))
+				}
+				metadata := d["source_entry"].(map[string]any)["metadata"].(map[string]any)
+				if metadata["source"] != "fstatat" || metadata["write_generation"] != nil || metadata["inode"] == nil {
+					t.Errorf("bundle %s: source_entry.metadata.source = %v, want fstatat; write_generation = %v, want nil; inode = %v, want non-nil", r.SourcePath, metadata["source"], metadata["write_generation"], metadata["inode"])
+				}
+				if !strings.Contains(r.EventTimeDesc, "not installation") {
+					t.Errorf("bundle %s: EventTimeDesc = %q, want the modification-time scope", r.SourcePath, r.EventTimeDesc)
+				}
+			}
+			status := prefTestStatus(t, records)
+			if status["source_roots"] != 3 || status["roots_scanned"] != 3 || status["source_entries"] != 6 || status["matched_entries"] != 3 || status["bundle_records"] != 3 {
+				t.Errorf("collection_status: source_roots = %v, roots_scanned = %v, source_entries = %v, matched_entries = %v, bundle_records = %v; want 3/3/6/3/3", status["source_roots"], status["roots_scanned"], status["source_entries"], status["matched_entries"], status["bundle_records"])
+			}
+		})
+	}
+}
+func prefFormatName(f int) string {
+	if f == plist.XMLFormat {
+		return "xml"
+	}
+	return "binary"
+}
+func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
+	root := prefTestRoot(t)
+	outside := prefTestRoot(t)
+	prefTestBundle(t, outside, "outside.prefPane", prefTestValues(), plist.XMLFormat)
+	if err := os.Symlink(filepath.Join(outside, "outside.prefPane"), filepath.Join(root, "linked.prefPane")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "regular.prefPane"), []byte("not a bundle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(root, "fifo.prefPane"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(outside, "root-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
+		return []preferencePaneRoot{{Path: root, Scope: "user", Username: "fixture-user"}, {Path: link, Scope: "user"}, {Path: filepath.Join(outside, "absent"), Scope: "user"}}, []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture discovery failure"}}
+	}}
+	records, sha, err := prefTestRecords(t, m, &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 3 || len(sha.observed) != 0 {
+		t.Errorf("bundle records = %d, want 3; sha observed = %d, want 0", len(data), len(sha.observed))
+	}
+	for _, r := range data {
+		if r.Data["partial"] != true {
+			t.Errorf("bundle %s: partial = %v, want true", r.SourcePath, r.Data["partial"])
+		}
+	}
+	rootLinkSeen := false
+	for _, r := range records {
+		if r.SourcePath == link {
+			source := r.Data["source_entry"].(map[string]any)
+			rootLinkSeen = source["entry_type"] == "symlink" && source["symlink_target"] == root
+		}
+	}
+	if !rootLinkSeen {
+		t.Errorf("no source_status for %q carried entry_type = symlink with symlink_target = %q", link, root)
+	}
+	status := prefTestStatus(t, records)
+	if status["source_roots"] != 3 || status["roots_absent"] != 1 || status["source_errors"] != 1 || status["home_discovery_errors"] != 1 || status["partial_records"] != 3 || status["status"] != "partial" {
+		t.Errorf("collection_status: source_roots = %v, roots_absent = %v, source_errors = %v, home_discovery_errors = %v, partial_records = %v, status = %v; want 3/1/1/1/3/partial", status["source_roots"], status["roots_absent"], status["source_errors"], status["home_discovery_errors"], status["partial_records"], status["status"])
+	}
+}
+func TestPreferencePanesFailuresAndGeneration(t *testing.T) {
+	for _, kind := range []string{"malformed", "non_dictionary", "unsafe_executable", "plist_link", "executable_link", "signing_error", "policy_error", "policy_mutation"} {
+		t.Run(kind, func(t *testing.T) {
+			root := prefTestRoot(t)
+			values := prefTestValues()
+			if kind == "unsafe_executable" {
+				values["CFBundleExecutable"] = "../../escaped"
+			}
+			path := prefTestBundle(t, root, "fixture.prefPane", values, plist.XMLFormat)
+			plistPath := filepath.Join(path, "Contents", "Info.plist")
+			executable := filepath.Join(path, "Contents", "MacOS", "fixture")
+			switch kind {
+			case "malformed":
+				if err := os.WriteFile(plistPath, []byte("broken"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "non_dictionary":
+				raw, marshalErr := plist.Marshal([]any{"invalid root"}, plist.XMLFormat)
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
+				}
+				if err := os.WriteFile(plistPath, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "plist_link":
+				if err := os.Remove(plistPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/not/read", plistPath); err != nil {
+					t.Fatal(err)
+				}
+			case "executable_link":
+				if err := os.Remove(executable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/not/read", executable); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sign := &prefTestSign{}
+			if kind == "signing_error" {
+				sign.inspect = func(string) (collection.CodeSignResult, error) {
+					return collection.CodeSignResult{}, errors.New("fixture signer failure")
+				}
+			}
+			policy := &prefTestPolicy{}
+			if kind == "policy_error" {
+				policy.assess = func(string) (collection.NotarizationResult, error) {
+					return collection.NotarizationResult{AssessmentStatus: "assessment_error", Error: "fixture assessment"}, nil
+				}
+			}
+			if kind == "policy_mutation" {
+				policy.assess = func(string) (collection.NotarizationResult, error) {
+					return collection.NotarizationResult{AssessmentStatus: "notarized", Notarized: true}, os.WriteFile(executable, []byte("changed during assessment"), 0600)
+				}
+			}
+			m := prefRoots(preferencePaneRoot{Path: root, Scope: "system"})
+			run := prefTestRun(t, m, &prefTestSHA{}, sign)
+			plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{m.Name(): m.Plan()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			so, err := collection.WithSHA1Handle(&prefTestSHA{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			co, err := collection.WithCodeSignHandle(sign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			no, err := collection.WithNotarizationHandle(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run = collection.NewRun(run.Snapshot(), plans, so, co, no)
+			var records []types.Record
+			err = m.Stream(t.Context(), run, func(r types.Record) error { records = append(records, r); return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := prefTestData(records)
+			if len(data) != 1 {
+				t.Fatalf("kind %s: bundle records = %d, want 1", kind, len(data))
+			} else if data[0].Data["partial"] != true {
+				t.Errorf("kind %s: partial = %v, want true", kind, data[0].Data["partial"])
+			}
+			switch kind {
+			case "malformed", "non_dictionary", "unsafe_executable", "plist_link", "executable_link":
+				if len(sign.calls) != 0 || len(policy.calls) != 0 || data[0].Data["enrichment_skipped"] == nil || data[0].Data["code_signing"] != nil {
+					t.Errorf("kind %s: sign calls = %v, policy calls = %v, enrichment_skipped = %v, code_signing = %v; want no external enrichment, enrichment_skipped set, code_signing nil", kind, sign.calls, policy.calls, data[0].Data["enrichment_skipped"], data[0].Data["code_signing"])
+				}
+			}
+			if kind == "policy_mutation" && data[0].Data["enrichment_integrity_valid"] != false {
+				t.Errorf("kind %s: enrichment_integrity_valid = %v, want false", kind, data[0].Data["enrichment_integrity_valid"])
+			}
+			prefTestStatus(t, records)
+		})
+	}
+}
+func TestPreferencePanesStreamingAndCallback(t *testing.T) {
+	root := prefTestRoot(t)
+	for i := 0; i < 70; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("%02d.prefPane", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := prefRoots(preferencePaneRoot{Path: root, Scope: "system"})
+	records, _, err := prefTestRecords(t, m, &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := prefTestStatus(t, records)
+	if len(prefTestData(records)) != 70 || status["source_entries"] != 70 || status["partial_records"] != 70 {
+		t.Errorf("bundle records = %d, source_entries = %v, partial_records = %v; want 70/70/70", len(prefTestData(records)), status["source_entries"], status["partial_records"])
+	}
+	sentinel := errors.New("callback")
+	calls := 0
+	err = m.Stream(t.Context(), prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}), func(types.Record) error { calls++; return sentinel })
+	if !errors.Is(err, sentinel) || calls != 1 {
+		t.Errorf("callback err = %v, want %v; calls = %d, want 1", err, sentinel, calls)
+	}
+}
+func TestPreferencePanesEmptyMissingHandlesAndCancellation(t *testing.T) {
+	root := prefTestRoot(t)
+	m := prefRoots(preferencePaneRoot{Path: root, Scope: "user", Username: "fixture-user"})
+	records, _, err := prefTestRecords(t, m, &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want 2 (source_status + collection_status)", len(records))
+	} else if records[0].Data["status"] != "empty" {
+		t.Errorf("records[0].status = %v, want empty", records[0].Data["status"])
+	}
+	prefTestStatus(t, records)
+	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{m.Name(): m.Plan()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records = nil
+	err = m.Stream(t.Context(), collection.NewRun(collection.NewSnapshot("fixture", time.Now(), "fixture"), plans), func(r types.Record) error { records = append(records, r); return nil })
+	if err == nil || len(records) != 1 {
+		t.Errorf("missing handle: err = %v, want non-nil; records = %d, want 1 (collection_status only)", err, len(records))
+	}
+	prefTestStatus(t, records)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	calls := 0
+	err = m.Stream(ctx, prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}), func(types.Record) error {
+		calls++
+		// The production callback shape rejects every post-cancel emit, so the
+		// best-effort status attempt is joined into the returned error and no
+		// further callback calls happen after the first failure.
+		return ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream after cancellation err = %v, want joined context.Canceled", err)
+	}
+	if calls > 1 {
+		t.Errorf("callback calls = %d, want at most one best-effort status attempt", calls)
+	}
+}
+
+func TestPreferencePanesDirectoryReadFailureRetainsPrefix(t *testing.T) {
+	for _, matching := range []bool{false, true} {
+		name := "no_matching_entry"
+		if matching {
+			name = "returned_matching_prefix"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := prefTestRoot(t)
+			if matching {
+				prefTestBundle(t, root, "returned.prefPane", prefTestValues(), plist.XMLFormat)
+			} else {
+				if err := os.WriteFile(filepath.Join(root, "unrelated.txt"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := prefRoots(preferencePaneRoot{Path: root, Scope: "user", Username: "fixture-user"})
+			sentinel := errors.New("fixture directory read failure")
+			m.readDir = func(file *os.File, limit int) ([]os.DirEntry, error) {
+				entries, err := file.ReadDir(limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return entries, sentinel
+			}
+			records, _, err := prefTestRecords(t, m, &prefTestSign{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			partial := 0
+			for _, r := range records {
+				if r.Data["record_kind"] != "source_status" {
+					continue
+				}
+				if r.Data["status"] == "empty" {
+					t.Errorf("root %s: failed enumeration reported status = empty, want partial", r.SourcePath)
+				}
+				if r.Data["status"] == "partial" {
+					partial++
+					if !strings.Contains(r.Data["error"].(string), sentinel.Error()) {
+						t.Errorf("root %s: source_status.error = %q, want it to contain %q", r.SourcePath, r.Data["error"], sentinel.Error())
+					}
+				}
+			}
+			if partial != 1 {
+				t.Errorf("partial source statuses = %d, want 1", partial)
+			}
+			expected := 0
+			if matching {
+				expected = 1
+			}
+			if len(prefTestData(records)) != expected {
+				t.Errorf("bundle records after read failure = %d, want %d", len(prefTestData(records)), expected)
+			}
+			status := prefTestStatus(t, records)
+			if status["source_entries"] != 1 || status["matched_entries"] != expected || status["bundle_records"] != expected || status["source_errors"] != 1 || status["status"] != "partial" {
+				t.Errorf("collection_status: source_entries = %v, matched_entries = %v, bundle_records = %v, source_errors = %v, status = %v; want 1/%d/%d/1/partial", status["source_entries"], status["matched_entries"], status["bundle_records"], status["source_errors"], status["status"], expected, expected)
+			}
+		})
+	}
+}
+func TestPreferencePanesDirectoryReadFailureStillChecksRoot(t *testing.T) {
+	root := prefTestRoot(t)
+	m := prefRoots(preferencePaneRoot{Path: root, Scope: "user", Username: "fixture-user"})
+	m.readDir = func(file *os.File, limit int) ([]os.DirEntry, error) {
+		entries, _ := file.ReadDir(limit)
+		if err := os.Chmod(root, 0750); err != nil {
+			t.Fatal(err)
+		}
+		return entries, errors.New("fixture read failure")
+	}
+	records, _, err := prefTestRecords(t, m, &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial := 0
+	for _, r := range records {
+		if r.Data["record_kind"] == "source_status" {
+			if r.Data["status"] == "empty" {
+				t.Errorf("root %s: mutated failed source reported status = empty, want partial", r.SourcePath)
+			}
+			if r.Data["status"] == "partial" {
+				partial++
+			}
+		}
+	}
+	status := prefTestStatus(t, records)
+	if partial != 2 || status["source_errors"] != 2 {
+		t.Errorf("final root identity failure lost: partial = %d, want 2; source_errors = %v, want 2", partial, status["source_errors"])
+	}
+}
+
+// A typed link refusal must survive ENOENT from a subsequent real readlinkat.
+func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
+	for _, intermediate := range []bool{false, true} {
+		name := "root link"
+		if intermediate {
+			name = "intermediate component link"
+		}
+		t.Run(name, func(t *testing.T) {
+			base := prefTestRoot(t)
+			link := filepath.Join(base, "vanishing")
+			if err := os.Symlink("/not/read", link); err != nil {
+				t.Fatalf("create link %q: %v", link, err)
+			}
+			var stat unix.Stat_t
+			if err := unix.Lstat(link, &stat); err != nil {
+				t.Fatalf("lstat link %q: %v", link, err)
+			}
+			original := pluginIdentity(stat)
+			root := link
+			if intermediate {
+				root = filepath.Join(link, "PreferencePanes")
+			}
+			m := prefRoots(preferencePaneRoot{Path: root, Scope: "user"})
+			m.openPath = func(ctx context.Context, path string, directory bool) (*os.File, error) {
+				return openPathUsing(ctx, path, directory, func(fd int, component string) (string, error) {
+					if err := os.Remove(link); err != nil {
+						t.Fatalf("remove observed link %q: %v", link, err)
+					}
+					target, err := pluginReadlinkAt(fd, component)
+					if !errors.Is(err, unix.ENOENT) {
+						t.Fatalf("readlinkat(%q) error = %v, want ENOENT", component, err)
+					}
+					return target, err
+				})
+			}
+			records, _, err := prefTestRecords(t, m, &prefTestSign{})
+			if err != nil {
+				t.Fatalf("Stream(root=%q) error = %v, want nil", root, err)
+			}
+			if len(records) != 2 {
+				t.Fatalf("Stream(root=%q) records = %d, want 2", root, len(records))
+			}
+			source := records[0].Data
+			if source["status"] != "unavailable" {
+				t.Errorf("root %q: status = %v, want unavailable", root, source["status"])
+			}
+			observation, ok := source["source_entry"].(map[string]any)
+			if !ok {
+				t.Fatalf("root %q: source_entry = %#v, want observation map", root, source["source_entry"])
+			}
+			identityObservation := observation
+			if intermediate {
+				identityObservation, ok = observation["refused_component"].(map[string]any)
+				if !ok {
+					t.Fatalf("root %q: refused_component = %#v, want observation map", root, observation["refused_component"])
+				}
+				if identityObservation["path"] != link {
+					t.Errorf("root %q: refused_component.path = %v, want %q", root, identityObservation["path"], link)
+				}
+			} else if observation["entry_type"] != "symlink" {
+				t.Errorf("root %q: entry_type = %v, want symlink", root, observation["entry_type"])
+			}
+			if want := pluginRefusedMetadata(original); !reflect.DeepEqual(identityObservation["metadata"], want) {
+				t.Errorf("link %q: metadata = %#v, want %#v", link, identityObservation["metadata"], want)
+			}
+			if observation["observation_error"] == nil {
+				t.Errorf("root %q: observation_error = nil, want link refusal and readlink error", root)
+			}
+			status := prefTestStatus(t, records)
+			for key, want := range map[string]any{"roots_absent": 0, "source_errors": 1, "status": "partial"} {
+				if status[key] != want {
+					t.Errorf("root %q: collection_status.%s = %v, want %v", root, key, status[key], want)
+				}
+			}
+		})
+	}
+}

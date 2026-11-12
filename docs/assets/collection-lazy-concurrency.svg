@@ -1,0 +1,126 @@
+<svg width="920" height="1110" viewBox="0 0 920 1110" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+  <title id="title">Lazy enrichment concurrency flow</title>
+  <desc id="description">File requests take separate cache-hit, duplicate-waiter, and new-leader paths. Only a new leader enters the shared four-slot subprocess gate. Bundle commands use the same gate but do not share results. Each caller runs its command synchronously and releases its slot before return.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="greenArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#16a34a"/>
+    </marker>
+    <marker id="orangeArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#ea580c"/>
+    </marker>
+  </defs>
+
+  <rect width="920" height="1110" rx="12" fill="#f8fafc"/>
+  <text x="460" y="36" text-anchor="middle" font-size="21" font-weight="700" fill="#0f172a">Execution flow: bounded lazy subprocesses</text>
+  <text x="460" y="61" text-anchor="middle" font-size="13" fill="#475569">Only a new file leader or an independent bundle command enters the four-slot gate.</text>
+
+  <text x="45" y="101" font-size="12" font-weight="700" fill="#4c1d95" letter-spacing="1.1">FILE REQUESTS</text>
+  <rect x="30" y="113" width="860" height="590" rx="10" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+
+  <rect x="50" y="150" width="175" height="62" rx="7" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="137" y="175" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">Module A</text>
+  <text x="137" y="196" text-anchor="middle" font-size="11" fill="#1e40af">CodeSign: file X</text>
+
+  <rect x="50" y="232" width="175" height="62" rx="7" fill="#eff6ff" stroke="#60a5fa"/>
+  <text x="137" y="257" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">Module B</text>
+  <text x="137" y="278" text-anchor="middle" font-size="11" fill="#1e40af">same service + file X</text>
+
+  <line x1="225" y1="181" x2="273" y2="202" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="225" y1="263" x2="273" y2="240" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <rect x="275" y="145" width="310" height="137" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.6"/>
+  <text x="430" y="174" text-anchor="middle" font-size="14" font-weight="700" fill="#4c1d95">1. Check shared file state</text>
+  <text x="430" y="200" text-anchor="middle" font-size="12" fill="#5b21b6">completed cache · in-flight call · new request</text>
+  <text x="430" y="223" text-anchor="middle" font-size="11" fill="#5b21b6">key: service + path + identity</text>
+  <text x="430" y="244" text-anchor="middle" font-size="11" fill="#5b21b6">+ assessment kind when used</text>
+  <text x="430" y="266" text-anchor="middle" font-size="11" fill="#6d28d9">no lock is held during I/O or a wait</text>
+
+  <path d="M382 282 L175 315 L175 328" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="270" y="305" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">completed</text>
+  <line x1="430" y1="282" x2="460" y2="328" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="447" y="307" text-anchor="start" font-size="11" font-weight="600" fill="#475569">duplicate</text>
+  <path d="M478 282 L745 315 L745 328" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="625" y="305" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">new</text>
+
+  <rect x="60" y="330" width="230" height="82" rx="8" fill="#ecfdf5" stroke="#4ade80" stroke-width="1.5"/>
+  <text x="175" y="356" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">Cache hit</text>
+  <text x="175" y="379" text-anchor="middle" font-size="11" fill="#166534">revalidate the file identity</text>
+  <text x="175" y="399" text-anchor="middle" font-size="11" fill="#166534">return cached result or error</text>
+
+  <rect x="345" y="330" width="230" height="82" rx="8" fill="#ffffff" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text x="460" y="356" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">Duplicate in flight</text>
+  <text x="460" y="379" text-anchor="middle" font-size="11" fill="#5b21b6">wait with the caller context</text>
+  <text x="460" y="399" text-anchor="middle" font-size="11" fill="#5b21b6">take no command slot</text>
+
+  <rect x="630" y="330" width="230" height="76" rx="8" fill="#fff7ed" stroke="#fb923c" stroke-width="1.5"/>
+  <text x="745" y="356" text-anchor="middle" font-size="13" font-weight="700" fill="#9a3412">New request: leader</text>
+  <text x="745" y="381" text-anchor="middle" font-size="11" fill="#9a3412">acquire one of four command slots</text>
+
+  <line x1="745" y1="406" x2="745" y2="428" stroke="#ea580c" stroke-width="1.7" marker-end="url(#orangeArrow)"/>
+  <rect x="630" y="430" width="230" height="76" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="745" y="456" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">Caller runs one command</text>
+  <text x="745" y="479" text-anchor="middle" font-size="11" fill="#475569">same admitted module goroutine</text>
+  <text x="745" y="498" text-anchor="middle" font-size="11" fill="#475569">fixed timeout + bounded output</text>
+
+  <line x1="745" y1="506" x2="745" y2="523" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="630" y="525" width="230" height="54" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="745" y="558" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">Release command slot</text>
+
+  <line x1="745" y1="579" x2="745" y2="603" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <rect x="630" y="600" width="230" height="77" rx="8" fill="#ecfdf5" stroke="#4ade80" stroke-width="1.5"/>
+  <text x="745" y="627" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">Publish leader outcome</text>
+  <text x="745" y="649" text-anchor="middle" font-size="11" fill="#166534">return result or error</text>
+  <text x="745" y="666" text-anchor="middle" font-size="11" fill="#166534">to the leader</text>
+
+  <path d="M630 638 L577 638" fill="none" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <rect x="345" y="600" width="230" height="77" rx="8" fill="#ecfdf5" stroke="#4ade80" stroke-width="1.5"/>
+  <text x="460" y="627" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">Complete in-flight call</text>
+  <text x="460" y="649" text-anchor="middle" font-size="11" fill="#166534">waiter returns, retries,</text>
+  <text x="460" y="666" text-anchor="middle" font-size="11" fill="#166534">or reports an error</text>
+  <line x1="460" y1="412" x2="460" y2="598" stroke="#64748b" stroke-width="1.5" stroke-dasharray="5 5" marker-end="url(#arrow)"/>
+
+  <text x="45" y="742" font-size="12" font-weight="700" fill="#9a3412" letter-spacing="1.1">BUNDLE COMMANDS</text>
+  <rect x="30" y="754" width="860" height="140" rx="10" fill="#fff7ed" stroke="#fb923c" stroke-width="1.6"/>
+
+  <rect x="45" y="785" width="125" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="107" y="811" text-anchor="middle" font-size="12" font-weight="700" fill="#7c2d12">Module C</text>
+  <text x="107" y="833" text-anchor="middle" font-size="10" fill="#9a3412">bundle path Z</text>
+
+  <line x1="170" y1="820" x2="183" y2="820" stroke="#ea580c" stroke-width="1.5" marker-end="url(#orangeArrow)"/>
+  <rect x="185" y="785" width="125" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="247" y="811" text-anchor="middle" font-size="11" font-weight="700" fill="#7c2d12">Validate path</text>
+  <text x="247" y="833" text-anchor="middle" font-size="10" fill="#9a3412">do not share result</text>
+
+  <line x1="310" y1="820" x2="323" y2="820" stroke="#ea580c" stroke-width="1.5" marker-end="url(#orangeArrow)"/>
+  <rect x="325" y="785" width="125" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="387" y="811" text-anchor="middle" font-size="11" font-weight="700" fill="#7c2d12">Same 4-slot gate</text>
+  <text x="387" y="833" text-anchor="middle" font-size="10" fill="#9a3412">context-aware acquire</text>
+
+  <line x1="450" y1="820" x2="463" y2="820" stroke="#ea580c" stroke-width="1.5" marker-end="url(#orangeArrow)"/>
+  <rect x="465" y="785" width="125" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="527" y="811" text-anchor="middle" font-size="11" font-weight="700" fill="#7c2d12">Caller runs</text>
+  <text x="527" y="833" text-anchor="middle" font-size="10" fill="#9a3412">codesign or spctl</text>
+
+  <line x1="590" y1="820" x2="603" y2="820" stroke="#ea580c" stroke-width="1.5" marker-end="url(#orangeArrow)"/>
+  <rect x="605" y="785" width="125" height="70" rx="7" fill="#ffffff" stroke="#fdba74"/>
+  <text x="667" y="811" text-anchor="middle" font-size="11" font-weight="700" fill="#7c2d12">Release slot</text>
+  <text x="667" y="833" text-anchor="middle" font-size="10" fill="#9a3412">before return</text>
+
+  <line x1="730" y1="820" x2="743" y2="820" stroke="#16a34a" stroke-width="1.5" marker-end="url(#greenArrow)"/>
+  <rect x="745" y="785" width="125" height="70" rx="7" fill="#ecfdf5" stroke="#4ade80"/>
+  <text x="807" y="811" text-anchor="middle" font-size="11" font-weight="700" fill="#14532d">Return to C</text>
+  <text x="807" y="833" text-anchor="middle" font-size="10" fill="#166534">no shared cache</text>
+
+  <rect x="75" y="925" width="770" height="116" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="460" y="953" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">Why the limits cannot cause a deadlock</text>
+  <text x="460" y="979" text-anchor="middle" font-size="12" fill="#475569">A waiter keeps its module permit, but it does not hold a command slot.</text>
+  <text x="460" y="1002" text-anchor="middle" font-size="12" fill="#475569">A slot holder runs one command and releases the slot before it returns.</text>
+  <text x="460" y="1025" text-anchor="middle" font-size="12" fill="#475569">The gate does not request another module permit, worker, actor, or service slot.</text>
+
+  <rect x="145" y="1055" width="630" height="40" rx="7" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="460" y="1072" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">When execution ends, the orchestrator closes the services and clears compact caches.</text>
+  <text x="460" y="1088" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">There is no request queue or worker to drain.</text>
+</svg>

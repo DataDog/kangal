@@ -1,0 +1,617 @@
+---
+alpha: true
+---
+# Chrome Cookies
+
+**Category**: Browser<br>
+**Evidence type**: SQLite<br>
+**Default paths**: The collector scans all four Chrome-family installations below. `[Profile]` is a profile directory such as `Default` or `Profile 1`.<br>
+
+- `~/Library/Application Support/Google/Chrome/[Profile]/Cookies` (Chrome)<br>
+- `~/Library/Application Support/Google/Chrome Canary/[Profile]/Cookies` (Chrome Canary)<br>
+- `~/Library/Application Support/Google/Chrome Beta/[Profile]/Cookies` (Chrome Beta)<br>
+- `~/Library/Application Support/Chromium/[Profile]/Cookies` (Chromium)<br>
+
+Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
+**Source code**: `internal/modules/browser/chrome/cookies.go`<br>
+**Last updated**: 2026-10-22
+
+## Description
+
+### Evidence context
+
+Chrome cookie rows contain values and host, path and partition scope.[^8] They do not prove a person visited a host or that a cookie gives access to a session.
+
+### What Kangal collects
+
+Kangal reads rows from `Cookies`, `Extension Cookies` and `Safe Browsing Cookies` in Chrome-family profiles at the default paths. It adds profile metadata but does not decrypt cookie values.[^1]
+
+## Tables used
+
+This collector reads from the following table in `Cookies`, `Extension Cookies`, and `Safe Browsing Cookies`:
+
+- `cookies`
+  - One event per stored cookie row per table
+  - All columns are dynamically collected and exported using their original names
+
+### Cookie uniqueness
+
+Chrome enforces uniqueness on the following combination of columns:[^1][^5]
+
+```
+(host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port)
+```
+
+This means two cookies with identical `name` and `host_key` can coexist if they differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
+
+## Record kinds
+
+### Cookie rows
+
+One record contains one readable cookie row and `data.chrome_profile`. The module
+does not add `record_kind`, status records, or error records.
+
+## Data formatting
+
+The collector applies special formatting to certain data types:
+
+- **Binary data** (`encrypted_value`): Exported as objects containing:
+  - `hex`: Hexadecimal representation
+  - `base64`: Base64-encoded string
+  - `length`: Size in bytes
+
+- **Timestamps** (`creation_utc`, `expires_utc`, `last_access_utc`, `last_update_utc`): Exported as objects containing:
+  - `value`: Original Chrome epoch timestamp (microseconds since 1601-01-01)
+  - `formatted`: RFC3339Nano UTC timestamp
+
+  Integer zero becomes `null`, independently of `has_expires`. Other source types
+  do not receive this timestamp conversion.
+
+- **Enum fields** (`samesite`, `priority`, `source_scheme`, `source_type`): Exported as objects containing:
+  - `value`: Original integer value
+  - `decoded`: Human-readable string (see field reference below)
+
+**Cookie rows collection conditions**
+
+One record contains one readable cookie row and `data.chrome_profile`. The module
+does not add `record_kind`, status records, or error records. Collection is best
+effort. Source discovery, file copy, database open, schema, and query failures can
+skip a source. A row scan failure skips that row. A return without an error or empty
+output does not prove full coverage or an empty cookie database. Inspect the
+logs for available diagnostics; some source checks have no log message.
+
+Profile discovery requires a `Preferences` file in a standard browser directory.
+Unreadable browser roots and linked profile directories can be skipped. Custom
+profile paths are outside this search. Database and sidecar copies are sequential,
+not an atomic snapshot. A sidecar copy can fail while the main database stays
+readable. These records alone do not show a person visited a host or that a
+cookie gives access to a session.
+
+No current live-test field inventory is available for this page. The field
+reference below uses the module source. No current live provenance record is available for these examples.
+
+## Field reference
+
+### `module`
+
+**Source:** Module registration
+
+Module name
+
+### `category`
+
+**Source:** Module registration
+
+`browser`
+
+### `collection_id`
+
+**Source:** Kangal collection context
+
+Collection identifier; can be empty without that context
+
+### `hostname`
+
+**Source:** Host lookup
+
+Collected host name
+
+### `username`
+
+**Source:** Home directory
+
+User name associated with the source path; does not identify the actor
+
+The username is extracted from the home directory path containing the Chrome Cookies file. For example, if the database is located at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/Cookies`, the username is set to `john.doe`.
+
+### `collected`
+
+**Source:** Record builder clock
+
+Record creation time in RFC3339Nano UTC
+
+### `source_path`
+
+**Source:** Source path
+
+Source path for this record. The key is missing when the path is empty.
+
+### `tool`
+
+**Source:** Record builder
+
+`kangal`
+
+### `tool_version`
+
+**Source:** Build version
+
+Kangal version, or `dev`
+
+### `data`
+
+**Source:** Module
+
+Evidence and source context
+
+Below, key fields are documented as subsections. Note that **all columns** from the `cookies` table are dynamically collected, so additional fields may appear in the output depending on the Chrome schema version.
+
+SQLite columns can have values that differ from their declared type. Other source values can stay a string,
+number, null, or binary object. Columns missing from the source schema are not included.
+Other source columns keep their source names. These rules also apply to
+unknown source columns.
+
+A NULL BLOB has null `hex` and `base64` members and length zero. The cookie
+BLOB object has no `value` member. Empty strings stay empty; a nonempty string
+of five or fewer code points receives the `*****` suffix.
+
+The query requires `creation_utc` and valid unquoted SQL column identifiers. Schema changes can cause a query to fail.
+
+### `data.cookie_db`
+
+**Source:** Derived — source file name
+
+The name of the SQLite database file the cookie was extracted from. Use this field to filter records by cookie store:
+
+| Value | Description |
+|-------|-------------|
+| `Cookies` | Main Chrome cookie store |
+| `Extension Cookies` | Cookies set by Chrome extensions |
+| `Safe Browsing Cookies` | Cookies used by Chrome's Safe Browsing service <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span> |
+
+### `data.chrome_profile`
+
+**Source:** Derived — Preferences JSON file
+
+The collector creates this object; it is not a copy of a source object.
+
+The collector does not add empty optional strings. Unreadable or invalid `Preferences` leaves
+only `directory` and `browser`. Saved account metadata does not identify the
+person who caused an event.
+
+### `data.chrome_profile.directory`
+
+**Source:** Profile directory name
+
+Source profile directory
+
+### `data.chrome_profile.browser`
+
+**Source:** Matched browser root
+
+Chrome-family browser name
+
+### `data.chrome_profile.name`
+
+**Source:** `Preferences.profile.name`; fallback `account_info[0].full_name`
+
+Nonempty profile display name; can exist without an account
+
+### `data.chrome_profile.email`
+
+**Source:** `Preferences.account_info[0].email`
+
+Nonempty saved account email
+
+### `data.chrome_profile.gaia_id`
+
+**Source:** `Preferences.account_info[0].gaia`
+
+Nonempty saved Google account ID
+
+### `data.creation_utc`
+
+**Source:** Cookies - `cookies.creation_utc`
+
+Chrome epoch timestamp (microseconds since 1601-01-01) recording when the cookie was first created. Exported as a structured timestamp object. Also mirrored to the root `event_time` field with `event_time_desc` set to "cookie creation time".
+
+Integer zero `creation_utc` becomes `null`. Missing or non-integer creation time
+also selects `1601-01-01T00:00:00Z` for `event_time`. A missing column stays absent;
+a non-integer source value is unchanged in `data.creation_utc`. This fallback
+does not show a cookie creation in 1601.
+
+### `data.host_key`
+
+**Source:** Cookies - `cookies.host_key`
+
+The domain to which the cookie is scoped. May be prefixed with a dot (e.g., `.example.com`) for cookies accessible to all subdomains. Together with `name`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, this forms the unique identity of a cookie.
+
+### `data.top_frame_site_key`
+
+**Source:** Cookies - `cookies.top_frame_site_key`
+
+The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie and will only be sent when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
+
+### `data.name`
+
+**Source:** Cookies - `cookies.name`
+
+The cookie name as set by the `Set-Cookie` response header or JavaScript's `document.cookie`. Together with `host_key`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, uniquely identifies a cookie.
+
+Cookie names may carry security-enforced prefixes defined in RFC 6265bis:[^2][^9]
+
+| Prefix | Security constraints enforced by Chrome |
+|--------|----------------------------------------|
+| `__Secure-` | Cookie must have the `Secure` attribute |
+| `__Host-` | Cookie must have `Secure`, `path=/`, and no `Domain` attribute — effectively pinned to the exact host |
+
+### `data.value`
+
+**Source:** Cookies - `cookies.value`
+
+Plaintext cookie value. Empty for cookies whose value has been encrypted by Chrome (see `encrypted_value`). **Masked in output**: only the first 5 characters are exported, followed by `*****`.
+
+### `data.encrypted_value`
+
+**Source:** Cookies - `cookies.encrypted_value`
+
+AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: `hex` and `base64` are truncated to the first 5 characters followed by `*****`; `length` reflects the full original size.
+
+> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob format is: a 3-byte ASCII version prefix (`v10` or `v11`), followed by a 12-byte random nonce, the ciphertext, and a 16-byte GCM authentication tag. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
+
+### `data.path`
+
+**Source:** Cookies - `cookies.path`
+
+The URL path scope for which the cookie is valid. Typically `/` to match all paths under the host.
+
+### `data.expires_utc`
+
+**Source:** Cookies - `cookies.expires_utc`
+
+Chrome epoch timestamp (microseconds since 1601-01-01) when the cookie expires. Exported as a structured timestamp object. Set to `null` when the original value is 0 (session cookies, see `has_expires`).
+
+### `data.is_secure`
+
+**Source:** Cookies - `cookies.is_secure`
+
+Integer boolean (1/0). Indicates the `Secure` attribute, meaning the cookie is only sent over HTTPS connections.
+
+### `data.is_httponly`
+
+**Source:** Cookies - `cookies.is_httponly`
+
+Integer boolean (1/0). Indicates the `HttpOnly` attribute, meaning the cookie is inaccessible to JavaScript via `document.cookie`. Commonly set on session and authentication cookies.
+
+### `data.last_access_utc`
+
+**Source:** Cookies - `cookies.last_access_utc`
+
+Chrome epoch timestamp (microseconds since 1601-01-01) of the last time this cookie was read and sent with a request. Exported as a structured timestamp object. Useful for establishing recency of access independently of creation or update time.
+
+### `data.has_expires`
+
+**Source:** Cookies - `cookies.has_expires`
+
+Stored integer flag (1/0) for an expiry time. The collector converts integer zero
+`expires_utc` to null independently of this flag. A nonzero integer timestamp
+stays a timestamp object even when `has_expires=0`. Keep inconsistent source
+values as evidence. Chromium can store and restore session cookies; session
+lifetime does not guarantee deletion from disk at a browser restart.[^10]
+
+### `data.is_persistent`
+
+**Source:** Cookies - `cookies.is_persistent`
+
+Stored integer persistence flag (1/0). Session cookies can stay in the database
+and can be restored. This flag alone does not show when Chrome removed a
+cookie from disk.[^10]
+
+### `data.priority`
+
+**Source:** Cookies - `cookies.priority`
+
+Integer encoding the cookie eviction priority when the cookie store is full. Exported as a structured enum object.[^2]
+
+| Value | `decoded` | Description |
+|-------|-----------|-------------|
+| 0 | `low` | Evicted first when the store is full |
+| 1 | `medium` | Default priority (`COOKIE_PRIORITY_DEFAULT`) |
+| 2 | `high` | Evicted last |
+
+### `data.samesite`
+
+**Source:** Cookies - `cookies.samesite`
+
+Integer encoding the `SameSite` attribute. Exported as a structured enum object.[^2]
+
+| Value | `decoded` | Description |
+|-------|-----------|-------------|
+| -1 | `unspecified` | No `SameSite` attribute set. Treated as `Lax` by Chrome 80+, with one exception: for the first 2 minutes after creation the cookie is also sent on unsafe top-level cross-site requests (the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`).[^2] |
+| 0 | `none` | Sent on all requests including cross-site. Requires `Secure` attribute (enforced by `NONLEGACY` access semantics).[^2] |
+| 1 | `lax` | Sent on same-site requests and safe top-level cross-site navigations (GET). Not sent on cross-site subrequests. |
+| 2 | `strict` | Only sent on same-site requests. Never sent cross-site, even on top-level navigations. |
+| 3 | *(reserved)* | Was `EXTENDED_MODE`, deprecated and removed. Should not appear in current Chrome databases.[^2] |
+
+### `data.source_scheme`
+
+**Source:** Cookies - `cookies.source_scheme`
+
+Integer encoding the scheme of the request that originally set this cookie. Exported as a structured enum object.[^2]
+
+| Value | `decoded` | Description |
+|-------|-----------|-------------|
+| 0 | `unset` | Scheme not recorded |
+| 1 | `non_secure` | Cookie was set over HTTP |
+| 2 | `secure` | Cookie was set over HTTPS |
+
+### `data.source_port`
+
+**Source:** Cookies - `cookies.source_port`
+
+Port of the request that set the cookie. `-1` means unspecified or unknown,
+including older migrated rows. It does not show the standard port.[^10]
+This column is part of the cookie identity.
+
+### `data.last_update_utc`
+
+**Source:** Cookies - `cookies.last_update_utc`
+
+Chrome epoch timestamp (microseconds since 1601-01-01) of the most recent time the cookie was written or updated (e.g., refreshed via a new `Set-Cookie` header). Exported as a structured timestamp object. Distinct from `creation_utc`, which is set once and never changed.
+
+### `data.source_type`
+
+**Source:** Cookies - `cookies.source_type`
+
+Integer encoding how the cookie was last set or updated. Exported as a structured enum object.[^1]
+
+| Value | `decoded` | Description |
+|-------|-----------|-------------|
+| 0 | `unknown` | Used for cookies set in tests, or cookies that existed before this column was added to the schema.[^2] |
+| 1 | `http` | Set via HTTP `Set-Cookie` response header. |
+| 2 | `script` | Set via JavaScript `document.cookie`. |
+| 3 | `other` | Set via browser login, iOS, WebView APIs, Extension APIs, or DevTools.[^2] |
+
+### `data.has_cross_site_ancestor`
+
+**Source:** Cookies - `cookies.has_cross_site_ancestor`
+
+Integer boolean (1/0). Indicates whether the cookie was set in a context where there was a cross-site ancestor frame in the frame tree at the time the cookie was created.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
+
+### `event_time`
+
+**Source:** Derived — `cookies.creation_utc`
+
+Cookie creation time from an integer `cookies.creation_utc`, in RFC3339Nano UTC.
+Missing, zero, or non-integer values select the 1601 conversion fallback described
+above; they do not show an event in 1601.
+
+### `event_time_desc`
+
+**Source:** Derived
+
+Label describing `event_time` (always set to "cookie creation time" for Chrome cookie records).
+
+### `data.encrypted_value.hex`
+
+**Source:** BLOB bytes
+
+Uppercase hexadecimal, masked to five Unicode code points plus `*****`; empty bytes give an empty string
+
+### `data.encrypted_value.base64`
+
+**Source:** BLOB bytes
+
+Base64 with the same masking rule
+
+### `data.encrypted_value.length`
+
+**Source:** BLOB byte count
+
+Full length; zero for NULL and empty bytes
+
+### `data.creation_utc.value`
+
+**Source:** Corresponding timestamp column
+
+Original nonzero microseconds since 1601
+
+### `data.expires_utc.value`
+
+**Source:** Corresponding timestamp column
+
+Original nonzero microseconds since 1601
+
+### `data.last_access_utc.value`
+
+**Source:** Corresponding timestamp column
+
+Original nonzero microseconds since 1601
+
+### `data.last_update_utc.value`
+
+**Source:** Corresponding timestamp column
+
+Original nonzero microseconds since 1601
+
+### `data.creation_utc.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC; `<timestamp>` is one of the four timestamp columns above
+
+### `data.expires_utc.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC; `<timestamp>` is one of the four timestamp columns above
+
+### `data.last_access_utc.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC; `<timestamp>` is one of the four timestamp columns above
+
+### `data.last_update_utc.formatted`
+
+**Source:** Timestamp conversion
+
+RFC3339Nano UTC; `<timestamp>` is one of the four timestamp columns above
+
+### `data.samesite.value`
+
+**Source:** Corresponding enum column
+
+Original code; `<enum>` is `priority`, `samesite`, `source_scheme`, or `source_type`
+
+### `data.priority.value`
+
+**Source:** Corresponding enum column
+
+Original code; `<enum>` is `priority`, `samesite`, `source_scheme`, or `source_type`
+
+### `data.source_scheme.value`
+
+**Source:** Corresponding enum column
+
+Original code; `<enum>` is `priority`, `samesite`, `source_scheme`, or `source_type`
+
+### `data.source_type.value`
+
+**Source:** Corresponding enum column
+
+Original code; `<enum>` is `priority`, `samesite`, `source_scheme`, or `source_type`
+
+### `data.samesite.decoded`
+
+**Source:** Module lookup
+
+Known label or `unknown(N)`
+
+### `data.priority.decoded`
+
+**Source:** Module lookup
+
+Known label or `unknown(N)`
+
+### `data.source_scheme.decoded`
+
+**Source:** Module lookup
+
+Known label or `unknown(N)`
+
+### `data.source_type.decoded`
+
+**Source:** Module lookup
+
+Known label or `unknown(N)`
+
+## Example output
+
+This is an illustrative example with anonymised account and collection values.
+Live provenance is unverified. They do not
+describe a real user or device. Public extension and protocol identifiers are kept
+where they explain the format. The cookie bytes are synthetic sample bytes,
+not actual encrypted cookie data.
+
+```json
+{
+  "module": "chrome_cookies",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T15:05:58.218209Z",
+  "event_time_desc": "cookie creation time",
+  "source_path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "cookie_db": "Cookies",
+    "chrome_profile": {
+      "browser": "Chrome",
+      "directory": "Profile 2",
+      "email": "john.doe@example.org",
+      "gaia_id": "100000000000000000001",
+      "name": "Example"
+    },
+    "creation_utc": {
+      "value": 13417110358218209,
+      "formatted": "2026-03-04T15:05:58.218209Z"
+    },
+    "encrypted_value": {
+      "base64": "c3lud*****",
+      "hex": "73796*****",
+      "length": 22
+    },
+    "expires_utc": {
+      "value": 13448646357218209,
+      "formatted": "2027-03-04T15:05:57.218209Z"
+    },
+    "has_cross_site_ancestor": 1,
+    "has_expires": 1,
+    "host_key": ".example.org",
+    "is_httponly": 1,
+    "is_persistent": 1,
+    "is_secure": 1,
+    "last_access_utc": {
+      "value": 13417110358218209,
+      "formatted": "2026-03-04T15:05:58.218209Z"
+    },
+    "last_update_utc": {
+      "value": 13417110358218248,
+      "formatted": "2026-03-04T15:05:58.218248Z"
+    },
+    "name": "example_cookie",
+    "path": "/",
+    "priority": {
+      "value": 1,
+      "decoded": "medium"
+    },
+    "samesite": {
+      "value": 1,
+      "decoded": "lax"
+    },
+    "source_port": 443,
+    "source_scheme": {
+      "value": 2,
+      "decoded": "secure"
+    },
+    "source_type": {
+      "value": 1,
+      "decoded": "http"
+    },
+    "top_frame_site_key": "",
+    "value": ""
+  }
+}
+```
+
+## References
+
+[^1]: [Chromium source — net/extras/sqlite/sqlite_persistent_cookie_store.cc](https://chromium.googlesource.com/chromium/src/net/+/master/extras/sqlite/sqlite_persistent_cookie_store.cc)
+[^2]: [Chromium source — net/cookies/cookie_constants.h](https://chromium.googlesource.com/chromium/src/+/main/net/cookies/cookie_constants.h)
+
+- [SQLite PRAGMA journal_mode](https://www.sqlite.org/pragma.html#pragma_journal_mode) — [Go sqlite3 with journal_mode WAL gives "database is locked" error](https://stackoverflow.com/questions/57118674/go-sqlite3-with-journal-mode-wal-gives-database-is-locked-error)
+- [Forensics Wiki — Google Chrome: Extension Cookies](https://forensics.wiki/google_chrome/#extension-cookies)
+
+[^5]: [Chromium source — net/cookies/cookie_monster.cc](https://github.com/adobe/chromium/blob/master/net/cookies/cookie_monster.cc)
+
+- [Google Chrome Help — Safe Browsing](https://support.google.com/chrome/answer/9890866?hl=en&co=GENIE.Platform%3DAndroid#zippy=%2Cenhanced-protection)
+
+[^7]: [Privacy CG — CHIPS (Cookies Having Independent Partitioned State)](https://github.com/privacycg/CHIPS)
+[^8]: [RFC 6265 — HTTP State Management Mechanism](https://www.rfc-editor.org/rfc/rfc6265.html)
+[^9]: [RFC 6265bis — Cookies: HTTP State Management Mechanism (draft)](https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22)
+
+[^10]: [Chromium cookie store](https://chromium.googlesource.com/chromium/src/+/main/net/extras/sqlite/sqlite_persistent_cookie_store.cc) — session-cookie storage and restoration; version-13 source-port migration.

@@ -1,0 +1,53 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"fmt"
+	"io"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+// partialFileReadError keeps bytes from a read that did not finish.
+type partialFileReadError struct {
+	cause          error
+	raw            []byte
+	originalLength int64
+}
+
+func (e *partialFileReadError) Error() string         { return e.cause.Error() }
+func (e *partialFileReadError) Unwrap() error         { return e.cause }
+func (e *partialFileReadError) retainedBytes() []byte { return e.raw }
+
+// readRegularFile follows symlinks for the plist and ZDOTDIR readers.
+// It makes sure that the opened target is a regular file before reading bytes.
+// A read error keeps partial bytes separate from the full-file return value.
+func readRegularFile(path string, maxBytes int) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: target is not a regular file", path)
+	}
+	// Read one more byte to find a file that grows after Stat.
+	content, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
+	if err != nil {
+		return nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content[:min(len(content), maxBytes)], originalLength: info.Size()}
+	}
+	if len(content) > maxBytes {
+		return nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w (%d bytes)", path, errFileTooLarge, maxBytes), raw: content[:maxBytes], originalLength: info.Size()}
+	}
+	return content, nil
+}

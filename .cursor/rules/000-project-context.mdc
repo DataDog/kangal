@@ -1,0 +1,7 @@
+---
+description: kangal project context — available AI agents, commands, and skills
+globs:
+alwaysApply: true
+---
+
+See [`ai-runbooks/README.md`](../../ai-runbooks/README.md) — the canonical source of truth for all AI agents, commands, and skills in this repository. Agents, commands, and skills are symlinked into `.cursor/` and `.claude/` from `ai-runbooks/`.

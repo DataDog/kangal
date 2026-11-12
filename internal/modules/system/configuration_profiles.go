@@ -1,0 +1,587 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"howett.net/plist"
+
+	"kangal/internal/collection"
+	"kangal/internal/registry"
+	"kangal/internal/types"
+)
+
+const (
+	configProfilesModuleName = "configuration_profiles"
+	configProfilesCategory   = "system"
+	configProfilesTimeout    = 10 * time.Second
+	configProfilesSource     = "profiles show -all -output stdout-xml"
+
+	recordKindConfigProfile            = "configuration_profile"
+	recordKindConfigProfilesStatus     = "collection_status"
+	recordKindConfigProfilesError      = "collection_error"
+	recordKindMalformedScope           = "malformed_scope"
+	recordKindMalformedProfileEntry    = "malformed_profile_entry"
+	maxConfigProfileRecordEncodedBytes = 920 << 10 // 920 KiB, mirrors git_hooks maxHookRecordEncodedBytes.
+)
+
+var configProfilesReportedCountRE = regexp.MustCompile(`There (?:are|is) ([0-9]+) configuration profiles? installed`)
+
+// notableProfilePayloadTypes is the set of payload type identifiers that are
+// particularly relevant to persistence, MDM control, and privilege escalation
+// investigations.
+var notableProfilePayloadTypes = map[string]struct{}{
+	"com.apple.mdm":                              {},
+	"com.apple.security.scep":                    {},
+	"com.apple.loginitems":                       {},
+	"com.apple.TCC.configuration-profile-policy": {}, // grants/restricts privacy permissions (camera, mic, FDA, etc.)
+	"com.apple.system-extension-policy":          {},
+	"com.apple.webcontent-filter":                {}, // content filtering proxy — can intercept HTTPS
+	"com.apple.proxy.managed":                    {},
+}
+
+// standardPayloadKeys maps the documented payload-envelope keys to kangal's
+// snake_case schema. Only these top-level payload keys are normalized in
+// payload_items; the payload-type-specific configuration nested under
+// payload_content keeps its verbatim Apple keys (e.g. AllowedSystemExtensions),
+// which analysts cross-reference against Apple's payload reference.
+var standardPayloadKeys = map[string]string{
+	"PayloadType":         "payload_type",
+	"PayloadVersion":      "payload_version",
+	"PayloadIdentifier":   "payload_identifier",
+	"PayloadUUID":         "payload_uuid",
+	"PayloadDisplayName":  "payload_display_name",
+	"PayloadDescription":  "payload_description",
+	"PayloadOrganization": "payload_organization",
+	"PayloadContent":      "payload_content",
+	"PayloadEnabled":      "payload_enabled",
+}
+
+// profilesRunner is the function used to invoke the profiles CLI. It is a
+// package-level var so unit tests can substitute a fake implementation without
+// spawning a real subprocess.
+var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/profiles", "show", "-all", "-output", "stdout-xml")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		stderrText := strings.TrimSpace(stderr.String())
+		if stderrText != "" {
+			return out, fmt.Errorf("configuration_profiles: %w; stderr: %s", err, stderrText)
+		}
+		return out, fmt.Errorf("configuration_profiles: %w", err)
+	}
+	return out, nil
+}
+
+type configProfilesModule struct{}
+
+func (m configProfilesModule) Name() string { return configProfilesModuleName }
+func (m configProfilesModule) Description() string {
+	return "Inventory all installed macOS configuration profiles (device-level and per-user) including identifiers, payloads, organisation, and installation date."
+}
+func (m configProfilesModule) Category() string { return configProfilesCategory }
+
+func (m configProfilesModule) Plan() collection.ModulePlan { return collection.ModulePlan{} }
+
+var _ registry.Module = configProfilesModule{}
+
+func init() { registry.Register(configProfilesModule{}) }
+
+type configProfilesStats struct {
+	profilesEmitted       int
+	scopesSkipped         int
+	entriesSkipped        int
+	payloadEntriesSkipped int
+	payloadItemsOmitted   int
+	commandError          string
+	decodeError           string
+	contextError          string
+	profilesReported      *int
+}
+
+func (m configProfilesModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+	collectedAt := time.Now().UTC()
+	stats := &configProfilesStats{}
+
+	log.Debug().Msg("configuration_profiles: starting collection")
+
+	out, err := profilesRunner(ctx, configProfilesTimeout)
+	if err != nil {
+		stats.commandError = err.Error()
+		log.Debug().Msg("configuration_profiles: profiles command failed")
+		rec := m.errorRecord(err.Error(), collectedAt)
+		if err := fn(rec); err != nil {
+			return err
+		}
+		return m.emitStatus(fn, collectedAt, stats)
+	}
+
+	log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command succeeded")
+	stats.profilesReported = reportedConfigProfilesCount(out)
+
+	// The profiles CLI emits a plist whose top-level value is a dict. Device
+	// profiles are under the "_computerlevel" key; per-user profiles are under
+	// their respective username keys.
+	var root map[string]any
+	if err := plist.NewDecoder(bytes.NewReader(out)).Decode(&root); err != nil {
+		stats.decodeError = err.Error()
+		log.Debug().Int("raw_bytes", len(out)).Msg("configuration_profiles: failed to decode profiles plist output")
+		rec := m.errorRecord(err.Error(), collectedAt)
+		rec.Data["raw_output_bytes"] = len(out)
+		// Include a prefix of the raw output so analysts can see whether profiles
+		// emitted a plain-text error message (e.g. "you must be root") rather than plist.
+		rec.Data["raw_output_preview"] = rawOutputPreview(out)
+		if err := fn(rec); err != nil {
+			return err
+		}
+		return m.emitStatus(fn, collectedAt, stats)
+	}
+
+	hostname := cachedHostname()
+
+	// Iterate all scopes. "_computerlevel" holds device profiles; all other
+	// keys are usernames and hold that user's profiles.
+	for scope, rawProfiles := range root {
+		if ctx.Err() != nil {
+			stats.contextError = ctx.Err().Error()
+			return m.emitStatusThenReturn(fn, collectedAt, stats, ctx.Err())
+		}
+
+		profiles, err := anySlice(rawProfiles)
+		if err != nil {
+			stats.scopesSkipped++
+			log.Debug().Err(err).Msg("configuration_profiles: scope value is not an array; skipping")
+			if err := fn(m.malformedScopeRecord(scope, rawProfiles, err, collectedAt)); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(profiles) == 0 {
+			log.Debug().Msg("configuration_profiles: scope array is empty")
+			continue
+		}
+
+		// recordScope is "device" for _computerlevel, or the username otherwise.
+		// username on the record is empty for device profiles, or the username for user profiles.
+		recordScope := scope
+		username := scope
+		if scope == "_computerlevel" {
+			recordScope = "device"
+			username = ""
+		}
+
+		log.Debug().Int("profile_count", len(profiles)).Msg("configuration_profiles: processing scope")
+
+		for i, raw := range profiles {
+			if ctx.Err() != nil {
+				stats.contextError = ctx.Err().Error()
+				return m.emitStatusThenReturn(fn, collectedAt, stats, ctx.Err())
+			}
+
+			profile, ok := raw.(map[string]any)
+			if !ok {
+				stats.entriesSkipped++
+				log.Debug().Msg("configuration_profiles: profile entry is not a dict; skipping")
+				if err := fn(m.malformedProfileEntryRecord(recordScope, username, i, raw, collectedAt)); err != nil {
+					return err
+				}
+				continue
+			}
+
+			rec := m.buildRecord(profile, recordScope, hostname, username, collectedAt, stats)
+
+			if err := fn(rec); err != nil {
+				return err
+			}
+			stats.profilesEmitted++
+		}
+	}
+
+	log.Debug().Int("emitted", stats.profilesEmitted).Msg("configuration_profiles: collection complete")
+	return m.emitStatus(fn, collectedAt, stats)
+}
+
+// buildRecord converts a single profile dict from the profiles plist into a
+// types.Record.
+func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostname, username string, collectedAt time.Time, stats *configProfilesStats) types.Record {
+	identifier, _ := profile["ProfileIdentifier"].(string)
+	uuid, _ := profile["ProfileUUID"].(string)
+	displayName, _ := profile["ProfileDisplayName"].(string)
+	description, _ := profile["ProfileDescription"].(string)
+	organization, _ := profile["ProfileOrganization"].(string)
+	profileType, _ := profile["ProfileType"].(string)
+	profileVersion := profileVersionValue(profile)
+	verificationState, _ := profile["ProfileVerificationState"].(string)
+
+	// ProfileRemovalDisallowed=true means MDM-locked (not removable). When the
+	// key is absent the profile is user-removable by default. The profiles CLI
+	// encodes this as a string ("true"/"false"), not a plist boolean.
+	isRemovable := true
+	if v, ok := profile["ProfileRemovalDisallowed"]; ok {
+		switch t := v.(type) {
+		case bool:
+			isRemovable = !t
+		case string:
+			isRemovable = t != "true"
+		}
+	}
+
+	// Install date — used as event_time.
+	var installDate time.Time
+	if v, ok := profile["ProfileInstallDate"]; ok {
+		switch t := v.(type) {
+		case time.Time:
+			installDate = t.UTC()
+		case string:
+			// profiles show emits dates as "2006-01-02 15:04:05 -0700" — not RFC3339.
+			// The -0700 reference handles any UTC offset the CLI may emit.
+			// Try that format first, fall back to RFC3339 for any future format changes.
+			const profilesDateFormat = "2006-01-02 15:04:05 -0700"
+			if parsed, err := time.Parse(profilesDateFormat, t); err == nil {
+				installDate = parsed.UTC()
+			} else if parsed, err := time.Parse(time.RFC3339, t); err == nil {
+				installDate = parsed.UTC()
+			} else {
+				log.Debug().Msg("configuration_profiles: unparseable ProfileInstallDate string; event_time will use collection time")
+			}
+		default:
+			log.Debug().Msg("configuration_profiles: unexpected type for ProfileInstallDate; event_time will use collection time")
+		}
+	}
+
+	payloadTypes, payloadItems := extractPayloadItems(profile, stats)
+	notable := filterNotablePayloadTypes(payloadTypes)
+
+	// Capture any profile-level keys not explicitly extracted above so that
+	// future macOS additions and MDM vendor extensions are never silently dropped.
+	knownKeys := map[string]struct{}{
+		"ProfileIdentifier": {}, "ProfileUUID": {}, "ProfileDisplayName": {},
+		"ProfileDescription": {}, "ProfileOrganization": {}, "ProfileType": {},
+		"ProfileVersion": {}, "ProfileVerificationState": {}, "ProfileInstallDate": {},
+		"ProfileRemovalDisallowed": {}, "ProfileItems": {},
+	}
+	extra := map[string]any{}
+	for k, v := range profile {
+		if _, known := knownKeys[k]; !known {
+			extra[k] = v
+		}
+	}
+
+	eventTime := installDate
+	eventTimeDesc := "profile_install_date"
+	installDateKnown := !installDate.IsZero()
+	if !installDateKnown {
+		eventTime = collectedAt
+		eventTimeDesc = "collection_time (install date unknown)"
+	}
+
+	data := map[string]any{
+		"record_kind":           "configuration_profile",
+		"profile_identifier":    identifier,
+		"profile_uuid":          uuid,
+		"profile_display_name":  displayName,
+		"profile_description":   description,
+		"profile_organization":  organization,
+		"profile_type":          profileType,
+		"profile_version":       profileVersion,
+		"payload_types":         payloadTypes,
+		"payload_items":         payloadItems,
+		"notable_payload_types": notable,
+		"is_removable":          isRemovable,
+		"install_date_known":    installDateKnown,
+		"signed":                verificationState,
+		"scope":                 scope,
+	}
+	if len(extra) > 0 {
+		data["profile_extra_fields"] = extra
+	}
+
+	rec := newRecord(
+		configProfilesModuleName,
+		configProfilesCategory,
+		"kangal",
+		collectedAt,
+		eventTime,
+		eventTimeDesc,
+		configProfilesSource,
+		hostname,
+		username,
+		data,
+	)
+	if encoded, err := rec.JSONLine(); err != nil {
+		log.Debug().Msg("configuration_profiles: could not size-check profile record")
+	} else if len(encoded) > maxConfigProfileRecordEncodedBytes {
+		delete(data, "payload_items")
+		data["payload_items_omitted"] = true
+		data["payload_items_bytes"] = len(encoded)
+		stats.payloadItemsOmitted++
+		rec.Data = data
+	}
+	return rec
+}
+
+// extractPayloadItems walks the ProfileItems array of a profile dict and
+// returns the deduplicated PayloadType strings plus each full payload dict. The
+// profiles CLI uses ProfileItems (not PayloadContent) as the top-level array
+// key in its XML plist output.
+func extractPayloadItems(profile map[string]any, stats *configProfilesStats) ([]string, []any) {
+	raw, ok := profile["ProfileItems"]
+	if !ok {
+		return nil, nil
+	}
+	payloads, err := anySlice(raw)
+	if err != nil {
+		if stats != nil {
+			stats.payloadEntriesSkipped++
+		}
+
+		log.Debug().Err(err).Msg("configuration_profiles: ProfileItems is not an array; payload_types will be empty")
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(payloads))
+	var result []string
+	payloadItems := make([]any, 0, len(payloads))
+	for _, p := range payloads {
+		entry, ok := p.(map[string]any)
+		if !ok {
+			if stats != nil {
+				stats.payloadEntriesSkipped++
+			}
+
+			log.Debug().Msg("configuration_profiles: payload entry is not a dict; skipping")
+			continue
+		}
+		payloadItems = append(payloadItems, normalizePayloadEntry(entry))
+		pt, _ := entry["PayloadType"].(string)
+		if pt == "" {
+			if stats != nil {
+				stats.payloadEntriesSkipped++
+			}
+
+			log.Debug().Msg("configuration_profiles: payload entry has no PayloadType; skipping")
+			continue
+		}
+		if _, dup := seen[pt]; !dup {
+			seen[pt] = struct{}{}
+			result = append(result, pt)
+		}
+	}
+	return result, payloadItems
+}
+
+func encodePayloadValue(v any) any {
+	switch t := v.(type) {
+	case []byte:
+		return base64.StdEncoding.EncodeToString(t)
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, v := range t {
+			out[k] = encodePayloadValue(v)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, v := range t {
+			out[i] = encodePayloadValue(v)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(t))
+		for i, v := range t {
+			out[i] = encodePayloadValue(v)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// normalizePayloadEntry renames the standard payload-envelope keys of one payload
+// dict to kangal's snake_case schema (via standardPayloadKeys) while leaving every
+// other key — including all keys nested under payload_content — verbatim. Values
+// pass through encodePayloadValue so nested []byte stays base64-encoded.
+func normalizePayloadEntry(entry map[string]any) map[string]any {
+	out := make(map[string]any, len(entry))
+	for k, v := range entry {
+		key := k
+		if mapped, ok := standardPayloadKeys[k]; ok {
+			key = mapped
+		}
+		out[key] = encodePayloadValue(v)
+	}
+	return out
+}
+
+func profileVersionValue(profile map[string]any) any {
+	v, ok := profile["ProfileVersion"]
+	if !ok || v == nil {
+		return uint64(0)
+	}
+	switch t := v.(type) {
+	case uint64, int64, int, string:
+		return t
+	default:
+		log.Debug().Msg("configuration_profiles: unexpected type for ProfileVersion; preserving raw value")
+		return v
+	}
+}
+
+// filterNotablePayloadTypes returns the subset of payloadTypes that appear in
+// notableProfilePayloadTypes.
+func filterNotablePayloadTypes(payloadTypes []string) []string {
+	var out []string
+	for _, pt := range payloadTypes {
+		if _, notable := notableProfilePayloadTypes[pt]; notable {
+			out = append(out, pt)
+		}
+	}
+	return out
+}
+
+// errorRecord returns a synthetic record capturing a collection-level failure
+// so that the absence of profile data is always surfaced to the analyst.
+func (m configProfilesModule) errorRecord(errMsg string, collectedAt time.Time) types.Record {
+	return newRecord(
+		configProfilesModuleName,
+		configProfilesCategory,
+		"kangal",
+		collectedAt,
+		collectedAt,
+		"configuration_profiles collection status at collection time",
+		configProfilesSource,
+		cachedHostname(),
+		"",
+		map[string]any{
+			"record_kind": recordKindConfigProfilesError,
+			"error":       errMsg,
+		},
+	)
+}
+
+func (m configProfilesModule) malformedScopeRecord(scope string, raw any, parseErr error, collectedAt time.Time) types.Record {
+	return newRecord(
+		configProfilesModuleName,
+		configProfilesCategory,
+		"kangal",
+		collectedAt,
+		collectedAt,
+		"configuration_profiles malformed scope at collection time",
+		configProfilesSource,
+		cachedHostname(),
+		"",
+		map[string]any{
+			"record_kind": recordKindMalformedScope,
+			"scope":       scope,
+			"parse_error": parseErr.Error(),
+			"got_type":    fmt.Sprintf("%T", raw),
+		},
+	)
+}
+
+func (m configProfilesModule) malformedProfileEntryRecord(scope, username string, index int, raw any, collectedAt time.Time) types.Record {
+	return newRecord(
+		configProfilesModuleName,
+		configProfilesCategory,
+		"kangal",
+		collectedAt,
+		collectedAt,
+		"configuration_profiles malformed profile entry at collection time",
+		configProfilesSource,
+		cachedHostname(),
+		username,
+		map[string]any{
+			"record_kind": recordKindMalformedProfileEntry,
+			"scope":       scope,
+			"index":       index,
+			"parse_error": "profile entry is not a dict",
+			"got_type":    fmt.Sprintf("%T", raw),
+		},
+	)
+}
+
+func (m configProfilesModule) emitStatusThenReturn(fn func(types.Record) error, collectedAt time.Time, stats *configProfilesStats, retErr error) error {
+	if err := m.emitStatus(fn, collectedAt, stats); err != nil {
+		return errors.Join(retErr, fmt.Errorf("emitting collection status record: %w", err))
+	}
+	return retErr
+}
+
+func (m configProfilesModule) emitStatus(fn func(types.Record) error, collectedAt time.Time, stats *configProfilesStats) error {
+	data := map[string]any{
+		"record_kind":             recordKindConfigProfilesStatus,
+		"invocation":              configProfilesSource,
+		"profiles_emitted":        stats.profilesEmitted,
+		"scopes_skipped":          stats.scopesSkipped,
+		"entries_skipped":         stats.entriesSkipped,
+		"payload_entries_skipped": stats.payloadEntriesSkipped,
+		"payload_items_omitted":   stats.payloadItemsOmitted,
+	}
+	if stats.commandError != "" {
+		data["command_error"] = stats.commandError
+	}
+	if stats.decodeError != "" {
+		data["decode_error"] = stats.decodeError
+	}
+	if stats.contextError != "" {
+		data["context_error"] = stats.contextError
+	}
+	if stats.profilesReported != nil {
+		data["profiles_reported"] = *stats.profilesReported
+		seen := stats.profilesEmitted + stats.entriesSkipped
+		if *stats.profilesReported != seen {
+			data["count_mismatch"] = fmt.Sprintf("parsed %d profiles but profiles reported %d", seen, *stats.profilesReported)
+			log.Debug().Int("parsed_profiles", seen).Msg("configuration_profiles: parsed profile count differs from profiles reported count")
+		}
+	}
+	return fn(newRecord(
+		configProfilesModuleName,
+		configProfilesCategory,
+		"kangal",
+		collectedAt,
+		collectedAt,
+		"configuration_profiles collection status at collection time",
+		configProfilesSource,
+		cachedHostname(),
+		"",
+		data,
+	))
+}
+
+func reportedConfigProfilesCount(out []byte) *int {
+	matches := configProfilesReportedCountRE.FindSubmatch(out)
+	if len(matches) != 2 {
+		return nil
+	}
+	n, err := strconv.Atoi(string(matches[1]))
+	if err != nil {
+		return nil
+	}
+	return &n
+}
+
+func rawOutputPreview(out []byte) string {
+	const maxPreview = 512
+	preview := out
+	if len(preview) > maxPreview {
+		preview = preview[:maxPreview]
+	}
+	return strings.ToValidUTF8(string(preview), "\uFFFD")
+}

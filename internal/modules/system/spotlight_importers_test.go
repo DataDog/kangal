@@ -1,0 +1,480 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"howett.net/plist"
+	"kangal/internal/collection"
+	"kangal/internal/types"
+)
+
+func writeDocumentPluginFixture(t *testing.T, root, name string, format int, values map[string]any) string {
+	t.Helper()
+	bundle := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Join(bundle, "Contents", "MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := plist.Marshal(values, format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "Contents", "Info.plist"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundle, "Contents", "MacOS", "Handler"), []byte("fixture executable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+func documentPluginFixtureValues() map[string]any {
+	return map[string]any{"CFBundleIdentifier": "com.apple.claimed.but.untrusted", "CFBundleVersion": "1", "CFBundleExecutable": "Handler", "CFBundleDocumentTypes": []any{map[string]any{"CFBundleTypeRole": "MDImporter", "LSItemContentTypes": []any{"public.example", "public.data"}, "UnknownTypeField": map[string]any{"zero": uint64(0)}}}, "UnknownRootField": map[string]any{"bytes": []byte{0, 1, 2}, "empty": "", "boolean": false}}
+}
+func documentPluginBundles(records []types.Record) []types.Record {
+	var out []types.Record
+	for _, rec := range records {
+		if rec.Data["record_kind"] == "bundle" {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestSpotlightInventoryPreservesCompletePlist(t *testing.T) {
+	for _, format := range []int{plist.XMLFormat, plist.BinaryFormat} {
+		t.Run(plist.FormatNames[format], func(t *testing.T) {
+			root := documentPluginTestRoot(t)
+			values := documentPluginFixtureValues()
+			writeDocumentPluginFixture(t, root, "Example.MDIMPORTER", format, values)
+			m := newSpotlightImportersModule()
+			m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+			handles := newDocumentPluginTestHandles()
+			handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "non_apple", SignatureValid: boolPointerForTest(true), AppleAnchor: boolPointerForTest(false)}
+			handles.Notarization.BundleResult = collection.NotarizationResult{AssessmentStatus: "not_notarized"}
+			records, err := collectSystemTestModule(t.Context(), m, handles)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bundles := documentPluginBundles(records)
+			if len(bundles) != 1 {
+				t.Fatalf("bundle records %d", len(bundles))
+			}
+			data := bundles[0].Data
+			raw := data["info_plist"].(map[string]any)
+			if !reflect.DeepEqual(raw, values) {
+				t.Fatalf("plist fields changed: %#v", raw)
+			}
+			if _, duplicated := data["document_types"]; duplicated {
+				t.Fatal("document types duplicated outside the complete plist")
+			}
+			if data["partial"] != false || data["enrichment_integrity_valid"] != true || data["system_location_anomaly"] != true {
+				t.Fatalf("unexpected evidence: %#v", data)
+			}
+			if !reflect.DeepEqual(data["supported_utis"], []string{"public.example", "public.data"}) {
+				t.Fatalf("UTIs %#v", data["supported_utis"])
+			}
+			if data["info_plist_sha1"] == nil || data["executable_sha1"] == nil {
+				t.Fatal("missing hashes")
+			}
+			if len(handles.CodeSign.AppleCalls) != 1 || len(handles.Notarization.BundleCalls) != 1 {
+				t.Fatal("missing assessments")
+			}
+			status := records[len(records)-1].Data
+			if status["record_kind"] != "collection_status" || status["bundle_records"] != 1 || status["partial_records"] != 0 {
+				t.Fatalf("status %#v", status)
+			}
+		})
+	}
+}
+func boolPointerForTest(v bool) *bool { return &v }
+
+func TestSpotlightAnomalyDoesNotInferUnknownOrigin(t *testing.T) {
+	for _, status := range []string{"apple", "non_apple", "unsigned", "invalid", "unknown"} {
+		t.Run(status, func(t *testing.T) {
+			root := documentPluginTestRoot(t)
+			writeDocumentPluginFixture(t, root, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+			m := newSpotlightImportersModule()
+			m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+			h := newDocumentPluginTestHandles()
+			h.CodeSign.AppleResult = collection.AppleSignatureResult{Status: status}
+			records, err := collectSystemTestModule(t.Context(), m, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := documentPluginBundles(records)[0].Data["system_location_anomaly"]
+			var want any
+			if status == "apple" {
+				want = false
+			}
+			if status == "non_apple" {
+				want = true
+			}
+			if got != want {
+				t.Fatalf("anomaly=%v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSpotlightPartialCandidates(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	target := writeDocumentPluginFixture(t, root, "Good.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	if err := os.Symlink(target, filepath.Join(root, "Linked.mdimporter")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "Regular.mdimporter"), []byte("not a bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := writeDocumentPluginFixture(t, root, "Corrupt.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	if err := os.WriteFile(filepath.Join(corrupt, "Contents", "Info.plist"), []byte("<plist><dict><key>broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bad := documentPluginFixtureValues()
+	bad["CFBundleExecutable"] = "../../outside"
+	writeDocumentPluginFixture(t, root, "BadExecutable.mdimporter", plist.XMLFormat, bad)
+	badTypes := documentPluginFixtureValues()
+	badTypes["CFBundleDocumentTypes"] = []any{false, map[string]any{"LSItemContentTypes": []any{uint64(17), "public.valid"}}}
+	writeDocumentPluginFixture(t, root, "BadTypes.mdimporter", plist.XMLFormat, badTypes)
+	if err := os.Mkdir(filepath.Join(root, "Ignore.app"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "local"}}
+	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles := documentPluginBundles(records)
+	if len(bundles) != 6 {
+		t.Fatalf("bundle count=%d", len(bundles))
+	}
+	for _, rec := range bundles {
+		name := filepath.Base(rec.SourcePath)
+		if name != "Good.mdimporter" && rec.Data["partial"] != true {
+			t.Fatalf("missing partial: %s", name)
+		}
+		if name == "Linked.mdimporter" || name == "Regular.mdimporter" {
+			if rec.Data["info_plist"] != nil || rec.Data["apple_signature"] != nil {
+				t.Fatalf("unsafe entry inspected: %s", name)
+			}
+		}
+		if name == "BadExecutable.mdimporter" && rec.Data["executable_file"] != nil {
+			t.Fatal("escaped executable observed")
+		}
+		if name == "Corrupt.mdimporter" && rec.Data["info_plist_raw"] == nil {
+			t.Fatal("corrupt bytes dropped")
+		}
+	}
+	status := records[len(records)-1].Data
+	if status["partial_records"] != 5 || status["candidate_entries"] != 6 || status["source_entries"] != 7 {
+		t.Fatalf("status %#v", status)
+	}
+}
+
+func TestSpotlightStreamBoundaries(t *testing.T) {
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: filepath.Join(documentPluginTestRoot(t), "absent"), scope: "local"}}
+	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 || records[0].Data["status"] != "missing" || records[1].Data["missing_roots"] != 1 {
+		t.Fatalf("missing source records %#v", records)
+	}
+	sentinel := errors.New("callback stopped")
+	calls := 0
+	err = m.Stream(t.Context(), newSystemTestRun(m, nil), func(types.Record) error { calls++; return sentinel })
+	if !errors.Is(err, sentinel) || calls != 1 {
+		t.Fatalf("callback error=%v calls=%d", err, calls)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	records, err = collectSystemTestModule(ctx, m, newDocumentPluginTestHandles())
+	if !errors.Is(err, context.Canceled) || len(records) != 1 || records[0].Data["record_kind"] != "collection_status" {
+		t.Fatalf("cancel result=%v count=%d", err, len(records))
+	}
+	records = nil
+	err = m.Stream(t.Context(), nil, func(rec types.Record) error { records = append(records, rec); return nil })
+	if err == nil || len(records) != 1 || records[0].Data["status"] != "partial" {
+		t.Fatal("missing resource did not emit partial status")
+	}
+}
+
+func TestSpotlightPlanAndRegistration(t *testing.T) {
+	m := newSpotlightImportersModule()
+	want := collection.ModulePlan{Lazy: []collection.LazyService{collection.LazyServiceSHA1, collection.LazyServiceCodeSign, collection.LazyServiceNotarization}}
+	if !reflect.DeepEqual(m.Plan(), want) {
+		t.Fatalf("plan %#v", m.Plan())
+	}
+}
+
+func documentPluginTestRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+type documentPluginTestSHA struct{ systemTestSHA1Handle }
+
+func (h *documentPluginTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
+	file, err := openPluginPath(ctx, path, false)
+	if err != nil {
+		return collection.FileReference{}, err
+	}
+	defer file.Close()
+	identity, err := pluginDescriptorIdentity(file)
+	if err != nil {
+		return collection.FileReference{}, err
+	}
+	h.ObserveCalls = append(h.ObserveCalls, path)
+	return collection.FileReference{Path: path, OriginalPath: path, Identity: identity}, nil
+}
+func newDocumentPluginTestHandles() *systemTestEnrichmentHandles {
+	handles := newSystemTestEnrichmentHandles()
+	handles.SHA1 = &documentPluginTestSHA{}
+	return handles
+}
+
+func TestSpotlightRootFailurePreservesSymlinkObservation(t *testing.T) {
+	for _, ancestor := range []bool{false, true} {
+		t.Run(fmt.Sprint(ancestor), func(t *testing.T) {
+			parent := documentPluginTestRoot(t)
+			target := documentPluginTestRoot(t)
+			root := filepath.Join(parent, "root")
+			if err := os.Symlink(target, root); err != nil {
+				t.Fatal(err)
+			}
+			if ancestor {
+				root = filepath.Join(root, "Spotlight")
+			}
+			m := newSpotlightImportersModule()
+			m.fixtureRoots = []documentPluginRoot{{path: root, scope: "user"}}
+			records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+			if err != nil {
+				t.Fatal(err)
+			}
+			observation := records[0].Data["source_entry"].(map[string]any)
+			if ancestor {
+				refused, ok := observation["refused_component"].(map[string]any)
+				if !ok || refused["symlink_target"] != target || observation["observation_error"] == nil {
+					t.Fatalf("ancestor evidence %#v", observation)
+				}
+			} else if observation["entry_type"] != "symlink" || observation["symlink_target"] != target {
+				t.Fatalf("root evidence %#v", observation)
+			}
+			if len(documentPluginBundles(records)) != 0 {
+				t.Fatal("linked source target inspected")
+			}
+		})
+	}
+}
+
+type documentPluginMutatingSign struct {
+	*systemTestCodeSignHandle
+	mutate func(string) error
+}
+
+func (h documentPluginMutatingSign) VerifyAppleBundle(ctx context.Context, path string) (collection.AppleSignatureResult, error) {
+	if err := h.mutate(path); err != nil {
+		return collection.AppleSignatureResult{}, err
+	}
+	return collection.AppleSignatureResult{Status: "apple", SignatureValid: boolPointerForTest(true), AppleAnchor: boolPointerForTest(true), Diagnostic: "retained verification report", Source: "fixture verification"}, nil
+}
+func TestSpotlightRetainsUnassociatedVerification(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	writeDocumentPluginFixture(t, root, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+	handles := newDocumentPluginTestHandles()
+	signer := documentPluginMutatingSign{systemTestCodeSignHandle: handles.CodeSign, mutate: func(path string) error {
+		return os.WriteFile(filepath.Join(path, "Contents", "MacOS", "Handler"), []byte("changed after original executable hash"), 0o755)
+	}}
+	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{m.Name(): m.Plan()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha, err := collection.WithSHA1Handle(handles.SHA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign, err := collection.WithCodeSignHandle(signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := collection.WithNotarizationHandle(handles.Notarization)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := collection.NewRun(collection.NewSnapshot("test-collection", time.Unix(0, 0), "test-host"), plans, sha, sign, policy)
+	var records []types.Record
+	if err := m.Stream(t.Context(), run, func(rec types.Record) error { records = append(records, rec); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	data := documentPluginBundles(records)[0].Data
+	effective := data["apple_signature"].(map[string]any)
+	observed := effective["observed_verification"].(map[string]any)
+	if effective["status"] != "unknown" || effective["association_valid"] != false || effective["apple_anchor"] != nil || data["system_location_anomaly"] != nil || data["partial"] != true {
+		t.Fatalf("effective evidence %#v", effective)
+	}
+	if observed["status"] != "apple" || observed["diagnostic"] != "retained verification report" || observed["source"] != "fixture verification" {
+		t.Fatalf("observed evidence lost %#v", observed)
+	}
+	source := data["source_entry"].(map[string]any)["metadata"].(map[string]any)["source"]
+	if source != "fstatat" {
+		t.Fatalf("source label %v", source)
+	}
+}
+
+func TestDocumentPluginLargeDataPreservesSourceAndCounts(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	values := documentPluginFixtureValues()
+	payload := strings.Repeat("preserved", 150000)
+	values["LargeFutureField"] = payload
+	writeDocumentPluginFixture(t, root, "Large.mdimporter", plist.XMLFormat, values)
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored []byte
+	chunks := 0
+	for _, record := range records {
+		line, err := record.JSONLine()
+		if err != nil || len(line) > pluginRecordLimit {
+			t.Fatalf("record serialization: bytes=%d err=%v", len(line), err)
+		}
+		if record.Data["record_kind"] != "evidence_chunk" {
+			continue
+		}
+		if record.Data["chunk_index"] != chunks || record.Data["chunk_offset"] != len(restored) {
+			t.Fatal("chunk order or offset changed")
+		}
+		chunk, err := base64.StdEncoding.DecodeString(record.Data["data_base64"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored = append(restored, chunk...)
+		chunks++
+	}
+	var data map[string]any
+	if err := json.Unmarshal(restored, &data); err != nil {
+		t.Fatal(err)
+	}
+	if data["info_plist"].(map[string]any)["LargeFutureField"] != payload || data["record_kind"] != "bundle" {
+		t.Fatal("original source or role lost")
+	}
+	if len(documentPluginBundles(records)) != 1 || chunks < 2 {
+		t.Fatalf("bundle/chunk count: bundles=%d chunks=%d", len(documentPluginBundles(records)), chunks)
+	}
+	status := records[len(records)-1].Data
+	if status["bundle_records"] != 1 || status["evidence_chunk_records"] != chunks {
+		t.Fatalf("status counts=%v, want one bundle and %d chunks", status, chunks)
+	}
+	sentinel := errors.New("chunk output failed")
+	calls := 0
+	run := newSystemTestRun(m, newDocumentPluginTestHandles())
+	err = m.Stream(t.Context(), run, func(types.Record) error {
+		calls++
+		if calls == 3 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 3 {
+		t.Fatalf("callback stop: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
+	roots := []documentPluginRoot{{path: documentPluginTestRoot(t), scope: "local"}, {path: documentPluginTestRoot(t), scope: "user", username: "fixture-user"}}
+	for _, root := range roots {
+		writeDocumentPluginFixture(t, root.path, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	}
+	issues := []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture dscl error"}, {Path: "/Users", Error: "fixture home-directory error"}, {Path: "/Users/fixture", Error: "fixture account boundary"}}
+	m := newSpotlightImportersModule()
+	m.fixtureRoots, m.fixtureIssues = roots, issues
+	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []pluginDiscoveryIssue
+	for _, record := range records {
+		if record.Data["record_kind"] != "source_status" || record.Data["scope"] != "home_discovery" {
+			continue
+		}
+		if record.Data["source_path"] != record.SourcePath {
+			t.Fatal("structured discovery path differs from envelope")
+		}
+		seen = append(seen, pluginDiscoveryIssue{Path: record.SourcePath, Error: record.Data["error"].(string)})
+	}
+	if !reflect.DeepEqual(seen, issues) {
+		t.Fatalf("discovery evidence=%v, want %v", seen, issues)
+	}
+	status := records[len(records)-1].Data
+	if len(documentPluginBundles(records)) != len(roots) || status["source_errors"] != len(issues) || status["source_directories"] != len(roots) {
+		t.Fatalf("root or failure counts=%v, issues=%v", status, seen)
+	}
+}
+
+func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
+	for _, matching := range []bool{true, false} {
+		t.Run(fmt.Sprintf("matching_%t", matching), func(t *testing.T) {
+			root := documentPluginTestRoot(t)
+			name := "Example.mdimporter"
+			if !matching {
+				name = "unrelated.bundle"
+			}
+			writeDocumentPluginFixture(t, root, name, plist.XMLFormat, documentPluginFixtureValues())
+			m := newSpotlightImportersModule()
+			m.fixtureRoots = []documentPluginRoot{{path: root, scope: "local"}}
+			m.readDirectory = func(dir *os.File, count int) ([]os.DirEntry, error) {
+				entries, err := dir.ReadDir(count)
+				if err != nil {
+					return entries, err
+				}
+				return entries, errors.New("fixture interrupted directory scan")
+			}
+			records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
+			if err != nil {
+				t.Fatal(err)
+			}
+			partial := 0
+			for _, record := range records {
+				if record.Data["record_kind"] == "source_status" {
+					if record.Data["status"] == "empty" {
+						t.Fatal("failed scan must not claim empty")
+					}
+					if record.Data["status"] == "partial" && record.Data["error"] == "fixture interrupted directory scan" {
+						partial++
+					}
+				}
+			}
+			expectedBundles := 0
+			if matching {
+				expectedBundles = 1
+			}
+			status := records[len(records)-1].Data
+			if partial != 1 || len(documentPluginBundles(records)) != expectedBundles || status["source_errors"] != 1 || status["source_entries"] != 1 {
+				t.Fatalf("prefix/scan counts incorrect: %v", status)
+			}
+		})
+	}
+}

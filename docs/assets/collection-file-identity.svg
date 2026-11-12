@@ -1,0 +1,117 @@
+<svg width="900" height="1120" viewBox="0 0 900 1120" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+  <title id="title">Kangal shared file identity and SHA-1 data flow</title>
+  <desc id="description">Two admitted modules request the planned SHA-1 handle. Each safely observes its own path and receives a caller-specific file reference. Equivalent Darwin identities coalesce so one caller streams the file through SHA-1 while the other waits with its own context. A successful digest enters a bounded compact cache and cloned results fan out to both callers. Symlinks, file mutation, and cancellation leave through explicit error paths without caching a digest.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="greenArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#16a34a"/>
+    </marker>
+    <marker id="redArrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <rect width="900" height="1120" rx="12" fill="#f8fafc"/>
+  <text x="450" y="34" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">File identity view: one verified SHA-1 read</text>
+  <text x="450" y="59" text-anchor="middle" font-size="13" fill="#475569">Request-driven lazy service · caller-owned path evidence · bounded compact state</text>
+  <line x1="40" y1="76" x2="860" y2="76" stroke="#e2e8f0"/>
+
+  <text x="60" y="101" font-size="12" font-weight="700" fill="#334155" letter-spacing="1.1">TWO ADMITTED MODULES</text>
+  <rect x="60" y="115" width="340" height="86" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text x="230" y="143" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">Module A</text>
+  <text x="230" y="168" text-anchor="middle" font-size="13" fill="#1e40af">Run.SHA1("module_a")</text>
+  <text x="230" y="188" text-anchor="middle" font-size="12" fill="#1e40af">uses its own context and discovered path</text>
+
+  <rect x="500" y="115" width="340" height="86" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+  <text x="670" y="143" text-anchor="middle" font-size="15" font-weight="700" fill="#1e40af">Module B</text>
+  <text x="670" y="168" text-anchor="middle" font-size="13" fill="#1e40af">Run.SHA1("module_b")</text>
+  <text x="670" y="188" text-anchor="middle" font-size="12" fill="#1e40af">uses its own context and discovered path</text>
+
+  <line x1="230" y1="201" x2="230" y2="226" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="670" y1="201" x2="670" y2="226" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="230" y1="226" x2="670" y2="226" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="450" y1="226" x2="450" y2="244" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <rect x="170" y="246" width="560" height="72" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+  <text x="450" y="274" text-anchor="middle" font-size="15" font-weight="700" fill="#4c1d95">Capability gate returns the shared SHA1Handle</text>
+  <text x="450" y="298" text-anchor="middle" font-size="13" fill="#5b21b6">unknown module · undeclared service · unavailable handle → deterministic error</text>
+
+  <line x1="450" y1="318" x2="450" y2="343" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+
+  <rect x="190" y="345" width="520" height="110" rx="9" fill="#ffffff" stroke="#7c3aed" stroke-width="1.8"/>
+  <text x="450" y="374" text-anchor="middle" font-size="15" font-weight="700" fill="#4c1d95">SHA1Handle.Observe(ctx, path)</text>
+  <text x="450" y="399" text-anchor="middle" font-size="13" fill="#475569">absolute canonical path · no-follow component walk</text>
+  <text x="450" y="422" text-anchor="middle" font-size="13" fill="#475569">pre-open/open/fstat validation · regular file only</text>
+  <text x="450" y="445" text-anchor="middle" font-size="12" font-weight="600" fill="#5b21b6">no bytes read · returns a caller-owned FileReference</text>
+
+  <line x1="190" y1="400" x2="164" y2="400" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#redArrow)"/>
+  <rect x="20" y="350" width="142" height="100" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="91" y="375" text-anchor="middle" font-size="11" font-weight="700" fill="#991b1b" letter-spacing="0.8">SYMLINK</text>
+  <text x="91" y="399" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">FileSymlinkError</text>
+  <text x="91" y="422" text-anchor="middle" font-size="11" fill="#b91c1c">target is evidence</text>
+  <text x="91" y="440" text-anchor="middle" font-size="11" fill="#b91c1c">and is never read</text>
+
+  <line x1="450" y1="455" x2="450" y2="478" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="105" y="480" width="690" height="82" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <line x1="450" y1="480" x2="450" y2="562" stroke="#cbd5e1"/>
+  <text x="277" y="506" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">FileReference A</text>
+  <text x="277" y="529" text-anchor="middle" font-size="12" fill="#475569">safe Path · OriginalPath · FileIdentity</text>
+  <text x="277" y="548" text-anchor="middle" font-size="11" fill="#64748b">path evidence remains caller A's</text>
+  <text x="623" y="506" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">FileReference B</text>
+  <text x="623" y="529" text-anchor="middle" font-size="12" fill="#475569">safe Path · OriginalPath · FileIdentity</text>
+  <text x="623" y="548" text-anchor="middle" font-size="11" fill="#64748b">path evidence remains caller B's</text>
+
+  <line x1="277" y1="562" x2="277" y2="585" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="623" y1="562" x2="623" y2="585" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="277" y1="585" x2="623" y2="585" stroke="#64748b" stroke-width="1.6"/>
+  <line x1="450" y1="585" x2="450" y2="603" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <rect x="160" y="605" width="580" height="98" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.8"/>
+  <text x="450" y="634" text-anchor="middle" font-size="15" font-weight="700" fill="#4c1d95">SHA1Handle.Digest(ctx, FileReference)</text>
+  <text x="450" y="659" text-anchor="middle" font-size="13" fill="#5b21b6">revalidate each caller's path against its expected identity</text>
+  <rect x="255" y="673" width="390" height="20" rx="10" fill="#ede9fe"/>
+  <text x="450" y="687" text-anchor="middle" font-size="11" font-weight="700" fill="#5b21b6">same comparable identity → one in-flight key</text>
+
+  <line x1="450" y1="703" x2="450" y2="728" stroke="#64748b" stroke-width="1.7" marker-end="url(#arrow)"/>
+  <rect x="180" y="730" width="540" height="110" rx="9" fill="#ecfdf5" stroke="#16a34a" stroke-width="1.7"/>
+  <line x1="450" y1="730" x2="450" y2="840" stroke="#86efac" stroke-width="1.2"/>
+  <text x="315" y="759" text-anchor="middle" font-size="14" font-weight="700" fill="#14532d">Leader</text>
+  <text x="315" y="783" text-anchor="middle" font-size="12" fill="#166534">one synchronous streaming</text>
+  <text x="315" y="803" text-anchor="middle" font-size="12" font-weight="700" fill="#166534">SHA-1 read</text>
+  <text x="315" y="824" text-anchor="middle" font-size="11" fill="#15803d">file bytes are not retained</text>
+  <text x="585" y="759" text-anchor="middle" font-size="14" font-weight="700" fill="#14532d">Equivalent callers</text>
+  <text x="585" y="783" text-anchor="middle" font-size="12" fill="#166534">wait on completion with</text>
+  <text x="585" y="803" text-anchor="middle" font-size="12" font-weight="700" fill="#166534">their own contexts</text>
+  <text x="585" y="824" text-anchor="middle" font-size="11" fill="#15803d">no second content read</text>
+
+  <line x1="720" y1="785" x2="737" y2="785" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#redArrow)"/>
+  <rect x="739" y="738" width="141" height="96" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="809" y="762" text-anchor="middle" font-size="11" font-weight="700" fill="#991b1b" letter-spacing="0.8">CANCELLATION</text>
+  <text x="809" y="786" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">context error</text>
+  <text x="809" y="808" text-anchor="middle" font-size="11" fill="#b91c1c">read or wait stops;</text>
+  <text x="809" y="825" text-anchor="middle" font-size="11" fill="#b91c1c">no failed cache entry</text>
+
+  <line x1="450" y1="840" x2="450" y2="864" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <rect x="230" y="866" width="440" height="70" rx="9" fill="#ffffff" stroke="#16a34a" stroke-width="1.7"/>
+  <text x="450" y="894" text-anchor="middle" font-size="14" font-weight="700" fill="#14532d">Post-read fstat + full-path rewalk</text>
+  <text x="450" y="919" text-anchor="middle" font-size="12" fill="#166534">cache only a stable whole-file observation</text>
+
+  <line x1="230" y1="901" x2="209" y2="901" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#redArrow)"/>
+  <rect x="20" y="851" width="187" height="100" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+  <text x="113" y="876" text-anchor="middle" font-size="11" font-weight="700" fill="#991b1b" letter-spacing="0.8">MUTATION OR SWAP</text>
+  <text x="113" y="900" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">FileIntegrityError</text>
+  <text x="113" y="923" text-anchor="middle" font-size="11" fill="#b91c1c">ordered mismatch issues;</text>
+  <text x="113" y="941" text-anchor="middle" font-size="11" fill="#b91c1c">digest is not cached</text>
+
+  <line x1="450" y1="936" x2="450" y2="968" stroke="#16a34a" stroke-width="1.7" marker-end="url(#greenArrow)"/>
+  <rect x="135" y="970" width="630" height="112" rx="9" fill="#fffbeb" stroke="#d97706" stroke-width="1.7"/>
+  <text x="450" y="998" text-anchor="middle" font-size="14" font-weight="700" fill="#92400e">Bounded compact digest cache</text>
+  <text x="450" y="1022" text-anchor="middle" font-size="12" fill="#92400e">comparable identity → lowercase SHA-1 · successful values only · no source bytes</text>
+  <line x1="180" y1="1039" x2="720" y2="1039" stroke="#fcd34d"/>
+  <text x="450" y="1061" text-anchor="middle" font-size="13" font-weight="700" fill="#92400e">Fan out cloned SHA1Result values</text>
+  <text x="450" y="1078" text-anchor="middle" font-size="11" fill="#a16207">each result keeps its requesting caller's FileReference</text>
+
+  <text x="450" y="1105" text-anchor="middle" font-size="12" font-weight="600" fill="#475569">No actor queue · no extra module permit · SHA-1 is correlation evidence, not authenticity proof</text>
+</svg>

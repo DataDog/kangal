@@ -1,0 +1,7 @@
+---
+description: Creating pull requests in this repo
+globs:
+alwaysApply: false
+---
+
+See [`CLAUDE.md`](../../CLAUDE.md) for PR title and branch naming conventions. Create PRs with `gh pr create --title "..." --body "..."`.

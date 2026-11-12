@@ -1,0 +1,1426 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
+
+	"kangal/internal/collection"
+	"kangal/internal/registry"
+	"kangal/internal/types"
+)
+
+const (
+	dyldEnvironmentModuleName = "dyld_environment"
+	dyldEnvironmentCategory   = "system"
+
+	dyldRecordKindVariable = "dyld_variable"
+	dyldRecordKindStatus   = "status"
+
+	dyldSourceLaunchd          = "launchd_environment"
+	dyldSourceAppLSEnvironment = "app_lsenvironment"
+	dyldSourceShell            = "shell_startup_file"
+	dyldSourceLaunchctl        = "launchctl_environment"
+	dyldSourceStatus           = "collection_status"
+
+	dyldRoleInsertedLibrary              = "inserted_library"
+	dyldRoleLibrarySearchPath            = "library_search_path"
+	dyldRoleFrameworkSearchPath          = "framework_search_path"
+	dyldRoleFallbackLibrarySearchPath    = "fallback_library_search_path"
+	dyldRoleFallbackFrameworkSearchPath  = "fallback_framework_search_path"
+	dyldRoleVersionedLibrarySearchPath   = "versioned_library_search_path"
+	dyldRoleVersionedFrameworkSearchPath = "versioned_framework_search_path"
+	dyldRoleNonPathVariable              = "non_path_dyld_variable"
+
+	maxDyldAppWalkDepth     = 12
+	maxDyldDylibEnrichments = 32
+	maxDyldRawEvidenceBytes = 64 * 1024
+)
+
+var (
+	errDyldLaunchctlScopeUnavailable = errors.New("launchctl scope unavailable")
+
+	dyldDefaultAppRoots = []string{
+		"/Applications",
+		"/System/Applications",
+		"/System/Library/CoreServices",
+	}
+
+	dyldCollectedVariables = []string{
+		"DYLD_INSERT_LIBRARIES",
+		"DYLD_LIBRARY_PATH",
+		"DYLD_FRAMEWORK_PATH",
+		"DYLD_FALLBACK_LIBRARY_PATH",
+		"DYLD_FALLBACK_FRAMEWORK_PATH",
+		"DYLD_VERSIONED_LIBRARY_PATH",
+		"DYLD_VERSIONED_FRAMEWORK_PATH",
+	}
+)
+
+type dyldEnvironmentModule struct {
+	overrides dyldEnvironmentScanOverrides
+}
+
+func (dyldEnvironmentModule) Name() string { return dyldEnvironmentModuleName }
+func (dyldEnvironmentModule) Description() string {
+	return "Enumerate persisted and live DYLD insertion and search-path environment variables across launchd plists, app LSEnvironment, shell startup files, and launchctl."
+}
+func (dyldEnvironmentModule) Category() string { return dyldEnvironmentCategory }
+
+func (dyldEnvironmentModule) Plan() collection.ModulePlan {
+	return collection.ModulePlan{Lazy: []collection.LazyService{
+		collection.LazyServiceSHA1,
+		collection.LazyServiceCodeSign,
+		collection.LazyServiceNotarization,
+	}}
+}
+
+func init() { registry.Register(dyldEnvironmentModule{}) }
+
+var _ registry.Module = dyldEnvironmentModule{}
+
+func (m dyldEnvironmentModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sha1Handle, codeSignHandle, notarizationHandle, err := acquireSHA1CodeSignNotarization(run, dyldEnvironmentModuleName)
+	if err != nil {
+		return fmt.Errorf("dyld_environment: acquire shared enrichment services: %w", err)
+	}
+	w := &dyldEnvironmentWalk{
+		collectedAt:  time.Now().UTC(),
+		run:          run,
+		sha1:         sha1Handle,
+		codeSign:     codeSignHandle,
+		notarization: notarizationHandle,
+		stats:        &dyldEnvironmentStats{},
+		fn:           fn,
+		overrides:    m.overrides.clone(),
+	}
+
+	log.Debug().Msg("dyld_environment: starting collection")
+
+	if err := w.scanLaunchd(ctx); err != nil {
+		return err
+	}
+	if err := w.scanApps(ctx); err != nil {
+		return err
+	}
+	if err := w.scanShellStartupFiles(ctx); err != nil {
+		return err
+	}
+	if err := w.scanLaunchctlEnvironment(ctx); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.emitStatus(); err != nil {
+		return fmt.Errorf("dyld_environment: emitting status record: %w", err)
+	}
+
+	log.Debug().
+		Int("dyld_variables_found", w.stats.dyldVariablesFound).
+		Int("launchd_plists_checked", w.stats.launchdPlistsChecked).
+		Int("app_bundles_checked", w.stats.appBundlesChecked).
+		Int("shell_files_checked", w.stats.shellFilesChecked).
+		Int("launchctl_variables_checked", w.stats.launchctlVariablesChecked).
+		Int("launchctl_scopes_checked", w.stats.launchctlScopesChecked).
+		Int("launchctl_getenv_calls", w.stats.launchctlGetenvCalls).
+		Int("dylibs_enriched", w.stats.dylibsEnriched).
+		Msg("dyld_environment: finished collection")
+	return nil
+}
+
+type dyldEnvironmentStats struct {
+	plistErrorRecords             int
+	launchdDirsScanned            int
+	launchdDirsAbsent             int
+	launchdPlistsChecked          int
+	appRootsScanned               int
+	appRootsAbsent                int
+	appBundlesChecked             int
+	appInfoPlistsChecked          int
+	shellFilesChecked             int
+	launchctlVariablesChecked     int
+	launchctlScopesChecked        int
+	launchctlGetenvCalls          int
+	launchctlGUIScopesUnavailable int
+	dyldVariablesFound            int
+	dylibsEnriched                int
+	dylibEnrichmentsSkipped       int
+	checksumErrors                int
+	malformedEnvironmentBlocks    int
+	shellStartupStatus            map[string]any
+	fileErrors                    []map[string]any
+}
+
+type dyldEnvironmentScanOverrides struct {
+	launchdPlists       []string
+	appRoots            []string
+	shellStartupTargets func(context.Context) shellStartupTargets
+	launchctlVariables  []string
+	launchctlScopes     []dyldLaunchctlScope
+	launchctlGetenv     func(context.Context, dyldLaunchctlScope, string) (string, error)
+}
+
+func (o dyldEnvironmentScanOverrides) clone() dyldEnvironmentScanOverrides {
+	return dyldEnvironmentScanOverrides{
+		launchdPlists:       slices.Clone(o.launchdPlists),
+		appRoots:            slices.Clone(o.appRoots),
+		shellStartupTargets: o.shellStartupTargets,
+		launchctlVariables:  slices.Clone(o.launchctlVariables),
+		launchctlScopes:     slices.Clone(o.launchctlScopes),
+		launchctlGetenv:     o.launchctlGetenv,
+	}
+}
+
+type dyldLaunchctlScope struct {
+	Name string
+	UID  uint64
+	Home string
+	User string
+}
+
+func (s dyldLaunchctlScope) carrier() map[string]any {
+	carrier := map[string]any{"scope": s.Name}
+	if s.UID != 0 {
+		carrier["uid"] = s.UID
+	}
+	if s.Home != "" {
+		carrier["home"] = s.Home
+	}
+	if s.User != "" {
+		carrier["home_user"] = s.User
+	}
+	return carrier
+}
+
+func (s *dyldEnvironmentStats) addFileError(path, errMsg string) {
+	s.fileErrors = append(s.fileErrors, map[string]any{"path": path, "error": errMsg})
+}
+
+func (s *dyldEnvironmentStats) addFileErrorWithFields(path, errMsg string, fields map[string]any) {
+	entry := map[string]any{"path": path, "error": errMsg}
+	for k, v := range fields {
+		entry[k] = v
+	}
+	s.fileErrors = append(s.fileErrors, entry)
+}
+
+func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string, readErr error, raw []byte, meta fileMetadata) error {
+	entry := map[string]any{"path": path, "error": "plist decode failed: " + readErr.Error()}
+	addPlistReadEvidence(entry, "raw", raw, readErr)
+	if len(raw) > 0 {
+		entry["raw_size"] = len(raw)
+	}
+	retainedBytes := len(raw)
+	var partial *partialFileReadError
+	if errors.As(readErr, &partial) {
+		retainedBytes = len(partial.raw)
+	}
+	if retainedBytes <= maxDyldRawEvidenceBytes {
+		w.stats.fileErrors = append(w.stats.fileErrors, entry)
+		return nil
+	}
+	id := uuid.NewString()
+	data := make(map[string]any, len(entry)+2)
+	for key, value := range entry {
+		data[key] = value
+	}
+	data["record_kind"] = "plist_error"
+	data["evidence_id"] = id
+	entry["evidence_id"] = id
+	delete(entry, "raw_base64")
+	w.stats.fileErrors = append(w.stats.fileErrors, entry)
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	eventTime, eventDesc := meta.eventTime()
+	record := newRecord(dyldEnvironmentModuleName, dyldEnvironmentCategory, "kangal", w.collectedAt, eventTime, eventDesc, path, meta.Hostname, meta.OwnerUser, data)
+	if err := w.fn(record); err != nil {
+		return err
+	}
+	w.stats.plistErrorRecords++
+	return nil
+}
+
+type dyldEnvironmentWalk struct {
+	collectedAt     time.Time
+	run             *collection.Run
+	sha1            collection.SHA1Handle
+	codeSign        collection.CodeSignHandle
+	notarization    collection.NotarizationHandle
+	appRoots        []string
+	launchctlScopes []string
+	stats           *dyldEnvironmentStats
+	fn              func(types.Record) error
+
+	overrides dyldEnvironmentScanOverrides
+
+	// One home discovery per run serves every source, so the run reports
+	// its issues once.
+	homesDiscovered bool
+	discoveredHomes []userHome
+	homeIssues      []dsclDiscoveryIssue
+}
+
+// homes returns this run's discovered homes, discovering them on first use.
+// The first discovery emits the failed sources at once, so no later error
+// return can drop them.
+func (w *dyldEnvironmentWalk) homes(ctx context.Context) ([]userHome, error) {
+	if !w.homesDiscovered {
+		w.discoveredHomes, w.homeIssues = userHomes(ctx)
+		w.homesDiscovered = true
+		if err := emitHomeDiscoveryFailures(ctx, w.fn, dyldEnvironmentModuleName, dyldEnvironmentCategory, w.collectedAt, w.homeIssues); err != nil {
+			return nil, err
+		}
+	}
+	return w.discoveredHomes, nil
+}
+
+type dyldSource struct {
+	SourceType string
+	SourcePath string
+	Hostname   string
+	Username   string
+	EventTime  time.Time
+	EventDesc  string
+	File       map[string]any
+	Carrier    map[string]any
+	EnvBlock   map[string]any
+	Assignment string
+	Home       string
+}
+
+type dyldVariableMatch struct {
+	Name      string
+	Value     any
+	ValueText string
+	ValueType string
+	PathRole  string
+}
+
+func (w *dyldEnvironmentWalk) scanLaunchd(ctx context.Context) error {
+	if len(w.overrides.launchdPlists) > 0 {
+		for _, path := range w.overrides.launchdPlists {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := w.processLaunchdPlist(ctx, path, launchdTarget{Kind: launchdAgent, Domain: "override"}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	homes, err := w.homes(ctx)
+	if err != nil {
+		return err
+	}
+	targets := resolveTargets(homes)
+	log.Debug().Int("candidate_targets", len(targets)).Msg("dyld_environment: built launchd target list")
+
+	seen := map[string]struct{}{}
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(target.Dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				w.stats.launchdDirsAbsent++
+				log.Debug().Err(err).Str("dir", target.Dir).Msg("dyld_environment: launchd directory absent; skipping")
+				continue
+			}
+			w.stats.addFileError(target.Dir, err.Error())
+			log.Debug().Err(err).Str("dir", target.Dir).Msg("dyld_environment: cannot read launchd directory; launchd DYLD variables there are uncollected")
+			continue
+		}
+		w.stats.launchdDirsScanned++
+		for _, ent := range entries {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if ent.IsDir() || filepath.Ext(ent.Name()) != ".plist" {
+				continue
+			}
+			path := filepath.Join(target.Dir, ent.Name())
+			key := canonicalPath(path)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			if err := w.processLaunchdPlist(ctx, path, target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w *dyldEnvironmentWalk) processLaunchdPlist(ctx context.Context, path string, target launchdTarget) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist absent; skipping")
+			return nil
+		}
+		w.stats.addFileError(path, err.Error())
+		log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist disappeared before stat; cannot inspect")
+		return nil
+	}
+	meta := buildFileMetadata(path, fi)
+	eventTime, eventDesc := meta.eventTime()
+
+	w.stats.launchdPlistsChecked++
+	pl, raw, err := decodePlist(path)
+	if err != nil {
+		log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist decode failed; DYLD EnvironmentVariables cannot be inspected")
+		return w.reportPlistError(ctx, path, err, raw, meta)
+	}
+	env, ok, malformed := environmentMapFromAny(pl["EnvironmentVariables"])
+	if malformed {
+		w.stats.malformedEnvironmentBlocks++
+		w.stats.addFileErrorWithFields(path, "EnvironmentVariables is not a dictionary", map[string]any{
+			"environment_variables_raw": pl["EnvironmentVariables"],
+		})
+		log.Debug().Str("path", path).Msg("dyld_environment: launchd EnvironmentVariables is not a dictionary")
+	}
+	if !ok {
+		return nil
+	}
+	matches := dyldVariablesFromEnvironment(env)
+	for _, f := range matches {
+		source := dyldSource{
+			SourceType: dyldSourceLaunchd,
+			SourcePath: path,
+			Hostname:   meta.Hostname,
+			Username:   homeRecordUsername(target.Home, target.Username, meta),
+			EventTime:  eventTime,
+			EventDesc:  eventDesc,
+			File:       meta.toMap(),
+			EnvBlock:   env,
+			Carrier: map[string]any{
+				"launchd_label": labelFromPlist(pl, path),
+				"launchd_type":  string(target.Kind),
+				"domain":        target.Domain,
+			},
+		}
+		if err := w.emitVariableRecord(ctx, source, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *dyldEnvironmentWalk) scanApps(ctx context.Context) error {
+	roots, err := dyldAppRoots(ctx, w.overrides.appRoots, w.homes)
+	if err != nil {
+		return err
+	}
+	w.appRoots = roots
+	log.Debug().Int("roots", len(roots)).Msg("dyld_environment: built app root list")
+
+	// The apps under a home's Applications belong to that home.
+	appHomes := map[string]userHome{}
+	for _, uh := range w.discoveredHomes {
+		appHomes[filepath.Join(uh.Home, "Applications")] = uh
+	}
+	for _, root := range roots {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := w.walkAppRoot(ctx, root, appHomes[root]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dyldAppRoots(ctx context.Context, override []string, homes func(context.Context) ([]userHome, error)) ([]string, error) {
+	if len(override) > 0 {
+		return dedupeCleanPaths(override), nil
+	}
+	discovered, err := homes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	roots := slices.Clone(dyldDefaultAppRoots)
+	for _, uh := range discovered {
+		roots = append(roots, filepath.Join(uh.Home, "Applications"))
+	}
+	return dedupeCleanPaths(roots), nil
+}
+
+func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home userHome) error {
+	info, err := os.Lstat(root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			w.stats.appRootsAbsent++
+			log.Debug().Err(err).Str("root", root).Msg("dyld_environment: app root absent; skipping")
+			return nil
+		}
+		w.stats.addFileError(root, err.Error())
+		log.Debug().Err(err).Str("root", root).Msg("dyld_environment: cannot stat app root; app LSEnvironment values there are uncollected")
+		return nil
+	}
+	if !info.IsDir() {
+		w.stats.addFileError(root, "configured app root is not a directory")
+		log.Debug().Str("root", root).Msg("dyld_environment: configured app root is not a directory")
+		return nil
+	}
+	w.stats.appRootsScanned++
+
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			w.stats.addFileError(path, walkErr.Error())
+			log.Debug().Err(walkErr).Str("path", path).Msg("dyld_environment: app root walk error; subtree may be incomplete")
+			return nil
+		}
+		if path == root {
+			return nil
+		}
+		depth := pathDepth(root, path)
+		if depth > maxDyldAppWalkDepth {
+			if d.IsDir() {
+				w.stats.addFileError(path, fmt.Sprintf("max app walk depth %d reached", maxDyldAppWalkDepth))
+				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; not descending further")
+				return filepath.SkipDir
+			}
+			if strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
+				w.stats.addFileError(path, fmt.Sprintf("max app walk depth %d reached; app entry not inspected", maxDyldAppWalkDepth))
+				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; app entry not inspected")
+			}
+			return nil
+		}
+
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
+			return nil
+		}
+		if d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			if err := w.processAppBundle(ctx, path, home); err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+}
+
+func (w *dyldEnvironmentWalk) processAppBundle(ctx context.Context, appPath string, home userHome) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.stats.appBundlesChecked++
+
+	infoPath := filepath.Join(appPath, "Contents", "Info.plist")
+	fi, err := os.Lstat(infoPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug().Str("app", appPath).Msg("dyld_environment: app has no Info.plist; skipping")
+			return nil
+		}
+		w.stats.addFileError(infoPath, err.Error())
+		log.Debug().Err(err).Str("path", infoPath).Msg("dyld_environment: cannot stat app Info.plist; LSEnvironment cannot be inspected")
+		return nil
+	}
+	meta := buildFileMetadata(infoPath, fi)
+	eventTime, eventDesc := meta.eventTime()
+
+	w.stats.appInfoPlistsChecked++
+	pl, raw, err := decodePlist(infoPath)
+	if err != nil {
+		log.Debug().Err(err).Str("path", infoPath).Msg("dyld_environment: app Info.plist decode failed; LSEnvironment cannot be inspected")
+		return w.reportPlistError(ctx, infoPath, err, raw, meta)
+	}
+	env, ok, malformed := environmentMapFromAny(pl["LSEnvironment"])
+	if malformed {
+		w.stats.malformedEnvironmentBlocks++
+		w.stats.addFileErrorWithFields(infoPath, "LSEnvironment is not a dictionary", map[string]any{
+			"ls_environment_raw": pl["LSEnvironment"],
+		})
+		log.Debug().Str("path", infoPath).Msg("dyld_environment: app LSEnvironment is not a dictionary")
+	}
+	if !ok {
+		return nil
+	}
+	matches := dyldVariablesFromEnvironment(env)
+	for _, f := range matches {
+		source := dyldSource{
+			SourceType: dyldSourceAppLSEnvironment,
+			SourcePath: infoPath,
+			Hostname:   meta.Hostname,
+			Username:   homeRecordUsername(home.Home, home.Username, meta),
+			EventTime:  eventTime,
+			EventDesc:  eventDesc,
+			File:       meta.toMap(),
+			EnvBlock:   env,
+			Carrier: map[string]any{
+				"bundle_path":       appPath,
+				"bundle_id":         dyldStringFromAny(pl["CFBundleIdentifier"]),
+				"bundle_name":       dyldStringFromAny(pl["CFBundleName"]),
+				"bundle_executable": dyldStringFromAny(pl["CFBundleExecutable"]),
+			},
+		}
+		if err := w.emitVariableRecord(ctx, source, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
+	resolver := w.overrides.shellStartupTargets
+	if resolver == nil {
+		// Reuse this run's homes. This module reports discovery failures.
+		homes, err := w.homes(ctx)
+		if err != nil {
+			return err
+		}
+		targets := shellStartupTargetsFor(homes, nil)
+		targets.ReportDiscovery = false
+		resolver = func(context.Context) shellStartupTargets { return targets }
+	}
+	shellStartup := shellStartupModule{targetsResolver: resolver}
+	return shellStartup.Stream(ctx, w.run, func(r types.Record) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r.Data == nil {
+			return nil
+		}
+		if r.Data["record_kind"] == shellStartupKindStatus {
+			w.stats.shellStartupStatus = cloneMapAny(r.Data)
+			return nil
+		}
+		if r.Data["record_kind"] != shellStartupKindFile {
+			w.stats.addFileErrorWithFields(r.SourcePath, "shell startup record kind not inspected for DYLD assignments", map[string]any{
+				"source_type":       dyldSourceShell,
+				"shell_source_type": r.Data["source_type"],
+				"shell_record_kind": r.Data["record_kind"],
+			})
+			log.Debug().
+				Str("source_path", r.SourcePath).
+				Interface("record_kind", r.Data["record_kind"]).
+				Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
+			return nil
+		}
+		content, ok, contentErr := shellRecordContent(r.Data)
+		if !ok {
+			w.addShellStartupFileIssue(r, contentErr)
+			return nil
+		}
+		w.stats.shellFilesChecked++
+		sourceTruncated := boolFromAny(r.Data["content_truncated"]) || boolFromAny(r.Data["directives_possibly_incomplete"])
+		if sourceTruncated {
+			w.stats.addFileError(r.SourcePath, "shell startup content truncated; DYLD assignments after captured content may be missed")
+			log.Debug().Str("path", r.SourcePath).Msg("dyld_environment: shell startup content truncated; DYLD assignments may be incomplete")
+		}
+		assignments := parseDyldShellAssignments(content)
+		if len(assignments) == 0 {
+			return nil
+		}
+		carrier := map[string]any{
+			"scope":        r.Data["scope"],
+			"load_phase":   r.Data["load_phase"],
+			"shell_family": r.Data["shell_family"],
+			"home":         r.Data["home"],
+			"home_user":    r.Data["home_user"],
+		}
+		for _, key := range []string{"source_type", "referenced_by", "reference_kind", "reference_directive", "ref_depth"} {
+			if v, ok := r.Data[key]; ok {
+				carrier[key] = v
+			}
+		}
+		if sourceTruncated {
+			carrier["source_content_truncated"] = true
+		}
+		file, _ := r.Data["file"].(map[string]any)
+		home, _ := r.Data["home"].(string)
+		for _, a := range assignments {
+			source := dyldSource{
+				SourceType: dyldSourceShell,
+				SourcePath: r.SourcePath,
+				Hostname:   r.Hostname,
+				Username:   r.Username,
+				EventTime:  r.EventTime,
+				EventDesc:  r.EventTimeDesc,
+				File:       file,
+				Carrier:    carrier,
+				Assignment: a.Raw,
+				Home:       home,
+			}
+			if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
+				Name:      a.Variable,
+				Value:     a.Value,
+				ValueText: stripMatchingQuotes(a.Value),
+				ValueType: "string",
+				PathRole:  dyldPathRole(a.Variable),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (w *dyldEnvironmentWalk) scanLaunchctlEnvironment(ctx context.Context) error {
+	variables := w.dyldLaunchctlVariableList()
+	scopes, err := w.dyldLaunchctlScopeList(ctx)
+	if err != nil {
+		return err
+	}
+	w.stats.launchctlVariablesChecked = len(variables)
+	w.launchctlScopes = dyldLaunchctlScopeNames(scopes)
+
+	for _, scope := range scopes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		w.stats.launchctlScopesChecked++
+		for _, variable := range variables {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			w.stats.launchctlGetenvCalls++
+			value, err := w.launchctlGetenv(ctx, scope, variable)
+			if err != nil {
+				if errors.Is(err, errDyldLaunchctlScopeUnavailable) {
+					w.stats.launchctlGUIScopesUnavailable++
+					log.Debug().
+						Err(err).
+						Str("scope", scope.Name).
+						Str("variable", variable).
+						Msg("dyld_environment: launchctl scope unavailable; skipping remaining variables for scope")
+					break
+				}
+				path := "launchctl getenv " + variable
+				if scope.Name != "" {
+					path = "launchctl " + scope.Name + " getenv " + variable
+				}
+				w.stats.addFileError(path, err.Error())
+				log.Debug().Err(err).Str("scope", scope.Name).Str("variable", variable).Msg("dyld_environment: launchctl getenv failed")
+				continue
+			}
+			if strings.TrimSpace(value) == "" {
+				continue
+			}
+			source := dyldSource{
+				SourceType: dyldSourceLaunchctl,
+				Hostname:   cachedHostname(),
+				Username:   scope.User,
+				EventTime:  w.collectedAt,
+				EventDesc:  "launchctl environment at collection time",
+				Carrier:    scope.carrier(),
+				Home:       scope.Home,
+			}
+			if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
+				Name:      variable,
+				Value:     value,
+				ValueText: value,
+				ValueType: "string",
+				PathRole:  dyldPathRole(variable),
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w *dyldEnvironmentWalk) launchctlGetenv(ctx context.Context, scope dyldLaunchctlScope, variable string) (string, error) {
+	if w.overrides.launchctlGetenv != nil {
+		return w.overrides.launchctlGetenv(ctx, scope, variable)
+	}
+	return resolveLaunchctlEnvironmentVariable(ctx, scope, variable)
+}
+
+func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyldSource, match dyldVariableMatch) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	role := match.PathRole
+	if role == "" {
+		role = dyldPathRole(match.Name)
+	}
+	if role == "" && strings.HasPrefix(match.Name, "DYLD_") {
+		role = dyldRoleNonPathVariable
+	}
+	var paths []dyldParsedPath
+	if dyldVariableHasPathList(role) {
+		paths = parseDyldPaths(match.ValueText, source.Home)
+	}
+	data := map[string]any{
+		"record_kind": dyldRecordKindVariable,
+		"source_type": source.SourceType,
+		"variable":    match.Name,
+		"value":       match.ValueText,
+		"value_type":  match.ValueType,
+		"path_role":   role,
+	}
+	if dyldVariableHasPathList(role) {
+		data["path_separator"] = ":"
+	}
+	if match.Value != nil {
+		if rawString, ok := match.Value.(string); !ok || rawString != match.ValueText {
+			data["value_raw"] = match.Value
+		}
+	}
+	if source.File != nil {
+		data["file"] = source.File
+	}
+	if source.Carrier != nil {
+		data["carrier"] = source.Carrier
+	}
+	if source.EnvBlock != nil {
+		data["environment_variables"] = source.EnvBlock
+	}
+	if source.Assignment != "" {
+		data["assignment"] = source.Assignment
+	}
+	if len(paths) > 0 {
+		data["parsed_paths"] = pathsToMaps(paths)
+	}
+
+	var anomalyReasons []string
+	if match.ValueText == "" {
+		anomalyReasons = append(anomalyReasons, "empty_value")
+	}
+	if role == dyldRoleInsertedLibrary {
+		var dylibs []map[string]any
+		seenDylibs := map[string]struct{}{}
+		skippedEnrichments := 0
+		for _, p := range paths {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if p.ResolutionError != "" {
+				anomalyReasons = append(anomalyReasons, "dylib_path_unresolved")
+				continue
+			}
+			canon := canonicalPath(p.Path)
+			if _, ok := seenDylibs[canon]; ok {
+				continue
+			}
+			seenDylibs[canon] = struct{}{}
+			if len(dylibs) >= maxDyldDylibEnrichments {
+				skippedEnrichments++
+				continue
+			}
+			info, reasons := w.buildDyldDylibInfo(ctx, p.Path)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			dylibs = append(dylibs, info)
+			anomalyReasons = append(anomalyReasons, reasons...)
+			w.stats.dylibsEnriched++
+		}
+		if skippedEnrichments > 0 {
+			data["dylib_enrichment_truncated"] = true
+			data["dylib_enrichment_skipped_count"] = skippedEnrichments
+			w.stats.dylibEnrichmentsSkipped += skippedEnrichments
+			log.Debug().
+				Str("source_path", source.SourcePath).
+				Int("max_enrichments", maxDyldDylibEnrichments).
+				Int("skipped", skippedEnrichments).
+				Msg("dyld_environment: inserted dylib enrichment cap reached")
+		}
+		if len(dylibs) > 0 {
+			data["dylibs"] = dylibs
+		}
+	}
+	if len(anomalyReasons) > 0 {
+		slices.Sort(anomalyReasons)
+		anomalyReasons = slices.Compact(anomalyReasons)
+		data["anomalous"] = true
+		data["anomaly_reasons"] = anomalyReasons
+	} else {
+		data["anomalous"] = false
+	}
+
+	w.stats.dyldVariablesFound++
+	return w.fn(newRecord(
+		dyldEnvironmentModuleName,
+		dyldEnvironmentCategory,
+		"kangal",
+		w.collectedAt,
+		source.EventTime,
+		source.EventDesc,
+		source.SourcePath,
+		source.Hostname,
+		source.Username,
+		data,
+	))
+}
+
+func (w *dyldEnvironmentWalk) emitStatus() error {
+	data := map[string]any{
+		"record_kind":                      dyldRecordKindStatus,
+		"plist_error_records":              w.stats.plistErrorRecords,
+		"source_type":                      dyldSourceStatus,
+		"source_types":                     []string{dyldSourceLaunchd, dyldSourceAppLSEnvironment, dyldSourceShell, dyldSourceLaunchctl},
+		"variables_matched":                dyldCollectedVariableList(),
+		"launchctl_variables":              w.dyldLaunchctlVariableList(),
+		"launchctl_scopes":                 w.launchctlScopes,
+		"app_roots":                        w.appRoots,
+		"launchd_dirs_scanned":             w.stats.launchdDirsScanned,
+		"launchd_dirs_absent":              w.stats.launchdDirsAbsent,
+		"launchd_plists_checked":           w.stats.launchdPlistsChecked,
+		"app_roots_scanned":                w.stats.appRootsScanned,
+		"app_roots_absent":                 w.stats.appRootsAbsent,
+		"app_bundles_checked":              w.stats.appBundlesChecked,
+		"app_info_plists_checked":          w.stats.appInfoPlistsChecked,
+		"shell_files_checked":              w.stats.shellFilesChecked,
+		"launchctl_variables_checked":      w.stats.launchctlVariablesChecked,
+		"launchctl_scopes_checked":         w.stats.launchctlScopesChecked,
+		"launchctl_getenv_calls":           w.stats.launchctlGetenvCalls,
+		"launchctl_gui_scopes_unavailable": w.stats.launchctlGUIScopesUnavailable,
+		"dyld_variables_found":             w.stats.dyldVariablesFound,
+		"dylibs_enriched":                  w.stats.dylibsEnriched,
+		"dylib_enrichments_skipped":        w.stats.dylibEnrichmentsSkipped,
+		"checksum_errors":                  w.stats.checksumErrors,
+		"malformed_environment_blocks":     w.stats.malformedEnvironmentBlocks,
+		"uses_shell_startup_collection":    true,
+	}
+	if w.stats.shellStartupStatus != nil {
+		data["shell_startup_status"] = w.stats.shellStartupStatus
+	}
+	if len(w.stats.fileErrors) > 0 {
+		data["file_errors"] = w.stats.fileErrors
+	}
+	// partial: any failure surfaced in this run (OUT-4, D4), a capped dylib
+	// enrichment and the nested shell scan's included.
+	lost := false
+	if w.homesDiscovered {
+		lost = addHomeDiscoveryOutcome(data, w.homeIssues)
+	}
+	data["partial"] = lost || len(w.stats.fileErrors) > 0 || w.stats.dylibEnrichmentsSkipped > 0 || w.stats.checksumErrors > 0 || w.stats.shellStartupStatus["partial"] == true
+	return w.fn(newRecord(
+		dyldEnvironmentModuleName,
+		dyldEnvironmentCategory,
+		"kangal",
+		w.collectedAt,
+		w.collectedAt,
+		"dyld environment collection status at collection time",
+		"",
+		cachedHostname(),
+		"",
+		data,
+	))
+}
+
+type dyldParsedPath struct {
+	Raw             string
+	Path            string
+	ResolutionError string
+}
+
+func pathsToMaps(paths []dyldParsedPath) []map[string]any {
+	out := make([]map[string]any, 0, len(paths))
+	for _, p := range paths {
+		m := map[string]any{"raw": p.Raw}
+		if p.Path != "" {
+			m["path"] = p.Path
+		}
+		if p.ResolutionError != "" {
+			m["resolution_error"] = p.ResolutionError
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func parseDyldPaths(value, home string) []dyldParsedPath {
+	value = stripMatchingQuotes(strings.TrimSpace(value))
+	parts := strings.Split(value, ":")
+	out := make([]dyldParsedPath, 0, len(parts))
+	for _, raw := range parts {
+		raw = strings.TrimSpace(raw)
+		p := dyldParsedPath{Raw: raw}
+		resolved, errMsg := resolveDyldPath(raw, home)
+		p.Path = resolved
+		p.ResolutionError = errMsg
+		out = append(out, p)
+	}
+	return out
+}
+
+func resolveDyldPath(raw, home string) (string, string) {
+	path := stripMatchingQuotes(strings.TrimSpace(raw))
+	if path == "" {
+		return "", "empty path"
+	}
+	if strings.Contains(path, "$(") || strings.Contains(path, "`") {
+		return "", "command substitution cannot be resolved at rest"
+	}
+	if home != "" {
+		path = strings.ReplaceAll(path, "${HOME}", home)
+		path = strings.ReplaceAll(path, "$HOME", home)
+		if path == "~" {
+			path = home
+		} else if strings.HasPrefix(path, "~/") {
+			path = home + path[1:]
+		}
+	}
+	if strings.Contains(path, "$") {
+		return path, "environment variable expansion cannot be resolved at rest"
+	}
+	if !filepath.IsAbs(path) {
+		return path, "relative path cannot be resolved at rest"
+	}
+	return filepath.Clean(path), ""
+}
+
+func dyldPathRole(variable string) string {
+	switch variable {
+	case "DYLD_INSERT_LIBRARIES":
+		return dyldRoleInsertedLibrary
+	case "DYLD_LIBRARY_PATH":
+		return dyldRoleLibrarySearchPath
+	case "DYLD_FRAMEWORK_PATH":
+		return dyldRoleFrameworkSearchPath
+	case "DYLD_FALLBACK_LIBRARY_PATH":
+		return dyldRoleFallbackLibrarySearchPath
+	case "DYLD_FALLBACK_FRAMEWORK_PATH":
+		return dyldRoleFallbackFrameworkSearchPath
+	case "DYLD_VERSIONED_LIBRARY_PATH":
+		return dyldRoleVersionedLibrarySearchPath
+	case "DYLD_VERSIONED_FRAMEWORK_PATH":
+		return dyldRoleVersionedFrameworkSearchPath
+	default:
+		return ""
+	}
+}
+
+func isCollectedDyldVariable(variable string) bool {
+	return dyldPathRole(variable) != ""
+}
+
+func dyldVariableHasPathList(role string) bool {
+	switch role {
+	case dyldRoleInsertedLibrary,
+		dyldRoleLibrarySearchPath,
+		dyldRoleFrameworkSearchPath,
+		dyldRoleFallbackLibrarySearchPath,
+		dyldRoleFallbackFrameworkSearchPath,
+		dyldRoleVersionedLibrarySearchPath,
+		dyldRoleVersionedFrameworkSearchPath:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path string) (map[string]any, []string) {
+	canon := canonicalPath(path)
+	data := map[string]any{"path": path}
+	if canon != path {
+		data["canonical_path"] = canon
+	}
+	var reasons []string
+
+	fi, err := os.Stat(canon)
+	if err != nil {
+		data["stat_error"] = err.Error()
+		if errors.Is(err, fs.ErrNotExist) {
+			reasons = append(reasons, "dylib_missing")
+		} else {
+			reasons = append(reasons, "dylib_stat_error")
+		}
+		return data, reasons
+	}
+	if !fi.Mode().IsRegular() {
+		data["stat_error"] = "path is not a regular file"
+		if fi.IsDir() {
+			reasons = append(reasons, "dylib_is_directory")
+		} else {
+			reasons = append(reasons, "dylib_non_regular")
+		}
+		return data, reasons
+	}
+	data["file"] = buildFileMetadata(canon, fi).toMap()
+
+	reference, err := w.sha1.Observe(ctx, canon)
+	referenceReady := err == nil
+	if err == nil {
+		var result collection.SHA1Result
+		result, err = w.sha1.Digest(ctx, reference)
+		if err == nil {
+			data["sha1"] = result.Digest
+		}
+	}
+	if err != nil {
+		data["checksum_error"] = err.Error()
+		w.stats.checksumErrors++
+		reasons = append(reasons, "dylib_checksum_error")
+	}
+	if err := ctx.Err(); err != nil {
+		return data, reasons
+	}
+
+	var signing signedInfo
+	var notarization notarizationInfo
+	if referenceReady {
+		signingResult, signingErr := w.codeSign.Inspect(ctx, reference)
+		signing = signedInfoFromResult(signingResult, signingErr)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return data, reasons
+		}
+		assessmentTarget, isBundle := notarizationAssessmentTarget(reference.Path)
+		var notarizationResult collection.NotarizationResult
+		var notarizationErr error
+		if isBundle {
+			notarizationResult, notarizationErr = w.notarization.AssessBundle(
+				ctx,
+				assessmentTarget,
+				collection.NotarizationAssessmentExecute,
+			)
+		} else {
+			notarizationResult, notarizationErr = w.notarization.Assess(
+				ctx,
+				reference,
+				collection.NotarizationAssessmentExecute,
+			)
+		}
+		if notarizationResult.AssessmentTarget == "" {
+			notarizationResult.AssessmentTarget = assessmentTarget
+		}
+		notarization = notarizationInfoFromResult(notarizationResult, notarizationErr)
+	} else {
+		signing.Error = "file observation failed; signing assessment skipped"
+		notarization.Error = "file observation failed; notarization assessment skipped"
+	}
+	if err := ctx.Err(); err != nil {
+		return data, reasons
+	}
+	data["signing"] = signing.toMap()
+	data["notarization"] = notarization.toMap()
+	if !signing.Signed {
+		reasons = append(reasons, "dylib_unsigned")
+	}
+	if notarization.confirmedNotNotarized() {
+		reasons = append(reasons, "dylib_not_notarized")
+	}
+
+	return data, reasons
+}
+
+func environmentMapFromAny(v any) (map[string]any, bool, bool) {
+	if v == nil {
+		return nil, false, false
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		return t, true, false
+	default:
+		return nil, false, true
+	}
+}
+
+func dyldVariablesFromEnvironment(env map[string]any) []dyldVariableMatch {
+	out := make([]dyldVariableMatch, 0, len(env))
+	seen := map[string]struct{}{}
+	for _, key := range dyldCollectedVariables {
+		value := env[key]
+		if value == nil {
+			continue
+		}
+		valueText := dyldStringFromAny(value)
+		out = append(out, dyldVariableMatch{
+			Name:      key,
+			Value:     value,
+			ValueText: valueText,
+			ValueType: fmt.Sprintf("%T", value),
+			PathRole:  dyldPathRole(key),
+		})
+		seen[key] = struct{}{}
+	}
+	var extraKeys []string
+	for key := range env {
+		if !strings.HasPrefix(key, "DYLD_") {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		extraKeys = append(extraKeys, key)
+	}
+	slices.Sort(extraKeys)
+	for _, key := range extraKeys {
+		value := env[key]
+		out = append(out, dyldVariableMatch{
+			Name:      key,
+			Value:     value,
+			ValueText: dyldStringFromAny(value),
+			ValueType: fmt.Sprintf("%T", value),
+			PathRole:  dyldRoleNonPathVariable,
+		})
+	}
+	return out
+}
+
+func dyldStringFromAny(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case fmt.Stringer:
+		return t.String()
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+type dyldShellAssignment struct {
+	Variable string
+	Value    string
+	Raw      string
+}
+
+var (
+	dyldShellAssignRe       = regexp.MustCompile(`(?m)(?:^|[;&|])[[:space:]]*(?:export[[:space:]]+)?(DYLD_[A-Za-z0-9_]+)=("[^"]*"|'[^']*'|[^[:space:];&|<>()]+)`)
+	dyldShellLaunchctlSetRe = regexp.MustCompile(`(?m)(?:^|[;&|])[[:space:]]*launchctl[[:space:]]+setenv[[:space:]]+(DYLD_[A-Za-z0-9_]+)[[:space:]]+("[^"]*"|'[^']*'|[^[:space:];&|<>()]+)`)
+)
+
+func parseDyldShellAssignments(content []byte) []dyldShellAssignment {
+	var out []dyldShellAssignment
+	for _, match := range dyldShellAssignRe.FindAllSubmatch(content, -1) {
+		variable, value := string(match[1]), string(match[2])
+		out = append(out, dyldShellAssignment{
+			Variable: variable,
+			Value:    value,
+			Raw:      variable + "=" + value,
+		})
+	}
+	for _, match := range dyldShellLaunchctlSetRe.FindAllSubmatch(content, -1) {
+		variable, value := string(match[1]), string(match[2])
+		out = append(out, dyldShellAssignment{
+			Variable: variable,
+			Value:    value,
+			Raw:      "launchctl setenv " + variable + " " + value,
+		})
+	}
+	return out
+}
+
+func (w *dyldEnvironmentWalk) addShellStartupFileIssue(r types.Record, contentErr error) {
+	errMsg := "shell startup content unavailable; DYLD assignments cannot be inspected"
+	if readErr, ok := r.Data["read_error"].(string); ok && readErr != "" {
+		errMsg = readErr
+	}
+	if contentErr != nil {
+		errMsg = contentErr.Error()
+	}
+
+	fields := map[string]any{"source_type": dyldSourceShell}
+	for sourceKey, targetKey := range map[string]string{
+		"source_type":         "shell_source_type",
+		"record_kind":         "shell_record_kind",
+		"file":                "file",
+		"read_error":          "read_error",
+		"integrity_issues":    "integrity_issues",
+		"content_truncated":   "content_truncated",
+		"scope":               "shell_scope",
+		"load_phase":          "shell_load_phase",
+		"shell_family":        "shell_family",
+		"referenced_by":       "referenced_by",
+		"reference_kind":      "reference_kind",
+		"reference_directive": "reference_directive",
+		"ref_depth":           "ref_depth",
+	} {
+		if value, ok := r.Data[sourceKey]; ok {
+			fields[targetKey] = value
+		}
+	}
+	w.stats.addFileErrorWithFields(r.SourcePath, errMsg, fields)
+	log.Debug().Str("path", r.SourcePath).Err(contentErr).Msg("dyld_environment: shell startup content unavailable; DYLD assignments cannot be inspected")
+}
+
+func shellRecordContent(data map[string]any) ([]byte, bool, error) {
+	if raw, ok := data["content_raw"].(string); ok {
+		return []byte(raw), true, nil
+	}
+	if encoded, ok := data["content_base64"].(string); ok {
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err == nil {
+			return decoded, true, nil
+		}
+		return nil, false, fmt.Errorf("shell startup content_base64 decode failed: %w", err)
+	}
+	return nil, false, errors.New("shell startup record missing both content_raw and content_base64")
+}
+
+func cloneMapAny(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return cloneMapAny(t)
+	case []map[string]any:
+		out := make([]map[string]any, len(t))
+		for i, item := range t {
+			out[i] = cloneMapAny(item)
+		}
+		return out
+	case []string:
+		return slices.Clone(t)
+	case []any:
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = cloneAny(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func resolveLaunchctlEnvironmentVariable(ctx context.Context, scope dyldLaunchctlScope, variable string) (string, error) {
+	callCtx, cancel := context.WithTimeout(ctx, launchctlTimeout)
+	defer cancel()
+	args := []string{"getenv", variable}
+	if strings.HasPrefix(scope.Name, "gui/") {
+		args = []string{"asuser", strconv.FormatUint(scope.UID, 10), "launchctl", "getenv", variable}
+	}
+	cmd := launchctlCommand(callCtx, args...)
+	output, err := cmd.CombinedOutput()
+	value := strings.TrimSpace(string(output))
+	if err != nil {
+		if strings.HasPrefix(scope.Name, "gui/") && isLaunchctlScopeUnavailable(value) {
+			return value, fmt.Errorf("%w: launchctl %s getenv %s: %v: %s", errDyldLaunchctlScopeUnavailable, scope.Name, variable, err, value)
+		}
+		scopeText := scope.Name
+		if scopeText == "" {
+			scopeText = "current_bootstrap"
+		}
+		if value != "" {
+			return value, fmt.Errorf("launchctl %s getenv %s: %w: %s", scopeText, variable, err, value)
+		}
+		return value, fmt.Errorf("launchctl %s getenv %s: %w", scopeText, variable, err)
+	}
+	return value, nil
+}
+
+func isLaunchctlScopeUnavailable(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "could not find domain") ||
+		strings.Contains(lower, "no such process") ||
+		strings.Contains(lower, "bootstrap failed") ||
+		strings.Contains(lower, "domain does not exist")
+}
+
+func (w *dyldEnvironmentWalk) dyldLaunchctlVariableList() []string {
+	if len(w.overrides.launchctlVariables) > 0 {
+		out := make([]string, 0, len(w.overrides.launchctlVariables))
+		seen := map[string]struct{}{}
+		for _, variable := range w.overrides.launchctlVariables {
+			if !isCollectedDyldVariable(variable) {
+				continue
+			}
+			if _, ok := seen[variable]; ok {
+				continue
+			}
+			seen[variable] = struct{}{}
+			out = append(out, variable)
+		}
+		return out
+	}
+	return dyldCollectedVariableList()
+}
+
+func (w *dyldEnvironmentWalk) dyldLaunchctlScopeList(ctx context.Context) ([]dyldLaunchctlScope, error) {
+	if len(w.overrides.launchctlScopes) > 0 {
+		return slices.Clone(w.overrides.launchctlScopes), nil
+	}
+	homes, err := w.homes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scopes := []dyldLaunchctlScope{{Name: "current_bootstrap"}}
+	for _, uh := range homes {
+		if uh.UID == 0 {
+			continue
+		}
+		// The gui domain is a UID fact; the account name comes from the
+		// directory service ("" for a home with no account, ACQ-6); the
+		// current user's fallback home keeps its account-database name (D6).
+		scopes = append(scopes, dyldLaunchctlScope{
+			Name: fmt.Sprintf("gui/%d", uh.UID),
+			UID:  uh.UID,
+			Home: uh.Home,
+			User: uh.Username,
+		})
+	}
+	return scopes, nil
+}
+
+func dyldLaunchctlScopeNames(scopes []dyldLaunchctlScope) []string {
+	names := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		names = append(names, scope.Name)
+	}
+	return names
+}
+
+func dyldCollectedVariableList() []string {
+	return slices.Clone(dyldCollectedVariables)
+}
+
+func dedupeCleanPaths(paths []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+	}
+	return out
+}
+
+func pathDepth(root, path string) int {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." {
+		return 0
+	}
+	return strings.Count(rel, string(os.PathSeparator)) + 1
+}

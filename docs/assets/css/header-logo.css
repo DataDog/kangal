@@ -1,0 +1,95 @@
+/*
+ * Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+ * This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+ */
+
+/* Hide common theme-provided logos so only the custom Kangal icon shows */
+header .md-header__button.md-logo,
+.md-logo,
+.navbar-brand img:not([data-kangal-logo]),
+.navbar-brand svg,
+header .logo img:not([data-kangal-logo]),
+header .logo svg,
+header .brand img:not([data-kangal-logo]),
+header .brand svg,
+header [class*="logo"] svg,
+header [class*="logo"] img:not([data-kangal-logo]) {
+  display: none !important;
+}
+
+/* Hide inline icons inside typical title containers (some themes render an SVG mark here) */
+header .md-header__title > svg,
+header .md-header__title > img:not([data-kangal-logo]),
+header .md-header__title svg,
+.navbar-brand > svg,
+.navbar-brand > img:not([data-kangal-logo]),
+header .site-name > svg,
+header .site-name > img:not([data-kangal-logo]) {
+  display: none !important;
+}
+
+/* Tighten spacing so the custom icon sits close to the text */
+header .md-header__title,
+.navbar-brand,
+header .site-name {
+  padding-left: 0 !important;
+  margin-left: 0 !important;
+  gap: 0 !important;
+}
+
+header .md-header__title a,
+.navbar-brand a,
+header .site-name a {
+  padding-left: 0 !important;
+  margin-left: 0 !important;
+}
+
+header img[data-kangal-logo] {
+  margin-right: 2px !important;
+  display: inline-block;
+  width: 40px !important;
+  height: 40px !important;
+  vertical-align: middle;
+}
+
+/* Collapse decorative span container that remains even when its SVG is hidden */
+header .md-header__title span.size-8.flex.flex-row.justify-center.items-center,
+header .md-header__title span.size-5.flex.flex-row.justify-center.items-center,
+header .navbar-brand span.size-8.flex.flex-row.justify-center.items-center,
+header .site-name span.size-8.flex.flex-row.justify-center.items-center {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+/* Enlarge the site title text alongside the icon */
+header .md-header__title,
+header .md-header__title a,
+.navbar-brand,
+.navbar-brand a,
+header .site-name,
+header .site-name a {
+  font-size: 22px !important; /* increase from default ~16px */
+  line-height: 1.25 !important;
+  font-weight: 600 !important;
+}
+
+/* Lift the header anchor height and adjust gap for the container you shared */
+header a[data-slot="button"] {
+  height: 40px !important; /* accommodate larger 64px icon */
+  gap: 8px !important;
+  align-items: center !important;
+  font-size: 22px !important; /* ensure text scales even if outside .md-header__title */
+}
+
+/* Make the H1 in the anchor larger */
+header a[data-slot="button"] h1,
+header h1.pr-2 {
+  font-size: 22px !important; /* override theme text-sm */
+  line-height: 1.2 !important;
+  margin: 0 !important;
+}
+
+

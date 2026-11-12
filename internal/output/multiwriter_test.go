@@ -1,0 +1,177 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+package output
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"kangal/internal/types"
+)
+
+func TestMultiWriterCloseReportsEveryModuleFailure(t *testing.T) {
+	firstErr := errors.New("first close failed")
+	secondErr := errors.New("second close failed")
+	first := &failingWriteCloser{closeErr: firstErr}
+	second := &failingWriteCloser{closeErr: secondErr}
+	writer := &multiWriter{
+		writers: map[string]moduleOutput{
+			"module_b": {writer: &jsonWriter{w: bufio.NewWriter(second), out: second}, path: "browser/module-b.json"},
+			"module_a": {writer: &jsonWriter{w: bufio.NewWriter(first), out: first}, path: "system/module-a.json"},
+		},
+	}
+
+	err := writer.Close()
+	if !errors.Is(err, firstErr) {
+		t.Errorf("Close() error = %v, want %v", err, firstErr)
+	}
+	if !errors.Is(err, secondErr) {
+		t.Errorf("Close() error = %v, want %v", err, secondErr)
+	}
+	if first.closeCalls != 1 || second.closeCalls != 1 {
+		t.Errorf("Close() calls = (%d, %d), want (1, 1)", first.closeCalls, second.closeCalls)
+	}
+	message := err.Error()
+	if !strings.Contains(message, "module_a at system/module-a.json") {
+		t.Errorf("Close() error does not identify module_a output: %v", err)
+	}
+	if !strings.Contains(message, "module_b at browser/module-b.json") {
+		t.Errorf("Close() error does not identify module_b output: %v", err)
+	}
+	if strings.Index(message, "module_a") > strings.Index(message, "module_b") {
+		t.Errorf("Close() error order is not deterministic: %v", err)
+	}
+}
+
+func TestMultiWriterWriteAndFlushErrorsIdentifyModule(t *testing.T) {
+	writeErr := errors.New("write failed")
+	writer := &multiWriter{
+		writers: map[string]moduleOutput{
+			"module_a": {writer: &jsonWriter{compressionErr: writeErr}, path: "system/module-a.json.gz"},
+		},
+	}
+
+	err := writer.Write(t.Context(), types.Record{Module: "module_a"})
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Write() error = %v, want %v", err, writeErr)
+	}
+	if !strings.Contains(err.Error(), "module_a") {
+		t.Errorf("Write() error does not identify module_a: %v", err)
+	}
+	if err := writer.Flush(); !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "module_a") {
+		t.Errorf("Flush() error = %v, want module_a and %v", err, writeErr)
+	}
+}
+
+func TestMultiWriterCreatesPrivateDirectories(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writer, err := newMultiWriter(true)
+	if err != nil {
+		t.Fatalf("newMultiWriter() error = %v", err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = writer.Close()
+		}
+	})
+
+	if err := writer.Write(t.Context(), types.Record{
+		Module:   "test_module",
+		Category: "test",
+	}); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	closed = true
+
+	for _, path := range []string{writer.baseDir, filepath.Join(writer.baseDir, "test")} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got&0077 != 0 {
+			t.Errorf("%s mode = %04o, want no group or other permissions", path, got)
+		}
+	}
+}
+
+func TestMultiWriterFileNamesAndContent(t *testing.T) {
+	tests := []struct {
+		name       string
+		module     string
+		compressed bool
+		filename   string
+	}{
+		{
+			name:     "plain",
+			module:   "chrome_history",
+			filename: "chrome-history.json",
+		},
+		{
+			name:       "compressed",
+			module:     "safari_history",
+			compressed: true,
+			filename:   "safari-history.json.gz",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			writer := &multiWriter{
+				baseDir:  t.TempDir(),
+				compress: test.compressed,
+				writers:  make(map[string]moduleOutput),
+			}
+			closed := false
+			t.Cleanup(func() {
+				if !closed {
+					if err := writer.Close(); err != nil {
+						t.Errorf("close multi-writer: %v", err)
+					}
+				}
+			})
+
+			record := types.Record{
+				Module:   test.module,
+				Category: "browser",
+				Data:     map[string]any{"url": "https://example.com"},
+			}
+			if err := writer.Write(t.Context(), record); err != nil {
+				t.Fatalf("write record: %v", err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatalf("close multi-writer: %v", err)
+			}
+			closed = true
+
+			path := filepath.Join(writer.baseDir, "browser", test.filename)
+			var data []byte
+			if test.compressed {
+				data = readGzipFile(t, path)
+			} else {
+				var err error
+				data, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read %s: %v", path, err)
+				}
+			}
+
+			var written types.Record
+			if err := json.Unmarshal(data, &written); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			if written.Module != test.module {
+				t.Errorf("module = %q, want %q", written.Module, test.module)
+			}
+		})
+	}
+}

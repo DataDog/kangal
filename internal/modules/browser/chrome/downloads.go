@@ -1,0 +1,765 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package chrome
+
+import (
+	"context"
+	"crypto/sha1"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
+
+	"kangal/internal/collection"
+	"kangal/internal/modules/browser"
+	"kangal/internal/registry"
+	"kangal/internal/types"
+)
+
+const downloadsModuleName = "chrome_downloads"
+
+type downloadsModule struct {
+	homes           []string
+	readProfiles    func(*os.File) ([]os.DirEntry, error)
+	readProfileLink func(int, string) (string, error)
+}
+
+func (downloadsModule) Name() string { return downloadsModuleName }
+func (downloadsModule) Description() string {
+	return "Chrome download records, URL chains, and transfer slices"
+}
+func (downloadsModule) Category() string            { return "browser" }
+func (downloadsModule) Plan() collection.ModulePlan { return collection.ModulePlan{} }
+func init()                                         { registry.Register(downloadsModule{}) }
+
+type downloadsSinkError struct{ err error }
+
+func (e downloadsSinkError) Error() string { return e.err.Error() }
+func (e downloadsSinkError) Unwrap() error { return e.err }
+
+type downloadsState struct {
+	ctx                                                                          context.Context
+	snapshot                                                                     collection.Snapshot
+	emit                                                                         func(types.Record) error
+	profiles, downloads, chains, slices, orphans, recovery, unassociated, issues int
+	incompleteCounts                                                             bool
+}
+
+func (s *downloadsState) record(info profileInfo, path, kind string, data map[string]any, event time.Time, desc string) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	data["record_kind"] = kind
+	data["chrome_profile"] = map[string]any{"directory": info.profileName, "browser": info.browserName}
+	err := s.emit(types.Record{Module: downloadsModuleName, Category: "browser", CollectionID: s.snapshot.CollectionID(), Hostname: s.snapshot.Hostname(), Username: info.username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data})
+	if err != nil {
+		return downloadsSinkError{err}
+	}
+	return nil
+}
+func (s *downloadsState) issue(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	s.issues++
+	switch stage {
+	case "browser_discovery", "profile_discovery", "profile_symlink", "acquisition", "sqlite_open", "sqlite_integrity":
+		s.incompleteCounts = true
+	}
+	log.Debug().Str("module", downloadsModuleName).Str("path", path).Str("stage", stage).Err(err).Msg("chrome_downloads: source evidence is partial")
+	if evidence == nil {
+		evidence = map[string]any{}
+	}
+	var link *collection.FileSymlinkError
+	if errors.As(err, &link) {
+		evidence["refused_component"] = map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}
+	}
+	evidence["stage"] = stage
+	evidence["error"] = err.Error()
+	evidence["evidence_partial"] = true
+	return s.record(info, path, "collection_error", evidence, s.snapshot.StartedAt(), "collection start time; source event time unavailable")
+}
+
+func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := &downloadsState{ctx: ctx, snapshot: run.Snapshot(), emit: emit}
+	log.Debug().Str("module", downloadsModuleName).Msg("chrome_downloads: starting collection")
+	homes := m.homes
+	if homes == nil {
+		homes = browser.BuildCandidateHomes("")
+	}
+	for _, home := range homes {
+		for _, variant := range chromeVariants {
+			root := filepath.Join(home, "Library", "Application Support", variant.dir)
+			info := profileInfo{username: filepath.Base(home), browserName: variant.name}
+			dir, err := downloadsOpenDirectory(root)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				if err = s.issue(info, root, "browser_discovery", err, nil); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := s.profileRoot(info, root, dir, m.readProfiles, m.readProfileLink); err != nil {
+				return err
+			}
+		}
+	}
+	log.Debug().Str("module", downloadsModuleName).Int("profiles", s.profiles).Int("downloads", s.downloads).Int("errors", s.issues).Msg("chrome_downloads: collection finished")
+	return s.record(profileInfo{}, "", "collection_status", map[string]any{"profiles": s.profiles, "download_records": s.downloads, "url_chain_rows": s.chains, "slice_rows": s.slices, "orphan_records": s.orphans, "recovery_records": s.recovery, "unassociated_records": s.unassociated, "errors": s.issues, "evidence_partial": s.issues > 0, "acquisition_is_atomic": false, "companion_counts_complete": !s.incompleteCounts}, s.snapshot.StartedAt(), "collection start time")
+}
+
+// Each root descriptor stays open through enumeration and relative link reads,
+// and closes before another browser root is opened, including on sink failure.
+func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File, readProfiles func(*os.File) ([]os.DirEntry, error), readlink func(int, string) (string, error)) (retErr error) {
+	rootInfo := info
+	defer func() {
+		if err := dir.Close(); err != nil {
+			if retErr != nil {
+				retErr = errors.Join(retErr, err)
+			} else {
+				retErr = s.issue(rootInfo, root, "profile_discovery", err, nil)
+			}
+		}
+	}()
+	if readProfiles == nil {
+		readProfiles = func(f *os.File) ([]os.DirEntry, error) { return f.ReadDir(-1) }
+	}
+	if readlink == nil {
+		readlink = downloadsReadlink
+	}
+	entries, readErr := readProfiles(dir)
+	if readErr != nil {
+		if err := s.issue(info, root, "profile_discovery", readErr, nil); err != nil {
+			return err
+		}
+	}
+	for _, entry := range entries {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		info.profileName = entry.Name()
+		info.profilePath = filepath.Join(root, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			evidence, err := downloadsProfileLink(dir, entry.Name(), readlink)
+			if err := s.issue(info, info.profilePath, "profile_symlink", errors.Join(errors.New("profile symlink not traversed"), err), evidence); err != nil {
+				return err
+			}
+			continue
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(info.profilePath, "History")
+		// A History-only profile remains discoverable after Preferences deletion.
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		s.profiles++
+		log.Debug().Str("module", downloadsModuleName).Str("path", path).Msg("chrome_downloads: processing profile")
+		if err := s.profile(info, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) (string, error)) (map[string]any, error) {
+	evidence := map[string]any{"target_followed": false, "identity": nil, "identity_after": nil, "symlink_target": nil, "target_association_unknown": true}
+	id, err := downloadStat(dir, name)
+	if err == nil {
+		evidence["identity"] = id
+		if id.Mode&unix.S_IFMT != unix.S_IFLNK {
+			err = errors.New("enumerated profile is no longer a symlink")
+		}
+	}
+	if err != nil {
+		evidence["symlink_observation_error"] = err.Error()
+		return evidence, err
+	}
+	return downloadsLinkObservation(dir, name, id, readlink)
+}
+
+func downloadsLinkObservation(dir *os.File, name string, id downloadFileIdentity, readlink func(int, string) (string, error)) (map[string]any, error) {
+	target, readErr := readlink(int(dir.Fd()), name)
+	evidence := map[string]any{"target_followed": false, "identity": id, "identity_after": nil, "symlink_target": target}
+	after, statErr := downloadStat(dir, name)
+	if statErr == nil {
+		evidence["identity_after"] = after
+	}
+	err := errors.Join(readErr, statErr)
+	if statErr == nil && id != after {
+		err = errors.Join(err, errors.New("source link identity changed during target observation"))
+	}
+	evidence["target_association_unknown"] = err != nil
+	if err != nil {
+		evidence["symlink_observation_error"] = err.Error()
+	}
+	return evidence, err
+}
+
+// downloadsOpenDirectory opens every component without following symlinks.
+func downloadsOpenDirectory(path string) (*os.File, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, errors.New("directory path must be absolute and clean")
+	}
+	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	components := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	for index, part := range components {
+		if part == "" {
+			continue
+		}
+		next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if e != nil {
+			var st unix.Stat_t
+			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
+				target, linkErr := downloadsReadlink(fd, part)
+				_ = unix.Close(fd)
+				identity := collection.FileIdentity{Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode), LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags, ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec, MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec, CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec, BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec}
+				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: identity}, linkErr)
+			}
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("open directory component %q: %w", part, e)
+		}
+		_ = unix.Close(fd)
+		fd = next
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+type downloadFileIdentity struct {
+	Device uint64        `json:"device"`
+	Inode  uint64        `json:"inode"`
+	Size   int64         `json:"size"`
+	Mode   uint32        `json:"mode"`
+	UID    uint32        `json:"uid"`
+	GID    uint32        `json:"gid"`
+	Mtime  unix.Timespec `json:"mtime"`
+	Ctime  unix.Timespec `json:"ctime"`
+}
+
+func downloadIdentity(st unix.Stat_t) downloadFileIdentity {
+	return downloadFileIdentity{uint64(st.Dev), st.Ino, st.Size, uint32(st.Mode), st.Uid, st.Gid, st.Mtim, st.Ctim}
+}
+func downloadStat(dir *os.File, name string) (downloadFileIdentity, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	return downloadIdentity(st), err
+}
+
+var downloadSidecars = []string{"", "-wal", "-shm", "-journal"}
+
+// stageDownloads owns all source bytes. SQLite receives only the private copy.
+func stageDownloads(ctx context.Context, source string, afterCopy func()) (string, map[string]any, func(), error) {
+	return stageDownloadsWithReadlink(ctx, source, afterCopy, downloadsReadlink)
+}
+
+// The readlink seam permits deterministic entry-replacement tests without host overrides.
+func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy func(), readlink func(int, string) (string, error)) (string, map[string]any, func(), error) {
+	dir, err := downloadsOpenDirectory(filepath.Dir(source))
+	if err != nil {
+		return "", nil, func() {}, err
+	}
+	defer dir.Close()
+	temp, err := os.MkdirTemp("", "kangal-chrome-downloads-copy-")
+	if err != nil {
+		return "", nil, func() {}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(temp) }
+	acquired := map[string]any{"acquisition_is_atomic": false, "method": "no_follow_byte_copy", "files": map[string]any{}}
+	fail := func(e error) (string, map[string]any, func(), error) { cleanup(); return "", acquired, func() {}, e }
+	before := map[string]downloadFileIdentity{}
+	name := filepath.Base(source)
+	for _, suffix := range downloadSidecars {
+		id, e := downloadStat(dir, name+suffix)
+		if errors.Is(e, os.ErrNotExist) && suffix != "" {
+			acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": false}
+			continue
+		}
+		if e != nil {
+			return fail(e)
+		}
+		if id.Mode&unix.S_IFMT != unix.S_IFREG {
+			evidence := map[string]any{"present": true, "identity": id, "target_followed": false}
+			var linkErr error
+			if id.Mode&unix.S_IFMT == unix.S_IFLNK {
+				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, id, readlink)
+				evidence["present"] = true
+			}
+			acquired["files"].(map[string]any)["History"+suffix] = evidence
+			return fail(errors.Join(fmt.Errorf("History%s is not a regular file; target not read", suffix), linkErr))
+		}
+		before[suffix] = id
+	}
+	for _, suffix := range downloadSidecars {
+		id, present := before[suffix]
+		if !present {
+			continue
+		}
+		fd, e := unix.Openat(int(dir.Fd()), name+suffix, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if e != nil {
+			return fail(e)
+		}
+		in := os.NewFile(uintptr(fd), name+suffix)
+		var st unix.Stat_t
+		e = unix.Fstat(fd, &st)
+		if e != nil || downloadIdentity(st) != id {
+			_ = in.Close()
+			return fail(errors.New("source identity changed before copy"))
+		}
+		out, e := os.OpenFile(filepath.Join(temp, "History"+suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if e != nil {
+			_ = in.Close()
+			return fail(e)
+		}
+		// SHA-1 identifies acquired bytes for forensic correlation, not authentication.
+		// no-dd-sa:datadog/go-weakhash
+		hash := sha1.New()
+		n, e := downloadsCopy(ctx, io.MultiWriter(out, hash), in)
+		closeErr := out.Close()
+		postErr := unix.Fstat(fd, &st)
+		_ = in.Close()
+		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "identity": id, "copied_bytes": n, "sha1": fmt.Sprintf("%x", hash.Sum(nil))}
+		if e != nil {
+			return fail(e)
+		}
+		if closeErr != nil {
+			return fail(closeErr)
+		}
+		if postErr != nil || downloadIdentity(st) != id || n != id.Size {
+			return fail(errors.New("source changed during copy"))
+		}
+	}
+	if afterCopy != nil {
+		afterCopy()
+	}
+	for _, suffix := range downloadSidecars {
+		after, e := downloadStat(dir, name+suffix)
+		id, present := before[suffix]
+		if !present && errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil || !present || id != after {
+			return fail(errors.New("database or sidecar set changed during acquisition"))
+		}
+	}
+	// Reopen the complete parent path to detect an ancestor rename or replacement.
+	verify, e := downloadsOpenDirectory(filepath.Dir(source))
+	if e != nil {
+		return fail(e)
+	}
+	a, statErr := dir.Stat()
+	b, e := verify.Stat()
+	_ = verify.Close()
+	if statErr != nil || e != nil || !os.SameFile(a, b) {
+		return fail(errors.New("source parent identity changed"))
+	}
+	return filepath.Join(temp, "History"), acquired, cleanup, nil
+}
+func downloadsCopy(ctx context.Context, out io.Writer, in io.Reader) (int64, error) {
+	buf := make([]byte, 64*1024)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, e := in.Read(buf)
+		if n > 0 {
+			w, err := out.Write(buf[:n])
+			total += int64(w)
+			if err != nil {
+				return total, err
+			}
+			if w != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if e == io.EOF {
+			return total, nil
+		}
+		if e != nil {
+			return total, e
+		}
+	}
+}
+
+func (s *downloadsState) profile(info profileInfo, source string) error {
+	staged, acquired, cleanup, err := stageDownloads(s.ctx, source, nil)
+	defer cleanup()
+	if err != nil {
+		if s.ctx.Err() != nil {
+			return s.ctx.Err()
+		}
+		return s.issue(info, source, "acquisition", err, map[string]any{"acquisition": acquired})
+	}
+	uri := url.URL{Scheme: "file", Path: staged}
+	db, err := sql.Open("sqlite", uri.String()+"?mode=rw")
+	if err != nil {
+		return s.issue(info, source, "sqlite_open", err, map[string]any{"acquisition": acquired})
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var integrity string
+	if err = db.QueryRowContext(s.ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		if err == nil {
+			err = fmt.Errorf("SQLite integrity check: %s", integrity)
+		}
+		if err = s.issue(info, source, "sqlite_integrity", err, map[string]any{"acquisition": acquired}); err != nil {
+			return err
+		}
+	}
+	// Preserve table rows separately first; bounded per-download queries avoid a full result catalog.
+	tables := map[string][]browser.ColumnInfo{}
+	for _, table := range []string{"downloads", "downloads_url_chains", "downloads_slices"} {
+		cols, e := downloadsTableColumns(s.ctx, db, table)
+		if e != nil || len(cols) == 0 {
+			if table != "downloads" {
+				s.incompleteCounts = true
+			}
+			if e == nil {
+				e = fmt.Errorf("missing or unsupported table %s", table)
+			}
+			if err = s.issue(info, source, "schema", e, map[string]any{"table": table, "acquisition": acquired}); err != nil {
+				return err
+			}
+			continue
+		}
+		tables[table] = cols
+		key := "id"
+		if table == "downloads_slices" {
+			key = "download_id"
+		}
+		if !downloadsHasColumn(cols, key) {
+			if err = s.issue(info, source, "schema", fmt.Errorf("table %s lacks association column %s; rows remain unassociated", table, key), map[string]any{"table": table, "association_column": key, "acquisition": acquired}); err != nil {
+				return err
+			}
+		}
+		if table != "downloads" {
+			var n int
+			if err = db.QueryRowContext(s.ctx, "SELECT count(*) FROM "+downloadsQuote(table)).Scan(&n); err != nil {
+				s.incompleteCounts = true
+				if s.ctx.Err() != nil {
+					return s.ctx.Err()
+				}
+				if err = s.issue(info, source, "companion_count", err, map[string]any{"table": table, "acquisition": acquired}); err != nil {
+					return err
+				}
+				continue
+			}
+			if table == "downloads_url_chains" {
+				s.chains += n
+			} else {
+				s.slices += n
+			}
+		}
+	}
+	secondary, openErr := sql.Open("sqlite", uri.String()+"?mode=ro")
+	if openErr != nil {
+		return s.issue(info, source, "sqlite_open", openErr, map[string]any{"acquisition": acquired})
+	}
+	defer secondary.Close()
+	secondary.SetMaxOpenConns(1)
+	var primaryScanError error
+	if cols := tables["downloads"]; len(cols) > 0 {
+		err = s.eachRow(db, "downloads", cols, "", nil, func(row map[string]any) error {
+			data := map[string]any{"download": row, "state_name": downloadsStateName(row["state"]), "url_chains": []map[string]any{}, "slices": []map[string]any{}, "acquisition": acquired}
+			id, validID := row["id"].(int64)
+			if !validID {
+				data["association_error"] = "download id is not an integer"
+				data["evidence_partial"] = true
+				s.issues++
+			}
+			if validID {
+				var matchingDownloads int
+				if e := secondary.QueryRowContext(s.ctx, "SELECT count(*) FROM downloads WHERE typeof(id) = 'integer' AND id = ?", id).Scan(&matchingDownloads); e != nil {
+					if s.ctx.Err() != nil {
+						return s.ctx.Err()
+					}
+					data["evidence_partial"] = true
+					data["association_summary_error"] = e.Error()
+					if issueErr := s.issue(info, source, "association_summary", e, map[string]any{"table": "downloads", "download_id": id, "acquisition": acquired}); issueErr != nil {
+						return issueErr
+					}
+				} else if matchingDownloads > 1 {
+					data["association_ambiguous"] = true
+					data["matching_download_rows"] = matchingDownloads
+				}
+			}
+			// Companion rows are read using another connection to the same owned copy.
+			for _, comp := range []struct{ table, key, field string }{{"downloads_url_chains", "id", "url_chains"}, {"downloads_slices", "download_id", "slices"}} {
+				cc, ok := tables[comp.table]
+				if !ok || !validID {
+					continue
+				}
+				if !downloadsHasColumn(cc, comp.key) {
+					continue
+				}
+				other := secondary
+				var e error
+				var attached []map[string]any
+				order := ""
+				if comp.field == "url_chains" && downloadsHasColumn(cc, "chain_index") {
+					order = " ORDER BY \"chain_index\""
+				}
+				if comp.field == "slices" && downloadsHasColumn(cc, "offset") {
+					order = " ORDER BY \"offset\""
+				}
+				e = s.eachRow(other, comp.table, cc, " WHERE typeof(\""+comp.key+"\") = 'integer' AND \""+comp.key+"\" = ?"+order, []any{id}, func(r map[string]any) error { attached = append(attached, r); return nil })
+				if e != nil {
+					if s.ctx.Err() != nil {
+						return s.ctx.Err()
+					}
+					data["evidence_partial"] = true
+					diagnostics, ok := data["companion_errors"].(map[string]any)
+					if !ok {
+						diagnostics = map[string]any{}
+						data["companion_errors"] = diagnostics
+					}
+					diagnostics[comp.table] = e.Error()
+					if issueErr := s.issue(info, source, "companion_query", e, map[string]any{"table": comp.table, "acquisition": acquired}); issueErr != nil {
+						return issueErr
+					}
+				}
+				if attached != nil {
+					data[comp.field] = attached
+				}
+				if comp.field == "url_chains" {
+					for i, r := range attached {
+						index, ok := r["chain_index"].(int64)
+						if !ok || index != int64(i) {
+							data["url_chain_anomaly"] = true
+						}
+					}
+				}
+			}
+			timestamps := map[string]any{}
+			event := s.snapshot.StartedAt()
+			desc := "collection start time; download start time unavailable"
+			for _, key := range []string{"start_time", "end_time", "last_access_time"} {
+				if raw, ok := row[key]; ok {
+					micros, valid := raw.(int64)
+					var formatted any
+					if valid && micros > 0 && !(downloadsHasColumn(cols, "full_path") && downloadsHasColumn(cols, "url") && !downloadsHasColumn(cols, "current_path")) {
+						tt := chromeTimeToUTC(micros)
+						if tt.Year() >= 1601 && tt.Year() <= 9999 {
+							formatted = tt.Format(time.RFC3339Nano)
+							if key == "start_time" {
+								event = tt
+								desc = "browser download start time"
+							}
+						}
+					}
+					timestamps[key] = map[string]any{"value": raw, "formatted": formatted}
+				}
+			}
+			data["timestamps"] = timestamps
+			s.downloads++
+			return s.record(info, source, "download", data, event, desc)
+		})
+		if err != nil {
+			var cb downloadsSinkError
+			if errors.As(err, &cb) {
+				return cb.err
+			}
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			primaryScanError = err
+			if err = s.issue(info, source, "downloads_query", err, map[string]any{"table": "downloads", "acquisition": acquired}); err != nil {
+				return err
+			}
+		}
+	}
+	for _, comp := range []struct{ table, key, kind string }{{"downloads_url_chains", "id", "orphan_chain"}, {"downloads_slices", "download_id", "orphan_slice"}} {
+		cols := tables[comp.table]
+		if len(cols) == 0 {
+			continue
+		}
+		clause := ""
+		reason, associationTable, associationColumn := "", comp.table, comp.key
+		if !downloadsHasColumn(cols, comp.key) {
+			reason = "missing_companion_association_column"
+		} else if !downloadsHasColumn(tables["downloads"], "id") {
+			reason, associationTable, associationColumn = "primary_association_column_unavailable", "downloads", "id"
+		}
+		if primaryScanError == nil && reason == "" {
+			clause = " WHERE typeof(\"" + comp.key + "\") != 'integer' OR NOT EXISTS (SELECT 1 FROM downloads d WHERE typeof(d.id) = 'integer' AND d.id = \"" + comp.table + "\".\"" + comp.key + "\")"
+		}
+		err = s.eachRow(db, comp.table, cols, clause, nil, func(row map[string]any) error {
+			data := map[string]any{"row": row, "acquisition": acquired}
+			kind, desc := comp.kind, "collection start time; unmatched companion event time unavailable"
+			if reason != "" {
+				kind = "unassociated_chain"
+				if comp.table == "downloads_slices" {
+					kind = "unassociated_slice"
+				}
+				data["association_uncertain"] = true
+				data["association_reason"] = reason
+				data["association_table"], data["association_column"] = associationTable, associationColumn
+				data["evidence_partial"] = true
+				s.unassociated++
+				desc = "collection start time; companion association unavailable because a required key is missing"
+			} else if primaryScanError != nil {
+				kind = "recovery_chain"
+				if comp.table == "downloads_slices" {
+					kind = "recovery_slice"
+				}
+				data["association_uncertain"] = true
+				data["primary_scan_error"] = primaryScanError.Error()
+				data["evidence_partial"] = true
+				s.recovery++
+				desc = "collection start time; companion association unavailable after incomplete primary scan"
+			} else {
+				s.orphans++
+			}
+			return s.record(info, source, kind, data, s.snapshot.StartedAt(), desc)
+		})
+		if err != nil {
+			var cb downloadsSinkError
+			if errors.As(err, &cb) {
+				return cb.err
+			}
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			if err = s.issue(info, source, "companion_query", err, map[string]any{"table": comp.table, "acquisition": acquired}); err != nil {
+				return err
+			}
+		}
+	}
+	log.Debug().Str("module", downloadsModuleName).Str("path", source).Msg("chrome_downloads: profile parsing finished")
+	return nil
+}
+func downloadsHasColumn(cols []browser.ColumnInfo, name string) bool {
+	for _, c := range cols {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+func downloadsQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
+func (s *downloadsState) eachRow(db *sql.DB, table string, cols []browser.ColumnInfo, clause string, args []any, fn func(map[string]any) error) error {
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		// SQLite unary + is a no-op for every storage class, but removes the
+		// declared column type that would trigger driver date/time parsing.
+		names[i] = "+" + downloadsQuote(c.Name) + " AS " + downloadsQuote(c.Name)
+	}
+	rows, err := db.QueryContext(s.ctx, "SELECT "+strings.Join(names, ",")+" FROM "+downloadsQuote(table)+clause, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	values := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range ptrs {
+		ptrs[i] = &values[i]
+	}
+	for rows.Next() {
+		if err = s.ctx.Err(); err != nil {
+			return err
+		}
+		if err = rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		row := map[string]any{}
+		for i, c := range cols {
+			row[c.Name] = downloadsRawValue(values[i])
+		}
+		if err = fn(row); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func downloadsRawValue(value any) any {
+	if raw, ok := value.([]byte); ok {
+		return browser.FormatBinaryData(raw)
+	}
+	if real, ok := value.(float64); ok && (math.IsInf(real, 0) || math.IsNaN(real)) {
+		label := "NaN"
+		if math.IsInf(real, 1) {
+			label = "+Inf"
+		} else if math.IsInf(real, -1) {
+			label = "-Inf"
+		}
+		return map[string]any{"type": "sqlite_real", "value": label, "ieee754_binary64": fmt.Sprintf("%016x", math.Float64bits(real))}
+	}
+	return value
+}
+
+// table_xinfo includes generated columns which table_info omits.
+func downloadsTableColumns(ctx context.Context, db *sql.DB, table string) ([]browser.ColumnInfo, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_xinfo("+downloadsQuote(table)+")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []browser.ColumnInfo
+	for rows.Next() {
+		var cid, notNull, pk, hidden int
+		var name, kind string
+		var def any
+		if err = rows.Scan(&cid, &name, &kind, &notNull, &def, &pk, &hidden); err != nil {
+			return nil, err
+		}
+		result = append(result, browser.ColumnInfo{Name: name, DBType: kind})
+	}
+	return result, rows.Err()
+}
+
+// downloadsStateName uses the persisted History enum from Chromium's
+// components/history/core/browser/download_constants.h, not DownloadItem's
+// runtime enum. Unknown and non-integer values have no derived label.
+func downloadsStateName(value any) any {
+	state, ok := value.(int64)
+	if !ok {
+		return nil
+	}
+	switch state {
+	case 0:
+		return "in_progress"
+	case 1:
+		return "complete"
+	case 2:
+		return "cancelled"
+	case 3:
+		return "legacy_bug_140687"
+	case 4:
+		return "interrupted"
+	default:
+		return nil
+	}
+}
+
+func downloadsReadlink(fd int, name string) (string, error) {
+	for size := 256; size <= 1<<20; size *= 2 {
+		buffer := make([]byte, size)
+		n, err := unix.Readlinkat(fd, name, buffer)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buffer) {
+			return string(buffer[:n]), nil
+		}
+	}
+	return "", errors.New("symlink target exceeds 1 MiB")
+}

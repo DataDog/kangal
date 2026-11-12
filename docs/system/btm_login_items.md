@@ -1,0 +1,886 @@
+# BTM Login Items
+
+**Category**: System<br>
+**Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
+**Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
+**Source code**: `internal/modules/system/btm_login_items.go`<br>
+**Last updated**: 2026-11-09
+
+## Description
+
+### Evidence context
+
+Background Task Manager stores login-item and background-task state.[^1] Its enabled state does not prove execution. Versioned stores can contain repeated or stale observations of the same item.
+
+### What Kangal collects
+
+Kangal reads modern system BTM stores and legacy per-user archives. It emits item records and fallback records for source mismatches. Legacy login-item plists are outside this module.
+
+User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. This module has no status record, so it does not report other home-discovery issues.
+
+## Record kinds
+
+### `item`
+
+One modern item or one legacy `BackgroundItem`. Legacy items without a container also use this kind, with `source_mismatch_reason`.
+
+### `container`
+
+A legacy container without a reference to a `BackgroundItem`. Item-derived fields are missing.
+
+### `file`
+
+An `Lstat` failure produces `access_error` without file metadata. A read or decode failure after successful `Lstat` produces `parse_error`.
+
+### `unresolved_reference`
+
+A legacy container reference does not resolve to a `BackgroundItem`, or a modern store has a structural or bucket-member error. The record gives `source_mismatch_reason` and the available source object.
+
+### `collection_error`
+
+A home-discovery source failed. Kangal emits one record for each failed source. `data.source` is `dscl` or `/Users`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
+
+The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`.
+
+## Data formatting
+
+- **BTM archive:** decoded with `howett.net/plist` into maps and arrays. UID references are preserved with `uid` and `class_name` metadata where possible.
+- **Bookmarks:** top-level `bookmark` contains `path`, `paths`, `length`, `sha1`, and `base64`.
+- **Signing:** when a login item path can be resolved, the collector uses the
+  collection-scoped code-signing service and exposes `code_signing`. A valid
+  absolute canonical `executable_path` is assessed first. Otherwise, the
+  collector falls back to the primary item path. For an app bundle, the shared
+  bundle-metadata service safely resolves the executable from
+  `Contents/Info.plist` and rejects an unsafe `CFBundleExecutable` value.
+  Repeated file requests share bounded work only inside the current
+  collection. `team_id` comes from the BTM record itself on modern records
+  (`team_id_source: btm_record`); when absent it is backfilled from code-signing
+  metadata (`team_id_source: codesign`).
+- **Fallback records:** legacy fallback records and modern structural errors use `source_type: btm_unreconciled_object`. Use the source path and version fields to identify the store.
+
+Forensic considerations:
+
+- The source BTM files are never modified.
+- Legacy `container` and both schemas' `item` hold archive object snapshots. Modern `container` is a string. `archive` holds a file summary.
+- **Legacy** records use the deepest/last `.app` path from the bookmark blob for `path` and keep all candidates in `bookmark.paths`.
+  The name uses the path basename without `.app`. **Modern** records first use the item's `NSURL` for `path`.
+  An empty source name uses the path basename without `.app`.
+- Kangal derives `enabled`/`enabled_state`/`autorun` from BTM `userElection` (legacy) or the `disposition` bitfield (modern). Kangal keeps the native value. Unknown legacy elections have no `enabled`, `autorun`, or `enabled_source`.
+- The same physical item commonly appears once per versioned system file. Records are **not** deduplicated; use `btm_store_version` to filter to the live store (highest version present).
+
+## Field reference
+
+### `username`
+
+**Source:** Home account identity, BTM user UUID lookup or file owner
+
+Legacy home records use the account name from [shared home discovery](../ARCHITECTURE.md#home-discovery). An unnamed home has an empty value. The current user’s home keeps its account-database name when directory services fail.
+
+Modern item and anomaly records use the account name mapped from their BTM user UUID. Without a name, they use the scope: `system`, `all_users`, `nobody`, `synthetic` or `unknown`.
+
+File and fallback records outside a home use the file owner when no account name is available.
+
+### `event_time`
+
+**Source:** BTM archive or Kangal derivation
+
+BTM file birth time, or modification time when birth time is unavailable. UTC RFC3339. An `access_error` record uses `0001-01-01T00:00:00Z`. This zero time means unavailable. A `collection_error` record uses the collection time.
+
+### `event_time_desc`
+
+**Source:** BTM archive or Kangal derivation
+
+`file creation time` or `file modification time`. Empty on `access_error` records. `collection status at collection time` on `collection_error` records.
+
+### `data.record_kind`
+
+**Source:** BTM archive or Kangal derivation
+
+Derived: `item`, `container`, `file`, `unresolved_reference`, or `collection_error`. See Record kinds.
+
+**file conditions**
+
+Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no raw bytes.
+
+**unresolved_reference conditions**
+
+A missing file produces no record. Valid empty stores and modern nil/`$null` padding can also produce no records. This module emits no final `collection_status` record. No output alone does not prove full collection.
+
+### `data.source`
+
+**Source:** Kangal derivation
+
+The failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Included only on `collection_error` records.
+
+### `data.error`
+
+**Source:** Kangal derivation
+
+The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+
+The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+
+### `data.kind`
+
+**Source:** Kangal derivation
+
+How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
+
+### `data.source_type`
+
+**Source:** BTM archive or Kangal derivation
+
+`btm_system_store` for modern items. `btm_user_file` for legacy items. `btm_unreconciled_object` for legacy fallback records and modern errors. File errors use the target source type.
+
+### `data.canonical_source_path`
+
+**Source:** BTM archive or Kangal derivation
+
+Canonical BTM file path. Kangal includes this field on parsed records. Kangal does not include this field on `file` errors.
+
+### `data.source_home`
+
+**Source:** BTM archive or Kangal derivation
+
+Target user home. Kangal includes this field only when the target has a home.
+
+### `data.btm_store_version`
+
+**Source:** BTM archive or Kangal derivation
+
+System filename suffix, such as `16`. Kangal includes this field on modern records and versioned file errors.
+
+### `data.btm_schema_version`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern archive schema version. Kangal does not include this field when zero.
+
+### `data.btm_user_uuid`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `itemsByUserIdentifier` key. Always on modern items, on errors only when known.
+
+### `data.btm_user_scope`
+
+**Source:** BTM archive or Kangal derivation
+
+Derived UUID scope: `user`, `system`, `all_users`, `nobody`, `synthetic`, or `unknown`. Same condition as `btm_user_uuid`.
+
+### `data.seen_in_container`
+
+**Source:** BTM archive or Kangal derivation
+
+Legacy container participation. False on modern records. Kangal includes this field on parsed records.
+
+### `data.seen_as_item`
+
+**Source:** BTM archive or Kangal derivation
+
+Item participation. False on unresolved references and container-only records. Kangal includes this field on parsed records.
+
+### `data.match_fingerprint`
+
+**Source:** BTM archive or Kangal derivation
+
+Derived identifier/UID match key. Kangal does not include this field when no usable identifier exists. This does not remove duplicate records.
+
+### `data.source_mismatch_reason`
+
+**Source:** BTM archive or Kangal derivation
+
+Derived reason for a fallback or unresolved record. Kangal does not include this field when there is no source mismatch.
+
+### `data.path`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern URL, then executable path, first absolute `items` path, then bookmark path. Legacy bookmark path. Empty when no path resolves. On file errors, the BTM file path. On a `collection_error` record for `/Users`, the path `/Users`.
+
+### `data.name`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `name`, or path basename when empty. Legacy path basename. The fallback removes a final `.app`.
+
+### `data.item_id`
+
+**Source:** BTM archive or Kangal derivation
+
+Item UUID. Legacy bookmark identifier is the fallback. Can be empty.
+
+### `data.item_type`
+
+**Source:** BTM archive or Kangal derivation
+
+Native item `type`. Available on modern and legacy item records.
+
+### `data.container_id`
+
+**Source:** BTM archive or Kangal derivation
+
+Legacy container UUID, including unresolved references. Can be empty.
+
+### `data.user_election`
+
+**Source:** BTM archive or Kangal derivation
+
+Legacy `userElection`, including unknown values. Requires container participation.
+
+### `data.enabled_state`
+
+**Source:** BTM archive or Kangal derivation
+
+`enabled`, `disabled`, or `unknown`. Legacy requires container participation.
+
+### `data.enabled`
+
+**Source:** BTM archive or Kangal derivation
+
+Derived enabled state. Kangal does not include this field for unknown legacy elections and item-only legacy fallback records.
+
+### `data.autorun`
+
+**Source:** BTM archive or Kangal derivation
+
+Same value and field condition as `enabled`. This is BTM state, not proof of execution.
+
+### `data.enabled_source`
+
+**Source:** BTM archive or Kangal derivation
+
+`btm_user_election` for known legacy elections. `btm_disposition` on modern items. Kangal does not include this field with unknown legacy state.
+
+### `data.disposition`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `disposition` bitfield. Enabled uses bit `0x1`.
+
+### `data.disposition_flags`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern decoded bits: `enabled` (1), `allowed` (2), `hidden` (4), `notified` (8). Empty array for zero.
+
+### `data.type_flags`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern decoded type bits: `user_item`, `app`, `login_item`, `agent`, `daemon`, `developer`, `spotlight`, `quicklook`, `legacy`, `curated`. Empty array for zero.
+
+### `data.generation`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `generation`. Kangal does not include this field when zero.
+
+### `data.btm_item_class`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern archive class name. Kangal does not include this field when empty.
+
+### `data.btm_identifier`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `identifier`. Kangal does not include this field when empty.
+
+### `data.developer_name`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `developerName`. Kangal does not include this field when empty.
+
+### `data.bundle_identifier`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `bundleIdentifier`. Kangal does not include this field when empty.
+
+### `data.container`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `container` string, including empty string. Legacy snapshot only with container participation. See snapshot fields.
+
+### `data.url`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern decoded `NSURL`. Kangal does not include this field when empty.
+
+### `data.executable_path`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `executablePath`. Kangal does not include this field when empty.
+
+### `data.items`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern child identifiers or paths. Kangal does not include this field when empty. Bundle identifiers do not become paths.
+
+### `data.associated_bundle_identifiers`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `associatedBundleIdentifiers`. Kangal does not include this field when empty.
+
+### `data.program_arguments`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `programArguments`. Kangal does not include this field when empty.
+
+### `data.bookmark`
+
+**Source:** BTM archive or Kangal derivation
+
+Decoded `Bookmark.data`. Kangal includes this field only for non-empty bookmark bytes.
+
+### `data.bookmark.path`
+
+**Source:** BTM archive or Kangal derivation
+
+Selected deepest/last `.app` path. Kangal does not include this field when none resolves.
+
+### `data.bookmark.paths`
+
+**Source:** BTM archive or Kangal derivation
+
+Extracted path candidates. Kangal does not include this field when empty.
+
+### `data.bookmark.length`
+
+**Source:** BTM archive or Kangal derivation
+
+Bookmark byte count. Always in `bookmark`.
+
+### `data.bookmark.sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of bookmark bytes. Always in `bookmark`.
+
+### `data.bookmark.base64`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bookmark bytes in base64. Always in `bookmark`.
+
+### `data.item`
+
+**Source:** BTM archive or Kangal derivation
+
+Item snapshot. Kangal includes this field on modern items and legacy records with item participation.
+
+### `data.archive`
+
+**Source:** BTM archive or Kangal derivation
+
+Archive summary. Kangal includes this field on parsed records. Kangal does not include this field on file errors.
+
+### `data.archive.object_count`
+
+**Source:** BTM archive or Kangal derivation
+
+Number of archive objects. Always in summary.
+
+### `data.archive.file_sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of BTM file bytes. Always in summary.
+
+### `data.archive.file_length`
+
+**Source:** BTM archive or Kangal derivation
+
+BTM file byte count. Always in summary.
+
+### `data.archive.archiver`
+
+**Source:** BTM archive or Kangal derivation
+
+`$archiver`. Kangal does not include this field when empty.
+
+### `data.archive.version`
+
+**Source:** BTM archive or Kangal derivation
+
+`$version`. Kangal does not include this field when zero.
+
+### `data.archive.top`
+
+**Source:** BTM archive or Kangal derivation
+
+Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names.
+
+### `data.container.unexpected_container_ref`
+
+**Source:** BTM archive or Kangal derivation
+
+Normalised non-UID `allContainers` member. Only on the corresponding legacy container fallback.
+
+### `data.unexpected_internal_item_refs`
+
+**Source:** BTM archive or Kangal derivation
+
+Legacy `internalItems` members without a UID. Kangal does not include this field when none occur. Kangal also includes it in the container snapshot under the same name.
+
+### `data.unexpected_internal_item_refs[].value`
+
+**Source:** BTM archive or Kangal derivation
+
+Normalised original member. Always in each entry.
+
+### `data.item.object_uid`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected archive object index on item/container snapshots. Missing on non-UID container fallback snapshots. A source key with this name can replace it.
+
+### `data.container.object_uid`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected archive object index on item/container snapshots. Missing on non-UID container fallback snapshots. A source key with this name can replace it.
+
+### `data.<archive_object>.object_uid`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected archive object index on item/container snapshots. Missing on non-UID container fallback snapshots. A source key with this name can replace it.
+
+### `data.item.class_name`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected decoded class name when available. A source key with this name can replace it.
+
+### `data.container.class_name`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected decoded class name when available. A source key with this name can replace it.
+
+### `data.<archive_object>.class_name`
+
+**Source:** BTM archive or Kangal derivation
+
+Injected decoded class name when available. A source key with this name can replace it.
+
+### `data.item.uid`
+
+**Source:** BTM archive or Kangal derivation
+
+UID reference wrapper. Keeps the object index, including invalid references.
+
+### `data.container.uid`
+
+**Source:** BTM archive or Kangal derivation
+
+UID reference wrapper. Keeps the object index, including invalid references.
+
+### `data.<archive_object>.uid`
+
+**Source:** BTM archive or Kangal derivation
+
+UID reference wrapper. Keeps the object index, including invalid references.
+
+### `data.item.value`
+
+**Source:** BTM archive or Kangal derivation
+
+Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+
+### `data.container.value`
+
+**Source:** BTM archive or Kangal derivation
+
+Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+
+### `data.<archive_object>.value`
+
+**Source:** BTM archive or Kangal derivation
+
+Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+
+### `data.file`
+
+**Source:** BTM archive or Kangal derivation
+
+`Lstat` metadata on parsed and post-stat error records. Kangal does not include this field on `access_error`.
+
+### `data.file.path`
+
+**Source:** BTM archive or Kangal derivation
+
+Metadata source path.
+
+### `data.file.mode`
+
+**Source:** BTM archive or Kangal derivation
+
+File permission bits in octal.
+
+### `data.file.size`
+
+**Source:** BTM archive or Kangal derivation
+
+File size in bytes.
+
+### `data.file.mod_time`
+
+**Source:** BTM archive or Kangal derivation
+
+File modification time, UTC RFC3339.
+
+### `data.file.birth_time`
+
+**Source:** BTM archive or Kangal derivation
+
+Positive file birth time, UTC RFC3339. Otherwise Kangal does not include this field.
+
+### `data.file.uid`
+
+**Source:** BTM archive or Kangal derivation
+
+File owner UID.
+
+### `data.file.gid`
+
+**Source:** BTM archive or Kangal derivation
+
+File owner GID.
+
+### `data.file.owner_user`
+
+**Source:** BTM archive or Kangal derivation
+
+Resolved owner name. Empty if unavailable.
+
+### `data.file.owner_group`
+
+**Source:** BTM archive or Kangal derivation
+
+Resolved group name. Empty if unavailable.
+
+### `data.file.hostname`
+
+**Source:** BTM archive or Kangal derivation
+
+Collection host name.
+
+### `data.file.sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+File digest. Kangal does not include this field when unavailable.
+
+### `data.file.symlink_target`
+
+**Source:** BTM archive or Kangal derivation
+
+Link target from `Readlink`. Kangal does not include this field for non-links or failed reads.
+
+### `data.team_id`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern `teamIdentifier`, or signing result when missing. Kangal does not include this field when neither supplies it.
+
+### `data.team_id_source`
+
+**Source:** BTM archive or Kangal derivation
+
+`btm_record` or `codesign`. Kangal includes this field with `team_id`.
+
+### `data.code_signing`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing-service result when Kangal assesses a resolved item path. Signing metadata alone is not an integrity verdict.
+
+### `data.code_signing.signed`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing result. Always in `code_signing`.
+
+### `data.code_signing.authorities`
+
+**Source:** BTM archive or Kangal derivation
+
+Certificate authorities. Kangal does not include this field when empty.
+
+### `data.code_signing.identifier`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing identifier. Kangal does not include this field when empty.
+
+### `data.code_signing.team_id`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing team ID. Kangal does not include this field when empty.
+
+### `data.code_signing.source`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing metadata source. Kangal does not include this field when empty.
+
+### `data.code_signing.error`
+
+**Source:** BTM archive or Kangal derivation
+
+Signing error. Kangal does not include this field when empty.
+
+### `data.bundle_metadata_error`
+
+**Source:** BTM archive or Kangal derivation
+
+Bundle metadata or executable-resolution error. Kangal does not include this field when none occurs. Separate from signing errors.
+
+### `data.access_error`
+
+**Source:** BTM archive or Kangal derivation
+
+`Lstat` error. Only on stat-failure `file` records.
+
+### `data.parse_error`
+
+**Source:** BTM archive or Kangal derivation
+
+Read/decode error. Only on post-stat `file` records.
+
+### `data.raw_btm_sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of non-empty bytes from a failed decode. Otherwise Kangal does not include this field.
+
+### `data.raw_btm_base64`
+
+**Source:** BTM archive or Kangal derivation
+
+Those bytes in base64. Same condition as `raw_btm_sha1`.
+
+### `data.referenced_item_uid`
+
+**Source:** BTM archive or Kangal derivation
+
+Legacy unresolved object index. Only on legacy unresolved-reference records.
+
+### `data.referenced_object`
+
+**Source:** BTM archive or Kangal derivation
+
+Available normalised unresolved value. Kangal does not include this field when unavailable.
+
+### `data.bucket_position`
+
+**Source:** BTM archive or Kangal derivation
+
+Modern bucket index. Kangal includes this field on errors with a user UUID. Kangal does not include this field on store-wide structural errors.
+
+### `data`
+
+**Source:** Module output
+
+The tables use full JSON paths. Kangal includes optional fields only when their stated condition applies.
+The [record builders](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/btm_login_items.go) define these fields.
+No current live-test field inventory is available. This reference uses source and static tests.
+
+Legacy item-derived fields require `seen_as_item: true`. Legacy container-derived fields require `seen_in_container: true`.
+Modern item records always contain the primary path, name, item ID, type, disposition, container string, and enabled-state fields.
+
+Unknown bit values appear as `unknown_0x...` flags. Kangal keeps the numeric bitfields.
+The legacy election mapping is empirical, from Ventura/Sonoma archives: `0` means enabled, `1` means disabled, and other values mean unknown.
+
+Snapshots keep source keys, including `$class`, `identifier`, `userElection`, `internalItems`, `type`, `bookmark`, and `Bookmark.data`.
+Modern item source keys include `uuid`, `identifier`, `name`, `developerName`, `teamIdentifier`, `bundleIdentifier`, `container`, `executablePath`, `type`, and `disposition`.
+They also include `flags`, `generation`, `url`, `items`, `associatedBundleIdentifiers`, `programArguments`, and `bookmark`.
+Other source keys also keep their names. Values use the rules below. They are not copies of the encoded archive bytes.
+
+The following relative paths apply to `data.item`, legacy `data.container`, and nested archive object values:
+
+Binary-value objects always contain all four binary fields. Other source values keep their JSON-compatible types.
+
+Except for the stated optional fields, Kangal includes every `data.file` key when `data.file` exists.
+
+### `data.item.<binary_value>.length`
+
+**Source:** BTM archive or Kangal derivation
+
+Byte count in a binary-value object.
+
+### `data.item.<binary_value>.sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of the original binary value.
+
+### `data.item.<binary_value>.hex`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in hexadecimal.
+
+### `data.item.<binary_value>.base64`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in base64.
+
+### `data.container.<binary_value>.length`
+
+**Source:** BTM archive or Kangal derivation
+
+Byte count in a binary-value object.
+
+### `data.container.<binary_value>.sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of the original binary value.
+
+### `data.container.<binary_value>.hex`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in hexadecimal.
+
+### `data.container.<binary_value>.base64`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in base64.
+
+### `data.<archive_object>.<binary_value>.length`
+
+**Source:** BTM archive or Kangal derivation
+
+Byte count in a binary-value object.
+
+### `data.<archive_object>.<binary_value>.sha1`
+
+**Source:** BTM archive or Kangal derivation
+
+SHA-1 of the original binary value.
+
+### `data.<archive_object>.<binary_value>.hex`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in hexadecimal.
+
+### `data.<archive_object>.<binary_value>.base64`
+
+**Source:** BTM archive or Kangal derivation
+
+Original bytes in base64.
+
+## Example output
+
+These selected-field excerpts use example identifiers. No current live or fixture provenance record is available for these examples.
+They do not include `collection_id`, `canonical_source_path`, `file`, `archive`, and `item`.
+The legacy excerpt also does not include `container`, `source_home`, and `team_id_source: codesign`. The legacy bookmark bytes contain two synthetic paths for the path parser. They
+are not a macOS bookmark. The length and SHA-1 match these bytes.
+
+### Modern system store (`btm_system_store`)
+
+```json
+{
+  "module": "btm_login_items",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-06-02T10:31:40.807818Z",
+  "event_time": "2025-06-01T15:50:00Z",
+  "event_time_desc": "file modification time",
+  "source_path": "/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v16.btm",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "record_kind": "item",
+    "source_type": "btm_system_store",
+    "btm_store_version": "16",
+    "btm_user_uuid": "00000000-0000-4000-8000-000000000105",
+    "btm_user_scope": "user",
+    "path": "/Applications/Example.app",
+    "name": "Example.app",
+    "item_id": "00000000-0000-4000-8000-000000000106",
+    "item_type": 2,
+    "type_flags": ["app"],
+    "disposition": 3,
+    "disposition_flags": ["enabled", "allowed"],
+    "enabled": true,
+    "enabled_state": "enabled",
+    "autorun": true,
+    "enabled_source": "btm_disposition",
+    "bundle_identifier": "com.example.app",
+    "developer_name": "Example, Inc.",
+    "team_id": "ABCDE12345",
+    "team_id_source": "btm_record",
+    "container": "Example, Inc.",
+    "seen_in_container": false,
+    "seen_as_item": true,
+    "match_fingerprint": "item=00000000-0000-4000-8000-000000000106"
+  }
+}
+```
+
+### Legacy per-user store (`btm_user_file`)
+
+```json
+{
+  "module": "btm_login_items",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-05-28T12:31:40.807818Z",
+  "event_time": "2024-12-16T10:41:58.226745046Z",
+  "event_time_desc": "file creation time",
+  "source_path": "/Users/john.doe/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "record_kind": "item",
+    "source_type": "btm_user_file",
+    "path": "/applications/example.app/contents/library/loginitems/examplehelper.app",
+    "name": "examplehelper",
+    "bookmark": {
+      "path": "/applications/example.app/contents/library/loginitems/examplehelper.app",
+      "paths": [
+        "/applications/example.app",
+        "/applications/example.app/contents/library/loginitems/examplehelper.app"
+      ],
+      "length": 97,
+      "sha1": "bac6db1c54096da79f7e5e6701758842f7e7a6d7",
+      "base64": "L2FwcGxpY2F0aW9ucy9leGFtcGxlLmFwcDsvYXBwbGljYXRpb25zL2V4YW1wbGUuYXBwL2NvbnRlbnRzL2xpYnJhcnkvbG9naW5pdGVtcy9leGFtcGxlaGVscGVyLmFwcA=="
+    },
+    "container_id": "00000000-0000-4000-8000-000000000107",
+    "item_id": "00000000-0000-4000-8000-000000000108",
+    "user_election": 0,
+    "enabled_state": "enabled",
+    "enabled": true,
+    "enabled_source": "btm_user_election",
+    "autorun": true,
+    "team_id": "ABCDE12345",
+    "seen_in_container": true,
+    "seen_as_item": true,
+    "match_fingerprint": "container=00000000-0000-4000-8000-000000000107|item=00000000-0000-4000-8000-000000000108"
+  }
+}
+```
+
+## References
+
+[^1]: [Objective-See, 2018, Block Blocking Login Items](https://objective-see.org/blog/blog_0x31.html)

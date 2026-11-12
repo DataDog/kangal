@@ -1,0 +1,1020 @@
+[
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "bottle"
+    },
+    "replacement": {
+      "name": "bottle",
+      "origin": "https://github.com/bottlepy/bottle",
+      "version": "0.13.4",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2009-2024, Marcel Hellkamp."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "click"
+    },
+    "replacement": {
+      "name": "click",
+      "origin": "https://github.com/pallets/click",
+      "version": "8.5.0",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2014 Pallets"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "colorama"
+    },
+    "replacement": {
+      "name": "colorama",
+      "origin": "https://pypi.org/project/colorama/0.4.6/",
+      "version": "0.4.6",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2010 Jonathan Hartley"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "ghp-import"
+    },
+    "replacement": {
+      "name": "ghp-import",
+      "origin": "https://github.com/c-w/ghp-import",
+      "version": "2.1.0",
+      "license": [
+        "Apache-2.0"
+      ],
+      "copyright": [
+        "Copyright [2020] [Paul Davis <paul.joseph.davis@gmail.com>]"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "gitdb"
+    },
+    "replacement": {
+      "name": "gitdb",
+      "origin": "https://github.com/gitpython-developers/gitdb",
+      "version": "4.0.12",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (C) 2010, 2011 Sebastian Thiel and contributors"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/dustin/go-humanize"
+    },
+    "replacement": {
+      "name": "github.com/dustin/go-humanize",
+      "origin": "https://github.com/dustin/go-humanize",
+      "version": "v1.0.1",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2005-2008  Dustin Sallings <dustin@spy.net>"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/google/uuid"
+    },
+    "replacement": {
+      "name": "github.com/google/uuid",
+      "origin": "https://github.com/google/uuid",
+      "version": "v1.6.0",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2009,2014 Google Inc. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/inconshreveable/mousetrap"
+    },
+    "replacement": {
+      "name": "github.com/inconshreveable/mousetrap",
+      "origin": "https://github.com/inconshreveable/mousetrap",
+      "version": "v1.1.0",
+      "license": [
+        "Apache-2.0"
+      ],
+      "copyright": [
+        "Copyright 2022 Alan Shreve (@inconshreveable)"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/mattn/go-colorable"
+    },
+    "replacement": {
+      "name": "github.com/mattn/go-colorable",
+      "origin": "https://github.com/mattn/go-colorable",
+      "version": "v0.1.14",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2016 Yasuhiro Matsumoto"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/mattn/go-isatty"
+    },
+    "replacement": {
+      "name": "github.com/mattn/go-isatty",
+      "origin": "https://github.com/mattn/go-isatty",
+      "version": "v0.0.20",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com>"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/ncruces/go-strftime"
+    },
+    "replacement": {
+      "name": "github.com/ncruces/go-strftime",
+      "origin": "https://github.com/ncruces/go-strftime",
+      "version": "v1.0.0",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2022 Nuno Cruces"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/remyoudompheng/bigfft"
+    },
+    "replacement": {
+      "name": "github.com/remyoudompheng/bigfft",
+      "origin": "https://github.com/remyoudompheng/bigfft",
+      "version": "v0.0.0-20230129092748-24d4a6f8daec",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2012 The Go Authors. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/rs/zerolog"
+    },
+    "replacement": {
+      "name": "github.com/rs/zerolog",
+      "origin": "https://github.com/rs/zerolog",
+      "version": "v1.35.0",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 Olivier Poitrey"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/spf13/cobra"
+    },
+    "replacement": {
+      "name": "github.com/spf13/cobra",
+      "origin": "https://github.com/spf13/cobra",
+      "version": "v1.10.2",
+      "license": [
+        "Apache-2.0"
+      ],
+      "copyright": [
+        "Copyright 2013-2023 The Cobra Authors"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "github.com/spf13/pflag"
+    },
+    "replacement": {
+      "name": "github.com/spf13/pflag",
+      "origin": "https://github.com/spf13/pflag",
+      "version": "v1.0.9",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2012 Alex Ogier. All rights reserved.",
+        "Copyright (c) 2012 The Go Authors. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "gitpython"
+    },
+    "replacement": {
+      "name": "gitpython",
+      "origin": "https://github.com/gitpython-developers/GitPython",
+      "version": "3.1.62",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (C) 2008, 2009 Michael Trier and contributors"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "howett.net/plist"
+    },
+    "replacement": {
+      "name": "howett.net/plist",
+      "origin": "https://howett.net/plist",
+      "version": "v1.0.1",
+      "license": [
+        "BSD-2-Clause-Views AND BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2013, Dustin L. Howett. All rights reserved.",
+        "Copyright (c) 2012 The Go Authors. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "jinja2"
+    },
+    "replacement": {
+      "name": "jinja2",
+      "origin": "https://github.com/pallets/jinja",
+      "version": "3.1.6",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2007 Pallets"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "markdown"
+    },
+    "replacement": {
+      "name": "markdown",
+      "origin": "https://github.com/Python-Markdown/markdown",
+      "version": "3.10.3",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2007, 2008 The Python Markdown Project (v. 1.7 and later)",
+        "Copyright 2004, 2005, 2006 Yuri Takhteyev (v. 0.2-1.6b)",
+        "Copyright 2004 Manfred Stienstra (the original version)"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "markupsafe"
+    },
+    "replacement": {
+      "name": "markupsafe",
+      "origin": "https://github.com/pallets/markupsafe",
+      "version": "3.0.3",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2010 Pallets"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "mergedeep"
+    },
+    "replacement": {
+      "name": "mergedeep",
+      "origin": "https://github.com/clarketm/mergedeep",
+      "version": "1.3.4",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2019 Travis Clarke <travis.m.clarke@gmail.com> (https://www.travismclarke.com/)"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "mkdocs"
+    },
+    "replacement": {
+      "name": "mkdocs",
+      "origin": "https://github.com/mkdocs/mkdocs",
+      "version": "1.6.1",
+      "license": [
+        "BSD-2-Clause"
+      ],
+      "copyright": [
+        "Copyright \u00a9 2014-present, Tom Christie. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "mkdocs-get-deps"
+    },
+    "replacement": {
+      "name": "mkdocs-get-deps",
+      "origin": "https://github.com/mkdocs/get-deps",
+      "version": "0.2.2",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2023 Oleh Prypin <oleh@pryp.in>"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "mkdocs-shadcn",
+      "origin": "https://pypi.org/project/mkdocs-shadcn/0.9.10/",
+      "version": "0.9.10",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2025 asiffer"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "modernc.org/mathutil"
+    },
+    "replacement": {
+      "name": "modernc.org/mathutil",
+      "origin": "https://modernc.org/mathutil",
+      "version": "v1.7.1",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2014 The mathutil Authors. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "modernc.org/memory"
+    },
+    "replacement": {
+      "name": "modernc.org/memory",
+      "origin": "https://modernc.org/memory",
+      "version": "v1.11.0",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 The Memory Authors. All rights reserved.",
+        "Copyright (c) 2009 The Go Authors. All rights reserved.",
+        "Copyright (c) 2011, Evan Shaw <edsrzf@gmail.com>"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "packaging"
+    },
+    "replacement": {
+      "name": "packaging",
+      "origin": "https://github.com/pypa/packaging",
+      "version": "26.3",
+      "license": [
+        "Apache-2.0 OR BSD-2-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) Donald Stufft and individual contributors."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "pathspec"
+    },
+    "replacement": {
+      "name": "pathspec",
+      "origin": "https://github.com/cpburnz/python-pathspec",
+      "version": "1.1.1",
+      "license": [
+        "MPL-2.0"
+      ],
+      "copyright": [
+        "Copyright \u00a9 2013-2026 Caleb P. Burns"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "platformdirs"
+    },
+    "replacement": {
+      "name": "platformdirs",
+      "origin": "https://github.com/tox-dev/platformdirs",
+      "version": "4.11.6",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2010-202x The platformdirs developers"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "pygments"
+    },
+    "replacement": {
+      "name": "pygments",
+      "origin": "https://github.com/pygments/pygments",
+      "version": "2.21.0",
+      "license": [
+        "BSD-2-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2006-2022 by the respective authors (see AUTHORS file)."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "pymdown-extensions"
+    },
+    "replacement": {
+      "name": "pymdown-extensions",
+      "origin": "https://github.com/facelessuser/pymdown-extensions",
+      "version": "11.0.2",
+      "license": [
+        "MIT AND BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2014 - 2025 Isaac Muse",
+        "Original code Copyright 2007-2008 [Waylan Limberg](https://github.com/waylan).",
+        "All changes Copyright 2008-2014 The Python Markdown Project",
+        "Original code Copyright 2006-2008 [Waylan Limberg](https://github.com/waylan).",
+        "Copyright 2007-2023 The Python Markdown Project (v. 1.7 and later)",
+        "Copyright 2004, 2005, 2006 Yuri Takhteyev (v. 0.2-1.6b)",
+        "Copyright 2004 Manfred Stienstra (the original version)",
+        "Copyright (c) 2013 GitHub, Inc."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "python-dateutil"
+    },
+    "replacement": {
+      "name": "python-dateutil",
+      "origin": "https://github.com/dateutil/dateutil",
+      "version": "2.9.0.post0",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2017- Paul Ganssle <paul@ganssle.io>",
+        "Copyright 2017- dateutil contributors (see AUTHORS file)",
+        "Copyright (c) 2003-2011 - Gustavo Niemeyer <gustavo@niemeyer.net>",
+        "Copyright (c) 2012-2014 - Tomi Pievil\u00e4inen <tomi.pievilainen@iki.fi>",
+        "Copyright (c) 2014-2016 - Yaron de Leeuw <me@jarondl.net>",
+        "Copyright (c) 2015-     - Paul Ganssle <paul@ganssle.io>",
+        "Copyright (c) 2015-     - dateutil contributors (see AUTHORS file)"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "pyyaml"
+    },
+    "replacement": {
+      "name": "pyyaml",
+      "origin": "https://github.com/yaml/pyyaml",
+      "version": "6.0.3",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2017-2021 Ingy d\u00f6t Net",
+        "Copyright (c) 2006-2016 Kirill Simonov"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "pyyaml-env-tag"
+    },
+    "replacement": {
+      "name": "pyyaml-env-tag",
+      "origin": "https://github.com/waylan/pyyaml-env-tag",
+      "version": "1.1",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2020 Waylan Limberg"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "six"
+    },
+    "replacement": {
+      "name": "six",
+      "origin": "https://github.com/benjaminp/six",
+      "version": "1.17.0",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2010-2024 Benjamin Peterson"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "smmap"
+    },
+    "replacement": {
+      "name": "smmap",
+      "origin": "https://github.com/gitpython-developers/smmap",
+      "version": "5.0.3",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (C) 2010, 2011 Sebastian Thiel and contributors"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "watchdog"
+    },
+    "replacement": {
+      "name": "watchdog",
+      "origin": "https://github.com/gorakhargosh/watchdog",
+      "version": "6.0.0",
+      "license": [
+        "Apache-2.0"
+      ],
+      "copyright": [
+        "Copyright 2018-2024 Micka\u00ebl Schoentgen & contributors",
+        "Copyright 2014-2018 Thomas Amland & contributors",
+        "Copyright 2012-2014 Google, Inc.",
+        "Copyright 2011-2012 Yesudeep Mangalapilly"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "GitPython"
+    },
+    "replacement": {
+      "name": "gitpython",
+      "origin": "https://github.com/gitpython-developers/GitPython",
+      "version": "3.1.62",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (C) 2008, 2009 Michael Trier and contributors"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "Jinja2"
+    },
+    "replacement": {
+      "name": "jinja2",
+      "origin": "https://github.com/pallets/jinja",
+      "version": "3.1.6",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2007 Pallets"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "Markdown"
+    },
+    "replacement": {
+      "name": "markdown",
+      "origin": "https://github.com/Python-Markdown/markdown",
+      "version": "3.10.3",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2007, 2008 The Python Markdown Project (v. 1.7 and later)",
+        "Copyright 2004, 2005, 2006 Yuri Takhteyev (v. 0.2-1.6b)",
+        "Copyright 2004 Manfred Stienstra (the original version)"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "MarkupSafe"
+    },
+    "replacement": {
+      "name": "markupsafe",
+      "origin": "https://github.com/pallets/markupsafe",
+      "version": "3.0.3",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2010 Pallets"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "Pygments"
+    },
+    "replacement": {
+      "name": "pygments",
+      "origin": "https://github.com/pygments/pygments",
+      "version": "2.21.0",
+      "license": [
+        "BSD-2-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2006-2022 by the respective authors (see AUTHORS file)."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "PyYAML"
+    },
+    "replacement": {
+      "name": "pyyaml",
+      "origin": "https://github.com/yaml/pyyaml",
+      "version": "6.0.3",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2017-2021 Ingy d\u00f6t Net",
+        "Copyright (c) 2006-2016 Kirill Simonov"
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "golang.org/x/sys"
+    },
+    "replacement": {
+      "name": "golang.org/x/sys",
+      "origin": "https://golang.org/x/sys",
+      "version": "v0.46.0",
+      "license": [
+        "BSD-3-Clause AND LicenseRef-scancode-google-patent-license-golang"
+      ],
+      "copyright": [
+        "Copyright 2009 The Go Authors."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "modernc.org/libc"
+    },
+    "replacement": {
+      "name": "modernc.org/libc",
+      "origin": "https://modernc.org/libc",
+      "version": "v1.70.0",
+      "license": [
+        "BSD-3-Clause AND MIT AND BSD-2-Clause AND BSD-4-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 The Libc Authors. All rights reserved.",
+        "Copyright (c) 2009 The Go Authors. All rights reserved.",
+        "Copyright \u00a9 2005-2020 Rich Felker, et al.",
+        "Copyright \u00a9 1993,2004 Sun Microsystems",
+        "Copyright \u00a9 2003-2011 David Schultz",
+        "Copyright \u00a9 2003-2009 Steven G. Kargl",
+        "Copyright \u00a9 2003-2009 Bruce D. Evans",
+        "Copyright \u00a9 2008 Stephen L. Moshier",
+        "Copyright \u00a9 2017-2018 Arm Limited",
+        "Copyright \u00a9 1999-2019, Arm Limited.",
+        "Copyright \u00a9 1994 David Burren.",
+        "Copyright (c) 2012 Dominik Honnef",
+        "Copyright (c) 2003-2025 Eelco Dolstra and the Nixpkgs/NixOS contributors",
+        "Copyright (c) 2000, 2005, 2007, 2009, 2010 Apple Inc. All rights reserved.",
+        "Copyright (c) 1990, 1993 The Regents of the University of California. All rights reserved.",
+        "Copyright (c) 2000-2018 Apple Inc. All rights reserved.",
+        "Copyright 1995 NeXT Computer, Inc. All rights reserved.",
+        "Copyright (c) 1991, 1993 The Regents of the University of California. All rights reserved.",
+        "Copyright (c) 2010 Apple Inc. All rights reserved.",
+        "Copyright (c) 2007-2016 by Apple Inc.. All rights reserved.",
+        "Copyright (c) 2019 by Apple Inc.. All rights reserved.",
+        "Copyright (c) 2004, 2008, 2009 Apple Inc. All rights reserved.",
+        "Copyright (c) 2003-2007 Apple Inc. All rights reserved.",
+        "Copyright (c) 2003-2013 Apple Inc. All rights reserved.",
+        "Copyright (c) 2012 Apple Inc. All rights reserved.",
+        "Copyright (c) 2000-2007 Apple Inc. All rights reserved.",
+        "Copyright (c) 2016 Apple Inc. All rights reserved.",
+        "Copyright (c) 2003-2012 Apple Inc. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "replace",
+    "target": {
+      "component": "modernc.org/sqlite"
+    },
+    "replacement": {
+      "name": "modernc.org/sqlite",
+      "origin": "https://modernc.org/sqlite",
+      "version": "v1.46.2",
+      "license": [
+        "BSD-3-Clause AND LicenseRef-scancode-public-domain"
+      ],
+      "copyright": [
+        "Copyright (c) 2017 The Sqlite Authors. All rights reserved."
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "@tailwindcss/typography",
+      "origin": "https://registry.npmjs.org/@tailwindcss/typography/-/typography-0.5.19.tgz",
+      "version": "0.5.19",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) Tailwind Labs, Inc."
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "katex",
+      "origin": "https://registry.npmjs.org/katex/-/katex-0.16.21.tgz",
+      "version": "0.16.21",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2013-2020 Khan Academy and other contributors"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs"
+    },
+    "replacement": {
+      "name": "lunr",
+      "origin": "https://registry.npmjs.org/lunr/-/lunr-2.3.9.tgz",
+      "version": "2.3.9",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (C) 2013 by Oliver Nightingale",
+        "Copyright (C) 2020 Oliver Nightingale"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "tailwindcss",
+      "origin": "https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.1.18.tgz",
+      "version": "4.1.18",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) Tailwind Labs, Inc."
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "tailwindcss-animate",
+      "origin": "https://registry.npmjs.org/tailwindcss-animate/-/tailwindcss-animate-1.0.7.tgz",
+      "version": "1.0.7",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2020 Jamie Kyle"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "socket.io-client",
+      "origin": "https://github.com/socketio/socket.io-client",
+      "version": "bundled with mkdocs-shadcn 0.9.10",
+      "license": [
+        "MIT"
+      ],
+      "copyright": [
+        "Copyright (c) 2014 Guillermo Rauch"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "geist-font",
+      "origin": "https://github.com/vercel/geist-font",
+      "version": "1.401",
+      "license": [
+        "OFL-1.1"
+      ],
+      "copyright": [
+        "Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "inter-font",
+      "origin": "https://github.com/rsms/inter",
+      "version": "4.001",
+      "license": [
+        "OFL-1.1"
+      ],
+      "copyright": [
+        "Copyright 2016 The Inter Project Authors"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "katex-fonts",
+      "origin": "https://github.com/KaTeX/KaTeX",
+      "version": "bundled with mkdocs-shadcn 0.9.10",
+      "license": [
+        "OFL-1.1"
+      ],
+      "copyright": [
+        "Copyright (c) 2009-2010 Design Science, Inc.",
+        "Copyright (c) 2014-2018 Khan Academy"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "github.com/ddoghq/kangal"
+    },
+    "replacement": {
+      "name": "go",
+      "origin": "https://go.dev/dl/go1.26.2.src.tar.gz",
+      "version": "1.26.2",
+      "license": [
+        "BSD-3-Clause",
+        "MIT",
+        "LicenseRef-scancode-google-patent-license-golang",
+        "SunPro",
+        "LicenseRef-Cephes",
+        "LicenseRef-scancode-public-domain"
+      ],
+      "copyright": [
+        "Copyright 2009 The Go Authors.",
+        "Copyright \u00a9 1994-1999 Lucent Technologies Inc. All rights reserved.",
+        "Revisions Copyright \u00a9 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com).  All rights reserved.",
+        "Portions Copyright 2009 The Go Authors. All rights reserved.",
+        "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+        "Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.",
+        "Copyright 1984, 1987, 1989, 1992, 2000 by Stephen L. Moshier"
+      ]
+    }
+  }
+]

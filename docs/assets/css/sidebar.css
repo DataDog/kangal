@@ -1,0 +1,38 @@
+/*
+ * Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+ * This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+ */
+
+/* Keep the desktop scroll edge aligned with the theme's h-9 spacer. */
+[data-slot="sidebar"] > .h-9 {
+  flex-shrink: 0;
+}
+
+/* The theme's wide, offset fade covers links. Limit it to the scroll edge. */
+[data-slot="sidebar"] > .absolute.from-background {
+  top: calc(var(--spacing) * 9);
+  left: 50%;
+  transform: translateX(-50%);
+  height: calc(var(--spacing) * 2);
+  background: linear-gradient(to bottom, var(--background), transparent);
+  filter: none;
+  pointer-events: none;
+}
+
+@media (min-width: 64rem) {
+  [data-slot="sidebar-wrapper"] {
+    --sidebar-width: 20rem !important;
+  }
+
+  [data-slot="sidebar"] [data-slot="sidebar-menu-button"] {
+    width: 100%;
+    max-width: none;
+    white-space: nowrap;
+  }
+}
+
+[data-slot="sidebar-menu-button"] > span {
+  flex-shrink: 0;
+  overflow: visible;
+  text-overflow: clip;
+}
