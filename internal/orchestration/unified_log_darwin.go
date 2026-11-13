@@ -21,7 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 const (

@@ -32,8 +32,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // createTCCRowsFixture writes a minimal access table and runs each insert

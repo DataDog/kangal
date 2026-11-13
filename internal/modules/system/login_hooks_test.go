@@ -22,7 +22,7 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 var errLoginHooksStop = errors.New("stop collection")

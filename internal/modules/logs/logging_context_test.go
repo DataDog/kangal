@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"kangal/internal/collection"
-	"kangal/internal/types"
 )
 
 func TestEmitRawLineKeepsErrorEvidenceAndLogsByteCount(t *testing.T) {

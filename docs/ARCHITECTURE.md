@@ -58,8 +58,8 @@ A preparation failure does not start the source worker. Its consumers can emit
 status or partial evidence from terminal summaries. A running source failure
 unblocks its consumers. Final collection statistics include their failures.
 
-See the [planner](https://github.com/ddoghq/kangal/blob/main/internal/orchestration/plan.go) and
-[scheduler](https://github.com/ddoghq/kangal/blob/main/internal/orchestration/execute.go) for implementation.
+See the [planner](https://github.com/DataDog/kangal/blob/main/internal/orchestration/plan.go) and
+[scheduler](https://github.com/DataDog/kangal/blob/main/internal/orchestration/execute.go) for implementation.
 
 ## Final shared-resource ownership
 
@@ -124,7 +124,7 @@ is uncapped even though source and consumer queues have fixed capacities.
 An `all` collection includes the timeline and can produce millions of records
 and multiple gigabytes.
 
-See the [filesystem provider](https://github.com/ddoghq/kangal/blob/main/internal/orchestration/filesystem_darwin.go) for acquisition and routing implementation.
+See the [filesystem provider](https://github.com/DataDog/kangal/blob/main/internal/orchestration/filesystem_darwin.go) for acquisition and routing implementation.
 
 ## Shared Unified Log provider
 
@@ -138,12 +138,12 @@ receives only its own matches. Bounded queues apply back-pressure.
 Malformed and oversized lines keep bounded raw evidence and diagnostics.
 A combined query delivers each malformed line to every focused consumer that is
 reading. On a broad query, a sudo consumer gets an ordered gap control for a
-malformed line not routed to it. See the [Unified Log provider contract](https://github.com/ddoghq/kangal/blob/main/ai-runbooks/references/kangal-collection-orchestration/unified-log.md).
+malformed line not routed to it. See the [Unified Log provider contract](https://github.com/DataDog/kangal/blob/main/ai-runbooks/references/kangal-collection-orchestration/unified-log.md).
 Source counts and routed counts have different meanings. A broad or combined
 trailer count is not a focused device count. The last consumer release cancels and reaps the process.
 The query has no provider-specific timeout; the collection context can cancel it.
 
-See the [Unified Log provider](https://github.com/ddoghq/kangal/blob/main/internal/orchestration/unified_log_darwin.go) for query and routing implementation.
+See the [Unified Log provider](https://github.com/DataDog/kangal/blob/main/internal/orchestration/unified_log_darwin.go) for query and routing implementation.
 
 ## File identity and SHA-1 enrichment
 
@@ -154,7 +154,7 @@ errors. Target resolution does not let later reads follow links.
 
 SHA-1 gives correlation and integrity observations. It does not prove
 authenticity. Cancellation stops reads or waits through the caller's context.
-See the [SHA-1 service](https://github.com/ddoghq/kangal/blob/main/internal/orchestration/sha1_darwin.go) for path and cache implementation.
+See the [SHA-1 service](https://github.com/DataDog/kangal/blob/main/internal/orchestration/sha1_darwin.go) for path and cache implementation.
 
 ## Code-signing, notarization, and bundle enrichment
 
@@ -204,7 +204,7 @@ of counted records. An unresolved module name never started; it is not a failed 
 
 A started record without its final record does not prove completion.
 Individual evidence records can be useful, but they do not prove full delivery.
-See the [collection command](https://github.com/ddoghq/kangal/blob/main/internal/cli/collect.go) for manifest fields and status selection.
+See the [collection command](https://github.com/DataDog/kangal/blob/main/internal/cli/collect.go) for manifest fields and status selection.
 
 ## Output Strategies
 
@@ -219,7 +219,7 @@ and child-writer closure.
 
 Flush boundaries let gzip readers read completed members after process
 interruption. Kangal does not call `fsync`; this is not a storage durability
-guarantee. See the [writer implementations](https://github.com/ddoghq/kangal/tree/main/internal/output) for encoding, compression, and output lifecycle.
+guarantee. See the [writer implementations](https://github.com/DataDog/kangal/tree/main/internal/output) for encoding, compression, and output lifecycle.
 
 ### Large output records
 
@@ -263,8 +263,8 @@ The Agent receives separate events. It does not join the chunks automatically.
 Downstream searches must build large records from their chunks before they can use the fields of that record.
 Module record counts count source records, not these transport events.
 
-Source: [`jsonwriter.go`](https://github.com/ddoghq/kangal/blob/main/internal/output/jsonwriter.go)
-and [`tcpwriter.go`](https://github.com/ddoghq/kangal/blob/main/internal/output/tcpwriter.go).
+Source: [`jsonwriter.go`](https://github.com/DataDog/kangal/blob/main/internal/output/jsonwriter.go)
+and [`tcpwriter.go`](https://github.com/DataDog/kangal/blob/main/internal/output/tcpwriter.go).
 
 ## Home discovery
 
@@ -308,4 +308,4 @@ The modules with discovery status use these common issue kinds:
 `shared_home` and `home_without_account` do not set `partial`. The other kinds do.
 Module field references describe issue fields, list limits and status availability.
 
-Source: [`launchd.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/launchd.go).
+Source: [`launchd.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/launchd.go).

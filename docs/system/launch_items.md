@@ -498,7 +498,7 @@ Byte count of the decoded plist field that Kangal omitted for size.
 
 Error text when Kangal cannot encode the record with the decoded plist.
 
-Source: [`plist.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plist.go).
+Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
 ## Example output
 
@@ -577,4 +577,4 @@ This example shows the record structure. Live-test notes for this example are no
 
 [^launchd]: [Apple, launchd.plist manual](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchd.plist.5).
 [^launchctl]: [Apple, launchctl manual](https://github.com/apple-oss-distributions/launchd/blob/main/man/launchctl.1). This historical manual describes the control tool.
-[^implementation]: [Kangal launch item implementation](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/launchd.go), [plist decoder](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plist.go), and [enrichment helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/enrichment.go).
+[^implementation]: [Kangal launch item implementation](https://github.com/DataDog/kangal/blob/main/internal/modules/system/launchd.go), [plist decoder](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go), and [enrichment helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/system/enrichment.go).

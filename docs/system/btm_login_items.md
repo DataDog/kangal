@@ -695,7 +695,7 @@ Modern bucket index. Kangal includes this field on errors with a user UUID. Kang
 **Source:** Module output
 
 The tables use full JSON paths. Kangal includes optional fields only when their stated condition applies.
-The [record builders](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/btm_login_items.go) define these fields.
+The [record builders](https://github.com/DataDog/kangal/blob/main/internal/modules/system/btm_login_items.go) define these fields.
 No current live-test field inventory is available. This reference uses source and static tests.
 
 Legacy item-derived fields require `seen_as_item: true`. Legacy container-derived fields require `seen_in_container: true`.

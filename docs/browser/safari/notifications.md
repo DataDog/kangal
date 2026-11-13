@@ -233,5 +233,5 @@ Selected value column; bytes become base64 strings. Database records only.
 
 ## References
 
-[^parser]: [Kangal notifications parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/notifications.go) and [shared plist helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.
+[^parser]: [Kangal notifications parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/notifications.go) and [shared plist helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.
 [^apple]: [Apple, Customise website notifications in Safari](https://support.apple.com/guide/safari/customize-website-notifications-sfri40734/mac) — user controls, not the on-disk schema.

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Manifest record fields — collection-level metadata emitted by kangal collect,

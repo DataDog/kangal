@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 const testInvocation = "/usr/bin/log show --style ndjson --info --debug"

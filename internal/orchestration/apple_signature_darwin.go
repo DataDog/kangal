@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"strings"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 // VerifyAppleBundle verifies the signature before testing the Apple anchor.

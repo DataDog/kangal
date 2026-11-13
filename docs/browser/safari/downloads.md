@@ -329,4 +329,4 @@ Bookmark and resume fields contain synthetic bytes, not macOS bookmark or resume
 
 ## References
 
-[^parser]: [Kangal downloads parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/downloads.go) and [shared plist helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.
+[^parser]: [Kangal downloads parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/downloads.go) and [shared plist helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.

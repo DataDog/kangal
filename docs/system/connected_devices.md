@@ -1564,7 +1564,7 @@ A device-log timestamp failure uses `collection_time (log timestamp unknown)`. A
 
 **Source:** Module output
 
-These fields use full JSON paths. Conditional keys are not included unless their stated condition applies. Source values can have unexpected JSON types. The module keeps these values instead of forcing a normal type. The [module source](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/connected_devices.go) defines the record and preview paths.
+These fields use full JSON paths. Conditional keys are not included unless their stated condition applies. Source values can have unexpected JSON types. The module keeps these values instead of forcing a normal type. The [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/connected_devices.go) defines the record and preview paths.
 
 ## Example output
 

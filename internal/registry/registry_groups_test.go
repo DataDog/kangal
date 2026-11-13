@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestRecursiveGroupExpansion(t *testing.T) {
@@ -178,19 +178,19 @@ func TestDynamicGroupBuilding(t *testing.T) {
 	}{
 		{
 			name:           "single level - thirdparty",
-			packagePath:    "kangal/internal/modules/thirdparty",
+			packagePath:    "github.com/DataDog/kangal/internal/modules/thirdparty",
 			moduleName:     "npm_packages",
 			expectedGroups: []string{"thirdparty"},
 		},
 		{
 			name:           "two levels - browser/safari",
-			packagePath:    "kangal/internal/modules/browser/safari",
+			packagePath:    "github.com/DataDog/kangal/internal/modules/browser/safari",
 			moduleName:     "safari_history",
 			expectedGroups: []string{"browser", "browser/safari"},
 		},
 		{
 			name:           "three levels - security/tcc/permissions",
-			packagePath:    "kangal/internal/modules/security/tcc/permissions",
+			packagePath:    "github.com/DataDog/kangal/internal/modules/security/tcc/permissions",
 			moduleName:     "tcc_perms",
 			expectedGroups: []string{"security", "security/tcc", "security/tcc/permissions"},
 		},
@@ -293,7 +293,7 @@ func TestGetModulePackagePath(t *testing.T) {
 	path := getModulePackagePath(tm)
 
 	// Should return the package path of the test
-	if path != "kangal/internal/registry" {
-		t.Errorf("Expected package path to be 'kangal/internal/registry', got: %s", path)
+	if path != "github.com/DataDog/kangal/internal/registry" {
+		t.Errorf("Expected package path to be 'github.com/DataDog/kangal/internal/registry', got: %s", path)
 	}
 }

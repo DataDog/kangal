@@ -9,7 +9,7 @@ import (
 	"context"
 	"errors"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 // The parent mock does not call the child-only Apple verification API.

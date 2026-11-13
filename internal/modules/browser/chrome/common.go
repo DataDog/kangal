@@ -19,8 +19,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/modules/browser"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Seconds between Chrome epoch (1601-01-01) and Unix epoch (1970-01-01).

@@ -21,8 +21,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestParseShellHistoryBashFormats(t *testing.T) {

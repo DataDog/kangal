@@ -83,7 +83,7 @@ for the module's own `write*` fixture helpers (TEST-1), which fail `t` on error:
 ### Run Helpers
 
 Every variant uses these helpers. Imports: `testing`, `time`,
-`kangal/internal/collection`, `kangal/internal/types`.
+`github.com/DataDog/kangal/internal/collection`, `github.com/DataDog/kangal/internal/types`.
 
 ```go
 // exampleStartedAt is the run snapshot time. Every record's Collected equals it (OUT-1).

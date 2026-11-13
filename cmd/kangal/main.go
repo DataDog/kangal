@@ -12,8 +12,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
-	"kangal/internal/cli"
-	"kangal/internal/modules/system"
+	"github.com/DataDog/kangal/internal/cli"
+	"github.com/DataDog/kangal/internal/modules/system"
 )
 
 func init() {

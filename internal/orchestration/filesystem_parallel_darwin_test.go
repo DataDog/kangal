@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 func TestParallelFilesystemSourceStopsUnderBackpressure(t *testing.T) {

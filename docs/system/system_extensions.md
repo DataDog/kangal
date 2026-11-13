@@ -897,5 +897,5 @@ No status record from the same run is available.
 ## References
 
 [^1]: [Apple Developer — System Extensions](https://developer.apple.com/documentation/systemextensions)
-[^source]: [Kangal system extension collector](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/system_extensions.go) and [shared enrichment](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/enrichment.go) — fields, errors, timestamps, and status counters.
+[^source]: [Kangal system extension collector](https://github.com/DataDog/kangal/blob/main/internal/modules/system/system_extensions.go) and [shared enrichment](https://github.com/DataDog/kangal/blob/main/internal/modules/system/enrichment.go) — fields, errors, timestamps, and status counters.
 [^2]: [Objective-See — KnockKnock (`SystemExtensions` plugin)](https://github.com/objective-see/KnockKnock)

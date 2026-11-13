@@ -17,7 +17,7 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // talUUID is the fixture hardware UUID used across all TAL tests.

@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"kangal/internal/modules/browser"
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // writeSQLiteFixture creates a SQLite database at path from statements.

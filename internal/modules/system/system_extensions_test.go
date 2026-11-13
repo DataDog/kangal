@@ -18,9 +18,9 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/collection"
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // =============================================================================

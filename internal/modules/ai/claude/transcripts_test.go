@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // setHomes points collection at fixture homes for the duration of one test.

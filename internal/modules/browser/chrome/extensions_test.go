@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // validExtID is a known valid Chrome extension ID (Google Wallet, 32 chars, a–p only).

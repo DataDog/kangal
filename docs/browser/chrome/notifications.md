@@ -2195,7 +2195,7 @@ Platform notification write: selected-field excerpt. The required `data.raw_valu
 
 ## References
 
-- [Kangal notification parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/chrome/notifications.go) and [WAL parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/chrome/leveldb.go) — emitted keys and parser behaviour.
+- [Kangal notification parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/chrome/notifications.go) and [WAL parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/chrome/leveldb.go) — emitted keys and parser behaviour.
 [^proto]: [Chromium, notification data schema](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database_data.proto) — protobuf fields and enums.
 [^conversion]: [Chromium, notification database conversions](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_database_conversions.cc) — Windows-epoch microseconds, including `creation_time_millis`.
 [^id]: [Chromium, notification ID generator](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/notifications/notification_id_generator.cc) — persistent and non-persistent ID shapes.

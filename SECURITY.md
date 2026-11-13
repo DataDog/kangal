@@ -21,4 +21,4 @@ redacted examples.
 ## Supported versions
 
 Security fixes go into the latest release only. Use the latest release from the
-[releases page](https://github.com/ddoghq/kangal/releases).
+[releases page](https://github.com/DataDog/kangal/releases).

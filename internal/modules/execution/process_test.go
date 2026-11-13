@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // runnerFrom returns a processRunner that yields the given stdout.

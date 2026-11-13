@@ -14,7 +14,7 @@ import (
 	"os"
 	"sync"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // jsonBufferSize batches NDJSON records to avoid a write syscall per record

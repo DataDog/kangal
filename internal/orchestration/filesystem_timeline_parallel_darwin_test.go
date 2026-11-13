@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/collection"
-	_ "kangal/internal/modules/apps/ide"
-	_ "kangal/internal/modules/filesystem"
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
+	_ "github.com/DataDog/kangal/internal/modules/filesystem"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Run the actual timeline module and shared source on private fixtures. The

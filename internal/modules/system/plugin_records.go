@@ -13,7 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 const (

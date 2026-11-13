@@ -10,18 +10,18 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/registry"
 
-	_ "kangal/internal/modules/ai/claude"
-	_ "kangal/internal/modules/apps/ide"
-	_ "kangal/internal/modules/browser/chrome"
-	_ "kangal/internal/modules/browser/safari"
-	_ "kangal/internal/modules/execution"
-	_ "kangal/internal/modules/filesystem"
-	_ "kangal/internal/modules/logs"
-	_ "kangal/internal/modules/network"
-	_ "kangal/internal/modules/packages"
-	_ "kangal/internal/modules/system"
+	_ "github.com/DataDog/kangal/internal/modules/ai/claude"
+	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
+	_ "github.com/DataDog/kangal/internal/modules/browser/chrome"
+	_ "github.com/DataDog/kangal/internal/modules/browser/safari"
+	_ "github.com/DataDog/kangal/internal/modules/execution"
+	_ "github.com/DataDog/kangal/internal/modules/filesystem"
+	_ "github.com/DataDog/kangal/internal/modules/logs"
+	_ "github.com/DataDog/kangal/internal/modules/network"
+	_ "github.com/DataDog/kangal/internal/modules/packages"
+	_ "github.com/DataDog/kangal/internal/modules/system"
 )
 
 func TestListOutput(t *testing.T) {

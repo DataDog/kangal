@@ -25,13 +25,13 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/collection"
-	_ "kangal/internal/modules/apps/ide"
-	_ "kangal/internal/modules/execution"
-	_ "kangal/internal/modules/packages"
-	"kangal/internal/output"
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
+	_ "github.com/DataDog/kangal/internal/modules/execution"
+	_ "github.com/DataDog/kangal/internal/modules/packages"
+	"github.com/DataDog/kangal/internal/output"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestIntegratedFilesystemWalkPerformance(t *testing.T) {

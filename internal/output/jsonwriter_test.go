@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 const (

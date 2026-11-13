@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestAuthPlugins_OperationalJoinsFailSigning(t *testing.T) {

@@ -22,7 +22,7 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 type testProcessExitError struct {

@@ -8,8 +8,8 @@ import (
 	"slices"
 	"testing"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Ensure registry behaves sanely with a dummy module.

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func stubConnections(out []byte, err error) connectionsModule {

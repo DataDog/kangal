@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"

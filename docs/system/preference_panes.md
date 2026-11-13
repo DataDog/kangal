@@ -1782,4 +1782,4 @@ These are selected-field excerpts from existing examples. No current same-run pr
 
 [^output]: [Datadog, Send logs](https://docs.datadoghq.com/api/latest/logs/send-logs/) — per-log intake limit and truncation behavior.
 
-[^impl]: [Kangal, shared bundle acquisition](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plugin_bundles.go), [record chunking](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plugin_records.go), and [module source](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/preference_panes.go) — emitted fields, failure paths, and timestamps.
+[^impl]: [Kangal, shared bundle acquisition](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plugin_bundles.go), [record chunking](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plugin_records.go), and [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/preference_panes.go) — emitted fields, failure paths, and timestamps.

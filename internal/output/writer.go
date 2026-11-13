@@ -7,7 +7,7 @@ import (
 	"context"
 	"io"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Writer is implemented by output backends.

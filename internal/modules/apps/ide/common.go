@@ -20,7 +20,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // loadExtensionsIndex reads an extensions.json file (VS Code/Cursor format) and returns a map

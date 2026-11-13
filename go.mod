@@ -1,4 +1,4 @@
-module kangal
+module github.com/DataDog/kangal
 
 go 1.27.4
 

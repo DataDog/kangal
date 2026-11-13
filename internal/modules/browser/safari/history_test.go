@@ -15,7 +15,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // writeSafariHistory creates a one-visit Safari History.db under home.

@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog/log"
-	"kangal/internal/types"
 )
 
 type tcpWriter struct {

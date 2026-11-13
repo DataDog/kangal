@@ -14,8 +14,8 @@ import (
 
 	plist "howett.net/plist"
 
-	"kangal/internal/modules/browser"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // --- Plist Utilities (Safari-specific) ---

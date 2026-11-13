@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
-	"kangal/internal/collection"
-	"kangal/internal/types"
 )
 
 func writeDocumentPluginFixture(t *testing.T, root, name string, format int, values map[string]any) string {

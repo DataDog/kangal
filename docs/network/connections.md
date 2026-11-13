@@ -423,4 +423,4 @@ This illustrative selected-field excerpt omits envelope fields and raw source fi
 ## References
 
 [^1]: [lsof manual](https://lsof.readthedocs.io/en/stable/manpage/) — field output, socket selection, and TCP/TPI options.
-[^2]: [Kangal network connection parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/network/connections.go) — record construction, endpoint rules, and status conditions.
+[^2]: [Kangal network connection parser](https://github.com/DataDog/kangal/blob/main/internal/modules/network/connections.go) — record construction, endpoint rules, and status conditions.

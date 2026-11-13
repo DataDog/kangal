@@ -26,7 +26,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // =============================================================================

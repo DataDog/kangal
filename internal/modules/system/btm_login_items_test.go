@@ -18,8 +18,8 @@ import (
 	"github.com/google/uuid"
 	"howett.net/plist"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestEnrichBTMLoginItemSigningKeepsDiscoveredAppSemantics(t *testing.T) {

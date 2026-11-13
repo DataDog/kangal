@@ -5,7 +5,7 @@
 
 package system
 
-import "kangal/internal/registry"
+import "github.com/DataDog/kangal/internal/registry"
 
 // Quick Look uses the same narrow installed-bundle contract as Spotlight.
 // Registration and modern app extensions are deliberately separate evidence.
