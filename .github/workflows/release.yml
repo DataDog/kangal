@@ -1,26 +1,40 @@
 name: release
 
-# Manual trigger only until release.yml moves to dd-octo-sts. The follow-up
-# restores the push trigger on main (with the same paths-ignore list).
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
+  # Builds and packages the release. It has no id-token permission, so the
+  # build tools and the binary check cannot get a dd-octo-sts token.
+  build:
     runs-on: macos-latest
+    permissions:
+      contents: read
     env:
       # keychain_items uses a Security.framework cgo bridge. Go disables cgo
       # by default when the target architecture differs from the runner.
       CGO_ENABLED: "1"
-    
+    outputs:
+      githash: ${{ steps.version.outputs.githash }}
+      date: ${{ steps.version.outputs.date }}
+      tag: ${{ steps.version.outputs.tag }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -72,15 +86,47 @@ jobs:
           go mod verify
           tar -czf kangal-darwin-universal.tar.gz -C release-package .
 
+      - name: Upload release package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package
+          path: kangal-darwin-universal.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Creates the tag and the release. Only this job can get the dd-octo-sts
+  # token. It does not check out or run repository code.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Exchange the OIDC token for a dd-octo-sts token.
+
+    steps:
+      - name: Download release package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-package
+
+      - name: Get release token
+        id: octo-sts
+        uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
+        with:
+          scope: DataDog/kangal
+          policy: self.github.release.create-release
+          pool_name: kangal-release
+
       - name: Create Release
         run: |
-          gh release create "${{ steps.version.outputs.tag }}" \
-            --title "${{ steps.version.outputs.tag }}" \
+          gh release create "${{ needs.build.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "${{ needs.build.outputs.tag }}" \
             --notes "**Kangal Release**
 
-          - **Version**: \`${{ steps.version.outputs.githash }}\`
+          - **Version**: \`${{ needs.build.outputs.githash }}\`
           - **Commit**: ${{ github.sha }}
-          - **Date**: ${{ steps.version.outputs.date }}
+          - **Date**: ${{ needs.build.outputs.date }}
 
           ### Universal macOS Binary
           Extract kangal-darwin-universal.tar.gz to get the binary for Intel (x86_64) and Apple Silicon (arm64) Macs, license notices.
@@ -89,4 +135,4 @@ jobs:
           See commit history: https://github.com/${{ github.repository }}/commit/${{ github.sha }}" \
             kangal-darwin-universal.tar.gz
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
