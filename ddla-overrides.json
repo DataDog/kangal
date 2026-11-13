@@ -992,7 +992,7 @@
   {
     "override_type": "add",
     "target": {
-      "component": "github.com/ddoghq/kangal"
+      "component": "github.com/DataDog/kangal"
     },
     "replacement": {
       "name": "go",
