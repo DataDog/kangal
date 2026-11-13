@@ -114,7 +114,7 @@ jobs:
         with:
           scope: DataDog/kangal
           policy: self.github.release.create-release
-          pool_name: dd-octo-sts
+          pool_name: kangal-release
 
       - name: Create Release
         run: |
