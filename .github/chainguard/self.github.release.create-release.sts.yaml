@@ -1,0 +1,14 @@
+# Policy for: .github/workflows/release.yml in DataDog/kangal (job: release).
+# Lets the release job on a push to main create the release tag and the
+# GitHub release. No other workflow, branch, or event can use it.
+issuer: https://token.actions.githubusercontent.com
+subject: repo:DataDog@365230/kangal@1455249528:ref:refs/heads/main
+
+claim_pattern:
+  event_name: push
+  job_workflow_ref: DataDog/kangal/\.github/workflows/release\.yml@refs/heads/main
+  ref: refs/heads/main
+  repository: DataDog/kangal
+
+permissions:
+  contents: write

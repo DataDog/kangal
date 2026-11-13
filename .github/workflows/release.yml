@@ -1,16 +1,24 @@
 name: release
 
-# Manual trigger only until release.yml moves to dd-octo-sts. The follow-up
-# restores the push trigger on main (with the same paths-ignore list).
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'mkdocs.yml'
+      - 'requirements-docs.txt'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write # Exchange the OIDC token for a dd-octo-sts token.
     env:
       # keychain_items uses a Security.framework cgo bridge. Go disables cgo
       # by default when the target architecture differs from the runner.
@@ -21,6 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -72,9 +81,17 @@ jobs:
           go mod verify
           tar -czf kangal-darwin-universal.tar.gz -C release-package .
 
+      - name: Get release token
+        id: octo-sts
+        uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
+        with:
+          scope: DataDog/kangal
+          policy: self.github.release.create-release
+
       - name: Create Release
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
+            --target "${{ github.sha }}" \
             --title "${{ steps.version.outputs.tag }}" \
             --notes "**Kangal Release**
 
@@ -89,4 +106,4 @@ jobs:
           See commit history: https://github.com/${{ github.repository }}/commit/${{ github.sha }}" \
             kangal-darwin-universal.tar.gz
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
