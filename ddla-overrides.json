@@ -401,13 +401,13 @@
     },
     "replacement": {
       "name": "mkdocs-shadcn",
-      "origin": "https://pypi.org/project/mkdocs-shadcn/0.9.10/",
-      "version": "0.9.10",
+      "origin": "https://pypi.org/project/mkdocs-shadcn/0.12.2/",
+      "version": "0.12.2",
       "license": [
         "MIT"
       ],
       "copyright": [
-        "Copyright (c) 2025 asiffer"
+        "Copyright (c) 2026 asiffer"
       ]
     }
   },
@@ -841,8 +841,8 @@
     },
     "replacement": {
       "name": "@tailwindcss/typography",
-      "origin": "https://registry.npmjs.org/@tailwindcss/typography/-/typography-0.5.19.tgz",
-      "version": "0.5.19",
+      "origin": "https://registry.npmjs.org/@tailwindcss/typography/-/typography-0.5.20.tgz",
+      "version": "0.5.20",
       "license": [
         "MIT"
       ],
@@ -858,8 +858,8 @@
     },
     "replacement": {
       "name": "katex",
-      "origin": "https://registry.npmjs.org/katex/-/katex-0.16.21.tgz",
-      "version": "0.16.21",
+      "origin": "https://registry.npmjs.org/katex/-/katex-0.16.33.tgz",
+      "version": "0.16.33",
       "license": [
         "MIT"
       ],
@@ -893,8 +893,8 @@
     },
     "replacement": {
       "name": "tailwindcss",
-      "origin": "https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.1.18.tgz",
-      "version": "4.1.18",
+      "origin": "https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.3.3.tgz",
+      "version": "4.3.3",
       "license": [
         "MIT"
       ],
@@ -928,7 +928,7 @@
     "replacement": {
       "name": "socket.io-client",
       "origin": "https://github.com/socketio/socket.io-client",
-      "version": "bundled with mkdocs-shadcn 0.9.10",
+      "version": "bundled with mkdocs-shadcn 0.12.2",
       "license": [
         "MIT"
       ],
@@ -979,13 +979,66 @@
     "replacement": {
       "name": "katex-fonts",
       "origin": "https://github.com/KaTeX/KaTeX",
-      "version": "bundled with mkdocs-shadcn 0.9.10",
+      "version": "bundled with mkdocs-shadcn 0.12.2",
       "license": [
         "OFL-1.1"
       ],
       "copyright": [
         "Copyright (c) 2009-2010 Design Science, Inc.",
         "Copyright (c) 2014-2018 Khan Academy"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "echarts",
+      "origin": "https://registry.npmjs.org/echarts/-/echarts-6.0.0.tgz",
+      "version": "6.0.0",
+      "license": [
+        "Apache-2.0",
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright 2017-2025 The Apache Software Foundation",
+        "Copyright 2010-2016 Mike Bostock"
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "zrender",
+      "origin": "https://registry.npmjs.org/zrender/-/zrender-6.0.0.tgz",
+      "version": "6.0.0",
+      "license": [
+        "BSD-3-Clause"
+      ],
+      "copyright": [
+        "Copyright (c) 2017, Baidu Inc."
+      ]
+    }
+  },
+  {
+    "override_type": "add",
+    "target": {
+      "component": "mkdocs-shadcn"
+    },
+    "replacement": {
+      "name": "tslib",
+      "origin": "https://registry.npmjs.org/tslib/-/tslib-2.3.0.tgz",
+      "version": "2.3.0",
+      "license": [
+        "0BSD"
+      ],
+      "copyright": [
+        "Copyright (c) Microsoft Corporation."
       ]
     }
   },

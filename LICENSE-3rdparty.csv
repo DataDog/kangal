@@ -1,8 +1,9 @@
 Component,Origin,License,Copyright
-@tailwindcss/typography,https://registry.npmjs.org/@tailwindcss/typography/-/typography-0.5.19.tgz,MIT,"Copyright (c) Tailwind Labs, Inc."
+@tailwindcss/typography,https://registry.npmjs.org/@tailwindcss/typography/-/typography-0.5.20.tgz,MIT,"Copyright (c) Tailwind Labs, Inc."
 bottle,https://github.com/bottlepy/bottle,MIT,"Copyright (c) 2009-2024, Marcel Hellkamp."
 click,https://github.com/pallets/click,BSD-3-Clause,Copyright 2014 Pallets
 colorama,https://pypi.org/project/colorama/0.4.6/,BSD-3-Clause,Copyright (c) 2010 Jonathan Hartley
+echarts,https://registry.npmjs.org/echarts/-/echarts-6.0.0.tgz,Apache-2.0 AND BSD-3-Clause,Copyright 2017-2025 The Apache Software Foundation; Copyright 2010-2016 Mike Bostock
 geist-font,https://github.com/vercel/geist-font,OFL-1.1,Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)
 ghp-import,https://github.com/c-w/ghp-import,Apache-2.0,Copyright [2020] [Paul Davis <paul.joseph.davis@gmail.com>]
 gitdb,https://github.com/gitpython-developers/gitdb,BSD-3-Clause,"Copyright (C) 2010, 2011 Sebastian Thiel and contributors"
@@ -22,7 +23,7 @@ golang.org/x/sys,https://golang.org/x/sys,BSD-3-Clause AND LicenseRef-scancode-g
 howett.net/plist,https://howett.net/plist,BSD-2-Clause-Views AND BSD-3-Clause,"Copyright (c) 2013, Dustin L. Howett. All rights reserved.; Copyright (c) 2012 The Go Authors. All rights reserved."
 inter-font,https://github.com/rsms/inter,OFL-1.1,Copyright 2016 The Inter Project Authors
 jinja2,https://github.com/pallets/jinja,BSD-3-Clause,Copyright 2007 Pallets
-katex,https://registry.npmjs.org/katex/-/katex-0.16.21.tgz,MIT,Copyright (c) 2013-2020 Khan Academy and other contributors
+katex,https://registry.npmjs.org/katex/-/katex-0.16.33.tgz,MIT,Copyright (c) 2013-2020 Khan Academy and other contributors
 katex-fonts,https://github.com/KaTeX/KaTeX,OFL-1.1,"Copyright (c) 2009-2010 Design Science, Inc.; Copyright (c) 2014-2018 Khan Academy"
 lunr,https://registry.npmjs.org/lunr/-/lunr-2.3.9.tgz,MIT,Copyright (C) 2013 by Oliver Nightingale; Copyright (C) 2020 Oliver Nightingale
 markdown,https://github.com/Python-Markdown/markdown,BSD-3-Clause,"Copyright 2007, 2008 The Python Markdown Project (v. 1.7 and later); Copyright 2004, 2005, 2006 Yuri Takhteyev (v. 0.2-1.6b); Copyright 2004 Manfred Stienstra (the original version)"
@@ -30,7 +31,7 @@ markupsafe,https://github.com/pallets/markupsafe,BSD-3-Clause,Copyright 2010 Pal
 mergedeep,https://github.com/clarketm/mergedeep,MIT,Copyright (c) 2019 Travis Clarke <travis.m.clarke@gmail.com> (https://www.travismclarke.com/)
 mkdocs,https://github.com/mkdocs/mkdocs,BSD-2-Clause,"Copyright © 2014-present, Tom Christie. All rights reserved."
 mkdocs-get-deps,https://github.com/mkdocs/get-deps,MIT,Copyright (c) 2023 Oleh Prypin <oleh@pryp.in>
-mkdocs-shadcn,https://pypi.org/project/mkdocs-shadcn/0.9.10/,MIT,Copyright (c) 2025 asiffer
+mkdocs-shadcn,https://pypi.org/project/mkdocs-shadcn/0.12.2/,MIT,Copyright (c) 2026 asiffer
 modernc.org/libc,https://modernc.org/libc,BSD-3-Clause AND MIT AND BSD-2-Clause AND BSD-4-Clause,"Copyright (c) 2017 The Libc Authors. All rights reserved.; Copyright (c) 2009 The Go Authors. All rights reserved.; Copyright © 2005-2020 Rich Felker, et al.; Copyright © 1993,2004 Sun Microsystems; Copyright © 2003-2011 David Schultz; Copyright © 2003-2009 Steven G. Kargl; Copyright © 2003-2009 Bruce D. Evans; Copyright © 2008 Stephen L. Moshier; Copyright © 2017-2018 Arm Limited; Copyright © 1999-2019, Arm Limited.; Copyright © 1994 David Burren.; Copyright (c) 2012 Dominik Honnef; Copyright (c) 2003-2025 Eelco Dolstra and the Nixpkgs/NixOS contributors; Copyright (c) 2000, 2005, 2007, 2009, 2010 Apple Inc. All rights reserved.; Copyright (c) 1990, 1993 The Regents of the University of California. All rights reserved.; Copyright (c) 2000-2018 Apple Inc. All rights reserved.; Copyright 1995 NeXT Computer, Inc. All rights reserved.; Copyright (c) 1991, 1993 The Regents of the University of California. All rights reserved.; Copyright (c) 2010 Apple Inc. All rights reserved.; Copyright (c) 2007-2016 by Apple Inc.. All rights reserved.; Copyright (c) 2019 by Apple Inc.. All rights reserved.; Copyright (c) 2004, 2008, 2009 Apple Inc. All rights reserved.; Copyright (c) 2003-2007 Apple Inc. All rights reserved.; Copyright (c) 2003-2013 Apple Inc. All rights reserved.; Copyright (c) 2012 Apple Inc. All rights reserved.; Copyright (c) 2000-2007 Apple Inc. All rights reserved.; Copyright (c) 2016 Apple Inc. All rights reserved.; Copyright (c) 2003-2012 Apple Inc. All rights reserved."
 modernc.org/mathutil,https://modernc.org/mathutil,BSD-3-Clause,Copyright (c) 2014 The mathutil Authors. All rights reserved.
 modernc.org/memory,https://modernc.org/memory,BSD-3-Clause,"Copyright (c) 2017 The Memory Authors. All rights reserved.; Copyright (c) 2009 The Go Authors. All rights reserved.; Copyright (c) 2011, Evan Shaw <edsrzf@gmail.com>"
@@ -46,6 +47,8 @@ pyyaml-env-tag,https://github.com/waylan/pyyaml-env-tag,MIT,Copyright (c) 2020 W
 six,https://github.com/benjaminp/six,MIT,Copyright (c) 2010-2024 Benjamin Peterson
 smmap,https://github.com/gitpython-developers/smmap,BSD-3-Clause,"Copyright (C) 2010, 2011 Sebastian Thiel and contributors"
 socket.io-client,https://github.com/socketio/socket.io-client,MIT,Copyright (c) 2014 Guillermo Rauch
-tailwindcss,https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.1.18.tgz,MIT,"Copyright (c) Tailwind Labs, Inc."
+tailwindcss,https://registry.npmjs.org/tailwindcss/-/tailwindcss-4.3.3.tgz,MIT,"Copyright (c) Tailwind Labs, Inc."
 tailwindcss-animate,https://registry.npmjs.org/tailwindcss-animate/-/tailwindcss-animate-1.0.7.tgz,MIT,Copyright (c) 2020 Jamie Kyle
+tslib,https://registry.npmjs.org/tslib/-/tslib-2.3.0.tgz,0BSD,Copyright (c) Microsoft Corporation.
 watchdog,https://github.com/gorakhargosh/watchdog,Apache-2.0,"Copyright 2018-2024 Mickaël Schoentgen & contributors; Copyright 2014-2018 Thomas Amland & contributors; Copyright 2012-2014 Google, Inc.; Copyright 2011-2012 Yesudeep Mangalapilly"
+zrender,https://registry.npmjs.org/zrender/-/zrender-6.0.0.tgz,BSD-3-Clause,"Copyright (c) 2017, Baidu Inc."
