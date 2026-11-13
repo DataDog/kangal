@@ -1,6 +1,6 @@
 site_name: Kangal 
 site_description: Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host.
-site_url: https://scaling-chainsaw-77rmeyw.pages.github.io/
+site_url: https://datadoghq.dev/kangal/
 
 repo_url: https://github.com/DataDog/kangal
 repo_name: kangal

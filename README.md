@@ -16,6 +16,6 @@ Kangal writes the results to a timestamped directory, with files grouped by modu
 
 ## Documentation
 
-- [Overview](https://scaling-chainsaw-77rmeyw.pages.github.io/)
+- [Overview](https://datadoghq.dev/kangal/)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Build and contribute](docs/CONTRIBUTING.md)
