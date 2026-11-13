@@ -11,7 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 	"os"
 	"path/filepath"
 	"strings"

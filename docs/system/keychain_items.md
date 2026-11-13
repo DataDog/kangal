@@ -406,7 +406,7 @@ The metadata table below applies to `data.source_store_metadata`, each `data.sou
 All metadata keys except the stated optional keys occur when a metadata object is available.
 Alias identity uses path plus provenance. Two discovery sources for the same path can therefore produce two aliases.
 
-The [record builders and converters](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/keychain_items.go) define these fields.
+The [record builders and converters](https://github.com/DataDog/kangal/blob/main/internal/modules/system/keychain_items.go) define these fields.
 No current live-test inventory is available. This reference uses source and static tests.
 The tables use full paths unless they state a container prefix. Kangal includes optional fields only when the stated condition applies.
 

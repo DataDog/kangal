@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/google/uuid"
-	"kangal/internal/types"
 )
 
 const (

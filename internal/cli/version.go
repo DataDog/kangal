@@ -5,7 +5,7 @@ package cli
 
 import (
 	"fmt"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 
 	"github.com/spf13/cobra"
 )

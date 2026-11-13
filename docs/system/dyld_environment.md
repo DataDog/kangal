@@ -1137,4 +1137,4 @@ This example shows selected fields. Live-test notes for this example are not ava
 [^dyld]: [Apple, dyld manual](https://github.com/apple-oss-distributions/dyld/blob/main/doc/man/man1/dyld.1).
 [^sip]: [Apple, System Integrity Protection runtime protections](https://developer.apple.com/library/archive/documentation/Security/Conceptual/System_Integrity_Protection_Guide/RuntimeProtections/RuntimeProtections.html).
 [^runtime]: [Apple, Hardened Runtime](https://developer.apple.com/documentation/security/hardened-runtime).
-[^implementation]: [Kangal DYLD implementation](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/dyld_environment.go) and [enrichment helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/enrichment.go).
+[^implementation]: [Kangal DYLD implementation](https://github.com/DataDog/kangal/blob/main/internal/modules/system/dyld_environment.go) and [enrichment helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/system/enrichment.go).

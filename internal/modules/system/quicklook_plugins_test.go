@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"howett.net/plist"
-	"kangal/internal/collection"
 )
 
 func TestQuicklookBundleContract(t *testing.T) {

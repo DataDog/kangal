@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestMultiWriterCloseReportsEveryModuleFailure(t *testing.T) {

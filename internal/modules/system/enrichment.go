@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 // signedInfo and notarizationInfo keep the existing module output contract

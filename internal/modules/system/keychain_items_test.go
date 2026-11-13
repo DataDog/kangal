@@ -20,8 +20,8 @@ import (
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
 
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func keychainTestModule(t *testing.T, stores []keychainStore, issues []keychainDiscoveryIssue, query func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error)) keychainItemsModule {

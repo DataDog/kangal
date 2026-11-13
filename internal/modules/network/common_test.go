@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func recordsByKind(recs []types.Record, kind string) []types.Record {

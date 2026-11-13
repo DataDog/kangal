@@ -12,8 +12,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
-	"kangal/internal/types"
 )
 
 const maxPlistFileBytes = 8 << 20 // BOUNDS

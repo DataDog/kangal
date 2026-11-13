@@ -880,7 +880,7 @@ Source type diagnostic when `filedata` exists but is not bytes
 
 **Source:** Module output
 
-The [module source](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/login_hooks.go) defines these fields.
+The [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/login_hooks.go) defines these fields.
 No current live-test inventory is available. This reference uses source and static tests.
 Optional error, truncation and source-value fields occur only under their stated conditions.
 

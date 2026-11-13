@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestJSONWriterLargeRecord(t *testing.T) {

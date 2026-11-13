@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 
 	"github.com/rs/zerolog/log"
 )
@@ -120,7 +120,7 @@ func Register(m Module) {
 	// Extract package path from module type to build groups dynamically
 	modulePath := getModulePackagePath(m)
 	if modulePath != "" {
-		// Parse path like "kangal/internal/modules/browser/safari" -> "browser/safari"
+		// Parse path like "github.com/DataDog/kangal/internal/modules/browser/safari" -> "browser/safari"
 		if idx := strings.Index(modulePath, "/internal/modules/"); idx != -1 {
 			groupPath := modulePath[idx+len("/internal/modules/"):]
 			// Build nested groups: "browser/safari" and "browser"

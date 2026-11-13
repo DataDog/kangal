@@ -16,7 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 const (

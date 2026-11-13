@@ -51,8 +51,8 @@ Use macOS with the Xcode command line tools for this build. Use the workflow abo
 GITHASH=$(git rev-parse --short=6 HEAD)
 
 # Build for both architectures
-CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -ldflags "-X kangal/internal/types.Version=${GITHASH}" -o kangal-darwin-amd64 ./cmd/kangal
-CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -ldflags "-X kangal/internal/types.Version=${GITHASH}" -o kangal-darwin-arm64 ./cmd/kangal
+CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -ldflags "-X github.com/DataDog/kangal/internal/types.Version=${GITHASH}" -o kangal-darwin-amd64 ./cmd/kangal
+CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -ldflags "-X github.com/DataDog/kangal/internal/types.Version=${GITHASH}" -o kangal-darwin-arm64 ./cmd/kangal
 
 # Create universal binary
 lipo -create -output kangal-darwin-universal kangal-darwin-amd64 kangal-darwin-arm64

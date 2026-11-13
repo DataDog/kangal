@@ -403,7 +403,7 @@ path needs investigation. It does not show maliciousness.
 
 ## References
 
-[^source]: [Kangal TAL collector](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/tal_apps_relaunch.go) and [file metadata helper](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/shared.go) — collected fields, timestamp rules, and access limits.
+[^source]: [Kangal TAL collector](https://github.com/DataDog/kangal/blob/main/internal/modules/system/tal_apps_relaunch.go) and [file metadata helper](https://github.com/DataDog/kangal/blob/main/internal/modules/system/shared.go) — collected fields, timestamp rules, and access limits.
 [^1]: [Beyond the good ol' LaunchAgents — 21 (TALAppsToRelaunchAtLogin) — theevilbit / Csaba Fitzl](https://theevilbit.github.io/beyond/beyond_0021/) — documents the `defaults -currentHost read com.apple.loginwindow TALAppsToRelaunchAtLogin` output and its `BundleID` / `Path` / `Hide` / `BackgroundState` entry keys.
 [^2]: [MacOS malware persistence 7: Re-opened applications — cocomelonc (2026)](https://cocomelonc.github.io/macos/2026/03/29/mac-malware-persistence-7.html) — proof-of-concept that injects a `TALAppsToRelaunchAtLogin` entry for persistence.
 [^3]: [Methods of Malware Persistence on Mac OS X — Patrick Wardle, Virus Bulletin 2014](https://www.virusbulletin.com/uploads/pdf/conference/vb2014/VB2014-Wardle.pdf) — early documentation of the ByHost loginwindow relaunch list as a persistence surface.

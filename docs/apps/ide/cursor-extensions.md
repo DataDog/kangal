@@ -351,4 +351,4 @@ Illustrative record; no current live provenance record is available.
 ## References
 
 [^1]: [Visual Studio Code, Extension Manifest](https://code.visualstudio.com/api/references/extension-manifest) — shared manifest fields.
-[^2]: [Cursor module](https://github.com/ddoghq/kangal/blob/main/internal/modules/apps/ide/cursor.go) and [extension helper](https://github.com/ddoghq/kangal/blob/main/internal/modules/apps/ide/common.go) — collection, field and timestamp rules.
+[^2]: [Cursor module](https://github.com/DataDog/kangal/blob/main/internal/modules/apps/ide/cursor.go) and [extension helper](https://github.com/DataDog/kangal/blob/main/internal/modules/apps/ide/common.go) — collection, field and timestamp rules.

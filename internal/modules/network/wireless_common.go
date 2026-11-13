@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // newWirelessRecord builds a fully-populated network-category wireless record.

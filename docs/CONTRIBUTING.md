@@ -15,8 +15,8 @@ module.
 | Security vulnerability | An email to [security@datadoghq.com](mailto:security@datadoghq.com). Do not open a public issue. |
 
 Before you start, search the open
-[issues](https://github.com/ddoghq/kangal/issues) and
-[pull requests](https://github.com/ddoghq/kangal/pulls). Someone can already be
+[issues](https://github.com/DataDog/kangal/issues) and
+[pull requests](https://github.com/DataDog/kangal/pulls). Someone can already be
 working on the same change.
 
 ### New collection modules
@@ -43,7 +43,7 @@ new dependency. These are architecture changes.
 ### New features, architecture changes, and large changes
 
 Open a
-[feature or change request](https://github.com/ddoghq/kangal/issues/new?template=feature_request.md)
+[feature or change request](https://github.com/DataDog/kangal/issues/new?template=feature_request.md)
 first. Describe the problem, the goals, and the non-goals. Wait for a
 maintainer to agree on the approach before you write the code. This prevents
 work that cannot be merged.
@@ -51,7 +51,7 @@ work that cannot be merged.
 ### Bugs
 
 Open a
-[bug report](https://github.com/ddoghq/kangal/issues/new?template=bug_report.md).
+[bug report](https://github.com/DataDog/kangal/issues/new?template=bug_report.md).
 Include the kangal version, the macOS version, the exact command, and the `-v`
 log output. If you already have a fix, you can open a pull request directly and
 link the bug report.
@@ -88,7 +88,7 @@ public issues or pull requests.
 
 By contributing to this repository, you agree that your contributions are
 licensed under the repository's
-[LICENSE](https://github.com/ddoghq/kangal/blob/main/LICENSE) file (Apache
+[LICENSE](https://github.com/DataDog/kangal/blob/main/LICENSE) file (Apache
 License 2.0).
 
 ## Build & Run
@@ -212,7 +212,7 @@ The forensic review checks for:
 - **Timestamp accuracy** — `event_time` set to the most forensically meaningful time, with a precise `event_time_desc`
 - **Read-only safety** — the source artifact is never modified or opened without read-only mode
 
-Follow the [`/kangal-review` resolution policy](https://github.com/ddoghq/kangal/blob/main/ai-runbooks/commands/kangal-review.md#resolution-policy);
+Follow the [`/kangal-review` resolution policy](https://github.com/DataDog/kangal/blob/main/ai-runbooks/commands/kangal-review.md#resolution-policy);
 the gate must pass before marking the module ready. Fix findings through
 `/kangal-implement-fix`.
 Evidence limitations must still be surfaced as durable records, logged at
@@ -286,9 +286,9 @@ Every module ships with a docs page. Mirror the module source path under
 as `safari_history`.
 
 For AI agents, the
-[writing standards](https://github.com/ddoghq/kangal/blob/main/ai-runbooks/references/kangal-writing-standards.md)
+[writing standards](https://github.com/DataDog/kangal/blob/main/ai-runbooks/references/kangal-writing-standards.md)
 are required. For human authors, ASD-STE100 is a recommendation.
-See the [author scope](https://github.com/ddoghq/kangal/blob/main/ai-runbooks/references/kangal-writing-standards.md#author-scope)
+See the [author scope](https://github.com/DataDog/kangal/blob/main/ai-runbooks/references/kangal-writing-standards.md#author-scope)
 for the language review requirements.
 
 When writing docs:
@@ -300,7 +300,7 @@ When writing docs:
   fields should be interpreted or used as pivots.
 - Cite forensic research, vendor docs, source code, man pages, standards, or
   schema references. Obey the
-  [docs citation contract](https://github.com/ddoghq/kangal/blob/main/ai-runbooks/review-components/kangal-review-docs/README.md#docscode-consistency).
+  [docs citation contract](https://github.com/DataDog/kangal/blob/main/ai-runbooks/review-components/kangal-review-docs/README.md#docscode-consistency).
 - Distinguish durable artifact evidence from Kangal-derived convenience fields,
   summaries, and fallback values.
 - Explain status, error, malformed, partial, and linked child record shapes when

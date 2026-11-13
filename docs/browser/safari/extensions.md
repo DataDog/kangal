@@ -214,4 +214,4 @@ Source fields or file metadata.
 
 ## References
 
-[^parser]: [Kangal extensions parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/extensions.go) and [shared plist helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.
+[^parser]: [Kangal extensions parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/extensions.go) and [shared plist helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.

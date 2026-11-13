@@ -127,9 +127,9 @@ import (
 	"context"
 	"errors"
 
-	"kangal/internal/collection"
-	"kangal/internal/registry"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 const (
@@ -480,7 +480,7 @@ func addExampleIssue(stats *exampleStats, kind, path, errText string, losesEvide
 For a new package, add a blank import to `cmd/kangal/modules.go` (a module in an existing package is already imported), kept alphabetized:
 
 ```go
-_ "kangal/internal/modules/<category>/<package>"
+_ "github.com/DataDog/kangal/internal/modules/<category>/<package>"
 ```
 
 ### 9. Data Source-Specific Patterns

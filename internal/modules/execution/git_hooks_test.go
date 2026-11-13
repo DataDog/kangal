@@ -23,8 +23,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // parseLastCoreHooksPathFromBytes is test-only scaffolding: production parses config via the streaming

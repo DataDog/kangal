@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 func TestDecodeFilesystemRootPath(t *testing.T) {

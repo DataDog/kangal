@@ -672,8 +672,8 @@ Devices and FIFOs have no bytes that Kangal kept.
 
 Large records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
 
-Source: [`at_jobs.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/at_jobs.go)
-and [`plist.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plist.go).
+Source: [`at_jobs.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/at_jobs.go)
+and [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
 ## Example output
 

@@ -306,7 +306,7 @@ Diagnostic when `profiles_reported` differs from `profiles_emitted + entries_ski
 
 **Source:** Module output
 
-The tables use full JSON paths. The [module source](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/configuration_profiles.go) defines these fields.
+The tables use full JSON paths. The [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/configuration_profiles.go) defines these fields.
 No current live-test field inventory is available. This reference uses source and static tests.
 Kangal includes optional fields only when their stated condition applies.
 

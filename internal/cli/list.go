@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/registry"
 )
 
 const listGroupLineWidth = 120

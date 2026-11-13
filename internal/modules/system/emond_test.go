@@ -17,7 +17,7 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 var errEmondStop = errors.New("stop emond collection")

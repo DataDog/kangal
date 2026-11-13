@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestAuthPlugins_SigningMetadataExplicitlyUnverified(t *testing.T) {

@@ -8,7 +8,7 @@ package system
 import (
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestAuthPlugins_EmptyCLIOriginalRetained(t *testing.T) {

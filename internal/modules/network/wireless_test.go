@@ -17,7 +17,7 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // Device identifiers and coordinates below are synthetic test data.

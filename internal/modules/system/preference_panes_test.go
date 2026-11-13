@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
-	"kangal/internal/collection"
-	"kangal/internal/types"
 )
 
 func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {

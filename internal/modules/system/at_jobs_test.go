@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func newTestAtJobsModuleWithTargets(jobsDirs, spoolDirs, accessControlFiles []string) atJobsModule {

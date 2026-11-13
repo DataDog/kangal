@@ -24,10 +24,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
-	"kangal/internal/collection"
 )
 
 const pluginPlistLimit = 8 << 20

@@ -595,7 +595,7 @@ Byte count of the decoded plist field that Kangal omitted for size.
 
 Error text when Kangal cannot encode the record with the decoded plist.
 
-Source: [`plist.go`](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/plist.go).
+Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
 ## Example output
 
@@ -745,6 +745,6 @@ match. It does not show why the bundle is not in the command results.
 
 ## References
 
-[^source]: [Kangal kernel extension collector](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/kernel_extensions.go) and [shared enrichment](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/enrichment.go) — collection fields and limits.
+[^source]: [Kangal kernel extension collector](https://github.com/DataDog/kangal/blob/main/internal/modules/system/kernel_extensions.go) and [shared enrichment](https://github.com/DataDog/kangal/blob/main/internal/modules/system/enrichment.go) — collection fields and limits.
 [^approval]: [Apple TN2459: User-Approved Kernel Extension Loading](https://developer.apple.com/library/archive/technotes/tn2459/_index.html) — approval mechanism. It is not a policy-column specification.
 [^adhoc]: [Apple: ad hoc signature flag](https://developer.apple.com/documentation/security/seccodesignatureflags/adhoc) — signing without an identity.

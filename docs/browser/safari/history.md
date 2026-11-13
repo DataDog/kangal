@@ -393,4 +393,4 @@ Byte count; zero for NULL or empty bytes.
 
 ## References
 
-[^parser]: [Kangal history parser](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/history.go) and [shared plist helpers](https://github.com/ddoghq/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.
+[^parser]: [Kangal history parser](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/history.go) and [shared plist helpers](https://github.com/DataDog/kangal/blob/main/internal/modules/browser/safari/common.go) — parser behaviour, not independent artifact semantics.

@@ -420,4 +420,4 @@ This example shows selected fields. Live-test notes for this example are not ava
 [^1]: [Xorrior, 2018, Leveraging Emond on macOS For Persistence](https://xorrior.com/emond-persistence/)
 [^2]: [theevilbit, 2021, Beyond the good ol' LaunchAgents – emond](https://theevilbit.github.io/beyond/beyond_0023/)
 
-[^implementation]: [Kangal emond implementation](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/emond.go) and [file metadata helper](https://github.com/ddoghq/kangal/blob/main/internal/modules/system/shared.go).
+[^implementation]: [Kangal emond implementation](https://github.com/DataDog/kangal/blob/main/internal/modules/system/emond.go) and [file metadata helper](https://github.com/DataDog/kangal/blob/main/internal/modules/system/shared.go).

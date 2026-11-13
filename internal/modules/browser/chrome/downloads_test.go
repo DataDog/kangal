@@ -20,10 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
-	"kangal/internal/collection"
-	"kangal/internal/registry"
-	"kangal/internal/types"
 )
 
 func downloadsFixture(t *testing.T, schema string) (downloadsModule, string) {

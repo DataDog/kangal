@@ -26,8 +26,8 @@ import (
 
 	"howett.net/plist"
 
-	"kangal/internal/collection"
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // stubConnectedDevices returns a module with fake system_profiler/ioreg runners.

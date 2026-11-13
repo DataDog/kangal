@@ -10,7 +10,7 @@ import (
 	"net"
 	"testing"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestTCPWriterPreservesNestedDescriptorArrays(t *testing.T) {

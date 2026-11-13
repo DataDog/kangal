@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 func stubNeighbor(arpOut []byte, arpErr error, ndpOut []byte, ndpErr error) neighborCacheModule {

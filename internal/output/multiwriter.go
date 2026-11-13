@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"kangal/internal/types"
+	"github.com/DataDog/kangal/internal/types"
 )
 
 // multiWriter routes records to separate JSONL files based on module names.

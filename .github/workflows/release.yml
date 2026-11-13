@@ -38,14 +38,14 @@ jobs:
       - name: Build for macOS (amd64)
         run: |
           GOOS=darwin GOARCH=amd64 go build -trimpath \
-            -ldflags "-X kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
+            -ldflags "-X github.com/DataDog/kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
             -o kangal-darwin-amd64 \
             ./cmd/kangal
 
       - name: Build for macOS (arm64)
         run: |
           GOOS=darwin GOARCH=arm64 go build -trimpath \
-            -ldflags "-X kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
+            -ldflags "-X github.com/DataDog/kangal/internal/types.Version=${{ steps.version.outputs.githash }}" \
             -o kangal-darwin-arm64 \
             ./cmd/kangal
 

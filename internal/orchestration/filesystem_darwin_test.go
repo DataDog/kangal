@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 type filesystemConsumeResult struct {

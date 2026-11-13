@@ -13,7 +13,7 @@ import (
 	"reflect"
 	"testing"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 func TestVerifyAppleBundleStates(t *testing.T) {

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"kangal/internal/collection"
-	"kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/registry"
 )
 
 func newTestCollectionRun(t testing.TB, module registry.Module) *collection.Run {

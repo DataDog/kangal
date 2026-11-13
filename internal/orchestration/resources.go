@@ -9,7 +9,7 @@ import (
 	"io"
 	"time"
 
-	"kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 // liveSource is collection infrastructure, not a module. Resource construction
