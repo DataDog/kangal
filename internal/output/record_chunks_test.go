@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -214,7 +215,7 @@ func TestRecordChunksAllDestinations(t *testing.T) {
 				var err error
 				if destination == "multi" {
 					t.Chdir(dir)
-					mw, e := newMultiWriter(false, false, 0)
+					mw, e := newMultiWriter("test-host", time.Time{}, false, false, 0)
 					if e != nil {
 						t.Fatal(e)
 					}

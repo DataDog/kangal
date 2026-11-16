@@ -109,6 +109,8 @@ var collectCmd = &cobra.Command{
 			NoCompression: opts.NoCompression,
 			NoArchive:     opts.NoArchive,
 			SplitSize:     opts.SplitSize,
+			Hostname:      snapshot.Hostname(),
+			StartedAt:     snapshot.StartedAt(),
 		})
 		if err != nil {
 			return err

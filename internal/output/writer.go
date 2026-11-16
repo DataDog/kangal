@@ -6,6 +6,7 @@ package output
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -35,9 +36,9 @@ type EarlyConnector interface {
 }
 
 // Config selects an output destination and controls file compression and the
-// final archive. NoCompression has no effect when TCPAddr is set. NoArchive and
-// SplitSize apply only to the timestamped multi-file directory (OutPath and
-// TCPAddr both empty).
+// final archive. NoCompression has no effect when TCPAddr is set. NoArchive,
+// SplitSize, Hostname and StartedAt apply only to the timestamped multi-file
+// directory (OutPath and TCPAddr both empty).
 type Config struct {
 	OutPath       string
 	TCPAddr       string
@@ -47,6 +48,13 @@ type Config struct {
 	NoArchive bool
 	// SplitSize, when above 0, cuts the archive into parts of this many bytes.
 	SplitSize int64
+	// Hostname gives the host part of the timestamped directory name. The
+	// writer uses a file-safe form of it (see baseDirName). If no permitted
+	// character remains, the name has no host part.
+	Hostname string
+	// StartedAt gives the timestamp of the directory name. If it is zero, the
+	// writer uses the current time.
+	StartedAt time.Time
 }
 
 // NewWriter returns the writer for the requested output destination. Records
@@ -62,7 +70,7 @@ func NewWriter(config Config) (Writer, error) {
 	}
 	compress := !config.NoCompression
 	if config.OutPath == "" {
-		return newMultiWriter(compress, !config.NoArchive, config.SplitSize)
+		return newMultiWriter(config.Hostname, config.StartedAt, compress, !config.NoArchive, config.SplitSize)
 	}
 	return newJSONWriter(config.OutPath, compress)
 }
