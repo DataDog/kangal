@@ -94,19 +94,27 @@ Kangal is scoped to artifact collection and parsing. The following are explicitl
 
 ## Quick start
 
-- Collect browser artifacts (creates organized directory structure):
+- Collect browser artifacts into one archive file:
 
 ```bash
 kangal collect -m browser
-# Creates: 20251113-143022-kangal/browser/*.json.gz
+# Creates: 20251113-143022-kangal.tar
+# Contains: 20251113-143022-kangal/browser/*.json.gz
 ```
 
-- Collect specific modules to organized output:
+- Collect specific modules and keep the directory instead of the archive:
 
 ```bash
-kangal collect -m safari_history,safari_downloads
+kangal collect -m safari_history,safari_downloads --no-archive
 # Creates: 20251113-143022-kangal/browser/safari-history.json.gz
 #          20251113-143022-kangal/browser/safari-downloads.json.gz
+```
+
+- Divide the archive into parts of 500 MiB for upload:
+
+```bash
+kangal collect -m all --split-size 500M
+# Creates: 20251113-143022-kangal.tar.001, 20251113-143022-kangal.tar.002, ...
 ```
 
 - Collect to one gzip-compressed file:
@@ -195,12 +203,15 @@ kangal collect -m all --concurrency 4
 Records are always line-delimited JSON (JSONL) before transport encoding. File
 output is gzip-compressed by default. The destination is chosen by these flags:
 
-- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category (default)
+- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `.tar` file at the end of the run (default)
 - `--out <path>`: one gzip-compressed JSONL file
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
+- `--no-archive`: keep the timestamped directory instead of the `.tar` file
+- `--split-size <size>`: divide the `.tar` file into parts of this size, e.g. `500M` or `2G` (default mode only)
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
+To extract split parts, run `cat <timestamp>-kangal.tar.* | tar -x`.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

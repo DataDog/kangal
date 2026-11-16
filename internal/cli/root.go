@@ -34,6 +34,9 @@ type Opts struct {
 	Concurrency   int
 	Verbose       bool
 	NoCompression bool
+	NoArchive     bool
+	// SplitSize is the --split-size value in bytes; 0 means one archive file.
+	SplitSize int64
 }
 
 // FromContext returns CLI options from context.
@@ -79,6 +82,15 @@ var rootCmd = &cobra.Command{
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
 		verboseFlag, _ := cmd.Flags().GetBool("verbose")
 		noCompression, _ := cmd.Flags().GetBool("no-compression")
+		noArchive, _ := cmd.Flags().GetBool("no-archive")
+		splitSizeFlag, _ := cmd.Flags().GetString("split-size")
+		var splitSize int64
+		if splitSizeFlag != "" {
+			splitSize, err = parseByteSize(splitSizeFlag)
+			if err != nil {
+				return fmt.Errorf("--split-size: %w", err)
+			}
+		}
 
 		opts := Opts{
 			OutPath:       outPath,
@@ -88,6 +100,8 @@ var rootCmd = &cobra.Command{
 			Concurrency:   concurrency,
 			Verbose:       verboseFlag,
 			NoCompression: noCompression,
+			NoArchive:     noArchive,
+			SplitSize:     splitSize,
 		}
 		if modulesStr != "" {
 			parts := strings.Split(modulesStr, ",")

@@ -213,13 +213,29 @@ TCP uses plain JSONL. `--out` selects one file for all records. Without
 `--out` or `--tcp`, Kangal makes a timestamped directory with category
 subdirectories and files for each module.
 
+In the multi-file mode, the writer packs the directory into one uncompressed
+tar archive when it closes. Then it deletes the directory. `--split-size` cuts
+the tar stream into parts of a fixed byte size. `--no-archive` keeps the
+directory. The writer archives only when all module files closed without an
+error. If the archive step fails, the writer keeps the directory and removes
+the incomplete archive files. The writer archives on Close, after the final
+manifest. Thus the archive contains the final manifest, but the manifest
+cannot record an archive failure. Kangal does not handle signals, so Ctrl+C
+or a killed process stops Kangal before the archive step. The directory stays,
+and incomplete archive files can stay next to it. Each run reserves a new
+directory: if the timestamped name, or its archive, already exists, Kangal adds
+a numeric suffix (`-2`, `-3`, ...). Split parts are limited to
+999, so `cat <dir>.tar.*` joins them in the correct order. See
+[output destinations](index.md#output-destinations) for usage.
+
 Manifests use their own file in multi-file mode. Single-file and TCP output
 put manifests and module records in one stream. The writer controls routing
 and child-writer closure.
 
 Flush boundaries let gzip readers read completed members after process
-interruption. Kangal does not call `fsync`; this is not a storage durability
-guarantee. See the [writer implementations](https://github.com/DataDog/kangal/tree/main/internal/output) for encoding, compression, and output lifecycle.
+interruption. Kangal does not call `fsync` on module files; this is not a
+storage durability guarantee. Before Kangal deletes the source directory, it
+calls `fsync` on each archive file and on the directory that contains them. See the [writer implementations](https://github.com/DataDog/kangal/tree/main/internal/output) for encoding, compression, and output lifecycle.
 
 ### Large output records
 
