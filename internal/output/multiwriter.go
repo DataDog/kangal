@@ -17,18 +17,22 @@ import (
 
 	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 )
 
 // multiWriter routes records to separate JSONL files based on module names.
 // It creates a timestamped directory and organizes files by module hierarchy.
 // When archive is set, Close packs that directory into one tar archive (split
 // into parts of splitSize bytes when splitSize is above 0) and removes it.
+// When uploader is set, Close then uploads the archive.
 type multiWriter struct {
 	mu        sync.Mutex
 	baseDir   string
 	compress  bool
 	archive   bool
 	splitSize int64
+	uploader  Uploader                // sends the archive after Close makes it; nil means no upload
+	keepLocal bool                    // keep the archive after a successful upload
 	writers   map[string]moduleOutput // keyed by module name
 }
 
@@ -190,23 +194,98 @@ func (mw *multiWriter) Close() error {
 		// Keep the directory when a module file did not close cleanly: an
 		// incomplete file must stay on disk for review, not be archived and
 		// deleted.
+		if closeErr != nil && mw.uploader != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+		}
 		return closeErr
 	}
 
-	paths, err := archiveDir(mw.baseDir, mw.splitSize)
+	parts, archiveErr := archiveDir(mw.baseDir, mw.splitSize)
 	switch {
-	case len(paths) == 1:
-		log.Info().Str("archive_file", paths[0]).Msg("collection output archived")
-	case len(paths) > 1:
+	case len(parts) == 1:
+		log.Info().Str("archive_file", parts[0].path).Msg("collection output archived")
+	case len(parts) > 1:
 		log.Info().
 			Str("archive_files", mw.baseDir+".tar.*").
-			Int("archive_parts", len(paths)).
-			Str("first_part", paths[0]).
-			Str("last_part", paths[len(paths)-1]).
+			Int("archive_parts", len(parts)).
+			Str("first_part", parts[0].path).
+			Str("last_part", parts[len(parts)-1].path).
 			Msg("collection output archived")
 	}
-	if err != nil {
-		return fmt.Errorf("archiving output directory: %w", err)
+	if archiveErr != nil {
+		archiveErr = fmt.Errorf("archiving output directory: %w", archiveErr)
 	}
+	if mw.uploader == nil {
+		return archiveErr
+	}
+	if len(parts) == 0 {
+		return errors.Join(archiveErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+	}
+	// archiveDir returns parts only for a complete archive, also when only
+	// the removal of the source directory failed. Upload it in both cases.
+	return errors.Join(archiveErr, mw.uploadArchive(parts))
+}
+
+// uploadArchive sends the one archive file to the uploader. It opens the file
+// that archiveDir created, not a file that another process put at the same
+// path. It deletes the local archive only after a successful upload, and only
+// without keepLocal.
+func (mw *multiWriter) uploadArchive(parts []archivePart) error {
+	if len(parts) != 1 {
+		return fmt.Errorf("upload skipped: an upload takes one file, and the archive has %d parts; output kept at %s.tar.*", len(parts), mw.baseDir)
+	}
+	part := parts[0]
+	f, err := openArchivePart(part)
+	if err != nil {
+		return fmt.Errorf("upload skipped; archive kept at %s: %w", part.path, err)
+	}
+	// Close has no context, and Kangal does not handle signals; an
+	// interrupt stops the process as for the other steps of Close.
+	uploadErr := mw.uploader.Upload(context.Background(), f)
+	_ = f.Close() // read-only file; the upload result decides the outcome
+	if uploadErr != nil {
+		return fmt.Errorf("uploading archive (kept at %s): %w", part.path, uploadErr)
+	}
+	if mw.keepLocal {
+		return nil
+	}
+	if err := removeArchivePart(part); err != nil {
+		return fmt.Errorf("upload succeeded; removing local archive: %w", err)
+	}
+	log.Info().Str("archive_file", part.path).Msg("local archive deleted after upload")
 	return nil
+}
+
+// openArchivePart opens part for reading without following a symbolic link,
+// and checks that it is still the file that archiveDir created. O_NONBLOCK
+// stops the open from waiting when another process put a FIFO at the path.
+func openArchivePart(part archivePart) (*os.File, error) {
+	f, err := os.OpenFile(part.path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!os.SameFile(info, part.info) || info.Size() != part.info.Size()) {
+		err = fmt.Errorf("%s is not the archive file that Kangal created", part.path)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// removeArchivePart deletes part only when the path still names the file
+// that archiveDir created.
+func removeArchivePart(part archivePart) error {
+	info, err := os.Lstat(part.path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, part.info) || info.Size() != part.info.Size() {
+		return fmt.Errorf("%s is not the archive file that Kangal created; not deleted", part.path)
+	}
+	// A swap between Lstat and Remove can still delete the replacement file.
+	// macOS cannot unlink by descriptor; the uploaded copy is safe already.
+	return os.Remove(part.path)
 }

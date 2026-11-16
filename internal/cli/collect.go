@@ -15,6 +15,7 @@ import (
 	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/upload"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -32,6 +33,8 @@ func init() {
 	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
 	collectCmd.Flags().Bool("no-archive", false, "keep the timestamped output directory instead of packing it into one .tar file")
 	collectCmd.Flags().String("split-size", "", "divide the final .tar into parts of this size, e.g. 500M or 2G (binary units)")
+	collectCmd.Flags().String("s3-put-url", "", "upload the final .tar to this presigned S3 PUT URL, then delete the local .tar")
+	collectCmd.Flags().Bool("keep-local", false, "keep the local .tar after a successful upload")
 	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
 	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
 	collectCmd.Flags().Int("concurrency", defaultModuleConcurrency, "maximum number of modules to run concurrently (0 = unlimited)")
@@ -47,6 +50,10 @@ var collectCmd = &cobra.Command{
 			return err
 		}
 		if err := validateArchiveOptions(opts); err != nil {
+			return err
+		}
+		uploader, err := newUploader(opts, time.Now())
+		if err != nil {
 			return err
 		}
 
@@ -111,6 +118,8 @@ var collectCmd = &cobra.Command{
 			SplitSize:     opts.SplitSize,
 			Hostname:      snapshot.Hostname(),
 			StartedAt:     snapshot.StartedAt(),
+			Uploader:      uploader,
+			KeepLocal:     opts.KeepLocal,
 		})
 		if err != nil {
 			return err
@@ -337,6 +346,31 @@ func validateArchiveOptions(opts Opts) error {
 		return errors.New("--split-size cannot be used with --no-archive")
 	}
 	return nil
+}
+
+// newUploader checks the upload options before the collection starts, so a
+// wrong or expired URL fails at once instead of after the collection. It
+// returns nil when no upload is requested.
+func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
+	if opts.S3PutURL == "" {
+		if opts.KeepLocal {
+			return nil, errors.New("--keep-local needs --s3-put-url")
+		}
+		return nil, nil
+	}
+	switch {
+	case opts.TCPAddr != "" || opts.OutPath != "":
+		return nil, errors.New("--s3-put-url applies only to the default directory output; remove --out and --tcp")
+	case opts.NoArchive:
+		return nil, errors.New("--s3-put-url uploads the .tar file; it cannot be used with --no-archive")
+	case opts.SplitSize > 0:
+		return nil, errors.New("--s3-put-url uploads one file; it cannot be used with --split-size")
+	}
+	uploader, err := upload.NewS3Put(opts.S3PutURL, now)
+	if err != nil {
+		return nil, fmt.Errorf("--s3-put-url: %w", err)
+	}
+	return uploader, nil
 }
 
 // drainRecords reads records from recordsCh, writes them to w, and returns

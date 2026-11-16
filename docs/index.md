@@ -117,6 +117,12 @@ kangal collect -m all --split-size 500M
 # Creates: 20251113-143022-host1-kangal.tar.001, 20251113-143022-host1-kangal.tar.002, ...
 ```
 
+- Upload the archive to a presigned S3 PUT URL, then delete the local file:
+
+```bash
+kangal collect -m all --s3-put-url "$PUT_URL"
+```
+
 - Collect to one gzip-compressed file:
 
 ```bash
@@ -208,10 +214,16 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
 - `--split-size <size>`: divide the `.tar` file into parts of this size, e.g. `500M` or `2G` (default mode only)
+- `--s3-put-url <url>`: upload the `.tar` file to a presigned S3 PUT URL, then delete the local file (default mode only; not with `--no-archive` or `--split-size`; at most 5 GiB)
+- `--keep-local`: keep the `.tar` file after the upload (with `--s3-put-url` only)
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
+Make a SigV4 PUT URL with an AWS SDK, for example boto3
+`generate_presigned_url("put_object", ...)`. `aws s3 presign` makes download
+URLs only. Set a short expiry that is longer than the collection. The URL
+is on the command line, so `ps` and the `process` module can record it.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

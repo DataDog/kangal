@@ -67,6 +67,14 @@ func readTar(t *testing.T, r io.Reader) []tarMember {
 	}
 }
 
+func partPaths(parts []archivePart) []string {
+	paths := make([]string, len(parts))
+	for i, part := range parts {
+		paths[i] = part.path
+	}
+	return paths
+}
+
 func joinParts(t *testing.T, paths []string) []byte {
 	t.Helper()
 	var joined bytes.Buffer
@@ -84,10 +92,11 @@ func TestArchiveDirWritesOneTarAndRemovesSource(t *testing.T) {
 	root := t.TempDir()
 	dir, files := makeArchiveTree(t, root)
 
-	paths, err := archiveDir(dir, 0)
+	parts, err := archiveDir(dir, 0)
 	if err != nil {
 		t.Fatalf("archiveDir() error = %v", err)
 	}
+	paths := partPaths(parts)
 	if want := []string{dir + ".tar"}; len(paths) != 1 || paths[0] != want[0] {
 		t.Fatalf("archiveDir() paths = %v, want %v", paths, want)
 	}
@@ -157,19 +166,27 @@ func TestArchiveDirSplitsIntoExactParts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refPaths, err := archiveDir(refDir, 0)
+	refParts, err := archiveDir(refDir, 0)
 	if err != nil {
 		t.Fatalf("archiveDir(reference) error = %v", err)
 	}
+	refPaths := partPaths(refParts)
 	want, err := os.ReadFile(refPaths[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	const splitSize = 1000
-	paths, err := archiveDir(splitDir, splitSize)
+	parts, err := archiveDir(splitDir, splitSize)
 	if err != nil {
 		t.Fatalf("archiveDir(split) error = %v", err)
+	}
+	paths := partPaths(parts)
+	for _, part := range parts {
+		info, err := os.Lstat(part.path)
+		if err != nil || !os.SameFile(info, part.info) {
+			t.Errorf("part %s identity does not match the created file: %v", part.path, err)
+		}
 	}
 	wantParts := (len(want) + splitSize - 1) / splitSize
 	if len(paths) != wantParts {
@@ -237,12 +254,12 @@ func TestArchiveDirFailureKeepsSourceAndRemovesPartialArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	paths, err := archiveDir(dir, 512)
+	parts, err := archiveDir(dir, 512)
 	if err == nil || !strings.Contains(err.Error(), "unsupported file type") {
 		t.Fatalf("archiveDir() error = %v, want unsupported file type", err)
 	}
-	if paths != nil {
-		t.Errorf("archiveDir() paths = %v, want nil", paths)
+	if parts != nil {
+		t.Errorf("archiveDir() parts = %v, want nil", parts)
 	}
 	matches, _ := filepath.Glob(dir + ".tar*")
 	if len(matches) != 0 {

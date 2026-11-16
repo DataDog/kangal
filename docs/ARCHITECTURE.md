@@ -232,6 +232,17 @@ a numeric suffix (`-2`, `-3`, ...). Split parts are limited to
 999, so `cat <dir>.tar.*` joins them in the correct order. See
 [output destinations](index.md#output-destinations) for usage.
 
+With `--s3-put-url`, the writer uploads the archive after it makes it, in one
+PUT request with `Content-MD5`. It tries again after a network error or an S3
+5xx or 429 response, up to three attempts. It deletes the local archive only
+after S3 accepts the upload, unless `--keep-local` is set. If the upload
+fails, the archive stays and Kangal exits with an error. The manifest cannot
+record the upload result. The log records a successful upload in
+`upload_destination`, `upload_sha256` and `upload_etag`. Kangal checks the URL
+before the collection starts (https, S3 host, SigV4 signature, expiry). Kangal
+does not write the query string, which contains the signature, to its log or
+errors.
+
 Manifests use their own file in multi-file mode. Single-file and TCP output
 put manifests and module records in one stream. The writer controls routing
 and child-writer closure.

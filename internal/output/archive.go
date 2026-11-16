@@ -17,6 +17,14 @@ import (
 // shell glob (`cat <dir>.tar.*`) joins the parts in the correct order.
 const maxArchiveParts = 999
 
+// archivePart is one archive file and its identity when archiveDir created
+// it. Later steps compare the identity, so they do not act on a file that
+// another process put in its place.
+type archivePart struct {
+	path string
+	info fs.FileInfo
+}
+
 // archiveDir packs dir into one uncompressed tar archive next to it, then
 // removes dir. The member files are already compressed (or are plain by
 // request), so the archive only bundles them into one file for upload.
@@ -29,9 +37,9 @@ const maxArchiveParts = 999
 // Member names are relative to the parent of dir, so extraction recreates
 // dir itself. If any step before the archive is complete fails, archiveDir
 // removes the partial archive files and keeps dir. If only the removal of dir
-// fails, the archive is complete and archiveDir returns its paths with the
+// fails, the archive is complete and archiveDir returns its parts with the
 // error.
-func archiveDir(dir string, splitSize int64) ([]string, error) {
+func archiveDir(dir string, splitSize int64) ([]archivePart, error) {
 	if splitSize < 0 {
 		return nil, fmt.Errorf("archive %s: split size %d is negative", dir, splitSize)
 	}
@@ -41,13 +49,16 @@ func archiveDir(dir string, splitSize int64) ([]string, error) {
 		return nil, errors.Join(fmt.Errorf("archive %s: %w", dir, err), dest.abort())
 	}
 
-	paths := dest.paths
+	parts := make([]archivePart, len(dest.paths))
+	for i, path := range dest.paths {
+		parts[i] = archivePart{path: path, info: dest.infos[i]}
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		// The archive is complete; report the leftover directory but keep
 		// the archive, because it holds the same evidence.
-		return paths, fmt.Errorf("archive %s: remove source directory after archiving: %w", dir, err)
+		return parts, fmt.Errorf("archive %s: remove source directory after archiving: %w", dir, err)
 	}
-	return paths, nil
+	return parts, nil
 }
 
 // writeArchive writes the complete tar stream for dir to dest and closes dest.
@@ -147,6 +158,7 @@ type partWriter struct {
 	current   *os.File
 	written   int64 // bytes in the current part
 	paths     []string
+	infos     []fs.FileInfo // identity and final size of each part, same order as paths
 }
 
 func (p *partWriter) Write(b []byte) (int, error) {
@@ -189,9 +201,15 @@ func (p *partWriter) nextPart() error {
 	if err != nil {
 		return fmt.Errorf("create archive file: %w", err)
 	}
+	p.paths = append(p.paths, path)
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat archive file %s: %w", path, err)
+	}
 	p.current = f
 	p.written = 0
-	p.paths = append(p.paths, path)
+	p.infos = append(p.infos, info)
 	return nil
 }
 
@@ -202,8 +220,13 @@ func (p *partWriter) closeCurrent() error {
 	f := p.current
 	p.current = nil
 	syncErr := f.Sync()
+	// Record the identity again with the final size of the part.
+	info, statErr := f.Stat()
+	if statErr == nil {
+		p.infos[len(p.infos)-1] = info
+	}
 	closeErr := f.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
+	if err := errors.Join(syncErr, statErr, closeErr); err != nil {
 		return fmt.Errorf("finish %s: %w", f.Name(), err)
 	}
 	return nil
@@ -233,5 +256,6 @@ func (p *partWriter) abort() error {
 		}
 	}
 	p.paths = nil
+	p.infos = nil
 	return errs
 }

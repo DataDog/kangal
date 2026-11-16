@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -37,6 +38,10 @@ type Opts struct {
 	NoArchive     bool
 	// SplitSize is the --split-size value in bytes; 0 means one archive file.
 	SplitSize int64
+	// S3PutURL is a presigned S3 PUT URL for the archive. It is a credential;
+	// never log it.
+	S3PutURL  string
+	KeepLocal bool
 }
 
 // FromContext returns CLI options from context.
@@ -84,6 +89,8 @@ var rootCmd = &cobra.Command{
 		noCompression, _ := cmd.Flags().GetBool("no-compression")
 		noArchive, _ := cmd.Flags().GetBool("no-archive")
 		splitSizeFlag, _ := cmd.Flags().GetString("split-size")
+		s3PutURL, _ := cmd.Flags().GetString("s3-put-url")
+		keepLocal, _ := cmd.Flags().GetBool("keep-local")
 		var splitSize int64
 		if splitSizeFlag != "" {
 			splitSize, err = parseByteSize(splitSizeFlag)
@@ -102,6 +109,8 @@ var rootCmd = &cobra.Command{
 			NoCompression: noCompression,
 			NoArchive:     noArchive,
 			SplitSize:     splitSize,
+			S3PutURL:      s3PutURL,
+			KeepLocal:     keepLocal,
 		}
 		if modulesStr != "" {
 			parts := strings.Split(modulesStr, ",")
@@ -151,7 +160,7 @@ func Execute() (err error) {
 	defer func() {
 		profileErr := stopProfiling()
 		commandErr := err
-		err = errors.Join(commandErr, profileErr)
+		err = redactURLQueries(errors.Join(commandErr, profileErr))
 		if shouldLogExecutionError(commandErr, profileErr) {
 			log.Error().Err(err).Msg("command failed")
 		}
@@ -159,6 +168,24 @@ func Execute() (err error) {
 
 	// Subcommands added in their files' init()
 	return rootCmd.Execute()
+}
+
+// urlQueryPattern matches the query string of an http or https URL.
+var urlQueryPattern = regexp.MustCompile(`(?i)(https?://[^\s?#"']+)\?[^\s"']*`)
+
+// redactURLQueries removes URL query strings from err's message. Flag parse
+// errors quote the argument, and a presigned URL carries its signature in
+// the query string. err is returned unchanged when it contains no URL query.
+func redactURLQueries(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	redacted := urlQueryPattern.ReplaceAllString(msg, "$1?<redacted>")
+	if redacted == msg {
+		return err
+	}
+	return errors.New(redacted)
 }
 
 func shouldLogExecutionError(commandErr, profileErr error) bool {
