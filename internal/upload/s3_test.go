@@ -64,16 +64,18 @@ func TestParseS3URLRejects(t *testing.T) {
 func TestNewS3PutChecksSignatureAndExpiry(t *testing.T) {
 	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 	base := "https://bucket.s3.us-east-1.amazonaws.com/case/host.tar?"
+	const v4 = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID%2F20261116%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-SignedHeaders=host&"
 	tests := []struct {
 		name    string
 		query   string
 		wantErr string
 	}{
-		{name: "sigv4 valid", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + testSignature},
-		{name: "sigv4 expired", query: "X-Amz-Date=20261116T100000Z&X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "expired at 2026-11-16T11:00:00Z"},
-		{name: "sigv4 no date", query: "X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Date"},
-		{name: "sigv4 signs content-type", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-SignedHeaders=content-type%3Bhost&X-Amz-Signature=" + testSignature, wantErr: "signs only host"},
-		{name: "sigv4 expiry over 7 days", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=604801&X-Amz-Signature=" + testSignature, wantErr: "not between 1 and 604800"},
+		{name: "sigv4 valid", query: v4 + "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + testSignature},
+		{name: "sigv4 expired", query: v4 + "X-Amz-Date=20261116T100000Z&X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "expired at 2026-11-16T11:00:00Z"},
+		{name: "sigv4 no date", query: v4 + "X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Date"},
+		{name: "sigv4 signs content-type", query: "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID&X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-SignedHeaders=content-type%3Bhost&X-Amz-Signature=" + testSignature, wantErr: "signs only host"},
+		{name: "sigv4 no credential", query: "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Date=20261116T110000Z&X-Amz-Expires=60&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Credential"},
+		{name: "sigv4 expiry over 7 days", query: v4 + "X-Amz-Date=20261116T110000Z&X-Amz-Expires=604801&X-Amz-Signature=" + testSignature, wantErr: "not between 1 and 604800"},
 		{name: "sigv2 valid", query: "AWSAccessKeyId=AKID&Expires=1794834000&Signature=" + testSignature},
 		{name: "sigv2 expired", query: "AWSAccessKeyId=AKID&Expires=1794830400&Signature=" + testSignature, wantErr: "expired at 2026-11-16T12:00:00Z"},
 		{name: "not presigned", query: "versionId=1", wantErr: "not a presigned URL"},

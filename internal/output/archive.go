@@ -17,12 +17,24 @@ import (
 // shell glob (`cat <dir>.tar.*`) joins the parts in the correct order.
 const maxArchiveParts = 999
 
-// archivePart is one archive file and its identity when archiveDir created
-// it. Later steps compare the identity, so they do not act on a file that
-// another process put in its place.
+// archivePart is one archive file and its identity when archiveDir finished
+// it. With keepOpen, file stays open for reading: an upload reads the file
+// that archiveDir wrote, and while it is open the file system cannot give its
+// identity to another file. Later steps compare the identity, so they do not
+// delete a file that another process put at the same path.
 type archivePart struct {
 	path string
 	info fs.FileInfo
+	file *os.File // open only with keepOpen; the caller closes it
+}
+
+// closeArchiveParts closes the files that archiveDir kept open.
+func closeArchiveParts(parts []archivePart) {
+	for _, part := range parts {
+		if part.file != nil {
+			_ = part.file.Close()
+		}
+	}
 }
 
 // is reports whether info describes the same file, with the same size.
@@ -43,13 +55,13 @@ func (p archivePart) is(info fs.FileInfo) bool {
 // dir itself. If any step before the archive is complete fails, archiveDir
 // removes the partial archive files and keeps dir. If only the removal of dir
 // fails, the archive is complete and archiveDir returns its parts with the
-// error.
-func archiveDir(dir string, splitSize int64) ([]archivePart, error) {
+// error. With keepOpen, the returned parts hold open files (see archivePart).
+func archiveDir(dir string, splitSize int64, keepOpen bool) ([]archivePart, error) {
 	if splitSize < 0 {
 		return nil, fmt.Errorf("archive %s: split size %d is negative", dir, splitSize)
 	}
 	dir = filepath.Clean(dir)
-	dest := &partWriter{base: dir + ".tar", splitSize: splitSize}
+	dest := &partWriter{base: dir + ".tar", splitSize: splitSize, keepOpen: keepOpen}
 	if err := writeArchive(dest, dir); err != nil {
 		return nil, errors.Join(fmt.Errorf("archive %s: %w", dir, err), dest.abort())
 	}
@@ -160,6 +172,7 @@ type partWriter struct {
 	current   *os.File
 	written   int64         // bytes in the current part
 	parts     []archivePart // closeCurrent sets each info with the final size
+	keepOpen  bool          // keep finished parts open for reading
 }
 
 func (p *partWriter) Write(b []byte) (int, error) {
@@ -198,7 +211,11 @@ func (p *partWriter) nextPart() error {
 		}
 		path = fmt.Sprintf("%s.%03d", p.base, len(p.parts)+1)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	mode := os.O_WRONLY
+	if p.keepOpen {
+		mode = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|mode, 0600)
 	if err != nil {
 		return fmt.Errorf("create archive file: %w", err)
 	}
@@ -217,8 +234,14 @@ func (p *partWriter) closeCurrent() error {
 	syncErr := f.Sync()
 	// Record the identity with the final size of the part.
 	info, statErr := f.Stat()
-	p.parts[len(p.parts)-1].info = info
-	closeErr := f.Close()
+	part := &p.parts[len(p.parts)-1]
+	part.info = info
+	var closeErr error
+	if p.keepOpen && syncErr == nil && statErr == nil {
+		part.file = f
+	} else {
+		closeErr = f.Close()
+	}
 	if err := errors.Join(syncErr, statErr, closeErr); err != nil {
 		return fmt.Errorf("finish %s: %w", f.Name(), err)
 	}
@@ -243,6 +266,7 @@ func (p *partWriter) abort() error {
 		errs = errors.Join(errs, p.current.Close())
 		p.current = nil
 	}
+	closeArchiveParts(p.parts)
 	for _, part := range p.parts {
 		if err := os.Remove(part.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = errors.Join(errs, fmt.Errorf("remove partial archive: %w", err))

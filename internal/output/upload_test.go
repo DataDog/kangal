@@ -7,14 +7,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/types"
-
-	"golang.org/x/sys/unix"
 )
 
 type fakeUploader struct {
@@ -27,7 +26,7 @@ type fakeUploader struct {
 
 func (f *fakeUploader) Upload(_ context.Context, file *os.File) (bool, error) {
 	f.names = append(f.names, file.Name())
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.NewSectionReader(file, 0, math.MaxInt64))
 	if err != nil {
 		return false, err
 	}
@@ -119,93 +118,40 @@ func TestMultiWriterUploadsArchiveWhenSourceRemovalFails(t *testing.T) {
 	}
 }
 
-func TestUploadArchiveRejectsReplacedFile(t *testing.T) {
-	tests := []struct {
-		name    string
-		replace func(t *testing.T, path string)
-	}{
-		{name: "other file", replace: func(t *testing.T, path string) {
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte("forged"), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "fifo", replace: func(t *testing.T, path string) {
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
-			}
-			if err := unix.Mkfifo(path, 0600); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "symbolic link", replace: func(t *testing.T, path string) {
-			if err := os.Rename(path, path+".moved"); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(filepath.Base(path)+".moved", path); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "run.tar")
-			if err := os.WriteFile(path, []byte("real archive"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			info, err := os.Lstat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			test.replace(t, path)
-
-			uploader := &fakeUploader{}
-			mw := &multiWriter{baseDir: filepath.Join(dir, "run"), uploader: uploader}
-			err = mw.uploadArchive([]archivePart{{path: path, info: info}})
-			if err == nil || !strings.Contains(err.Error(), "upload skipped") {
-				t.Fatalf("uploadArchive() error = %v, want upload skipped", err)
-			}
-			if len(uploader.names) != 0 {
-				t.Errorf("uploaded %v from a replaced file", uploader.names)
-			}
-			if _, err := os.Lstat(path); err != nil {
-				t.Errorf("replaced file was deleted: %v", err)
-			}
-		})
-	}
-}
-
-func TestUploadArchiveDoesNotDeleteFileReplacedDuringUpload(t *testing.T) {
+// When another process replaces the archive path, Kangal still uploads the
+// bytes it wrote (from the open file) and does not delete the replacement.
+func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "run.tar")
-	if err := os.WriteFile(path, []byte("real archive"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	uploader := &fakeUploader{during: func(p string) {
-		if err := os.Remove(p); err != nil {
-			t.Errorf("swap: %v", err)
-		}
-		if err := os.WriteFile(p, []byte("forged"), 0600); err != nil {
-			t.Errorf("swap: %v", err)
-		}
-	}}
-	mw := &multiWriter{baseDir: filepath.Join(dir, "run"), uploader: uploader}
+	t.Cleanup(func() { _ = f.Close() })
+	if _, err := f.WriteString("real archive"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("forged bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
-	err = mw.uploadArchive([]archivePart{{path: path, info: info}})
+	uploader := &fakeUploader{}
+	mw := &multiWriter{baseDir: filepath.Join(dir, "run"), uploader: uploader}
+	err = mw.uploadArchive([]archivePart{{path: path, info: info, file: f}})
 	if err == nil || !strings.Contains(err.Error(), "not deleted") {
 		t.Fatalf("uploadArchive() error = %v, want not deleted", err)
 	}
 	if string(uploader.data) != "real archive" {
 		t.Errorf("uploaded %q, want the real archive", uploader.data)
 	}
-	if data, err := os.ReadFile(path); err != nil || string(data) != "forged" {
+	if data, err := os.ReadFile(path); err != nil || string(data) != "forged bytes" {
 		t.Errorf("file at path = %q, %v; want the replacement kept", data, err)
 	}
 }

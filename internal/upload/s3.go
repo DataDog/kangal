@@ -56,6 +56,9 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 	var expires time.Time
 	switch {
 	case q.Get("X-Amz-Signature") != "":
+		if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || q.Get("X-Amz-Credential") == "" {
+			return fmt.Errorf("%s: X-Amz-Algorithm or X-Amz-Credential is missing or not valid", Redact(u))
+		}
 		signed, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
 		if err != nil {
 			return fmt.Errorf("%s: X-Amz-Date is missing or not valid", Redact(u))
@@ -67,7 +70,7 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 		expires = signed.Add(time.Duration(seconds) * time.Second)
 		// Kangal sends only the body; S3 rejects a URL that also signed
 		// headers such as Content-Type, after the whole collection.
-		if headers := strings.ToLower(q.Get("X-Amz-SignedHeaders")); headers != "" && headers != "host" {
+		if headers := strings.ToLower(q.Get("X-Amz-SignedHeaders")); headers != "host" {
 			return fmt.Errorf("%s: the URL signs headers %q; make a URL that signs only host", Redact(u), headers)
 		}
 	case q.Get("Signature") != "":

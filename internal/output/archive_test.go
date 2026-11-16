@@ -92,7 +92,7 @@ func TestArchiveDirWritesOneTarAndRemovesSource(t *testing.T) {
 	root := t.TempDir()
 	dir, files := makeArchiveTree(t, root)
 
-	parts, err := archiveDir(dir, 0)
+	parts, err := archiveDir(dir, 0, false)
 	if err != nil {
 		t.Fatalf("archiveDir() error = %v", err)
 	}
@@ -166,7 +166,7 @@ func TestArchiveDirSplitsIntoExactParts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refParts, err := archiveDir(refDir, 0)
+	refParts, err := archiveDir(refDir, 0, false)
 	if err != nil {
 		t.Fatalf("archiveDir(reference) error = %v", err)
 	}
@@ -177,7 +177,7 @@ func TestArchiveDirSplitsIntoExactParts(t *testing.T) {
 	}
 
 	const splitSize = 1000
-	parts, err := archiveDir(splitDir, splitSize)
+	parts, err := archiveDir(splitDir, splitSize, false)
 	if err != nil {
 		t.Fatalf("archiveDir(split) error = %v", err)
 	}
@@ -255,7 +255,7 @@ func TestArchiveDirFailureKeepsSourceAndRemovesPartialArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	parts, err := archiveDir(dir, 512)
+	parts, err := archiveDir(dir, 512, false)
 	if err == nil || !strings.Contains(err.Error(), "unsupported file type") {
 		t.Fatalf("archiveDir() error = %v, want unsupported file type", err)
 	}
@@ -282,7 +282,7 @@ func TestArchiveDirDoesNotOverwriteExistingArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := archiveDir(dir, 0); err == nil {
+	if _, err := archiveDir(dir, 0, false); err == nil {
 		t.Fatal("archiveDir() error = nil, want error for existing archive")
 	}
 	data, err := os.ReadFile(existing)

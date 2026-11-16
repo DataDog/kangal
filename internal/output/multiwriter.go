@@ -17,7 +17,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog/log"
-	"golang.org/x/sys/unix"
 )
 
 // multiWriter routes records to separate JSONL files based on module names.
@@ -200,7 +199,8 @@ func (mw *multiWriter) Close() error {
 		return closeErr
 	}
 
-	parts, archiveErr := archiveDir(mw.baseDir, mw.splitSize)
+	parts, archiveErr := archiveDir(mw.baseDir, mw.splitSize, mw.uploader != nil)
+	defer closeArchiveParts(parts)
 	switch {
 	case len(parts) == 1:
 		log.Info().Str("archive_file", parts[0].path).Msg("collection output archived")
@@ -226,25 +226,20 @@ func (mw *multiWriter) Close() error {
 	return errors.Join(archiveErr, mw.uploadArchive(parts))
 }
 
-// uploadArchive sends the one archive file to the uploader. It opens the file
-// that archiveDir created, not a file that another process put at the same
-// path. It deletes the local archive only after a verified upload, and only
-// without keepLocal.
+// uploadArchive sends the one archive file to the uploader. It reads the
+// file that archiveDir wrote and kept open, never a file at the same path. It
+// deletes the local archive only after a verified upload, and only without
+// keepLocal.
 func (mw *multiWriter) uploadArchive(parts []archivePart) error {
-	if len(parts) != 1 {
-		return fmt.Errorf("upload skipped: an upload takes one file, and the archive has %d parts; output kept at %s.tar.*", len(parts), mw.baseDir)
+	if len(parts) != 1 || parts[0].file == nil {
+		return fmt.Errorf("upload skipped: an upload takes one open archive file, and there are %d parts; output kept at %s.tar*", len(parts), mw.baseDir)
 	}
 	part := parts[0]
-	f, err := openArchivePart(part)
-	if err != nil {
-		return fmt.Errorf("upload skipped; archive kept at %s: %w", part.path, err)
-	}
 	// Close has no context, and Kangal does not handle signals; an
 	// interrupt stops the process as for the other steps of Close.
-	verified, uploadErr := mw.uploader.Upload(context.Background(), f)
-	_ = f.Close() // read-only file; the upload result decides the outcome
-	if uploadErr != nil {
-		return fmt.Errorf("uploading archive (kept at %s): %w", part.path, uploadErr)
+	verified, err := mw.uploader.Upload(context.Background(), part.file)
+	if err != nil {
+		return fmt.Errorf("uploading archive (kept at %s): %w", part.path, err)
 	}
 	if mw.keepLocal {
 		return nil
@@ -261,27 +256,9 @@ func (mw *multiWriter) uploadArchive(parts []archivePart) error {
 	return nil
 }
 
-// openArchivePart opens part for reading without following a symbolic link,
-// and checks that it is still the file that archiveDir created. O_NONBLOCK
-// stops the open from waiting when another process put a FIFO at the path.
-func openArchivePart(part archivePart) (*os.File, error) {
-	f, err := os.OpenFile(part.path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err == nil && !part.is(info) {
-		err = fmt.Errorf("%s is not the archive file that Kangal created", part.path)
-	}
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
 // removeArchivePart deletes part only when the path still names the file
-// that archiveDir created.
+// that archiveDir wrote. part.file is still open, so no other file can have
+// the same identity.
 func removeArchivePart(part archivePart) error {
 	info, err := os.Lstat(part.path)
 	if err != nil {

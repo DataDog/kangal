@@ -13,8 +13,8 @@ import (
 func TestNewUploader(t *testing.T) {
 	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 	const secret = "sigsecret"
-	valid := "https://bucket.s3.us-east-1.amazonaws.com/case/a.tar?X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + secret
-	expired := "https://bucket.s3.us-east-1.amazonaws.com/case/a.tar?X-Amz-Date=20261116T100000Z&X-Amz-Expires=60&X-Amz-Signature=" + secret
+	valid := "https://bucket.s3.us-east-1.amazonaws.com/case/a.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID&X-Amz-SignedHeaders=host&X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + secret
+	expired := "https://bucket.s3.us-east-1.amazonaws.com/case/a.tar?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKID&X-Amz-SignedHeaders=host&X-Amz-Date=20261116T100000Z&X-Amz-Expires=60&X-Amz-Signature=" + secret
 	tests := []struct {
 		name       string
 		opts       Opts
