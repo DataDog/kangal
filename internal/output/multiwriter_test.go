@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,7 +72,7 @@ func TestMultiWriterWriteAndFlushErrorsIdentifyModule(t *testing.T) {
 
 func TestMultiWriterCreatesPrivateDirectories(t *testing.T) {
 	t.Chdir(t.TempDir())
-	writer, err := newMultiWriter(true)
+	writer, err := newMultiWriter(true, false, 0)
 	if err != nil {
 		t.Fatalf("newMultiWriter() error = %v", err)
 	}
@@ -173,5 +174,59 @@ func TestMultiWriterFileNamesAndContent(t *testing.T) {
 				t.Errorf("module = %q, want %q", written.Module, test.module)
 			}
 		})
+	}
+}
+
+func TestMultiWriterCloseArchivesDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writer, err := newMultiWriter(true, true, 0)
+	if err != nil {
+		t.Fatalf("newMultiWriter() error = %v", err)
+	}
+	if err := writer.Write(t.Context(), types.Record{Module: "test_module", Category: "test"}); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if _, err := os.Stat(writer.baseDir); !os.IsNotExist(err) {
+		t.Errorf("output directory still exists after archiving; stat error = %v", err)
+	}
+	f, err := os.Open(writer.baseDir + ".tar")
+	if err != nil {
+		t.Fatalf("open archive: %v", err)
+	}
+	defer f.Close()
+	var names []string
+	for _, member := range readTar(t, f) {
+		names = append(names, member.name)
+	}
+	want := writer.baseDir + "/test/test-module.json.gz"
+	if !slices.Contains(names, want) {
+		t.Errorf("archive members = %v, want %s", names, want)
+	}
+}
+
+func TestMultiWriterCloseKeepsDirectoryWhenModuleCloseFails(t *testing.T) {
+	baseDir := t.TempDir()
+	closeErr := errors.New("close failed")
+	failing := &failingWriteCloser{closeErr: closeErr}
+	writer := &multiWriter{
+		baseDir: baseDir,
+		archive: true,
+		writers: map[string]moduleOutput{
+			"module_a": {writer: &jsonWriter{w: bufio.NewWriter(failing), out: failing}, path: "system/module-a.json"},
+		},
+	}
+
+	if err := writer.Close(); !errors.Is(err, closeErr) {
+		t.Fatalf("Close() error = %v, want %v", err, closeErr)
+	}
+	if _, err := os.Stat(baseDir); err != nil {
+		t.Errorf("output directory removed after a failed module close: %v", err)
+	}
+	if _, err := os.Stat(baseDir + ".tar"); !os.IsNotExist(err) {
+		t.Errorf("archive created after a failed module close; stat error = %v", err)
 	}
 }

@@ -15,15 +15,20 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/rs/zerolog/log"
 )
 
 // multiWriter routes records to separate JSONL files based on module names.
 // It creates a timestamped directory and organizes files by module hierarchy.
+// When archive is set, Close packs that directory into one tar archive (split
+// into parts of splitSize bytes when splitSize is above 0) and removes it.
 type multiWriter struct {
-	mu       sync.Mutex
-	baseDir  string
-	compress bool
-	writers  map[string]moduleOutput // keyed by module name
+	mu        sync.Mutex
+	baseDir   string
+	compress  bool
+	archive   bool
+	splitSize int64
+	writers   map[string]moduleOutput // keyed by module name
 }
 
 type moduleOutput struct {
@@ -33,8 +38,9 @@ type moduleOutput struct {
 
 var _ Writer = (*multiWriter)(nil)
 
-// newMultiWriter creates a new multi-file writer with a timestamped base directory.
-func newMultiWriter(compress bool) (*multiWriter, error) {
+// newMultiWriter creates a new multi-file writer with a timestamped base
+// directory. archive and splitSize control the final archive; see multiWriter.
+func newMultiWriter(compress, archive bool, splitSize int64) (*multiWriter, error) {
 	// Create timestamped directory in UTC
 	timestamp := time.Now().UTC().Format("20060102-150405")
 	baseDir := fmt.Sprintf("%s-kangal", timestamp)
@@ -45,9 +51,11 @@ func newMultiWriter(compress bool) (*multiWriter, error) {
 	}
 
 	return &multiWriter{
-		baseDir:  baseDir,
-		compress: compress,
-		writers:  make(map[string]moduleOutput),
+		baseDir:   baseDir,
+		compress:  compress,
+		archive:   archive,
+		splitSize: splitSize,
+		writers:   make(map[string]moduleOutput),
 	}, nil
 }
 
@@ -139,5 +147,27 @@ func (mw *multiWriter) Close() error {
 			closeErr = errors.Join(closeErr, fmt.Errorf("closing output for module %s at %s: %w", moduleName, output.path, err))
 		}
 	}
-	return closeErr
+	if closeErr != nil || !mw.archive {
+		// Keep the directory when a module file did not close cleanly: an
+		// incomplete file must stay on disk for review, not be archived and
+		// deleted.
+		return closeErr
+	}
+
+	paths, err := archiveDir(mw.baseDir, mw.splitSize)
+	switch {
+	case len(paths) == 1:
+		log.Info().Str("archive_file", paths[0]).Msg("collection output archived")
+	case len(paths) > 1:
+		log.Info().
+			Str("archive_files", mw.baseDir+".tar.*").
+			Int("archive_parts", len(paths)).
+			Str("first_part", paths[0]).
+			Str("last_part", paths[len(paths)-1]).
+			Msg("collection output archived")
+	}
+	if err != nil {
+		return fmt.Errorf("archiving output directory: %w", err)
+	}
+	return nil
 }

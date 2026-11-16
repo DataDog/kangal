@@ -34,26 +34,35 @@ type EarlyConnector interface {
 	Connect(ctx context.Context) error
 }
 
-// Config selects an output destination and controls file compression.
-// NoCompression has no effect when TCPAddr is set.
+// Config selects an output destination and controls file compression and the
+// final archive. NoCompression has no effect when TCPAddr is set. NoArchive and
+// SplitSize apply only to the timestamped multi-file directory (OutPath and
+// TCPAddr both empty).
 type Config struct {
 	OutPath       string
 	TCPAddr       string
 	NoCompression bool
+	// NoArchive keeps the timestamped directory instead of packing it into
+	// <dir>.tar when the writer closes.
+	NoArchive bool
+	// SplitSize, when above 0, cuts the archive into parts of this many bytes.
+	SplitSize int64
 }
 
 // NewWriter returns the writer for the requested output destination. Records
 // are always serialized as JSONL; only the destination varies. A non-empty
 // TCPAddr streams uncompressed records to that endpoint. Otherwise records go
 // to OutPath when it is set, and to a timestamped per-module directory when it
-// is empty. File output is gzip-compressed unless NoCompression is true.
+// is empty. File output is gzip-compressed unless NoCompression is true. On
+// Close, the timestamped directory is packed into one uncompressed tar archive
+// and removed, unless NoArchive is true.
 func NewWriter(config Config) (Writer, error) {
 	if config.TCPAddr != "" {
 		return newTCPWriter(config.TCPAddr)
 	}
 	compress := !config.NoCompression
 	if config.OutPath == "" {
-		return newMultiWriter(compress)
+		return newMultiWriter(compress, !config.NoArchive, config.SplitSize)
 	}
 	return newJSONWriter(config.OutPath, compress)
 }

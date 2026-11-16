@@ -214,7 +214,7 @@ func TestRecordChunksAllDestinations(t *testing.T) {
 				var err error
 				if destination == "multi" {
 					t.Chdir(dir)
-					mw, e := newMultiWriter(false)
+					mw, e := newMultiWriter(false, false, 0)
 					if e != nil {
 						t.Fatal(e)
 					}

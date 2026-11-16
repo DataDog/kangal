@@ -30,6 +30,8 @@ func init() {
 	collectCmd.Flags().StringP("out", "o", "", "output file path for JSONL records (timestamped multi-file output if empty)")
 	collectCmd.Flags().StringP("tcp", "t", "", "port for tcp writer (connects to localhost)")
 	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
+	collectCmd.Flags().Bool("no-archive", false, "keep the timestamped output directory instead of packing it into one .tar file")
+	collectCmd.Flags().String("split-size", "", "divide the final .tar into parts of this size, e.g. 500M or 2G (binary units)")
 	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
 	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
 	collectCmd.Flags().Int("concurrency", defaultModuleConcurrency, "maximum number of modules to run concurrently (0 = unlimited)")
@@ -42,6 +44,9 @@ var collectCmd = &cobra.Command{
 		ctx := cmd.Context()
 		opts := FromContext(ctx)
 		if err := validateModuleConcurrency(opts.Concurrency); err != nil {
+			return err
+		}
+		if err := validateArchiveOptions(opts); err != nil {
 			return err
 		}
 
@@ -102,6 +107,8 @@ var collectCmd = &cobra.Command{
 			OutPath:       opts.OutPath,
 			TCPAddr:       opts.TCPAddr,
 			NoCompression: opts.NoCompression,
+			NoArchive:     opts.NoArchive,
+			SplitSize:     opts.SplitSize,
 		})
 		if err != nil {
 			return err
@@ -311,6 +318,21 @@ func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog
 func validateModuleConcurrency(concurrency int) error {
 	if concurrency < 0 {
 		return fmt.Errorf("--concurrency must be greater than or equal to 0")
+	}
+	return nil
+}
+
+// validateArchiveOptions rejects --split-size where no archive is made: the
+// archive exists only for the timestamped multi-file directory.
+func validateArchiveOptions(opts Opts) error {
+	if opts.SplitSize == 0 {
+		return nil
+	}
+	if opts.TCPAddr != "" || opts.OutPath != "" {
+		return errors.New("--split-size applies only to the default directory output; remove --out and --tcp")
+	}
+	if opts.NoArchive {
+		return errors.New("--split-size cannot be used with --no-archive")
 	}
 	return nil
 }
