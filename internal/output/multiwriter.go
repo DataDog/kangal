@@ -228,7 +228,7 @@ func (mw *multiWriter) Close() error {
 
 // uploadArchive sends the one archive file to the uploader. It opens the file
 // that archiveDir created, not a file that another process put at the same
-// path. It deletes the local archive only after a successful upload, and only
+// path. It deletes the local archive only after a verified upload, and only
 // without keepLocal.
 func (mw *multiWriter) uploadArchive(parts []archivePart) error {
 	if len(parts) != 1 {
@@ -241,12 +241,17 @@ func (mw *multiWriter) uploadArchive(parts []archivePart) error {
 	}
 	// Close has no context, and Kangal does not handle signals; an
 	// interrupt stops the process as for the other steps of Close.
-	uploadErr := mw.uploader.Upload(context.Background(), f)
+	verified, uploadErr := mw.uploader.Upload(context.Background(), f)
 	_ = f.Close() // read-only file; the upload result decides the outcome
 	if uploadErr != nil {
 		return fmt.Errorf("uploading archive (kept at %s): %w", part.path, uploadErr)
 	}
 	if mw.keepLocal {
+		return nil
+	}
+	if !verified {
+		// Delete local evidence only when the remote copy is proved equal.
+		log.Warn().Str("archive_file", part.path).Msg("upload not verified; local archive kept")
 		return nil
 	}
 	if err := removeArchivePart(part); err != nil {

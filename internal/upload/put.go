@@ -5,9 +5,8 @@ package upload
 
 import (
 	"context"
-	"crypto/md5" //nolint:gosec // S3 uses MD5 (Content-MD5) for transfer integrity, not for security.
+	"crypto/md5" //nolint:gosec // S3 reports MD5 as the ETag; it checks transfer integrity, not security.
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -82,25 +82,28 @@ func newHTTPClient() *http.Client {
 // Destination returns the upload URL without its query string.
 func (p *S3Put) Destination() string { return Redact(p.url) }
 
-// Upload sends f in one PUT request. It sends Content-MD5, so S3 rejects a
-// body that changed in transit. It tries again after a network error or an
+// Upload sends f in one PUT request. It returns verified=true when the ETag
+// that S3 returns is the MD5 of f, which proves that S3 stored the same
+// bytes. S3 returns the MD5 as the ETag for an unencrypted or SSE-S3 object,
+// but not for SSE-KMS or SSE-C. A presigned URL cannot carry Content-MD5:
+// S3 rejects a Content-MD5 header that the signer did not sign. It tries again after a network error or an
 // S3 5xx or 429 response, up to three attempts in total. Each attempt has a
 // time limit that grows with the file size.
-func (p *S3Put) Upload(ctx context.Context, f *os.File) error {
+func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err error) {
 	name := f.Name()
 	info, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("upload %s: %w", name, err)
+		return false, fmt.Errorf("upload %s: %w", name, err)
 	}
 	size := info.Size()
 	if size > p.maxBytes {
-		return fmt.Errorf("upload %s: file is %d bytes; one S3 PUT accepts at most %d bytes", name, size, p.maxBytes)
+		return false, fmt.Errorf("upload %s: file is %d bytes; one S3 PUT accepts at most %d bytes", name, size, p.maxBytes)
 	}
 	md5Hash, sha256Hash := md5.New(), sha256.New() //nolint:gosec // See the import comment.
 	if _, err := io.Copy(io.MultiWriter(md5Hash, sha256Hash), io.NewSectionReader(f, 0, size)); err != nil {
-		return fmt.Errorf("upload %s: hash file: %w", name, err)
+		return false, fmt.Errorf("upload %s: hash file: %w", name, err)
 	}
-	contentMD5 := base64.StdEncoding.EncodeToString(md5Hash.Sum(nil))
+	localMD5 := hex.EncodeToString(md5Hash.Sum(nil))
 	timeout := p.baseTimeout + time.Duration(size/minPutBytesPerSecond)*time.Second
 
 	var lastErr error
@@ -112,7 +115,7 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) error {
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		etag, retry, err := p.put(attemptCtx, f, size, contentMD5)
+		etag, retry, err := p.put(attemptCtx, f, size)
 		// put does not retry after its own context fails. A per-attempt
 		// timeout (not a cancelled parent) can succeed on a new attempt.
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -121,15 +124,24 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) error {
 		}
 		cancel()
 		if err == nil {
+			verified := strings.Trim(etag, `"`) == localMD5
+			if !verified {
+				log.Warn().
+					Str("upload_destination", p.Destination()).
+					Str("upload_etag", etag).
+					Str("upload_md5", localMD5).
+					Msg("S3 accepted the upload, but its ETag is not the file MD5 (for example, SSE-KMS); Kangal cannot verify the stored bytes")
+			}
 			log.Info().
 				Str("upload_file", name).
 				Str("upload_destination", p.Destination()).
 				Int64("upload_bytes", size).
 				Str("upload_sha256", hex.EncodeToString(sha256Hash.Sum(nil))).
 				Str("upload_etag", etag).
+				Bool("upload_verified", verified).
 				Int("upload_attempts", attempt).
 				Msg("file uploaded")
-			return nil
+			return verified, nil
 		}
 		lastErr = fmt.Errorf("attempt %d: %w", attempt, err)
 		if !retry || attempt == putAttempts {
@@ -137,11 +149,11 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) error {
 		}
 		log.Warn().Err(err).Int("upload_attempt", attempt).Str("upload_destination", p.Destination()).Msg("upload failed; trying again")
 	}
-	return fmt.Errorf("upload %s to %s: %w", name, p.Destination(), lastErr)
+	return false, fmt.Errorf("upload %s to %s: %w", name, p.Destination(), lastErr)
 }
 
 // put sends one PUT request. retry reports whether a new attempt can succeed.
-func (p *S3Put) put(ctx context.Context, f *os.File, size int64, contentMD5 string) (etag string, retry bool, err error) {
+func (p *S3Put) put(ctx context.Context, f *os.File, size int64) (etag string, retry bool, err error) {
 	var body io.Reader = http.NoBody
 	if size > 0 {
 		body = io.NewSectionReader(f, 0, size)
@@ -159,7 +171,6 @@ func (p *S3Put) put(ctx context.Context, f *os.File, size int64, contentMD5 stri
 			return io.NopCloser(io.NewSectionReader(f, 0, size)), nil
 		}
 	}
-	req.Header.Set("Content-MD5", contentMD5)
 	// S3 can reject the request (for example, an expired URL) before the
 	// body is sent.
 	req.Header.Set("Expect", "100-continue")

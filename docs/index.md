@@ -220,10 +220,12 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
-Make a SigV4 PUT URL with an AWS SDK, for example boto3
-`generate_presigned_url("put_object", ...)`. `aws s3 presign` makes download
-URLs only. Set a short expiry that is longer than the collection. The URL
-is on the command line, so `ps` and the `process` module can record it.
+
+The S3 URL can write only its one key, but anyone who has it can overwrite the
+object until it expires. `ps` and the `process` module can record the URL. Use
+a short expiry, a new key for each run, and bucket versioning. Kangal deletes
+the local `.tar` only when the S3 ETag is the file MD5, so with SSE-KMS the
+`.tar` stays.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

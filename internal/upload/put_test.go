@@ -6,7 +6,7 @@ package upload
 import (
 	"context"
 	"crypto/md5" //nolint:gosec // Test computes the Content-MD5 that S3 checks.
-	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -52,34 +52,55 @@ func openTestFile(t *testing.T, content string) *os.File {
 	return f
 }
 
-func TestS3PutUploadsFileWithIntegrityHeaders(t *testing.T) {
+func TestS3PutUploadsFileAndVerifiesETag(t *testing.T) {
 	const content = "tar archive bytes"
-	var got struct {
-		method, path, signature, contentMD5 string
-		length                              int64
-		body                                string
-	}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		got.method, got.path, got.length, got.body = r.Method, r.URL.Path, r.ContentLength, string(body)
-		got.signature = r.URL.Query().Get("X-Amz-Signature")
-		got.contentMD5 = r.Header.Get("Content-MD5")
-		w.Header().Set("ETag", `"abc"`)
-	}))
-	defer server.Close()
-
-	if err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content)); err != nil {
-		t.Fatalf("Upload() error = %v", err)
-	}
 	sum := md5.Sum([]byte(content)) //nolint:gosec // See the import comment.
-	if got.method != http.MethodPut || got.path != "/case/host.tar" || got.signature != testSignature {
-		t.Errorf("request = %s %s signature %q", got.method, got.path, got.signature)
+	matching := `"` + hex.EncodeToString(sum[:]) + `"`
+	tests := []struct {
+		name         string
+		etag         string
+		wantVerified bool
+	}{
+		{name: "etag is the md5", etag: matching, wantVerified: true},
+		{name: "etag is not the md5 (sse-kms)", etag: `"0123456789abcdef0123456789abcdef"`},
+		{name: "no etag"},
 	}
-	if got.length != int64(len(content)) || got.body != content {
-		t.Errorf("body = %q (Content-Length %d), want %q", got.body, got.length, content)
-	}
-	if want := base64.StdEncoding.EncodeToString(sum[:]); got.contentMD5 != want {
-		t.Errorf("Content-MD5 = %q, want %q", got.contentMD5, want)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got struct {
+				method, path, signature, contentMD5 string
+				length                              int64
+				body                                string
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				got.method, got.path, got.length, got.body = r.Method, r.URL.Path, r.ContentLength, string(body)
+				got.signature = r.URL.Query().Get("X-Amz-Signature")
+				got.contentMD5 = r.Header.Get("Content-MD5")
+				if test.etag != "" {
+					w.Header().Set("ETag", test.etag)
+				}
+			}))
+			defer server.Close()
+
+			verified, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content))
+			if err != nil {
+				t.Fatalf("Upload() error = %v", err)
+			}
+			if verified != test.wantVerified {
+				t.Errorf("verified = %v, want %v", verified, test.wantVerified)
+			}
+			if got.method != http.MethodPut || got.path != "/case/host.tar" || got.signature != testSignature {
+				t.Errorf("request = %s %s signature %q", got.method, got.path, got.signature)
+			}
+			if got.length != int64(len(content)) || got.body != content {
+				t.Errorf("body = %q (Content-Length %d), want %q", got.body, got.length, content)
+			}
+			// S3 rejects an unsigned Content-MD5 on a presigned URL.
+			if got.contentMD5 != "" {
+				t.Errorf("Content-MD5 = %q, want no header", got.contentMD5)
+			}
+		})
 	}
 }
 
@@ -99,12 +120,11 @@ func TestS3PutRetries(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var mu sync.Mutex
-			var bodies, md5s []string
+			var bodies []string
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				mu.Lock()
 				bodies = append(bodies, string(body))
-				md5s = append(md5s, r.Header.Get("Content-MD5"))
 				n := len(bodies)
 				mu.Unlock()
 				if n > len(test.statuses) {
@@ -120,15 +140,15 @@ func TestS3PutRetries(t *testing.T) {
 			}))
 			defer server.Close()
 
-			err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, "data"))
+			_, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, "data"))
 			mu.Lock()
 			defer mu.Unlock()
 			if len(bodies) != test.wantRequests {
 				t.Errorf("requests = %d, want %d", len(bodies), test.wantRequests)
 			}
 			for i := range bodies {
-				if bodies[i] != "data" || md5s[i] != md5s[0] {
-					t.Errorf("attempt %d sent body %q with Content-MD5 %q; want the same file each time", i+1, bodies[i], md5s[i])
+				if bodies[i] != "data" {
+					t.Errorf("attempt %d sent body %q; want the same file each time", i+1, bodies[i])
 				}
 			}
 			if test.wantErr == "" {
@@ -168,7 +188,7 @@ func TestS3PutDoesNotFollowRedirects(t *testing.T) {
 			}))
 			defer server.Close()
 
-			err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, "data"))
+			_, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, "data"))
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprint(status)) {
 				t.Fatalf("Upload() error = %v, want status %d", err, status)
 			}
@@ -187,7 +207,7 @@ func TestS3PutNetworkErrorHidesSignature(t *testing.T) {
 	p := newTestPut(t, server)
 	server.Close()
 
-	err := p.Upload(t.Context(), openTestFile(t, "data"))
+	_, err := p.Upload(t.Context(), openTestFile(t, "data"))
 	if err == nil {
 		t.Fatal("Upload() error = nil, want a network error")
 	}
@@ -206,7 +226,7 @@ func TestS3PutRejectsFileOverLimit(t *testing.T) {
 	p := newTestPut(t, server)
 	p.maxBytes = 3
 
-	err := p.Upload(t.Context(), openTestFile(t, "four"))
+	_, err := p.Upload(t.Context(), openTestFile(t, "four"))
 	if err == nil || !strings.Contains(err.Error(), "at most 3 bytes") {
 		t.Fatalf("Upload() error = %v, want size limit error", err)
 	}
@@ -227,7 +247,7 @@ func TestS3PutAttemptTimeout(t *testing.T) {
 	p := newTestPut(t, server)
 	p.baseTimeout = 50 * time.Millisecond
 
-	err := p.Upload(t.Context(), openTestFile(t, "data"))
+	_, err := p.Upload(t.Context(), openTestFile(t, "data"))
 	if err == nil || !strings.Contains(err.Error(), "attempt 3") || !strings.Contains(err.Error(), "did not finish within") {
 		t.Fatalf("Upload() error = %v, want a timeout on attempt 3", err)
 	}
@@ -248,7 +268,7 @@ func TestS3PutStopsWhenCancelled(t *testing.T) {
 	defer server.Close()
 	defer close(release) // runs before server.Close
 
-	err := newTestPut(t, server).Upload(ctx, openTestFile(t, "data"))
+	_, err := newTestPut(t, server).Upload(ctx, openTestFile(t, "data"))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Upload() error = %v, want context.Canceled", err)
 	}

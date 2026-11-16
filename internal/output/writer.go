@@ -38,10 +38,11 @@ type EarlyConnector interface {
 }
 
 // Uploader sends one finished output file to remote storage. Upload reads f
-// from offset 0 and does not close it. It returns nil only after the remote
-// side confirmed the whole file.
+// from offset 0 and does not close it. It returns a nil error only after the
+// remote side accepted the whole file. verified reports whether the remote
+// side also proved that it stored the same bytes.
 type Uploader interface {
-	Upload(ctx context.Context, f *os.File) error
+	Upload(ctx context.Context, f *os.File) (verified bool, err error)
 }
 
 // Config selects an output destination and controls file compression and the
@@ -69,7 +70,8 @@ type Config struct {
 	// false), in the multi-file mode.
 	Uploader Uploader
 	// KeepLocal keeps the archive after a successful upload. Without it, the
-	// writer deletes the archive. A failed upload always keeps it.
+	// writer deletes the archive after a verified upload. A failed or
+	// unverified upload always keeps it.
 	KeepLocal bool
 }
 

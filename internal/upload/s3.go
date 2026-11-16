@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 // s3HostPattern matches Amazon S3 endpoint host names: path style
@@ -44,26 +46,35 @@ func parseS3URL(raw string) (*url.URL, error) {
 // maxPresignSeconds is the longest expiry that SigV4 allows (7 days).
 const maxPresignSeconds = 7 * 24 * 60 * 60
 
-// checkPresignedQuery checks that u is a SigV4 presigned URL that has not
-// expired at now. SigV2 URLs are rejected: SigV2 signs Content-MD5, so S3
-// would reject the upload only after the whole collection.
+// checkPresignedQuery checks that u is a presigned URL that has not expired
+// at now. SigV4 URLs give their expiry as X-Amz-Date plus X-Amz-Expires.
+// SigV2 URLs give it as Expires (Unix seconds). SigV2 is accepted with a
+// warning: AWS deprecated it, and buckets created after June 2020 reject it,
+// but some tools (boto3 with the global endpoint) still make it by default.
 func checkPresignedQuery(u *url.URL, now time.Time) error {
 	q := u.Query()
-	if q.Get("X-Amz-Signature") == "" {
-		if q.Get("Signature") != "" {
-			return fmt.Errorf("%s: SigV2 presigned URLs are not supported; make a SigV4 URL", Redact(u))
+	var expires time.Time
+	switch {
+	case q.Get("X-Amz-Signature") != "":
+		signed, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
+		if err != nil {
+			return fmt.Errorf("%s: X-Amz-Date is missing or not valid", Redact(u))
 		}
-		return fmt.Errorf("%s: not a presigned URL (no X-Amz-Signature query parameter)", Redact(u))
+		seconds, err := strconv.ParseInt(q.Get("X-Amz-Expires"), 10, 64)
+		if err != nil || seconds <= 0 || seconds > maxPresignSeconds {
+			return fmt.Errorf("%s: X-Amz-Expires is missing or not between 1 and %d", Redact(u), maxPresignSeconds)
+		}
+		expires = signed.Add(time.Duration(seconds) * time.Second)
+	case q.Get("Signature") != "":
+		seconds, err := strconv.ParseInt(q.Get("Expires"), 10, 64)
+		if err != nil || seconds <= 0 {
+			return fmt.Errorf("%s: Expires is missing or not valid", Redact(u))
+		}
+		expires = time.Unix(seconds, 0)
+		log.Warn().Str("upload_destination", Redact(u)).Msg("SigV2 presigned URL: S3 buckets created after June 2020 reject SigV2; if the upload fails, make a SigV4 URL")
+	default:
+		return fmt.Errorf("%s: not a presigned URL (no X-Amz-Signature or Signature query parameter)", Redact(u))
 	}
-	signed, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
-	if err != nil {
-		return fmt.Errorf("%s: X-Amz-Date is missing or not valid", Redact(u))
-	}
-	seconds, err := strconv.ParseInt(q.Get("X-Amz-Expires"), 10, 64)
-	if err != nil || seconds <= 0 || seconds > maxPresignSeconds {
-		return fmt.Errorf("%s: X-Amz-Expires is missing or not between 1 and %d", Redact(u), maxPresignSeconds)
-	}
-	expires := signed.Add(time.Duration(seconds) * time.Second)
 	if !now.Before(expires) {
 		return fmt.Errorf("%s: presigned URL expired at %s", Redact(u), expires.UTC().Format(time.RFC3339))
 	}

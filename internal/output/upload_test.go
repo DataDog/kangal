@@ -18,23 +18,24 @@ import (
 )
 
 type fakeUploader struct {
-	names  []string
-	data   []byte
-	err    error
-	during func(path string) // runs during Upload, before it returns
+	names      []string
+	data       []byte
+	err        error
+	unverified bool              // report an accepted but unverified upload
+	during     func(path string) // runs during Upload, before it returns
 }
 
-func (f *fakeUploader) Upload(_ context.Context, file *os.File) error {
+func (f *fakeUploader) Upload(_ context.Context, file *os.File) (bool, error) {
 	f.names = append(f.names, file.Name())
 	data, err := io.ReadAll(file)
 	if err != nil {
-		return err
+		return false, err
 	}
 	f.data = data
 	if f.during != nil {
 		f.during(file.Name())
 	}
-	return f.err
+	return f.err == nil && !f.unverified, f.err
 }
 
 func newUploadingWriter(t *testing.T, uploader Uploader, keepLocal bool) *multiWriter {
@@ -55,17 +56,19 @@ func TestMultiWriterUploadsArchive(t *testing.T) {
 	tests := []struct {
 		name         string
 		keepLocal    bool
+		unverified   bool
 		uploadErr    error
 		wantErr      string
 		wantLocalTar bool
 	}{
 		{name: "success deletes local archive"},
 		{name: "keep local", keepLocal: true, wantLocalTar: true},
+		{name: "unverified upload keeps local archive", unverified: true, wantLocalTar: true},
 		{name: "failure keeps local archive", uploadErr: errors.New("S3 returned 403"), wantErr: "S3 returned 403", wantLocalTar: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			uploader := &fakeUploader{err: test.uploadErr}
+			uploader := &fakeUploader{err: test.uploadErr, unverified: test.unverified}
 			mw := newUploadingWriter(t, uploader, test.keepLocal)
 			archive := mw.baseDir + ".tar"
 
