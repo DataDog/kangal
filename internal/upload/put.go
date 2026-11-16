@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -84,16 +85,13 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// Destination returns the upload URL without its query string.
-func (p *S3Put) Destination() string { return Redact(p.url) }
-
 // Upload sends f in one PUT request. It returns verified=true when the
 // CRC-64/NVME checksum that S3 returns is the checksum of f, which proves
 // that S3 stored the same bytes. It tries again after a network error or an
 // S3 5xx or 429 response, up to three attempts in total. Each attempt has a
 // time limit that grows with the file size.
 func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err error) {
-	name := f.Name()
+	name, dest := f.Name(), Redact(p.url)
 	info, err := f.Stat()
 	if err != nil {
 		return false, fmt.Errorf("upload %s: %w", name, err)
@@ -114,9 +112,10 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 	var lastErr error
 	for attempt := 1; attempt <= putAttempts; attempt++ {
 		if attempt > 1 {
-			if err := sleep(ctx, p.backoff<<(attempt-2)); err != nil {
-				lastErr = errors.Join(lastErr, err)
-				break
+			select {
+			case <-ctx.Done():
+				return false, fmt.Errorf("upload %s to %s: %w", name, dest, errors.Join(lastErr, ctx.Err()))
+			case <-time.After(p.backoff << (attempt - 2)):
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -132,14 +131,14 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 			verified := remoteCRC == localCRC
 			if !verified {
 				log.Warn().
-					Str("upload_destination", p.Destination()).
+					Str("upload_destination", dest).
 					Str("upload_crc64nvme", localCRC).
 					Str("s3_crc64nvme", remoteCRC).
 					Msg("S3 accepted the upload, but did not confirm the same CRC-64/NVME checksum; Kangal cannot verify the stored bytes")
 			}
 			log.Info().
 				Str("upload_file", name).
-				Str("upload_destination", p.Destination()).
+				Str("upload_destination", dest).
 				Int64("upload_bytes", size).
 				Str("upload_sha1", hex.EncodeToString(sha1Hash.Sum(nil))).
 				Str("upload_crc64nvme", localCRC).
@@ -152,9 +151,9 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 		if !retry || attempt == putAttempts {
 			break
 		}
-		log.Warn().Err(err).Int("upload_attempt", attempt).Str("upload_destination", p.Destination()).Msg("upload failed; trying again")
+		log.Warn().Err(err).Int("upload_attempt", attempt).Str("upload_destination", dest).Msg("upload failed; trying again")
 	}
-	return false, fmt.Errorf("upload %s to %s: %w", name, p.Destination(), lastErr)
+	return false, fmt.Errorf("upload %s to %s: %w", name, dest, lastErr)
 }
 
 // put sends one PUT request. It returns the CRC-64/NVME checksum that S3
@@ -199,31 +198,33 @@ func (p *S3Put) put(ctx context.Context, f *os.File, size int64) (remoteCRC stri
 		return resp.Header.Get("x-amz-checksum-crc64nvme"), false, nil
 	}
 	retry = resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
-	return "", retry, s3ResponseError(resp)
+	return "", retry, p.s3ResponseError(resp)
 }
 
 // s3ResponseError describes a failed S3 response by its status and the Code
 // and Message of the S3 error document. It does not copy other fields,
-// because some of them repeat parts of the request.
-func s3ResponseError(resp *http.Response) error {
+// because some of them repeat parts of the request, and it removes the URL's
+// query values (signature, credential, token) if the message repeats them.
+func (p *S3Put) s3ResponseError(resp *http.Response) error {
 	var doc struct {
 		Code    string `xml:"Code"`
 		Message string `xml:"Message"`
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 	if xml.Unmarshal(data, &doc) == nil && doc.Code != "" {
-		return fmt.Errorf("S3 returned %s: %s: %s", resp.Status, doc.Code, doc.Message)
+		return fmt.Errorf("S3 returned %s: %s: %s", resp.Status, doc.Code, p.redactQueryValues(doc.Message))
 	}
 	return fmt.Errorf("S3 returned %s", resp.Status)
 }
 
-func sleep(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+// redactQueryValues replaces each query value of the upload URL in s.
+func (p *S3Put) redactQueryValues(s string) string {
+	for _, values := range p.url.Query() {
+		for _, v := range values {
+			if len(v) >= 8 {
+				s = strings.ReplaceAll(s, v, "<redacted>")
+			}
+		}
 	}
+	return s
 }

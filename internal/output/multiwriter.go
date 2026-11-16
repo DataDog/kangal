@@ -270,7 +270,7 @@ func openArchivePart(part archivePart) (*os.File, error) {
 		return nil, err
 	}
 	info, err := f.Stat()
-	if err == nil && (!os.SameFile(info, part.info) || info.Size() != part.info.Size()) {
+	if err == nil && !part.is(info) {
 		err = fmt.Errorf("%s is not the archive file that Kangal created", part.path)
 	}
 	if err != nil {
@@ -287,7 +287,7 @@ func removeArchivePart(part archivePart) error {
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, part.info) || info.Size() != part.info.Size() {
+	if !part.is(info) {
 		return fmt.Errorf("%s is not the archive file that Kangal created; not deleted", part.path)
 	}
 	// A swap between Lstat and Remove can still delete the replacement file.

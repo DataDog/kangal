@@ -72,6 +72,7 @@ func TestNewS3PutChecksSignatureAndExpiry(t *testing.T) {
 		{name: "sigv4 valid", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + testSignature},
 		{name: "sigv4 expired", query: "X-Amz-Date=20261116T100000Z&X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "expired at 2026-11-16T11:00:00Z"},
 		{name: "sigv4 no date", query: "X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Date"},
+		{name: "sigv4 signs content-type", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-SignedHeaders=content-type%3Bhost&X-Amz-Signature=" + testSignature, wantErr: "signs only host"},
 		{name: "sigv4 expiry over 7 days", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=604801&X-Amz-Signature=" + testSignature, wantErr: "not between 1 and 604800"},
 		{name: "sigv2 valid", query: "AWSAccessKeyId=AKID&Expires=1794834000&Signature=" + testSignature},
 		{name: "sigv2 expired", query: "AWSAccessKeyId=AKID&Expires=1794830400&Signature=" + testSignature, wantErr: "expired at 2026-11-16T12:00:00Z"},
@@ -84,8 +85,8 @@ func TestNewS3PutChecksSignatureAndExpiry(t *testing.T) {
 				if err != nil {
 					t.Fatalf("NewS3Put() error = %v", err)
 				}
-				if got, want := p.Destination(), "https://bucket.s3.us-east-1.amazonaws.com/case/host.tar"; got != want {
-					t.Errorf("Destination() = %q, want %q", got, want)
+				if got, want := Redact(p.url), "https://bucket.s3.us-east-1.amazonaws.com/case/host.tar"; got != want {
+					t.Errorf("Redact() = %q, want %q", got, want)
 				}
 				return
 			}

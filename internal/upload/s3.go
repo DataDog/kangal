@@ -65,6 +65,11 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 			return fmt.Errorf("%s: X-Amz-Expires is missing or not between 1 and %d", Redact(u), maxPresignSeconds)
 		}
 		expires = signed.Add(time.Duration(seconds) * time.Second)
+		// Kangal sends only the body; S3 rejects a URL that also signed
+		// headers such as Content-Type, after the whole collection.
+		if headers := strings.ToLower(q.Get("X-Amz-SignedHeaders")); headers != "" && headers != "host" {
+			return fmt.Errorf("%s: the URL signs headers %q; make a URL that signs only host", Redact(u), headers)
+		}
 	case q.Get("Signature") != "":
 		seconds, err := strconv.ParseInt(q.Get("Expires"), 10, 64)
 		if err != nil || seconds <= 0 {

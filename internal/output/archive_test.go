@@ -221,10 +221,11 @@ func TestPartWriterBoundaryDoesNotCreateEmptyPart(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{base + ".001", base + ".002"}; len(w.paths) != 2 || w.paths[0] != want[0] || w.paths[1] != want[1] {
-		t.Fatalf("paths = %v, want %v", w.paths, want)
+	paths := partPaths(w.parts)
+	if want := []string{base + ".001", base + ".002"}; len(paths) != 2 || paths[0] != want[0] || paths[1] != want[1] {
+		t.Fatalf("paths = %v, want %v", paths, want)
 	}
-	if got := string(joinParts(t, w.paths)); got != "abcdefgh" {
+	if got := string(joinParts(t, paths)); got != "abcdefgh" {
 		t.Errorf("joined = %q, want %q", got, "abcdefgh")
 	}
 }

@@ -60,7 +60,8 @@ func TestRedactURLQueries(t *testing.T) {
 	}{
 		{name: "pflag error", in: `unknown shorthand flag: 's' in -s3-put-url=https://b.s3.amazonaws.com/k.tar?X-Amz-Signature=sigsecret&X-Amz-Date=1`, want: `unknown shorthand flag: 's' in -s3-put-url=https://b.s3.amazonaws.com/k.tar?<redacted>`},
 		{name: "upper case scheme", in: `bad HTTPS://b.s3.amazonaws.com/k?X-Amz-Signature=sigsecret`, want: `bad HTTPS://b.s3.amazonaws.com/k?<redacted>`},
-		{name: "quoted, two urls", in: `"https://a/x?sigsecret" and 'http://b/y?sigsecret'`, want: `"https://a/x?<redacted>" and 'http://b/y?<redacted>'`},
+		{name: "quoted, two urls", in: `"https://a/x?sigsecret" and http://b/y?sigsecret`, want: `"https://a/x?<redacted>" and http://b/y?<redacted>`},
+		{name: "apostrophe in path", in: `-s3-put-url=https://b.s3.amazonaws.com/host's.tar?X-Amz-Signature=sigsecret`, want: `-s3-put-url=https://b.s3.amazonaws.com/host's.tar?<redacted>`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

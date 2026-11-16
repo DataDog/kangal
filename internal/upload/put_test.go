@@ -4,7 +4,6 @@
 package upload
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -119,7 +118,7 @@ func TestS3PutRetries(t *testing.T) {
 				status := test.statuses[n-1]
 				w.WriteHeader(status)
 				if status >= 300 && status != http.StatusNoContent {
-					_, _ = io.WriteString(w, `<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>Request has expired</Message><CanonicalRequest>X-Amz-Credential=AKIDSECRET</CanonicalRequest></Error>`)
+					_, _ = io.WriteString(w, `<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>Request has expired for signature `+testSignature+`</Message><CanonicalRequest>X-Amz-Credential=AKIDSECRET</CanonicalRequest></Error>`)
 				}
 			}))
 			defer server.Close()
@@ -180,9 +179,6 @@ func TestS3PutDoesNotFollowRedirects(t *testing.T) {
 				t.Errorf("requests: %d to the URL, %d to the redirect target; want 1 and 0", puts.Load(), others.Load())
 			}
 		})
-	}
-	if err := newHTTPClient().CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
-		t.Errorf("CheckRedirect() = %v, want http.ErrUseLastResponse", err)
 	}
 }
 

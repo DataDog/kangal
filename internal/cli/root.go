@@ -171,7 +171,7 @@ func Execute() (err error) {
 }
 
 // urlQueryPattern matches the query string of an http or https URL.
-var urlQueryPattern = regexp.MustCompile(`(?i)(https?://[^\s?#"']+)\?[^\s"']*`)
+var urlQueryPattern = regexp.MustCompile(`(?i)(https?://[^\s?#"]+)\?[^\s"]*`)
 
 // redactURLQueries removes URL query strings from err's message. Flag parse
 // errors quote the argument, and a presigned URL carries its signature in
