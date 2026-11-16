@@ -233,8 +233,8 @@ a numeric suffix (`-2`, `-3`, ...). Split parts are limited to
 [output destinations](index.md#output-destinations) for usage.
 
 With `--s3-put-url`, the writer uploads the archive after it makes it, with up
-to three attempts. It deletes the local archive only when the ETag that S3
-returns is the file MD5, unless `--keep-local` is set. If the upload fails,
+to three attempts. It deletes the local archive only when the CRC-64/NVME
+checksum that S3 returns matches the file, unless `--keep-local` is set. If the upload fails,
 the archive stays and Kangal exits with an error. The upload runs after the
 final manifest, so only the log records its result.
 

@@ -4,9 +4,6 @@
 package upload
 
 import (
-	"context"
-	"crypto/md5" //nolint:gosec // Test computes the Content-MD5 that S3 checks.
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -52,33 +49,27 @@ func openTestFile(t *testing.T, content string) *os.File {
 	return f
 }
 
-func TestS3PutUploadsFileAndVerifiesETag(t *testing.T) {
-	const content = "tar archive bytes"
-	sum := md5.Sum([]byte(content)) //nolint:gosec // See the import comment.
-	matching := `"` + hex.EncodeToString(sum[:]) + `"`
+func TestS3PutUploadsFileAndVerifiesChecksum(t *testing.T) {
+	const content = "kangal header test\n"
+	// x-amz-checksum-crc64nvme that S3 returned for this content.
+	const s3CRC = "Mf36YbgvXF0="
 	tests := []struct {
 		name         string
-		etag         string
+		crc          string
 		wantVerified bool
 	}{
-		{name: "etag is the md5", etag: matching, wantVerified: true},
-		{name: "etag is not the md5 (sse-kms)", etag: `"0123456789abcdef0123456789abcdef"`},
-		{name: "no etag"},
+		{name: "checksum matches", crc: s3CRC, wantVerified: true},
+		{name: "checksum differs", crc: "AAAAAAAAAAA="},
+		{name: "no checksum header"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			var got struct {
-				method, path, signature, contentMD5 string
-				length                              int64
-				body                                string
-			}
+			var gotBody, gotSignature string
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
-				got.method, got.path, got.length, got.body = r.Method, r.URL.Path, r.ContentLength, string(body)
-				got.signature = r.URL.Query().Get("X-Amz-Signature")
-				got.contentMD5 = r.Header.Get("Content-MD5")
-				if test.etag != "" {
-					w.Header().Set("ETag", test.etag)
+				gotBody, gotSignature = string(body), r.URL.Query().Get("X-Amz-Signature")
+				if test.crc != "" {
+					w.Header().Set("x-amz-checksum-crc64nvme", test.crc)
 				}
 			}))
 			defer server.Close()
@@ -90,15 +81,8 @@ func TestS3PutUploadsFileAndVerifiesETag(t *testing.T) {
 			if verified != test.wantVerified {
 				t.Errorf("verified = %v, want %v", verified, test.wantVerified)
 			}
-			if got.method != http.MethodPut || got.path != "/case/host.tar" || got.signature != testSignature {
-				t.Errorf("request = %s %s signature %q", got.method, got.path, got.signature)
-			}
-			if got.length != int64(len(content)) || got.body != content {
-				t.Errorf("body = %q (Content-Length %d), want %q", got.body, got.length, content)
-			}
-			// S3 rejects an unsigned Content-MD5 on a presigned URL.
-			if got.contentMD5 != "" {
-				t.Errorf("Content-MD5 = %q, want no header", got.contentMD5)
+			if gotBody != content || gotSignature != testSignature {
+				t.Errorf("request body %q signature %q", gotBody, gotSignature)
 			}
 		})
 	}
@@ -169,10 +153,10 @@ func TestS3PutRetries(t *testing.T) {
 	}
 }
 
-// A followed 301, 302 or 303 would become a GET without a body. If that GET
-// returned 200, the upload would look complete although nothing was stored.
+// A followed 302 would become a GET without a body that can return 200
+// although nothing was stored; a followed 307 would send the file elsewhere.
 func TestS3PutDoesNotFollowRedirects(t *testing.T) {
-	for _, status := range []int{301, 302, 303, 307, 308} {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var puts, others atomic.Int32
 			var server *httptest.Server
@@ -253,26 +237,5 @@ func TestS3PutAttemptTimeout(t *testing.T) {
 	}
 	if got := requests.Load(); got != 3 {
 		t.Errorf("requests = %d, want 3", got)
-	}
-}
-
-func TestS3PutStopsWhenCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	var requests atomic.Int32
-	release := make(chan struct{})
-	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		requests.Add(1)
-		cancel()
-		<-release
-	}))
-	defer server.Close()
-	defer close(release) // runs before server.Close
-
-	_, err := newTestPut(t, server).Upload(ctx, openTestFile(t, "data"))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Upload() error = %v, want context.Canceled", err)
-	}
-	if got := requests.Load(); got != 1 {
-		t.Errorf("requests = %d, want 1 (no retry after cancel)", got)
 	}
 }

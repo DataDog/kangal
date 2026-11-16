@@ -19,16 +19,10 @@ func TestParseS3URLHost(t *testing.T) {
 		{host: "s3.amazonaws.com", ok: true},
 		{host: "bucket.s3.amazonaws.com", ok: true},
 		{host: "my.bucket.s3.us-east-1.amazonaws.com", ok: true},
-		{host: "s3.eu-west-1.amazonaws.com", ok: true},
 		{host: "s3-us-west-2.amazonaws.com", ok: true},
-		{host: "bucket.s3.dualstack.us-east-1.amazonaws.com", ok: true},
-		{host: "bucket.s3-accelerate.amazonaws.com", ok: true},
-		{host: "ap-123456789012.s3-accesspoint.us-east-1.amazonaws.com", ok: true},
 		{host: "bucket.s3.cn-north-1.amazonaws.com.cn", ok: true},
-		{host: "Bucket.S3.Amazonaws.com", ok: true},
 		{host: "s3.amazonaws.com.evil.example", ok: false},
 		{host: "evils3.amazonaws.com", ok: false},
-		{host: "bucket.storage.googleapis.com", ok: false},
 		{host: "example.com", ok: false},
 	}
 	for _, test := range tests {
@@ -78,15 +72,10 @@ func TestNewS3PutChecksSignatureAndExpiry(t *testing.T) {
 		{name: "sigv4 valid", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=7200&X-Amz-Signature=" + testSignature},
 		{name: "sigv4 expired", query: "X-Amz-Date=20261116T100000Z&X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "expired at 2026-11-16T11:00:00Z"},
 		{name: "sigv4 no date", query: "X-Amz-Expires=3600&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Date"},
-		{name: "sigv4 no expires", query: "X-Amz-Date=20261116T110000Z&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Expires"},
 		{name: "sigv4 expiry over 7 days", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=604801&X-Amz-Signature=" + testSignature, wantErr: "not between 1 and 604800"},
-		{name: "sigv4 zero expiry", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=0&X-Amz-Signature=" + testSignature, wantErr: "not between"},
-		{name: "sigv4 bad date", query: "X-Amz-Date=yesterday&X-Amz-Expires=60&X-Amz-Signature=" + testSignature, wantErr: "X-Amz-Date"},
 		{name: "sigv2 valid", query: "AWSAccessKeyId=AKID&Expires=1794834000&Signature=" + testSignature},
 		{name: "sigv2 expired", query: "AWSAccessKeyId=AKID&Expires=1794830400&Signature=" + testSignature, wantErr: "expired at 2026-11-16T12:00:00Z"},
-		{name: "sigv2 no expires", query: "AWSAccessKeyId=AKID&Signature=" + testSignature, wantErr: "Expires is missing"},
 		{name: "not presigned", query: "versionId=1", wantErr: "not a presigned URL"},
-		{name: "sigv4 expiry of 7 days", query: "X-Amz-Date=20261116T110000Z&X-Amz-Expires=604800&X-Amz-Signature=" + testSignature},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

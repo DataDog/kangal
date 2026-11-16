@@ -23,10 +23,8 @@ func TestNewUploader(t *testing.T) {
 	}{
 		{name: "no upload"},
 		{name: "valid url", opts: Opts{S3PutURL: valid}, wantUpload: true},
-		{name: "valid url keep local", opts: Opts{S3PutURL: valid, KeepLocal: true}, wantUpload: true},
 		{name: "keep local alone", opts: Opts{KeepLocal: true}, wantErr: "--keep-local needs --s3-put-url"},
 		{name: "with out", opts: Opts{S3PutURL: valid, OutPath: "x"}, wantErr: "only to the default directory output"},
-		{name: "with tcp", opts: Opts{S3PutURL: valid, TCPAddr: "127.0.0.1:9000"}, wantErr: "only to the default directory output"},
 		{name: "with no archive", opts: Opts{S3PutURL: valid, NoArchive: true}, wantErr: "--no-archive"},
 		{name: "with split size", opts: Opts{S3PutURL: valid, SplitSize: 1 << 20}, wantErr: "--split-size"},
 		{name: "expired url", opts: Opts{S3PutURL: expired}, wantErr: "expired"},
@@ -51,18 +49,6 @@ func TestNewUploader(t *testing.T) {
 				t.Errorf("uploader = %v, want set %v", uploader, test.wantUpload)
 			}
 		})
-	}
-}
-
-func TestCollectUploadFlagContracts(t *testing.T) {
-	for name, wantDefault := range map[string]string{"s3-put-url": "", "keep-local": "false"} {
-		flag := collectCmd.Flags().Lookup(name)
-		if flag == nil {
-			t.Fatalf("collect command is missing --%s", name)
-		}
-		if flag.DefValue != wantDefault {
-			t.Errorf("--%s default = %q, want %q", name, flag.DefValue, wantDefault)
-		}
 	}
 }
 

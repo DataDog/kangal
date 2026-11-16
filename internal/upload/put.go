@@ -5,17 +5,18 @@ package upload
 
 import (
 	"context"
-	"crypto/md5" //nolint:gosec // S3 reports MD5 as the ETag; it checks transfer integrity, not security.
-	"crypto/sha256"
+	"crypto/sha1" //nolint:gosec // SHA-1 is Kangal's file hash convention for evidence identity.
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -35,6 +36,10 @@ const (
 	putBaseTimeout       = 5 * time.Minute
 	minPutBytesPerSecond = 128 << 10
 )
+
+// crc64NVME is the CRC-64/NVME table. S3 computes this full-object checksum
+// for every upload and returns it in the x-amz-checksum-crc64nvme header.
+var crc64NVME = crc64.MakeTable(0x9a6c9329ac4bc9b5)
 
 // S3Put uploads one file to an Amazon S3 presigned PUT URL.
 type S3Put struct {
@@ -82,11 +87,9 @@ func newHTTPClient() *http.Client {
 // Destination returns the upload URL without its query string.
 func (p *S3Put) Destination() string { return Redact(p.url) }
 
-// Upload sends f in one PUT request. It returns verified=true when the ETag
-// that S3 returns is the MD5 of f, which proves that S3 stored the same
-// bytes. S3 returns the MD5 as the ETag for an unencrypted or SSE-S3 object,
-// but not for SSE-KMS or SSE-C. A presigned URL cannot carry Content-MD5:
-// S3 rejects a Content-MD5 header that the signer did not sign. It tries again after a network error or an
+// Upload sends f in one PUT request. It returns verified=true when the
+// CRC-64/NVME checksum that S3 returns is the checksum of f, which proves
+// that S3 stored the same bytes. It tries again after a network error or an
 // S3 5xx or 429 response, up to three attempts in total. Each attempt has a
 // time limit that grows with the file size.
 func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err error) {
@@ -99,11 +102,13 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 	if size > p.maxBytes {
 		return false, fmt.Errorf("upload %s: file is %d bytes; one S3 PUT accepts at most %d bytes", name, size, p.maxBytes)
 	}
-	md5Hash, sha256Hash := md5.New(), sha256.New() //nolint:gosec // See the import comment.
-	if _, err := io.Copy(io.MultiWriter(md5Hash, sha256Hash), io.NewSectionReader(f, 0, size)); err != nil {
+	crcHash, sha1Hash := crc64.New(crc64NVME), sha1.New() //nolint:gosec // See the import comment.
+	if _, err := io.Copy(io.MultiWriter(crcHash, sha1Hash), io.NewSectionReader(f, 0, size)); err != nil {
 		return false, fmt.Errorf("upload %s: hash file: %w", name, err)
 	}
-	localMD5 := hex.EncodeToString(md5Hash.Sum(nil))
+	var crc [8]byte
+	binary.BigEndian.PutUint64(crc[:], crcHash.Sum64())
+	localCRC := base64.StdEncoding.EncodeToString(crc[:])
 	timeout := p.baseTimeout + time.Duration(size/minPutBytesPerSecond)*time.Second
 
 	var lastErr error
@@ -115,7 +120,7 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		etag, retry, err := p.put(attemptCtx, f, size)
+		remoteCRC, retry, err := p.put(attemptCtx, f, size)
 		// put does not retry after its own context fails. A per-attempt
 		// timeout (not a cancelled parent) can succeed on a new attempt.
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -124,20 +129,20 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 		}
 		cancel()
 		if err == nil {
-			verified := strings.Trim(etag, `"`) == localMD5
+			verified := remoteCRC == localCRC
 			if !verified {
 				log.Warn().
 					Str("upload_destination", p.Destination()).
-					Str("upload_etag", etag).
-					Str("upload_md5", localMD5).
-					Msg("S3 accepted the upload, but its ETag is not the file MD5 (for example, SSE-KMS); Kangal cannot verify the stored bytes")
+					Str("upload_crc64nvme", localCRC).
+					Str("s3_crc64nvme", remoteCRC).
+					Msg("S3 accepted the upload, but did not confirm the same CRC-64/NVME checksum; Kangal cannot verify the stored bytes")
 			}
 			log.Info().
 				Str("upload_file", name).
 				Str("upload_destination", p.Destination()).
 				Int64("upload_bytes", size).
-				Str("upload_sha256", hex.EncodeToString(sha256Hash.Sum(nil))).
-				Str("upload_etag", etag).
+				Str("upload_sha1", hex.EncodeToString(sha1Hash.Sum(nil))).
+				Str("upload_crc64nvme", localCRC).
 				Bool("upload_verified", verified).
 				Int("upload_attempts", attempt).
 				Msg("file uploaded")
@@ -152,8 +157,10 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 	return false, fmt.Errorf("upload %s to %s: %w", name, p.Destination(), lastErr)
 }
 
-// put sends one PUT request. retry reports whether a new attempt can succeed.
-func (p *S3Put) put(ctx context.Context, f *os.File, size int64) (etag string, retry bool, err error) {
+// put sends one PUT request. It returns the CRC-64/NVME checksum that S3
+// reports, empty if S3 sends none. retry reports whether a new attempt can
+// succeed.
+func (p *S3Put) put(ctx context.Context, f *os.File, size int64) (remoteCRC string, retry bool, err error) {
 	var body io.Reader = http.NoBody
 	if size > 0 {
 		body = io.NewSectionReader(f, 0, size)
@@ -189,7 +196,7 @@ func (p *S3Put) put(ctx context.Context, f *os.File, size int64) (etag string, r
 
 	if resp.StatusCode == http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return resp.Header.Get("ETag"), false, nil
+		return resp.Header.Get("x-amz-checksum-crc64nvme"), false, nil
 	}
 	retry = resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
 	return "", retry, s3ResponseError(resp)

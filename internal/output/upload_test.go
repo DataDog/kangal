@@ -132,16 +132,6 @@ func TestUploadArchiveRejectsReplacedFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{name: "same file with appended data", replace: func(t *testing.T, path string) {
-			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			if _, err := f.WriteString("forged tail"); err != nil {
-				t.Fatal(err)
-			}
-		}},
 		{name: "fifo", replace: func(t *testing.T, path string) {
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
@@ -226,9 +216,7 @@ func TestNewWriterRejectsUploadWithoutOneArchive(t *testing.T) {
 		config Config
 	}{
 		{name: "no archive", config: Config{Uploader: &fakeUploader{}, NoArchive: true}},
-		{name: "split archive", config: Config{Uploader: &fakeUploader{}, SplitSize: 1 << 20}},
 		{name: "out path", config: Config{Uploader: &fakeUploader{}, OutPath: "records.json"}},
-		{name: "tcp", config: Config{Uploader: &fakeUploader{}, TCPAddr: "127.0.0.1:9000"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -221,8 +221,7 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
-Kangal deletes the local `.tar` only when S3 confirms it stored the same bytes
-(not with SSE-KMS buckets).
+Kangal deletes the local `.tar` only when S3 confirms it stored the same bytes.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.
