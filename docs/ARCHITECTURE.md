@@ -211,7 +211,20 @@ See the [collection command](https://github.com/DataDog/kangal/blob/main/interna
 File output is streaming gzip by default; `--no-compression` selects plain JSONL.
 TCP uses plain JSONL. `--out` selects one file for all records. Without
 `--out` or `--tcp`, Kangal makes a timestamped directory with category
-subdirectories and files for each module.
+subdirectories and files for each module. The directory name is
+`YYYYMMDD-HHMMSS-<host>-kangal`. The timestamp is the UTC time when the
+collection starts. To make `<host>`,
+Kangal changes the hostname as follows:
+
+- It removes white space, trailing dots and a `.local` suffix.
+- It changes letters to lowercase.
+- It changes each character other than `a-z`, `0-9`, `.` and `-` to `-`.
+- It removes leading and trailing `.` and `-`.
+- It cuts the result to 63 characters.
+
+If no character remains, the name is `YYYYMMDD-HHMMSS-kangal`. The host part
+helps you find the source host, but it is not unique: two hostnames can give
+the same `<host>`. The `hostname` field of each record keeps the exact value.
 
 In the multi-file mode, the writer packs the directory into one uncompressed
 tar archive when it closes. Then it deletes the directory. `--split-size` cuts

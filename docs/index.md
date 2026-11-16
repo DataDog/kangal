@@ -98,23 +98,23 @@ Kangal is scoped to artifact collection and parsing. The following are explicitl
 
 ```bash
 kangal collect -m browser
-# Creates: 20251113-143022-kangal.tar
-# Contains: 20251113-143022-kangal/browser/*.json.gz
+# Creates: 20251113-143022-host1-kangal.tar
+# Contains: 20251113-143022-host1-kangal/browser/*.json.gz
 ```
 
 - Collect specific modules and keep the directory instead of the archive:
 
 ```bash
 kangal collect -m safari_history,safari_downloads --no-archive
-# Creates: 20251113-143022-kangal/browser/safari-history.json.gz
-#          20251113-143022-kangal/browser/safari-downloads.json.gz
+# Creates: 20251113-143022-host1-kangal/browser/safari-history.json.gz
+#          20251113-143022-host1-kangal/browser/safari-downloads.json.gz
 ```
 
 - Divide the archive into parts of 500 MiB for upload:
 
 ```bash
 kangal collect -m all --split-size 500M
-# Creates: 20251113-143022-kangal.tar.001, 20251113-143022-kangal.tar.002, ...
+# Creates: 20251113-143022-host1-kangal.tar.001, 20251113-143022-host1-kangal.tar.002, ...
 ```
 
 - Collect to one gzip-compressed file:
@@ -203,7 +203,7 @@ kangal collect -m all --concurrency 4
 Records are always line-delimited JSON (JSONL) before transport encoding. File
 output is gzip-compressed by default. The destination is chosen by these flags:
 
-- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `.tar` file at the end of the run (default)
+- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `.tar` file at the end of the run (default). The directory name is `<timestamp>-<host>-kangal`: the UTC start time and a file-safe form of the hostname, for example `20251113-143022-host1-kangal` (see [output strategies](ARCHITECTURE.md#output-strategies))
 - `--out <path>`: one gzip-compressed JSONL file
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
@@ -211,7 +211,7 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
-To extract split parts, run `cat <timestamp>-kangal.tar.* | tar -x`.
+To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

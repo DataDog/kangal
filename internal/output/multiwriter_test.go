@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -72,7 +73,7 @@ func TestMultiWriterWriteAndFlushErrorsIdentifyModule(t *testing.T) {
 
 func TestMultiWriterCreatesPrivateDirectories(t *testing.T) {
 	t.Chdir(t.TempDir())
-	writer, err := newMultiWriter(true, false, 0)
+	writer, err := newMultiWriter("test-host", time.Time{}, true, false, 0)
 	if err != nil {
 		t.Fatalf("newMultiWriter() error = %v", err)
 	}
@@ -179,7 +180,7 @@ func TestMultiWriterFileNamesAndContent(t *testing.T) {
 
 func TestMultiWriterCloseArchivesDirectory(t *testing.T) {
 	t.Chdir(t.TempDir())
-	writer, err := newMultiWriter(true, true, 0)
+	writer, err := newMultiWriter("test-host", time.Time{}, true, true, 0)
 	if err != nil {
 		t.Fatalf("newMultiWriter() error = %v", err)
 	}

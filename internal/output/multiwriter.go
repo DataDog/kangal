@@ -39,11 +39,14 @@ type moduleOutput struct {
 
 var _ Writer = (*multiWriter)(nil)
 
-// newMultiWriter creates a new multi-file writer with a timestamped base
-// directory. archive and splitSize control the final archive; see multiWriter.
-func newMultiWriter(compress, archive bool, splitSize int64) (*multiWriter, error) {
-	timestamp := time.Now().UTC().Format("20060102-150405")
-	baseDir, err := reserveBaseDir(timestamp + "-kangal")
+// newMultiWriter creates a new multi-file writer with a base directory named
+// by baseDirName. A zero startedAt means the current time. archive and
+// splitSize control the final archive; see multiWriter.
+func newMultiWriter(host string, startedAt time.Time, compress, archive bool, splitSize int64) (*multiWriter, error) {
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	baseDir, err := reserveBaseDir(baseDirName(startedAt, host))
 	if err != nil {
 		return nil, err
 	}
