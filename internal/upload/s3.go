@@ -56,7 +56,9 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 	var expires time.Time
 	switch {
 	case q.Get("X-Amz-Signature") != "":
-		if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || q.Get("X-Amz-Credential") == "" {
+		// AWS4-HMAC-SHA256 (SigV4) or AWS4-ECDSA-P256-SHA256 (SigV4a, used by
+		// Multi-Region Access Points); S3 checks the rest.
+		if !strings.HasPrefix(q.Get("X-Amz-Algorithm"), "AWS4-") || q.Get("X-Amz-Credential") == "" {
 			return fmt.Errorf("%s: X-Amz-Algorithm or X-Amz-Credential is missing or not valid", Redact(u))
 		}
 		signed, err := time.Parse("20060102T150405Z", q.Get("X-Amz-Date"))
