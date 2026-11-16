@@ -203,7 +203,7 @@ kangal collect -m all --concurrency 4
 Records are always line-delimited JSON (JSONL) before transport encoding. File
 output is gzip-compressed by default. The destination is chosen by these flags:
 
-- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `.tar` file at the end of the run (default). The directory name is `<timestamp>-<host>-kangal`: the UTC start time and a file-safe form of the hostname, for example `20251113-143022-host1-kangal` (see [output strategies](ARCHITECTURE.md#output-strategies))
+- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `<timestamp>-<host>-kangal.tar` file at the end of the run (default)
 - `--out <path>`: one gzip-compressed JSONL file
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
