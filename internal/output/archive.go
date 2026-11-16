@@ -59,7 +59,25 @@ func writeArchive(dest *partWriter, dir string) error {
 	if err := tw.Close(); err != nil {
 		return fmt.Errorf("finish tar stream: %w", err)
 	}
-	return dest.Close()
+	if err := dest.Close(); err != nil {
+		return err
+	}
+	// File syncs do not make the new directory entries durable. Sync the
+	// parent directory too, because the source directory is removed next.
+	return syncDir(filepath.Dir(dest.base))
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open archive directory for sync: %w", err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return fmt.Errorf("sync archive directory %s: %w", dir, err)
+	}
+	return nil
 }
 
 // writeTarTree writes dir and everything under it to tw in lexical order.
@@ -122,7 +140,7 @@ func copyFileToTar(tw *tar.Writer, path string) error {
 // are bytes to write, so a stream that ends on a part boundary does not leave
 // an empty last part. Files are created exclusively with mode 0600 and synced
 // before they are closed, because the source directory is removed after the
-// archive is complete.
+// archive is complete. writeArchive then syncs the parent directory.
 type partWriter struct {
 	base      string
 	splitSize int64

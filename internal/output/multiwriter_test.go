@@ -230,3 +230,42 @@ func TestMultiWriterCloseKeepsDirectoryWhenModuleCloseFails(t *testing.T) {
 		t.Errorf("archive created after a failed module close; stat error = %v", err)
 	}
 }
+
+func TestReserveBaseDirAvoidsExistingDirectoryAndArchive(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const name = "20250101-000000-kangal"
+
+	first, err := reserveBaseDir(name)
+	if err != nil || first != name {
+		t.Fatalf("reserveBaseDir() = %q, %v; want %q", first, err, name)
+	}
+	// A second run in the same second must not reuse the first directory.
+	second, err := reserveBaseDir(name)
+	if err != nil || second != name+"-2" {
+		t.Fatalf("reserveBaseDir() = %q, %v; want %q", second, err, name+"-2")
+	}
+	// An archive left by an earlier run also makes its name unavailable.
+	if err := os.WriteFile(name+"-3.tar.001", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	third, err := reserveBaseDir(name)
+	if err != nil || third != name+"-4" {
+		t.Fatalf("reserveBaseDir() = %q, %v; want %q", third, err, name+"-4")
+	}
+	if _, err := os.Stat(name + "-3"); !os.IsNotExist(err) {
+		t.Errorf("reserveBaseDir() created a directory beside an existing archive; stat error = %v", err)
+	}
+}
+
+func TestReserveBaseDirFailsWhenAllNamesAreTaken(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const name = "20250101-000000-kangal"
+	for attempt := 1; attempt <= maxBaseDirAttempts; attempt++ {
+		if _, err := reserveBaseDir(name); err != nil {
+			t.Fatalf("attempt %d: reserveBaseDir() error = %v", attempt, err)
+		}
+	}
+	if _, err := reserveBaseDir(name); err == nil || !strings.Contains(err.Error(), "already exist") {
+		t.Fatalf("reserveBaseDir() error = %v, want all-names-taken error", err)
+	}
+}

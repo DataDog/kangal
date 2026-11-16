@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,13 +42,10 @@ var _ Writer = (*multiWriter)(nil)
 // newMultiWriter creates a new multi-file writer with a timestamped base
 // directory. archive and splitSize control the final archive; see multiWriter.
 func newMultiWriter(compress, archive bool, splitSize int64) (*multiWriter, error) {
-	// Create timestamped directory in UTC
 	timestamp := time.Now().UTC().Format("20060102-150405")
-	baseDir := fmt.Sprintf("%s-kangal", timestamp)
-
-	// Create the base directory
-	if err := os.MkdirAll(baseDir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create base directory: %w", err)
+	baseDir, err := reserveBaseDir(timestamp + "-kangal")
+	if err != nil {
+		return nil, err
 	}
 
 	return &multiWriter{
@@ -57,6 +55,44 @@ func newMultiWriter(compress, archive bool, splitSize int64) (*multiWriter, erro
 		splitSize: splitSize,
 		writers:   make(map[string]moduleOutput),
 	}, nil
+}
+
+// maxBaseDirAttempts bounds the numeric suffixes tried for a base directory.
+const maxBaseDirAttempts = 100
+
+// reserveBaseDir creates a new, empty base directory for one run. Two runs
+// started in the same second in the same working directory must not share a
+// directory: archiving deletes the directory, which would lose the records
+// that the other run still writes. The first free name of name, name-2,
+// name-3, ... is used. A name is not free when its directory or its archive
+// (<name>.tar or <name>.tar.001) already exists.
+func reserveBaseDir(name string) (string, error) {
+	for attempt := 1; attempt <= maxBaseDirAttempts; attempt++ {
+		candidate := name
+		if attempt > 1 {
+			candidate = fmt.Sprintf("%s-%d", name, attempt)
+		}
+		if archiveExists(candidate) {
+			continue
+		}
+		err := os.Mkdir(candidate, 0700)
+		if err == nil {
+			return candidate, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("failed to create base directory: %w", err)
+		}
+	}
+	return "", fmt.Errorf("failed to create base directory: %s and %d numbered alternatives already exist", name, maxBaseDirAttempts-1)
+}
+
+func archiveExists(dir string) bool {
+	for _, path := range []string{dir + ".tar", dir + ".tar.001"} {
+		if _, err := os.Lstat(path); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // getWriterForModule returns or creates a writer for the given module and category.
