@@ -865,7 +865,8 @@ func TestMergeCoreHooksPath_unquotedEscapedQuote(t *testing.T) {
 }
 
 // TestStream_* integration tests intentionally omit t.Parallel() because they all mutate the
-// package-level useSearchRoots seam, which is not safe to set in parallel with other tests.
+// package-level useSearchRoots and testGitHooksSystemConfigFiles seams, which are not safe to set in
+// parallel with other tests.
 func TestStream_commondirHooks(t *testing.T) {
 	root := t.TempDir()
 	scan := filepath.Join(root, "scan")
@@ -3355,22 +3356,34 @@ func useSearchRoots(t *testing.T, roots ...string) {
 	isolateGitHooksConfigScopes(t)
 }
 
-// useSystemConfigFiles points the system config scope at files, restored after the test.
-func useSystemConfigFiles(t *testing.T, files ...string) {
+// useGitHooksSystemConfigFiles points the system config scope at files. It stores a non-nil copy, so a
+// call with no files never falls back to the host's real system files. The cleanup resets the seam to nil.
+func useGitHooksSystemConfigFiles(t *testing.T, files ...string) {
 	t.Helper()
-	testSystemConfigFiles = files
-	t.Cleanup(func() { testSystemConfigFiles = nil })
+	testGitHooksSystemConfigFiles = append([]string{}, files...)
+	t.Cleanup(func() { testGitHooksSystemConfigFiles = nil })
 }
 
-// The analyst's environment must not change which system config files Kangal reads (pitfall C1):
-// sudo -E passes the invoking shell's GIT_CONFIG_SYSTEM to the root process.
-func TestSystemConfigFilesIgnoresEnvironment(t *testing.T) {
+// TestGitHooksSystemConfigFilesIgnoreEnvironment checks that the analyst's environment does not change
+// which system config files Kangal reads (pitfall C1): sudo -E passes the invoking shell's
+// GIT_CONFIG_SYSTEM to the root process.
+func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
 	want := []string{"/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"}
-	for _, value := range []string{"/dev/null", "/tmp/decoy.gitconfig", ""} {
-		t.Setenv("GIT_CONFIG_SYSTEM", value)
-		if got := systemConfigFiles(); !slices.Equal(got, want) {
-			t.Errorf("GIT_CONFIG_SYSTEM=%q: systemConfigFiles() = %v, want %v", value, got, want)
-		}
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "dev_null", value: "/dev/null"},
+		{name: "decoy", value: "/tmp/decoy.gitconfig"},
+		{name: "empty", value: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GIT_CONFIG_SYSTEM", tt.value)
+			if got := systemConfigFiles(); !slices.Equal(got, want) {
+				t.Errorf("GIT_CONFIG_SYSTEM=%q: systemConfigFiles() = %v, want %v", tt.value, got, want)
+			}
+		})
 	}
 }
 
@@ -3381,7 +3394,7 @@ func isolateGitHooksConfigScopes(t *testing.T) {
 
 	// A nonexistent system config file: parseLastCoreHooksPathFromFile treats a missing file as
 	// "not defined", so the system scope is empty and deterministic.
-	useSystemConfigFiles(t, filepath.Join(t.TempDir(), "nonexistent-system-gitconfig"))
+	useGitHooksSystemConfigFiles(t, filepath.Join(t.TempDir(), "nonexistent-system-gitconfig"))
 }
 
 // setupSingleRepoFixture creates scan/r/.git with HEAD and one executable pre-commit hook,
@@ -4642,7 +4655,7 @@ func sharedHookRecords(records []types.Record) []types.Record {
 	return out
 }
 
-// TestStream_systemScopeHooksPath drives the SYSTEM core.hooksPath scope via testSystemConfigFiles: the
+// TestStream_systemScopeHooksPath sets testGitHooksSystemConfigFiles to drive the SYSTEM core.hooksPath scope: the
 // repo defines no repo-local hooksPath, so the system value wins. The repository record carries
 // core_hooks_path_scope:"system", a resolved path, and scopes_searched including "system"; the hooks
 // in the system dir are emitted as SHARED hook records (no repository_path) with scope "system" and
@@ -4674,7 +4687,7 @@ func TestStream_systemScopeHooksPath(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+sharedHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	useSystemConfigFiles(t, sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4759,7 +4772,7 @@ func TestStream_repoLocalWinsOverSystem(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+systemHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	useSystemConfigFiles(t, sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4812,7 +4825,7 @@ func TestStream_sharedHooksPathDedup(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+sharedHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	useSystemConfigFiles(t, sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4896,7 +4909,7 @@ func TestResolveEffectiveHooksPath_globalScope(t *testing.T) {
 		return "", false
 	}
 	t.Cleanup(func() { testHomeDirForUID = nil })
-	useSystemConfigFiles(t, filepath.Join(root, "no-system"))
+	useGitHooksSystemConfigFiles(t, filepath.Join(root, "no-system"))
 
 	// (a) Global wins when nothing repo-local is defined.
 	rc := newRunConfigCache()
