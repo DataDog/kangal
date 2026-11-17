@@ -7,7 +7,7 @@ new: true
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-17
 
 ## Description
 
@@ -91,10 +91,10 @@ directory as a project anchor. It does not open `package.json` or parse
 dependency declarations. The module validates and parses the manifest after it
 receives the directory candidate.
 
-For home discovery, the npm interest skips hidden directories except `.config`.
-It also skips `Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Public`,
-`Downloads`, and `__pycache__`. It also skips home-relative `go/pkg` trees.
-Environment variables such as `GOPATH` do not change these skips. An explicit root with final path
+For home discovery, the npm interest excludes hidden directories except `.config`.
+It also excludes `Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Public`,
+`Downloads`, and `__pycache__`. It also excludes home-relative `go/pkg` trees.
+The `GOPATH` environment variable does not change these exclusions. An explicit root with final path
 component `node_modules` bypasses these home-route exclusions.
 Within an installed package, the walker prunes `.bin`, `.pnpm`, and unrelated package content. It descends only
 where npm layout can lead to another structural package slot.

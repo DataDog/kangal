@@ -1129,13 +1129,11 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 	if !pathIsDirectory && len(parts) > 0 {
 		parts = parts[:len(parts)-1]
 	}
-	if filepath.Base(root) != "node_modules" {
-		// The home-relative Go package cache is a fixed, documented boundary. The GOPATH
-		// environment variable is not read: under sudo -E it is the analyst's value, and it
-		// must not change what Kangal collects (pitfall C1).
-		if len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
-			return false
-		}
+	// The home-relative Go package cache is a fixed, documented boundary. The GOPATH
+	// environment variable is not read: under sudo -E it is the analyst's value, and it
+	// must not change what Kangal collects (pitfall C1).
+	if filepath.Base(root) != "node_modules" && len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
+		return false
 	}
 
 	lastNodeModules := -1

@@ -177,8 +177,8 @@ that traversal scope.
 
 The npm home policy keeps the established exclusions for hidden directories
 other than `.config`, and for `Library`, `Applications`, `Movies`, `Music`,
-`Pictures`, `Public`, `Downloads`, and `__pycache__`, and for the home-relative
-Go package cache `go/pkg`. Environment variables, such as `GOPATH`, do not
+`Pictures`, `Public`, `Downloads`, and `__pycache__`. It also excludes the Go
+package cache `go/pkg` in each home. The `GOPATH` environment variable does not
 change these exclusions (pitfall C1). Inside `node_modules`,
 prune hidden `.bin` and `.pnpm` stores and unrelated package content. An
 explicit npm global root remains reachable even when its parent home path would
