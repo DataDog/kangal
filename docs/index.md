@@ -123,6 +123,12 @@ kangal collect -m all --split-size 500M
 kangal collect -m all --s3-put-url "$PUT_URL"
 ```
 
+- Upload one gzip-compressed JSONL file that a log pipeline can ingest:
+
+```bash
+kangal collect -m all --out records.json.gz --s3-put-url "$PUT_URL"
+```
+
 - Collect to one gzip-compressed file:
 
 ```bash
@@ -214,14 +220,14 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
 - `--split-size <size>`: divide the `.tar` file into parts of this size, e.g. `500M` or `2G` (default mode only)
-- `--s3-put-url <url>`: upload the `.tar` file to a presigned S3 PUT URL, then delete the local file (default mode only; not with `--no-archive` or `--split-size`; at most 5 GiB)
-- `--keep-local`: keep the `.tar` file after the upload (with `--s3-put-url` only)
+- `--s3-put-url <url>`: upload the `.tar` file, or the `--out` file, to a presigned S3 PUT URL, then delete the local file (not with `--tcp`, `--no-archive` or `--split-size`; at most 5 GiB)
+- `--keep-local`: keep the local file after the upload (with `--s3-put-url` only)
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
-Kangal deletes the local `.tar` only when S3 confirms it stored the same bytes.
+Kangal deletes the local file only when S3 confirms it stored the same bytes.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

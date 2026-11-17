@@ -226,48 +226,11 @@ func (mw *multiWriter) Close() error {
 	return errors.Join(archiveErr, mw.uploadArchive(parts))
 }
 
-// uploadArchive sends the one archive file to the uploader. It reads the
-// file that archiveDir wrote and kept open, never a file at the same path. It
-// deletes the local archive only after a verified upload, and only without
-// keepLocal.
+// uploadArchive sends the one archive file, which archiveDir kept open, to
+// the uploader.
 func (mw *multiWriter) uploadArchive(parts []archivePart) error {
 	if len(parts) != 1 || parts[0].file == nil {
 		return fmt.Errorf("upload skipped: an upload takes one open archive file, and there are %d parts; output kept at %s.tar*", len(parts), mw.baseDir)
 	}
-	part := parts[0]
-	// Close has no context, and Kangal does not handle signals; an
-	// interrupt stops the process as for the other steps of Close.
-	verified, err := mw.uploader.Upload(context.Background(), part.file)
-	if err != nil {
-		return fmt.Errorf("uploading archive (kept at %s): %w", part.path, err)
-	}
-	if mw.keepLocal {
-		return nil
-	}
-	if !verified {
-		// Delete local evidence only when the remote copy is proved equal.
-		log.Warn().Str("archive_file", part.path).Msg("upload not verified; local archive kept")
-		return nil
-	}
-	if err := removeArchivePart(part); err != nil {
-		return fmt.Errorf("upload succeeded; removing local archive: %w", err)
-	}
-	log.Info().Str("archive_file", part.path).Msg("local archive deleted after upload")
-	return nil
-}
-
-// removeArchivePart deletes part only when the path still names the file
-// that archiveDir wrote. part.file is still open, so no other file can have
-// the same identity.
-func removeArchivePart(part archivePart) error {
-	info, err := os.Lstat(part.path)
-	if err != nil {
-		return err
-	}
-	if !part.is(info) {
-		return fmt.Errorf("%s is not the archive file that Kangal created; not deleted", part.path)
-	}
-	// A swap between Lstat and Remove can still delete the replacement file.
-	// macOS cannot unlink by descriptor; the uploaded copy is safe already.
-	return os.Remove(part.path)
+	return uploadPart(mw.uploader, parts[0], mw.keepLocal)
 }

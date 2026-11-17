@@ -48,7 +48,8 @@ type Uploader interface {
 // Config selects an output destination and controls file compression and the
 // final archive. NoCompression has no effect when TCPAddr is set. NoArchive,
 // SplitSize, Hostname and StartedAt apply only to the timestamped multi-file
-// directory (OutPath and TCPAddr both empty).
+// directory (OutPath and TCPAddr both empty). Uploader and KeepLocal apply to
+// file output: the OutPath file, or the multi-file archive.
 type Config struct {
 	OutPath       string
 	TCPAddr       string
@@ -65,13 +66,13 @@ type Config struct {
 	// StartedAt gives the timestamp of the directory name. If it is zero, the
 	// writer uses the current time.
 	StartedAt time.Time
-	// Uploader, when set, sends the archive to remote storage after the
-	// writer makes it. The archive must be one file (SplitSize 0, NoArchive
-	// false), in the multi-file mode.
+	// Uploader, when set, sends the finished output file to remote storage
+	// when the writer closes: the OutPath file, or in the multi-file mode the
+	// archive, which must be one file (SplitSize 0, NoArchive false).
 	Uploader Uploader
-	// KeepLocal keeps the archive after a successful upload. Without it, the
-	// writer deletes the archive after a verified upload. A failed or
-	// unverified upload always keeps it.
+	// KeepLocal keeps the uploaded file. Without it, the writer deletes the
+	// file after a verified upload. A failed or unverified upload always
+	// keeps it.
 	KeepLocal bool
 }
 
@@ -83,8 +84,8 @@ type Config struct {
 // Close, the timestamped directory is packed into one uncompressed tar archive
 // and removed, unless NoArchive is true.
 func NewWriter(config Config) (Writer, error) {
-	if config.Uploader != nil && (config.TCPAddr != "" || config.OutPath != "" || config.NoArchive || config.SplitSize > 0) {
-		return nil, errors.New("upload needs one archive file in the multi-file mode; it cannot be used with TCPAddr, OutPath, NoArchive or SplitSize")
+	if config.Uploader != nil && (config.TCPAddr != "" || (config.OutPath == "" && (config.NoArchive || config.SplitSize > 0))) {
+		return nil, errors.New("upload needs one output file; it cannot be used with TCPAddr, or with NoArchive or SplitSize in the multi-file mode")
 	}
 	if config.TCPAddr != "" {
 		return newTCPWriter(config.TCPAddr)
@@ -98,6 +99,9 @@ func NewWriter(config Config) (Writer, error) {
 		mw.uploader = config.Uploader
 		mw.keepLocal = config.KeepLocal
 		return mw, nil
+	}
+	if config.Uploader != nil {
+		return newUploadedFileWriter(config.OutPath, compress, config.Uploader, config.KeepLocal)
 	}
 	return newJSONWriter(config.OutPath, compress)
 }

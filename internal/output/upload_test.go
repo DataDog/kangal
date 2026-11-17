@@ -4,6 +4,8 @@
 package output
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -75,7 +77,7 @@ func TestMultiWriterUploadsArchive(t *testing.T) {
 			if test.wantErr == "" && err != nil {
 				t.Fatalf("Close() error = %v", err)
 			}
-			if test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr) || !strings.Contains(err.Error(), "kept at "+archive)) {
+			if test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr) || !strings.Contains(err.Error(), archive+" (kept)")) {
 				t.Fatalf("Close() error = %v, want %q and the kept path", err, test.wantErr)
 			}
 			if len(uploader.names) != 1 || uploader.names[0] != archive {
@@ -156,13 +158,55 @@ func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 	}
 }
 
+func TestOutFileUpload(t *testing.T) {
+	tests := []struct {
+		name      string
+		keepLocal bool
+		uploadErr error
+		wantLocal bool
+	}{
+		{name: "verified upload deletes the file"},
+		{name: "keep local", keepLocal: true, wantLocal: true},
+		{name: "failed upload keeps the file", uploadErr: errors.New("S3 returned 403"), wantLocal: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "records.json.gz")
+			uploader := &fakeUploader{err: test.uploadErr}
+			w, err := NewWriter(Config{OutPath: path, Uploader: uploader, KeepLocal: test.keepLocal})
+			if err != nil {
+				t.Fatalf("NewWriter() error = %v", err)
+			}
+			if err := w.Write(t.Context(), types.Record{Module: "test_module", Category: "test"}); err != nil {
+				t.Fatalf("Write() error = %v", err)
+			}
+			err = w.Close()
+			if (err != nil) != (test.uploadErr != nil) {
+				t.Fatalf("Close() error = %v, want error %v", err, test.uploadErr != nil)
+			}
+
+			gz, err := gzip.NewReader(bytes.NewReader(uploader.data))
+			if err != nil {
+				t.Fatalf("uploaded data is not gzip: %v", err)
+			}
+			if data, _ := io.ReadAll(gz); !strings.Contains(string(data), `"module":"test_module"`) {
+				t.Errorf("uploaded records = %q, want the test record", data)
+			}
+			_, statErr := os.Stat(path)
+			if gotLocal := statErr == nil; gotLocal != test.wantLocal {
+				t.Errorf("local file exists = %v, want %v", gotLocal, test.wantLocal)
+			}
+		})
+	}
+}
+
 func TestNewWriterRejectsUploadWithoutOneArchive(t *testing.T) {
 	tests := []struct {
 		name   string
 		config Config
 	}{
 		{name: "no archive", config: Config{Uploader: &fakeUploader{}, NoArchive: true}},
-		{name: "out path", config: Config{Uploader: &fakeUploader{}, OutPath: "records.json"}},
+		{name: "tcp", config: Config{Uploader: &fakeUploader{}, TCPAddr: "127.0.0.1:9000"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
