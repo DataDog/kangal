@@ -44,7 +44,9 @@ func TestParseLastCoreHooksPathFromFileFIFOIsConfigError(t *testing.T) {
 	}
 }
 
-func TestParseLastCoreHooksPathFromFileSymlinkNotFollowed(t *testing.T) {
+// TestParseLastCoreHooksPathFromFileSymlinkFollowed checks that a symlinked config is read, as Git
+// reads it (for example a dotfile manager's ~/.gitconfig link).
+func TestParseLastCoreHooksPathFromFileSymlinkFollowed(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "real-gitconfig")
 	if err := os.WriteFile(target, []byte("[core]\n\thooksPath = /tmp/followed-hooks\n"), 0o644); err != nil {
@@ -55,11 +57,27 @@ func TestParseLastCoreHooksPathFromFileSymlinkNotFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := parseConfigFileWithTimeout(t, link)
-	if res.defined || res.raw != "" {
-		t.Fatalf("symlinked config was followed: got %+v", res)
+	want := coreHooksPathFileResult{raw: "/tmp/followed-hooks", defined: true}
+	if res != want {
+		t.Fatalf("symlinked config: got %+v, want %+v", res, want)
 	}
-	if !res.configError {
-		t.Fatalf("symlinked config: got %+v, want configError", res)
+}
+
+// TestParseLastCoreHooksPathFromFileSymlinkToFIFOIsConfigError checks that a symlink to a FIFO does
+// not block and is a config error.
+func TestParseLastCoreHooksPathFromFileSymlinkToFIFOIsConfigError(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	link := filepath.Join(dir, "gitconfig")
+	if err := os.Symlink(fifo, link); err != nil {
+		t.Fatal(err)
+	}
+	res := parseConfigFileWithTimeout(t, link)
+	if !res.configError || res.defined {
+		t.Fatalf("symlink to FIFO: got %+v, want configError and not defined", res)
 	}
 }
 
