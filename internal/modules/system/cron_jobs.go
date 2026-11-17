@@ -164,7 +164,7 @@ func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) err
 func (s *cronStats) sourceUnavailable(fn func(types.Record) error, source cronSourceType, path string, err error) error {
 	canon := canonicalPath(path)
 	if _, seen := s.unavailable[canon]; seen {
-		log.Debug().Err(err).Str("path", path).Str("canonical_path", canon).Msg("cron_jobs: source already reported through another path; skipping")
+		log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source already reported through another path; skipping")
 		return nil
 	}
 	s.unavailable[canon] = struct{}{}
@@ -922,12 +922,15 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				return 0, ctx.Err()
 			}
 			stats.commandsAttempted++
-			out, invocation, runErr := runCrontabCommand(ctx, username)
+			run, runErr := runCrontabCommand(ctx, username)
+			out, invocation := run.Stdout, run.Invocation
 			if runErr != nil {
 				if ctx.Err() != nil {
 					return 0, ctx.Err()
 				}
-				log.Debug().Err(runErr).Str("user", username).Str("invocation", invocation).Msg("cron_jobs: crontab -l failed; recording error and skipping reconciliation for this user")
+				// Log only the exec error: the full text quotes stderr, which
+				// belongs in the records (ACQ-9).
+				log.Debug().Err(cronExecError(runErr)).Str("user", username).Msg("cron_jobs: crontab -l failed; recording error and skipping reconciliation for this user")
 				cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
 				if isCronNoCrontab(runErr) {
 					// The user has no crontab: an absent source, not a failure.
@@ -935,14 +938,18 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 					continue
 				}
 				stats.commandsFailed++
-				fields := map[string]any{"username": username, "crontab_command_invocation": invocation}
+				// Keep the stdout and stderr of the failed run (OUT-6, OUT-7).
+				fields := cronOutputFields(out)
+				maps.Copy(fields, cronBytesFields("command_stderr", run.Stderr))
+				fields["username"] = username
+				fields["crontab_command_invocation"] = invocation
 				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, username, runErr, fields); err != nil {
 					return 0, err
 				}
 				continue
 			}
 			stats.commandsSucceeded++
-			if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, invocation, out)); err != nil {
+			if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, run)); err != nil {
 				return 0, err
 			}
 			cmdCtx, scanErr := parseCronCommandOutput(out, invocation)
@@ -1129,7 +1136,7 @@ func currentUsername() (string, error) {
 		err = errCronEmptyUsername
 	}
 	fallback := fmt.Sprintf("uid:%d", os.Getuid())
-	log.Debug().Err(err).Str("fallback_name", fallback).Msg("cron_jobs: cannot get the name of the account that runs Kangal; using the uid as the name")
+	log.Debug().Err(err).Str("user", fallback).Msg("cron_jobs: cannot get the name of the account that runs Kangal; using the uid as the name")
 	return fallback, err
 }
 
@@ -1604,22 +1611,31 @@ func buildCommandOnlyRecord(username string, cmdCtx cronCommandContext, cmdJob c
 // cronOutputFields keeps the full crontab -l output in the OUT-6 form:
 // base64, SHA-1 and length always, and the printable text when it is valid
 // UTF-8. The writer chunks a large record; Kangal does not cap the output.
-func cronOutputFields(out string) map[string]any {
+func cronOutputFields(out string) map[string]any { return cronBytesFields("command_output", out) }
+
+// cronBytesFields keeps one full command stream in the OUT-6 form under the
+// field name: <name>_base64, <name>_sha1 and <name>_original_length, and
+// <name>_raw (the module's printable form) when the bytes are valid UTF-8.
+func cronBytesFields(name, value string) map[string]any {
 	fields := map[string]any{
-		"command_output_base64":          base64.StdEncoding.EncodeToString([]byte(out)),
-		"command_output_sha1":            sha1Sum([]byte(out)),
-		"command_output_original_length": len(out),
+		name + "_base64":          base64.StdEncoding.EncodeToString([]byte(value)),
+		name + "_sha1":            sha1Sum([]byte(value)),
+		name + "_original_length": len(value),
 	}
-	if utf8.ValidString(out) {
-		fields["command_output_raw"] = out
+	if utf8.ValidString(value) {
+		fields[name+"_raw"] = value
 	}
 	return fields
 }
 
 // buildCrontabOutputRecord builds the crontab_output record for one crontab -l
-// run that returned output.
-func buildCrontabOutputRecord(collectedAt time.Time, username, invocation, out string) types.Record {
-	data := cronOutputFields(out)
+// run that succeeded. A non-empty stderr is kept too.
+func buildCrontabOutputRecord(collectedAt time.Time, username string, run cronCommandRun) types.Record {
+	invocation := run.Invocation
+	data := cronOutputFields(run.Stdout)
+	if run.Stderr != "" {
+		maps.Copy(data, cronBytesFields("command_stderr", run.Stderr))
+	}
 	data["record_kind"] = cronKindOutput
 	data["source_type"] = string(cronSourceCrontabCommand)
 	data["username"] = username
@@ -1651,12 +1667,33 @@ func (e cronNoCrontabError) Unwrap() []error { return []error{errCronNoCrontab, 
 // isCronNoCrontab reports whether crontab -l found no crontab for the user.
 func isCronNoCrontab(err error) bool { return errors.Is(err, errCronNoCrontab) }
 
+// cronCommandRun is the result of one crontab -l run. Stdout and Stderr are
+// kept in full, also when the run fails.
+type cronCommandRun struct {
+	Stdout     string
+	Stderr     string
+	Invocation string
+}
+
 // crontabRunner is overridden by tests to inject deterministic crontab output.
 var crontabRunner = defaultCrontabRunner
 
-func runCrontabCommand(ctx context.Context, username string) (string, string, error) {
+func runCrontabCommand(ctx context.Context, username string) (cronCommandRun, error) {
 	return crontabRunner(ctx, username)
 }
+
+// cronExecError returns the exec error without the stderr text, for logs.
+func cronExecError(err error) error {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee
+	}
+	return err
+}
+
+// cronCommandWaitDelay bounds the wait for the crontab command's pipes after
+// it is killed (BOUNDS).
+const cronCommandWaitDelay = 5 * time.Second
 
 // newCrontabCommand builds the crontab command from its fixed system path, so
 // it is found when PATH is empty or lacks /usr/bin (env -i, minimal wrappers).
@@ -1668,7 +1705,7 @@ func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
 // replace it to check that the runner uses newCrontabCommand (ACQ-8 seam).
 var crontabCommand = newCrontabCommand
 
-func defaultCrontabRunner(ctx context.Context, username string) (string, string, error) {
+func defaultCrontabRunner(ctx context.Context, username string) (cronCommandRun, error) {
 	args := []string{"-l"}
 	invocation := "crontab -l"
 	if username != "" && os.Geteuid() == 0 {
@@ -1680,26 +1717,31 @@ func defaultCrontabRunner(ctx context.Context, username string) (string, string,
 	defer cancel()
 
 	cmd := crontabCommand(callCtx, args)
+	cmd.WaitDelay = cronCommandWaitDelay
 	// Capture stderr in full: Output keeps only part of a large stderr.
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.Output()
+	run := cronCommandRun{Stdout: string(stdout), Stderr: stderrBuf.String(), Invocation: invocation}
 	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		err = fmt.Errorf("%w (timed out after %s: %w)", err, cronCrontabTimeout, context.DeadlineExceeded)
 	}
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			stderr := stderrBuf.String()
-			runErr := fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
+			stderr := strings.TrimSpace(run.Stderr)
+			runErr := err
+			if stderr != "" {
+				runErr = fmt.Errorf("%w: %s", err, stderr)
+			}
 			// crontab(1) prints "crontab: no crontab for <user>" and exits 1
 			// when the user has no crontab.
-			if ee.ExitCode() == 1 && strings.HasPrefix(strings.TrimSpace(stderr), "crontab: no crontab for ") {
+			if ee.ExitCode() == 1 && strings.HasPrefix(stderr, "crontab: no crontab for ") {
 				runErr = cronNoCrontabError{err: runErr}
 			}
-			return string(stdout), invocation, runErr
+			return run, runErr
 		}
-		return string(stdout), invocation, err
+		return run, err
 	}
-	return string(stdout), invocation, nil
+	return run, nil
 }

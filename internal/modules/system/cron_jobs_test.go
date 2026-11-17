@@ -616,7 +616,10 @@ func TestStreamAccessControlFiles(t *testing.T) {
 func withCrontabRunner(t *testing.T, runner func(ctx context.Context, username string) (string, string, error)) {
 	t.Helper()
 	prev := crontabRunner
-	crontabRunner = runner
+	crontabRunner = func(ctx context.Context, username string) (cronCommandRun, error) {
+		stdout, invocation, err := runner(ctx, username)
+		return cronCommandRun{Stdout: stdout, Invocation: invocation}, err
+	}
 	t.Cleanup(func() { crontabRunner = prev })
 }
 
@@ -926,7 +929,7 @@ func TestCrontabRunnerUsesSystemPath(t *testing.T) {
 	}
 	t.Cleanup(func() { crontabCommand = prev })
 
-	if _, _, err := defaultCrontabRunner(t.Context(), ""); err != nil {
+	if _, err := defaultCrontabRunner(t.Context(), ""); err != nil {
 		t.Fatalf("defaultCrontabRunner: %v", err)
 	}
 	if !slices.Equal(gotArgs, []string{"-l"}) {
@@ -1185,7 +1188,7 @@ func TestCronRunnerMarksNoCrontab(t *testing.T) {
 			crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
 				return exec.CommandContext(ctx, "/bin/sh", "-c", tc.script)
 			}
-			_, _, err := defaultCrontabRunner(t.Context(), "")
+			_, err := defaultCrontabRunner(t.Context(), "")
 			if err == nil {
 				t.Fatal("defaultCrontabRunner: nil error, want a failure")
 			}
@@ -1474,7 +1477,7 @@ func TestCronRunnerKeepsFullStderr(t *testing.T) {
 	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sh", "-c", `head -c 40000 /dev/zero | tr "\000" e >&2; echo END >&2; exit 2`)
 	}
-	_, _, err := defaultCrontabRunner(t.Context(), "")
+	_, err := defaultCrontabRunner(t.Context(), "")
 	if err == nil {
 		t.Fatal("defaultCrontabRunner: nil error, want a failure")
 	}
@@ -1491,7 +1494,7 @@ func TestCronRunnerTimeoutCause(t *testing.T) {
 	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
 		return exec.CommandContext(ctx, "/bin/sleep", "5")
 	}
-	_, _, err := defaultCrontabRunner(t.Context(), "")
+	_, err := defaultCrontabRunner(t.Context(), "")
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(fmt.Sprint(err), "timed out after 50ms") {
 		t.Errorf("error = %v, want context.DeadlineExceeded and \"timed out after 50ms\"", err)
 	}
@@ -1707,5 +1710,102 @@ func TestCronParseAccessControlLongLine(t *testing.T) {
 	users, err := parseAccessControlUsers("# " + strings.Repeat("x", 5<<20) + "\nalice\n")
 	if err != nil || !slices.Equal(users, []string{"alice"}) {
 		t.Errorf("parseAccessControlUsers = %v, %v; want [alice], nil", users, err)
+	}
+}
+
+// withCrontabScript runs a /bin/sh script instead of crontab for one test and
+// returns a pointer to the last command, so tests can check its settings.
+func withCrontabScript(t *testing.T, script string) **exec.Cmd {
+	t.Helper()
+	prev := crontabCommand
+	var last *exec.Cmd
+	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
+		last = exec.CommandContext(ctx, "/bin/sh", "-c", script)
+		return last
+	}
+	t.Cleanup(func() { crontabCommand = prev })
+	return &last
+}
+
+// checkCronStderrFields checks the OUT-6 form of the full crontab -l stderr.
+func checkCronStderrFields(t *testing.T, data map[string]any, stderr string) {
+	t.Helper()
+	if data["command_stderr_base64"] != base64.StdEncoding.EncodeToString([]byte(stderr)) ||
+		data["command_stderr_sha1"] != sha1Sum([]byte(stderr)) || data["command_stderr_original_length"] != len(stderr) {
+		t.Errorf("command_stderr base64/sha1/original_length = %v/%v/%v, want the full %q",
+			data["command_stderr_base64"], data["command_stderr_sha1"], data["command_stderr_original_length"], stderr)
+	}
+	if raw, ok := data["command_stderr_raw"]; !ok || raw != stderr {
+		t.Errorf("command_stderr_raw = %v, want %q", raw, stderr)
+	}
+}
+
+// A failed or timed-out crontab -l keeps its stdout and stderr on the
+// collection_error record.
+func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, stdout, stderr, wantErr string
+		timeout                               bool
+	}{
+		{name: "exit status", script: `printf 'partial stdout\n'; printf 'bad thing\n' >&2; exit 2`,
+			stdout: "partial stdout\n", stderr: "bad thing\n", wantErr: "exit status 2: bad thing"},
+		{name: "no stderr", script: `exit 3`, wantErr: "exit status 3"},
+		{name: "timeout", script: `printf partial; exec /bin/sleep 5`, stdout: "partial", timeout: true,
+			wantErr: "signal: killed (timed out after 50ms: context deadline exceeded)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			username := reconcileUser(t)
+			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCrontabScript(t, tc.script)
+			if tc.timeout {
+				prev := cronCrontabTimeout
+				cronCrontabTimeout = 50 * time.Millisecond
+				t.Cleanup(func() { cronCrontabTimeout = prev })
+			}
+
+			recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			errs := cronErrors(recs)
+			if len(errs) != 1 {
+				t.Fatalf("collection_error records = %d, want 1", len(errs))
+			}
+			if errs[0].Data["error"] != tc.wantErr {
+				t.Errorf("error = %q, want %q", errs[0].Data["error"], tc.wantErr)
+			}
+			checkCronOutputFields(t, errs[0].Data, tc.stdout)
+			checkCronStderrFields(t, errs[0].Data, tc.stderr)
+		})
+	}
+}
+
+// A successful crontab -l keeps a non-empty stderr on its crontab_output
+// record, and the command has the BOUNDS wait delay.
+func TestCronStreamCrontabOutputKeepsStderr(t *testing.T) {
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	last := withCrontabScript(t, `printf '0 7 * * * /opt/a.sh\n'; printf 'crontab: warning\n' >&2`)
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var output *types.Record
+	for i, r := range recs {
+		if r.Data["record_kind"] == "crontab_output" {
+			output = &recs[i]
+		}
+	}
+	if output == nil {
+		t.Fatal("no crontab_output record")
+	}
+	checkCronStderrFields(t, output.Data, "crontab: warning\n")
+	if *last == nil || (*last).WaitDelay != 5*time.Second {
+		t.Errorf("crontab command WaitDelay = %v, want 5s", (*last).WaitDelay)
 	}
 }

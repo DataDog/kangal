@@ -62,6 +62,7 @@ The last record of each run, with counters and the run outcome. A sink failure p
 - **Percent payloads:** the first unescaped `%` in the command splits into `command_before_percent` and `stdin_payload_after_percent`; an escaped `\%` is preserved as part of the command and does not trigger the split.
 - **File metadata:** common fields (`path`, `mode`, `size`, `mod_time`, `birth_time`, `uid`, `gid`, `owner_user`, `owner_group`, `hostname`, optional `sha1`, `symlink_target`) are nested under `data.file`.
 - **Access control content:** `cron.allow`/`cron.deny` records include `content_raw`, `sha1`, and parsed users.
+- **Command streams:** Kangal keeps the full `crontab -l` stdout and stderr, with no size limit. Each stream has `_base64`, `_sha1` and `_original_length` keys. The `_raw` key holds the text when it is valid UTF-8. The stdout keys start with `command_output`. The stderr keys start with `command_stderr`.
 
 ## Field reference
 
@@ -415,13 +416,13 @@ User-tab command failure, when available. The text contains the full stderr of t
 
 **Source:** `crontab -l` output or command result
 
-Full command output on command-only records. Matched file records do not duplicate it. On `crontab_output` records and on output parse error records, Kangal includes this field only when the output is valid UTF-8.
+Full command output on command-only records. Matched file records do not duplicate it. On `crontab_output` records and on `crontab -l` error records, Kangal includes this field only when the output is valid UTF-8.
 
 ### `data.command_output_base64`
 
 **Source:** `crontab -l` output
 
-Full command output as base64, with no size limit. `crontab_output` records and output parse error records include this field. The writer chunks a large record.
+Full command output as base64, with no size limit. `crontab_output` records and `crontab -l` error records include this field. A failed or timed-out run keeps the output that it wrote. The writer chunks a large record.
 
 ### `data.command_output_sha1`
 
@@ -434,6 +435,30 @@ SHA-1 of the full command output. It occurs with `command_output_base64`.
 **Source:** Derived — byte count
 
 Length of the full command output in bytes. It occurs with `command_output_base64`.
+
+### `data.command_stderr_raw`
+
+**Source:** `crontab -l` stderr
+
+Full stderr of the command, when it is valid UTF-8.
+
+### `data.command_stderr_base64`
+
+**Source:** `crontab -l` stderr
+
+Full stderr of the command as base64, with no size limit. A failed `crontab -l` error record always includes the stderr fields. A `crontab_output` record includes them only when stderr is not empty.
+
+### `data.command_stderr_sha1`
+
+**Source:** Derived — SHA-1 of the full stderr
+
+SHA-1 of the full stderr. It occurs with `command_stderr_base64`.
+
+### `data.command_stderr_original_length`
+
+**Source:** Derived — byte count
+
+Length of the full stderr in bytes. It occurs with `command_stderr_base64`.
 
 ### `data.effective_env`
 
