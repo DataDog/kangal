@@ -145,6 +145,10 @@ type gitHooksSystemPaths struct {
 	etcGitconfig            string
 	homebrewArm64Gitconfig  string
 	homebrewX86_64Gitconfig string
+	// homebrewArm64Git and homebrewX86_64Git are the Homebrew git binaries. Kangal only Lstats them
+	// to decide whether the installation is present; it never runs them.
+	homebrewArm64Git  string
+	homebrewX86_64Git string
 }
 
 var gitHooksDefaultSystemPaths = gitHooksSystemPaths{
@@ -154,6 +158,8 @@ var gitHooksDefaultSystemPaths = gitHooksSystemPaths{
 	etcGitconfig:            "/etc/gitconfig",
 	homebrewArm64Gitconfig:  "/opt/homebrew/etc/gitconfig",
 	homebrewX86_64Gitconfig: "/usr/local/etc/gitconfig",
+	homebrewArm64Git:        "/opt/homebrew/bin/git",
+	homebrewX86_64Git:       "/usr/local/bin/git",
 }
 
 // Tests set testGitHooksSystemPaths to replace the system paths. Production leaves it nil, so Kangal
@@ -174,7 +180,7 @@ type gitHooksInstallSystemConfig struct {
 	install string
 	files   []string
 	// present is true when the installation is known to exist on the host: a listed Apple
-	// installation, or a Homebrew installation whose gitconfig path exists.
+	// installation, or a Homebrew installation whose git binary or gitconfig path exists.
 	present bool
 }
 
@@ -207,12 +213,14 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSy
 		defaultIndex = len(installs)
 		installs = append(installs, gitHooksInstallSystemConfig{install: selectedInstall, files: appleFiles(selected), present: true})
 	}
-	for _, brew := range []struct{ install, file string }{
-		{gitHooksInstallHomebrewArm64, p.homebrewArm64Gitconfig},
-		{gitHooksInstallHomebrewX86_64, p.homebrewX86_64Gitconfig},
+	for _, brew := range []struct{ install, file, binary string }{
+		{gitHooksInstallHomebrewArm64, p.homebrewArm64Gitconfig, p.homebrewArm64Git},
+		{gitHooksInstallHomebrewX86_64, p.homebrewX86_64Gitconfig, p.homebrewX86_64Git},
 	} {
-		_, statErr := os.Lstat(brew.file)
-		installs = append(installs, gitHooksInstallSystemConfig{install: brew.install, files: []string{brew.file}, present: statErr == nil})
+		// Present when the git binary or the gitconfig path exists. Lstat only: never run the binary.
+		_, binErr := os.Lstat(brew.binary)
+		_, cfgErr := os.Lstat(brew.file)
+		installs = append(installs, gitHooksInstallSystemConfig{install: brew.install, files: []string{brew.file}, present: binErr == nil || cfgErr == nil})
 	}
 	return installs, defaultIndex, linkErr
 }
@@ -1349,8 +1357,8 @@ type gitHooksConfigFileError struct {
 	err  string
 }
 
-// gitHooksConfigErrorRows converts unusable config files to config_errors entries.
-func gitHooksConfigErrorRows(errs []gitHooksConfigFileError) []map[string]any {
+// gitHooksConfigFileIssueRows converts unusable config files to config_file_issues entries.
+func gitHooksConfigFileIssueRows(errs []gitHooksConfigFileError) []map[string]any {
 	rows := make([]map[string]any, 0, len(errs))
 	for _, e := range errs {
 		rows = append(rows, map[string]any{"path": e.path, "error": e.err})
@@ -1971,12 +1979,15 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 
 // gitHooksSystemValuesDiffer reports whether the present Git installations have different system-scope
 // core.hooksPath values. An unset or empty value counts as one value. An installation with a truncated
-// or invalid file is skipped: its value is unknown, and config_truncated or config_error reports it.
+// or invalid file also counts as different: its value is unknown.
 func gitHooksSystemValuesDiffer(installs []gitHooksSystemInstallResult) bool {
 	seen := make(map[string]struct{})
 	for _, install := range installs {
 		res := install.result
-		if !install.present || res.truncated || res.configError {
+		if res.truncated || res.configError {
+			return true
+		}
+		if !install.present {
 			continue
 		}
 		value := ""
@@ -2113,7 +2124,7 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	var out hooksPathConfig
 	out.scopesSearched = scopesSearched
 	candidates := gitHooksSystemCandidates(rc.systemInstalls, workTree)
-	// config_errors lists every consulted file that could not be opened or read, in every scope
+	// config_file_issues lists every consulted file that could not be opened or read, in every scope
 	// and every Git installation, whatever scope wins.
 	var configErrors []gitHooksConfigFileError
 	for _, install := range rc.systemInstalls {
@@ -3023,7 +3034,7 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 		repoData["core_hooks_path_config_error"] = true
 	}
 	if len(hpc.configErrors) > 0 {
-		repoData["config_errors"] = gitHooksConfigErrorRows(hpc.configErrors)
+		repoData["config_file_issues"] = gitHooksConfigFileIssueRows(hpc.configErrors)
 	}
 	if len(hpc.systemCandidates) > 0 {
 		candidates := make([]map[string]any, 0, len(hpc.systemCandidates))
@@ -3046,7 +3057,7 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 				entry["config_error"] = true
 			}
 			if len(c.configErrors) > 0 {
-				entry["config_errors"] = gitHooksConfigErrorRows(c.configErrors)
+				entry["config_file_issues"] = gitHooksConfigFileIssueRows(c.configErrors)
 			}
 			candidates = append(candidates, entry)
 		}

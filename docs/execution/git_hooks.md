@@ -227,7 +227,7 @@ An error is a malformed `hooksPath` value, or a config path whose target is a FI
 The collector follows a symlinked config path, as Git does.
 The collector does not read a non-regular target, so the value that Git reads stays unknown.
 For a usable repo-local winner, this flag does not include lower-scope errors.
-See `config_errors` for the path and error text of each unusable file.
+See `config_file_issues` for the path and error text of each unusable file.
 A usable system or global value can remain in `core_hooks_path_raw` and `core_hooks_path_resolved` with a higher-scope error.
 An error in one file does not remove a value from a different file of the same scope.
 For example, a FIFO at `$GIT_DIR/config` does not remove the `$GIT_COMMON_DIR/config` value.
@@ -275,7 +275,9 @@ Git shows the scope of the `usr/share/git-core/gitconfig` file as `unknown`.
 The collector reports this file with scope `system`, because Git reads it before `/etc/gitconfig`.
 The collector lists an Apple installation only when its developer directory exists, or when it is the default installation.
 The collector always evaluates the two Homebrew installations.
-A Homebrew installation is present when its `gitconfig` path exists.
+A Homebrew installation is present when its `git` binary or its `gitconfig` path exists.
+The binaries are `/opt/homebrew/bin/git` for `homebrew_arm64` and `/usr/local/bin/git` for `homebrew_x86_64`.
+The collector checks the binary with `lstat` only. It never runs the binary.
 
 The `core_hooks_path_*` fields use the default Apple Git installation.
 The collector selects the default installation from the selected developer directory:
@@ -314,13 +316,13 @@ Each object has these keys:
 - `resolved`: the absolute directory, with relative values resolved against the work tree. The key is not present when the value is empty or `/dev/null`.
 - `config_truncated`: `true` when a system file of this installation was not read completely. The key is present only when it is `true`.
 - `config_error`: `true` when a system file of this installation has a `hooksPath` error. The key is present only when it is `true`.
-- `config_errors`: the unusable system files of this installation, with the same shape as the repository `config_errors` field.
+- `config_file_issues`: the unusable system files of this installation, with the same shape as the repository `config_file_issues` field.
 
 The field is present whatever scope wins.
 A repo-local or global value overrides every candidate for that repository.
 The field is not present when no installation sets `core.hooksPath` and no system file is truncated or invalid.
 
-### `data.config_errors`
+### `data.config_file_issues`
 
 **Source:** Filesystem — config open and read errors
 
@@ -669,7 +671,8 @@ Present with **`active_by_git_uncertain`**. Known values are **`config_includes_
 The reason `system_config_differs_by_git_install` means that the Git installations on the host have different system-scope `core.hooksPath` values.
 The collector computes `active_by_git` for the default Apple Git.
 A different `git` binary can use a different hooks directory.
-The collector compares only present installations, and skips an installation with a truncated or invalid file.
+The collector compares only present installations.
+An installation with a truncated or invalid system file also adds this reason, because its value is unknown.
 The reason applies only when no repo-local or global value wins.
 
 ### `data.sha1`

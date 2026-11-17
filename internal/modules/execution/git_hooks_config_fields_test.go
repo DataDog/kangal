@@ -38,21 +38,21 @@ func gitHooksCandidateByInstall(entries []map[string]any, install string) map[st
 	return nil
 }
 
-func gitHooksConfigErrorPaths(t *testing.T, v any) []string {
+func gitHooksConfigFileIssuePaths(t *testing.T, v any) []string {
 	t.Helper()
 	if v == nil {
 		return nil
 	}
 	entries, ok := v.([]map[string]any)
 	if !ok {
-		t.Fatalf("config_errors has type %T, want []map[string]any", v)
+		t.Fatalf("config_file_issues has type %T, want []map[string]any", v)
 	}
 	var paths []string
 	for _, e := range entries {
 		path, _ := e["path"].(string)
 		text, _ := e["error"].(string)
 		if path == "" || text == "" {
-			t.Fatalf("config_errors entry %v needs path and error", e)
+			t.Fatalf("config_file_issues entry %v needs path and error", e)
 		}
 		paths = append(paths, path)
 	}
@@ -61,7 +61,7 @@ func gitHooksConfigErrorPaths(t *testing.T, v any) []string {
 
 // TestStream_gitHooksOtherInstallErrorCandidate puts a FIFO at the Homebrew arm64 gitconfig while no
 // scope sets core.hooksPath. The Homebrew installation must appear as a candidate with config_error
-// and config_errors, and the repository record must carry the flag and the config_errors entry.
+// and config_file_issues, and the repository record must carry the flag and the config_file_issues entry.
 func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	root := t.TempDir()
 	scan := setupGitHooksHooklessRepo(t, root)
@@ -79,8 +79,8 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	if got, _ := rec.Data["core_hooks_path_config_error"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_error = %v, want true", rec.Data["core_hooks_path_config_error"])
 	}
-	if paths := gitHooksConfigErrorPaths(t, rec.Data["config_errors"]); !slices.Contains(paths, p.homebrewArm64Gitconfig) {
-		t.Fatalf("repository config_errors paths = %v, want %q", paths, p.homebrewArm64Gitconfig)
+	if paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"]); !slices.Contains(paths, p.homebrewArm64Gitconfig) {
+		t.Fatalf("repository config_file_issues paths = %v, want %q", paths, p.homebrewArm64Gitconfig)
 	}
 	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewArm64)
 	if c == nil {
@@ -92,8 +92,8 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	if _, ok := c["raw"]; ok {
 		t.Fatalf("candidate without a value has raw; candidate=%v", c)
 	}
-	if paths := gitHooksConfigErrorPaths(t, c["config_errors"]); !slices.Equal(paths, []string{p.homebrewArm64Gitconfig}) {
-		t.Fatalf("candidate config_errors paths = %v, want [%q]", paths, p.homebrewArm64Gitconfig)
+	if paths := gitHooksConfigFileIssuePaths(t, c["config_file_issues"]); !slices.Equal(paths, []string{p.homebrewArm64Gitconfig}) {
+		t.Fatalf("candidate config_file_issues paths = %v, want [%q]", paths, p.homebrewArm64Gitconfig)
 	}
 }
 
@@ -128,7 +128,7 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 }
 
 // TestStream_gitHooksRepoConfigErrorsListsFile puts a FIFO at $GIT_DIR/config. The repository record
-// must list it in config_errors with the Go error text.
+// must list it in config_file_issues with the Go error text.
 func TestStream_gitHooksRepoConfigErrorsListsFile(t *testing.T) {
 	root := t.TempDir()
 	scan := setupGitHooksHooklessRepo(t, root)
@@ -138,9 +138,9 @@ func TestStream_gitHooksRepoConfigErrorsListsFile(t *testing.T) {
 	}
 	useSearchRoots(t, scan)
 	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
-	paths := gitHooksConfigErrorPaths(t, rec.Data["config_errors"])
+	paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"])
 	if len(paths) != 1 || canonicalRealPath(paths[0]) != canonicalRealPath(cfg) {
-		t.Fatalf("config_errors paths = %v, want [%q]", paths, cfg)
+		t.Fatalf("config_file_issues paths = %v, want [%q]", paths, cfg)
 	}
 }
 
@@ -224,5 +224,51 @@ func TestStream_gitHooksStatusDefaultInstall(t *testing.T) {
 	}
 	if status.Data["partial"] != true {
 		t.Fatalf("partial = %v, want true with xcode_select_link_error", status.Data["partial"])
+	}
+}
+
+// gitHooksDefaultHookReasons returns the uncertain reasons of the first default_hooks record.
+func gitHooksDefaultHookReasons(t *testing.T, records []types.Record) []string {
+	t.Helper()
+	for _, r := range records {
+		if r.Data["record_kind"] == "hook" && r.Data["hook_source"] == hookSourceDefault {
+			return toStringSlice(r.Data["active_by_git_uncertain_reasons"])
+		}
+	}
+	t.Fatal("no default_hooks record")
+	return nil
+}
+
+// TestStream_gitHooksHomebrewBinaryPresentDiffers checks that a Homebrew installation with a git binary
+// and no gitconfig counts as present: /etc/gitconfig sets core.hooksPath, so the values differ.
+func TestStream_gitHooksHomebrewBinaryPresentDiffers(t *testing.T) {
+	scan := setupSingleRepoFixture(t)
+	useSearchRoots(t, scan)
+	p := isolatedGitHooksSystemPaths(t)
+	writeGitHooksTestFile(t, p.etcGitconfig, "[core]\n\thooksPath = "+filepath.Join(t.TempDir(), "missing_hooks")+"\n")
+	writeGitHooksTestFile(t, p.homebrewArm64Git, "#!/bin/sh\n")
+	useGitHooksSystemPaths(t, p)
+
+	if reasons := gitHooksDefaultHookReasons(t, runGitHooksStreamRecords(t)); !slices.Contains(reasons, activeByGitUncertainSystemDiffers) {
+		t.Fatalf("default hook reasons = %v, want %q", reasons, activeByGitUncertainSystemDiffers)
+	}
+}
+
+// TestStream_gitHooksBrokenHomebrewFileDiffers checks that an installation with an invalid system file
+// adds system_config_differs_by_git_install: its value is unknown.
+func TestStream_gitHooksBrokenHomebrewFileDiffers(t *testing.T) {
+	scan := setupSingleRepoFixture(t)
+	useSearchRoots(t, scan)
+	p := isolatedGitHooksSystemPaths(t)
+	if err := os.MkdirAll(filepath.Dir(p.homebrewX86_64Gitconfig), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(p.homebrewX86_64Gitconfig, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	useGitHooksSystemPaths(t, p)
+
+	if reasons := gitHooksDefaultHookReasons(t, runGitHooksStreamRecords(t)); !slices.Contains(reasons, activeByGitUncertainSystemDiffers) {
+		t.Fatalf("default hook reasons = %v, want %q", reasons, activeByGitUncertainSystemDiffers)
 	}
 }

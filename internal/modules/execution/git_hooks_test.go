@@ -3368,6 +3368,8 @@ func isolatedGitHooksSystemPaths(t *testing.T) gitHooksSystemPaths {
 		etcGitconfig:            filepath.Join(root, "etc", "gitconfig"),
 		homebrewArm64Gitconfig:  filepath.Join(root, "opt", "homebrew", "etc", "gitconfig"),
 		homebrewX86_64Gitconfig: filepath.Join(root, "usr", "local", "etc", "gitconfig"),
+		homebrewArm64Git:        filepath.Join(root, "opt", "homebrew", "bin", "git"),
+		homebrewX86_64Git:       filepath.Join(root, "usr", "local", "bin", "git"),
 	}
 }
 
@@ -3400,6 +3402,8 @@ func TestGitHooksDefaultSystemPathsAreFixed(t *testing.T) {
 		etcGitconfig:            "/etc/gitconfig",
 		homebrewArm64Gitconfig:  "/opt/homebrew/etc/gitconfig",
 		homebrewX86_64Gitconfig: "/usr/local/etc/gitconfig",
+		homebrewArm64Git:        "/opt/homebrew/bin/git",
+		homebrewX86_64Git:       "/usr/local/bin/git",
 	}
 	if gitHooksDefaultSystemPaths != want {
 		t.Fatalf("gitHooksDefaultSystemPaths = %+v, want %+v", gitHooksDefaultSystemPaths, want)
