@@ -103,7 +103,7 @@ Source file or user path. Command-only jobs do not include file paths or metadat
 
 **Source:** Cron source file or parsed command output
 
-Path used for file deduplication. Kangal keeps one file record for each canonical path and source type. A system crontab file that links to a user tab gives two file records. Command-only jobs do not include this field.
+Canonical path of the file, after Kangal resolves links. Kangal keeps one file record for each canonical directory, file name and source type. Linked directories such as `/var/at/tabs` give one record for each file. A link inside a source, such as `tabs/bob` to `tabs/alice`, keeps its own record. A system crontab file that links to a user tab gives two file records. Command-only jobs do not include this field.
 
 ### `data.username`
 
@@ -391,7 +391,7 @@ Comments from command output for a command-only job. Not included when empty.
 
 **Source:** Cron source file or parsed command output
 
-User-job comparison key. System and commented jobs do not use the command comparison.
+User-job comparison key. System and commented jobs do not use the command comparison. Each file job matches one `crontab -l` line with the same key. Identical output lines are separate jobs: each extra line gives a command-only record.
 
 ### `data.source_mismatch_reason`
 

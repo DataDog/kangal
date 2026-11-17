@@ -775,13 +775,14 @@ type fileEntry struct {
 // running as root) and emits records, merging matched entries and emitting
 // command-only records when no matching file entry exists.
 func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisabled bool, stats *cronStats, fn func(types.Record) error) (int, error) {
-	// Bundles are keyed by canonical path and source type. Linked paths of one
-	// source give one record, and a file linked from two sources keeps a
-	// record for each source.
+	// Bundles are keyed by the canonical directory, the file name and the
+	// source type. A linked directory (/var/at/tabs) gives one record per
+	// file, a link inside a source (tabs/bob -> alice) keeps its own name,
+	// and a file linked from two sources keeps a record for each source.
 	bundles := map[string]*fileBundle{}
 
 	addFile := func(path string, source cronSourceType, username string, isSystemCrontab bool) error {
-		canon := canonicalPath(path) + "\x00" + string(source)
+		canon := filepath.Join(canonicalPath(filepath.Dir(path)), filepath.Base(path)) + "\x00" + string(source)
 		if _, ok := bundles[canon]; ok {
 			return nil
 		}
@@ -993,11 +994,15 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 					if cmdCtx, ok := cmdContextsByUser[entry.Username]; ok {
 						invocation = cmdCtx.Invocation
 						outputIncomplete = cmdCtx.ScanError != ""
-						if foundJob, found := cmdCtx.Jobs[fp]; found {
+						// Each file job consumes one output line with its fingerprint.
+						if found := cmdCtx.Jobs[fp]; len(found) > 0 {
 							seenInCmd = true
-							cmdJob = &foundJob
-							delete(cmdCtx.Jobs, fp)
-							cmdContextsByUser[entry.Username] = cmdCtx
+							cmdJob = &found[0]
+							if len(found) == 1 {
+								delete(cmdCtx.Jobs, fp)
+							} else {
+								cmdCtx.Jobs[fp] = found[1:]
+							}
 						}
 					} else if e, ok := cmdErrorsByUser[entry.Username]; ok {
 						cmdErr = &e
@@ -1040,13 +1045,14 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 			continue
 		}
 		for _, fp := range sortedKeys(cmdCtx.Jobs) {
-			cmdJob := cmdCtx.Jobs[fp]
-			rec := buildCommandOnlyRecord(username, cmdCtx, cmdJob, fp)
-			if rec == nil {
-				continue
-			}
-			if err := fn(*rec); err != nil {
-				return 0, err
+			for _, cmdJob := range cmdCtx.Jobs[fp] {
+				rec := buildCommandOnlyRecord(username, cmdCtx, cmdJob, fp)
+				if rec == nil {
+					continue
+				}
+				if err := fn(*rec); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
@@ -1148,7 +1154,9 @@ type cronCommandContext struct {
 	Raw        string
 	Invocation string
 	ScanError  string // set when Kangal could not parse the output to the end
-	Jobs       map[string]cronCommandJob
+	// Jobs maps a fingerprint to every output line with it, in output order.
+	// Identical lines are separate jobs for cron.
+	Jobs map[string][]cronCommandJob
 }
 
 type cronCommandError struct {
@@ -1168,7 +1176,7 @@ func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) 
 	ctx := cronCommandContext{
 		Raw:        out,
 		Invocation: invocation,
-		Jobs:       make(map[string]cronCommandJob),
+		Jobs:       make(map[string][]cronCommandJob),
 	}
 	effectiveEnv := map[string]string{}
 	var leading []string
@@ -1199,11 +1207,12 @@ func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) 
 				continue
 			}
 			ln.LeadingComments = append([]string(nil), leading...)
-			ctx.Jobs[jobFingerprint(ln)] = cronCommandJob{
+			fp := jobFingerprint(ln)
+			ctx.Jobs[fp] = append(ctx.Jobs[fp], cronCommandJob{
 				Line:            ln,
 				EffectiveEnv:    cloneStringMap(effectiveEnv),
 				LeadingComments: append([]string(nil), ln.LeadingComments...),
-			}
+			})
 			leading = nil
 			continue
 		}

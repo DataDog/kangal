@@ -1587,3 +1587,74 @@ func TestCronDefaultTargetsLeaveAtSpool(t *testing.T) {
 		}
 	}
 }
+
+// A link inside one source keeps a record under its own name: each name is a
+// separate tab or crontab for cron.
+func TestCronStreamLinkInsideOneSource(t *testing.T) {
+	dir := t.TempDir()
+	tabs := filepath.Join(dir, "user_tabs")
+	writeFile(t, filepath.Join(tabs, "alice"), "0 7 * * * /opt/a.sh\n")
+	if err := os.Symlink(filepath.Join(tabs, "alice"), filepath.Join(tabs, "bob")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	writeFile(t, filepath.Join(dir, "etc/crontab"), "0 8 * * * root /opt/b.sh\n")
+	if err := os.MkdirAll(filepath.Join(dir, "etc/cron.d"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "etc/crontab"), filepath.Join(dir, "etc/cron.d/x")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	setCronTargets(t, cronFixtureTargets(dir))
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var paths []string
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindFile {
+			paths = append(paths, strings.TrimPrefix(r.Data["path"].(string), dir+"/"))
+		}
+	}
+	slices.Sort(paths)
+	want := []string{"etc/cron.d/x", "etc/crontab", "user_tabs/alice", "user_tabs/bob"}
+	if !slices.Equal(paths, want) {
+		t.Errorf("file record paths = %q, want %q", paths, want)
+	}
+}
+
+// Identical lines in crontab -l output are all kept: each one matches one
+// file job or gives one command-only record.
+func TestCronStreamDuplicateCrontabLines(t *testing.T) {
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return "0 7 * * * /opt/a.sh\n0 7 * * * /opt/a.sh\n0 7 * * * /opt/a.sh\n", "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var matched int
+	var commandOnlyLines []int
+	for _, r := range recs {
+		if r.Data["record_kind"] != cronKindJob {
+			continue
+		}
+		switch r.Data["source_type"] {
+		case string(cronSourceUserTab):
+			if r.Data["seen_in_crontab_cmd"] == true {
+				matched++
+			}
+		case string(cronSourceCommandOnly):
+			commandOnlyLines = append(commandOnlyLines, r.Data["line_number"].(int))
+		}
+	}
+	slices.Sort(commandOnlyLines)
+	if matched != 1 || !slices.Equal(commandOnlyLines, []int{2, 3}) {
+		t.Errorf("matched file jobs = %d, command-only lines = %v; want 1 and [2 3]", matched, commandOnlyLines)
+	}
+}
