@@ -261,8 +261,9 @@ type hooksPathConfig struct {
 	// It is tracked even when !defined: when no hooksPath was seen in the read portion, a truncated
 	// scan means "we cannot be sure hooksPath is unset", which drives active_by_git_uncertain.
 	configTruncated bool
-	// configError is true when a repository-local core.hooksPath assignment was malformed. The
-	// malformed value is not decoded into raw/resolved, and active_by_git is marked uncertain.
+	// configError is true when a consulted config file had a malformed core.hooksPath assignment or
+	// could not be read as a regular file. The malformed value is not decoded into raw/resolved, but a
+	// value from another file stays; active_by_git is marked uncertain.
 	configError bool
 	// systemCandidates lists, per Git installation, the system-scope core.hooksPath value, for every
 	// installation whose system config defines one. It is set whatever scope wins.
@@ -1200,7 +1201,7 @@ type hooksBaseResolution struct {
 func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
 	gitDir = filepath.Clean(gitDir)
 	commondirPath := filepath.Join(gitDir, "commondir")
-	f, err := os.Open(commondirPath)
+	f, err := openGitHooksCommondir(commondirPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return hooksBaseResolution{base: gitDir}
@@ -1264,6 +1265,29 @@ func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
 	}
 }
 
+// openGitHooksCommondir opens a commondir file without following a final symlink and without blocking
+// on a FIFO, then confirms that the descriptor is a regular file (ACQ-2). A missing file returns an
+// error that matches fs.ErrNotExist.
+func openGitHooksCommondir(commondirPath string) (*os.File, error) {
+	fd, err := unix.Open(commondirPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("git_hooks: open commondir %q: %w", commondirPath, err)
+	}
+	f := os.NewFile(uintptr(fd), commondirPath)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("git_hooks: create descriptor wrapper for commondir %q", commondirPath)
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return nil, errors.Join(fmt.Errorf("git_hooks: stat opened commondir %q: %w", commondirPath, err), f.Close())
+	}
+	if uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
+		return nil, errors.Join(fmt.Errorf("git_hooks: commondir %q is not a regular file (mode %#o)", commondirPath, stat.Mode), f.Close())
+	}
+	return f, nil
+}
+
 // coreHooksPathFileResult is the parsed core.hooksPath from a single config FILE, returned by
 // parseLastCoreHooksPathFromFile. It aligns with the raw/defined/truncated/configError fields of
 // scopeConfigResult (which accumulates these across a scope's files). truncated is set when the file
@@ -1289,7 +1313,8 @@ type coreHooksPathFileResult struct {
 func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	f, err := openGitConfigFile(cfgPath)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		// A missing file, or a path with a non-directory parent, is "not defined here".
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
 			return coreHooksPathFileResult{}
 		}
 		log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: open config file failed")
@@ -1674,9 +1699,8 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 			raw, defined, origin = base.raw, true, cfgBase
 		}
 	}
-	if configError {
-		return hooksPathConfig{configTruncated: truncated, configError: true}
-	}
+	// A config error in one file does not remove a value parsed from the other file: keep the value
+	// and mark the error, so active_by_git is uncertain but the directory is still inventoried.
 	if !defined {
 		// Preserve the truncation signal even when no hooksPath was seen in the read portion:
 		// a hooksPath defined past the cut would be invisible, so the caller must not treat
@@ -1930,12 +1954,12 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 		// Conservative truncation/error: only the winning scope's own file is higher-or-equal here
 		// (repo-local is the top scope), so repoLocal's own flags already capture the right answer.
 		return out
-	case global.consulted && global.defined && !global.configError:
+	case global.consulted && global.defined:
 		out = resolveScopeHooksPath(global.raw, workTree, global.origin, coreHooksPathScopeGlobal)
 		// configTruncated/error: winning file (global) OR any higher-precedence file (repo-local).
 		out.configTruncated = global.truncated || repoLocal.configTruncated
 		out.configError = global.configError || repoLocal.configError
-	case system.defined && !system.configError:
+	case system.defined:
 		out = resolveScopeHooksPath(system.raw, workTree, system.origin, coreHooksPathScopeSystem)
 		// Winning file (system) OR any higher-precedence file (global, repo-local). A truncated or
 		// invalid system config of another Git installation also makes the result uncertain.
@@ -2954,8 +2978,8 @@ func capHookRecordEncodedSize(rec *types.Record) {
 // across many repos, so its directory is inventoried ONCE per run (deduped by resolved path) and
 // emitted as SHARED "hook" records that carry the scope/origin but NOT repository_path / git_dir.
 func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostname string, owners *ownerCache, runCfg *runConfigCache) ([]types.Record, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	gitDir = filepath.Clean(gitDir)
 	hb := resolveHooksBaseDir(gitDir)
@@ -3038,6 +3062,9 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 	if sharedHooksPath && !hpc.disabled && hpc.resolved != "" {
 		shared, err := buildSharedHooksPathRecords(ctx, hpc, discoveryRoot, hostname, runCfg, owners)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
 			return nil, fmt.Errorf("git_hooks: inventory shared hooks %s (triggered by %s): %w", hpc.resolved, workTree, err)
 		}
 		out = append(out, shared...)
@@ -3047,12 +3074,18 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 	// another's hooks. The run-level dedup set skips a directory that is already emitted.
 	if hpc.systemCandidatesApply() {
 		for _, c := range hpc.systemCandidates {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
 			chpc := candidateHooksPathConfig(c, hpc)
 			if !chpc.defined || chpc.disabled || chpc.resolved == "" {
 				continue
 			}
 			shared, err := buildSharedHooksPathRecords(ctx, chpc, discoveryRoot, hostname, runCfg, owners)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, context.Cause(ctx)
+				}
 				return nil, fmt.Errorf("git_hooks: inventory %s system hooks %s (triggered by %s): %w", c.install, chpc.resolved, workTree, err)
 			}
 			out = append(out, shared...)
@@ -3435,9 +3468,16 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owne
 		}
 	}
 
-	f, err := os.Open(hookPath)
+	// Follow a symlinked hook, as Git does, but never block: O_NONBLOCK makes a FIFO swapped in
+	// after the caller's type check open at once, and the fd Stat below rejects it.
+	fd, err := unix.Open(hookPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, false, time.Time{}, fmt.Errorf("git_hooks: open hook %q: %w", hookPath, err)
+	}
+	f := os.NewFile(uintptr(fd), hookPath)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, false, time.Time{}, fmt.Errorf("git_hooks: create descriptor wrapper for hook %q", hookPath)
 	}
 	defer func() { _ = f.Close() }()
 

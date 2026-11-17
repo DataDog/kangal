@@ -191,7 +191,7 @@ Directory used to resolve `hooks/` and `modules/` (after **`commondir`** when th
 
 **Source:** Derived — `commondir` resolution failure
 
-Present when a **`commondir`** file was found but its target could not be relied on, so the collector does **not** silently fall back to the local `.git`: either the `commondir` file was unreadable or empty/whitespace (in which case `hooks_base_dir` stays the local `git_dir`), or it parsed to a target whose expected layout (`hooks/`, `modules/`, or `config`) could not be validated — e.g. an unreadable (EACCES) common directory (in which case `hooks_base_dir` is set to that target as requested, and **`commondir_common_path`** names it). The `commondir` file is read with a bounded **`maxCommondirBytes`** (4 KiB) cap — a `commondir` holds a single path, so 4 KiB ≫ `PATH_MAX`, and an oversized `commondir` (e.g. an adversarial pad during a full-filesystem sweep) is surfaced as `commondir_error` (`hooks_base_dir` stays the local `git_dir`) rather than allocating and using a truncated path. Carries the Go error string. Omitted when `commondir` is absent or its target validates. Also logged at **`Debug`** (an existing `commondir` that is unreadable, oversized, or unvalidatable means hooks under the common dir may be missed), in addition to being surfaced as this field.
+Present when a **`commondir`** file was found but its target could not be relied on, so the collector does **not** silently fall back to the local `.git`: either the `commondir` file was unreadable, a symlink, a FIFO or another non-regular file, or empty/whitespace (in which case `hooks_base_dir` stays the local `git_dir`), or it parsed to a target whose expected layout (`hooks/`, `modules/`, or `config`) could not be validated — e.g. an unreadable (EACCES) common directory (in which case `hooks_base_dir` is set to that target as requested, and **`commondir_common_path`** names it). The `commondir` file is read with a bounded **`maxCommondirBytes`** (4 KiB) cap — a `commondir` holds a single path, so 4 KiB ≫ `PATH_MAX`, and an oversized `commondir` (e.g. an adversarial pad during a full-filesystem sweep) is surfaced as `commondir_error` (`hooks_base_dir` stays the local `git_dir`) rather than allocating and using a truncated path. Carries the Go error string. Omitted when `commondir` is absent or its target validates. Also logged at **`Debug`** (an existing `commondir` that is unreadable, oversized, or unvalidatable means hooks under the common dir may be missed), in addition to being surfaced as this field.
 
 ### `data.commondir_common_path`
 
@@ -228,6 +228,9 @@ The collector follows a symlinked config path, as Git does.
 The collector does not read a non-regular target, so the value that Git reads stays unknown.
 For a usable repo-local winner, this flag does not include lower-scope errors.
 A usable system or global value can remain in `core_hooks_path_raw` and `core_hooks_path_resolved` with a higher-scope error.
+An error in one file does not remove a value from a different file of the same scope.
+For example, a FIFO at `$GIT_DIR/config` does not remove the `$GIT_COMMON_DIR/config` value.
+The collector keeps that value, sets this flag, and inventories the directory.
 Recognised executable rows then carry `active_by_git_uncertain` with reason `core_hooks_path_config_error`.
 
 This is collector behaviour, not proof that Git accepts the same configuration.
