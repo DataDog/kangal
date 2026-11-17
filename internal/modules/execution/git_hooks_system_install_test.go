@@ -100,15 +100,21 @@ func TestGitHooksSystemInstallsDefaultSelection(t *testing.T) {
 	}
 }
 
-// runGitHooksStreamRecords runs Stream over the fixture and returns its records.
-func runGitHooksStreamRecords(t *testing.T) []types.Record {
+// runGitHooksStreamRecords runs Stream over the fixture under runGitHooksWithTimeout and returns its
+// records. fifos are the FIFO paths of the fixture: the timeout cleanup opens them to unblock Stream.
+func runGitHooksStreamRecords(t *testing.T, fifos ...string) []types.Record {
 	t.Helper()
 	var records []types.Record
-	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
-		records = append(records, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	var streamErr error
+	run := newGitHooksTestRun(t)
+	runGitHooksWithTimeout(t, "Stream", func() {
+		streamErr = (gitHooksModule{}).Stream(t.Context(), run, func(r types.Record) error {
+			records = append(records, r)
+			return nil
+		})
+	}, fifos...)
+	if streamErr != nil {
+		t.Fatal(streamErr)
 	}
 	return records
 }

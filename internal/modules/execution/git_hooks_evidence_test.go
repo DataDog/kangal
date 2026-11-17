@@ -18,12 +18,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// gitHooksTestTimeout bounds a call that must not block, and the cleanup wait after a timeout. It is
+// long enough for -race.
+const gitHooksTestTimeout = 10 * time.Second
+
 // runGitHooksWithTimeout runs fn in a goroutine and fails the test when fn does not return before
-// the timeout, so a blocking open (for example of a FIFO) fails fast. On timeout, the cleanup opens
-// each FIFO for writing without blocking, so a goroutine blocked in open of that FIFO returns.
+// gitHooksTestTimeout, so a blocking open (for example of a FIFO) fails fast. On timeout, the cleanup
+// opens each FIFO for writing without blocking, so a goroutine blocked in open of that FIFO returns.
+// The cleanup reports an error when the goroutine still does not return.
 func runGitHooksWithTimeout(t *testing.T, what string, fn func(), fifos ...string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), gitHooksTestTimeout)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
@@ -41,7 +46,8 @@ func runGitHooksWithTimeout(t *testing.T, what string, fn func(), fifos ...strin
 			}
 			select {
 			case <-done:
-			case <-time.After(2 * time.Second):
+			case <-time.After(gitHooksTestTimeout):
+				t.Errorf("%s: cannot unblock the goroutine through FIFOs %v", what, fifos)
 			}
 		})
 		t.Fatalf("%s did not return: %v", what, context.Cause(ctx))

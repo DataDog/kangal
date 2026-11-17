@@ -75,7 +75,7 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	}
 	useGitHooksSystemPaths(t, p)
 
-	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
+	rec := theRepoRecord(t, runGitHooksStreamRecords(t, p.homebrewArm64Gitconfig))
 	if got, _ := rec.Data["core_hooks_path_config_error"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_error = %v, want true", rec.Data["core_hooks_path_config_error"])
 	}
@@ -127,9 +127,9 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	}
 }
 
-// TestStream_gitHooksRepoConfigErrorsListsFile puts a FIFO at $GIT_DIR/config. The repository record
+// TestStream_gitHooksRepoConfigFileIssuesListsFile puts a FIFO at $GIT_DIR/config. The repository record
 // must list it in config_file_issues with the Go error text.
-func TestStream_gitHooksRepoConfigErrorsListsFile(t *testing.T) {
+func TestStream_gitHooksRepoConfigFileIssuesListsFile(t *testing.T) {
 	root := t.TempDir()
 	scan := setupGitHooksHooklessRepo(t, root)
 	cfg := filepath.Join(scan, "r", ".git", "config")
@@ -137,7 +137,7 @@ func TestStream_gitHooksRepoConfigErrorsListsFile(t *testing.T) {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 	useSearchRoots(t, scan)
-	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
+	rec := theRepoRecord(t, runGitHooksStreamRecords(t, cfg))
 	paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"])
 	if len(paths) != 1 || canonicalRealPath(paths[0]) != canonicalRealPath(cfg) {
 		t.Fatalf("config_file_issues paths = %v, want [%q]", paths, cfg)
@@ -268,7 +268,7 @@ func TestStream_gitHooksBrokenHomebrewFileDiffers(t *testing.T) {
 	}
 	useGitHooksSystemPaths(t, p)
 
-	if reasons := gitHooksDefaultHookReasons(t, runGitHooksStreamRecords(t)); !slices.Contains(reasons, activeByGitUncertainSystemDiffers) {
+	if reasons := gitHooksDefaultHookReasons(t, runGitHooksStreamRecords(t, p.homebrewX8664Gitconfig)); !slices.Contains(reasons, activeByGitUncertainSystemDiffers) {
 		t.Fatalf("default hook reasons = %v, want %q", reasons, activeByGitUncertainSystemDiffers)
 	}
 }
@@ -322,7 +322,7 @@ func TestStream_gitHooksCrossInstallFlagsOffWhenHigherScopeWins(t *testing.T) {
 			}
 			useGitHooksSystemPaths(t, p)
 
-			records := runGitHooksStreamRecords(t)
+			records := runGitHooksStreamRecords(t, p.homebrewArm64Gitconfig)
 			rec := theRepoRecord(t, records)
 			if got := rec.Data["core_hooks_path_scope"]; got != scope {
 				t.Fatalf("core_hooks_path_scope = %v, want %q", got, scope)
