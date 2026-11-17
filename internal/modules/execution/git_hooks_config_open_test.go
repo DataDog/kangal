@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -58,7 +59,7 @@ func TestGitHooksParseConfigSymlinkFollowed(t *testing.T) {
 	}
 	res := parseGitHooksConfigWithTimeout(t, link)
 	want := coreHooksPathFileResult{raw: "/tmp/followed-hooks", defined: true, symlinkTarget: target}
-	if res != want {
+	if !reflect.DeepEqual(res, want) {
 		t.Fatalf("symlinked config: got %+v, want %+v", res, want)
 	}
 }
@@ -90,7 +91,7 @@ func TestGitHooksParseConfigDirectoryIsConfigError(t *testing.T) {
 
 func TestGitHooksParseConfigMissingIsNotDefined(t *testing.T) {
 	res := parseGitHooksConfigWithTimeout(t, filepath.Join(t.TempDir(), "missing"))
-	if res != (coreHooksPathFileResult{}) {
+	if !reflect.DeepEqual(res, coreHooksPathFileResult{}) {
 		t.Fatalf("missing config: got %+v, want zero result", res)
 	}
 }

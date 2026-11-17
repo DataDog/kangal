@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"testing"
 	"time"
@@ -68,7 +69,7 @@ func TestGitHooksConfigParentNotDirectoryIsMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := parseGitHooksConfigWithTimeout(t, filepath.Join(parent, "config"))
-	if res != (coreHooksPathFileResult{}) {
+	if !reflect.DeepEqual(res, coreHooksPathFileResult{}) {
 		t.Fatalf("ENOTDIR config: got %+v, want zero result (missing)", res)
 	}
 }

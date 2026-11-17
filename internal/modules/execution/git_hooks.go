@@ -167,6 +167,9 @@ var gitHooksDefaultSystemPaths = gitHooksSystemPaths{
 // changes which files Kangal reads: it describes the analyst's shell, not the host (pitfall C1).
 var testGitHooksSystemPaths *gitHooksSystemPaths
 
+// Tests set testGitHooksReadlink to make os.Readlink of a config symlink fail. Production leaves it nil.
+var testGitHooksReadlink func(string) (string, error)
+
 func currentGitHooksSystemPaths() gitHooksSystemPaths {
 	if testGitHooksSystemPaths != nil {
 		return *testGitHooksSystemPaths
@@ -180,8 +183,11 @@ type gitHooksInstallSystemConfig struct {
 	install string
 	files   []string
 	// present is true when the installation is known to exist on the host: a listed Apple
-	// installation, or a Homebrew installation whose git binary or gitconfig path exists.
+	// installation, or a Homebrew installation whose git binary or gitconfig path exists. A presence
+	// check that fails other than with "not exist" counts as present, with an entry in issues.
 	present bool
+	// issues are the presence-check failures for this installation.
+	issues []gitHooksConfigFileIssue
 }
 
 // gitHooksSystemInstalls returns the Git installations whose system config Kangal evaluates, and the
@@ -200,13 +206,16 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSy
 		{gitHooksInstallAppleCLT, p.cltDeveloperDir},
 	} {
 		isDefault := filepath.Clean(apple.dir) == selected
-		if !isDefault && !gitHooksPathExists(apple.dir) {
+		exists, issue := gitHooksPathPresence(apple.dir, os.Stat)
+		if !isDefault && !exists {
 			continue
 		}
 		if isDefault {
 			defaultIndex = len(installs)
 		}
-		installs = append(installs, gitHooksInstallSystemConfig{install: apple.install, files: appleFiles(apple.dir), present: true})
+		installs = append(installs, gitHooksInstallSystemConfig{
+			install: apple.install, files: appleFiles(apple.dir), present: true, issues: issue,
+		})
 	}
 	if defaultIndex < 0 {
 		// xcode_select_link names another Xcode (for example Xcode-beta.app).
@@ -218,9 +227,12 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSy
 		{gitHooksInstallHomebrewX86_64, p.homebrewX86_64Gitconfig, p.homebrewX86_64Git},
 	} {
 		// Present when the git binary or the gitconfig path exists. Lstat only: never run the binary.
-		_, binErr := os.Lstat(brew.binary)
-		_, cfgErr := os.Lstat(brew.file)
-		installs = append(installs, gitHooksInstallSystemConfig{install: brew.install, files: []string{brew.file}, present: binErr == nil || cfgErr == nil})
+		binExists, binIssue := gitHooksPathPresence(brew.binary, os.Lstat)
+		cfgExists, cfgIssue := gitHooksPathPresence(brew.file, os.Lstat)
+		installs = append(installs, gitHooksInstallSystemConfig{
+			install: brew.install, files: []string{brew.file}, present: binExists || cfgExists,
+			issues: append(binIssue, cfgIssue...),
+		})
 	}
 	return installs, defaultIndex, linkErr
 }
@@ -247,15 +259,26 @@ func gitHooksSelectedAppleDeveloperDir(p gitHooksSystemPaths) (string, string, e
 	default:
 		err = nil
 	}
-	if gitHooksPathExists(p.xcodeDeveloperDir) {
+	if exists, _ := gitHooksPathPresence(p.xcodeDeveloperDir, os.Stat); exists {
 		return filepath.Clean(p.xcodeDeveloperDir), gitHooksInstallAppleXcode, err
 	}
 	return clt, gitHooksInstallAppleCLT, err
 }
 
-func gitHooksPathExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
+// gitHooksPathPresence reports whether path exists, using stat (os.Stat or os.Lstat). Only "not exist"
+// (ENOENT or ENOTDIR) means absent. Any other failure counts as present, because the path can exist,
+// and returns one issue with the Go error text so the failure is not silent.
+func gitHooksPathPresence(path string, stat func(string) (os.FileInfo, error)) (bool, []gitHooksConfigFileIssue) {
+	_, err := stat(path)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR):
+		return false, nil
+	default:
+		log.Debug().Str("path", path).Err(err).Msg("git_hooks: cannot check Git installation path")
+		return true, []gitHooksConfigFileIssue{{path: path, err: err.Error()}}
+	}
 }
 
 // hooksPathConfig captures the last core.hooksPath assignment from scanned config file(s).
@@ -284,9 +307,9 @@ type hooksPathConfig struct {
 	configError bool
 	// originSymlinkTarget is the os.Readlink text when origin is a symlink.
 	originSymlinkTarget string
-	// configErrors lists every consulted config file that exists but could not be opened or read as a
+	// configFileIssues lists every consulted config file that exists but could not be opened or read as a
 	// regular file, with the Go error text.
-	configErrors []gitHooksConfigFileError
+	configFileIssues []gitHooksConfigFileIssue
 	// systemCandidates lists, per Git installation, the system-scope core.hooksPath value, for every
 	// installation whose system config defines one or has a truncated or invalid file. It is set
 	// whatever scope wins.
@@ -308,7 +331,7 @@ type gitHooksSystemCandidate struct {
 	disabled            bool
 	truncated           bool
 	configError         bool
-	configErrors        []gitHooksConfigFileError
+	configFileIssues    []gitHooksConfigFileIssue
 }
 
 func (m gitHooksModule) Name() string     { return gitHooksModuleName }
@@ -349,9 +372,9 @@ type gitHooksStats struct {
 	xcodeSelectLinkError string
 }
 
-// recordDefaultGitInstall copies the run's default Apple Git selection into the status counters.
+// recordDefaultGitInstall copies the run's default Apple Git selection into the status counters. The
+// caller must have called rc.systemConfig(); this method does not read any file.
 func (s *gitHooksStats) recordDefaultGitInstall(rc *runConfigCache) {
-	rc.systemConfig()
 	s.defaultGitInstall = rc.defaultInstall
 	s.xcodeSelectLinkError = rc.xcodeSelectLinkErr
 }
@@ -778,7 +801,12 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 	stats := &gitHooksStats{}
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		stats.recordDefaultGitInstall(newRunConfigCache())
+		if ctx.Err() == nil {
+			// No walk runs, so read the system config only to name the default installation.
+			rc := newRunConfigCache()
+			rc.systemConfig()
+			stats.recordDefaultGitInstall(rc)
+		}
 		if statusErr := emitGitHooksStatus(fn, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
 			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
 		}
@@ -790,6 +818,9 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 	// once), per-UID global-config results, and the dedup set of shared (global/system) hooksPath dirs
 	// already emitted as shared hook records, so a fleet-wide hooks dir is inventoried only once.
 	runCfg := newRunConfigCache()
+	// Read every Git installation's system config once, before the walk, so the repository records
+	// and default_git_install in the status record use the same read.
+	runCfg.systemConfig()
 	summary, consumeErr := handle.Consume(ctx, collection.FilesystemCallbacks{Candidate: func(candidate collection.FilesystemCandidate) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
@@ -1343,22 +1374,22 @@ type coreHooksPathFileResult struct {
 	defined     bool
 	truncated   bool
 	configError bool
-	// fileError is the Go error text when the file exists but could not be opened or read as a
-	// regular file. It is empty for a missing file and for a byte or line backstop.
-	fileError string
+	// fileIssues are the Go error texts for this file: an open or read failure, a non-regular target,
+	// a failed readlink, or a byte or line limit that cut the scan. It is empty for a missing file.
+	fileIssues []string
 	// symlinkTarget is the os.Readlink text when the config path is a symlink (one level, not
 	// re-validated).
 	symlinkTarget string
 }
 
-// gitHooksConfigFileError is one unusable config file: its path and the Go error text.
-type gitHooksConfigFileError struct {
+// gitHooksConfigFileIssue is one unusable config file: its path and the Go error text.
+type gitHooksConfigFileIssue struct {
 	path string
 	err  string
 }
 
 // gitHooksConfigFileIssueRows converts unusable config files to config_file_issues entries.
-func gitHooksConfigFileIssueRows(errs []gitHooksConfigFileError) []map[string]any {
+func gitHooksConfigFileIssueRows(errs []gitHooksConfigFileIssue) []map[string]any {
 	rows := make([]map[string]any, 0, len(errs))
 	for _, e := range errs {
 		rows = append(rows, map[string]any{"path": e.path, "error": e.err})
@@ -1366,27 +1397,28 @@ func gitHooksConfigFileIssueRows(errs []gitHooksConfigFileError) []map[string]an
 	return rows
 }
 
-// appendGitHooksConfigFileError appends the file's error, if any, unless that path is already listed.
-func appendGitHooksConfigFileError(errs []gitHooksConfigFileError, path string, fr coreHooksPathFileResult) []gitHooksConfigFileError {
-	if fr.fileError == "" {
-		return errs
-	}
-	for _, e := range errs {
-		if e.path == path {
-			return errs
+// appendGitHooksConfigFileIssue appends one issue per text for path, unless the same path and text
+// are already listed.
+func appendGitHooksConfigFileIssue(issues []gitHooksConfigFileIssue, path string, texts []string) []gitHooksConfigFileIssue {
+	for _, text := range texts {
+		issue := gitHooksConfigFileIssue{path: path, err: text}
+		if !slices.Contains(issues, issue) {
+			issues = append(issues, issue)
 		}
 	}
-	return append(errs, gitHooksConfigFileError{path: path, err: fr.fileError})
+	return issues
 }
 
-// mergeGitHooksConfigFileErrors appends every entry of add that is not already listed by path.
-func mergeGitHooksConfigFileErrors(errs []gitHooksConfigFileError, add ...[]gitHooksConfigFileError) []gitHooksConfigFileError {
+// mergeGitHooksConfigFileIssues appends every entry of add that is not already listed.
+func mergeGitHooksConfigFileIssues(issues []gitHooksConfigFileIssue, add ...[]gitHooksConfigFileIssue) []gitHooksConfigFileIssue {
 	for _, list := range add {
-		for _, e := range list {
-			errs = appendGitHooksConfigFileError(errs, e.path, coreHooksPathFileResult{fileError: e.err})
+		for _, issue := range list {
+			if !slices.Contains(issues, issue) {
+				issues = append(issues, issue)
+			}
 		}
 	}
-	return errs
+	return issues
 }
 
 // parseLastCoreHooksPathFromFile streams the entire config file line by line (not a 1 MiB prefix),
@@ -1401,7 +1433,11 @@ func mergeGitHooksConfigFileErrors(errs []gitHooksConfigFileError, add ...[]gitH
 // the config path (after following symlinks, as Git does) is a FIFO, directory or other non-regular
 // file, which Kangal does not read.
 func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
-	symlinkTarget := gitHooksConfigSymlinkTarget(cfgPath)
+	symlinkTarget, linkIssue := gitHooksConfigSymlinkTarget(cfgPath)
+	var fileIssues []string
+	if linkIssue != "" {
+		fileIssues = append(fileIssues, linkIssue)
+	}
 	f, err := openGitHooksConfigFile(cfgPath)
 	if err != nil {
 		// A missing file, or a path with a non-directory parent, is "not defined here".
@@ -1409,15 +1445,22 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 			return coreHooksPathFileResult{}
 		}
 		log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: open config file failed")
+		text := err.Error()
+		if symlinkTarget != "" {
+			// The file is not the origin, so config_symlink_target does not apply: keep the link
+			// text in the issue.
+			text += fmt.Sprintf(" (symlink target %q)", symlinkTarget)
+		}
+		fileIssues = append(fileIssues, text)
 		if errors.Is(err, errGitHooksConfigNotRegular) {
 			// A non-regular target is not read: the value Git would read stays unknown.
-			return coreHooksPathFileResult{configError: true, fileError: err.Error(), symlinkTarget: symlinkTarget}
+			return coreHooksPathFileResult{configError: true, fileIssues: fileIssues, symlinkTarget: symlinkTarget}
 		}
 		// The file exists but is unreadable: a hooksPath in it may be hidden.
-		return coreHooksPathFileResult{truncated: true, fileError: err.Error(), symlinkTarget: symlinkTarget}
+		return coreHooksPathFileResult{truncated: true, fileIssues: fileIssues, symlinkTarget: symlinkTarget}
 	}
 	defer func() { _ = f.Close() }()
-	var fileError string
+	lineLimitIssue := fmt.Sprintf("git_hooks: config file %q has a line over the %d-byte line limit; the scan stopped there", cfgPath, maxConfigLineBytes)
 
 	r := bufio.NewReaderSize(f, 64<<10)
 	var st coreHooksPathParseState
@@ -1436,9 +1479,10 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 			// A line longer than maxConfigLineBytes is malformed; keep the distinct Warn message.
 			if errors.Is(readErr, bufio.ErrTooLong) {
 				log.Debug().Str("path", cfgPath).Int("max_line_bytes", maxConfigLineBytes).Msg("git_hooks: config line exceeded length backstop; truncated")
+				fileIssues = append(fileIssues, lineLimitIssue)
 			} else {
 				log.Debug().Str("path", cfgPath).Err(readErr).Msg("git_hooks: read config file failed")
-				fileError = fmt.Errorf("git_hooks: read config file %q: %w", cfgPath, readErr).Error()
+				fileIssues = append(fileIssues, fmt.Errorf("git_hooks: read config file %q: %w", cfgPath, readErr).Error())
 			}
 			truncated = true
 			break
@@ -1448,6 +1492,7 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		consumed += int64(physicalBytes)
 		if consumed > int64(maxConfigScanBytes) {
 			log.Debug().Str("path", cfgPath).Int("max_bytes", maxConfigScanBytes).Msg("git_hooks: config scan exceeded byte backstop; truncated")
+			fileIssues = append(fileIssues, fmt.Sprintf("git_hooks: config file %q exceeds the %d-byte scan limit; the scan stopped there", cfgPath, maxConfigScanBytes))
 			truncated = true
 			break
 		}
@@ -1455,6 +1500,7 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		part, continued := splitConfigContinuation(lineBytes, hasNewline, inContinuation)
 		if len(logical)+len(part) > maxConfigLineBytes {
 			log.Debug().Str("path", cfgPath).Int("max_line_bytes", maxConfigLineBytes).Msg("git_hooks: logical config line exceeded length backstop; truncated")
+			fileIssues = append(fileIssues, lineLimitIssue)
 			truncated = true
 			break
 		}
@@ -1479,24 +1525,29 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		defined:       st.defined,
 		truncated:     truncated,
 		configError:   st.configError,
-		fileError:     fileError,
+		fileIssues:    fileIssues,
 		symlinkTarget: symlinkTarget,
 	}
 }
 
 // gitHooksConfigSymlinkTarget returns the os.Readlink text when cfgPath is a symlink, else "". The
-// text is recorded as evidence only; the open that follows the link is what Kangal reads.
-func gitHooksConfigSymlinkTarget(cfgPath string) string {
+// text is recorded as evidence only; the open that follows the link is what Kangal reads. A failed
+// readlink returns an empty target and the Go error text as the issue.
+func gitHooksConfigSymlinkTarget(cfgPath string) (target, issue string) {
 	fi, err := os.Lstat(cfgPath)
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return ""
+		return "", ""
 	}
-	target, err := os.Readlink(cfgPath)
+	readlink := os.Readlink
+	if testGitHooksReadlink != nil {
+		readlink = testGitHooksReadlink
+	}
+	target, err = readlink(cfgPath)
 	if err != nil {
 		log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: cannot read config symlink target")
-		return ""
+		return "", fmt.Errorf("git_hooks: read config symlink %q: %w", cfgPath, err).Error()
 	}
-	return target
+	return target, ""
 }
 
 // errGitHooksConfigNotRegular marks a config path whose target is a FIFO, directory or other non-regular
@@ -1793,11 +1844,11 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 	var truncated bool
 	var configError bool
 	var originLink string
-	var fileErrs []gitHooksConfigFileError
+	var fileIssues []gitHooksConfigFileIssue
 	if filepath.Clean(cfgGit) == filepath.Clean(cfgBase) {
 		g := parseLastCoreHooksPathFromFile(cfgGit)
 		raw, defined, truncated, configError = g.raw, g.defined, g.truncated, g.configError
-		fileErrs = appendGitHooksConfigFileError(fileErrs, cfgGit, g)
+		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgGit, g.fileIssues)
 		if defined {
 			origin, originLink = cfgGit, g.symlinkTarget
 		}
@@ -1806,8 +1857,8 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 		git := parseLastCoreHooksPathFromFile(cfgGit)
 		truncated = base.truncated || git.truncated
 		configError = base.configError || git.configError
-		fileErrs = appendGitHooksConfigFileError(fileErrs, cfgBase, base)
-		fileErrs = appendGitHooksConfigFileError(fileErrs, cfgGit, git)
+		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgBase, base.fileIssues)
+		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgGit, git.fileIssues)
 		switch {
 		case git.defined:
 			raw, defined, origin, originLink = git.raw, true, cfgGit, git.symlinkTarget
@@ -1821,7 +1872,7 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 		// Preserve the truncation signal even when no hooksPath was seen in the read portion:
 		// a hooksPath defined past the cut would be invisible, so the caller must not treat
 		// !defined as a definitive "hooksPath unset".
-		return hooksPathConfig{configTruncated: truncated, configError: configError, configErrors: fileErrs}
+		return hooksPathConfig{configTruncated: truncated, configError: configError, configFileIssues: fileIssues}
 	}
 	out.raw = raw
 	out.defined = true
@@ -1829,13 +1880,13 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 	out.originSymlinkTarget = originLink
 	out.configTruncated = truncated
 	out.configError = configError
-	out.configErrors = fileErrs
+	out.configFileIssues = fileIssues
 	cooked := out.raw
 	if cooked == "" {
 		// An empty hooksPath value (e.g. "hooksPath = ") is treated as unset:
 		// Git falls back to the default hooks dir. Return zero to preserve this semantic
 		// (but keep the truncation signal, as with the !defined path above).
-		return hooksPathConfig{configTruncated: truncated, configError: configError, configErrors: fileErrs}
+		return hooksPathConfig{configTruncated: truncated, configError: configError, configFileIssues: fileIssues}
 	}
 	if isDevNullHooksPath(cooked) {
 		out.disabled = true
@@ -1870,8 +1921,8 @@ type scopeConfigResult struct {
 	origin      string // config file that supplied the winning (last-defined-wins) value
 	// originSymlinkTarget is the os.Readlink text when origin is a symlink.
 	originSymlinkTarget string
-	// fileErrors lists the scope's files that exist but could not be opened or read.
-	fileErrors []gitHooksConfigFileError
+	// configFileIssues lists the scope's files that exist but could not be opened or read.
+	configFileIssues []gitHooksConfigFileIssue
 }
 
 // runConfigCache holds run-level state shared across every repository in one Stream: the
@@ -1964,6 +2015,11 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 	for i, install := range installs {
 		res := parseScopeConfigFilesWith(install.files, parseOnce)
 		res.consulted = true
+		if len(install.issues) > 0 {
+			// The installation state is unknown: report it like a broken system file.
+			res.configError = true
+			res.configFileIssues = mergeGitHooksConfigFileIssues(install.issues, res.configFileIssues)
+		}
 		rc.systemInstalls = append(rc.systemInstalls, gitHooksSystemInstallResult{install: install.install, present: install.present, result: res})
 		if i == defaultIndex {
 			rc.system = res
@@ -2081,7 +2137,7 @@ func parseScopeConfigFilesWith(files []string, parse func(string) coreHooksPathF
 		if fr.configError {
 			res.configError = true
 		}
-		res.fileErrors = appendGitHooksConfigFileError(res.fileErrors, f, fr)
+		res.configFileIssues = appendGitHooksConfigFileIssue(res.configFileIssues, f, fr.fileIssues)
 		if fr.defined {
 			// Capture the winning origin during this single pass: re-parsing later to recover it
 			// would be a TOCTOU hazard (the file could change between parses, misattributing origin).
@@ -2126,11 +2182,11 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	candidates := gitHooksSystemCandidates(rc.systemInstalls, workTree)
 	// config_file_issues lists every consulted file that could not be opened or read, in every scope
 	// and every Git installation, whatever scope wins.
-	var configErrors []gitHooksConfigFileError
+	var configFileIssues []gitHooksConfigFileIssue
 	for _, install := range rc.systemInstalls {
-		configErrors = mergeGitHooksConfigFileErrors(configErrors, install.result.fileErrors)
+		configFileIssues = mergeGitHooksConfigFileIssues(configFileIssues, install.result.configFileIssues)
 	}
-	configErrors = mergeGitHooksConfigFileErrors(configErrors, global.fileErrors, repoLocal.configErrors)
+	configFileIssues = mergeGitHooksConfigFileIssues(configFileIssues, global.configFileIssues, repoLocal.configFileIssues)
 
 	switch {
 	case repoLocal.defined:
@@ -2140,7 +2196,7 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 		out.scope = coreHooksPathScopeRepoLocal
 		out.scopesSearched = scopesSearched
 		out.systemCandidates = candidates
-		out.configErrors = configErrors
+		out.configFileIssues = configFileIssues
 		// Conservative truncation/error: only the winning scope's own file is higher-or-equal here
 		// (repo-local is the top scope), so repoLocal's own flags already capture the right answer.
 		return out
@@ -2165,7 +2221,7 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	}
 	out.scopesSearched = scopesSearched
 	out.systemCandidates = candidates
-	out.configErrors = configErrors
+	out.configFileIssues = configFileIssues
 	if out.systemCandidatesApply() {
 		// Each Git installation uses its own system value. When they disagree, the default
 		// installation's result does not describe every git binary on the host.
@@ -2181,14 +2237,14 @@ func gitHooksSystemCandidates(installs []gitHooksSystemInstallResult, workTree s
 	var out []gitHooksSystemCandidate
 	for _, install := range installs {
 		res := install.result
-		if !res.defined && !res.truncated && !res.configError && len(res.fileErrors) == 0 {
+		if !res.defined && !res.truncated && !res.configError && len(res.configFileIssues) == 0 {
 			continue
 		}
 		c := gitHooksSystemCandidate{
-			install:      install.install,
-			truncated:    res.truncated,
-			configError:  res.configError,
-			configErrors: res.fileErrors,
+			install:          install.install,
+			truncated:        res.truncated,
+			configError:      res.configError,
+			configFileIssues: res.configFileIssues,
 		}
 		if res.defined {
 			cooked := resolveScopeHooksPath(res.raw, workTree, res.origin, coreHooksPathScopeSystem)
@@ -3033,8 +3089,8 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 	if hpc.configError {
 		repoData["core_hooks_path_config_error"] = true
 	}
-	if len(hpc.configErrors) > 0 {
-		repoData["config_file_issues"] = gitHooksConfigFileIssueRows(hpc.configErrors)
+	if len(hpc.configFileIssues) > 0 {
+		repoData["config_file_issues"] = gitHooksConfigFileIssueRows(hpc.configFileIssues)
 	}
 	if len(hpc.systemCandidates) > 0 {
 		candidates := make([]map[string]any, 0, len(hpc.systemCandidates))
@@ -3056,8 +3112,8 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 			if c.configError {
 				entry["config_error"] = true
 			}
-			if len(c.configErrors) > 0 {
-				entry["config_file_issues"] = gitHooksConfigFileIssueRows(c.configErrors)
+			if len(c.configFileIssues) > 0 {
+				entry["config_file_issues"] = gitHooksConfigFileIssueRows(c.configFileIssues)
 			}
 			candidates = append(candidates, entry)
 		}

@@ -276,6 +276,7 @@ The collector reports this file with scope `system`, because Git reads it before
 The collector lists an Apple installation only when its developer directory exists, or when it is the default installation.
 The collector always evaluates the two Homebrew installations.
 A Homebrew installation is present when its `git` binary or its `gitconfig` path exists.
+A failed check other than "not exist" also counts as present, with an entry in `config_file_issues`.
 The binaries are `/opt/homebrew/bin/git` for `homebrew_arm64` and `/usr/local/bin/git` for `homebrew_x86_64`.
 The collector checks the binary with `lstat` only. It never runs the binary.
 
@@ -326,15 +327,19 @@ The field is not present when no installation sets `core.hooksPath` and no syste
 
 **Source:** Filesystem — config open and read errors
 
-The field is an array with one object for each consulted config file that exists but cannot be used.
+The field is an array with one object for each issue with a consulted config file.
 The collector includes files from every scope and every Git installation, whatever scope wins.
-A file cannot be used when it is a FIFO, a directory or another non-regular target, or when an open or read fails.
+An issue is a FIFO, a directory or another non-regular target, a failed open or read, or a failed `readlink`.
+A scan that stops at the byte limit or the line limit is also an issue.
+A failed check of a Git installation path, other than "not exist", is also an issue.
+The collector then counts that installation as present, with a config error.
+For an unusable symlinked file, the error text includes the symlink target.
 Each object has these keys:
 
 - `path`: the config path that the collector opened.
 - `error`: the Go error text.
 
-A missing file is not an error. A file that is too large is reported by `core_hooks_path_config_truncated` only.
+A missing file is not an issue.
 The field is not present when every consulted file can be used.
 
 ### `data.core_hooks_path_config_symlink_target`
