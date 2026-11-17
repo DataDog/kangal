@@ -1501,3 +1501,38 @@ func TestCronStreamAccountLookupFailure(t *testing.T) {
 		})
 	}
 }
+
+// A system crontab file that links to a user tab keeps its own file record.
+// Linked paths of one source type still give one record.
+func TestCronStreamLinkedFileKeepsEachSource(t *testing.T) {
+	dir := t.TempDir()
+	tab := filepath.Join(dir, "user_tabs", "alice")
+	writeFile(t, tab, "0 7 * * * /opt/a.sh\n")
+	if err := os.MkdirAll(filepath.Join(dir, "etc/cron.d"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(tab, filepath.Join(dir, "etc/cron.d/alice")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	tabsLink := filepath.Join(dir, "tabs-link")
+	if err := os.Symlink(filepath.Join(dir, "user_tabs"), tabsLink); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	targets := cronFixtureTargets(dir)
+	targets.UserTabDirs = append(targets.UserTabDirs, tabsLink)
+	setCronTargets(t, targets)
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	got := map[string]int{}
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindFile {
+			got[r.Data["source_type"].(string)]++
+		}
+	}
+	if got[string(cronSourceUserTab)] != 1 || got[string(cronSourceSystemCrontab)] != 1 {
+		t.Errorf("file records by source_type = %v, want one user_tab and one system_crontab", got)
+	}
+}

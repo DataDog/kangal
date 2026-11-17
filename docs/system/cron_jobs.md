@@ -101,7 +101,7 @@ Source file or user path. Command-only jobs do not include file paths or metadat
 
 **Source:** Cron source file or parsed command output
 
-Path used for file deduplication. Command-only jobs do not include this field.
+Path used for file deduplication. Kangal keeps one file record for each canonical path and source type. A system crontab file that links to a user tab gives two file records. Command-only jobs do not include this field.
 
 ### `data.username`
 

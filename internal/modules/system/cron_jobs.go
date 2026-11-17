@@ -780,10 +780,13 @@ type fileEntry struct {
 // running as root) and emits records, merging matched entries and emitting
 // command-only records when no matching file entry exists.
 func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisabled bool, stats *cronStats, fn func(types.Record) error) (int, error) {
-	bundles := map[string]*fileBundle{} // keyed by canonical path
+	// Bundles are keyed by canonical path and source type. Linked paths of one
+	// source give one record, and a file linked from two sources keeps a
+	// record for each source.
+	bundles := map[string]*fileBundle{}
 
 	addFile := func(path string, source cronSourceType, username string, isSystemCrontab bool) error {
-		canon := canonicalPath(path)
+		canon := canonicalPath(path) + "\x00" + string(source)
 		if _, ok := bundles[canon]; ok {
 			return nil
 		}
