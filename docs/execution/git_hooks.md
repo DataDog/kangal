@@ -292,7 +292,7 @@ The collector then reads `<target>/usr/share/git-core/gitconfig`, then `/etc/git
 If this target is not `/Applications/Xcode.app/Contents/Developer`, the collector adds it as one more `apple_xcode` entry.
 When the value comes from the `usr/share/git-core/gitconfig` file, `config_origin` tells the two `apple_xcode` entries apart.
 When the value comes from `/etc/gitconfig`, the two entries are identical, because both read the same file.
-Then the array order tells them apart: the selected Xcode entry comes after the `apple_clt` entry.
+Then the array order tells them apart: the selected Xcode entry is the last Apple entry.
 The `default_git_install` field of the `collection_status` record names the default installation.
 The values of all installations are in `core_hooks_path_system_candidates`.
 When no repo-local or global value wins, a truncated or invalid system file of a different installation also sets the repository flags.

@@ -108,7 +108,7 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	appleHooks := filepath.Join(root, "apple_hooks")
 	makeGitHooksTestHookDir(t, appleHooks, "#!/bin/sh\necho apple\n")
 	writeGitHooksTestFile(t, p.etcGitconfig, "[core]\n\thooksPath = "+appleHooks+"\n")
-	writeGitHooksTestFile(t, p.homebrewX86_64Gitconfig, "# "+strings.Repeat("x", maxConfigLineBytes+16)+"\n")
+	writeGitHooksTestFile(t, p.homebrewX8664Gitconfig, "# "+strings.Repeat("x", maxConfigLineBytes+16)+"\n")
 	useGitHooksSystemPaths(t, p)
 
 	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
@@ -118,7 +118,7 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	if got, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_truncated = %v, want true", rec.Data["core_hooks_path_config_truncated"])
 	}
-	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewX86_64)
+	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewX8664)
 	if c == nil {
 		t.Fatalf("no homebrew_x86_64 candidate; candidates=%v", rec.Data["core_hooks_path_system_candidates"])
 	}
@@ -260,10 +260,10 @@ func TestStream_gitHooksBrokenHomebrewFileDiffers(t *testing.T) {
 	scan := setupSingleRepoFixture(t)
 	useSearchRoots(t, scan)
 	p := isolatedGitHooksSystemPaths(t)
-	if err := os.MkdirAll(filepath.Dir(p.homebrewX86_64Gitconfig), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(p.homebrewX8664Gitconfig), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(p.homebrewX86_64Gitconfig, 0o600); err != nil {
+	if err := syscall.Mkfifo(p.homebrewX8664Gitconfig, 0o600); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 	useGitHooksSystemPaths(t, p)

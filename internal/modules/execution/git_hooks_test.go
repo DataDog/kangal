@@ -3371,14 +3371,14 @@ func isolatedGitHooksSystemPaths(t *testing.T) gitHooksSystemPaths {
 	t.Helper()
 	root := t.TempDir()
 	return gitHooksSystemPaths{
-		xcodeSelectLink:         filepath.Join(root, "var", "db", "xcode_select_link"),
-		xcodeDeveloperDir:       filepath.Join(root, "Applications", "Xcode.app", "Contents", "Developer"),
-		cltDeveloperDir:         filepath.Join(root, "Library", "Developer", "CommandLineTools"),
-		etcGitconfig:            filepath.Join(root, "etc", "gitconfig"),
-		homebrewArm64Gitconfig:  filepath.Join(root, "opt", "homebrew", "etc", "gitconfig"),
-		homebrewX86_64Gitconfig: filepath.Join(root, "usr", "local", "etc", "gitconfig"),
-		homebrewArm64Git:        filepath.Join(root, "opt", "homebrew", "bin", "git"),
-		homebrewX86_64Git:       filepath.Join(root, "usr", "local", "bin", "git"),
+		xcodeSelectLink:        filepath.Join(root, "var", "db", "xcode_select_link"),
+		xcodeDeveloperDir:      filepath.Join(root, "Applications", "Xcode.app", "Contents", "Developer"),
+		cltDeveloperDir:        filepath.Join(root, "Library", "Developer", "CommandLineTools"),
+		etcGitconfig:           filepath.Join(root, "etc", "gitconfig"),
+		homebrewArm64Gitconfig: filepath.Join(root, "opt", "homebrew", "etc", "gitconfig"),
+		homebrewX8664Gitconfig: filepath.Join(root, "usr", "local", "etc", "gitconfig"),
+		homebrewArm64Git:       filepath.Join(root, "opt", "homebrew", "bin", "git"),
+		homebrewX8664Git:       filepath.Join(root, "usr", "local", "bin", "git"),
 	}
 }
 
@@ -3405,14 +3405,14 @@ var gitHooksEnvironmentNames = []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTE
 // TestGitHooksDefaultSystemPathsAreFixed pins the production system paths to literal values.
 func TestGitHooksDefaultSystemPathsAreFixed(t *testing.T) {
 	want := gitHooksSystemPaths{
-		xcodeSelectLink:         "/var/db/xcode_select_link",
-		xcodeDeveloperDir:       "/Applications/Xcode.app/Contents/Developer",
-		cltDeveloperDir:         "/Library/Developer/CommandLineTools",
-		etcGitconfig:            "/etc/gitconfig",
-		homebrewArm64Gitconfig:  "/opt/homebrew/etc/gitconfig",
-		homebrewX86_64Gitconfig: "/usr/local/etc/gitconfig",
-		homebrewArm64Git:        "/opt/homebrew/bin/git",
-		homebrewX86_64Git:       "/usr/local/bin/git",
+		xcodeSelectLink:        "/var/db/xcode_select_link",
+		xcodeDeveloperDir:      "/Applications/Xcode.app/Contents/Developer",
+		cltDeveloperDir:        "/Library/Developer/CommandLineTools",
+		etcGitconfig:           "/etc/gitconfig",
+		homebrewArm64Gitconfig: "/opt/homebrew/etc/gitconfig",
+		homebrewX8664Gitconfig: "/usr/local/etc/gitconfig",
+		homebrewArm64Git:       "/opt/homebrew/bin/git",
+		homebrewX8664Git:       "/usr/local/bin/git",
 	}
 	if gitHooksDefaultSystemPaths != want {
 		t.Fatalf("gitHooksDefaultSystemPaths = %+v, want %+v", gitHooksDefaultSystemPaths, want)
@@ -3434,10 +3434,10 @@ func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
 		}
 	}
 	wantFiles := map[string][]string{
-		gitHooksInstallAppleXcode:     {filepath.Join(p.xcodeDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
-		gitHooksInstallAppleCLT:       {filepath.Join(p.cltDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
-		gitHooksInstallHomebrewArm64:  {p.homebrewArm64Gitconfig},
-		gitHooksInstallHomebrewX86_64: {p.homebrewX86_64Gitconfig},
+		gitHooksInstallAppleXcode:    {filepath.Join(p.xcodeDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallAppleCLT:      {filepath.Join(p.cltDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallHomebrewArm64: {p.homebrewArm64Gitconfig},
+		gitHooksInstallHomebrewX8664: {p.homebrewX8664Gitconfig},
 	}
 	check := func(t *testing.T, label string) {
 		t.Helper()
