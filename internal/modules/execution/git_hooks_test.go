@@ -103,6 +103,8 @@ func TestGitHooksPlan(t *testing.T) {
 }
 
 func TestGitHooksStreamRequiresSharedFilesystemHandle(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{
 		gitHooksModuleName: (gitHooksModule{}).Plan(),
 	})
@@ -130,6 +132,9 @@ func TestGitHooksStreamRequiresSharedFilesystemHandle(t *testing.T) {
 	}
 	if acquisitionError, _ := status.Data["acquisition_error"].(string); acquisitionError == "" {
 		t.Fatalf("acquisition_error is empty: %v", status.Data)
+	}
+	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
+		t.Fatalf("default_git_install = %v, want %q on the failure status record", got, gitHooksInstallAppleCLT)
 	}
 }
 
@@ -250,6 +255,8 @@ func TestGitHooksStreamPreservesRepositoryObservationAndSourceStatus(t *testing.
 }
 
 func TestGitHooksStreamPreservesResolveErrorObservationAndCounts(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	root := filepath.Join(t.TempDir(), "scan")
 	workTree := filepath.Join(root, "repo")
 	if err := os.MkdirAll(workTree, 0o755); err != nil {
@@ -502,6 +509,8 @@ func TestGitHooksStreamRejectsReplacedQueuedGitEntry(t *testing.T) {
 }
 
 func TestGitHooksStreamDoesNotParseCandidateWithoutStableIdentity(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	root := filepath.Join(t.TempDir(), "scan")
 	gitDir := filepath.Join(root, "repo", ".git")
 	if err := os.MkdirAll(filepath.Join(gitDir, "hooks"), 0o755); err != nil {

@@ -272,3 +272,74 @@ func TestStream_gitHooksBrokenHomebrewFileDiffers(t *testing.T) {
 		t.Fatalf("default hook reasons = %v, want %q", reasons, activeByGitUncertainSystemDiffers)
 	}
 }
+
+// TestStream_gitHooksHomebrewAbsentNoDiffers checks the negative presence case: no Homebrew binary and
+// no Homebrew gitconfig, so /etc/gitconfig alone sets core.hooksPath and no reason is added.
+func TestStream_gitHooksHomebrewAbsentNoDiffers(t *testing.T) {
+	scan := setupSingleRepoFixture(t)
+	useSearchRoots(t, scan)
+	p := isolatedGitHooksSystemPaths(t)
+	writeGitHooksTestFile(t, p.etcGitconfig, "[core]\n\thooksPath = "+filepath.Join(t.TempDir(), "missing_hooks")+"\n")
+	useGitHooksSystemPaths(t, p)
+
+	if reasons := gitHooksDefaultHookReasons(t, runGitHooksStreamRecords(t)); slices.Contains(reasons, activeByGitUncertainSystemDiffers) {
+		t.Fatalf("default hook reasons = %v, want no %q", reasons, activeByGitUncertainSystemDiffers)
+	}
+}
+
+// TestStream_gitHooksCrossInstallFlagsOffWhenHigherScopeWins puts a FIFO at the Homebrew gitconfig.
+// When a repo-local or global value wins, the repository flags do not include that system file, and
+// no install-difference reason is added. config_file_issues still lists the file.
+func TestStream_gitHooksCrossInstallFlagsOffWhenHigherScopeWins(t *testing.T) {
+	for _, scope := range []string{coreHooksPathScopeRepoLocal, coreHooksPathScopeGlobal} {
+		t.Run(scope, func(t *testing.T) {
+			root := t.TempDir()
+			scan := setupGitHooksHooklessRepo(t, root)
+			p := isolatedGitHooksSystemPaths(t)
+			if err := os.MkdirAll(filepath.Dir(p.homebrewArm64Gitconfig), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(p.homebrewArm64Gitconfig, 0o600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+			useGitHooksSystemPaths(t, p)
+			hooks := filepath.Join(root, "higher_hooks")
+			makeGitHooksTestHookDir(t, hooks, "#!/bin/sh\necho higher\n")
+			cfg := "[core]\n\thooksPath = " + hooks + "\n"
+			if scope == coreHooksPathScopeRepoLocal {
+				writeGitHooksTestFile(t, filepath.Join(scan, "r", ".git", "config"), cfg)
+			} else {
+				home := filepath.Join(root, "home")
+				writeGitHooksTestFile(t, filepath.Join(home, ".gitconfig"), cfg)
+			}
+			// useSearchRoots snapshots the .git identity, so it runs after the repo config is written.
+			useSearchRoots(t, scan)
+			if scope == coreHooksPathScopeGlobal {
+				// useSearchRoots isolated the global scope; point it at the fixture home again.
+				home := filepath.Join(root, "home")
+				testHomeDirForUID = func(uint64) (string, bool) { return home, true }
+				t.Cleanup(func() { testHomeDirForUID = nil })
+			}
+			useGitHooksSystemPaths(t, p)
+
+			records := runGitHooksStreamRecords(t)
+			rec := theRepoRecord(t, records)
+			if got := rec.Data["core_hooks_path_scope"]; got != scope {
+				t.Fatalf("core_hooks_path_scope = %v, want %q", got, scope)
+			}
+			for _, key := range []string{"core_hooks_path_config_error", "core_hooks_path_config_truncated"} {
+				if v, ok := rec.Data[key]; ok {
+					t.Fatalf("%s = %v, want absent when %s wins", key, v, scope)
+				}
+			}
+			if paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"]); !slices.Contains(paths, p.homebrewArm64Gitconfig) {
+				t.Fatalf("config_file_issues paths = %v, want %q", paths, p.homebrewArm64Gitconfig)
+			}
+			for _, r := range records {
+				if slices.Contains(toStringSlice(r.Data["active_by_git_uncertain_reasons"]), activeByGitUncertainSystemDiffers) {
+					t.Fatalf("record %v has %q when %s wins", r.Data, activeByGitUncertainSystemDiffers, scope)
+				}
+			}
+		})
+	}
+}

@@ -6,32 +6,22 @@
 package execution
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// parseGitHooksConfigWithTimeout runs parseLastCoreHooksPathFromFile in a goroutine and fails the test when
-// it does not return before the timeout, so a blocking open (for example of a FIFO) fails fast.
+// parseGitHooksConfigWithTimeout runs parseLastCoreHooksPathFromFile through runGitHooksWithTimeout,
+// so a blocking open fails fast and the cleanup unblocks it.
 func parseGitHooksConfigWithTimeout(t *testing.T, path string) coreHooksPathFileResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	done := make(chan coreHooksPathFileResult, 1)
-	go func() { done <- parseLastCoreHooksPathFromFile(path) }()
-	select {
-	case res := <-done:
-		return res
-	case <-ctx.Done():
-		t.Fatalf("parseLastCoreHooksPathFromFile(%q) did not return: %v", path, context.Cause(ctx))
-		return coreHooksPathFileResult{}
-	}
+	var res coreHooksPathFileResult
+	runGitHooksWithTimeout(t, "parseLastCoreHooksPathFromFile("+path+")", func() { res = parseLastCoreHooksPathFromFile(path) }, path)
+	return res
 }
 
 func TestGitHooksParseConfigFIFOIsConfigError(t *testing.T) {
@@ -108,32 +98,19 @@ func TestStream_gitHooksSystemConfigFIFOReportsConfigError(t *testing.T) {
 	}
 	useGitHooksSystemConfigFiles(t, fifo)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	type result struct {
-		records []types.Record
-		err     error
-	}
-	done := make(chan result, 1)
+	var records []types.Record
+	var streamErr error
 	run := newGitHooksTestRun(t)
-	go func() {
-		var records []types.Record
-		err := (gitHooksModule{}).Stream(ctx, run, func(r types.Record) error {
+	runGitHooksWithTimeout(t, "Stream with a FIFO system config", func() {
+		streamErr = (gitHooksModule{}).Stream(t.Context(), run, func(r types.Record) error {
 			records = append(records, r)
 			return nil
 		})
-		done <- result{records: records, err: err}
-	}()
-	var res result
-	select {
-	case res = <-done:
-	case <-ctx.Done():
-		t.Fatalf("Stream blocked on a FIFO system config: %v", context.Cause(ctx))
+	}, fifo)
+	if streamErr != nil {
+		t.Fatal(streamErr)
 	}
-	if res.err != nil {
-		t.Fatal(res.err)
-	}
-	rec := theRepoRecord(t, res.records)
+	rec := theRepoRecord(t, records)
 	if got, _ := rec.Data["core_hooks_path_config_error"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_error = %v, want true; data=%v", rec.Data["core_hooks_path_config_error"], rec.Data)
 	}

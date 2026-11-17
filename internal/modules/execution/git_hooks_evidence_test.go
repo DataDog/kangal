@@ -14,11 +14,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // runGitHooksWithTimeout runs fn in a goroutine and fails the test when fn does not return before
-// the timeout, so a blocking open (for example of a FIFO) fails fast.
-func runGitHooksWithTimeout(t *testing.T, what string, fn func()) {
+// the timeout, so a blocking open (for example of a FIFO) fails fast. On timeout, the cleanup opens
+// each FIFO for writing without blocking, so a goroutine blocked in open of that FIFO returns.
+func runGitHooksWithTimeout(t *testing.T, what string, fn func(), fifos ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -30,6 +33,17 @@ func runGitHooksWithTimeout(t *testing.T, what string, fn func()) {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		t.Cleanup(func() {
+			for _, fifo := range fifos {
+				if fd, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+					_ = unix.Close(fd)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		})
 		t.Fatalf("%s did not return: %v", what, context.Cause(ctx))
 	}
 }
@@ -40,7 +54,7 @@ func TestGitHooksResolveHooksBaseDirFIFOCommondir(t *testing.T) {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 	var hb hooksBaseResolution
-	runGitHooksWithTimeout(t, "resolveHooksBaseDir", func() { hb = resolveHooksBaseDir(gitDir) })
+	runGitHooksWithTimeout(t, "resolveHooksBaseDir", func() { hb = resolveHooksBaseDir(gitDir) }, filepath.Join(gitDir, "commondir"))
 	if hb.commondirErr == nil {
 		t.Fatalf("FIFO commondir: commondirErr = nil, want an error; hb=%+v", hb)
 	}
@@ -57,7 +71,7 @@ func TestGitHooksHookFileToMapFIFODoesNotBlock(t *testing.T) {
 	var err error
 	runGitHooksWithTimeout(t, "hookFileToMap", func() {
 		_, _, _, err = hookFileToMap(t.Context(), fifo, hookReadOpts{entryName: "pre-commit", entryPath: fifo}, newOwnerCache())
-	})
+	}, fifo)
 	if err == nil {
 		t.Fatal("hookFileToMap(FIFO) error = nil, want a not-regular error")
 	}
@@ -95,7 +109,7 @@ func TestGitHooksRepoLocalErrorKeepsCommonValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	var hpc hooksPathConfig
-	runGitHooksWithTimeout(t, "mergeCoreHooksPath", func() { hpc = mergeCoreHooksPath(gitDir, common, workTree) })
+	runGitHooksWithTimeout(t, "mergeCoreHooksPath", func() { hpc = mergeCoreHooksPath(gitDir, common, workTree) }, filepath.Join(gitDir, "config"))
 	if !hpc.defined || hpc.raw != hooks || hpc.origin != filepath.Join(common, "config") {
 		t.Fatalf("got %+v, want the $GIT_COMMON_DIR/config value %q", hpc, hooks)
 	}
@@ -128,7 +142,7 @@ func TestGitHooksGlobalErrorKeepsOtherGlobalFile(t *testing.T) {
 	var hpc hooksPathConfig
 	runGitHooksWithTimeout(t, "resolveEffectiveHooksPath", func() {
 		hpc = resolveEffectiveHooksPath(gitDir, gitDir, repo, 1, newRunConfigCache())
-	})
+	}, filepath.Join(home, ".gitconfig"))
 	if hpc.scope != coreHooksPathScopeGlobal || hpc.raw != xdgHooks {
 		t.Fatalf("got scope %q raw %q, want global %q; hpc=%+v", hpc.scope, hpc.raw, xdgHooks, hpc)
 	}

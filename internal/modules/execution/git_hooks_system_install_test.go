@@ -203,11 +203,13 @@ func TestStream_gitHooksDefaultFollowsAppleSelection(t *testing.T) {
 		name      string
 		makeXcode bool
 		linkCLT   bool
+		linkXcode bool
 		want      string
 	}{
 		{name: "clt_fallback", want: gitHooksInstallAppleCLT},
 		{name: "xcode_fallback", makeXcode: true, want: gitHooksInstallAppleXcode},
 		{name: "xcode_select_link", makeXcode: true, linkCLT: true, want: gitHooksInstallAppleCLT},
+		{name: "xcode_select_link_to_xcode", makeXcode: true, linkXcode: true, want: gitHooksInstallAppleXcode},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -225,11 +227,15 @@ func TestStream_gitHooksDefaultFollowsAppleSelection(t *testing.T) {
 				writeGitHooksTestFile(t, gitHooksShareConfigPath(p.xcodeDeveloperDir), "[core]\n\thooksPath = "+xcodeHooks+"\n")
 			}
 			writeGitHooksTestFile(t, gitHooksShareConfigPath(p.cltDeveloperDir), "[core]\n\thooksPath = "+cltHooks+"\n")
-			if tt.linkCLT {
+			if tt.linkCLT || tt.linkXcode {
 				if err := os.MkdirAll(filepath.Dir(p.xcodeSelectLink), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(p.cltDeveloperDir, p.xcodeSelectLink); err != nil {
+				target := p.cltDeveloperDir
+				if tt.linkXcode {
+					target = p.xcodeDeveloperDir
+				}
+				if err := os.Symlink(target, p.xcodeSelectLink); err != nil {
 					t.Fatal(err)
 				}
 			}
