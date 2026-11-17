@@ -992,6 +992,17 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 	}
 }
 
+// The analyst's GOPATH (passed by sudo -E) must not prune the npm walk (pitfall C1).
+func TestFilesystemNPMIgnoresGOPATH(t *testing.T) {
+	gopath := filepath.Join(string(filepath.Separator), "Users", "alice", "src", "monorepo")
+	t.Setenv("GOPATH", gopath)
+	root := filepath.Join(string(filepath.Separator), "Users", "alice")
+	path := filepath.Join(gopath, "pkg", "web", "node_modules")
+	if !filesystemNPMPathReachable(root, path, true) {
+		t.Errorf("GOPATH=%s: %s is pruned; the environment must not change the npm walk", gopath, path)
+	}
+}
+
 func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
 	tests := []struct {
@@ -1020,6 +1031,7 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
 		{name: "Go package cache pruned", path: filepath.Join(root, "go", "pkg"), entryType: fs.ModeDir},
+		{name: "project pkg directory retained", path: filepath.Join(root, "src", "monorepo", "pkg", "web", "node_modules"), entryType: fs.ModeDir, match: true, descend: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

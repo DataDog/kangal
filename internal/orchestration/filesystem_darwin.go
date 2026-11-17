@@ -30,12 +30,11 @@ const (
 )
 
 var (
-	errFilesystemNotPrepared    = errors.New("shared filesystem source is not prepared")
-	errFilesystemRunRepeated    = errors.New("shared filesystem source Run called more than once")
-	errFilesystemConsumeRepeat  = errors.New("shared filesystem handle Consume called more than once")
-	errFilesystemReleased       = errors.New("shared filesystem consumer was released")
-	errFilesystemLastRelease    = errors.New("all shared filesystem consumers were released")
-	filesystemNPMGOPackageRoots = configuredFilesystemNPMGOPackageRoots()
+	errFilesystemNotPrepared   = errors.New("shared filesystem source is not prepared")
+	errFilesystemRunRepeated   = errors.New("shared filesystem source Run called more than once")
+	errFilesystemConsumeRepeat = errors.New("shared filesystem handle Consume called more than once")
+	errFilesystemReleased      = errors.New("shared filesystem consumer was released")
+	errFilesystemLastRelease   = errors.New("all shared filesystem consumers were released")
 )
 
 // These fixed boundaries remove Darwin system, pseudo-filesystem, and cache
@@ -1127,16 +1126,14 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 	if !ok {
 		return false
 	}
-	directoryPath := path
 	if !pathIsDirectory && len(parts) > 0 {
 		parts = parts[:len(parts)-1]
-		directoryPath = filepath.Dir(path)
 	}
 	if filepath.Base(root) != "node_modules" {
+		// The home-relative Go package cache is a fixed, documented boundary. The GOPATH
+		// environment variable is not read: under sudo -E it is the analyst's value, and it
+		// must not change what Kangal collects (pitfall C1).
 		if len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
-			return false
-		}
-		if filesystemNPMPrunesConfiguredGoPackageTree(directoryPath) {
 			return false
 		}
 	}
@@ -1216,26 +1213,6 @@ func filesystemNPMPrunesLocalDirectory(name string) bool {
 	default:
 		return false
 	}
-}
-
-func configuredFilesystemNPMGOPackageRoots() []string {
-	var roots []string
-	for _, goPath := range filepath.SplitList(os.Getenv("GOPATH")) {
-		if goPath == "" {
-			continue
-		}
-		roots = append(roots, filepath.Join(filepath.Clean(goPath), "pkg"))
-	}
-	return dedupeFilesystemRoots(roots)
-}
-
-func filesystemNPMPrunesConfiguredGoPackageTree(path string) bool {
-	for _, packageRoot := range filesystemNPMGOPackageRoots {
-		if path == packageRoot || strings.HasPrefix(path, packageRoot+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *filesystemSource) filesystemPruneBoundary(
