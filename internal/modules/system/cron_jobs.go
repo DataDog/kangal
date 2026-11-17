@@ -95,11 +95,11 @@ func collectCron(ctx context.Context, targets cronTargets, crontabDisabled bool,
 // Collection status and source errors (OUT-4, OUT-7)
 // =============================================================================
 
-// Exit-path outcomes of one run (OUT-4).
+// Exit-path outcomes of one run (OUT-4). The run returns an error only after
+// cancellation or a sink failure, so "failed" cannot occur.
 const (
 	cronTerminationCompleted = "completed"
 	cronTerminationCancelled = "cancelled"
-	cronTerminationFailed    = "failed"
 )
 
 // cronStats holds the counters of one run for the collection_status record.
@@ -131,19 +131,22 @@ func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) err
 			return err
 		}
 		s.recordsEmitted++
-		switch {
-		case rec.Data["record_kind"] == cronKindError:
+		kind, _ := rec.Data["record_kind"].(string)
+		switch kind {
+		case cronKindError:
 			s.errorRecordsEmitted++
-			return nil
-		case rec.Data["record_kind"] == cronKindJob:
+		case cronKindJob:
 			s.jobsEmitted++
-			return nil
-		case rec.Data["record_kind"] == cronKindOutput:
+		case cronKindOutput:
 			s.outputsEmitted++
-			return nil
-		case rec.Data["record_kind"] == cronKindFile, rec.Data["source_type"] == string(cronSourceAccessControl):
-			s.filesEmitted++
 		}
+		// File records and access-control records (which have no
+		// record_kind) are file evidence; only they count read and scan errors.
+		isFile := kind == cronKindFile || (kind == "" && rec.Data["source_type"] == string(cronSourceAccessControl))
+		if !isFile {
+			return nil
+		}
+		s.filesEmitted++
 		if _, ok := rec.Data["read_error"]; ok {
 			s.readErrors++
 		}
@@ -194,7 +197,7 @@ func (s *cronStats) emitSourceError(fn func(types.Record) error, sourceType cron
 		Username:      username,
 		Collected:     s.collectedAt,
 		EventTime:     s.collectedAt,
-		EventTimeDesc: "collection time",
+		EventTimeDesc: "collection_time (collection error record)",
 		SourcePath:    path,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
@@ -212,13 +215,13 @@ func finishCron(ctx context.Context, runErr error, stats *cronStats, fn func(typ
 		}
 		return runErr
 	}
+	// Without a sink failure, the run returns only a context error.
 	termination := cronTerminationCompleted
-	switch {
-	case runErr != nil && ctx.Err() != nil:
+	if runErr != nil {
 		termination = cronTerminationCancelled
-		runErr = context.Cause(ctx)
-	case runErr != nil:
-		termination = cronTerminationFailed
+		if cause := context.Cause(ctx); cause != nil {
+			runErr = cause
+		}
 	}
 	statusErr := fn(stats.statusRecord(termination))
 	switch {
@@ -227,8 +230,6 @@ func finishCron(ctx context.Context, runErr error, stats *cronStats, fn func(typ
 	case ctx.Err() != nil:
 		// The sink rejects records once the context is done (OUT-4).
 		return context.Cause(ctx)
-	case runErr != nil:
-		return errors.Join(runErr, fmt.Errorf("cron_jobs: emitting status record: %w", statusErr))
 	default:
 		return fmt.Errorf("cron_jobs: emitting status record: %w", statusErr)
 	}
@@ -262,7 +263,7 @@ func (s *cronStats) statusRecord(termination string) types.Record {
 		Hostname:      cachedHostname(),
 		Collected:     s.collectedAt,
 		EventTime:     s.collectedAt,
-		EventTimeDesc: "collection status at collection time",
+		EventTimeDesc: "collection_time (status record)",
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
@@ -497,12 +498,12 @@ func parseCronJobLine(line *parsedCronLine, trimmed string, isSystemCrontab bool
 		}
 		remainder := strings.TrimSpace(strings.TrimPrefix(trimmed, special))
 		if isSystemCrontab {
-			user, after := splitUserToken(remainder)
-			if user == "" {
+			userToken, after := splitUserToken(remainder)
+			if userToken == "" {
 				line.ParseError = "missing user field in system crontab special line"
 				return
 			}
-			line.UserField = user
+			line.UserField = userToken
 			parseUserToken(line)
 			remainder = after
 		}
@@ -533,12 +534,12 @@ func parseCronJobLine(line *parsedCronLine, trimmed string, isSystemCrontab bool
 	scheduleEnd := indexAfterSchedule(trimmed)
 	remainder := strings.TrimSpace(trimmed[scheduleEnd:])
 	if isSystemCrontab {
-		user, after := splitUserToken(remainder)
-		if user == "" {
+		userToken, after := splitUserToken(remainder)
+		if userToken == "" {
 			line.ParseError = "missing user field in system crontab line"
 			return
 		}
-		line.UserField = user
+		line.UserField = userToken
 		parseUserToken(line)
 		remainder = after
 	}
@@ -579,7 +580,7 @@ func indexAfterSchedule(trimmed string) int {
 }
 
 // splitUserToken extracts the leading user[:group][/login_class] token from
-// remainder and returns the rest. Empty string for user means no token found.
+// remainder and returns the rest. Empty string for userToken means no token found.
 func splitUserToken(remainder string) (string, string) {
 	if remainder == "" {
 		return "", ""
@@ -588,9 +589,9 @@ func splitUserToken(remainder string) (string, string) {
 	if idx == -1 {
 		return remainder, ""
 	}
-	user := remainder[:idx]
+	userToken := remainder[:idx]
 	rest := strings.TrimLeft(remainder[idx:], " \t")
-	return user, rest
+	return userToken, rest
 }
 
 func parseUserToken(line *parsedCronLine) {
@@ -817,9 +818,9 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 			bundle.scanError = scanErr.Error()
 		}
 		for _, ln := range lines {
-			user := username
+			lineUser := username
 			if isSystemCrontab && ln.Type == cronLineJob && ln.UserField != "" {
-				user = ln.UserField
+				lineUser = ln.UserField
 			}
 			var daemonStatus *statusInfo
 			if source == cronSourceSystemCrontab {
@@ -829,7 +830,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				Line:         ln,
 				Source:       source,
 				SourcePath:   path,
-				Username:     user,
+				Username:     lineUser,
 				Meta:         meta,
 				DaemonStatus: daemonStatus,
 			})
@@ -944,32 +945,32 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				return 0, err
 			}
 		}
-		for _, user := range users {
+		for _, username := range users {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
 			stats.commandsAttempted++
-			out, invocation, runErr := runCrontabCommand(ctx, user)
+			out, invocation, runErr := runCrontabCommand(ctx, username)
 			if runErr != nil {
 				if ctx.Err() != nil {
 					return 0, ctx.Err()
 				}
-				log.Debug().Err(runErr).Str("user", user).Str("invocation", invocation).Msg("cron_jobs: crontab -l failed; recording error and skipping reconciliation for this user")
-				cmdErrorsByUser[user] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
+				log.Debug().Err(runErr).Str("user", username).Str("invocation", invocation).Msg("cron_jobs: crontab -l failed; recording error and skipping reconciliation for this user")
+				cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
 				if isCronNoCrontab(runErr) {
 					// The user has no crontab: an absent source, not a failure.
 					stats.commandsEmpty++
 					continue
 				}
 				stats.commandsFailed++
-				fields := map[string]any{"username": user, "crontab_command_invocation": invocation}
-				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, user, runErr, fields); err != nil {
+				fields := map[string]any{"username": username, "crontab_command_invocation": invocation}
+				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, username, runErr, fields); err != nil {
 					return 0, err
 				}
 				continue
 			}
 			stats.commandsSucceeded++
-			if err := fn(buildCrontabOutputRecord(stats.collectedAt, user, invocation, out)); err != nil {
+			if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, invocation, out)); err != nil {
 				return 0, err
 			}
 			cmdCtx, scanErr := parseCronCommandOutput(out, invocation)
@@ -979,13 +980,13 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				cmdCtx.ScanError = scanErr.Error()
 				stats.scanErrors++
 				fields := cronOutputFields(out)
-				fields["username"] = user
+				fields["username"] = username
 				fields["crontab_command_invocation"] = invocation
-				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, user, scanErr, fields); err != nil {
+				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, username, scanErr, fields); err != nil {
 					return 0, err
 				}
 			}
-			cmdContextsByUser[user] = cmdCtx
+			cmdContextsByUser[username] = cmdCtx
 		}
 	}
 
@@ -1061,14 +1062,14 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	}
 
 	// Emit command-only entries (no file match remaining).
-	for _, user := range sortedKeys(cmdContextsByUser) {
-		cmdCtx := cmdContextsByUser[user]
+	for _, username := range sortedKeys(cmdContextsByUser) {
+		cmdCtx := cmdContextsByUser[username]
 		if len(cmdCtx.Jobs) == 0 {
 			continue
 		}
 		for _, fp := range sortedKeys(cmdCtx.Jobs) {
 			cmdJob := cmdCtx.Jobs[fp]
-			rec := buildCommandOnlyRecord(user, cmdCtx, cmdJob, fp)
+			rec := buildCommandOnlyRecord(username, cmdCtx, cmdJob, fp)
 			if rec == nil {
 				continue
 			}
@@ -1537,7 +1538,7 @@ func detectCommentedJob(commentText string, isSystemCrontab bool) (parsedCronLin
 	return ln, true
 }
 
-func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
+func buildCommandOnlyRecord(username string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
 	now := time.Now().UTC()
 	data := jobLineData(cmdJob.Line)
 	data["source_type"] = string(cronSourceCommandOnly)
@@ -1545,7 +1546,7 @@ func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronC
 	data["autorun"] = true
 	data["line_number"] = cmdJob.Line.LineNumber
 	data["raw_line"] = cmdJob.Line.RawLine
-	data["username"] = user
+	data["username"] = username
 	data["match_fingerprint"] = matchFp
 	data["seen_in_file"] = false
 	data["seen_in_crontab_cmd"] = true
@@ -1569,7 +1570,7 @@ func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronC
 		Module:        cronModuleName,
 		Category:      cronCategory,
 		Hostname:      cachedHostname(),
-		Username:      user,
+		Username:      username,
 		Collected:     now,
 		EventTime:     now,
 		EventTimeDesc: "crontab -l invocation time (no on-disk file source)",
@@ -1632,8 +1633,8 @@ func isCronNoCrontab(err error) bool { return errors.Is(err, errCronNoCrontab) }
 // crontabRunner is overridden by tests to inject deterministic crontab output.
 var crontabRunner = defaultCrontabRunner
 
-func runCrontabCommand(ctx context.Context, user string) (string, string, error) {
-	return crontabRunner(ctx, user)
+func runCrontabCommand(ctx context.Context, username string) (string, string, error) {
+	return crontabRunner(ctx, username)
 }
 
 // newCrontabCommand builds the crontab command from its fixed system path, so
@@ -1646,12 +1647,12 @@ func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
 // replace it to check that the runner uses newCrontabCommand (ACQ-8 seam).
 var crontabCommand = newCrontabCommand
 
-func defaultCrontabRunner(ctx context.Context, user string) (string, string, error) {
+func defaultCrontabRunner(ctx context.Context, username string) (string, string, error) {
 	args := []string{"-l"}
 	invocation := "crontab -l"
-	if user != "" && os.Geteuid() == 0 {
-		args = []string{"-u", user, "-l"}
-		invocation = fmt.Sprintf("crontab -u %s -l", user)
+	if username != "" && os.Geteuid() == 0 {
+		args = []string{"-u", username, "-l"}
+		invocation = fmt.Sprintf("crontab -u %s -l", username)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, cronCrontabTimeout)

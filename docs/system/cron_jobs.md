@@ -67,13 +67,13 @@ The last record of each run, with counters and the run outcome. A sink failure p
 
 **Source:** Derived — source timestamp selection
 
-File-backed records use file creation time, then modification time. Command-only jobs use command invocation time. Error and status records use collection time. These times do not show when a scheduled command ran.
+File-backed records use file creation time, then modification time. Command-only jobs use command invocation time. `crontab_output`, error and status records use collection time. These times do not show when a scheduled command ran.
 
 ### `event_time_desc`
 
 **Source:** Derived — selected timestamp source
 
-Names the source used for `event_time`. Error records use `collection time`. The status record uses `collection status at collection time`.
+Names the source used for `event_time`. `crontab_output` records use `collection_time (crontab -l output has no source timestamp)`. Error records use `collection_time (collection error record)`. The status record uses `collection_time (status record)`.
 
 ### `data.record_kind`
 
@@ -395,7 +395,7 @@ User-job comparison key. System and commented jobs do not use the command compar
 
 **Source:** Cron source file or parsed command output
 
-Reason file and command evidence did not match, when available. When Kangal could not parse the `crontab -l` output to the end, the reason is `crontab -l output incomplete; no matching entry in the parsed part`. The job can be in the unparsed part.
+Reason file and command evidence did not match, when available. If the output parse stopped early, the reason is `crontab -l output incomplete; no matching entry in the parsed part`. The job can be in the unparsed part.
 
 ### `data.crontab_command_invocation`
 
@@ -511,7 +511,7 @@ Last daemon exit status, when available.
 
 Name of the failed source on a `collection_error` record. It is the path for a filesystem source. It is the command for a `crontab -l` run. It is `user.Current` for the account lookup. The same name is a key in `source_errors`.
 
-macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. Kangal resolves each failed path to its canonical path. It reports each canonical path once, under the first configured path.
+macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. Kangal resolves each failed path to its canonical path. It reports each canonical path once, under the first configured path. Kangal cannot resolve a link to a path that does not exist. Such a link counts once for each spelling.
 
 ### `data.error`
 
@@ -535,7 +535,7 @@ Name that Kangal used for `crontab -l` after the account lookup failed. Only `ac
 
 **Source:** Derived — run outcome (status record)
 
-`completed`, `cancelled` or `failed`. A source error does not stop the run, so its status is `completed` with `partial: true`.
+`completed` or `cancelled`. A source error does not stop the run, so its status is `completed` with `partial: true`.
 
 ### `data.partial`
 
@@ -571,7 +571,7 @@ Number of `collection_error` records.
 
 **Source:** Derived — counter (status record)
 
-Number of configured or listed paths that do not exist. An absent path is not an error. Kangal counts each canonical path once.
+Number of configured or listed paths that do not exist. An absent path is not an error. Kangal counts each canonical path once. A link to an absent path counts once for each spelling.
 
 ### `data.read_errors`
 
@@ -589,7 +589,7 @@ Number of file and access-control records with `scan_error`, plus each `crontab 
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs. Each run has one of three outcomes, which the next three counters give.
+Number of `crontab -l` runs. Each run has one of three outcomes, which the next three counters give. A run cancelled during a command has no outcome for that command. Then this count is larger than the sum of the three outcomes.
 
 ### `data.crontab_commands_succeeded`
 
@@ -719,7 +719,7 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
 }
 ```
 
-**Status excerpt:** A live run as a normal user, anonymized. The user tab directories were not readable, so the user's job is a command-only record.
+**Status excerpt:** A live run as a normal user on 2026-11-17, anonymised. The user tab directory was not readable, so the user's job is a command-only record. The three linked tab paths give one source error.
 
 ```json
 {
@@ -727,19 +727,19 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
   "category": "system",
   "hostname": "john-mac",
   "username": "",
-  "collected": "2026-11-17T15:05:25.905295Z",
-  "event_time": "2026-11-17T15:05:25.905295Z",
-  "event_time_desc": "collection status at collection time",
+  "collected": "2026-11-17T15:39:44.748897Z",
+  "event_time": "2026-11-17T15:39:44.748897Z",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "record_kind": "collection_status",
     "termination": "completed",
     "partial": true,
-    "records_emitted": 5,
+    "records_emitted": 4,
     "files_emitted": 1,
     "jobs_emitted": 1,
-    "error_records_emitted": 3,
+    "error_records_emitted": 1,
     "artifacts_skipped": 3,
     "read_errors": 0,
     "scan_errors": 0,
@@ -747,10 +747,9 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
     "crontab_commands_succeeded": 1,
     "crontab_commands_empty": 0,
     "crontab_commands_failed": 0,
+    "crontab_outputs_emitted": 1,
     "source_errors": {
-      "/private/var/at/tabs": "open /private/var/at/tabs: permission denied",
-      "/usr/lib/cron/tabs": "open /usr/lib/cron/tabs: permission denied",
-      "/var/at/tabs": "open /var/at/tabs: permission denied"
+      "/private/var/at/tabs": "open /private/var/at/tabs: permission denied"
     }
   }
 }

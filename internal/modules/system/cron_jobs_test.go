@@ -612,7 +612,7 @@ func TestStreamAccessControlFiles(t *testing.T) {
 
 // withCrontabRunner overrides the crontab runner for the duration of t and
 // restores the previous runner via t.Cleanup.
-func withCrontabRunner(t *testing.T, runner func(ctx context.Context, user string) (string, string, error)) {
+func withCrontabRunner(t *testing.T, runner func(ctx context.Context, username string) (string, string, error)) {
 	t.Helper()
 	prev := crontabRunner
 	crontabRunner = runner
@@ -640,12 +640,12 @@ func reconcileUser(t *testing.T) string {
 
 func TestReconciliationMatchedFlagsBothSeen(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
-	writeFile(t, filepath.Join(dir, "user_tabs", user),
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username),
 		"0 7 * * * /usr/local/bin/run.sh\n")
 
 	withCrontabRunner(t, func(ctx context.Context, requested string) (string, string, error) {
-		if requested != user {
+		if requested != username {
 			return "", "crontab -l", errors.New("unexpected user: " + requested)
 		}
 		return "# runtime note\nPATH=/tmp/.bin:/usr/bin:/bin\n0 7 * * * /usr/local/bin/run.sh\n", "crontab -l (test)", nil
@@ -680,14 +680,14 @@ func TestReconciliationMatchedFlagsBothSeen(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected a reconciled job record for user %q", user)
+		t.Fatalf("expected a reconciled job record for user %q", username)
 	}
 }
 
 func TestReconciliationFileOnlyAndCommandOnly(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
-	writeFile(t, filepath.Join(dir, "user_tabs", user),
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username),
 		"0 7 * * * /usr/local/bin/run.sh\n")
 
 	// Command output omits the file's job and adds a new one.
@@ -727,8 +727,8 @@ func TestReconciliationFileOnlyAndCommandOnly(t *testing.T) {
 	if commandOnly.SourcePath != "" {
 		t.Errorf("command-only SourcePath = %q, want empty", commandOnly.SourcePath)
 	}
-	if commandOnly.Username != user {
-		t.Errorf("command-only Username = %q, want %q", commandOnly.Username, user)
+	if commandOnly.Username != username {
+		t.Errorf("command-only Username = %q, want %q", commandOnly.Username, username)
 	}
 	raw, _ := commandOnly.Data["command_output_raw"].(string)
 	if !strings.Contains(raw, "runtime-only context") || !strings.Contains(raw, "SHELL=/bin/zsh") {
@@ -749,8 +749,8 @@ func TestReconciliationFileOnlyAndCommandOnly(t *testing.T) {
 
 func TestReconciliationCrontabCommandError(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
-	writeFile(t, filepath.Join(dir, "user_tabs", user),
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username),
 		"0 7 * * * /usr/local/bin/run.sh\n")
 
 	withCrontabRunner(t, func(ctx context.Context, requested string) (string, string, error) {
@@ -1015,12 +1015,12 @@ func checkCronCounters(t *testing.T, status types.Record, want map[string]any) {
 	}
 }
 
-func TestStreamEmitsCollectionStatus(t *testing.T) {
+func TestCronStreamEmitsCollectionStatus(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
-	writeFile(t, filepath.Join(dir, "user_tabs", user),
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username),
 		"0 7 * * * /usr/local/bin/run.sh\n# 0 8 * * * /usr/local/bin/old.sh\n")
-	writeFile(t, filepath.Join(dir, "etc/cron.allow"), user+"\n")
+	writeFile(t, filepath.Join(dir, "etc/cron.allow"), username+"\n")
 	setCronTargets(t, cronFixtureTargets(dir))
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 		return "0 7 * * * /usr/local/bin/run.sh\n*/5 * * * * /opt/runtime-only.sh\n", "crontab -l (test)", nil
@@ -1054,7 +1054,7 @@ func TestStreamEmitsCollectionStatus(t *testing.T) {
 	}
 }
 
-func TestStreamMissingSourcesAreNotErrors(t *testing.T) {
+func TestCronStreamMissingSourcesAreNotErrors(t *testing.T) {
 	dir := t.TempDir()
 	setCronTargets(t, cronFixtureTargets(dir))
 
@@ -1073,7 +1073,7 @@ func TestStreamMissingSourcesAreNotErrors(t *testing.T) {
 	})
 }
 
-func TestStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
+func TestCronStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a mode 000 directory")
 	}
@@ -1116,9 +1116,14 @@ func TestStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 	}
 }
 
-func TestStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
+func TestCronStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
+	username := reconcileUser(t)
+	if os.Geteuid() == 0 {
+		// Root runs crontab -u only for tab owners, so it needs a tab file.
+		// A normal user runs crontab -l without one.
+		writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+	}
 	setCronTargets(t, cronFixtureTargets(dir))
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 		return "", "crontab -l (test)", errors.New("exit status 1: crontab: tmp/crontab.x: Operation not permitted")
@@ -1135,7 +1140,7 @@ func TestStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
 	e := errs[0]
 	want := "exit status 1: crontab: tmp/crontab.x: Operation not permitted"
 	if e.Data["source"] != "crontab -l (test)" || e.Data["crontab_command_invocation"] != "crontab -l (test)" ||
-		e.Data["username"] != user || e.Data["error"] != want || e.Data["source_type"] != "crontab_command" || e.Username != user {
+		e.Data["username"] != username || e.Data["error"] != want || e.Data["source_type"] != "crontab_command" || e.Username != username {
 		t.Errorf("collection_error data = %v (Username %q)", e.Data, e.Username)
 	}
 	if _, ok := e.Data["path"]; ok {
@@ -1157,14 +1162,14 @@ func TestStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
 
 // A user without a crontab is an absent source: crontab -l exits 1 with
 // "crontab: no crontab for <user>". The seam runs a stand-in, never crontab.
-func TestStreamNoCrontabIsNotAnError(t *testing.T) {
+func TestCronStreamNoCrontabIsNotAnError(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
-	writeFile(t, filepath.Join(dir, "user_tabs", user), "0 7 * * * /opt/a.sh\n")
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
 	setCronTargets(t, cronFixtureTargets(dir))
 	prev := crontabCommand
 	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
-		return exec.CommandContext(ctx, "/bin/sh", "-c", `echo "crontab: no crontab for `+user+`" >&2; exit 1`)
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `echo "crontab: no crontab for `+username+`" >&2; exit 1`)
 	}
 	t.Cleanup(func() { crontabCommand = prev })
 
@@ -1189,12 +1194,12 @@ func TestStreamNoCrontabIsNotAnError(t *testing.T) {
 			jobErr, _ = r.Data["crontab_command_error"].(string)
 		}
 	}
-	if !strings.Contains(jobErr, "no crontab for "+user) {
+	if !strings.Contains(jobErr, "no crontab for "+username) {
 		t.Errorf("crontab_command_error = %q, want the no crontab text", jobErr)
 	}
 }
 
-func TestDefaultCrontabRunnerMarksNoCrontab(t *testing.T) {
+func TestCronRunnerMarksNoCrontab(t *testing.T) {
 	prev := crontabCommand
 	t.Cleanup(func() { crontabCommand = prev })
 	for _, tc := range []struct {
@@ -1220,65 +1225,128 @@ func TestDefaultCrontabRunnerMarksNoCrontab(t *testing.T) {
 	}
 }
 
-func TestStreamCancelledEmitsStatus(t *testing.T) {
+// A run cancelled during crontab -l attempts its status record, and the sink
+// rejects it as the production sink does once the context is done (OUT-4).
+func TestCronStreamCancelledMidCommand(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "user_tabs", "alice"), "0 7 * * * /opt/a.sh\n")
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
 	setCronTargets(t, cronFixtureTargets(dir))
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	recs, err := collectSystemTestModule(ctx, cronJobsModule{crontabDisabled: true}, nil)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Stream error = %v, want context.Canceled", err)
-	}
-	checkCronCounters(t, cronStatus(t, recs), map[string]any{
-		"termination": "cancelled",
-		"partial":     true,
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("analyst stopped the run")
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		cancel(cause)
+		return "", "crontab -l (test)", context.Canceled
 	})
+	var seen []types.Record
+	sink := func(rec types.Record) error {
+		seen = append(seen, rec)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	err := cronJobsModule{}.Stream(ctx, newTestCollectionRun(cronJobsModule{}), sink)
+	if !errors.Is(err, cause) {
+		t.Fatalf("Stream error = %v, want the cancellation cause", err)
+	}
+	status := cronStatus(t, seen)
+	if errs := cronErrors(seen); len(errs) != 0 {
+		t.Errorf("collection_error records = %v, want none for a cancelled command", errs)
+	}
+	checkCronCounters(t, status, map[string]any{
+		"termination":                "cancelled",
+		"partial":                    true,
+		"crontab_commands_attempted": 1,
+		"crontab_commands_succeeded": 0,
+		"crontab_commands_empty":     0,
+		"crontab_commands_failed":    0,
+	})
+	if status.EventTimeDesc != "collection_time (status record)" {
+		t.Errorf("status EventTimeDesc = %q, want %q", status.EventTimeDesc, "collection_time (status record)")
+	}
 }
 
-func TestStreamSinkFailureEmitsNoStatus(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "user_tabs", "alice"), "0 7 * * * /opt/a.sh\n")
-	setCronTargets(t, cronFixtureTargets(dir))
+// After the sink rejects a record, Kangal calls it no more and emits no
+// status record (OUT-4).
+func TestCronStreamSinkFailure(t *testing.T) {
 	sinkErr := errors.New("sink full")
-	calls := 0
-	err := cronJobsModule{crontabDisabled: true}.Stream(t.Context(), nil, func(types.Record) error {
-		calls++
-		return sinkErr
-	})
-	if !errors.Is(err, sinkErr) {
-		t.Fatalf("Stream error = %v, want the sink error", err)
-	}
-	if calls != 1 {
-		t.Errorf("sink calls = %d, want 1 (no status after a sink failure)", calls)
+	for _, tc := range []struct {
+		name       string
+		crontabErr bool
+		rejectKind string // the record kind the sink rejects; "" rejects the first record
+		wantKind   string // the kind of the rejected record
+		wantCalls  int    // 0: any number
+	}{
+		{name: "file record", wantKind: cronKindFile, wantCalls: 1},
+		{name: "collection_error", crontabErr: true, wantKind: cronKindError, wantCalls: 1},
+		{name: "status record", rejectKind: cronKindStatus, wantKind: cronKindStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			username := reconcileUser(t)
+			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+				return "", "crontab -l (test)", errors.New("exit status 1: crontab: Operation not permitted")
+			})
+			var calls []types.Record
+			var rejected *types.Record
+			sink := func(rec types.Record) error {
+				if rejected != nil {
+					t.Errorf("sink called again after it failed, with %v", rec.Data["record_kind"])
+				}
+				calls = append(calls, rec)
+				if tc.rejectKind == "" || rec.Data["record_kind"] == tc.rejectKind {
+					rejected = &rec
+					return sinkErr
+				}
+				return nil
+			}
+			mod := cronJobsModule{crontabDisabled: !tc.crontabErr}
+			err := mod.Stream(t.Context(), newTestCollectionRun(mod), sink)
+			if !errors.Is(err, sinkErr) {
+				t.Fatalf("Stream error = %v, want the sink error", err)
+			}
+			if rejected == nil || rejected.Data["record_kind"] != tc.wantKind {
+				t.Fatalf("rejected record = %v, want kind %s", rejected, tc.wantKind)
+			}
+			if tc.wantCalls != 0 && len(calls) != tc.wantCalls {
+				t.Errorf("sink calls = %d, want %d", len(calls), tc.wantCalls)
+			}
+			if tc.wantKind == cronKindError && rejected.EventTimeDesc != "collection_time (collection error record)" {
+				t.Errorf("error EventTimeDesc = %q", rejected.EventTimeDesc)
+			}
+		})
 	}
 }
 
 // Linked paths to one directory give one collection_error, under the first
 // configured path (macOS: /var/at/tabs and /usr/lib/cron/tabs link to
 // /private/var/at/tabs).
-func TestStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
+func TestCronStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a mode 000 directory")
 	}
 	dir := t.TempDir()
-	real := filepath.Join(dir, "private/var/at/tabs")
-	writeFile(t, filepath.Join(real, "alice"), "0 7 * * * /opt/a.sh\n")
+	tabsDir := filepath.Join(dir, "private/var/at/tabs")
+	writeFile(t, filepath.Join(tabsDir, "alice"), "0 7 * * * /opt/a.sh\n")
 	linkOne := filepath.Join(dir, "var-at-tabs")
 	linkTwo := filepath.Join(dir, "usr-lib-cron-tabs")
 	for _, link := range []string{linkOne, linkTwo} {
-		if err := os.Symlink(real, link); err != nil {
+		if err := os.Symlink(tabsDir, link); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
 	}
 	missing := filepath.Join(dir, "missing-jobs")
-	if err := os.Chmod(real, 0o000); err != nil {
+	if err := os.Chmod(tabsDir, 0o000); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(real, 0o755) })
+	t.Cleanup(func() { _ = os.Chmod(tabsDir, 0o755) })
 	setCronTargets(t, cronTargets{
-		UserTabDirs:  []string{linkOne, real, linkTwo},
+		UserTabDirs:  []string{linkOne, tabsDir, linkTwo},
 		CronJobsDirs: []string{missing, missing},
 	})
 
@@ -1309,7 +1377,7 @@ func TestStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	dir := t.TempDir()
 	username := reconcileUser(t)
-	// The tab file makes root run crontab -u for this user too.
+	// The tab file makes root run crontab -u for this username too.
 	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 9 * * * /opt/late.sh\n")
 	setCronTargets(t, cronFixtureTargets(dir))
 	out := "0 7 * * * /opt/a.sh\n" + strings.Repeat("x", maxCronLineBytes+1) + "\n0 9 * * * /opt/late.sh\n"
@@ -1502,7 +1570,7 @@ func TestCronStreamAccountLookupFailure(t *testing.T) {
 	}
 }
 
-// A system crontab file that links to a user tab keeps its own file record.
+// A system crontab file that links to a username tab keeps its own file record.
 // Linked paths of one source type still give one record.
 func TestCronStreamLinkedFileKeepsEachSource(t *testing.T) {
 	dir := t.TempDir()
