@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -862,14 +863,19 @@ func collectReconcileUsers(bundles map[string]*fileBundle) []string {
 	return out
 }
 
+// cronCurrentUser returns the running account. Tests replace it (ACQ-8 seam).
+var cronCurrentUser = user.Current
+
+// currentUsername returns the running account's name from the account
+// database: the same account that `crontab -l` reads without -u. It never
+// reads USER or LOGNAME, which the caller's shell controls (pitfall C1).
 func currentUsername() string {
-	if u := os.Getenv("USER"); u != "" {
-		return u
+	u, err := cronCurrentUser()
+	if err != nil {
+		log.Debug().Err(err).Msg("cron_jobs: cannot read the running account; crontab -l reconciliation skipped")
+		return ""
 	}
-	if u := os.Getenv("LOGNAME"); u != "" {
-		return u
-	}
-	return ""
+	return u.Username
 }
 
 type fileBundle struct {
@@ -1284,6 +1290,12 @@ func runCrontabCommand(ctx context.Context, user string) (string, string, error)
 	return crontabRunner(ctx, user)
 }
 
+// newCrontabCommand builds the crontab command from its fixed system path, so
+// it is found when PATH is empty or lacks /usr/bin (env -i, minimal wrappers).
+func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
+	return exec.CommandContext(ctx, "/usr/bin/crontab", args...)
+}
+
 func defaultCrontabRunner(ctx context.Context, user string) (string, string, error) {
 	args := []string{"-l"}
 	invocation := "crontab -l"
@@ -1295,7 +1307,7 @@ func defaultCrontabRunner(ctx context.Context, user string) (string, string, err
 	callCtx, cancel := context.WithTimeout(ctx, cronCommandTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(callCtx, "crontab", args...)
+	cmd := newCrontabCommand(callCtx, args)
 	stdout, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError

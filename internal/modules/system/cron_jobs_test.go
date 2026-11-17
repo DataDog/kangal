@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -885,4 +886,34 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// A non-root run must name the running account from the account database, not
+// from USER or LOGNAME, which the caller's shell controls (pitfall C1, W5).
+func TestCurrentUsernameIgnoresEnvironment(t *testing.T) {
+	u, err := user.Current()
+	if err != nil || u.Username == "" {
+		t.Skip("cannot read the current account")
+	}
+	for _, env := range []struct{ user, logname string }{
+		{user: "decoy", logname: ""},
+		{user: "", logname: "decoy"},
+		{user: "", logname: ""},
+	} {
+		t.Setenv("USER", env.user)
+		t.Setenv("LOGNAME", env.logname)
+		if got := currentUsername(); got != u.Username {
+			t.Errorf("USER=%q LOGNAME=%q: currentUsername() = %q, want %q", env.user, env.logname, got, u.Username)
+		}
+	}
+}
+
+// crontab must be found when PATH is empty or lacks /usr/bin (env -i, minimal
+// wrappers); otherwise the loaded jobs are not collected.
+func TestCrontabCommandWorksWithoutPATH(t *testing.T) {
+	t.Setenv("PATH", "")
+	cmd := newCrontabCommand(t.Context(), []string{"-l"})
+	if cmd.Err != nil || cmd.Path != "/usr/bin/crontab" {
+		t.Errorf("PATH empty: Path = %q, Err = %v; want /usr/bin/crontab and no error", cmd.Path, cmd.Err)
+	}
 }
