@@ -8,8 +8,10 @@ package system
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -18,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -1130,7 +1134,7 @@ func TestStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
 	}
 	e := errs[0]
 	want := "exit status 1: crontab: tmp/crontab.x: Operation not permitted"
-	if e.Data["source"] != "crontab -l (test)" || e.Data["invocation"] != "crontab -l (test)" ||
+	if e.Data["source"] != "crontab -l (test)" || e.Data["crontab_command_invocation"] != "crontab -l (test)" ||
 		e.Data["username"] != user || e.Data["error"] != want || e.Data["source_type"] != "crontab_command" || e.Username != user {
 		t.Errorf("collection_error data = %v (Username %q)", e.Data, e.Username)
 	}
@@ -1300,12 +1304,15 @@ func TestStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 }
 
 // A crontab -l output that the scanner cannot read to the end gives a
-// collection_error, and the status record counts it in scan_errors.
-func TestStreamCrontabOutputScanErrorEmitsCollectionError(t *testing.T) {
+// collection_error with the full output, and the status record counts it in
+// scan_errors. Records from the parsed part carry scan_error.
+func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	dir := t.TempDir()
-	user := reconcileUser(t)
+	username := reconcileUser(t)
+	// The tab file makes root run crontab -u for this user too.
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 9 * * * /opt/late.sh\n")
 	setCronTargets(t, cronFixtureTargets(dir))
-	out := "0 7 * * * /opt/a.sh\n" + strings.Repeat("x", maxCronLineBytes+1) + "\n"
+	out := "0 7 * * * /opt/a.sh\n" + strings.Repeat("x", maxCronLineBytes+1) + "\n0 9 * * * /opt/late.sh\n"
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 		return out, "crontab -l (test)", nil
 	})
@@ -1320,9 +1327,29 @@ func TestStreamCrontabOutputScanErrorEmitsCollectionError(t *testing.T) {
 	}
 	e := errs[0]
 	if e.Data["source_type"] != "crontab_command" || e.Data["source"] != "crontab -l (test)" ||
-		e.Data["invocation"] != "crontab -l (test)" || e.Data["username"] != user ||
+		e.Data["crontab_command_invocation"] != "crontab -l (test)" || e.Data["username"] != username ||
 		e.Data["error"] != bufio.ErrTooLong.Error() {
-		t.Errorf("collection_error data = %v", e.Data)
+		t.Errorf("collection_error data keys = %v", slices.Sorted(maps.Keys(e.Data)))
+	}
+	checkCronOutputFields(t, e.Data, out)
+
+	var commandOnly, fileJob *types.Record
+	for i, r := range recs {
+		if r.Data["record_kind"] != cronKindJob {
+			continue
+		}
+		switch r.Data["source_type"] {
+		case string(cronSourceCommandOnly):
+			commandOnly = &recs[i]
+		case string(cronSourceUserTab):
+			fileJob = &recs[i]
+		}
+	}
+	if commandOnly == nil || commandOnly.Data["scan_error"] != bufio.ErrTooLong.Error() || commandOnly.Data["evidence_partial"] != true {
+		t.Errorf("command-only record from the parsed part: %v, want scan_error and evidence_partial", commandOnly)
+	}
+	if fileJob == nil || fileJob.Data["source_mismatch_reason"] != "crontab -l output incomplete; no matching entry in the parsed part" {
+		t.Errorf("file job after the stop point: %v, want the incomplete-output reason", fileJob)
 	}
 	checkCronCounters(t, cronStatus(t, recs), map[string]any{
 		"partial":                    true,
@@ -1330,7 +1357,95 @@ func TestStreamCrontabOutputScanErrorEmitsCollectionError(t *testing.T) {
 		"crontab_commands_failed":    0,
 		"scan_errors":                1,
 		"error_records_emitted":      1,
+		"crontab_outputs_emitted":    1,
 	})
+}
+
+// checkCronOutputFields checks the OUT-6 form of the full crontab -l output.
+func checkCronOutputFields(t *testing.T, data map[string]any, out string) {
+	t.Helper()
+	if data["command_output_base64"] != base64.StdEncoding.EncodeToString([]byte(out)) {
+		t.Errorf("command_output_base64 does not hold the full output (%d bytes)", len(out))
+	}
+	if data["command_output_sha1"] != sha1Sum([]byte(out)) || data["command_output_original_length"] != len(out) {
+		t.Errorf("command_output_sha1/original_length = %v/%v, want %s/%d",
+			data["command_output_sha1"], data["command_output_original_length"], sha1Sum([]byte(out)), len(out))
+	}
+	raw, hasRaw := data["command_output_raw"]
+	if utf8.ValidString(out) != hasRaw || (hasRaw && raw != out) {
+		t.Errorf("command_output_raw present = %v, want %v and equal to the output", hasRaw, utf8.ValidString(out))
+	}
+}
+
+// Each crontab -l run that returns output gives one crontab_output record
+// with the full output.
+func TestCronStreamCrontabOutputRecord(t *testing.T) {
+	for _, tc := range []struct{ name, out string }{
+		{"text", "SHELL=/bin/zsh\n0 7 * * * /opt/a.sh\n"},
+		{"invalid UTF-8", "0 7 * * * /opt/\xff.sh\n"},
+		{"empty", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			username := reconcileUser(t)
+			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+				return tc.out, "crontab -l (test)", nil
+			})
+
+			recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			var outputs []types.Record
+			for _, r := range recs {
+				if r.Data["record_kind"] == "crontab_output" {
+					outputs = append(outputs, r)
+				}
+			}
+			if len(outputs) != 1 {
+				t.Fatalf("crontab_output records = %d, want 1", len(outputs))
+			}
+			o := outputs[0]
+			if o.Data["username"] != username || o.Username != username || o.Data["crontab_command_invocation"] != "crontab -l (test)" ||
+				o.Data["source_type"] != "crontab_command" || o.EventTimeDesc != "collection_time (crontab -l output has no source timestamp)" {
+				t.Errorf("crontab_output = %v (Username %q, EventTimeDesc %q)", o.Data, o.Username, o.EventTimeDesc)
+			}
+			checkCronOutputFields(t, o.Data, tc.out)
+			checkCronCounters(t, cronStatus(t, recs), map[string]any{"crontab_outputs_emitted": 1})
+		})
+	}
+}
+
+// The runner keeps the full stderr of a failed crontab -l.
+func TestCronRunnerKeepsFullStderr(t *testing.T) {
+	prev := crontabCommand
+	t.Cleanup(func() { crontabCommand = prev })
+	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `head -c 40000 /dev/zero | tr "\000" e >&2; echo END >&2; exit 2`)
+	}
+	_, _, err := defaultCrontabRunner(t.Context(), "")
+	if err == nil {
+		t.Fatal("defaultCrontabRunner: nil error, want a failure")
+	}
+	if want := strings.Repeat("e", 40000) + "END"; !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("error text has %d bytes, want the full 40003-byte stderr at its end", len(err.Error()))
+	}
+}
+
+// A crontab -l run that times out says so in its error.
+func TestCronRunnerTimeoutCause(t *testing.T) {
+	prevCmd, prevTimeout := crontabCommand, cronCrontabTimeout
+	t.Cleanup(func() { crontabCommand, cronCrontabTimeout = prevCmd, prevTimeout })
+	cronCrontabTimeout = 50 * time.Millisecond
+	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sleep", "5")
+	}
+	_, _, err := defaultCrontabRunner(t.Context(), "")
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(fmt.Sprint(err), "timed out after 50ms") {
+		t.Errorf("error = %v, want context.DeadlineExceeded and \"timed out after 50ms\"", err)
+	}
 }
 
 // A failed account lookup still runs crontab -l under the uid fallback name,

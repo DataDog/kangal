@@ -39,9 +39,13 @@ One active or commented job line, or an unmatched command-output job. A commente
 
 One `cron.allow` or `cron.deny` file, with `source_type: access_control`.
 
+### `crontab_output`
+
+The full output of one `crontab -l` run that returned output. Kangal emits one record for each successful run, also when the output is empty.
+
 ### `collection_error`
 
-One cron source that Kangal could not read: a directory, a configured path, a listed file or a `crontab -l` run. A `crontab -l` run fails when the command fails or when Kangal cannot parse all of its output. The record contains the source name and the error text.
+One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run. A `crontab -l` run fails when the command fails or when Kangal cannot parse all of its output. An output parse error record contains the full output. The record contains the source name and the error text.
 
 ### `collection_status`
 
@@ -75,7 +79,7 @@ Names the source used for `event_time`. Error records use `collection time`. The
 
 **Source:** Cron source file or parsed command output
 
-`file`, `job`, `collection_error` or `collection_status`. Access-control records do not include this key.
+`file`, `job`, `crontab_output`, `collection_error` or `collection_status`. Access-control records do not include this key.
 
 **collection_status conditions**
 
@@ -205,7 +209,13 @@ Read failure. Parsed output can be partial.
 
 **Source:** Cron source file or parsed command output
 
-Scanner failure. Parsed output can be partial.
+Scanner failure. Parsed output can be partial. A command-only job record has this field when Kangal could not parse its `crontab -l` output to the end. Such a record also has `evidence_partial: true`.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+`true` on a command-only job record from incomplete `crontab -l` output. Other records do not include this field.
 
 ### `data.active_job_count`
 
@@ -385,25 +395,43 @@ User-job comparison key. System and commented jobs do not use the command compar
 
 **Source:** Cron source file or parsed command output
 
-Reason file and command evidence did not match, when available.
+Reason file and command evidence did not match, when available. When Kangal could not parse the `crontab -l` output to the end, the reason is `crontab -l output incomplete; no matching entry in the parsed part`. The job can be in the unparsed part.
 
 ### `data.crontab_command_invocation`
 
 **Source:** `crontab -l` output or command result
 
-Command used for the user-tab comparison, when available: `crontab -u <user> -l` as root, or `crontab -l` as a normal user.
+Command used for the user-tab comparison, when available: `crontab -u <user> -l` as root, or `crontab -l` as a normal user. `crontab_output` records and `crontab -l` error records also include this field.
 
 ### `data.crontab_command_error`
 
 **Source:** `crontab -l` output or command result
 
-User-tab command failure, when available.
+User-tab command failure, when available. The text contains the full stderr of the command. A run that timed out contains `timed out after 5s`.
 
 ### `data.command_output_raw`
 
 **Source:** `crontab -l` output or command result
 
-Full command output on command-only records. Matched file records do not duplicate it.
+Full command output on command-only records. Matched file records do not duplicate it. On `crontab_output` records and on output parse error records, Kangal includes this field only when the output is valid UTF-8.
+
+### `data.command_output_base64`
+
+**Source:** `crontab -l` output
+
+Full command output as base64, with no size limit. `crontab_output` records and output parse error records include this field. The writer chunks a large record.
+
+### `data.command_output_sha1`
+
+**Source:** Derived — SHA-1 of the full output
+
+SHA-1 of the full command output. It occurs with `command_output_base64`.
+
+### `data.command_output_original_length`
+
+**Source:** Derived — byte count
+
+Length of the full command output in bytes. It occurs with `command_output_base64`.
 
 ### `data.effective_env`
 
@@ -491,12 +519,6 @@ macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. K
 
 Error text of the failed source, unchanged. Only `collection_error` records include this field.
 
-### `data.invocation`
-
-**Source:** `crontab -l` command result
-
-Command of the failed run on a `crontab -l` error record: `crontab -u <user> -l` as root, or `crontab -l` as a normal user.
-
 ### `data.uid`
 
 **Source:** Derived — real user ID of the Kangal process
@@ -574,6 +596,12 @@ Number of `crontab -l` runs. Each run has one of three outcomes, which the next 
 **Source:** Derived — counter (status record)
 
 Number of `crontab -l` runs that returned output. This count includes runs whose output Kangal could not parse to the end.
+
+### `data.crontab_outputs_emitted`
+
+**Source:** Derived — counter (status record)
+
+Number of `crontab_output` records.
 
 ### `data.crontab_commands_empty`
 

@@ -7,7 +7,9 @@ package system
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -20,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -29,12 +32,14 @@ import (
 )
 
 const (
-	cronModuleName       = "cron_jobs"
-	cronCategory         = "system"
-	cronCommandTimeout   = 5 * time.Second
-	cronCommandStderrCap = 4 * 1024
-	maxCronLineBytes     = 4 * 1024 * 1024
+	cronModuleName     = "cron_jobs"
+	cronCategory       = "system"
+	cronCommandTimeout = 5 * time.Second
+	maxCronLineBytes   = 4 * 1024 * 1024
 )
+
+// cronCrontabTimeout bounds one crontab -l run. Tests shorten it (ACQ-8 seam).
+var cronCrontabTimeout = cronCommandTimeout
 
 type cronJobsModule struct {
 	// crontabDisabled lets tests skip `crontab -l`. Production always runs it.
@@ -111,6 +116,7 @@ type cronStats struct {
 	commandsSucceeded   int
 	commandsEmpty       int // crontab -l reported "no crontab for <user>"
 	commandsFailed      int // other crontab -l failures, each with a collection_error
+	outputsEmitted      int // crontab_output records
 	sourceErrors        map[string]string
 	unavailable         map[string]struct{} // canonical paths already counted or reported
 	sinkFailed          bool
@@ -131,6 +137,9 @@ func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) err
 			return nil
 		case rec.Data["record_kind"] == cronKindJob:
 			s.jobsEmitted++
+			return nil
+		case rec.Data["record_kind"] == cronKindOutput:
+			s.outputsEmitted++
 			return nil
 		case rec.Data["record_kind"] == cronKindFile, rec.Data["source_type"] == string(cronSourceAccessControl):
 			s.filesEmitted++
@@ -242,6 +251,7 @@ func (s *cronStats) statusRecord(termination string) types.Record {
 		"crontab_commands_succeeded": s.commandsSucceeded,
 		"crontab_commands_empty":     s.commandsEmpty,
 		"crontab_commands_failed":    s.commandsFailed,
+		"crontab_outputs_emitted":    s.outputsEmitted,
 	}
 	if len(s.sourceErrors) > 0 {
 		data["source_errors"] = maps.Clone(s.sourceErrors)
@@ -315,6 +325,7 @@ const (
 	cronKindJob    = "job"
 	cronKindStatus = "collection_status"
 	cronKindError  = "collection_error"
+	cronKindOutput = "crontab_output"
 )
 
 type cronLineType string
@@ -948,23 +959,30 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 					continue
 				}
 				stats.commandsFailed++
-				fields := map[string]any{"username": user, "invocation": invocation}
+				fields := map[string]any{"username": user, "crontab_command_invocation": invocation}
 				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, user, runErr, fields); err != nil {
 					return 0, err
 				}
 				continue
 			}
 			stats.commandsSucceeded++
+			if err := fn(buildCrontabOutputRecord(stats.collectedAt, user, invocation, out)); err != nil {
+				return 0, err
+			}
 			cmdCtx, scanErr := parseCronCommandOutput(out, invocation)
-			cmdContextsByUser[user] = cmdCtx
 			if scanErr != nil {
 				// The command ran, but Kangal could not read all of its output.
+				// The error record keeps the full output.
+				cmdCtx.ScanError = scanErr.Error()
 				stats.scanErrors++
-				fields := map[string]any{"username": user, "invocation": invocation}
+				fields := cronOutputFields(out)
+				fields["username"] = user
+				fields["crontab_command_invocation"] = invocation
 				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, user, scanErr, fields); err != nil {
 					return 0, err
 				}
 			}
+			cmdContextsByUser[user] = cmdCtx
 		}
 	}
 
@@ -991,12 +1009,14 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				seenInCmd := false
 				fp := ""
 				invocation := ""
+				outputIncomplete := false
 				var cmdJob *cronCommandJob
 				var cmdErr *cronCommandError
 				if entry.Source != cronSourceSystemCrontab {
 					fp = jobFingerprint(entry.Line)
 					if cmdCtx, ok := cmdContextsByUser[entry.Username]; ok {
 						invocation = cmdCtx.Invocation
+						outputIncomplete = cmdCtx.ScanError != ""
 						if foundJob, found := cmdCtx.Jobs[fp]; found {
 							seenInCmd = true
 							cmdJob = &foundJob
@@ -1007,7 +1027,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 						cmdErr = &e
 					}
 				}
-				if rec := buildJobRecord(entry, seenInCmd, fp, invocation, cmdJob, cmdErr); rec != nil {
+				if rec := buildJobRecord(entry, seenInCmd, outputIncomplete, fp, invocation, cmdJob, cmdErr); rec != nil {
 					jobRecords = append(jobRecords, *rec)
 				}
 			case cronLineComment:
@@ -1151,6 +1171,7 @@ type fileBundle struct {
 type cronCommandContext struct {
 	Raw        string
 	Invocation string
+	ScanError  string // set when Kangal could not parse the output to the end
 	Jobs       map[string]cronCommandJob
 }
 
@@ -1319,7 +1340,9 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 	}
 }
 
-func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
+// buildJobRecord builds the record for one active file job. outputIncomplete
+// is true when Kangal could not parse the user's crontab -l output to the end.
+func buildJobRecord(entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
 	eventTime, eventDesc := entry.Meta.eventTime()
 
 	data := jobLineData(entry.Line)
@@ -1353,7 +1376,12 @@ func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string
 			data["crontab_command_error"] = cmdErr.Err
 		case invocation != "":
 			data["crontab_command_invocation"] = invocation
-			if !seenInCmd {
+			switch {
+			case seenInCmd:
+			case outputIncomplete:
+				// The job can be in the part of the output after the stop point.
+				data["source_mismatch_reason"] = "crontab -l output incomplete; no matching entry in the parsed part"
+			default:
 				data["source_mismatch_reason"] = "no matching entry in crontab -l output"
 			}
 		}
@@ -1529,6 +1557,11 @@ func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronC
 	if len(cmdJob.LeadingComments) > 0 {
 		data["command_leading_comments"] = cmdJob.LeadingComments
 	}
+	if cmdCtx.ScanError != "" {
+		// The job comes from the part of the output before the stop point.
+		data["scan_error"] = cmdCtx.ScanError
+		data["evidence_partial"] = true
+	}
 	return &types.Record{
 		Module:        cronModuleName,
 		Category:      cronCategory,
@@ -1537,6 +1570,43 @@ func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronC
 		Collected:     now,
 		EventTime:     now,
 		EventTimeDesc: "crontab -l invocation time (no on-disk file source)",
+		Tool:          "kangal",
+		ToolVersion:   types.Version,
+		Data:          data,
+	}
+}
+
+// cronOutputFields keeps the full crontab -l output in the OUT-6 form:
+// base64, SHA-1 and length always, and the printable text when it is valid
+// UTF-8. The writer chunks a large record; Kangal does not cap the output.
+func cronOutputFields(out string) map[string]any {
+	fields := map[string]any{
+		"command_output_base64":          base64.StdEncoding.EncodeToString([]byte(out)),
+		"command_output_sha1":            sha1Sum([]byte(out)),
+		"command_output_original_length": len(out),
+	}
+	if utf8.ValidString(out) {
+		fields["command_output_raw"] = out
+	}
+	return fields
+}
+
+// buildCrontabOutputRecord builds the crontab_output record for one crontab -l
+// run that returned output.
+func buildCrontabOutputRecord(collectedAt time.Time, username, invocation, out string) types.Record {
+	data := cronOutputFields(out)
+	data["record_kind"] = cronKindOutput
+	data["source_type"] = string(cronSourceCrontabCommand)
+	data["username"] = username
+	data["crontab_command_invocation"] = invocation
+	return types.Record{
+		Module:        cronModuleName,
+		Category:      cronCategory,
+		Hostname:      cachedHostname(),
+		Username:      username,
+		Collected:     collectedAt,
+		EventTime:     collectedAt,
+		EventTimeDesc: "collection_time (crontab -l output has no source timestamp)",
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
@@ -1581,18 +1651,21 @@ func defaultCrontabRunner(ctx context.Context, user string) (string, string, err
 		invocation = fmt.Sprintf("crontab -u %s -l", user)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, cronCommandTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, cronCrontabTimeout)
 	defer cancel()
 
 	cmd := crontabCommand(callCtx, args)
+	// Capture stderr in full: Output keeps only part of a large stderr.
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.Output()
+	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("%w (timed out after %s: %w)", err, cronCrontabTimeout, context.DeadlineExceeded)
+	}
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			stderr := string(ee.Stderr)
-			if len(stderr) > cronCommandStderrCap {
-				stderr = stderr[:cronCommandStderrCap]
-			}
+			stderr := stderrBuf.String()
 			runErr := fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
 			// crontab(1) prints "crontab: no crontab for <user>" and exits 1
 			// when the user has no crontab.
