@@ -6,11 +6,11 @@
 package system
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unicode/utf8"
 
@@ -1341,7 +1342,7 @@ func TestCronStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 	}
 }
 
-// A crontab -l output that the scanner cannot read to the end gives a
+// A crontab -l output that Kangal cannot read to the end gives a
 // collection_error with the full output, and the status record counts it in
 // scan_errors. Records from the parsed part carry scan_error.
 func TestCronStreamCrontabOutputScanError(t *testing.T) {
@@ -1350,7 +1351,17 @@ func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	// The tab file makes root run crontab -u for this username too.
 	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 9 * * * /opt/late.sh\n")
 	setCronTargets(t, cronFixtureTargets(dir))
-	out := "0 7 * * * /opt/a.sh\n" + strings.Repeat("x", maxCronLineBytes+1) + "\n0 9 * * * /opt/late.sh\n"
+	out := "0 7 * * * /opt/a.sh\n0 9 * * * /opt/late.sh\n"
+	// The reader fails after the first line of the output.
+	readErr := errors.New("read failed")
+	prevReader := cronContentReader
+	cronContentReader = func(content string) io.Reader {
+		if content == out {
+			return io.MultiReader(strings.NewReader("0 7 * * * /opt/a.sh\n"), iotest.ErrReader(readErr))
+		}
+		return prevReader(content)
+	}
+	t.Cleanup(func() { cronContentReader = prevReader })
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 		return out, "crontab -l (test)", nil
 	})
@@ -1366,7 +1377,7 @@ func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	e := errs[0]
 	if e.Data["source_type"] != "crontab_command" || e.Data["source"] != "crontab -l (test)" ||
 		e.Data["crontab_command_invocation"] != "crontab -l (test)" || e.Data["username"] != username ||
-		e.Data["error"] != bufio.ErrTooLong.Error() {
+		e.Data["error"] != readErr.Error() {
 		t.Errorf("collection_error data keys = %v", slices.Sorted(maps.Keys(e.Data)))
 	}
 	checkCronOutputFields(t, e.Data, out)
@@ -1383,7 +1394,7 @@ func TestCronStreamCrontabOutputScanError(t *testing.T) {
 			fileJob = &recs[i]
 		}
 	}
-	if commandOnly == nil || commandOnly.Data["scan_error"] != bufio.ErrTooLong.Error() || commandOnly.Data["evidence_partial"] != true {
+	if commandOnly == nil || commandOnly.Data["scan_error"] != readErr.Error() || commandOnly.Data["evidence_partial"] != true {
 		t.Errorf("command-only record from the parsed part: %v, want scan_error and evidence_partial", commandOnly)
 	}
 	if fileJob == nil || fileJob.Data["source_mismatch_reason"] != "crontab -l output incomplete; no matching entry in the parsed part" {
@@ -1656,5 +1667,45 @@ func TestCronStreamDuplicateCrontabLines(t *testing.T) {
 	slices.Sort(commandOnlyLines)
 	if matched != 1 || !slices.Equal(commandOnlyLines, []int{2, 3}) {
 		t.Errorf("matched file jobs = %d, command-only lines = %v; want 1 and [2 3]", matched, commandOnlyLines)
+	}
+}
+
+// A line longer than any buffer does not stop parsing: the job after it still
+// gives a record, in a tab file and in crontab -l output.
+func TestCronStreamLongLineThenJob(t *testing.T) {
+	long := "# " + strings.Repeat("x", 5<<20) + "\n"
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), long+"0 7 * * * /opt/file-job.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return long + "0 9 * * * /opt/command-job.sh\n", "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	got := map[string]bool{}
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindJob {
+			got[r.Data["command"].(string)] = true
+		}
+		if _, ok := r.Data["scan_error"]; ok {
+			t.Errorf("%v record has scan_error %v, want none", r.Data["record_kind"], r.Data["scan_error"])
+		}
+	}
+	if !got["/opt/file-job.sh"] || !got["/opt/command-job.sh"] {
+		t.Errorf("job commands = %v, want both jobs after the long line", got)
+	}
+	if errs := cronErrors(recs); len(errs) != 0 {
+		t.Errorf("collection_error records = %d, want none", len(errs))
+	}
+}
+
+func TestCronParseAccessControlLongLine(t *testing.T) {
+	users, err := parseAccessControlUsers("# " + strings.Repeat("x", 5<<20) + "\nalice\n")
+	if err != nil || !slices.Equal(users, []string{"alice"}) {
+		t.Errorf("parseAccessControlUsers = %v, %v; want [alice], nil", users, err)
 	}
 }

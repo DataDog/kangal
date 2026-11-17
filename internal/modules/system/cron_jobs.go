@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -35,7 +36,6 @@ const (
 	cronModuleName     = "cron_jobs"
 	cronCategory       = "system"
 	cronCommandTimeout = 5 * time.Second
-	maxCronLineBytes   = 4 * 1024 * 1024
 )
 
 // cronCrontabTimeout bounds one crontab -l run. Tests shorten it (ACQ-8 seam).
@@ -370,15 +370,14 @@ type parsedCronLine struct {
 // parseCronContent walks raw crontab content and returns one parsedCronLine
 // per non-blank line. Blank lines are dropped from the output but counted
 // for line-number accuracy. When isSystemCrontab is true, the parser expects
-// a six-field grammar with a user token. The returned error is set when the
-// scanner aborts early (e.g. a single line exceeds maxCronLineBytes); callers
-// surface it on the file record so analysts can tell parsing was incomplete.
+// a six-field grammar with a user token. Lines have no length limit. The
+// returned error is set only on a read error; callers surface it on the file
+// record so analysts can tell parsing was incomplete.
 func parseCronContent(content string, isSystemCrontab bool) ([]parsedCronLine, error) {
 	var out []parsedCronLine
 	var leading []string
 
-	scanner := bufio.NewScanner(strings.NewReader(content))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxCronLineBytes)
+	scanner := newCronLineReader(content)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -743,7 +742,7 @@ var usernameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
 
 func parseAccessControlUsers(content string) ([]string, error) {
 	var users []string
-	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner := newCronLineReader(content)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -1170,8 +1169,8 @@ type cronCommandJob struct {
 	LeadingComments []string
 }
 
-// parseCronCommandOutput parses crontab -l output. It returns the jobs read
-// before a scanner failure, and the scanner error.
+// parseCronCommandOutput parses crontab -l output. Lines have no length
+// limit. On a read error, it returns the jobs read before it and the error.
 func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) {
 	ctx := cronCommandContext{
 		Raw:        out,
@@ -1180,8 +1179,7 @@ func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) 
 	}
 	effectiveEnv := map[string]string{}
 	var leading []string
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxCronLineBytes)
+	scanner := newCronLineReader(out)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -1219,11 +1217,53 @@ func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) 
 		leading = nil
 	}
 	if err := scanner.Err(); err != nil {
-		log.Debug().Err(err).Str("invocation", invocation).Msg("cron_jobs: scanner aborted on crontab -l output")
+		log.Debug().Err(err).Msg("cron_jobs: read error in crontab -l output")
 		return ctx, err
 	}
 	return ctx, nil
 }
+
+// cronContentReader returns the reader for cron text that is already in
+// memory. Tests replace it to inject a read error (ACQ-8 seam).
+var cronContentReader = func(content string) io.Reader { return strings.NewReader(content) }
+
+// cronLineReader reads lines with no length limit, so a long line never stops
+// parsing. Like bufio.ScanLines, it drops the line end ("\n" or "\r\n") and
+// gives no empty line after a final newline. Err returns a read error other
+// than io.EOF.
+type cronLineReader struct {
+	r    *bufio.Reader
+	line string
+	err  error
+	done bool
+}
+
+func newCronLineReader(content string) *cronLineReader {
+	return &cronLineReader{r: bufio.NewReader(cronContentReader(content))}
+}
+
+func (l *cronLineReader) Scan() bool {
+	if l.done {
+		return false
+	}
+	line, err := l.r.ReadString('\n')
+	if err != nil {
+		l.done = true
+		if !errors.Is(err, io.EOF) {
+			l.err = err
+		}
+		if line == "" {
+			return false
+		}
+	}
+	line = strings.TrimSuffix(line, "\n")
+	l.line = strings.TrimSuffix(line, "\r")
+	return true
+}
+
+func (l *cronLineReader) Text() string { return l.line }
+
+func (l *cronLineReader) Err() error { return l.err }
 
 func cloneStringMap(in map[string]string) map[string]string {
 	if len(in) == 0 {

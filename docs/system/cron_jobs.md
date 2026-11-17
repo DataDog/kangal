@@ -211,7 +211,7 @@ Read failure. Parsed output can be partial.
 
 **Source:** Cron source file or parsed command output
 
-Scanner failure. Parsed output can be partial. A command-only job record has this field when Kangal could not parse its `crontab -l` output to the end. Such a record also has `evidence_partial: true`.
+Read error while Kangal parsed the content. The records from that content can be incomplete. Lines have no length limit, so a long line does not cause this error. A command-only job record has this field when Kangal could not parse its `crontab -l` output to the end. Such a record also has `evidence_partial: true`.
 
 ### `data.evidence_partial`
 
