@@ -42,8 +42,8 @@ const (
 
 	// The three core.hooksPath scopes, in Git's precedence order (highest wins): repo-local config
 	// (the repository's own $GIT_DIR/config + $GIT_COMMON_DIR/config) > the work-tree owner's global
-	// config (~/.config/git/config then ~/.gitconfig) > system config ($GIT_CONFIG_SYSTEM or the
-	// existing-of /etc/gitconfig, /usr/local/etc/gitconfig, /opt/homebrew/etc/gitconfig).
+	// config (~/.config/git/config then ~/.gitconfig) > system config (the existing-of
+	// /etc/gitconfig, /usr/local/etc/gitconfig, /opt/homebrew/etc/gitconfig).
 	coreHooksPathScopeRepoLocal = "repo_local"
 	coreHooksPathScopeGlobal    = "global"
 	coreHooksPathScopeSystem    = "system"
@@ -121,6 +121,11 @@ type gitHooksModule struct{}
 // When set it fully replaces the user.LookupId path: a returned ok==false makes the global scope
 // "not consulted" (omitted from scopes_searched). nil in production (real owner home is resolved).
 var testHomeDirForUID func(uid uint64) (string, bool)
+
+// testSystemConfigFiles is set only by tests to replace the system config files. nil in production,
+// where Kangal reads the fixed system paths. The environment (for example GIT_CONFIG_SYSTEM) never
+// changes which files Kangal reads: it describes the analyst's shell, not the host (pitfall C1).
+var testSystemConfigFiles []string
 
 // hooksPathConfig captures the last core.hooksPath assignment from scanned config file(s).
 type hooksPathConfig struct {
@@ -1594,12 +1599,12 @@ func (rc *runConfigCache) clone() *runConfigCache {
 	}
 }
 
-// systemConfigFiles returns the system-config files to read, in last-defined-wins order. When
-// GIT_CONFIG_SYSTEM is set, only that file is consulted (matching Git, which lets GIT_CONFIG_SYSTEM
-// override the built-in system path); otherwise the existing-of the conventional system paths is read.
+// systemConfigFiles returns the system-config files to read, in last-defined-wins order: the
+// existing-of the conventional system paths. Git itself lets GIT_CONFIG_SYSTEM replace them, but that
+// variable describes the analyst's shell, not the host, so Kangal never reads it (pitfall C1).
 func systemConfigFiles() []string {
-	if v, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
-		return []string{v}
+	if testSystemConfigFiles != nil {
+		return testSystemConfigFiles
 	}
 	return []string{
 		"/etc/gitconfig",

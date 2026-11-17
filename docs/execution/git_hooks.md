@@ -241,7 +241,7 @@ The value can disable hooks with `/dev/null`. The collector treats an empty valu
 
 **Source:** Filesystem — path string
 
-Absolute path to the `config` file whose `[core]` `hooksPath` value won the repo-local > global > system merge — e.g. `$GIT_DIR/config` / `$GIT_COMMON_DIR/config` for **`repo_local`**, `<owner-home>/.gitconfig` (or `<owner-home>/.config/git/config`) for **`global`**, or `/etc/gitconfig` (etc.) for **`system`**. Omitted when `core.hooksPath` is not defined in any consulted scope. This path identifies the winning config file. Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
+Absolute path to the `config` file whose `[core]` `hooksPath` value won the repo-local > global > system merge — e.g. `$GIT_DIR/config` / `$GIT_COMMON_DIR/config` for **`repo_local`**, `<owner-home>/.gitconfig` (or `<owner-home>/.config/git/config`) for **`global`**, or one of `/etc/gitconfig`, `/usr/local/etc/gitconfig` or `/opt/homebrew/etc/gitconfig` for **`system`**. Environment variables (for example `GIT_CONFIG_SYSTEM`) do not change which system files Kangal reads. Omitted when `core.hooksPath` is not defined in any consulted scope. This path identifies the winning config file. Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
 
 ### `data.core_hooks_path_scope`
 
