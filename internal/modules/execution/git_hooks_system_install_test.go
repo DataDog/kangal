@@ -24,7 +24,7 @@ func writeGitHooksTestFile(t *testing.T, path, content string) {
 	}
 }
 
-func gitShareConfigPath(developerDir string) string {
+func gitHooksShareConfigPath(developerDir string) string {
 	return filepath.Join(developerDir, "usr", "share", "git-core", "gitconfig")
 }
 
@@ -40,27 +40,27 @@ func TestGitHooksSystemInstallsDefaultSelection(t *testing.T) {
 	}{
 		{
 			name:        "no_link_no_xcode_uses_clt",
-			wantInstall: gitInstallAppleCLT,
-			wantShare:   func(p gitHooksSystemPaths) string { return gitShareConfigPath(p.cltDeveloperDir) },
+			wantInstall: gitHooksInstallAppleCLT,
+			wantShare:   func(p gitHooksSystemPaths) string { return gitHooksShareConfigPath(p.cltDeveloperDir) },
 		},
 		{
 			name:        "no_link_xcode_present_uses_xcode",
 			makeXcode:   true,
-			wantInstall: gitInstallAppleXcode,
-			wantShare:   func(p gitHooksSystemPaths) string { return gitShareConfigPath(p.xcodeDeveloperDir) },
+			wantInstall: gitHooksInstallAppleXcode,
+			wantShare:   func(p gitHooksSystemPaths) string { return gitHooksShareConfigPath(p.xcodeDeveloperDir) },
 		},
 		{
 			name:        "link_to_clt_wins_over_xcode",
 			makeXcode:   true,
 			setup:       func(_ *testing.T, p gitHooksSystemPaths) string { return p.cltDeveloperDir },
-			wantInstall: gitInstallAppleCLT,
-			wantShare:   func(p gitHooksSystemPaths) string { return gitShareConfigPath(p.cltDeveloperDir) },
+			wantInstall: gitHooksInstallAppleCLT,
+			wantShare:   func(p gitHooksSystemPaths) string { return gitHooksShareConfigPath(p.cltDeveloperDir) },
 		},
 		{
 			name:        "link_to_xcode",
 			setup:       func(_ *testing.T, p gitHooksSystemPaths) string { return p.xcodeDeveloperDir },
-			wantInstall: gitInstallAppleXcode,
-			wantShare:   func(p gitHooksSystemPaths) string { return gitShareConfigPath(p.xcodeDeveloperDir) },
+			wantInstall: gitHooksInstallAppleXcode,
+			wantShare:   func(p gitHooksSystemPaths) string { return gitHooksShareConfigPath(p.xcodeDeveloperDir) },
 		},
 		{
 			name:      "link_to_other_xcode",
@@ -68,9 +68,9 @@ func TestGitHooksSystemInstallsDefaultSelection(t *testing.T) {
 			setup: func(_ *testing.T, p gitHooksSystemPaths) string {
 				return filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(p.xcodeDeveloperDir))), "Xcode-beta.app", "Contents", "Developer")
 			},
-			wantInstall: gitInstallAppleXcode,
+			wantInstall: gitHooksInstallAppleXcode,
 			wantShare: func(p gitHooksSystemPaths) string {
-				return gitShareConfigPath(filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(p.xcodeDeveloperDir))), "Xcode-beta.app", "Contents", "Developer"))
+				return gitHooksShareConfigPath(filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(p.xcodeDeveloperDir))), "Xcode-beta.app", "Contents", "Developer"))
 			},
 		},
 	}
@@ -123,7 +123,7 @@ func makeGitHooksTestHookDir(t *testing.T, dir, body string) {
 	}
 }
 
-func setupBareHooklessRepo(t *testing.T, root string) string {
+func setupGitHooksHooklessRepo(t *testing.T, root string) string {
 	t.Helper()
 	scan := filepath.Join(root, "scan")
 	gitDir := filepath.Join(scan, "r", ".git")
@@ -131,13 +131,13 @@ func setupBareHooklessRepo(t *testing.T, root string) string {
 	return scan
 }
 
-// TestStream_systemCandidatesPerInstallation sets core.hooksPath in /etc/gitconfig (Apple Git) and in
+// TestStream_gitHooksSystemCandidatesPerInstallation sets core.hooksPath in /etc/gitconfig (Apple Git) and in
 // the Homebrew arm64 gitconfig. The Homebrew value must not hide the /etc value in the default fields,
 // both values must appear in core_hooks_path_system_candidates, and both directories must get shared
 // hook records. Omits t.Parallel(); mutates the package-level seams.
-func TestStream_systemCandidatesPerInstallation(t *testing.T) {
+func TestStream_gitHooksSystemCandidatesPerInstallation(t *testing.T) {
 	root := t.TempDir()
-	scan := setupBareHooklessRepo(t, root)
+	scan := setupGitHooksHooklessRepo(t, root)
 	useSearchRoots(t, scan)
 
 	appleHooks := filepath.Join(root, "apple_hooks")
@@ -164,8 +164,8 @@ func TestStream_systemCandidatesPerInstallation(t *testing.T) {
 		t.Fatalf("core_hooks_path_system_candidates = %#v, want 2 entries", rec.Data["core_hooks_path_system_candidates"])
 	}
 	wantCandidates := []struct{ install, origin, dir string }{
-		{gitInstallAppleCLT, p.etcGitconfig, appleHooks},
-		{gitInstallHomebrewArm64, p.homebrewArm64Gitconfig, brewHooks},
+		{gitHooksInstallAppleCLT, p.etcGitconfig, appleHooks},
+		{gitHooksInstallHomebrewArm64, p.homebrewArm64Gitconfig, brewHooks},
 	}
 	for i, want := range wantCandidates {
 		c := candidates[i]
@@ -180,7 +180,11 @@ func TestStream_systemCandidatesPerInstallation(t *testing.T) {
 	shared := sharedHookRecords(records)
 	origins := map[string]string{}
 	for _, r := range shared {
-		dir := canonicalRealPath(filepath.Dir(r.Data["hook_path"].(string)))
+		hookPath, ok := r.Data["hook_path"].(string)
+		if !ok {
+			t.Fatalf("shared hook record has no hook_path; data=%v", r.Data)
+		}
+		dir := canonicalRealPath(filepath.Dir(hookPath))
 		origins[dir], _ = r.Data["core_hooks_path_config_origin"].(string)
 	}
 	if got := origins[canonicalRealPath(appleHooks)]; got != p.etcGitconfig {
@@ -191,24 +195,24 @@ func TestStream_systemCandidatesPerInstallation(t *testing.T) {
 	}
 }
 
-// TestStream_defaultFollowsAppleSelection sets different values in the Xcode and Command Line Tools
+// TestStream_gitHooksDefaultFollowsAppleSelection sets different values in the Xcode and Command Line Tools
 // share gitconfig files. The default fields follow the selected developer directory. Omits
 // t.Parallel(); mutates the package-level seams.
-func TestStream_defaultFollowsAppleSelection(t *testing.T) {
+func TestStream_gitHooksDefaultFollowsAppleSelection(t *testing.T) {
 	tests := []struct {
 		name      string
 		makeXcode bool
 		linkCLT   bool
 		want      string
 	}{
-		{name: "clt_fallback", want: gitInstallAppleCLT},
-		{name: "xcode_fallback", makeXcode: true, want: gitInstallAppleXcode},
-		{name: "xcode_select_link", makeXcode: true, linkCLT: true, want: gitInstallAppleCLT},
+		{name: "clt_fallback", want: gitHooksInstallAppleCLT},
+		{name: "xcode_fallback", makeXcode: true, want: gitHooksInstallAppleXcode},
+		{name: "xcode_select_link", makeXcode: true, linkCLT: true, want: gitHooksInstallAppleCLT},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
-			scan := setupBareHooklessRepo(t, root)
+			scan := setupGitHooksHooklessRepo(t, root)
 			useSearchRoots(t, scan)
 			p := isolatedGitHooksSystemPaths(t)
 			xcodeHooks := filepath.Join(root, "xcode_hooks")
@@ -218,9 +222,9 @@ func TestStream_defaultFollowsAppleSelection(t *testing.T) {
 			// Writing the Xcode share file creates the Xcode developer directory, so the xcode
 			// fallback cases write it only when the case says Xcode exists.
 			if tt.makeXcode {
-				writeGitHooksTestFile(t, gitShareConfigPath(p.xcodeDeveloperDir), "[core]\n\thooksPath = "+xcodeHooks+"\n")
+				writeGitHooksTestFile(t, gitHooksShareConfigPath(p.xcodeDeveloperDir), "[core]\n\thooksPath = "+xcodeHooks+"\n")
 			}
-			writeGitHooksTestFile(t, gitShareConfigPath(p.cltDeveloperDir), "[core]\n\thooksPath = "+cltHooks+"\n")
+			writeGitHooksTestFile(t, gitHooksShareConfigPath(p.cltDeveloperDir), "[core]\n\thooksPath = "+cltHooks+"\n")
 			if tt.linkCLT {
 				if err := os.MkdirAll(filepath.Dir(p.xcodeSelectLink), 0o755); err != nil {
 					t.Fatal(err)
@@ -232,9 +236,9 @@ func TestStream_defaultFollowsAppleSelection(t *testing.T) {
 			useGitHooksSystemPaths(t, p)
 
 			rec := theRepoRecord(t, runGitHooksStreamRecords(t))
-			wantOrigin := gitShareConfigPath(p.cltDeveloperDir)
-			if tt.want == gitInstallAppleXcode {
-				wantOrigin = gitShareConfigPath(p.xcodeDeveloperDir)
+			wantOrigin := gitHooksShareConfigPath(p.cltDeveloperDir)
+			if tt.want == gitHooksInstallAppleXcode {
+				wantOrigin = gitHooksShareConfigPath(p.xcodeDeveloperDir)
 			}
 			if got, _ := rec.Data["core_hooks_path_config_origin"].(string); got != wantOrigin {
 				t.Fatalf("core_hooks_path_config_origin = %q, want %q", got, wantOrigin)
@@ -246,10 +250,10 @@ func TestStream_defaultFollowsAppleSelection(t *testing.T) {
 	}
 }
 
-// TestStream_noSystemCandidatesOmitsField checks that the candidates field is absent when no
+// TestStream_gitHooksNoSystemCandidatesOmitsField checks that the candidates field is absent when no
 // installation defines core.hooksPath. Omits t.Parallel(); mutates the package-level seams.
-func TestStream_noSystemCandidatesOmitsField(t *testing.T) {
-	scan := setupBareHooklessRepo(t, t.TempDir())
+func TestStream_gitHooksNoSystemCandidatesOmitsField(t *testing.T) {
+	scan := setupGitHooksHooklessRepo(t, t.TempDir())
 	useSearchRoots(t, scan)
 	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
 	if v, ok := rec.Data["core_hooks_path_system_candidates"]; ok {

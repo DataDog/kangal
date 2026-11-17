@@ -64,7 +64,7 @@ func gitHooksConfigErrorPaths(t *testing.T, v any) []string {
 // and config_errors, and the repository record must carry the flag and the config_errors entry.
 func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	root := t.TempDir()
-	scan := setupBareHooklessRepo(t, root)
+	scan := setupGitHooksHooklessRepo(t, root)
 	useSearchRoots(t, scan)
 	p := isolatedGitHooksSystemPaths(t)
 	if err := os.MkdirAll(filepath.Dir(p.homebrewArm64Gitconfig), 0o755); err != nil {
@@ -82,7 +82,7 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	if paths := gitHooksConfigErrorPaths(t, rec.Data["config_errors"]); !slices.Contains(paths, p.homebrewArm64Gitconfig) {
 		t.Fatalf("repository config_errors paths = %v, want %q", paths, p.homebrewArm64Gitconfig)
 	}
-	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitInstallHomebrewArm64)
+	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewArm64)
 	if c == nil {
 		t.Fatalf("no homebrew_arm64 candidate; candidates=%v", rec.Data["core_hooks_path_system_candidates"])
 	}
@@ -102,7 +102,7 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 // truncation is on the candidate and on the repository record.
 func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	root := t.TempDir()
-	scan := setupBareHooklessRepo(t, root)
+	scan := setupGitHooksHooklessRepo(t, root)
 	useSearchRoots(t, scan)
 	p := isolatedGitHooksSystemPaths(t)
 	appleHooks := filepath.Join(root, "apple_hooks")
@@ -118,7 +118,7 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	if got, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_truncated = %v, want true", rec.Data["core_hooks_path_config_truncated"])
 	}
-	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitInstallHomebrewX86_64)
+	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewX86_64)
 	if c == nil {
 		t.Fatalf("no homebrew_x86_64 candidate; candidates=%v", rec.Data["core_hooks_path_system_candidates"])
 	}
@@ -131,7 +131,7 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 // must list it in config_errors with the Go error text.
 func TestStream_gitHooksRepoConfigErrorsListsFile(t *testing.T) {
 	root := t.TempDir()
-	scan := setupBareHooklessRepo(t, root)
+	scan := setupGitHooksHooklessRepo(t, root)
 	cfg := filepath.Join(scan, "r", ".git", "config")
 	if err := syscall.Mkfifo(cfg, 0o600); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
@@ -182,7 +182,7 @@ func TestStream_gitHooksSystemDiffersUncertainty(t *testing.T) {
 // the candidate entry must carry the link text next to the config origin.
 func TestStream_gitHooksConfigSymlinkTarget(t *testing.T) {
 	root := t.TempDir()
-	scan := setupBareHooklessRepo(t, root)
+	scan := setupGitHooksHooklessRepo(t, root)
 	useSearchRoots(t, scan)
 	p := isolatedGitHooksSystemPaths(t)
 	real := filepath.Join(root, "real-gitconfig")
@@ -199,7 +199,7 @@ func TestStream_gitHooksConfigSymlinkTarget(t *testing.T) {
 	if got, _ := rec.Data["core_hooks_path_config_symlink_target"].(string); got != real {
 		t.Fatalf("core_hooks_path_config_symlink_target = %q, want %q", got, real)
 	}
-	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitInstallAppleCLT)
+	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallAppleCLT)
 	if c == nil || c["config_symlink_target"] != real {
 		t.Fatalf("candidate = %v, want config_symlink_target %q", c, real)
 	}
@@ -208,7 +208,7 @@ func TestStream_gitHooksConfigSymlinkTarget(t *testing.T) {
 // TestStream_gitHooksStatusDefaultInstall checks the status record fields for the default Apple Git:
 // default_git_install, and xcode_select_link_error when the link path cannot be read as a link.
 func TestStream_gitHooksStatusDefaultInstall(t *testing.T) {
-	scan := setupBareHooklessRepo(t, t.TempDir())
+	scan := setupGitHooksHooklessRepo(t, t.TempDir())
 	useSearchRoots(t, scan)
 	p := isolatedGitHooksSystemPaths(t)
 	// A regular file at the link path: os.Readlink fails with EINVAL, not "not exist".
@@ -216,8 +216,8 @@ func TestStream_gitHooksStatusDefaultInstall(t *testing.T) {
 	useGitHooksSystemPaths(t, p)
 
 	status := findRecordByType(t, runGitHooksStreamRecords(t), "collection_status")
-	if got := status.Data["default_git_install"]; got != gitInstallAppleCLT {
-		t.Fatalf("default_git_install = %v, want %q", got, gitInstallAppleCLT)
+	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
+		t.Fatalf("default_git_install = %v, want %q", got, gitHooksInstallAppleCLT)
 	}
 	if got, _ := status.Data["xcode_select_link_error"].(string); got == "" {
 		t.Fatalf("xcode_select_link_error = %q, want the readlink error; status=%v", got, status.Data)

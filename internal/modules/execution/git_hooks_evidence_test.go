@@ -67,7 +67,7 @@ func TestGitHooksConfigParentNotDirectoryIsMissing(t *testing.T) {
 	if err := os.WriteFile(parent, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res := parseConfigFileWithTimeout(t, filepath.Join(parent, "config"))
+	res := parseGitHooksConfigWithTimeout(t, filepath.Join(parent, "config"))
 	if res != (coreHooksPathFileResult{}) {
 		t.Fatalf("ENOTDIR config: got %+v, want zero result (missing)", res)
 	}

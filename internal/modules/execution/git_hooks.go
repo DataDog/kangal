@@ -126,15 +126,15 @@ var testHomeDirForUID func(uid uint64) (string, bool)
 // Git installations whose system config Kangal evaluates separately. Each installation reads its own
 // system config files, so one installation's core.hooksPath does not hide another's.
 const (
-	gitInstallAppleXcode     = "apple_xcode"
-	gitInstallAppleCLT       = "apple_clt"
-	gitInstallHomebrewArm64  = "homebrew_arm64"
-	gitInstallHomebrewX86_64 = "homebrew_x86_64"
+	gitHooksInstallAppleXcode     = "apple_xcode"
+	gitHooksInstallAppleCLT       = "apple_clt"
+	gitHooksInstallHomebrewArm64  = "homebrew_arm64"
+	gitHooksInstallHomebrewX86_64 = "homebrew_x86_64"
 )
 
-// gitShareConfigRelPath is the Apple Git configuration file under a developer directory. Apple Git
+// gitHooksShareConfigRelPath is the Apple Git configuration file under a developer directory. Apple Git
 // reads it before /etc/gitconfig; git config --show-scope reports it as scope "unknown".
-const gitShareConfigRelPath = "usr/share/git-core/gitconfig"
+const gitHooksShareConfigRelPath = "usr/share/git-core/gitconfig"
 
 // gitHooksSystemPaths holds the fixed host paths that define each Git installation's system config
 // and the default Apple developer directory. Production uses gitHooksDefaultSystemPaths.
@@ -168,9 +168,9 @@ func currentGitHooksSystemPaths() gitHooksSystemPaths {
 	return gitHooksDefaultSystemPaths
 }
 
-// gitInstallSystemConfig is one Git installation and its system config files, in last-defined-wins
+// gitHooksInstallSystemConfig is one Git installation and its system config files, in last-defined-wins
 // order.
-type gitInstallSystemConfig struct {
+type gitHooksInstallSystemConfig struct {
 	install string
 	files   []string
 	// present is true when the installation is known to exist on the host: a listed Apple
@@ -183,15 +183,15 @@ type gitInstallSystemConfig struct {
 // listed when its developer directory exists or when it is the default. Homebrew installations are
 // always listed: a missing gitconfig is "not defined". linkErr is the xcode_select_link read failure,
 // other than "not exist".
-func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitInstallSystemConfig, defaultIndex int, linkErr error) {
+func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSystemConfig, defaultIndex int, linkErr error) {
 	appleFiles := func(developerDir string) []string {
-		return []string{filepath.Join(developerDir, gitShareConfigRelPath), p.etcGitconfig}
+		return []string{filepath.Join(developerDir, gitHooksShareConfigRelPath), p.etcGitconfig}
 	}
 	selected, selectedInstall, linkErr := gitHooksSelectedAppleDeveloperDir(p)
 	defaultIndex = -1
 	for _, apple := range []struct{ install, dir string }{
-		{gitInstallAppleXcode, p.xcodeDeveloperDir},
-		{gitInstallAppleCLT, p.cltDeveloperDir},
+		{gitHooksInstallAppleXcode, p.xcodeDeveloperDir},
+		{gitHooksInstallAppleCLT, p.cltDeveloperDir},
 	} {
 		isDefault := filepath.Clean(apple.dir) == selected
 		if !isDefault && !gitHooksPathExists(apple.dir) {
@@ -200,19 +200,19 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitInstallSystemC
 		if isDefault {
 			defaultIndex = len(installs)
 		}
-		installs = append(installs, gitInstallSystemConfig{install: apple.install, files: appleFiles(apple.dir), present: true})
+		installs = append(installs, gitHooksInstallSystemConfig{install: apple.install, files: appleFiles(apple.dir), present: true})
 	}
 	if defaultIndex < 0 {
 		// xcode_select_link names another Xcode (for example Xcode-beta.app).
 		defaultIndex = len(installs)
-		installs = append(installs, gitInstallSystemConfig{install: selectedInstall, files: appleFiles(selected), present: true})
+		installs = append(installs, gitHooksInstallSystemConfig{install: selectedInstall, files: appleFiles(selected), present: true})
 	}
 	for _, brew := range []struct{ install, file string }{
-		{gitInstallHomebrewArm64, p.homebrewArm64Gitconfig},
-		{gitInstallHomebrewX86_64, p.homebrewX86_64Gitconfig},
+		{gitHooksInstallHomebrewArm64, p.homebrewArm64Gitconfig},
+		{gitHooksInstallHomebrewX86_64, p.homebrewX86_64Gitconfig},
 	} {
 		_, statErr := os.Lstat(brew.file)
-		installs = append(installs, gitInstallSystemConfig{install: brew.install, files: []string{brew.file}, present: statErr == nil})
+		installs = append(installs, gitHooksInstallSystemConfig{install: brew.install, files: []string{brew.file}, present: statErr == nil})
 	}
 	return installs, defaultIndex, linkErr
 }
@@ -231,18 +231,18 @@ func gitHooksSelectedAppleDeveloperDir(p gitHooksSystemPaths) (string, string, e
 		}
 		target = filepath.Clean(target)
 		if target == clt {
-			return clt, gitInstallAppleCLT, nil
+			return clt, gitHooksInstallAppleCLT, nil
 		}
-		return target, gitInstallAppleXcode, nil
+		return target, gitHooksInstallAppleXcode, nil
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
 		log.Debug().Str("path", p.xcodeSelectLink).Err(err).Msg("git_hooks: cannot read xcode_select_link; the default developer directory rule applies")
 	default:
 		err = nil
 	}
 	if gitHooksPathExists(p.xcodeDeveloperDir) {
-		return filepath.Clean(p.xcodeDeveloperDir), gitInstallAppleXcode, err
+		return filepath.Clean(p.xcodeDeveloperDir), gitHooksInstallAppleXcode, err
 	}
-	return clt, gitInstallAppleCLT, err
+	return clt, gitHooksInstallAppleCLT, err
 }
 
 func gitHooksPathExists(path string) bool {
@@ -282,15 +282,15 @@ type hooksPathConfig struct {
 	// systemCandidates lists, per Git installation, the system-scope core.hooksPath value, for every
 	// installation whose system config defines one or has a truncated or invalid file. It is set
 	// whatever scope wins.
-	systemCandidates []systemHooksPathCandidate
+	systemCandidates []gitHooksSystemCandidate
 	// systemDiffers is true when the system scope decides core.hooksPath and the present Git
 	// installations do not agree on the value.
 	systemDiffers bool
 }
 
-// systemHooksPathCandidate is one Git installation's system-scope core.hooksPath value for a
+// gitHooksSystemCandidate is one Git installation's system-scope core.hooksPath value for a
 // repository. resolved is empty when the value is empty or /dev/null.
-type systemHooksPathCandidate struct {
+type gitHooksSystemCandidate struct {
 	install             string
 	defined             bool
 	origin              string
@@ -1879,7 +1879,7 @@ type runConfigCache struct {
 	system         scopeConfigResult
 	// systemInstalls holds each Git installation's parsed system scope, in gitHooksSystemInstalls
 	// order. system is the entry for the default Apple Git installation.
-	systemInstalls []systemInstallResult
+	systemInstalls []gitHooksSystemInstallResult
 	// otherSystemTruncated and otherSystemError are true when a non-default installation's system
 	// config was truncated or had a config error.
 	otherSystemTruncated bool
@@ -1923,8 +1923,8 @@ func (rc *runConfigCache) clone() *runConfigCache {
 	}
 }
 
-// systemInstallResult is one Git installation's parsed system scope.
-type systemInstallResult struct {
+// gitHooksSystemInstallResult is one Git installation's parsed system scope.
+type gitHooksSystemInstallResult struct {
 	install string
 	present bool
 	result  scopeConfigResult
@@ -1952,11 +1952,11 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 		parsed[path] = fr
 		return fr
 	}
-	rc.systemInstalls = make([]systemInstallResult, 0, len(installs))
+	rc.systemInstalls = make([]gitHooksSystemInstallResult, 0, len(installs))
 	for i, install := range installs {
 		res := parseScopeConfigFilesWith(install.files, parseOnce)
 		res.consulted = true
-		rc.systemInstalls = append(rc.systemInstalls, systemInstallResult{install: install.install, present: install.present, result: res})
+		rc.systemInstalls = append(rc.systemInstalls, gitHooksSystemInstallResult{install: install.install, present: install.present, result: res})
 		if i == defaultIndex {
 			rc.system = res
 			continue
@@ -1972,7 +1972,7 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 // gitHooksSystemValuesDiffer reports whether the present Git installations have different system-scope
 // core.hooksPath values. An unset or empty value counts as one value. An installation with a truncated
 // or invalid file is skipped: its value is unknown, and config_truncated or config_error reports it.
-func gitHooksSystemValuesDiffer(installs []systemInstallResult) bool {
+func gitHooksSystemValuesDiffer(installs []gitHooksSystemInstallResult) bool {
 	seen := make(map[string]struct{})
 	for _, install := range installs {
 		res := install.result
@@ -2112,7 +2112,7 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	// below by the cooked == "" fallback, matching mergeCoreHooksPath's empty-value-is-unset rule).
 	var out hooksPathConfig
 	out.scopesSearched = scopesSearched
-	candidates := systemHooksPathCandidates(rc.systemInstalls, workTree)
+	candidates := gitHooksSystemCandidates(rc.systemInstalls, workTree)
 	// config_errors lists every consulted file that could not be opened or read, in every scope
 	// and every Git installation, whatever scope wins.
 	var configErrors []gitHooksConfigFileError
@@ -2163,17 +2163,17 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	return out
 }
 
-// systemHooksPathCandidates returns, in installation order, each Git installation's system-scope
+// gitHooksSystemCandidates returns, in installation order, each Git installation's system-scope
 // core.hooksPath for a repository, for every installation whose system config defines one or has a
 // truncated or invalid file. A relative value resolves against workTree, as for the winning value.
-func systemHooksPathCandidates(installs []systemInstallResult, workTree string) []systemHooksPathCandidate {
-	var out []systemHooksPathCandidate
+func gitHooksSystemCandidates(installs []gitHooksSystemInstallResult, workTree string) []gitHooksSystemCandidate {
+	var out []gitHooksSystemCandidate
 	for _, install := range installs {
 		res := install.result
 		if !res.defined && !res.truncated && !res.configError && len(res.fileErrors) == 0 {
 			continue
 		}
-		c := systemHooksPathCandidate{
+		c := gitHooksSystemCandidate{
 			install:      install.install,
 			truncated:    res.truncated,
 			configError:  res.configError,
@@ -2199,10 +2199,10 @@ func (hpc hooksPathConfig) systemCandidatesApply() bool {
 	return hpc.scope != coreHooksPathScopeRepoLocal && hpc.scope != coreHooksPathScopeGlobal
 }
 
-// candidateHooksPathConfig returns the hooksPathConfig that a Git installation's system candidate gives
+// gitHooksCandidateHooksPathConfig returns the hooksPathConfig that a Git installation's system candidate gives
 // for a repository. It keeps the repository's uncertainty flags, which already include every system,
 // global and repo-local truncation or config error.
-func candidateHooksPathConfig(c systemHooksPathCandidate, hpc hooksPathConfig) hooksPathConfig {
+func gitHooksCandidateHooksPathConfig(c gitHooksSystemCandidate, hpc hooksPathConfig) hooksPathConfig {
 	return hooksPathConfig{
 		raw:                 c.raw,
 		resolved:            c.resolved,
@@ -3299,7 +3299,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 			if ctx.Err() != nil {
 				return nil, context.Cause(ctx)
 			}
-			chpc := candidateHooksPathConfig(c, hpc)
+			chpc := gitHooksCandidateHooksPathConfig(c, hpc)
 			if !chpc.defined || chpc.disabled || chpc.resolved == "" {
 				continue
 			}

@@ -3388,48 +3388,110 @@ func useGitHooksSystemConfigFiles(t *testing.T, file string) {
 	useGitHooksSystemPaths(t, paths)
 }
 
+// gitHooksEnvironmentNames are the variables that change which system config files Git or xcrun read.
+var gitHooksEnvironmentNames = []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"}
+
+// TestGitHooksDefaultSystemPathsAreFixed pins the production system paths to literal values.
+func TestGitHooksDefaultSystemPathsAreFixed(t *testing.T) {
+	want := gitHooksSystemPaths{
+		xcodeSelectLink:         "/var/db/xcode_select_link",
+		xcodeDeveloperDir:       "/Applications/Xcode.app/Contents/Developer",
+		cltDeveloperDir:         "/Library/Developer/CommandLineTools",
+		etcGitconfig:            "/etc/gitconfig",
+		homebrewArm64Gitconfig:  "/opt/homebrew/etc/gitconfig",
+		homebrewX86_64Gitconfig: "/usr/local/etc/gitconfig",
+	}
+	if gitHooksDefaultSystemPaths != want {
+		t.Fatalf("gitHooksDefaultSystemPaths = %+v, want %+v", gitHooksDefaultSystemPaths, want)
+	}
+	if gitHooksShareConfigRelPath != "usr/share/git-core/gitconfig" {
+		t.Fatalf("gitHooksShareConfigRelPath = %q", gitHooksShareConfigRelPath)
+	}
+}
+
 // TestGitHooksSystemConfigFilesIgnoreEnvironment checks that the analyst's environment does not change
 // which system config files Kangal reads or which Apple Git installation is the default (pitfall C1):
 // sudo -E passes the invoking shell's GIT_CONFIG_SYSTEM, DEVELOPER_DIR and HOMEBREW_PREFIX to the root
-// process.
+// process. It uses isolated seam paths, so the host's real installations do not change the result.
 func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
-	wantFiles := map[string][]string{
-		gitInstallAppleXcode:     {"/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig", "/etc/gitconfig"},
-		gitInstallAppleCLT:       {"/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/etc/gitconfig"},
-		gitInstallHomebrewArm64:  {"/opt/homebrew/etc/gitconfig"},
-		gitInstallHomebrewX86_64: {"/usr/local/etc/gitconfig"},
+	p := isolatedGitHooksSystemPaths(t)
+	for _, dir := range []string{p.xcodeDeveloperDir, p.cltDeveloperDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, name := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"} {
+	wantFiles := map[string][]string{
+		gitHooksInstallAppleXcode:     {filepath.Join(p.xcodeDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallAppleCLT:       {filepath.Join(p.cltDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallHomebrewArm64:  {p.homebrewArm64Gitconfig},
+		gitHooksInstallHomebrewX86_64: {p.homebrewX86_64Gitconfig},
+	}
+	check := func(t *testing.T, label string) {
+		t.Helper()
+		installs, defaultIndex, linkErr := gitHooksSystemInstalls(p)
+		if linkErr != nil {
+			t.Fatalf("%s: link error %v", label, linkErr)
+		}
+		if got := installs[defaultIndex].install; got != gitHooksInstallAppleXcode {
+			t.Fatalf("%s: default = %q, want %q", label, got, gitHooksInstallAppleXcode)
+		}
+		byName := make(map[string][]string, len(installs))
+		for _, install := range installs {
+			if _, dup := byName[install.install]; dup {
+				t.Fatalf("%s: duplicate installation %q in %v", label, install.install, installs)
+			}
+			byName[install.install] = install.files
+		}
+		if len(byName) != len(wantFiles) {
+			t.Fatalf("%s: installations = %v, want %v", label, byName, wantFiles)
+		}
+		for name, want := range wantFiles {
+			if got := byName[name]; !slices.Equal(got, want) {
+				t.Fatalf("%s: %s files = %v, want %v", label, name, got, want)
+			}
+		}
+	}
+	for _, name := range gitHooksEnvironmentNames {
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
 		}
 	}
-	baseInstalls, baseDefault, _ := gitHooksSystemInstalls(currentGitHooksSystemPaths())
-	for _, install := range baseInstalls[:4] {
-		if want := wantFiles[install.install]; !slices.Equal(install.files, want) {
-			t.Fatalf("%s files = %v, want %v", install.install, install.files, want)
-		}
-	}
-	tests := []struct {
-		name  string
-		value string
-	}{
-		{name: "dev_null", value: "/dev/null"},
-		{name: "decoy", value: "/tmp/decoy"},
-		{name: "empty", value: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for _, name := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"} {
-				t.Setenv(name, tt.value)
+	check(t, "unset")
+	for _, value := range []string{"/dev/null", filepath.Join(t.TempDir(), "decoy"), ""} {
+		t.Run(filepath.Base(value), func(t *testing.T) {
+			for _, name := range gitHooksEnvironmentNames {
+				t.Setenv(name, value)
 			}
-			installs, defaultIndex, _ := gitHooksSystemInstalls(currentGitHooksSystemPaths())
-			if !reflect.DeepEqual(installs, baseInstalls) || defaultIndex != baseDefault {
-				t.Errorf("environment %q changed the system candidates: got %v (default %d), want %v (default %d)",
-					tt.value, installs, defaultIndex, baseInstalls, baseDefault)
-			}
+			check(t, "set to "+value)
 		})
+	}
+}
+
+// TestStream_gitHooksDecoyGitConfigSystemIgnored sets GIT_CONFIG_SYSTEM to a decoy file that defines
+// core.hooksPath. Stream must not read it: the system scope stays empty. Omits t.Parallel(); mutates
+// the package-level seams.
+func TestStream_gitHooksDecoyGitConfigSystemIgnored(t *testing.T) {
+	scan := setupSingleRepoFixture(t)
+	useSearchRoots(t, scan)
+	decoy := filepath.Join(t.TempDir(), "decoy-gitconfig")
+	if err := os.WriteFile(decoy, []byte("[core]\n\thooksPath = /tmp/decoy-hooks\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_SYSTEM", decoy)
+
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
+		records = append(records, r)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := theRepoRecord(t, records)
+	for _, key := range []string{"core_hooks_path_defined", "core_hooks_path_raw", "core_hooks_path_config_origin", "core_hooks_path_system_candidates"} {
+		if v, ok := rec.Data[key]; ok {
+			t.Fatalf("%s = %v, want absent: the decoy GIT_CONFIG_SYSTEM was read", key, v)
+		}
 	}
 }
 
