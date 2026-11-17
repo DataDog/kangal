@@ -110,9 +110,9 @@ type cronStats struct {
 	errorRecordsEmitted int // collection_error records
 	artifactsSkipped    int // configured or listed paths that do not exist
 	readErrors          int // file records with read_error
-	scanErrors          int // file records with scan_error
+	scanErrors          int // file records with scan_error, plus crontab -l outputs with a read error
 	commandsAttempted   int // crontab -l runs
-	commandsSucceeded   int
+	commandsSucceeded   int // crontab -l runs with exit status 0, each with a crontab_output record
 	commandsEmpty       int // crontab -l reported "no crontab for <user>"
 	commandsFailed      int // other crontab -l failures, each with a collection_error
 	outputsEmitted      int // crontab_output records
@@ -121,8 +121,10 @@ type cronStats struct {
 	sinkFailed          bool
 }
 
-// counting wraps the sink. It counts each record the sink accepts and notes a
-// sink failure, after which no status record is emitted (OUT-4).
+// counting wraps the sink. It counts each record the sink accepts (file, job,
+// crontab_output and collection_error records) and notes a sink failure,
+// after which no status record is emitted (OUT-4). crontab -l read errors are
+// counted where they occur, not here.
 func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) error {
 	return func(rec types.Record) error {
 		if err := fn(rec); err != nil {
@@ -307,7 +309,8 @@ const (
 	cronSourceSystemCrontab cronSourceType = "system_crontab"
 	cronSourceAccessControl cronSourceType = "access_control"
 	cronSourceCommandOnly   cronSourceType = "command_only"
-	// cronSourceCrontabCommand labels a collection_error for crontab -l.
+	// cronSourceCrontabCommand labels a crontab_output record, and a
+	// collection_error for a failed crontab -l run or its output read error.
 	cronSourceCrontabCommand cronSourceType = "crontab_command"
 	// cronSourceAccountLookup labels a collection_error for the lookup of the
 	// account that runs Kangal.
@@ -905,7 +908,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	// output so matched file-backed jobs can be enriched with runtime context,
 	// while command-only jobs retain the full command output as their only
 	// available evidence. Failed invocations are tracked separately so file
-	// records can carry crontab_command_error instead of the misleading
+	// job records can carry crontab_command_error instead of the misleading
 	// source_mismatch_reason.
 	cmdContextsByUser := map[string]cronCommandContext{}
 	cmdErrorsByUser := map[string]cronCommandError{}

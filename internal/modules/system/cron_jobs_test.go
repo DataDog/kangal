@@ -880,7 +880,7 @@ func withCronCurrentUser(t *testing.T, fn func() (*user.User, error)) {
 
 // A non-root run must get the account name from the account database, not
 // from USER or LOGNAME, which the caller's shell controls (pitfall C1, W5).
-func TestCurrentUsernameIgnoresEnvironment(t *testing.T) {
+func TestCronCurrentUsernameIgnoresEnvironment(t *testing.T) {
 	withCronCurrentUser(t, func() (*user.User, error) {
 		return &user.User{Username: "analyst"}, nil
 	})
@@ -893,7 +893,7 @@ func TestCurrentUsernameIgnoresEnvironment(t *testing.T) {
 
 // When the account lookup fails or returns no name, the comparison must
 // still run under the numeric uid (OUT-7).
-func TestCurrentUsernameFallsBackToUID(t *testing.T) {
+func TestCronCurrentUsernameFallsBackToUID(t *testing.T) {
 	want := fmt.Sprintf("uid:%d", os.Getuid())
 	for _, tc := range []struct {
 		name   string
@@ -914,7 +914,7 @@ func TestCurrentUsernameFallsBackToUID(t *testing.T) {
 // defaultCrontabRunner must build its command through newCrontabCommand,
 // which uses the full /usr/bin/crontab path. A bare "crontab" fails when PATH
 // is empty or lacks /usr/bin (env -i, minimal wrappers).
-func TestCrontabRunnerUsesSystemPath(t *testing.T) {
+func TestCronRunnerUsesSystemPath(t *testing.T) {
 	t.Setenv("PATH", "")
 	cmd := newCrontabCommand(t.Context(), []string{"-l"})
 	if cmd.Err != nil || cmd.Path != "/usr/bin/crontab" {
@@ -1532,15 +1532,16 @@ func TestCronStreamAccountLookupFailure(t *testing.T) {
 			if !slices.Equal(requested, []string{fallback}) {
 				t.Errorf("crontab -l users = %q, want [%s]", requested, fallback)
 			}
-			var lookupErr *types.Record
-			for i, r := range cronErrors(recs) {
+			var lookupErrs []types.Record
+			for _, r := range cronErrors(recs) {
 				if r.Data["source_type"] == "account_lookup" {
-					lookupErr = &cronErrors(recs)[i]
+					lookupErrs = append(lookupErrs, r)
 				}
 			}
-			if lookupErr == nil {
-				t.Fatalf("no account_lookup collection_error in %d records", len(recs))
+			if len(lookupErrs) != 1 {
+				t.Fatalf("account_lookup collection_error records = %d, want 1", len(lookupErrs))
 			}
+			lookupErr := lookupErrs[0]
 			if lookupErr.Data["source"] != "user.Current" || lookupErr.Data["uid"] != os.Getuid() ||
 				lookupErr.Data["fallback_name"] != fallback || lookupErr.Data["error"] != tc.wantErr {
 				t.Errorf("account_lookup collection_error data = %v", lookupErr.Data)
@@ -1581,7 +1582,8 @@ func TestCronStreamLinkedFileKeepsEachSource(t *testing.T) {
 	got := map[string]int{}
 	for _, r := range recs {
 		if r.Data["record_kind"] == cronKindFile {
-			got[r.Data["source_type"].(string)]++
+			sourceType, _ := r.Data["source_type"].(string)
+			got[sourceType]++
 		}
 	}
 	if got[string(cronSourceUserTab)] != 1 || got[string(cronSourceSystemCrontab)] != 1 {
@@ -1627,7 +1629,8 @@ func TestCronStreamLinkInsideOneSource(t *testing.T) {
 	var paths []string
 	for _, r := range recs {
 		if r.Data["record_kind"] == cronKindFile {
-			paths = append(paths, strings.TrimPrefix(r.Data["path"].(string), dir+"/"))
+			path, _ := r.Data["path"].(string)
+			paths = append(paths, strings.TrimPrefix(path, dir+"/"))
 		}
 	}
 	slices.Sort(paths)
@@ -1664,7 +1667,8 @@ func TestCronStreamDuplicateCrontabLines(t *testing.T) {
 				matched++
 			}
 		case string(cronSourceCommandOnly):
-			commandOnlyLines = append(commandOnlyLines, r.Data["line_number"].(int))
+			lineNumber, _ := r.Data["line_number"].(int)
+			commandOnlyLines = append(commandOnlyLines, lineNumber)
 		}
 	}
 	slices.Sort(commandOnlyLines)
@@ -1692,7 +1696,8 @@ func TestCronStreamLongLineThenJob(t *testing.T) {
 	got := map[string]bool{}
 	for _, r := range recs {
 		if r.Data["record_kind"] == cronKindJob {
-			got[r.Data["command"].(string)] = true
+			command, _ := r.Data["command"].(string)
+			got[command] = true
 		}
 		if _, ok := r.Data["scan_error"]; ok {
 			t.Errorf("%v record has scan_error %v, want none", r.Data["record_kind"], r.Data["scan_error"])

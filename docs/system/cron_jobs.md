@@ -27,7 +27,7 @@ Kangal emits a `collection_error` record for each source that it cannot read. It
 
 ## Record kinds
 
-The discriminator is `data.record_kind` on file, job, error and status records. Access-control records have no discriminator.
+The discriminator is `data.record_kind` on file, job, `crontab_output`, error and status records. Access-control records have no discriminator.
 
 ### `file`
 
@@ -43,7 +43,7 @@ One `cron.allow` or `cron.deny` file, with `source_type: access_control`.
 
 ### `crontab_output`
 
-The full output of one `crontab -l` run that returned output. Kangal emits one record for each successful run, also when the output is empty.
+The full output of one `crontab -l` run that exited with status 0. Kangal emits one record for each such run, also when the output is empty.
 
 ### `collection_error`
 
@@ -82,7 +82,7 @@ Names the source used for `event_time`. Command-only jobs and `crontab_output` r
 
 **Source:** Cron source file or parsed command output
 
-`file`, `job`, `crontab_output`, `collection_error` or `collection_status`. Access-control records do not include this key.
+`file`, `job`, `crontab_output`, `collection_error` or `collection_status`. See [Record kinds](#record-kinds).
 
 **collection_status conditions**
 
@@ -92,7 +92,7 @@ Zero job counts with `partial: false` support an empty result for the configured
 
 **Source:** Cron source file or parsed command output
 
-Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. On a `collection_error` record, it identifies the failed source role. `crontab_command` identifies a failed `crontab -l` run. `account_lookup` identifies a failed lookup of the account that runs Kangal. The status record does not include this key.
+Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. On a `collection_error` record, it identifies the failed source role. `crontab_command` identifies a `crontab_output` record or a failed `crontab -l` run. `account_lookup` identifies a failed lookup of the account that runs Kangal. The status record does not include this key.
 
 ### `data.path`
 
@@ -410,7 +410,7 @@ Command used for the user-tab comparison, when available: `crontab -u <user> -l`
 
 **Source:** `crontab -l` output or command result
 
-User-tab command failure, when available. The text contains the full stderr of the command. A run that timed out contains `timed out after 5s`.
+Failure of the user-tab comparison, on a job record from a user tab file. File records do not include this field. The text contains the full stderr of the command. A run that timed out contains `timed out after 5s`.
 
 ### `data.command_output_raw`
 
@@ -556,7 +556,7 @@ User ID of the account that runs Kangal. Only `account_lookup` error records inc
 
 **Source:** Derived — `uid:<n>`
 
-Name that Kangal used for `crontab -l` after the account lookup failed. Only `account_lookup` error records include this field.
+Name that labels the records of the account after the account lookup failed. A normal user runs `crontab -l` without `-u`, so Kangal does not pass this name to the command. Only `account_lookup` error records include this field.
 
 ### `data.termination`
 
@@ -616,13 +616,13 @@ Number of file and access-control records with `scan_error`, plus each `crontab 
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs. Each run has one of three outcomes, which the next three counters give. A run cancelled during a command has no outcome for that command. Then this count is larger than the sum of the three outcomes.
+Number of `crontab -l` runs. Each run has one of three outcomes: `crontab_commands_succeeded`, `crontab_commands_empty` or `crontab_commands_failed`. A run cancelled during a command has no outcome for that command. Then this count is larger than the sum of the three outcomes.
 
 ### `data.crontab_commands_succeeded`
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs that returned output. This count includes runs whose output Kangal could not parse to the end.
+Number of `crontab -l` runs that exited with status 0. Each one gives a `crontab_output` record. This count includes runs whose output Kangal could not parse to the end.
 
 ### `data.crontab_outputs_emitted`
 
@@ -634,7 +634,7 @@ Number of `crontab_output` records.
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs that reported `no crontab for <user>`. The user has no crontab, so this is not an error. File records for that user still contain `crontab_command_error`.
+Number of `crontab -l` runs that reported `no crontab for <user>`. The user has no crontab, so this is not an error. Job records from that user's tab file still contain `crontab_command_error`.
 
 ### `data.crontab_commands_failed`
 
