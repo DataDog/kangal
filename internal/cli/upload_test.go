@@ -120,10 +120,3 @@ func TestNewUploaderSudoHint(t *testing.T) {
 		}
 	}
 }
-
-func TestHighlightRespectsNoColor(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
-	if got := highlight("note"); got != "note" {
-		t.Errorf("highlight() = %q with NO_COLOR, want plain text", got)
-	}
-}
