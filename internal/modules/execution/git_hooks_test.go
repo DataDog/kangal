@@ -865,7 +865,7 @@ func TestMergeCoreHooksPath_unquotedEscapedQuote(t *testing.T) {
 }
 
 // TestStream_* integration tests intentionally omit t.Parallel() because they all mutate the
-// package-level useSearchRoots and testGitHooksSystemConfigFiles seams, which are not safe to set in
+// package-level useSearchRoots and testGitHooksSystemPaths seams, which are not safe to set in
 // parallel with other tests.
 func TestStream_commondirHooks(t *testing.T) {
 	root := t.TempDir()
@@ -3356,32 +3356,78 @@ func useSearchRoots(t *testing.T, roots ...string) {
 	isolateGitHooksConfigScopes(t)
 }
 
-// useGitHooksSystemConfigFiles points the system config scope at files. It stores a non-nil copy, so a
-// call with no files never falls back to the host's real system files. The cleanup resets the seam to nil.
-func useGitHooksSystemConfigFiles(t *testing.T, files ...string) {
+// isolatedGitHooksSystemPaths returns system paths under a new temporary root. None of the paths
+// exists, so every Git installation's system scope is empty until a test creates a file.
+func isolatedGitHooksSystemPaths(t *testing.T) gitHooksSystemPaths {
 	t.Helper()
-	testGitHooksSystemConfigFiles = append([]string{}, files...)
-	t.Cleanup(func() { testGitHooksSystemConfigFiles = nil })
+	root := t.TempDir()
+	return gitHooksSystemPaths{
+		xcodeSelectLink:         filepath.Join(root, "var", "db", "xcode_select_link"),
+		xcodeDeveloperDir:       filepath.Join(root, "Applications", "Xcode.app", "Contents", "Developer"),
+		cltDeveloperDir:         filepath.Join(root, "Library", "Developer", "CommandLineTools"),
+		etcGitconfig:            filepath.Join(root, "etc", "gitconfig"),
+		homebrewArm64Gitconfig:  filepath.Join(root, "opt", "homebrew", "etc", "gitconfig"),
+		homebrewX86_64Gitconfig: filepath.Join(root, "usr", "local", "etc", "gitconfig"),
+	}
+}
+
+// useGitHooksSystemPaths points the system config candidates at paths. The cleanup resets the seam.
+func useGitHooksSystemPaths(t *testing.T, paths gitHooksSystemPaths) {
+	t.Helper()
+	testGitHooksSystemPaths = &paths
+	t.Cleanup(func() { testGitHooksSystemPaths = nil })
+}
+
+// useGitHooksSystemConfigFiles points the default Apple Git installation's /etc/gitconfig at file.
+// Every other system path is a missing file under a temporary root, so the host's real system files
+// are never read.
+func useGitHooksSystemConfigFiles(t *testing.T, file string) {
+	t.Helper()
+	paths := isolatedGitHooksSystemPaths(t)
+	paths.etcGitconfig = file
+	useGitHooksSystemPaths(t, paths)
 }
 
 // TestGitHooksSystemConfigFilesIgnoreEnvironment checks that the analyst's environment does not change
-// which system config files Kangal reads (pitfall C1): sudo -E passes the invoking shell's
-// GIT_CONFIG_SYSTEM to the root process.
+// which system config files Kangal reads or which Apple Git installation is the default (pitfall C1):
+// sudo -E passes the invoking shell's GIT_CONFIG_SYSTEM, DEVELOPER_DIR and HOMEBREW_PREFIX to the root
+// process.
 func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
-	want := []string{"/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig"}
+	wantFiles := map[string][]string{
+		gitInstallAppleXcode:     {"/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig", "/etc/gitconfig"},
+		gitInstallAppleCLT:       {"/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/etc/gitconfig"},
+		gitInstallHomebrewArm64:  {"/opt/homebrew/etc/gitconfig"},
+		gitInstallHomebrewX86_64: {"/usr/local/etc/gitconfig"},
+	}
+	for _, name := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"} {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseInstalls, baseDefault := gitHooksSystemInstalls(currentGitHooksSystemPaths())
+	for _, install := range baseInstalls[:4] {
+		if want := wantFiles[install.install]; !slices.Equal(install.files, want) {
+			t.Fatalf("%s files = %v, want %v", install.install, install.files, want)
+		}
+	}
 	tests := []struct {
 		name  string
 		value string
 	}{
 		{name: "dev_null", value: "/dev/null"},
-		{name: "decoy", value: "/tmp/decoy.gitconfig"},
+		{name: "decoy", value: "/tmp/decoy"},
 		{name: "empty", value: ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("GIT_CONFIG_SYSTEM", tt.value)
-			if got := systemConfigFiles(); !slices.Equal(got, want) {
-				t.Errorf("GIT_CONFIG_SYSTEM=%q: systemConfigFiles() = %v, want %v", tt.value, got, want)
+			for _, name := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"} {
+				t.Setenv(name, tt.value)
+			}
+			installs, defaultIndex := gitHooksSystemInstalls(currentGitHooksSystemPaths())
+			if !reflect.DeepEqual(installs, baseInstalls) || defaultIndex != baseDefault {
+				t.Errorf("environment %q changed the system candidates: got %v (default %d), want %v (default %d)",
+					tt.value, installs, defaultIndex, baseInstalls, baseDefault)
 			}
 		})
 	}
@@ -3392,9 +3438,9 @@ func isolateGitHooksConfigScopes(t *testing.T) {
 	testHomeDirForUID = func(uint64) (string, bool) { return "", false }
 	t.Cleanup(func() { testHomeDirForUID = nil })
 
-	// A nonexistent system config file: parseLastCoreHooksPathFromFile treats a missing file as
-	// "not defined", so the system scope is empty and deterministic.
-	useGitHooksSystemConfigFiles(t, filepath.Join(t.TempDir(), "nonexistent-system-gitconfig"))
+	// Nonexistent system config files: parseLastCoreHooksPathFromFile treats a missing file as
+	// "not defined", so every installation's system scope is empty and deterministic.
+	useGitHooksSystemPaths(t, isolatedGitHooksSystemPaths(t))
 }
 
 // setupSingleRepoFixture creates scan/r/.git with HEAD and one executable pre-commit hook,
@@ -4655,7 +4701,7 @@ func sharedHookRecords(records []types.Record) []types.Record {
 	return out
 }
 
-// TestStream_systemScopeHooksPath sets testGitHooksSystemConfigFiles to drive the SYSTEM core.hooksPath scope: the
+// TestStream_systemScopeHooksPath sets testGitHooksSystemPaths to drive the SYSTEM core.hooksPath scope: the
 // repo defines no repo-local hooksPath, so the system value wins. The repository record carries
 // core_hooks_path_scope:"system", a resolved path, and scopes_searched including "system"; the hooks
 // in the system dir are emitted as SHARED hook records (no repository_path) with scope "system" and

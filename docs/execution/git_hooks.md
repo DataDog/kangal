@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Shared filesystem candidates, Git metadata, and hook scripts<br>
 **Default paths**: `.git` candidates under `/`, selected home roots, and npm roots; then resolved Git config and hook paths<br>
 **Source code**: `internal/modules/execution/git_hooks.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-17
 
 ## Description
 
@@ -243,7 +243,62 @@ The value can disable hooks with `/dev/null`. The collector treats an empty valu
 
 **Source:** Filesystem — path string
 
-Absolute path to the `config` file whose `[core]` `hooksPath` value won the repo-local > global > system merge. For **`repo_local`**, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`. For **`global`**, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`. For **`system`**, the path is one of `/etc/gitconfig`, `/usr/local/etc/gitconfig`, or `/opt/homebrew/etc/gitconfig`. Kangal reads the system files in that order, and the last file that sets the value wins. Environment variables (for example `GIT_CONFIG_SYSTEM`) do not change which system files Kangal reads. Omitted when `core.hooksPath` is not defined in any consulted scope. This path identifies the winning config file. Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
+Absolute path to the `config` file whose `[core]` `hooksPath` value won the repo-local > global > system merge.
+For **`repo_local`**, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`.
+For **`global`**, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`.
+For **`system`**, the path is a system file of Apple Git, the default `git` on macOS.
+See [System config per Git installation](#system-config-per-git-installation).
+Omitted when `core.hooksPath` is not defined in any consulted scope.
+Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
+
+<span id="system-config-per-git-installation"></span>
+
+**System config per Git installation**
+
+Each Git installation on macOS reads its own system config files.
+The collector evaluates the files of each installation separately, so one installation's value does not hide the value of another installation.
+In each installation, the last file that sets `core.hooksPath` wins, as in Git.
+
+| Installation | System config files, in read order |
+|---|---|
+| `apple_xcode` | `/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig`, then `/etc/gitconfig` |
+| `apple_clt` | `/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig`, then `/etc/gitconfig` |
+| `homebrew_arm64` | `/opt/homebrew/etc/gitconfig` |
+| `homebrew_x86_64` | `/usr/local/etc/gitconfig` |
+
+Git shows the scope of the `usr/share/git-core/gitconfig` file as `unknown`.
+The collector reports this file with scope `system`, because Git reads it before `/etc/gitconfig`.
+The collector lists an Apple installation only when its developer directory exists, or when it is the default installation.
+
+The `core_hooks_path_*` fields use the default Apple Git installation.
+The collector selects the default installation from the selected developer directory:
+
+1. If the symlink `/var/db/xcode_select_link` exists, the collector uses its target. It reads the link and does not follow it further.
+2. Otherwise, the collector uses Xcode if `/Applications/Xcode.app/Contents/Developer` exists.
+3. Otherwise, the collector uses the Command Line Tools.
+
+A link target that is not the Command Line Tools directory is an Xcode developer directory, with installation name `apple_xcode`.
+The collector then reads `<target>/usr/share/git-core/gitconfig`, then `/etc/gitconfig`.
+The values of all installations are in `core_hooks_path_system_candidates`.
+A truncated or invalid system file of a different installation also sets `core_hooks_path_config_truncated` or `core_hooks_path_config_error`.
+Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do not change which files the collector reads.
+
+### `data.core_hooks_path_system_candidates`
+
+**Source:** Filesystem — parsed system config values
+
+An array with one object for each Git installation whose system config sets `core.hooksPath`.
+The order is `apple_xcode`, `apple_clt`, the selected Xcode if it is a different directory, `homebrew_arm64`, then `homebrew_x86_64`.
+Each object has these keys:
+
+- `git_install`: the installation name, from the table in [System config per Git installation](#system-config-per-git-installation).
+- `config_origin`: the absolute path to the file that supplied the value.
+- `raw`: the decoded value.
+- `resolved`: the absolute directory, with relative values resolved against the work tree. Not present when the value is empty or `/dev/null`.
+
+The field is present whatever scope wins.
+A repo-local or global value overrides every candidate for that repository.
+The field is not present when no installation sets `core.hooksPath`.
 
 ### `data.core_hooks_path_scope`
 
@@ -531,7 +586,13 @@ A `core.hooksPath` set in **global** or **system** config points at a directory 
 - Each shared hook record carries **`hook_source: "core_hooks_path"`**, **`core_hooks_path_scope`** (`global` / `system`), **`core_hooks_path_config_origin`** (the config file that set the path), **`discovery_root`**, the usual `hook_name` / `hook_path` / `sha1` / `executable` / `active_by_git` / `active_by_git_uncertain` (`["config_includes_env_not_evaluated"]`) fields, and the nested **`file`** map.
 - They **omit** the per-repository correlation fields **`repository_path`** / **`repository_name`** / **`git_dir`**, because one such record applies to many repositories. Their envelope **`source_path`** is the `hook_path`, **`event_time`** is that hook's own logical time, and **`username`** is the hook **file's** owner.
 
+When no repo-local or global value wins, the collector inventories the directory of each entry in `core_hooks_path_system_candidates`.
+Thus each Git installation's system hooks directory gets shared hook records.
+The `core_hooks_path_config_origin` of such a record is the file of that installation.
+Its `active_by_git` value is for the Git installation that reads that file.
+
 Join a repository's `core_hooks_path_resolved` to the parent directory of a shared hook's `hook_entry_path`.
+To find the hooks of a different installation, join each candidate `resolved` value the same way.
 For a whole-directory placeholder, join to `hook_dir`. Do not use the parent of `hook_path`: a symlink target can be elsewhere.
 
 The shared record's scope and config origin identify the first inventory trigger.
@@ -1403,6 +1464,39 @@ its `data` object shows all status field names with small illustrative counts:
     "shared_hook_read_errors": 0,
     "hook_symlink_read_errors": 0,
     "partial": false
+  }
+}
+```
+
+### System `core.hooksPath` in two Git installations
+
+In this excerpt, `/etc/gitconfig` and `/opt/homebrew/etc/gitconfig` both set `core.hooksPath`.
+The default fields use Apple Git, here the Command Line Tools.
+Both directories get shared hook records.
+
+```json
+{
+  "data": {
+    "record_kind": "repository",
+    "core_hooks_path_scope": "system",
+    "core_hooks_path_raw": "/usr/local/dd/apple_hooks",
+    "core_hooks_path_resolved": "/usr/local/dd/apple_hooks",
+    "core_hooks_path_config_origin": "/etc/gitconfig",
+    "core_hooks_path_defined": true,
+    "core_hooks_path_system_candidates": [
+      {
+        "git_install": "apple_clt",
+        "config_origin": "/etc/gitconfig",
+        "raw": "/usr/local/dd/apple_hooks",
+        "resolved": "/usr/local/dd/apple_hooks"
+      },
+      {
+        "git_install": "homebrew_arm64",
+        "config_origin": "/opt/homebrew/etc/gitconfig",
+        "raw": "/opt/homebrew/share/brew_hooks",
+        "resolved": "/opt/homebrew/share/brew_hooks"
+      }
+    ]
   }
 }
 ```
