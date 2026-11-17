@@ -956,3 +956,296 @@ func TestCrontabRunnerUsesSystemPath(t *testing.T) {
 		t.Errorf("defaultCrontabRunner did not build its command through crontabCommand: args = %q, want [-l]", gotArgs)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Collection status and source errors (OUT-4, OUT-7)
+// -----------------------------------------------------------------------------
+
+// cronFixtureTargets points every source below dir. Only the paths a test
+// creates exist; the others are absent.
+func cronFixtureTargets(dir string) cronTargets {
+	return cronTargets{
+		UserTabDirs:        []string{filepath.Join(dir, "user_tabs")},
+		CronJobsDirs:       []string{filepath.Join(dir, "cron_jobs")},
+		SystemPaths:        []string{filepath.Join(dir, "etc/crontab"), filepath.Join(dir, "etc/cron.d")},
+		AccessControlFiles: []string{filepath.Join(dir, "etc/cron.allow"), filepath.Join(dir, "etc/cron.deny")},
+	}
+}
+
+// cronStatus returns the one collection_status record, which must be the last
+// record.
+func cronStatus(t *testing.T, recs []types.Record) types.Record {
+	t.Helper()
+	var statuses []int
+	for i, r := range recs {
+		if r.Data["record_kind"] == "collection_status" {
+			statuses = append(statuses, i)
+		}
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("collection_status records = %d, want exactly 1", len(statuses))
+	}
+	if statuses[0] != len(recs)-1 {
+		t.Fatalf("collection_status is record %d of %d, want it last", statuses[0]+1, len(recs))
+	}
+	return recs[statuses[0]]
+}
+
+func cronErrors(recs []types.Record) []types.Record {
+	var out []types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] == "collection_error" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func checkCronCounters(t *testing.T, status types.Record, want map[string]any) {
+	t.Helper()
+	for k, v := range want {
+		if got := status.Data[k]; got != v {
+			t.Errorf("status %s = %v (%T), want %v (%T)", k, got, got, v, v)
+		}
+	}
+}
+
+func TestStreamEmitsCollectionStatus(t *testing.T) {
+	dir := t.TempDir()
+	user := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", user),
+		"0 7 * * * /usr/local/bin/run.sh\n# 0 8 * * * /usr/local/bin/old.sh\n")
+	writeFile(t, filepath.Join(dir, "etc/cron.allow"), user+"\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return "0 7 * * * /usr/local/bin/run.sh\n*/5 * * * * /opt/runtime-only.sh\n", "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"termination":                "completed",
+		"partial":                    false,
+		"records_emitted":            len(recs) - 1,
+		"files_emitted":              2, // user tab + cron.allow
+		"jobs_emitted":               3, // active, commented-out, command-only
+		"crontab_commands_attempted": 1,
+		"crontab_commands_succeeded": 1,
+		"crontab_commands_empty":     0,
+		"crontab_commands_failed":    0,
+		"artifacts_skipped":          4, // cron_jobs, etc/crontab, etc/cron.d, cron.deny
+		"read_errors":                0,
+		"scan_errors":                0,
+		"error_records_emitted":      0,
+	})
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %v, want absent", status.Data["source_errors"])
+	}
+	if status.Module != cronModuleName || status.Hostname == "" || status.Collected.IsZero() || !status.EventTime.Equal(status.Collected) {
+		t.Errorf("status envelope = module %q host %q collected %v event %v", status.Module, status.Hostname, status.Collected, status.EventTime)
+	}
+}
+
+func TestStreamMissingSourcesAreNotErrors(t *testing.T) {
+	dir := t.TempDir()
+	setCronTargets(t, cronFixtureTargets(dir))
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if errs := cronErrors(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %v, want none for absent sources", errs)
+	}
+	checkCronCounters(t, cronStatus(t, recs), map[string]any{
+		"termination":       "completed",
+		"partial":           false,
+		"records_emitted":   0,
+		"artifacts_skipped": 6,
+	})
+}
+
+func TestStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 000 directory")
+	}
+	dir := t.TempDir()
+	tabs := filepath.Join(dir, "user_tabs")
+	writeFile(t, filepath.Join(tabs, "alice"), "0 7 * * * /opt/a.sh\n")
+	if err := os.Chmod(tabs, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tabs, 0o755) })
+	setCronTargets(t, cronFixtureTargets(dir))
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	errs := cronErrors(recs)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %d, want 1", len(errs))
+	}
+	e := errs[0]
+	if e.Data["source"] != tabs || e.Data["path"] != tabs || e.Data["source_type"] != string(cronSourceUserTab) || e.SourcePath != tabs {
+		t.Errorf("collection_error source/path/source_type/SourcePath = %v/%v/%v/%q, want %s/%s/user_tab/%s",
+			e.Data["source"], e.Data["path"], e.Data["source_type"], e.SourcePath, tabs, tabs, tabs)
+	}
+	errText, _ := e.Data["error"].(string)
+	if !strings.Contains(errText, "permission denied") {
+		t.Errorf("error = %q, want the permission error text", errText)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"termination":           "completed",
+		"partial":               true,
+		"error_records_emitted": 1,
+		"artifacts_skipped":     5,
+	})
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if sourceErrors[tabs] != errText {
+		t.Errorf("source_errors = %v, want %s: %q", status.Data["source_errors"], tabs, errText)
+	}
+}
+
+func TestStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T) {
+	dir := t.TempDir()
+	user := reconcileUser(t)
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return "", "crontab -l (test)", errors.New("exit status 1: crontab: tmp/crontab.x: Operation not permitted")
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	errs := cronErrors(recs)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %d, want 1", len(errs))
+	}
+	e := errs[0]
+	want := "exit status 1: crontab: tmp/crontab.x: Operation not permitted"
+	if e.Data["source"] != "crontab -l (test)" || e.Data["invocation"] != "crontab -l (test)" ||
+		e.Data["username"] != user || e.Data["error"] != want || e.Data["source_type"] != "crontab_command" || e.Username != user {
+		t.Errorf("collection_error data = %v (Username %q)", e.Data, e.Username)
+	}
+	if _, ok := e.Data["path"]; ok {
+		t.Errorf("command collection_error has path %v, want none", e.Data["path"])
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"termination":                "completed",
+		"partial":                    true,
+		"crontab_commands_attempted": 1,
+		"crontab_commands_failed":    1,
+		"error_records_emitted":      1,
+	})
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if sourceErrors["crontab -l (test)"] != want {
+		t.Errorf("source_errors = %v", status.Data["source_errors"])
+	}
+}
+
+// A user without a crontab is an absent source: crontab -l exits 1 with
+// "crontab: no crontab for <user>". The seam runs a stand-in, never crontab.
+func TestStreamNoCrontabIsNotAnError(t *testing.T) {
+	dir := t.TempDir()
+	user := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", user), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	prev := crontabCommand
+	crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `echo "crontab: no crontab for `+user+`" >&2; exit 1`)
+	}
+	t.Cleanup(func() { crontabCommand = prev })
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if errs := cronErrors(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %v, want none for no crontab", errs)
+	}
+	checkCronCounters(t, cronStatus(t, recs), map[string]any{
+		"termination":                "completed",
+		"partial":                    false,
+		"crontab_commands_attempted": 1,
+		"crontab_commands_empty":     1,
+		"crontab_commands_failed":    0,
+	})
+	// The file record keeps crontab_command_error as before.
+	var jobErr string
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindJob {
+			jobErr, _ = r.Data["crontab_command_error"].(string)
+		}
+	}
+	if !strings.Contains(jobErr, "no crontab for "+user) {
+		t.Errorf("crontab_command_error = %q, want the no crontab text", jobErr)
+	}
+}
+
+func TestDefaultCrontabRunnerMarksNoCrontab(t *testing.T) {
+	prev := crontabCommand
+	t.Cleanup(func() { crontabCommand = prev })
+	for _, tc := range []struct {
+		name   string
+		script string
+		want   bool
+	}{
+		{"no crontab", `echo "crontab: no crontab for alice" >&2; exit 1`, true},
+		{"other failure", `echo "crontab: Operation not permitted" >&2; exit 1`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			crontabCommand = func(ctx context.Context, _ []string) *exec.Cmd {
+				return exec.CommandContext(ctx, "/bin/sh", "-c", tc.script)
+			}
+			_, _, err := defaultCrontabRunner(t.Context(), "")
+			if err == nil {
+				t.Fatal("defaultCrontabRunner: nil error, want a failure")
+			}
+			if got := isCronNoCrontab(err); got != tc.want {
+				t.Errorf("isCronNoCrontab(%q) = %v, want %v", err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStreamCancelledEmitsStatus(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "user_tabs", "alice"), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	recs, err := collectSystemTestModule(ctx, cronJobsModule{crontabDisabled: true}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
+	}
+	checkCronCounters(t, cronStatus(t, recs), map[string]any{
+		"termination": "cancelled",
+		"partial":     true,
+	})
+}
+
+func TestStreamSinkFailureEmitsNoStatus(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "user_tabs", "alice"), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	sinkErr := errors.New("sink full")
+	calls := 0
+	err := cronJobsModule{crontabDisabled: true}.Stream(t.Context(), nil, func(types.Record) error {
+		calls++
+		return sinkErr
+	})
+	if !errors.Is(err, sinkErr) {
+		t.Fatalf("Stream error = %v, want the sink error", err)
+	}
+	if calls != 1 {
+		t.Errorf("sink calls = %d, want 1 (no status after a sink failure)", calls)
+	}
+}
