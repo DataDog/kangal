@@ -33,7 +33,7 @@ func init() {
 	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
 	collectCmd.Flags().Bool("no-archive", false, "keep the timestamped output directory instead of packing it into one .tar file")
 	collectCmd.Flags().String("split-size", "", "divide the final .tar into parts of this size, e.g. 500M or 2G (binary units)")
-	collectCmd.Flags().Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL ⚠️  use sudo -E")
+	collectCmd.Flags().Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL ⚠️ use sudo -E")
 	collectCmd.Flags().Bool("keep-local", false, "keep the local file after a successful upload")
 	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
 	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
