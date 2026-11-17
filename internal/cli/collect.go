@@ -33,7 +33,7 @@ func init() {
 	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
 	collectCmd.Flags().Bool("no-archive", false, "keep the timestamped output directory instead of packing it into one .tar file")
 	collectCmd.Flags().String("split-size", "", "divide the final .tar into parts of this size, e.g. 500M or 2G (binary units)")
-	collectCmd.Flags().Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL")
+	collectCmd.Flags().Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (with sudo, use sudo -E)")
 	collectCmd.Flags().Bool("keep-local", false, "keep the local file after a successful upload")
 	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
 	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
@@ -43,6 +43,7 @@ func init() {
 var collectCmd = &cobra.Command{
 	Use:   "collect",
 	Short: "Run specified modules to collect artifacts",
+	Long:  "Run specified modules to collect artifacts.\n\n" + highlight(s3SudoNote),
 	RunE: func(cmd *cobra.Command, args []string) (err error) {
 		ctx := cmd.Context()
 		opts := FromContext(ctx)
@@ -348,6 +349,23 @@ func validateArchiveOptions(opts Opts) error {
 	return nil
 }
 
+// s3SudoNote is shown in the collect help. sudo removes environment
+// variables by default, so KANGAL_S3_PUT_URL needs sudo -E.
+const s3SudoNote = `Upload with sudo: export KANGAL_S3_PUT_URL, then run sudo -E kangal collect ... --s3-upload.
+Without -E, sudo removes the variable and the upload fails before the collection starts.`
+
+// highlight makes s bold yellow when standard output is a terminal and
+// NO_COLOR is not set, so that the note stands out in the help.
+func highlight(s string) string {
+	if os.Getenv("NO_COLOR") != "" {
+		return s
+	}
+	if info, err := os.Stdout.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return s
+	}
+	return "\x1b[1;33m" + s + "\x1b[0m"
+}
+
 // newUploader checks the upload options before the collection starts, so a
 // wrong or expired URL fails at once instead of after the collection. It
 // returns nil when no upload is requested.
@@ -363,6 +381,9 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 	}
 	switch {
 	case opts.S3PutURL == "":
+		if os.Getenv("SUDO_USER") != "" {
+			return nil, errors.New("--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL; sudo removes environment variables, so export the variable and run sudo -E")
+		}
 		return nil, errors.New("--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL")
 	case opts.TCPAddr != "":
 		return nil, errors.New("--s3-upload uploads a file; it cannot be used with --tcp")

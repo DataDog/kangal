@@ -106,3 +106,24 @@ func TestRedactURLQueries(t *testing.T) {
 		t.Error("redactURLQueries(nil) != nil")
 	}
 }
+
+func TestNewUploaderSudoHint(t *testing.T) {
+	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	for _, sudoUser := range []string{"", "analyst"} {
+		t.Setenv("SUDO_USER", sudoUser)
+		_, err := newUploader(Opts{S3Upload: true}, now)
+		if err == nil {
+			t.Fatal("newUploader() error = nil, want missing-URL error")
+		}
+		if got, want := strings.Contains(err.Error(), "sudo -E"), sudoUser != ""; got != want {
+			t.Errorf("SUDO_USER=%q: error %q mentions sudo -E = %v, want %v", sudoUser, err, got, want)
+		}
+	}
+}
+
+func TestHighlightRespectsNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	if got := highlight("note"); got != "note" {
+		t.Errorf("highlight() = %q with NO_COLOR, want plain text", got)
+	}
+}

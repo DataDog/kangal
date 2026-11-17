@@ -120,14 +120,23 @@ kangal collect -m all --split-size 500M
 - Upload the archive to a presigned S3 PUT URL, then delete the local file:
 
 ```bash
-KANGAL_S3_PUT_URL="$PUT_URL" kangal collect -m all --s3-upload
+export KANGAL_S3_PUT_URL="$PUT_URL"
+sudo -E kangal collect -m all --s3-upload
 ```
 
 - Upload one gzip-compressed JSONL file that a log pipeline can ingest:
 
 ```bash
-KANGAL_S3_PUT_URL="$PUT_URL" kangal collect -m all --out records.json.gz --s3-upload
+export KANGAL_S3_PUT_URL="$PUT_URL"
+sudo -E kangal collect -m all --out records.json.gz --s3-upload
 ```
+
+!!! warning "Use `sudo -E` for S3 uploads"
+    Kangal reads the upload URL only from `KANGAL_S3_PUT_URL`. `sudo` removes
+    environment variables, so `sudo kangal ... --s3-upload` without `-E`
+    stops with an error before the collection starts. Do not put the URL on
+    the `sudo` command line (`sudo KANGAL_S3_PUT_URL=... kangal`), because
+    process listings and EDR record command lines.
 
 - Collect to one gzip-compressed file:
 
@@ -220,7 +229,7 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
 - `--split-size <size>`: divide the `.tar` file into parts of this size, e.g. `500M` or `2G` (default mode only)
-- `--s3-upload`: upload the `.tar` file, or the `--out` file, to the presigned S3 PUT URL in `KANGAL_S3_PUT_URL`, then delete the local file (not with `--tcp`, `--no-archive` or `--split-size`; at most 5 GiB). Kangal takes the URL only from the environment, so it is not in the process list.
+- `--s3-upload`: upload the `.tar` file, or the `--out` file, to the presigned S3 PUT URL in `KANGAL_S3_PUT_URL`, then delete the local file (not with `--tcp`, `--no-archive` or `--split-size`; at most 5 GiB). Kangal takes the URL only from the environment, so it is not in the process list. With `sudo`, use `sudo -E`.
 - `--keep-local`: keep the local file after the upload
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
