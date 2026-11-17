@@ -38,10 +38,25 @@ type Opts struct {
 	NoArchive     bool
 	// SplitSize is the --split-size value in bytes; 0 means one archive file.
 	SplitSize int64
-	// S3PutURL is a presigned S3 PUT URL for the archive. It is a credential;
-	// never log it.
+	// S3Upload is --s3-upload: upload the output file to S3PutURL.
+	S3Upload bool
+	// S3PutURL is the presigned S3 PUT URL from KANGAL_S3_PUT_URL. It is a
+	// credential; never log it.
 	S3PutURL  string
 	KeepLocal bool
+}
+
+// s3PutURLEnv carries the presigned PUT URL. Kangal takes the URL only from
+// the environment, never from a flag, so it is not in the process arguments.
+const s3PutURLEnv = "KANGAL_S3_PUT_URL"
+
+// takeS3PutURL returns KANGAL_S3_PUT_URL and removes it from the process
+// environment, so commands that Kangal starts (ps, log, sqlite3) do not
+// inherit the credential.
+func takeS3PutURL() string {
+	url := os.Getenv(s3PutURLEnv)
+	_ = os.Unsetenv(s3PutURLEnv)
+	return url
 }
 
 // FromContext returns CLI options from context.
@@ -89,7 +104,8 @@ var rootCmd = &cobra.Command{
 		noCompression, _ := cmd.Flags().GetBool("no-compression")
 		noArchive, _ := cmd.Flags().GetBool("no-archive")
 		splitSizeFlag, _ := cmd.Flags().GetString("split-size")
-		s3PutURL, _ := cmd.Flags().GetString("s3-put-url")
+		s3Upload, _ := cmd.Flags().GetBool("s3-upload")
+		s3PutURL := takeS3PutURL()
 		keepLocal, _ := cmd.Flags().GetBool("keep-local")
 		var splitSize int64
 		if splitSizeFlag != "" {
@@ -109,6 +125,7 @@ var rootCmd = &cobra.Command{
 			NoCompression: noCompression,
 			NoArchive:     noArchive,
 			SplitSize:     splitSize,
+			S3Upload:      s3Upload,
 			S3PutURL:      s3PutURL,
 			KeepLocal:     keepLocal,
 		}

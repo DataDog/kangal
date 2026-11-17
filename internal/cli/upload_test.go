@@ -5,6 +5,7 @@ package cli
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -22,14 +23,16 @@ func TestNewUploader(t *testing.T) {
 		wantErr    string
 	}{
 		{name: "no upload"},
-		{name: "valid url", opts: Opts{S3PutURL: valid}, wantUpload: true},
-		{name: "keep local alone", opts: Opts{KeepLocal: true}, wantErr: "--keep-local needs --s3-put-url"},
-		{name: "with out", opts: Opts{S3PutURL: valid, OutPath: "x"}, wantUpload: true},
-		{name: "with tcp", opts: Opts{S3PutURL: valid, TCPAddr: "127.0.0.1:9000"}, wantErr: "--tcp"},
-		{name: "with no archive", opts: Opts{S3PutURL: valid, NoArchive: true}, wantErr: "--no-archive"},
-		{name: "with split size", opts: Opts{S3PutURL: valid, SplitSize: 1 << 20}, wantErr: "--split-size"},
-		{name: "expired url", opts: Opts{S3PutURL: expired}, wantErr: "expired"},
-		{name: "not s3", opts: Opts{S3PutURL: "https://example.com/a.tar?X-Amz-Signature=" + secret}, wantErr: "not an Amazon S3 endpoint"},
+		{name: "url without flag does not upload", opts: Opts{S3PutURL: valid}},
+		{name: "upload", opts: Opts{S3Upload: true, S3PutURL: valid}, wantUpload: true},
+		{name: "upload with out", opts: Opts{S3Upload: true, S3PutURL: valid, OutPath: "x"}, wantUpload: true},
+		{name: "flag without url", opts: Opts{S3Upload: true}, wantErr: "--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL"},
+		{name: "keep local alone", opts: Opts{KeepLocal: true, S3PutURL: valid}, wantErr: "--keep-local needs --s3-upload"},
+		{name: "with tcp", opts: Opts{S3Upload: true, S3PutURL: valid, TCPAddr: "127.0.0.1:9000"}, wantErr: "--tcp"},
+		{name: "with no archive", opts: Opts{S3Upload: true, S3PutURL: valid, NoArchive: true}, wantErr: "--no-archive"},
+		{name: "with split size", opts: Opts{S3Upload: true, S3PutURL: valid, SplitSize: 1 << 20}, wantErr: "--split-size"},
+		{name: "expired url", opts: Opts{S3Upload: true, S3PutURL: expired}, wantErr: "KANGAL_S3_PUT_URL: https://bucket.s3.us-east-1.amazonaws.com/case/a.tar: presigned URL expired"},
+		{name: "not s3", opts: Opts{S3Upload: true, S3PutURL: "https://example.com/a.tar?X-Amz-Signature=" + secret}, wantErr: "not an Amazon S3 endpoint"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -50,6 +53,29 @@ func TestNewUploader(t *testing.T) {
 				t.Errorf("uploader = %v, want set %v", uploader, test.wantUpload)
 			}
 		})
+	}
+}
+
+func TestTakeS3PutURL(t *testing.T) {
+	for _, value := range []string{"", "env-url"} {
+		t.Setenv(s3PutURLEnv, value)
+		if got := takeS3PutURL(); got != value {
+			t.Errorf("takeS3PutURL() = %q, want %q", got, value)
+		}
+		// Commands that Kangal starts must not inherit the credential.
+		if v, ok := os.LookupEnv(s3PutURLEnv); ok {
+			t.Errorf("%s still set to %q after takeS3PutURL", s3PutURLEnv, v)
+		}
+	}
+}
+
+func TestUploadFlags(t *testing.T) {
+	if collectCmd.Flags().Lookup("s3-put-url") != nil {
+		t.Error("--s3-put-url exists; the URL must come only from KANGAL_S3_PUT_URL")
+	}
+	flag := collectCmd.Flags().Lookup("s3-upload")
+	if flag == nil || flag.DefValue != "false" {
+		t.Fatalf("--s3-upload = %v, want a boolean flag that defaults to false", flag)
 	}
 }
 
