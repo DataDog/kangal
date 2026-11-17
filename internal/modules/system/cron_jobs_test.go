@@ -8,7 +8,9 @@ package system
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -888,32 +890,69 @@ func equalStrings(a, b []string) bool {
 	return true
 }
 
-// A non-root run must name the running account from the account database, not
+// withCronCurrentUser replaces the account lookup for one test.
+func withCronCurrentUser(t *testing.T, fn func() (*user.User, error)) {
+	t.Helper()
+	prev := cronCurrentUser
+	cronCurrentUser = fn
+	t.Cleanup(func() { cronCurrentUser = prev })
+}
+
+// A non-root run must get the account name from the account database, not
 // from USER or LOGNAME, which the caller's shell controls (pitfall C1, W5).
 func TestCurrentUsernameIgnoresEnvironment(t *testing.T) {
-	u, err := user.Current()
-	if err != nil || u.Username == "" {
-		t.Skip("cannot read the current account")
-	}
-	for _, env := range []struct{ user, logname string }{
-		{user: "decoy", logname: ""},
-		{user: "", logname: "decoy"},
-		{user: "", logname: ""},
-	} {
-		t.Setenv("USER", env.user)
-		t.Setenv("LOGNAME", env.logname)
-		if got := currentUsername(); got != u.Username {
-			t.Errorf("USER=%q LOGNAME=%q: currentUsername() = %q, want %q", env.user, env.logname, got, u.Username)
-		}
+	withCronCurrentUser(t, func() (*user.User, error) {
+		return &user.User{Username: "analyst"}, nil
+	})
+	t.Setenv("USER", "decoy")
+	t.Setenv("LOGNAME", "decoy")
+	if got := currentUsername(); got != "analyst" {
+		t.Errorf("currentUsername() = %q, want %q", got, "analyst")
 	}
 }
 
-// crontab must be found when PATH is empty or lacks /usr/bin (env -i, minimal
-// wrappers); otherwise the loaded jobs are not collected.
-func TestCrontabCommandWorksWithoutPATH(t *testing.T) {
+// When the account lookup fails or returns no name, the comparison must
+// still run under the numeric uid (OUT-7).
+func TestCurrentUsernameFallsBackToUID(t *testing.T) {
+	want := fmt.Sprintf("uid:%d", os.Getuid())
+	for _, tc := range []struct {
+		name   string
+		lookup func() (*user.User, error)
+	}{
+		{name: "lookup error", lookup: func() (*user.User, error) { return nil, errors.New("no account database") }},
+		{name: "empty username", lookup: func() (*user.User, error) { return &user.User{}, nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withCronCurrentUser(t, tc.lookup)
+			if got := currentUsername(); got != want {
+				t.Errorf("currentUsername() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// defaultCrontabRunner must build its command through newCrontabCommand,
+// which uses the full /usr/bin/crontab path. A bare "crontab" fails when PATH
+// is empty or lacks /usr/bin (env -i, minimal wrappers).
+func TestCrontabRunnerUsesSystemPath(t *testing.T) {
 	t.Setenv("PATH", "")
 	cmd := newCrontabCommand(t.Context(), []string{"-l"})
 	if cmd.Err != nil || cmd.Path != "/usr/bin/crontab" {
 		t.Errorf("PATH empty: Path = %q, Err = %v; want /usr/bin/crontab and no error", cmd.Path, cmd.Err)
+	}
+
+	var gotArgs []string
+	prev := crontabCommand
+	crontabCommand = func(ctx context.Context, args []string) *exec.Cmd {
+		gotArgs = args
+		return exec.CommandContext(ctx, "/usr/bin/true")
+	}
+	t.Cleanup(func() { crontabCommand = prev })
+
+	if _, _, err := defaultCrontabRunner(t.Context(), ""); err != nil {
+		t.Fatalf("defaultCrontabRunner: %v", err)
+	}
+	if !slices.Equal(gotArgs, []string{"-l"}) {
+		t.Errorf("defaultCrontabRunner did not build its command through crontabCommand: args = %q, want [-l]", gotArgs)
 	}
 }

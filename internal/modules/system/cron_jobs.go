@@ -863,19 +863,24 @@ func collectReconcileUsers(bundles map[string]*fileBundle) []string {
 	return out
 }
 
-// cronCurrentUser returns the running account. Tests replace it (ACQ-8 seam).
+// cronCurrentUser returns the account that runs Kangal. Tests replace it
+// (ACQ-8 seam).
 var cronCurrentUser = user.Current
 
-// currentUsername returns the running account's name from the account
-// database: the same account that `crontab -l` reads without -u. It never
-// reads USER or LOGNAME, which the caller's shell controls (pitfall C1).
+// currentUsername returns the name of the account that runs Kangal. Kangal gets
+// the account name from the account database. This is the account that
+// `crontab -l` reads without -u. It never reads USER or LOGNAME, which the
+// caller's shell controls (pitfall C1). If the lookup fails or returns no
+// name, it returns "uid:<n>" with the real uid. Then `crontab -l` still runs
+// and its records keep a label (OUT-7).
 func currentUsername() string {
 	u, err := cronCurrentUser()
-	if err != nil {
-		log.Debug().Err(err).Msg("cron_jobs: cannot read the running account; crontab -l reconciliation skipped")
-		return ""
+	if err == nil && u.Username != "" {
+		return u.Username
 	}
-	return u.Username
+	fallback := fmt.Sprintf("uid:%d", os.Getuid())
+	log.Debug().Err(err).Str("fallback_name", fallback).Msg("cron_jobs: cannot get the name of the account that runs Kangal; using the uid as the name")
+	return fallback
 }
 
 type fileBundle struct {
@@ -1296,6 +1301,10 @@ func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
 	return exec.CommandContext(ctx, "/usr/bin/crontab", args...)
 }
 
+// crontabCommand builds the crontab command for defaultCrontabRunner. Tests
+// replace it to check that the runner uses newCrontabCommand (ACQ-8 seam).
+var crontabCommand = newCrontabCommand
+
 func defaultCrontabRunner(ctx context.Context, user string) (string, string, error) {
 	args := []string{"-l"}
 	invocation := "crontab -l"
@@ -1307,7 +1316,7 @@ func defaultCrontabRunner(ctx context.Context, user string) (string, string, err
 	callCtx, cancel := context.WithTimeout(ctx, cronCommandTimeout)
 	defer cancel()
 
-	cmd := newCrontabCommand(callCtx, args)
+	cmd := crontabCommand(callCtx, args)
 	stdout, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError

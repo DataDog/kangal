@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: cron tab files + system crontab + cron.allow/deny + `crontab -l`<br>
 **Default paths**: `/private/var/at/tabs`, `/var/at/tabs`, `/usr/lib/cron/tabs`, `/usr/lib/cron/jobs`, `/etc/crontab`, `/etc/cron.d`, `/usr/lib/cron/cron.allow`, `/usr/lib/cron/cron.deny`<br>
 **Source code**: `internal/modules/system/cron_jobs.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-17
 
 ## Description
 
@@ -19,7 +19,7 @@ Cron files define recurring commands and can hold persistence. A parsed schedule
 
 Kangal reads cron files and access-control lists, then compares active user jobs with a separate `crontab -l` read. It keeps source text, commented jobs, and unmatched command entries. System jobs use daemon-state evidence instead of the user-command comparison.
 
-As root, Kangal runs `crontab -u <user> -l` for each user found in the cron files. As a normal user, it runs `crontab -l` for the running account, named from the account database. `USER` and `LOGNAME` do not change the account name. Kangal runs `/usr/bin/crontab`, so the command also works when `PATH` is empty.
+As root, Kangal runs `crontab -u <user> -l` for each user that has a user tab file or a cron jobs file. System crontab files do not add users. As a normal user, Kangal runs `crontab -l` for the account that runs Kangal. Kangal gets the account name from the account database. `USER` and `LOGNAME` do not change the account name. If the lookup fails, Kangal uses `uid:<n>` as the name. Kangal runs `/usr/bin/crontab` by its full path.
 
 ## Record kinds
 
