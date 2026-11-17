@@ -258,7 +258,8 @@ The value can disable hooks with `/dev/null`. The collector treats an empty valu
 
 **Source:** Filesystem — path string
 
-Absolute path to the `config` file whose `[core]` `hooksPath` value won the repo-local > global > system merge.
+The value is the absolute path to the `config` file that supplied the winning `core.hooksPath` value.
+A repo-local value wins over a global value, and a global value wins over a system value.
 For **`repo_local`**, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`.
 For **`global`**, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`.
 For **`system`**, the path is a system file of Apple Git, the default `git` on macOS.
@@ -308,7 +309,9 @@ The values of all installations are in `core_hooks_path_system_candidates`.
 When no repo-local or global value wins, a truncated or invalid system file of a different installation also sets the repository flags.
 These flags are `core_hooks_path_config_truncated` and `core_hooks_path_config_error`.
 This file does not change the winning value.
-When the present installations have different system values, or an installation is truncated or invalid, the affected hook rows carry the uncertainty reason `system_config_differs_by_git_install`.
+The affected hook rows carry the uncertainty reason `system_config_differs_by_git_install` in two cases.
+In the first case, the present installations have different system values.
+In the second case, the system file of one installation is truncated or invalid.
 Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do not change which files the collector reads.
 
 ### `data.core_hooks_path_system_candidates`
@@ -316,7 +319,8 @@ Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do no
 **Source:** Filesystem — parsed system config values
 
 The field is an array with one object for each Git installation whose system config sets `core.hooksPath`.
-The array also has an object for each installation that is truncated or invalid or has an entry in `config_file_issues`, also when that installation sets no value.
+The array also has an object for each installation with a truncated or invalid system file, or with an entry in `config_file_issues`.
+This is also true when that installation sets no value.
 For example, a failed `readlink` or a dangling symlink alone adds an object.
 The order is `apple_xcode`, `apple_clt`, the selected Xcode if it is a different developer directory, `homebrew_arm64`, then `homebrew_x86_64`.
 Each object has these keys:
@@ -330,7 +334,7 @@ Each object has these keys:
 - `config_error`: `true` when a system file of this installation has a `hooksPath` error. The key is present only when it is `true`.
 - `config_file_issues`: the issues of the system files and installation paths of this installation, with the same shape as the repository `config_file_issues` field.
 
-The field is present for each winning scope.
+The winning scope does not change whether the field is present.
 A repo-local or global value overrides every candidate for that repository.
 The field is not present when no installation sets `core.hooksPath`, is truncated or invalid, or has an issue.
 
@@ -339,7 +343,8 @@ The field is not present when no installation sets `core.hooksPath`, is truncate
 **Source:** Filesystem — config open and read errors
 
 The field is an array with one object for each issue with a consulted config file.
-The collector includes files from every scope and every Git installation, for each winning scope.
+The collector includes files from every scope and every Git installation.
+The winning scope does not change which files the field includes.
 An issue is a FIFO, a directory or another non-regular target, a failed open or read, a failed `readlink`, or a dangling symlink.
 A scan that stops at the byte limit or the line limit is also an issue.
 A failed check of a Git installation path, other than "not exist", is also an issue.
