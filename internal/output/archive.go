@@ -17,6 +17,31 @@ import (
 // shell glob (`cat <dir>.tar.*`) joins the parts in the correct order.
 const maxArchiveParts = 999
 
+// archivePart is one archive file and its identity when archiveDir finished
+// it. With keepOpen, file stays open for reading: an upload reads the file
+// that archiveDir wrote, and while it is open the file system cannot give its
+// identity to another file. Later steps compare the identity, so they do not
+// delete a file that another process put at the same path.
+type archivePart struct {
+	path string
+	info fs.FileInfo
+	file *os.File // open only with keepOpen; the caller closes it
+}
+
+// closeArchiveParts closes the files that archiveDir kept open.
+func closeArchiveParts(parts []archivePart) {
+	for _, part := range parts {
+		if part.file != nil {
+			_ = part.file.Close()
+		}
+	}
+}
+
+// is reports whether info describes the same file, with the same size.
+func (p archivePart) is(info fs.FileInfo) bool {
+	return os.SameFile(info, p.info) && info.Size() == p.info.Size()
+}
+
 // archiveDir packs dir into one uncompressed tar archive next to it, then
 // removes dir. The member files are already compressed (or are plain by
 // request), so the archive only bundles them into one file for upload.
@@ -29,25 +54,25 @@ const maxArchiveParts = 999
 // Member names are relative to the parent of dir, so extraction recreates
 // dir itself. If any step before the archive is complete fails, archiveDir
 // removes the partial archive files and keeps dir. If only the removal of dir
-// fails, the archive is complete and archiveDir returns its paths with the
-// error.
-func archiveDir(dir string, splitSize int64) ([]string, error) {
+// fails, the archive is complete and archiveDir returns its parts with the
+// error. With keepOpen, the returned parts hold open files (see archivePart).
+func archiveDir(dir string, splitSize int64, keepOpen bool) ([]archivePart, error) {
 	if splitSize < 0 {
 		return nil, fmt.Errorf("archive %s: split size %d is negative", dir, splitSize)
 	}
 	dir = filepath.Clean(dir)
-	dest := &partWriter{base: dir + ".tar", splitSize: splitSize}
+	dest := &partWriter{base: dir + ".tar", splitSize: splitSize, keepOpen: keepOpen}
 	if err := writeArchive(dest, dir); err != nil {
 		return nil, errors.Join(fmt.Errorf("archive %s: %w", dir, err), dest.abort())
 	}
 
-	paths := dest.paths
+	parts := dest.parts
 	if err := os.RemoveAll(dir); err != nil {
 		// The archive is complete; report the leftover directory but keep
 		// the archive, because it holds the same evidence.
-		return paths, fmt.Errorf("archive %s: remove source directory after archiving: %w", dir, err)
+		return parts, fmt.Errorf("archive %s: remove source directory after archiving: %w", dir, err)
 	}
-	return paths, nil
+	return parts, nil
 }
 
 // writeArchive writes the complete tar stream for dir to dest and closes dest.
@@ -145,8 +170,9 @@ type partWriter struct {
 	base      string
 	splitSize int64
 	current   *os.File
-	written   int64 // bytes in the current part
-	paths     []string
+	written   int64         // bytes in the current part
+	parts     []archivePart // closeCurrent sets each info with the final size
+	keepOpen  bool          // keep finished parts open for reading
 }
 
 func (p *partWriter) Write(b []byte) (int, error) {
@@ -180,18 +206,22 @@ func (p *partWriter) nextPart() error {
 	}
 	path := p.base
 	if p.splitSize > 0 {
-		if len(p.paths) == maxArchiveParts {
+		if len(p.parts) == maxArchiveParts {
 			return fmt.Errorf("split size %d bytes needs more than %d parts; use a larger split size", p.splitSize, maxArchiveParts)
 		}
-		path = fmt.Sprintf("%s.%03d", p.base, len(p.paths)+1)
+		path = fmt.Sprintf("%s.%03d", p.base, len(p.parts)+1)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	mode := os.O_WRONLY
+	if p.keepOpen {
+		mode = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|mode, 0600)
 	if err != nil {
 		return fmt.Errorf("create archive file: %w", err)
 	}
 	p.current = f
 	p.written = 0
-	p.paths = append(p.paths, path)
+	p.parts = append(p.parts, archivePart{path: path})
 	return nil
 }
 
@@ -202,8 +232,17 @@ func (p *partWriter) closeCurrent() error {
 	f := p.current
 	p.current = nil
 	syncErr := f.Sync()
-	closeErr := f.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
+	// Record the identity with the final size of the part.
+	info, statErr := f.Stat()
+	part := &p.parts[len(p.parts)-1]
+	part.info = info
+	var closeErr error
+	if p.keepOpen && syncErr == nil && statErr == nil {
+		part.file = f
+	} else {
+		closeErr = f.Close()
+	}
+	if err := errors.Join(syncErr, statErr, closeErr); err != nil {
 		return fmt.Errorf("finish %s: %w", f.Name(), err)
 	}
 	return nil
@@ -212,7 +251,7 @@ func (p *partWriter) closeCurrent() error {
 // Close finishes the last part. A stream with no bytes still creates the
 // unsplit archive file, so the caller always gets at least one path.
 func (p *partWriter) Close() error {
-	if len(p.paths) == 0 {
+	if len(p.parts) == 0 {
 		if err := p.nextPart(); err != nil {
 			return err
 		}
@@ -227,11 +266,12 @@ func (p *partWriter) abort() error {
 		errs = errors.Join(errs, p.current.Close())
 		p.current = nil
 	}
-	for _, path := range p.paths {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	closeArchiveParts(p.parts)
+	for _, part := range p.parts {
+		if err := os.Remove(part.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = errors.Join(errs, fmt.Errorf("remove partial archive: %w", err))
 		}
 	}
-	p.paths = nil
+	p.parts = nil
 	return errs
 }

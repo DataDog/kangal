@@ -23,12 +23,15 @@ import (
 // It creates a timestamped directory and organizes files by module hierarchy.
 // When archive is set, Close packs that directory into one tar archive (split
 // into parts of splitSize bytes when splitSize is above 0) and removes it.
+// When uploader is set, Close then uploads the archive.
 type multiWriter struct {
 	mu        sync.Mutex
 	baseDir   string
 	compress  bool
 	archive   bool
 	splitSize int64
+	uploader  Uploader                // sends the archive after Close makes it; nil means no upload
+	keepLocal bool                    // keep the archive after a successful upload
 	writers   map[string]moduleOutput // keyed by module name
 }
 
@@ -190,23 +193,44 @@ func (mw *multiWriter) Close() error {
 		// Keep the directory when a module file did not close cleanly: an
 		// incomplete file must stay on disk for review, not be archived and
 		// deleted.
+		if closeErr != nil && mw.uploader != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+		}
 		return closeErr
 	}
 
-	paths, err := archiveDir(mw.baseDir, mw.splitSize)
+	parts, archiveErr := archiveDir(mw.baseDir, mw.splitSize, mw.uploader != nil)
+	defer closeArchiveParts(parts)
 	switch {
-	case len(paths) == 1:
-		log.Info().Str("archive_file", paths[0]).Msg("collection output archived")
-	case len(paths) > 1:
+	case len(parts) == 1:
+		log.Info().Str("archive_file", parts[0].path).Msg("collection output archived")
+	case len(parts) > 1:
 		log.Info().
 			Str("archive_files", mw.baseDir+".tar.*").
-			Int("archive_parts", len(paths)).
-			Str("first_part", paths[0]).
-			Str("last_part", paths[len(paths)-1]).
+			Int("archive_parts", len(parts)).
+			Str("first_part", parts[0].path).
+			Str("last_part", parts[len(parts)-1].path).
 			Msg("collection output archived")
 	}
-	if err != nil {
-		return fmt.Errorf("archiving output directory: %w", err)
+	if archiveErr != nil {
+		archiveErr = fmt.Errorf("archiving output directory: %w", archiveErr)
 	}
-	return nil
+	if mw.uploader == nil {
+		return archiveErr
+	}
+	if len(parts) == 0 {
+		return errors.Join(archiveErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+	}
+	// archiveDir returns parts only for a complete archive, also when only
+	// the removal of the source directory failed. Upload it in both cases.
+	return errors.Join(archiveErr, mw.uploadArchive(parts))
+}
+
+// uploadArchive sends the one archive file, which archiveDir kept open, to
+// the uploader.
+func (mw *multiWriter) uploadArchive(parts []archivePart) error {
+	if len(parts) != 1 || parts[0].file == nil {
+		return fmt.Errorf("upload skipped: an upload takes one open archive file, and there are %d parts; output kept at %s.tar*", len(parts), mw.baseDir)
+	}
+	return uploadPart(mw.uploader, parts[0], mw.keepLocal)
 }
