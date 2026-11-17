@@ -67,7 +67,6 @@ func (m cronJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 	targets := cronTargetsResolver()
 	log.Debug().
 		Strs("user_tab_dirs", targets.UserTabDirs).
-		Strs("cron_jobs_dirs", targets.CronJobsDirs).
 		Strs("system_paths", targets.SystemPaths).
 		Strs("access_control_files", targets.AccessControlFiles).
 		Bool("command_disabled", m.crontabDisabled).
@@ -272,7 +271,6 @@ func (s *cronStats) statusRecord(termination string) types.Record {
 
 type cronTargets struct {
 	UserTabDirs        []string
-	CronJobsDirs       []string
 	SystemPaths        []string // mix of files and directories
 	AccessControlFiles []string
 }
@@ -286,9 +284,6 @@ var cronTargetsResolver = func() cronTargets {
 			"/private/var/at/tabs",
 			"/var/at/tabs",
 			"/usr/lib/cron/tabs",
-		},
-		CronJobsDirs: []string{
-			"/usr/lib/cron/jobs",
 		},
 		SystemPaths: []string{
 			"/etc/crontab",
@@ -309,7 +304,6 @@ type cronSourceType string
 
 const (
 	cronSourceUserTab       cronSourceType = "user_tab"
-	cronSourceCronJobFile   cronSourceType = "cron_job_file"
 	cronSourceSystemCrontab cronSourceType = "system_crontab"
 	cronSourceAccessControl cronSourceType = "access_control"
 	cronSourceCommandOnly   cronSourceType = "command_only"
@@ -856,28 +850,6 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				continue
 			}
 			if err := addFile(filepath.Join(dir, ent.Name()), cronSourceUserTab, ent.Name(), false); err != nil {
-				return 0, err
-			}
-		}
-	}
-
-	// Cron jobs directories: filename is the username (Apple historical layout).
-	for _, dir := range t.CronJobsDirs {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			if err := stats.sourceUnavailable(fn, cronSourceCronJobFile, dir, err); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			if err := addFile(filepath.Join(dir, ent.Name()), cronSourceCronJobFile, ent.Name(), false); err != nil {
 				return 0, err
 			}
 		}

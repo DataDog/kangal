@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -322,7 +323,6 @@ func streamCron(t *testing.T, dir string, withCmd bool) []types.Record {
 	// reading host data, then override only what each test sets up.
 	setCronTargets(t, cronTargets{
 		UserTabDirs:        []string{filepath.Join(dir, "user_tabs")},
-		CronJobsDirs:       []string{filepath.Join(dir, "cron_jobs")},
 		SystemPaths:        []string{filepath.Join(dir, "etc/crontab"), filepath.Join(dir, "etc/cron.d")},
 		AccessControlFiles: []string{filepath.Join(dir, "etc/cron.allow"), filepath.Join(dir, "etc/cron.deny")},
 	})
@@ -797,7 +797,6 @@ func TestStreamMultiplePathVariantsAreScanned(t *testing.T) {
 
 	setCronTargets(t, cronTargets{
 		UserTabDirs:        []string{one, two, three},
-		CronJobsDirs:       []string{filepath.Join(dir, "missing-jobs")},
 		SystemPaths:        []string{filepath.Join(dir, "missing-system")},
 		AccessControlFiles: []string{filepath.Join(dir, "missing-acl")},
 	})
@@ -820,40 +819,12 @@ func TestStreamMultiplePathVariantsAreScanned(t *testing.T) {
 	}
 }
 
-func TestStreamCronJobsDirCoverage(t *testing.T) {
-	dir := t.TempDir()
-	jobsDir := filepath.Join(dir, "usr/lib/cron/jobs")
-	writeFile(t, filepath.Join(jobsDir, "dave"), "0 5 * * * /opt/d.sh\n")
-
-	setCronTargets(t, cronTargets{
-		UserTabDirs:        []string{filepath.Join(dir, "missing")},
-		CronJobsDirs:       []string{jobsDir},
-		SystemPaths:        []string{filepath.Join(dir, "missing-system")},
-		AccessControlFiles: []string{filepath.Join(dir, "missing-acl")},
-	})
-
-	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
-	if err != nil {
-		t.Fatalf("Stream: %v", err)
-	}
-	var seen bool
-	for _, r := range recs {
-		if r.Data["source_type"] == string(cronSourceCronJobFile) && r.Username == "dave" {
-			seen = true
-		}
-	}
-	if !seen {
-		t.Errorf("expected a cron_job_file record for user dave")
-	}
-}
-
 func TestStreamEmitsUserTabRecords(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "user_tabs", "alice"), "0 7 * * * /opt/x.sh\n")
 
 	setCronTargets(t, cronTargets{
 		UserTabDirs:        []string{filepath.Join(dir, "user_tabs")},
-		CronJobsDirs:       []string{filepath.Join(dir, "missing")},
 		SystemPaths:        []string{filepath.Join(dir, "missing-system")},
 		AccessControlFiles: []string{filepath.Join(dir, "missing-acl")},
 	})
@@ -971,7 +942,6 @@ func TestCrontabRunnerUsesSystemPath(t *testing.T) {
 func cronFixtureTargets(dir string) cronTargets {
 	return cronTargets{
 		UserTabDirs:        []string{filepath.Join(dir, "user_tabs")},
-		CronJobsDirs:       []string{filepath.Join(dir, "cron_jobs")},
 		SystemPaths:        []string{filepath.Join(dir, "etc/crontab"), filepath.Join(dir, "etc/cron.d")},
 		AccessControlFiles: []string{filepath.Join(dir, "etc/cron.allow"), filepath.Join(dir, "etc/cron.deny")},
 	}
@@ -1041,7 +1011,7 @@ func TestCronStreamEmitsCollectionStatus(t *testing.T) {
 		"crontab_commands_succeeded": 1,
 		"crontab_commands_empty":     0,
 		"crontab_commands_failed":    0,
-		"artifacts_skipped":          4, // cron_jobs, etc/crontab, etc/cron.d, cron.deny
+		"artifacts_skipped":          3, // etc/crontab, etc/cron.d, cron.deny
 		"read_errors":                0,
 		"scan_errors":                0,
 		"error_records_emitted":      0,
@@ -1069,7 +1039,7 @@ func TestCronStreamMissingSourcesAreNotErrors(t *testing.T) {
 		"termination":       "completed",
 		"partial":           false,
 		"records_emitted":   0,
-		"artifacts_skipped": 6,
+		"artifacts_skipped": 5,
 	})
 }
 
@@ -1108,7 +1078,7 @@ func TestCronStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 		"termination":           "completed",
 		"partial":               true,
 		"error_records_emitted": 1,
-		"artifacts_skipped":     5,
+		"artifacts_skipped":     4,
 	})
 	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
 	if sourceErrors[tabs] != errText {
@@ -1346,8 +1316,8 @@ func TestCronStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(tabsDir, 0o755) })
 	setCronTargets(t, cronTargets{
-		UserTabDirs:  []string{linkOne, tabsDir, linkTwo},
-		CronJobsDirs: []string{missing, missing},
+		UserTabDirs: []string{linkOne, tabsDir, linkTwo},
+		SystemPaths: []string{missing, missing},
 	})
 
 	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
@@ -1602,5 +1572,18 @@ func TestCronStreamLinkedFileKeepsEachSource(t *testing.T) {
 	}
 	if got[string(cronSourceUserTab)] != 1 || got[string(cronSourceSystemCrontab)] != 1 {
 		t.Errorf("file records by source_type = %v, want one user_tab and one system_crontab", got)
+	}
+}
+
+// /usr/lib/cron/jobs is the at(1) spool, which at_jobs collects. cron_jobs
+// must not read it.
+func TestCronDefaultTargetsLeaveAtSpool(t *testing.T) {
+	v := reflect.ValueOf(cronTargetsResolver())
+	for i := range v.NumField() {
+		for _, p := range v.Field(i).Interface().([]string) {
+			if p == "/usr/lib/cron/jobs" || strings.HasSuffix(p, "/at/jobs") {
+				t.Errorf("cron_jobs target %s = %s, want no at(1) spool path", v.Type().Field(i).Name, p)
+			}
+		}
 	}
 }
