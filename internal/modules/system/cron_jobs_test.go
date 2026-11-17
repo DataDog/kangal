@@ -1809,3 +1809,35 @@ func TestCronStreamCrontabOutputKeepsStderr(t *testing.T) {
 		t.Errorf("crontab command WaitDelay = %v, want 5s", (*last).WaitDelay)
 	}
 }
+
+// A command-only job has no source timestamp: it uses the run's collection
+// time with the OUT-2 collection_time token.
+func TestCronStreamCommandOnlyUsesCollectionTime(t *testing.T) {
+	dir := t.TempDir()
+	reconcileUser(t)
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return "0 7 * * * /opt/a.sh\n", "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	status := cronStatus(t, recs)
+	var found bool
+	for _, r := range recs {
+		if r.Data["source_type"] != string(cronSourceCommandOnly) {
+			continue
+		}
+		found = true
+		if !r.Collected.Equal(status.Collected) || !r.EventTime.Equal(status.Collected) ||
+			r.EventTimeDesc != "collection_time (crontab -l output has no source timestamp)" {
+			t.Errorf("command-only Collected/EventTime/EventTimeDesc = %v/%v/%q, want the run collection time %v",
+				r.Collected, r.EventTime, r.EventTimeDesc, status.Collected)
+		}
+	}
+	if !found {
+		t.Fatal("no command-only job record")
+	}
+}

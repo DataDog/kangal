@@ -70,13 +70,13 @@ The last record of each run, with counters and the run outcome. A sink failure p
 
 **Source:** Derived — source timestamp selection
 
-File-backed records use file creation time, then modification time. Command-only jobs use command invocation time. `crontab_output`, error and status records use collection time. These times do not show when a scheduled command ran.
+File-backed records use file creation time, then modification time. Command-only jobs, `crontab_output`, error and status records use the collection time of the run. These times do not show when a scheduled command ran.
 
 ### `event_time_desc`
 
 **Source:** Derived — selected timestamp source
 
-Names the source used for `event_time`. `crontab_output` records use `collection_time (crontab -l output has no source timestamp)`. Error records use `collection_time (collection error record)`. The status record uses `collection_time (status record)`.
+Names the source used for `event_time`. Command-only jobs and `crontab_output` records use `collection_time (crontab -l output has no source timestamp)`. Error records use `collection_time (collection error record)`. The status record uses `collection_time (status record)`.
 
 ### `data.record_kind`
 

@@ -1052,7 +1052,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		for _, fp := range sortedKeys(cmdCtx.Jobs) {
 			for _, cmdJob := range cmdCtx.Jobs[fp] {
-				rec := buildCommandOnlyRecord(username, cmdCtx, cmdJob, fp)
+				rec := buildCommandOnlyRecord(stats.collectedAt, username, cmdCtx, cmdJob, fp)
 				if rec == nil {
 					continue
 				}
@@ -1566,8 +1566,10 @@ func detectCommentedJob(commentText string, isSystemCrontab bool) (parsedCronLin
 	return ln, true
 }
 
-func buildCommandOnlyRecord(username string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
-	now := time.Now().UTC()
+// buildCommandOnlyRecord builds the record for a crontab -l job with no file
+// match. The output has no source timestamp, so the record uses the run's
+// collection time (OUT-2).
+func buildCommandOnlyRecord(collectedAt time.Time, username string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
 	data := jobLineData(cmdJob.Line)
 	data["source_type"] = string(cronSourceCommandOnly)
 	data["record_kind"] = cronKindJob
@@ -1599,9 +1601,9 @@ func buildCommandOnlyRecord(username string, cmdCtx cronCommandContext, cmdJob c
 		Category:      cronCategory,
 		Hostname:      cachedHostname(),
 		Username:      username,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "crontab -l invocation time (no on-disk file source)",
+		Collected:     collectedAt,
+		EventTime:     collectedAt,
+		EventTimeDesc: cronOutputTimeDesc,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
@@ -1628,6 +1630,9 @@ func cronBytesFields(name, value string) map[string]any {
 	return fields
 }
 
+// cronOutputTimeDesc labels the time of records from crontab -l output.
+const cronOutputTimeDesc = "collection_time (crontab -l output has no source timestamp)"
+
 // buildCrontabOutputRecord builds the crontab_output record for one crontab -l
 // run that succeeded. A non-empty stderr is kept too.
 func buildCrontabOutputRecord(collectedAt time.Time, username string, run cronCommandRun) types.Record {
@@ -1647,7 +1652,7 @@ func buildCrontabOutputRecord(collectedAt time.Time, username string, run cronCo
 		Username:      username,
 		Collected:     collectedAt,
 		EventTime:     collectedAt,
-		EventTimeDesc: "collection_time (crontab -l output has no source timestamp)",
+		EventTimeDesc: cronOutputTimeDesc,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
