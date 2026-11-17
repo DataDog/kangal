@@ -57,7 +57,7 @@ func TestParseLastCoreHooksPathFromFileSymlinkFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := parseConfigFileWithTimeout(t, link)
-	want := coreHooksPathFileResult{raw: "/tmp/followed-hooks", defined: true}
+	want := coreHooksPathFileResult{raw: "/tmp/followed-hooks", defined: true, symlinkTarget: target}
 	if res != want {
 		t.Fatalf("symlinked config: got %+v, want %+v", res, want)
 	}

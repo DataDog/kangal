@@ -90,7 +90,7 @@ func TestGitHooksSystemInstallsDefaultSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			installs, defaultIndex := gitHooksSystemInstalls(p)
+			installs, defaultIndex, _ := gitHooksSystemInstalls(p)
 			got := installs[defaultIndex]
 			want := []string{tt.wantShare(p), p.etcGitconfig}
 			if got.install != tt.wantInstall || !slices.Equal(got.files, want) {

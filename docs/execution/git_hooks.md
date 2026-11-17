@@ -222,11 +222,12 @@ Absolute path after the collector resolves a relative `core.hooksPath` against t
 
 **Source:** Derived — boolean
 
-`true` when the winning or a higher config scope has a `hooksPath` error.
+The value is `true` when the winning or a higher config scope has a `hooksPath` error.
 An error is a malformed `hooksPath` value, or a config path whose target is a FIFO, directory or other non-regular file.
 The collector follows a symlinked config path, as Git does.
 The collector does not read a non-regular target, so the value that Git reads stays unknown.
 For a usable repo-local winner, this flag does not include lower-scope errors.
+See `config_errors` for the path and error text of each unusable file.
 A usable system or global value can remain in `core_hooks_path_raw` and `core_hooks_path_resolved` with a higher-scope error.
 An error in one file does not remove a value from a different file of the same scope.
 For example, a FIFO at `$GIT_DIR/config` does not remove the `$GIT_COMMON_DIR/config` value.
@@ -252,7 +253,7 @@ For **`repo_local`**, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`.
 For **`global`**, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`.
 For **`system`**, the path is a system file of Apple Git, the default `git` on macOS.
 See [System config per Git installation](#system-config-per-git-installation).
-Omitted when `core.hooksPath` is not defined in any consulted scope.
+The field is not present when `core.hooksPath` is not defined in any consulted scope.
 Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
 
 <span id="system-config-per-git-installation"></span>
@@ -273,6 +274,8 @@ In each installation, the last file that sets `core.hooksPath` wins, as in Git.
 Git shows the scope of the `usr/share/git-core/gitconfig` file as `unknown`.
 The collector reports this file with scope `system`, because Git reads it before `/etc/gitconfig`.
 The collector lists an Apple installation only when its developer directory exists, or when it is the default installation.
+The collector always evaluates the two Homebrew installations.
+A Homebrew installation is present when its `gitconfig` path exists.
 
 The `core_hooks_path_*` fields use the default Apple Git installation.
 The collector selects the default installation from the selected developer directory:
@@ -281,31 +284,66 @@ The collector selects the default installation from the selected developer direc
 2. Otherwise, the collector uses Xcode if `/Applications/Xcode.app/Contents/Developer` exists.
 3. Otherwise, the collector uses the Command Line Tools.
 
-A link target that is not the Command Line Tools directory is an Xcode developer directory, with installation name `apple_xcode`.
-The collector then reads `<target>/usr/share/git-core/gitconfig`, then `/etc/gitconfig`.
+A link target that is not the Command Line Tools developer directory is an Xcode developer directory, with installation name `apple_xcode`.
+The collector then reads `<target>/usr/share/git-core/gitconfig`, then `/etc/gitconfig`, in read order.
 If this target is not `/Applications/Xcode.app/Contents/Developer`, the collector adds it as one more `apple_xcode` entry.
-Use `config_origin` to tell the two `apple_xcode` entries apart.
+When the value comes from the `usr/share/git-core/gitconfig` file, `config_origin` tells the two `apple_xcode` entries apart.
+When the value comes from `/etc/gitconfig`, the two entries are identical, because both read the same file.
+Then the array order tells them apart: the selected Xcode entry comes after the `apple_clt` entry.
+The `default_git_install` field of the `collection_status` record names the default installation.
 The values of all installations are in `core_hooks_path_system_candidates`.
-A truncated or invalid system file of a different installation also sets `core_hooks_path_config_truncated` or `core_hooks_path_config_error`.
+When no repo-local or global value wins, a truncated or invalid system file of a different installation also sets the repository flags.
+These flags are `core_hooks_path_config_truncated` and `core_hooks_path_config_error`.
 Such a file does not change the winning value.
+When the present installations have different system values, the affected hook rows carry the uncertainty reason `system_config_differs_by_git_install`.
 Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do not change which files the collector reads.
 
 ### `data.core_hooks_path_system_candidates`
 
 **Source:** Filesystem — parsed system config values
 
-An array with one object for each Git installation whose system config sets `core.hooksPath`.
-The order is `apple_xcode`, `apple_clt`, the selected Xcode if it is a different directory, `homebrew_arm64`, then `homebrew_x86_64`.
+The field is an array with one object for each Git installation whose system config sets `core.hooksPath`.
+The array also has an object for each installation with a truncated or invalid system file, also when that installation sets no value.
+The order is `apple_xcode`, `apple_clt`, the selected Xcode if it is a different developer directory, `homebrew_arm64`, then `homebrew_x86_64`.
 Each object has these keys:
 
 - `git_install`: the installation name, from the table in [System config per Git installation](#system-config-per-git-installation).
-- `config_origin`: the absolute path to the file that supplied the value.
-- `raw`: the decoded value.
-- `resolved`: the absolute directory, with relative values resolved against the work tree. Not present when the value is empty or `/dev/null`.
+- `config_origin`: the absolute path to the file that supplied the value. The key is not present when the installation sets no value.
+- `config_symlink_target`: the link text when `config_origin` is a symlink. The collector reads one level and does not validate it again.
+- `raw`: the decoded value, at full length. The key is not present when the installation sets no value.
+- `resolved`: the absolute directory, with relative values resolved against the work tree. The key is not present when the value is empty or `/dev/null`.
+- `config_truncated`: `true` when a system file of this installation was not read completely. The key is present only when it is `true`.
+- `config_error`: `true` when a system file of this installation has a `hooksPath` error. The key is present only when it is `true`.
+- `config_errors`: the unusable system files of this installation, with the same shape as the repository `config_errors` field.
 
 The field is present whatever scope wins.
 A repo-local or global value overrides every candidate for that repository.
-The field is not present when no installation sets `core.hooksPath`.
+The field is not present when no installation sets `core.hooksPath` and no system file is truncated or invalid.
+
+### `data.config_errors`
+
+**Source:** Filesystem — config open and read errors
+
+The field is an array with one object for each consulted config file that exists but cannot be used.
+The collector includes files from every scope and every Git installation, whatever scope wins.
+A file cannot be used when it is a FIFO, a directory or another non-regular target, or when an open or read fails.
+Each object has these keys:
+
+- `path`: the config path that the collector opened.
+- `error`: the Go error text.
+
+A missing file is not an error. A file that is too large is reported by `core_hooks_path_config_truncated` only.
+The field is not present when every consulted file can be used.
+
+### `data.core_hooks_path_config_symlink_target`
+
+**Source:** Filesystem — `readlink` on the config origin
+
+The link text when `core_hooks_path_config_origin` is a symlink.
+The collector follows the link to read the config, as Git does.
+The collector reads the link text one level and does not validate it again.
+Shared hook records carry this field next to their `core_hooks_path_config_origin`.
+The field is not present when the config origin is not a symlink.
 
 ### `data.core_hooks_path_scope`
 
@@ -618,13 +656,21 @@ If a shared hooksPath directory is **missing, unreadable, or not a directory**, 
 
 **Source:** Derived — boolean (execution-model caveat)
 
-`true` when the emitted **`active_by_git`** value should not be treated as definitive. It is set for recognized executable rows because **`active_by_git`** is computed from on-disk config only — the module still cannot see environment, `include`/`includeIf`, or per-worktree `config.worktree` overrides (`config_includes_env_not_evaluated`); for whole-directory placeholders whose directory-active conclusion has the same residual-config scope; for recognized executable `default_hooks` / `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or a `core.hooksPath` value was malformed or not read from a non-regular config target (see **`core_hooks_path_config_error`**); for recognized executable hook names that only matched case-insensitively; and for recognized stat-failure placeholders whose execute bit could not be established. **`submodule_hooks`** rows are not affected by the parent repository's `core.hooksPath` truncation or parse errors, but recognized executable submodule rows still carry `config_includes_env_not_evaluated` because the parent row does not parse the submodule's own config. Non-hook-named or known non-executable files are not flagged. `active_by_git` itself stays a clean boolean; this separate flag carries the uncertainty so consumers can treat such rows with appropriate caution.
+`true` when the emitted **`active_by_git`** value should not be treated as definitive. It is set for recognized executable rows because **`active_by_git`** is computed from on-disk config only — the module still cannot see environment, `include`/`includeIf`, or per-worktree `config.worktree` overrides (`config_includes_env_not_evaluated`); for whole-directory placeholders whose directory-active conclusion has the same residual-config scope; for recognized executable `default_hooks` / `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or had a config error (see **`core_hooks_path_config_error`**); for recognized executable hook names that only matched case-insensitively; and for recognized stat-failure placeholders whose execute bit could not be established. **`submodule_hooks`** rows are not affected by the parent repository's `core.hooksPath` truncation or parse errors, but recognized executable submodule rows still carry `config_includes_env_not_evaluated` because the parent row does not parse the submodule's own config. Non-hook-named or known non-executable files are not flagged. `active_by_git` itself stays a clean boolean; this separate flag carries the uncertainty so consumers can treat such rows with appropriate caution.
+A config error is a malformed `core.hooksPath` value or a non-regular config target.
+The flag is also set when the present Git installations have different system values (reason `system_config_differs_by_git_install`).
 
 ### `data.active_by_git_uncertain_reasons`
 
 **Source:** Derived — string array
 
-Present with **`active_by_git_uncertain`**. Known values are **`config_includes_env_not_evaluated`** (on-disk system + global + repo-local config was merged, but environment overrides, `include`/`includeIf`, and per-worktree `config.worktree` are still unread), **`core_hooks_path_config_truncated`**, **`core_hooks_path_config_error`**, **`hook_name_case_mismatch`**, **`hook_stat_failed`**, and **`hook_executable_unknown`**.
+Present with **`active_by_git_uncertain`**. Known values are **`config_includes_env_not_evaluated`** (on-disk system + global + repo-local config was merged, but environment overrides, `include`/`includeIf`, and per-worktree `config.worktree` are still unread), **`core_hooks_path_config_truncated`**, **`core_hooks_path_config_error`**, **`system_config_differs_by_git_install`**, **`hook_name_case_mismatch`**, **`hook_stat_failed`**, and **`hook_executable_unknown`**.
+
+The reason `system_config_differs_by_git_install` means that the Git installations on the host have different system-scope `core.hooksPath` values.
+The collector computes `active_by_git` for the default Apple Git.
+A different `git` binary can use a different hooks directory.
+The collector compares only present installations, and skips an installation with a truncated or invalid file.
+The reason applies only when no repo-local or global value wins.
 
 ### `data.sha1`
 
@@ -1054,11 +1100,27 @@ Derived from the provider or parser: read or not-directory failures for deduplic
 
 Derived from the provider or parser: hook records for which the hook content was read but the symlink text was not available.
 
+### `data.default_git_install`
+
+**Source:** Derived — default Apple Git selection
+
+The Apple Git installation that the `core_hooks_path_*` fields of the run use: `apple_xcode` or `apple_clt`.
+See [System config per Git installation](#system-config-per-git-installation).
+The field is always present on the status record.
+
+### `data.xcode_select_link_error`
+
+**Source:** Filesystem — `readlink` on `/var/db/xcode_select_link`
+
+The Go error text when the collector cannot read `/var/db/xcode_select_link` as a symlink, for a reason other than "not exist".
+The collector then applies the Xcode and Command Line Tools rule, and sets `partial`.
+The field is not present when the link was read or does not exist.
+
 ### `data.partial`
 
 **Source:** Kangal record construction
 
-Derived from the provider or parser: `true` when acquisition, prepare, walk, a non-symlink source issue, observation, repository resolution, or any parser error reports incomplete coverage. Symlink-not-followed issues alone do not set it.
+Derived from the provider or parser: `true` when acquisition, prepare, walk, a non-symlink source issue, observation, repository resolution, or any parser error reports incomplete coverage. An `xcode_select_link_error` also sets it. Symlink-not-followed issues alone do not set it.
 
 ### `data.source_type`
 
@@ -1470,6 +1532,7 @@ its `data` object shows all status field names with small illustrative counts:
     "commondir_errors": 0,
     "shared_hook_read_errors": 0,
     "hook_symlink_read_errors": 0,
+    "default_git_install": "apple_clt",
     "partial": false
   }
 }

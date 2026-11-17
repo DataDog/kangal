@@ -3405,7 +3405,7 @@ func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	baseInstalls, baseDefault := gitHooksSystemInstalls(currentGitHooksSystemPaths())
+	baseInstalls, baseDefault, _ := gitHooksSystemInstalls(currentGitHooksSystemPaths())
 	for _, install := range baseInstalls[:4] {
 		if want := wantFiles[install.install]; !slices.Equal(install.files, want) {
 			t.Fatalf("%s files = %v, want %v", install.install, install.files, want)
@@ -3424,7 +3424,7 @@ func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
 			for _, name := range []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"} {
 				t.Setenv(name, tt.value)
 			}
-			installs, defaultIndex := gitHooksSystemInstalls(currentGitHooksSystemPaths())
+			installs, defaultIndex, _ := gitHooksSystemInstalls(currentGitHooksSystemPaths())
 			if !reflect.DeepEqual(installs, baseInstalls) || defaultIndex != baseDefault {
 				t.Errorf("environment %q changed the system candidates: got %v (default %d), want %v (default %d)",
 					tt.value, installs, defaultIndex, baseInstalls, baseDefault)
