@@ -19,7 +19,7 @@ Cron files define recurring commands and can hold persistence. A parsed schedule
 
 Kangal reads cron files and access-control lists, then compares active user jobs with a separate `crontab -l` read. It keeps source text, commented jobs, and unmatched command entries. System jobs use daemon-state evidence instead of the user-command comparison.
 
-As root, Kangal runs `crontab -u <user> -l` for each user that has a user tab file or a cron jobs file. System crontab files do not add users. As a normal user, Kangal runs `crontab -l` for the account that runs Kangal. Kangal gets the account name from the account database. `USER` and `LOGNAME` do not change the account name. If the lookup fails, Kangal uses `uid:<n>` as the name. Kangal runs `/usr/bin/crontab` by its full path.
+As root, Kangal runs `crontab -u <user> -l` for each user that has a user tab file or a cron jobs file. System crontab files do not add users. As a normal user, Kangal runs `crontab -l` for the account that runs Kangal. Kangal gets the account name from the account database. `USER` and `LOGNAME` do not change the account name. If the lookup fails, Kangal uses `uid:<n>` as the name and emits a `collection_error` record. Kangal runs `/usr/bin/crontab` by its full path.
 
 Kangal emits a `collection_error` record for each source that it cannot read. It ends each run with one `collection_status` record. A path that does not exist is absent, not an error. A user without a crontab is also absent. Linked paths to one directory give one error record. As a normal user, Kangal cannot read the user tab directories, so the status record has `partial: true`.
 
@@ -85,7 +85,7 @@ Zero job counts with `partial: false` support an empty result for the configured
 
 **Source:** Cron source file or parsed command output
 
-Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. On a `collection_error` record, it identifies the failed source role. `crontab_command` identifies a failed `crontab -l` run. The status record does not include this key.
+Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. On a `collection_error` record, it identifies the failed source role. `crontab_command` identifies a failed `crontab -l` run. `account_lookup` identifies a failed lookup of the account that runs Kangal. The status record does not include this key.
 
 ### `data.path`
 
@@ -481,7 +481,7 @@ Last daemon exit status, when available.
 
 **Source:** Derived — failed source name
 
-Name of the failed source on a `collection_error` record. It is the path for a filesystem source. It is the command for a `crontab -l` run. The same name is a key in `source_errors`.
+Name of the failed source on a `collection_error` record. It is the path for a filesystem source. It is the command for a `crontab -l` run. It is `user.Current` for the account lookup. The same name is a key in `source_errors`.
 
 macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. Kangal resolves each failed path to its canonical path. It reports each canonical path once, under the first configured path.
 
@@ -496,6 +496,18 @@ Error text of the failed source, unchanged. Only `collection_error` records incl
 **Source:** `crontab -l` command result
 
 Command of the failed run on a `crontab -l` error record: `crontab -u <user> -l` as root, or `crontab -l` as a normal user.
+
+### `data.uid`
+
+**Source:** Derived — real user ID of the Kangal process
+
+User ID of the account that runs Kangal. Only `account_lookup` error records include this field.
+
+### `data.fallback_name`
+
+**Source:** Derived — `uid:<n>`
+
+Name that Kangal used for `crontab -l` after the account lookup failed. Only `account_lookup` error records include this field.
 
 ### `data.termination`
 

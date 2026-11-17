@@ -627,11 +627,11 @@ func withDaemonStatus(t *testing.T, info statusInfo) {
 // non-root it can only ever be the current user (matches macOS crontab(1) behavior).
 func reconcileUser(t *testing.T) string {
 	t.Helper()
-	if u := currentUsername(); u != "" {
-		return u
+	username, err := currentUsername()
+	if err != nil {
+		t.Logf("account lookup failed; using %q: %v", username, err)
 	}
-	t.Skip("cannot determine current username for reconciliation test")
-	return ""
+	return username
 }
 
 func TestReconciliationMatchedFlagsBothSeen(t *testing.T) {
@@ -907,8 +907,8 @@ func TestCurrentUsernameIgnoresEnvironment(t *testing.T) {
 	})
 	t.Setenv("USER", "decoy")
 	t.Setenv("LOGNAME", "decoy")
-	if got := currentUsername(); got != "analyst" {
-		t.Errorf("currentUsername() = %q, want %q", got, "analyst")
+	if got, err := currentUsername(); got != "analyst" || err != nil {
+		t.Errorf("currentUsername() = %q, %v; want %q, nil", got, err, "analyst")
 	}
 }
 
@@ -925,8 +925,8 @@ func TestCurrentUsernameFallsBackToUID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withCronCurrentUser(t, tc.lookup)
-			if got := currentUsername(); got != want {
-				t.Errorf("currentUsername() = %q, want %q", got, want)
+			if got, err := currentUsername(); got != want || err == nil {
+				t.Errorf("currentUsername() = %q, %v; want %q and an error", got, err, want)
 			}
 		})
 	}
@@ -1331,4 +1331,58 @@ func TestStreamCrontabOutputScanErrorEmitsCollectionError(t *testing.T) {
 		"scan_errors":                1,
 		"error_records_emitted":      1,
 	})
+}
+
+// A failed account lookup still runs crontab -l under the uid fallback name,
+// and it gives one collection_error (OUT-7).
+func TestCronStreamAccountLookupFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root runs crontab -u for each tab owner; it does not look up its own account")
+	}
+	fallback := fmt.Sprintf("uid:%d", os.Getuid())
+	for _, tc := range []struct {
+		name    string
+		lookup  func() (*user.User, error)
+		wantErr string
+	}{
+		{name: "lookup error", lookup: func() (*user.User, error) { return nil, errors.New("no account database") }, wantErr: "no account database"},
+		{name: "empty username", lookup: func() (*user.User, error) { return &user.User{}, nil }, wantErr: "account database returned an empty user name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCronCurrentUser(t, tc.lookup)
+			var requested []string
+			withCrontabRunner(t, func(_ context.Context, username string) (string, string, error) {
+				requested = append(requested, username)
+				return "0 7 * * * /opt/a.sh\n", "crontab -l (test)", nil
+			})
+
+			recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			if !slices.Equal(requested, []string{fallback}) {
+				t.Errorf("crontab -l users = %q, want [%s]", requested, fallback)
+			}
+			var lookupErr *types.Record
+			for i, r := range cronErrors(recs) {
+				if r.Data["source_type"] == "account_lookup" {
+					lookupErr = &cronErrors(recs)[i]
+				}
+			}
+			if lookupErr == nil {
+				t.Fatalf("no account_lookup collection_error in %d records", len(recs))
+			}
+			if lookupErr.Data["source"] != "user.Current" || lookupErr.Data["uid"] != os.Getuid() ||
+				lookupErr.Data["fallback_name"] != fallback || lookupErr.Data["error"] != tc.wantErr {
+				t.Errorf("account_lookup collection_error data = %v", lookupErr.Data)
+			}
+			status := cronStatus(t, recs)
+			checkCronCounters(t, status, map[string]any{"partial": true, "termination": "completed"})
+			if sourceErrors, _ := status.Data["source_errors"].(map[string]string); sourceErrors["user.Current"] != tc.wantErr {
+				t.Errorf("source_errors = %v", status.Data["source_errors"])
+			}
+		})
+	}
 }

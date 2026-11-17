@@ -304,6 +304,9 @@ const (
 	cronSourceCommandOnly   cronSourceType = "command_only"
 	// cronSourceCrontabCommand labels a collection_error for crontab -l.
 	cronSourceCrontabCommand cronSourceType = "crontab_command"
+	// cronSourceAccountLookup labels a collection_error for the lookup of the
+	// account that runs Kangal.
+	cronSourceAccountLookup cronSourceType = "account_lookup"
 )
 
 // Values written to the data.record_kind field.
@@ -911,9 +914,6 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 	}
 
-	// Build user list for command reconciliation.
-	users := collectReconcileUsers(bundles)
-
 	// Run `crontab -l` per user when not disabled. Parse the complete command
 	// output so matched file-backed jobs can be enriched with runtime context,
 	// while command-only jobs retain the full command output as their only
@@ -923,6 +923,13 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	cmdContextsByUser := map[string]cronCommandContext{}
 	cmdErrorsByUser := map[string]cronCommandError{}
 	if !crontabDisabled {
+		// Build user list for command reconciliation.
+		users, lookupErr := collectReconcileUsers(bundles)
+		if lookupErr != nil {
+			if err := emitCronAccountLookupError(fn, stats, users, lookupErr); err != nil {
+				return 0, err
+			}
+		}
 		for _, user := range users {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
@@ -1051,17 +1058,18 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	return len(bundles), nil
 }
 
-func collectReconcileUsers(bundles map[string]*fileBundle) []string {
+// collectReconcileUsers returns the users for crontab -l. As a normal user,
+// it also returns the account lookup error, with the uid fallback name as the
+// one user.
+func collectReconcileUsers(bundles map[string]*fileBundle) ([]string, error) {
 	// crontab(1) on macOS only honors `-u <user>` for root callers. Running
 	// `crontab -l` as a non-root user always returns that user's own crontab
 	// regardless of the requested user, so attempting per-user iteration would
 	// produce duplicated, mis-attributed runtime evidence. Restrict the
 	// reconciliation set to the current user when we are not root.
 	if os.Geteuid() != 0 {
-		if u := currentUsername(); u != "" {
-			return []string{u}
-		}
-		return nil
+		username, err := currentUsername()
+		return []string{username}, err
 	}
 
 	seen := map[string]struct{}{}
@@ -1086,7 +1094,18 @@ func collectReconcileUsers(bundles map[string]*fileBundle) []string {
 		out = append(out, u)
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
+}
+
+// emitCronAccountLookupError emits the collection_error for a failed lookup of
+// the account that runs Kangal. crontab -l still runs under the fallback name.
+func emitCronAccountLookupError(fn func(types.Record) error, stats *cronStats, users []string, lookupErr error) error {
+	fallback := ""
+	if len(users) > 0 {
+		fallback = users[0]
+	}
+	fields := map[string]any{"uid": os.Getuid(), "fallback_name": fallback}
+	return stats.emitSourceError(fn, cronSourceAccountLookup, "user.Current", "", lookupErr, fields)
 }
 
 // cronCurrentUser returns the account that runs Kangal. Tests replace it
@@ -1097,17 +1116,24 @@ var cronCurrentUser = user.Current
 // the account name from the account database. This is the account that
 // `crontab -l` reads without -u. It never reads USER or LOGNAME, which the
 // caller's shell controls (pitfall C1). If the lookup fails or returns no
-// name, it returns "uid:<n>" with the real uid. Then `crontab -l` still runs
-// and its records keep a label (OUT-7).
-func currentUsername() string {
+// name, it returns "uid:<n>" with the real uid and the error. Then
+// `crontab -l` still runs, its records keep a label, and the caller reports
+// the error (OUT-7).
+func currentUsername() (string, error) {
 	u, err := cronCurrentUser()
 	if err == nil && u.Username != "" {
-		return u.Username
+		return u.Username, nil
+	}
+	if err == nil {
+		err = errCronEmptyUsername
 	}
 	fallback := fmt.Sprintf("uid:%d", os.Getuid())
 	log.Debug().Err(err).Str("fallback_name", fallback).Msg("cron_jobs: cannot get the name of the account that runs Kangal; using the uid as the name")
-	return fallback
+	return fallback, err
 }
+
+// errCronEmptyUsername reports an account lookup that returned no name.
+var errCronEmptyUsername = errors.New("account database returned an empty user name")
 
 type fileBundle struct {
 	entries         []fileEntry
