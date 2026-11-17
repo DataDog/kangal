@@ -21,7 +21,7 @@ Kangal reads cron files and access-control lists, then compares active user jobs
 
 As root, Kangal runs `crontab -u <user> -l` for each user that has a user tab file or a cron jobs file. System crontab files do not add users. As a normal user, Kangal runs `crontab -l` for the account that runs Kangal. Kangal gets the account name from the account database. `USER` and `LOGNAME` do not change the account name. If the lookup fails, Kangal uses `uid:<n>` as the name. Kangal runs `/usr/bin/crontab` by its full path.
 
-Kangal emits a `collection_error` record for each source that it cannot read. It ends each run with one `collection_status` record. A path that does not exist is absent, not an error. A user without a crontab is also absent. As a normal user, Kangal cannot read the user tab directories, so the status record has `partial: true`.
+Kangal emits a `collection_error` record for each source that it cannot read. It ends each run with one `collection_status` record. A path that does not exist is absent, not an error. A user without a crontab is also absent. Linked paths to one directory give one error record. As a normal user, Kangal cannot read the user tab directories, so the status record has `partial: true`.
 
 ## Record kinds
 
@@ -41,7 +41,7 @@ One `cron.allow` or `cron.deny` file, with `source_type: access_control`.
 
 ### `collection_error`
 
-One cron source that Kangal could not read: a directory, a configured path, a listed file or a `crontab -l` run. The record contains the source name and the error text.
+One cron source that Kangal could not read: a directory, a configured path, a listed file or a `crontab -l` run. A `crontab -l` run fails when the command fails or when Kangal cannot parse all of its output. The record contains the source name and the error text.
 
 ### `collection_status`
 
@@ -483,6 +483,8 @@ Last daemon exit status, when available.
 
 Name of the failed source on a `collection_error` record. It is the path for a filesystem source. It is the command for a `crontab -l` run. The same name is a key in `source_errors`.
 
+macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. Kangal resolves each failed path to its canonical path. It reports each canonical path once, under the first configured path.
+
 ### `data.error`
 
 **Source:** Derived — Go error text
@@ -535,7 +537,7 @@ Number of `collection_error` records.
 
 **Source:** Derived — counter (status record)
 
-Number of configured or listed paths that do not exist. An absent path is not an error.
+Number of configured or listed paths that do not exist. An absent path is not an error. Kangal counts each canonical path once.
 
 ### `data.read_errors`
 
@@ -547,7 +549,7 @@ Number of file and access-control records with `read_error`.
 
 **Source:** Derived — counter (status record)
 
-Number of file and access-control records with `scan_error`.
+Number of file and access-control records with `scan_error`, plus each `crontab -l` output that Kangal could not parse to the end. Each output parse failure has a `collection_error` record. The run still counts as a success in `crontab_commands_succeeded`.
 
 ### `data.crontab_commands_attempted`
 
@@ -559,7 +561,7 @@ Number of `crontab -l` runs. Each run has one of three outcomes, which the next 
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs that returned output.
+Number of `crontab -l` runs that returned output. This count includes runs whose output Kangal could not parse to the end.
 
 ### `data.crontab_commands_empty`
 

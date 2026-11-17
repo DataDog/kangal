@@ -6,6 +6,7 @@
 package system
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -1248,4 +1249,86 @@ func TestStreamSinkFailureEmitsNoStatus(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("sink calls = %d, want 1 (no status after a sink failure)", calls)
 	}
+}
+
+// Linked paths to one directory give one collection_error, under the first
+// configured path (macOS: /var/at/tabs and /usr/lib/cron/tabs link to
+// /private/var/at/tabs).
+func TestStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 000 directory")
+	}
+	dir := t.TempDir()
+	real := filepath.Join(dir, "private/var/at/tabs")
+	writeFile(t, filepath.Join(real, "alice"), "0 7 * * * /opt/a.sh\n")
+	linkOne := filepath.Join(dir, "var-at-tabs")
+	linkTwo := filepath.Join(dir, "usr-lib-cron-tabs")
+	for _, link := range []string{linkOne, linkTwo} {
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+	}
+	missing := filepath.Join(dir, "missing-jobs")
+	if err := os.Chmod(real, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(real, 0o755) })
+	setCronTargets(t, cronTargets{
+		UserTabDirs:  []string{linkOne, real, linkTwo},
+		CronJobsDirs: []string{missing, missing},
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	errs := cronErrors(recs)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %d, want 1 for one linked directory", len(errs))
+	}
+	if errs[0].Data["path"] != linkOne || errs[0].Data["source"] != linkOne {
+		t.Errorf("collection_error path/source = %v/%v, want the first configured path %s", errs[0].Data["path"], errs[0].Data["source"], linkOne)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"error_records_emitted": 1,
+		"artifacts_skipped":     1, // one absent path, configured twice
+	})
+	if sourceErrors, _ := status.Data["source_errors"].(map[string]string); len(sourceErrors) != 1 {
+		t.Errorf("source_errors = %v, want one entry", status.Data["source_errors"])
+	}
+}
+
+// A crontab -l output that the scanner cannot read to the end gives a
+// collection_error, and the status record counts it in scan_errors.
+func TestStreamCrontabOutputScanErrorEmitsCollectionError(t *testing.T) {
+	dir := t.TempDir()
+	user := reconcileUser(t)
+	setCronTargets(t, cronFixtureTargets(dir))
+	out := "0 7 * * * /opt/a.sh\n" + strings.Repeat("x", maxCronLineBytes+1) + "\n"
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return out, "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	errs := cronErrors(recs)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %d, want 1", len(errs))
+	}
+	e := errs[0]
+	if e.Data["source_type"] != "crontab_command" || e.Data["source"] != "crontab -l (test)" ||
+		e.Data["invocation"] != "crontab -l (test)" || e.Data["username"] != user ||
+		e.Data["error"] != bufio.ErrTooLong.Error() {
+		t.Errorf("collection_error data = %v", e.Data)
+	}
+	checkCronCounters(t, cronStatus(t, recs), map[string]any{
+		"partial":                    true,
+		"crontab_commands_succeeded": 1,
+		"crontab_commands_failed":    0,
+		"scan_errors":                1,
+		"error_records_emitted":      1,
+	})
 }

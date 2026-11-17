@@ -68,7 +68,7 @@ func (m cronJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 		Bool("command_disabled", m.crontabDisabled).
 		Msg("cron_jobs: resolved sources")
 
-	stats := &cronStats{collectedAt: time.Now().UTC(), sourceErrors: map[string]string{}}
+	stats := &cronStats{collectedAt: time.Now().UTC(), sourceErrors: map[string]string{}, unavailable: map[string]struct{}{}}
 	err := collectCron(ctx, targets, m.crontabDisabled, stats, stats.counting(fn))
 	return finishCron(ctx, err, stats, fn)
 }
@@ -112,6 +112,7 @@ type cronStats struct {
 	commandsEmpty       int // crontab -l reported "no crontab for <user>"
 	commandsFailed      int // other crontab -l failures, each with a collection_error
 	sourceErrors        map[string]string
+	unavailable         map[string]struct{} // canonical paths already counted or reported
 	sinkFailed          bool
 }
 
@@ -146,8 +147,16 @@ func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) err
 
 // sourceUnavailable records a configured or listed path that cannot be read.
 // A path that does not exist is absent and only counted. Any other error
-// emits a collection_error record keyed by the path (OUT-7).
+// emits a collection_error record keyed by the path (OUT-7). Paths with the
+// same canonical path (macOS links /var/at/tabs and /usr/lib/cron/tabs to
+// /private/var/at/tabs) count once, under the first path seen.
 func (s *cronStats) sourceUnavailable(fn func(types.Record) error, source cronSourceType, path string, err error) error {
+	canon := canonicalPath(path)
+	if _, seen := s.unavailable[canon]; seen {
+		log.Debug().Err(err).Str("path", path).Str("canonical_path", canon).Msg("cron_jobs: source already reported through another path; skipping")
+		return nil
+	}
+	s.unavailable[canon] = struct{}{}
 	if errors.Is(err, fs.ErrNotExist) {
 		s.artifactsSkipped++
 		log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source not present; skipping")
@@ -939,7 +948,16 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				continue
 			}
 			stats.commandsSucceeded++
-			cmdContextsByUser[user] = parseCronCommandOutput(out, invocation)
+			cmdCtx, scanErr := parseCronCommandOutput(out, invocation)
+			cmdContextsByUser[user] = cmdCtx
+			if scanErr != nil {
+				// The command ran, but Kangal could not read all of its output.
+				stats.scanErrors++
+				fields := map[string]any{"username": user, "invocation": invocation}
+				if err := stats.emitSourceError(fn, cronSourceCrontabCommand, invocation, user, scanErr, fields); err != nil {
+					return 0, err
+				}
+			}
 		}
 	}
 
@@ -1121,7 +1139,9 @@ type cronCommandJob struct {
 	LeadingComments []string
 }
 
-func parseCronCommandOutput(out, invocation string) cronCommandContext {
+// parseCronCommandOutput parses crontab -l output. It returns the jobs read
+// before a scanner failure, and the scanner error.
+func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) {
 	ctx := cronCommandContext{
 		Raw:        out,
 		Invocation: invocation,
@@ -1168,8 +1188,9 @@ func parseCronCommandOutput(out, invocation string) cronCommandContext {
 	}
 	if err := scanner.Err(); err != nil {
 		log.Debug().Err(err).Str("invocation", invocation).Msg("cron_jobs: scanner aborted on crontab -l output")
+		return ctx, err
 	}
-	return ctx
+	return ctx, nil
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
