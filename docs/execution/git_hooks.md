@@ -222,7 +222,9 @@ Absolute path after the collector resolves a relative `core.hooksPath` against t
 
 **Source:** Derived — boolean
 
-`true` when the winning or a higher config scope has a parsed `hooksPath` error.
+`true` when the winning or a higher config scope has a `hooksPath` error.
+An error is a malformed `hooksPath` value, or a config path that is a symlink, FIFO, directory or other non-regular file.
+The collector does not follow or read such a path, so Git can read a value that the collector cannot see.
 For a usable repo-local winner, this flag does not include lower-scope errors.
 A usable system or global value can remain in `core_hooks_path_raw` and `core_hooks_path_resolved` with a higher-scope error.
 Recognised executable rows then carry `active_by_git_uncertain` with reason `core_hooks_path_config_error`.
@@ -548,7 +550,7 @@ If a shared hooksPath directory is **missing, unreadable, or not a directory**, 
 
 **Source:** Derived — boolean (execution-model caveat)
 
-`true` when the emitted **`active_by_git`** value should not be treated as definitive. It is set for recognized executable rows because **`active_by_git`** is computed from on-disk config only — the module still cannot see environment, `include`/`includeIf`, or per-worktree `config.worktree` overrides (`config_includes_env_not_evaluated`); for whole-directory placeholders whose directory-active conclusion has the same residual-config scope; for recognized executable `default_hooks` / `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or a parsed `core.hooksPath` value was malformed (see **`core_hooks_path_config_error`**); for recognized executable hook names that only matched case-insensitively; and for recognized stat-failure placeholders whose execute bit could not be established. **`submodule_hooks`** rows are not affected by the parent repository's `core.hooksPath` truncation or parse errors, but recognized executable submodule rows still carry `config_includes_env_not_evaluated` because the parent row does not parse the submodule's own config. Non-hook-named or known non-executable files are not flagged. `active_by_git` itself stays a clean boolean; this separate flag carries the uncertainty so consumers can treat such rows with appropriate caution.
+`true` when the emitted **`active_by_git`** value should not be treated as definitive. It is set for recognized executable rows because **`active_by_git`** is computed from on-disk config only — the module still cannot see environment, `include`/`includeIf`, or per-worktree `config.worktree` overrides (`config_includes_env_not_evaluated`); for whole-directory placeholders whose directory-active conclusion has the same residual-config scope; for recognized executable `default_hooks` / `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or a `core.hooksPath` value was malformed or not read from a non-regular config path (see **`core_hooks_path_config_error`**); for recognized executable hook names that only matched case-insensitively; and for recognized stat-failure placeholders whose execute bit could not be established. **`submodule_hooks`** rows are not affected by the parent repository's `core.hooksPath` truncation or parse errors, but recognized executable submodule rows still carry `config_includes_env_not_evaluated` because the parent row does not parse the submodule's own config. Non-hook-named or known non-executable files are not flagged. `active_by_git` itself stays a clean boolean; this separate flag carries the uncertainty so consumers can treat such rows with appropriate caution.
 
 ### `data.active_by_git_uncertain_reasons`
 

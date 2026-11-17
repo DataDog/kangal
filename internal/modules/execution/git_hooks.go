@@ -1154,14 +1154,19 @@ type coreHooksPathFileResult struct {
 // maxConfigLineBytes (bufio.ErrTooLong), or a continued logical line exceeded maxConfigLineBytes.
 // When truncated, a core.hooksPath defined past the cut would be invisible, so the caller must
 // surface that uncertainty rather than trusting !defined. configError is set separately when a
-// parsed core.hooksPath value is malformed (for example an invalid double-quoted escape).
+// parsed core.hooksPath value is malformed (for example an invalid double-quoted escape), and when
+// the config path is a symlink, FIFO or other non-regular file, which Kangal does not follow or read.
 func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
-	f, err := os.Open(cfgPath)
+	f, err := openGitConfigFile(cfgPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return coreHooksPathFileResult{}
 		}
 		log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: open config file failed")
+		if errors.Is(err, errGitConfigNotRegular) {
+			// A symlink or non-regular file is not read: the value Git would read stays unknown.
+			return coreHooksPathFileResult{configError: true}
+		}
 		return coreHooksPathFileResult{truncated: true} // file exists but unreadable: a hooksPath in it may be hidden
 	}
 	defer func() { _ = f.Close() }()
@@ -1226,6 +1231,40 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		truncated:   truncated,
 		configError: st.configError,
 	}
+}
+
+// errGitConfigNotRegular marks a config path that is a symlink, FIFO, directory or other non-regular
+// file. Kangal does not follow or read it (pitfall B1), and reports it as a config error.
+var errGitConfigNotRegular = errors.New("git_hooks: config path is not a regular file")
+
+// openGitConfigFile opens a Git config file without following a final symlink and without blocking on
+// a FIFO, then confirms that the descriptor is a regular file (ACQ-2). A missing file returns an error
+// that matches fs.ErrNotExist; a symlink or non-regular file returns an error that matches
+// errGitConfigNotRegular.
+func openGitConfigFile(cfgPath string) (*os.File, error) {
+	fd, err := unix.Open(cfgPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: open %q: %w", errGitConfigNotRegular, cfgPath, err)
+		}
+		return nil, fmt.Errorf("git_hooks: open config file %q: %w", cfgPath, err)
+	}
+	f := os.NewFile(uintptr(fd), cfgPath)
+	if f == nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("git_hooks: create descriptor wrapper for config file %q", cfgPath)
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return nil, errors.Join(fmt.Errorf("git_hooks: stat opened config file %q: %w", cfgPath, err), f.Close())
+	}
+	if uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
+		return nil, errors.Join(
+			fmt.Errorf("%w: %q has mode %#o", errGitConfigNotRegular, cfgPath, stat.Mode),
+			f.Close(),
+		)
+	}
+	return f, nil
 }
 
 func readConfigPhysicalLine(r *bufio.Reader) (line []byte, hasNewline bool, bytesRead int, err error) {
