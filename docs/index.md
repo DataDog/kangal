@@ -238,6 +238,20 @@ To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
 
+When the run ends, Kangal prints one result line on stderr for each output
+file or directory that it named. With `--out` or `--tcp`, it prints no result
+line.
+
+| Result | Line |
+|---|---|
+| Local output | `output: 20251113-143022-host1-kangal.tar` |
+| S3 confirmed the bytes | `uploaded: 20251113-143022-host1-kangal.tar (sha1 <sha1>, verified; local file deleted)` |
+| S3 confirmed the bytes, with `--keep-local` | `uploaded: <file> (sha1 <sha1>, verified; local file kept)` |
+| S3 accepted the file but did not confirm the bytes | `upload not verified; local file kept: <file> (sha1 <sha1>)` |
+
+An upload that S3 accepted but did not verify does not change the exit code.
+Without `-v`, Kangal prints log lines only for errors.
+
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.
 

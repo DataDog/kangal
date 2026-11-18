@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+
+	"github.com/DataDog/kangal/internal/output"
 )
 
 const (
@@ -85,24 +87,24 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// Upload sends f in one PUT request. It returns verified=true when the
-// CRC-64/NVME checksum that S3 returns is the checksum of f, which proves
-// that S3 stored the same bytes. It tries again after a network error or an
+// Upload sends f in one PUT request. It returns the SHA-1 of f, and
+// Verified=true when the CRC-64/NVME checksum that S3 returns is the checksum
+// of f, which proves that S3 stored the same bytes. It tries again after a network error or an
 // S3 5xx or 429 response, up to three attempts in total. Each attempt has a
 // time limit that grows with the file size.
-func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err error) {
+func (p *S3Put) Upload(ctx context.Context, f *os.File) (output.UploadResult, error) {
 	name, dest := f.Name(), Redact(p.url)
 	info, err := f.Stat()
 	if err != nil {
-		return false, fmt.Errorf("upload %s: %w", name, err)
+		return output.UploadResult{}, fmt.Errorf("upload %s: %w", name, err)
 	}
 	size := info.Size()
 	if size > p.maxBytes {
-		return false, fmt.Errorf("upload %s: file is %d bytes; one S3 PUT accepts at most %d bytes", name, size, p.maxBytes)
+		return output.UploadResult{}, fmt.Errorf("upload %s: file is %d bytes; one S3 PUT accepts at most %d bytes", name, size, p.maxBytes)
 	}
 	crcHash, sha1Hash := crc64.New(crc64NVME), sha1.New() //nolint:gosec // See the import comment.
 	if _, err := io.Copy(io.MultiWriter(crcHash, sha1Hash), io.NewSectionReader(f, 0, size)); err != nil {
-		return false, fmt.Errorf("upload %s: hash file: %w", name, err)
+		return output.UploadResult{}, fmt.Errorf("upload %s: hash file: %w", name, err)
 	}
 	var crc [8]byte
 	binary.BigEndian.PutUint64(crc[:], crcHash.Sum64())
@@ -114,7 +116,7 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 		if attempt > 1 {
 			select {
 			case <-ctx.Done():
-				return false, fmt.Errorf("upload %s to %s: %w", name, dest, errors.Join(lastErr, ctx.Err()))
+				return output.UploadResult{}, fmt.Errorf("upload %s to %s: %w", name, dest, errors.Join(lastErr, ctx.Err()))
 			case <-time.After(p.backoff << (attempt - 2)):
 			}
 		}
@@ -128,32 +130,29 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (verified bool, err erro
 		}
 		cancel()
 		if err == nil {
-			verified := remoteCRC == localCRC
-			if !verified {
-				log.Warn().
-					Str("upload_destination", dest).
-					Str("upload_crc64nvme", localCRC).
-					Str("s3_crc64nvme", remoteCRC).
-					Msg("S3 accepted the upload, but did not confirm the same CRC-64/NVME checksum; Kangal cannot verify the stored bytes")
+			result := output.UploadResult{
+				SHA1:     hex.EncodeToString(sha1Hash.Sum(nil)),
+				Verified: remoteCRC == localCRC,
 			}
-			log.Info().
+			log.Debug().
 				Str("upload_file", name).
 				Str("upload_destination", dest).
 				Int64("upload_bytes", size).
-				Str("upload_sha1", hex.EncodeToString(sha1Hash.Sum(nil))).
+				Str("upload_sha1", result.SHA1).
 				Str("upload_crc64nvme", localCRC).
-				Bool("upload_verified", verified).
+				Str("s3_crc64nvme", remoteCRC).
+				Bool("upload_verified", result.Verified).
 				Int("upload_attempts", attempt).
 				Msg("file uploaded")
-			return verified, nil
+			return result, nil
 		}
 		lastErr = fmt.Errorf("attempt %d: %w", attempt, err)
 		if !retry || attempt == putAttempts {
 			break
 		}
-		log.Warn().Err(err).Int("upload_attempt", attempt).Str("upload_destination", dest).Msg("upload failed; trying again")
+		log.Debug().Err(err).Int("upload_attempt", attempt).Str("upload_destination", dest).Msg("upload failed; trying again")
 	}
-	return false, fmt.Errorf("upload %s to %s: %w", name, dest, lastErr)
+	return output.UploadResult{}, fmt.Errorf("upload %s to %s: %w", name, dest, lastErr)
 }
 
 // put sends one PUT request. It returns the CRC-64/NVME checksum that S3

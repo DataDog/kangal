@@ -218,7 +218,7 @@ func resolveModulesLocked(names []string) ([]string, GroupDiagnostics) {
 	expandName = func(name string, depth int, stack []string) {
 		// Prevent infinite recursion
 		if depth > 10 {
-			log.Warn().Str("name", name).Int("depth", depth).Msg("max recursion depth reached during group expansion")
+			log.Debug().Str("name", name).Int("depth", depth).Msg("max recursion depth reached during group expansion")
 			return
 		}
 
@@ -273,13 +273,13 @@ func resolveModulesLocked(names []string) ([]string, GroupDiagnostics) {
 
 func logGroupDiagnostics(diagnostics GroupDiagnostics) {
 	for _, unknown := range diagnostics.UnknownModules {
-		log.Warn().
+		log.Debug().
 			Str("group", unknown.Group).
 			Str("module", unknown.Module).
 			Msg("unknown module referenced by group")
 	}
 	for _, cycle := range diagnostics.Cycles {
-		log.Warn().
+		log.Debug().
 			Str("group", cycle.Group).
 			Strs("expansion_path", cycle.Path).
 			Msg("cycle detected during group expansion")

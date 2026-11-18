@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -126,7 +127,7 @@ var collectCmd = &cobra.Command{
 		}
 		fallbackLogger := log.Logger
 		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger)
+			err = closeOutputWriter(err, w, fallbackLogger, cmd.ErrOrStderr())
 		}()
 
 		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
@@ -143,7 +144,7 @@ var collectCmd = &cobra.Command{
 
 			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
 				if err := flusher.Flush(); err != nil {
-					log.Warn().Err(err).Msg("failed to flush buffered logs")
+					log.Debug().Err(err).Msg("failed to flush buffered logs")
 				}
 			}
 		}
@@ -317,13 +318,34 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
+// closeOutputWriter closes w, then tells the user where the output is and
+// what the upload did, on stderr. These lines are the run result, not logs.
+func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger, stderr io.Writer) error {
 	log.Logger = fallbackLogger
 	closeErr := w.Close()
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
 		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
 	}
+	if reporter, ok := w.(output.OutcomeReporter); ok {
+		for _, outcome := range reporter.Outcomes() {
+			fmt.Fprintln(stderr, formatOutcome(outcome))
+		}
+	}
 	return errors.Join(commandErr, closeErr)
+}
+
+// formatOutcome gives the result line for one output file or directory.
+func formatOutcome(o output.Outcome) string {
+	switch {
+	case o.Upload == nil:
+		return "output: " + o.Path
+	case !o.Upload.Verified:
+		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s)", o.Path, o.Upload.SHA1)
+	case o.Deleted:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file deleted)", o.Path, o.Upload.SHA1)
+	default:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file kept)", o.Path, o.Upload.SHA1)
+	}
 }
 
 func validateModuleConcurrency(concurrency int) error {

@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/rs/zerolog/log"
 )
 
 // s3HostPattern matches Amazon S3 endpoint host names: path style
@@ -81,7 +79,6 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 			return fmt.Errorf("%s: Expires is missing or not valid", Redact(u))
 		}
 		expires = time.Unix(seconds, 0)
-		log.Warn().Str("upload_destination", Redact(u)).Msg("SigV2 presigned URL: S3 buckets created after June 2020 reject SigV2; if the upload fails, make a SigV4 URL")
 	default:
 		return fmt.Errorf("%s: not a presigned URL (no X-Amz-Signature or Signature query parameter)", Redact(u))
 	}

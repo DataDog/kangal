@@ -9,33 +9,30 @@ import (
 	"fmt"
 	"io"
 	"os"
-
-	"github.com/rs/zerolog/log"
 )
 
 // uploadPart sends part to uploader. It reads part.file, the file that
 // Kangal wrote and kept open, never a file at the same path. It deletes the
-// local file only after a verified upload, and only without keepLocal.
-func uploadPart(uploader Uploader, part archivePart, keepLocal bool) error {
+// local file only after a verified upload, and only without keepLocal. The
+// outcome names the file, also when the upload fails and the file is kept.
+func uploadPart(uploader Uploader, part archivePart, keepLocal bool) (Outcome, error) {
+	outcome := Outcome{Path: part.path}
 	// Close has no context, and Kangal does not handle signals; an
 	// interrupt stops the process as for the other steps of Close.
-	verified, err := uploader.Upload(context.Background(), part.file)
+	result, err := uploader.Upload(context.Background(), part.file)
 	if err != nil {
-		return fmt.Errorf("uploading %s (kept): %w", part.path, err)
+		return outcome, fmt.Errorf("uploading %s (kept): %w", part.path, err)
 	}
-	if keepLocal {
-		return nil
-	}
-	if !verified {
+	outcome.Upload = &result
+	if keepLocal || !result.Verified {
 		// Delete local evidence only when the remote copy is proved equal.
-		log.Warn().Str("output_file", part.path).Msg("upload not verified; local file kept")
-		return nil
+		return outcome, nil
 	}
 	if err := removePart(part); err != nil {
-		return fmt.Errorf("upload succeeded; removing local file: %w", err)
+		return outcome, fmt.Errorf("upload succeeded; removing local file: %w", err)
 	}
-	log.Info().Str("output_file", part.path).Msg("local file deleted after upload")
-	return nil
+	outcome.Deleted = true
+	return outcome, nil
 }
 
 // removePart deletes part only when the path still names the file that
@@ -62,6 +59,7 @@ type uploadedFileWriter struct {
 	file      *os.File
 	uploader  Uploader
 	keepLocal bool
+	outcomes  []Outcome
 }
 
 // keepOpen lets jsonWriter close its destination without closing the file.
@@ -96,5 +94,10 @@ func (u *uploadedFileWriter) Close() error {
 	if err != nil {
 		return fmt.Errorf("upload skipped; output kept at %s: %w", path, err)
 	}
-	return uploadPart(u.uploader, archivePart{path: path, info: info, file: u.file}, u.keepLocal)
+	outcome, err := uploadPart(u.uploader, archivePart{path: path, info: info, file: u.file}, u.keepLocal)
+	u.outcomes = []Outcome{outcome}
+	return err
 }
+
+// Outcomes reports the uploaded file after Close.
+func (u *uploadedFileWriter) Outcomes() []Outcome { return u.outcomes }

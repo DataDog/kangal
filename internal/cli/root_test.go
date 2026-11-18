@@ -4,36 +4,8 @@
 package cli
 
 import (
-	"context"
-	"errors"
 	"testing"
 )
-
-func TestShouldLogExecutionError(t *testing.T) {
-	commandErr := errors.New("command failed")
-	profileErr := errors.New("profile finalization failed")
-
-	tests := []struct {
-		name       string
-		commandErr error
-		profileErr error
-		want       bool
-	}{
-		{name: "success"},
-		{name: "cancellation", commandErr: context.Canceled},
-		{name: "command failure", commandErr: commandErr, want: true},
-		{name: "profile failure", profileErr: profileErr, want: true},
-		{name: "cancellation and profile failure", commandErr: context.Canceled, profileErr: profileErr, want: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldLogExecutionError(tt.commandErr, tt.profileErr); got != tt.want {
-				t.Errorf("shouldLogExecutionError() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
 
 func TestResolveTCPAddr(t *testing.T) {
 	tests := []struct {

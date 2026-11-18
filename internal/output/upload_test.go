@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -26,17 +27,22 @@ type fakeUploader struct {
 	during     func(path string) // runs during Upload, before it returns
 }
 
-func (f *fakeUploader) Upload(_ context.Context, file *os.File) (bool, error) {
+const fakeUploadSHA1 = "fake-sha1"
+
+func (f *fakeUploader) Upload(_ context.Context, file *os.File) (UploadResult, error) {
 	f.names = append(f.names, file.Name())
 	data, err := io.ReadAll(io.NewSectionReader(file, 0, math.MaxInt64))
 	if err != nil {
-		return false, err
+		return UploadResult{}, err
 	}
 	f.data = data
 	if f.during != nil {
 		f.during(file.Name())
 	}
-	return f.err == nil && !f.unverified, f.err
+	if f.err != nil {
+		return UploadResult{}, f.err
+	}
+	return UploadResult{SHA1: fakeUploadSHA1, Verified: !f.unverified}, nil
 }
 
 func newUploadingWriter(t *testing.T, uploader Uploader, keepLocal bool) *multiWriter {
@@ -61,10 +67,11 @@ func TestMultiWriterUploadsArchive(t *testing.T) {
 		uploadErr    error
 		wantErr      string
 		wantLocalTar bool
+		wantUpload   *UploadResult
 	}{
-		{name: "success deletes local archive"},
-		{name: "keep local", keepLocal: true, wantLocalTar: true},
-		{name: "unverified upload keeps local archive", unverified: true, wantLocalTar: true},
+		{name: "success deletes local archive", wantUpload: &UploadResult{SHA1: fakeUploadSHA1, Verified: true}},
+		{name: "keep local", keepLocal: true, wantLocalTar: true, wantUpload: &UploadResult{SHA1: fakeUploadSHA1, Verified: true}},
+		{name: "unverified upload keeps local archive", unverified: true, wantLocalTar: true, wantUpload: &UploadResult{SHA1: fakeUploadSHA1}},
 		{name: "failure keeps local archive", uploadErr: errors.New("S3 returned 403"), wantErr: "S3 returned 403", wantLocalTar: true},
 	}
 	for _, test := range tests {
@@ -89,6 +96,10 @@ func TestMultiWriterUploadsArchive(t *testing.T) {
 			_, statErr := os.Stat(archive)
 			if gotLocal := statErr == nil; gotLocal != test.wantLocalTar {
 				t.Errorf("local archive exists = %v, want %v", gotLocal, test.wantLocalTar)
+			}
+			want := []Outcome{{Path: archive, Upload: test.wantUpload, Deleted: !test.wantLocalTar}}
+			if got := mw.Outcomes(); !reflect.DeepEqual(got, want) {
+				t.Errorf("Outcomes() = %+v, want %+v", got, want)
 			}
 		})
 	}

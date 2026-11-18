@@ -4,6 +4,7 @@
 package upload
 
 import (
+	"crypto/sha1" //nolint:gosec // Kangal's file hash convention.
 	"fmt"
 	"io"
 	"net/http"
@@ -73,12 +74,15 @@ func TestS3PutUploadsFileAndVerifiesChecksum(t *testing.T) {
 			}))
 			defer server.Close()
 
-			verified, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content))
+			result, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content))
 			if err != nil {
 				t.Fatalf("Upload() error = %v", err)
 			}
-			if verified != test.wantVerified {
-				t.Errorf("verified = %v, want %v", verified, test.wantVerified)
+			if wantSHA1 := fmt.Sprintf("%x", sha1.Sum([]byte(content))); result.SHA1 != wantSHA1 { //nolint:gosec // Kangal file hash convention.
+				t.Errorf("SHA1 = %q, want %q", result.SHA1, wantSHA1)
+			}
+			if result.Verified != test.wantVerified {
+				t.Errorf("Verified = %v, want %v", result.Verified, test.wantVerified)
 			}
 			if gotBody != content || gotSignature != testSignature {
 				t.Errorf("request body %q signature %q", gotBody, gotSignature)

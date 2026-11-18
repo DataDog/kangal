@@ -87,7 +87,7 @@ var rootCmd = &cobra.Command{
 			With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Logger().Level(lvl)
 
 		if runtime.GOOS != "darwin" {
-			log.Warn().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
+			log.Debug().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
 		}
 
 		// Collect global options
@@ -174,13 +174,9 @@ func Execute() (err error) {
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 	rootCmd.PersistentFlags().BoolP("verbose", "v", false, "increase log verbosity")
 
+	// main logs the returned error once; Execute does not log it.
 	defer func() {
-		profileErr := stopProfiling()
-		commandErr := err
-		err = redactURLQueries(errors.Join(commandErr, profileErr))
-		if shouldLogExecutionError(commandErr, profileErr) {
-			log.Error().Err(err).Msg("command failed")
-		}
+		err = redactURLQueries(errors.Join(err, stopProfiling()))
 	}()
 
 	// Subcommands added in their files' init()
@@ -203,8 +199,4 @@ func redactURLQueries(err error) error {
 		return err
 	}
 	return errors.New(redacted)
-}
-
-func shouldLogExecutionError(commandErr, profileErr error) bool {
-	return profileErr != nil || commandErr != nil && !errors.Is(commandErr, context.Canceled)
 }
