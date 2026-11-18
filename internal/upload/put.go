@@ -87,9 +87,10 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-// Upload sends f in one PUT request. It returns the SHA-1 of f. Verified is
-// true when the CRC-64/NVME checksum that S3 returns is the checksum of f.
-// This proves that S3 stored the same bytes. It tries again after a network error or an
+// Upload sends f in one PUT request. It returns the SHA-1 of f, the
+// CRC-64/NVME checksum of f, and the checksum that S3 returned. Verified is
+// true when the two checksums match. A match proves that S3 stored the same
+// bytes. It tries again after a network error or an
 // S3 5xx or 429 response, up to three attempts in total. Each attempt has a
 // time limit that grows with the file size.
 func (p *S3Put) Upload(ctx context.Context, f *os.File) (output.UploadResult, error) {
@@ -132,7 +133,7 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (output.UploadResult, er
 		if err == nil {
 			result := output.UploadResult{
 				SHA1:           hex.EncodeToString(sha1Hash.Sum(nil)),
-				Checksum:       localCRC,
+				LocalChecksum:  localCRC,
 				RemoteChecksum: remoteCRC,
 				Verified:       remoteCRC == localCRC,
 			}
@@ -149,8 +150,13 @@ func (p *S3Put) Upload(ctx context.Context, f *os.File) (output.UploadResult, er
 			return result, nil
 		}
 		// Keep the error of each attempt: earlier attempts can give a
-		// different reason than the last one.
-		lastErr = errors.Join(lastErr, fmt.Errorf("attempt %d: %w", attempt, err))
+		// different reason than the last one. "; " keeps the error on one
+		// line.
+		if lastErr == nil {
+			lastErr = fmt.Errorf("attempt %d: %w", attempt, err)
+		} else {
+			lastErr = fmt.Errorf("%w; attempt %d: %w", lastErr, attempt, err)
+		}
 		if !retry || attempt == putAttempts {
 			break
 		}

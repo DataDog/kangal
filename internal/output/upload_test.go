@@ -158,13 +158,13 @@ func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 	uploader := &fakeUploader{}
 	mw := &multiWriter{baseDir: filepath.Join(dir, "run"), uploader: uploader}
 	err = mw.uploadArchive([]archivePart{{path: path, info: info, file: f}})
-	if err == nil || !strings.Contains(err.Error(), "not deleted") {
-		t.Fatalf("uploadArchive() error = %v, want not deleted", err)
+	if err == nil || !strings.Contains(err.Error(), "not the file that Kangal created") {
+		t.Fatalf("uploadArchive() error = %v, want the replaced-file error", err)
 	}
 	// The result line must not tell the user that the replacement is the
 	// kept output.
 	outcomes := mw.Outcomes()
-	if len(outcomes) != 1 || outcomes[0].Deleted || !strings.Contains(outcomes[0].DeleteError, "not deleted") {
+	if len(outcomes) != 1 || outcomes[0].Deleted || !strings.Contains(outcomes[0].DeleteError, "not the file that Kangal created") {
 		t.Errorf("Outcomes() = %v, want one outcome with the delete error", outcomes)
 	}
 	if string(uploader.data) != "real archive" {
@@ -225,6 +225,33 @@ func TestOutFileUpload(t *testing.T) {
 				t.Errorf("Outcomes() = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// When Close stops before the upload, the outcome still names the kept
+// file, and Kangal does not upload it.
+func TestOutFileUploadSkippedNamesKeptFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.json.gz")
+	uploader := &fakeUploader{}
+	w, err := NewWriter(Config{OutPath: path, Uploader: uploader})
+	if err != nil {
+		t.Fatalf("NewWriter() error = %v", err)
+	}
+	if err := w.Write(t.Context(), types.Record{Module: "test_module", Category: "test"}); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	uw := w.(*uploadedFileWriter)
+	if err := uw.file.Close(); err != nil { // the gzip trailer write then fails
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil || !strings.Contains(err.Error(), "upload skipped") {
+		t.Fatalf("Close() error = %v, want upload skipped", err)
+	}
+	if len(uploader.names) != 0 {
+		t.Errorf("uploaded %v, want no upload", uploader.names)
+	}
+	if got, want := uw.Outcomes(), []Outcome{{Path: path}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Outcomes() = %v, want %v", got, want)
 	}
 }
 

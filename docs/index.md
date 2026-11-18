@@ -239,19 +239,20 @@ To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
 
 When the run ends, Kangal prints one result line on stderr for each output
-file or directory that it makes, and for each upload. With `--tcp`, or with
+file or directory. For an uploaded file, this line gives the upload result. With `--tcp`, or with
 `--out` and no `--s3-upload`, Kangal prints no result line.
 
 | Result | Line |
 |---|---|
 | Archive | `output: <timestamp>-<host>-kangal.tar` |
-| Split archive | `output: <timestamp>-<host>-kangal.tar.001`, then one line for each part |
+| Split archive | One line for each part: `output: <timestamp>-<host>-kangal.tar.001`, `output: <timestamp>-<host>-kangal.tar.002`, and so on |
 | Directory (`--no-archive`, or Kangal kept it after an error) | `output: <timestamp>-<host>-kangal` |
-| Failed upload (Kangal also prints the error) | `output: <file>` |
+| Failed or skipped upload (Kangal also prints the error) | `output: <file>` |
 | S3 confirmed the bytes | `uploaded: <file> (sha1 <sha1>, verified; local file deleted)` |
 | S3 confirmed the bytes, with `--keep-local` | `uploaded: <file> (sha1 <sha1>, verified; local file kept)` |
-| S3 confirmed the bytes, but Kangal could not delete the file | `uploaded: <file> (sha1 <sha1>, verified; local file not deleted: <reason>)` |
-| S3 accepted the file but did not confirm the bytes | `upload not verified; local file kept: <file> (sha1 <sha1>; <checksum detail>)` |
+| S3 confirmed the bytes, but Kangal could not delete the file (Kangal also prints the error) | `uploaded: <file> (sha1 <sha1>, verified; local file not deleted: <reason>)` |
+| S3 accepted the file but sent no checksum | `upload not verified; local file kept: <file> (sha1 <sha1>; S3 returned no CRC-64/NVME checksum)` |
+| S3 accepted the file but sent a different checksum | `upload not verified; local file kept: <file> (sha1 <sha1>; S3 returned CRC-64/NVME "<remote>", Kangal computed <local>)` |
 
 An upload that S3 accepted but did not confirm does not change the exit code.
 Without `-v`, Kangal prints log lines only for errors, and for two warnings

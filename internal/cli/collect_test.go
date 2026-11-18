@@ -189,18 +189,18 @@ func TestFormatOutcome(t *testing.T) {
 		},
 		{
 			name:    "verified upload, local file not deleted",
-			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, DeleteError: "run.tar is not the file that Kangal created; not deleted"},
-			want:    "uploaded: run.tar (sha1 abc, verified; local file not deleted: run.tar is not the file that Kangal created; not deleted)",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, DeleteError: "run.tar is not the file that Kangal created"},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file not deleted: run.tar is not the file that Kangal created)",
 		},
 		{
 			name:    "unverified upload, no remote checksum",
-			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Checksum: "local=="}},
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local=="}},
 			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned no CRC-64/NVME checksum)",
 		},
 		{
 			name:    "unverified upload, different remote checksum",
-			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Checksum: "local==", RemoteChecksum: "remote=="}},
-			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned CRC-64/NVME remote==, Kangal computed local==)",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local==", RemoteChecksum: "remote=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned CRC-64/NVME \"remote==\", Kangal computed local==)",
 		},
 	}
 	for _, test := range tests {

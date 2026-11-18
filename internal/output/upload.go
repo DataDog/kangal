@@ -46,7 +46,7 @@ func removePart(part archivePart) error {
 		return err
 	}
 	if !part.is(info) {
-		return fmt.Errorf("%s is not the file that Kangal created; not deleted", part.path)
+		return fmt.Errorf("%s is not the file that Kangal created", part.path)
 	}
 	// A swap between Lstat and Remove can still delete the replacement file.
 	// macOS cannot unlink by descriptor; the uploaded copy is safe already.
@@ -102,6 +102,8 @@ func (u *uploadedFileWriter) Close() error {
 	u.outcomes = []Outcome{outcome}
 	return err
 }
+
+var _ OutcomeReporter = (*uploadedFileWriter)(nil)
 
 // Outcomes reports the output file and the upload result after Close.
 func (u *uploadedFileWriter) Outcomes() []Outcome { return slices.Clone(u.outcomes) }

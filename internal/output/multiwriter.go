@@ -222,12 +222,15 @@ func (mw *multiWriter) Close() error {
 	return errors.Join(archiveErr, mw.uploadArchive(parts))
 }
 
-// Outcomes names the output directory, or each archive file, after Close.
+// Outcomes reports the output directory, or each archive file with its
+// upload result, after Close.
 func (mw *multiWriter) Outcomes() []Outcome {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
 	return slices.Clone(mw.outcomes)
 }
+
+var _ OutcomeReporter = (*multiWriter)(nil)
 
 // partOutcomes names each archive part, without an upload.
 func partOutcomes(parts []archivePart) []Outcome {

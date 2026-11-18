@@ -342,7 +342,8 @@ func formatOutcome(o output.Outcome) string {
 	case !o.Upload.Verified:
 		reason := "S3 returned no CRC-64/NVME checksum"
 		if o.Upload.RemoteChecksum != "" {
-			reason = fmt.Sprintf("S3 returned CRC-64/NVME %s, Kangal computed %s", o.Upload.RemoteChecksum, o.Upload.Checksum)
+			// %q: the value is an S3 response header, so it can hold any bytes.
+			reason = fmt.Sprintf("S3 returned CRC-64/NVME %q, Kangal computed %s", o.Upload.RemoteChecksum, o.Upload.LocalChecksum)
 		}
 		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s; %s)", o.Path, o.Upload.SHA1, reason)
 	case o.Deleted:

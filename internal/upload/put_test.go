@@ -82,10 +82,10 @@ func TestS3PutUploadsFileAndVerifiesChecksum(t *testing.T) {
 				t.Errorf("SHA1 = %q, want %q", result.SHA1, wantSHA1)
 			}
 			if result.RemoteChecksum != test.crc {
-				t.Errorf("RemoteChecksum = %q, want %q", result.RemoteChecksum, test.crc)
+				t.Errorf("Upload() RemoteChecksum = %q, want %q", result.RemoteChecksum, test.crc)
 			}
-			if result.Checksum != s3CRC {
-				t.Errorf("Checksum = %q, want %q", result.Checksum, s3CRC)
+			if result.LocalChecksum != s3CRC {
+				t.Errorf("Upload() LocalChecksum = %q, want %q", result.LocalChecksum, s3CRC)
 			}
 			if result.Verified != test.wantVerified {
 				t.Errorf("Verified = %v, want %v", result.Verified, test.wantVerified)

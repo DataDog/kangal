@@ -565,8 +565,9 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
   the returned error, the exit code or the manifest. It does not use Info or
   Warn. Two Warn lines in `internal/cli/collect.go` (an unknown module, and
   `KANGAL_S3_PUT_URL` without `--s3-upload`) stay until pre-run checks
-  replace them. A result that the user must see, such as the output path or
-  the upload result, is a plain stderr line from the CLI, not a log line.
+  replace them. A result that the user must see is a plain stderr line from
+  the CLI, not a log line. Examples are the output path and the upload
+  result.
 - Logs are optional diagnostics. The durable record (OUT-4, OUT-7) is the
   contract; a missing log line is never a defect on its own.
 - Prefix every message with `"<module_name>: "`. A helper shared by several

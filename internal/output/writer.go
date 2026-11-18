@@ -48,10 +48,10 @@ type Uploader interface {
 type UploadResult struct {
 	// SHA1 is the hex SHA-1 of the uploaded bytes.
 	SHA1 string
-	// Checksum is the checksum that Kangal computed for the uploaded bytes,
-	// and RemoteChecksum is the checksum that the remote side returned. An
-	// empty RemoteChecksum means that the remote side returned none.
-	Checksum       string
+	// LocalChecksum is the checksum that Kangal computed for the uploaded
+	// bytes. RemoteChecksum is the checksum that the remote side returned,
+	// empty when it returned none. For S3, both are base64 CRC-64/NVME.
+	LocalChecksum  string
 	RemoteChecksum string
 	// Verified reports whether the remote side also proved that it stored
 	// the same bytes.
@@ -78,11 +78,6 @@ type Outcome struct {
 type OutcomeReporter interface {
 	Outcomes() []Outcome
 }
-
-var (
-	_ OutcomeReporter = (*multiWriter)(nil)
-	_ OutcomeReporter = (*uploadedFileWriter)(nil)
-)
 
 // Config selects an output destination and controls file compression and the
 // final archive. NoCompression has no effect when TCPAddr is set. NoArchive,
