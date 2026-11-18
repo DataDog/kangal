@@ -68,8 +68,8 @@ func TestGitHooksParseConfigReadlinkFailureAddsIssue(t *testing.T) {
 	}
 }
 
-// TestStream_gitHooksHomebrewLstatErrorIsPresentWithIssue makes the Homebrew bin directory
-// unreadable, so Lstat of its git fails with EACCES. The installation must not be dropped: it adds
+// TestStream_gitHooksHomebrewLstatErrorIsPresentWithIssue makes the Homebrew prefix directory (the
+// parent of bin) unreadable, so Lstat of its git fails with EACCES. The installation must not be dropped: it adds
 // a config_file_issues entry and system_config_differs_by_git_install. Omits t.Parallel().
 func TestStream_gitHooksHomebrewLstatErrorIsPresentWithIssue(t *testing.T) {
 	if os.Geteuid() == 0 {

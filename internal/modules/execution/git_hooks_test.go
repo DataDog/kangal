@@ -3423,9 +3423,10 @@ func TestGitHooksDefaultSystemPathsAreFixed(t *testing.T) {
 }
 
 // TestGitHooksSystemConfigFilesIgnoreEnvironment checks that the analyst's environment does not change
-// which system config files Kangal reads or which Apple Git installation is the default (pitfall C1):
-// sudo -E passes the invoking shell's GIT_CONFIG_SYSTEM, DEVELOPER_DIR and HOMEBREW_PREFIX to the root
-// process. It uses isolated seam paths, so the host's real installations do not change the result.
+// which system config files Kangal reads, or which Apple Git installation is the default. The
+// analyst's environment is not evidence about the host. sudo -E passes GIT_CONFIG_SYSTEM,
+// DEVELOPER_DIR and HOMEBREW_PREFIX from the shell to the root process. The test uses isolated seam
+// paths, so the host's real installations do not change the result.
 func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
 	p := isolatedGitHooksSystemPaths(t)
 	for _, dir := range []string{p.xcodeDeveloperDir, p.cltDeveloperDir} {

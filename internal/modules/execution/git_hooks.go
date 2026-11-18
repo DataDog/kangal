@@ -164,8 +164,12 @@ var gitHooksDefaultSystemPaths = gitHooksSystemPaths{
 
 // Tests set testGitHooksSystemPaths to replace the system paths. Production leaves it nil, so Kangal
 // reads the fixed system paths. The environment (for example GIT_CONFIG_SYSTEM or DEVELOPER_DIR) never
-// changes which files Kangal reads: it describes the analyst's shell, not the host (pitfall C1).
+// changes which files Kangal reads: the analyst's environment is not evidence about the host.
 var testGitHooksSystemPaths *gitHooksSystemPaths
+
+// Tests set testGitHooksWrapConfigReader to wrap the config file reader, for example to inject a read
+// error. Production leaves it nil.
+var testGitHooksWrapConfigReader func(io.Reader) io.Reader
 
 // Tests set testGitHooksReadlink to make os.Readlink of a config symlink fail. Production leaves it nil.
 var testGitHooksReadlink func(string) (string, error)
@@ -213,15 +217,14 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSy
 		{gitHooksInstallAppleCLT, p.cltDeveloperDir, cltExists, cltIssues},
 	} {
 		isDefault := filepath.Clean(apple.dir) == selected
-		exists, issue := apple.exists, apple.issues
-		if !isDefault && !exists {
+		if !isDefault && !apple.exists {
 			continue
 		}
 		if isDefault {
 			defaultIndex = len(installs)
 		}
 		installs = append(installs, gitHooksInstallSystemConfig{
-			install: apple.install, files: appleFiles(apple.dir), present: true, issues: issue,
+			install: apple.install, files: appleFiles(apple.dir), present: true, issues: apple.issues,
 		})
 	}
 	if defaultIndex < 0 {
@@ -234,11 +237,11 @@ func gitHooksSystemInstalls(p gitHooksSystemPaths) (installs []gitHooksInstallSy
 		{gitHooksInstallHomebrewX8664, p.homebrewX8664Gitconfig, p.homebrewX8664Git},
 	} {
 		// Present when the git binary or the gitconfig path exists. Lstat only: never run the binary.
-		binExists, binIssue := gitHooksPathPresence(brew.binary, os.Lstat)
-		cfgExists, cfgIssue := gitHooksPathPresence(brew.file, os.Lstat)
+		binExists, binIssues := gitHooksPathPresence(brew.binary, os.Lstat)
+		cfgExists, cfgIssues := gitHooksPathPresence(brew.file, os.Lstat)
 		installs = append(installs, gitHooksInstallSystemConfig{
 			install: brew.install, files: []string{brew.file}, present: binExists || cfgExists,
-			issues: append(binIssue, cfgIssue...),
+			issues: mergeGitHooksConfigFileIssues(nil, binIssues, cfgIssues),
 		})
 	}
 	return installs, defaultIndex, linkErr
@@ -384,16 +387,13 @@ type gitHooksStats struct {
 	systemConfigFileIssues []gitHooksConfigFileIssue
 }
 
-// recordDefaultGitInstall copies the run's default Apple Git selection and system config issues into
-// the status counters. The caller must have called rc.systemConfig() or rc.selectDefaultGitInstall();
-// this method does not read any file.
-func (s *gitHooksStats) recordDefaultGitInstall(rc *runConfigCache) {
+// recordSystemConfigState copies the default Apple Git selection and the system config issues of the
+// run into the status counters. Call rc.systemConfig() or rc.selectDefaultGitInstall() first. This
+// method reads no file.
+func (s *gitHooksStats) recordSystemConfigState(rc *runConfigCache) {
 	s.defaultGitInstall = rc.defaultInstall
 	s.xcodeSelectLinkError = rc.xcodeSelectLinkErr
-	s.systemConfigFileIssues = nil
-	for _, install := range rc.systemInstalls {
-		s.systemConfigFileIssues = mergeGitHooksConfigFileIssues(s.systemConfigFileIssues, install.result.configFileIssues)
-	}
+	s.systemConfigFileIssues = slices.Clone(rc.systemConfigFileIssues)
 }
 
 func (s *gitHooksStats) observeEmittedRecord(record types.Record) {
@@ -829,7 +829,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		} else {
 			rc.selectDefaultGitInstall()
 		}
-		stats.recordDefaultGitInstall(rc)
+		stats.recordSystemConfigState(rc)
 		if statusErr := emitGitHooksStatus(fn, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
 			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
 		}
@@ -976,7 +976,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 	if consumeErr != nil {
 		return consumeErr
 	}
-	stats.recordDefaultGitInstall(runCfg)
+	stats.recordSystemConfigState(runCfg)
 	if err := emitGitHooksStatus(fn, hostname, summary, stats, ""); err != nil {
 		return fmt.Errorf("emit collection status: %w", err)
 	}
@@ -1285,25 +1285,25 @@ func commonGitDir(gitDir string) string {
 	return gitDir
 }
 
-// hooksBaseResolution is the result of resolveHooksBaseDir. base is always set (the hooks base
-// directory to use); commondirErr is set when the commondir file was present but unreadable, empty,
-// a symlink, a FIFO or another non-regular file,
-// or parsed to a target whose hooks/, modules/, or config layout could not be validated; commonPath
-// is the parsed common target, set only in that unvalidatable case so the caller can surface it.
+// hooksBaseResolution is the result of resolveHooksBaseDir. base is always set: it is the hooks base
+// directory to use. commondirErr is set when the commondir file is unreadable, empty, a symlink, a
+// FIFO or another non-regular file. It is also set when the commondir target has no hooks/, modules/
+// or config that validates. commonPath is the parsed target, set only in that last case, so the
+// caller can report it.
 type hooksBaseResolution struct {
 	base         string
 	commondirErr error
 	commonPath   string
 }
 
-// resolveHooksBaseDir applies commondir (GIT_COMMON_DIR) when present so hooks and modules paths
-// match gitrepository-layout. Cases: (i) no commondir file → base is gitDir, no error. (ii) the
-// commondir file is present but unreadable, non-regular (symlink, FIFO), oversized or
-// empty/whitespace → base falls back to gitDir and
-// commondirErr records the failure (rather than silently using the local .git). (iii) the commondir
-// parses to a target but none of its hooks/, modules/, or config validate → base is that target
-// (best effort, as the redirect was explicitly requested) and commondirErr/commonPath record that
-// the target could not be validated. When the target validates, base is the target with no error.
+// resolveHooksBaseDir applies commondir (GIT_COMMON_DIR) when present, so hooks and modules paths
+// match gitrepository-layout. The cases are:
+//   - No commondir file: base is gitDir, with no error.
+//   - The commondir file is unreadable, non-regular (symlink, FIFO), oversized or empty: base is
+//     gitDir, and commondirErr records the failure.
+//   - The target has no hooks/, modules/ or config that validates: base is the target, because the
+//     redirect was requested. commondirErr and commonPath record the failure.
+//   - The target validates: base is the target, with no error.
 func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
 	gitDir = filepath.Clean(gitDir)
 	commondirPath := filepath.Join(gitDir, "commondir")
@@ -1454,17 +1454,18 @@ func mergeGitHooksConfigFileIssues(issues []gitHooksConfigFileIssue, add ...[]gi
 	return issues
 }
 
-// parseLastCoreHooksPathFromFile streams the entire config file line by line (not a 1 MiB prefix),
-// folding Git's backslash-newline continuations into logical lines before applying the shared
-// coreHooksPathParseState "last hooksPath in [core] wins" state machine. truncated is set when
-// the file was not consumed to EOF before a backstop tripped: either the total bytes exceeded
-// maxConfigScanBytes (a DoS / pad-to-hide-late-hooksPath guard), a physical line exceeded
-// maxConfigLineBytes (bufio.ErrTooLong), or a continued logical line exceeded maxConfigLineBytes.
-// When truncated, a core.hooksPath defined past the cut would be invisible, so the caller must
-// surface that uncertainty rather than trusting !defined. configError is set separately when a
-// parsed core.hooksPath value is malformed (for example an invalid double-quoted escape), and when
-// the config path (after following symlinks, as Git does) is a FIFO, directory or other non-regular
-// file, which Kangal does not read.
+// parseLastCoreHooksPathFromFile streams the whole config file line by line. It folds Git's
+// backslash-newline continuations into logical lines, then applies the shared
+// coreHooksPathParseState: the last hooksPath in [core] wins.
+//
+// truncated is set when the scan stops before EOF. The causes are: the total bytes exceed
+// maxConfigScanBytes, a physical line exceeds maxConfigLineBytes (bufio.ErrTooLong), a continued
+// logical line exceeds maxConfigLineBytes, or an open or read fails. A value past the cut is not
+// visible, so the caller must report the uncertainty and not trust !defined.
+//
+// configError is set when a core.hooksPath value is malformed (for example an invalid escape). It is
+// also set when the config path is a FIFO, directory or other non-regular file. Kangal follows
+// symlinks, as Git does, but does not read a non-regular target.
 func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	symlinkTarget, linkIssue := gitHooksConfigSymlinkTarget(cfgPath)
 	var fileIssues []string
@@ -1483,9 +1484,14 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	if err != nil {
 		// A missing file, or a path with a non-directory parent, is "not defined here", as in Git.
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR) {
-			if symlinkTarget != "" {
-				// A dangling symlink: keep the link evidence.
+			// A dangling symlink: keep the link evidence. ENOENT means the target is missing;
+			// ENOTDIR means a component of the target path is not a directory.
+			switch {
+			case symlinkTarget == "":
+			case errors.Is(err, fs.ErrNotExist):
 				fileIssues = append(fileIssues, fmt.Sprintf("git_hooks: config symlink %q points to a missing target %q: %v", cfgPath, symlinkTarget, err))
+			default:
+				fileIssues = append(fileIssues, fmt.Sprintf("git_hooks: config symlink %q points to target %q, and a component of that path is not a directory: %v", cfgPath, symlinkTarget, err))
 			}
 			return coreHooksPathFileResult{fileIssues: fileIssues, symlinkTarget: symlinkTarget}
 		}
@@ -1501,7 +1507,11 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	defer func() { _ = f.Close() }()
 	lineLimitIssue := withLink(fmt.Sprintf("git_hooks: config file %q has a line over the %d-byte line limit; the scan stopped there", cfgPath, maxConfigLineBytes))
 
-	r := bufio.NewReaderSize(f, 64<<10)
+	var src io.Reader = f
+	if testGitHooksWrapConfigReader != nil {
+		src = testGitHooksWrapConfigReader(src)
+	}
+	r := bufio.NewReaderSize(src, 64<<10)
 	var st coreHooksPathParseState
 	var consumed int64
 	var logical []byte
@@ -1965,10 +1975,10 @@ type scopeConfigResult struct {
 	configFileIssues []gitHooksConfigFileIssue
 }
 
-// runConfigCache holds run-level state shared across every repository in one Stream: the
-// system-config core.hooksPath (parsed once, lazily), per-UID global-config results and resolved home
-// dirs (parsed once per owner UID), and the dedup set of shared (global/system) hooksPath directories
-// already emitted as shared hook records. A shared hooksPath dir (e.g. a fleet-wide
+// runConfigCache holds run-level state that every repository in one Stream shares. It holds the
+// system config of each Git installation (parsed once per run), and the global config and home dir
+// of each owner UID (resolved once per UID). It also holds the dedup set of shared (global or
+// system) hooksPath directories that are already emitted as shared hook records. A shared hooksPath dir (e.g. a fleet-wide
 // /usr/local/dd/global_hooks) is inventoried exactly once across the whole run rather than re-scanned
 // and re-hashed per repo. The walk is single-goroutine sequential (Stream walks roots sequentially and
 // invokes the per-.git callback inline; ownerCache is per repo with no concurrency), so no mutex is
@@ -1990,10 +2000,12 @@ type runConfigCache struct {
 	// record.
 	defaultInstall     string
 	xcodeSelectLinkErr string
-	globalByUID        map[uint64]scopeConfigResult
-	homeByUID          map[uint64]string // resolved home dir per owner UID; "" when unresolved (cached)
-	homeResolved       map[uint64]bool   // whether homeByUID[uid] has been computed (distinguishes "" from "not yet")
-	emittedShared      map[string]struct{}
+	// systemConfigFileIssues merges the issues of every installation, once per run.
+	systemConfigFileIssues []gitHooksConfigFileIssue
+	globalByUID            map[uint64]scopeConfigResult
+	homeByUID              map[uint64]string // resolved home dir per owner UID; "" when unresolved (cached)
+	homeResolved           map[uint64]bool   // whether homeByUID[uid] has been computed (distinguishes "" from "not yet")
+	emittedShared          map[string]struct{}
 }
 
 func newRunConfigCache() *runConfigCache {
@@ -2007,18 +2019,19 @@ func newRunConfigCache() *runConfigCache {
 
 func (rc *runConfigCache) clone() *runConfigCache {
 	return &runConfigCache{
-		systemComputed:       rc.systemComputed,
-		system:               rc.system,
-		systemInstalls:       slices.Clone(rc.systemInstalls),
-		otherSystemTruncated: rc.otherSystemTruncated,
-		otherSystemError:     rc.otherSystemError,
-		systemDiffers:        rc.systemDiffers,
-		defaultInstall:       rc.defaultInstall,
-		xcodeSelectLinkErr:   rc.xcodeSelectLinkErr,
-		globalByUID:          maps.Clone(rc.globalByUID),
-		homeByUID:            maps.Clone(rc.homeByUID),
-		homeResolved:         maps.Clone(rc.homeResolved),
-		emittedShared:        maps.Clone(rc.emittedShared),
+		systemComputed:         rc.systemComputed,
+		system:                 rc.system,
+		systemInstalls:         slices.Clone(rc.systemInstalls),
+		otherSystemTruncated:   rc.otherSystemTruncated,
+		otherSystemError:       rc.otherSystemError,
+		systemDiffers:          rc.systemDiffers,
+		defaultInstall:         rc.defaultInstall,
+		xcodeSelectLinkErr:     rc.xcodeSelectLinkErr,
+		systemConfigFileIssues: slices.Clone(rc.systemConfigFileIssues),
+		globalByUID:            maps.Clone(rc.globalByUID),
+		homeByUID:              maps.Clone(rc.homeByUID),
+		homeResolved:           maps.Clone(rc.homeResolved),
+		emittedShared:          maps.Clone(rc.emittedShared),
 	}
 }
 
@@ -2030,12 +2043,23 @@ type gitHooksSystemInstallResult struct {
 }
 
 // selectDefaultGitInstall sets the default Apple Git selection without reading any config file.
+// It keeps the issues of the installation path checks.
 func (rc *runConfigCache) selectDefaultGitInstall() {
+	installs, _ := rc.applyGitInstallSelection()
+	for _, install := range installs {
+		rc.systemConfigFileIssues = mergeGitHooksConfigFileIssues(rc.systemConfigFileIssues, install.issues)
+	}
+}
+
+// applyGitInstallSelection runs the installation path checks and records the default Apple Git
+// selection. It returns the installations and the index of the default one.
+func (rc *runConfigCache) applyGitInstallSelection() ([]gitHooksInstallSystemConfig, int) {
 	installs, defaultIndex, linkErr := gitHooksSystemInstalls(currentGitHooksSystemPaths())
 	rc.defaultInstall = installs[defaultIndex].install
 	if linkErr != nil {
 		rc.xcodeSelectLinkErr = linkErr.Error()
 	}
+	return installs, defaultIndex
 }
 
 // systemConfig returns the default Apple Git installation's parsed system-scope core.hooksPath. It
@@ -2044,11 +2068,7 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 	if rc.systemComputed {
 		return rc.system
 	}
-	installs, defaultIndex, linkErr := gitHooksSystemInstalls(currentGitHooksSystemPaths())
-	rc.defaultInstall = installs[defaultIndex].install
-	if linkErr != nil {
-		rc.xcodeSelectLinkErr = linkErr.Error()
-	}
+	installs, defaultIndex := rc.applyGitInstallSelection()
 	// Several installations read the same file (both Apple installations read /etc/gitconfig):
 	// parse each path once per run, so every installation sees the same content.
 	parsed := make(map[string]coreHooksPathFileResult)
@@ -2067,7 +2087,8 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 		if len(install.issues) > 0 {
 			// The installation state is unknown: report it like a broken system file.
 			res.configError = true
-			res.configFileIssues = mergeGitHooksConfigFileIssues(install.issues, res.configFileIssues)
+			// Build a new slice: do not append into the backing array of install.issues.
+			res.configFileIssues = mergeGitHooksConfigFileIssues(nil, install.issues, res.configFileIssues)
 		}
 		rc.systemInstalls = append(rc.systemInstalls, gitHooksSystemInstallResult{install: install.install, present: install.present, result: res})
 		if i == defaultIndex {
@@ -2078,6 +2099,11 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 		rc.otherSystemError = rc.otherSystemError || res.configError
 	}
 	rc.systemDiffers = gitHooksSystemValuesDiffer(rc.systemInstalls)
+	// Merge the system issues once per run: every repository record and the status record use them.
+	rc.systemConfigFileIssues = nil
+	for _, install := range rc.systemInstalls {
+		rc.systemConfigFileIssues = mergeGitHooksConfigFileIssues(rc.systemConfigFileIssues, install.result.configFileIssues)
+	}
 	rc.systemComputed = true
 	return rc.system
 }
@@ -2199,16 +2225,20 @@ func parseGitHooksScopeConfigFiles(files []string, parse func(string) coreHooksP
 	return res
 }
 
-// resolveEffectiveHooksPath merges system + global + repo-local config in Git's precedence order
-// (repo-local > global > system, highest-defined wins) and returns the effective hooksPathConfig for a
-// repository. It sets raw/resolved/defined/disabled for the winning value, origin = the winning config
-// file path, and scope = the winning scope constant (only when defined). scopesSearched lists the
-// scopes actually consulted, in precedence order, omitting "global" when the owner's home could not be
-// resolved. The truncated/error flags are conservative: configTruncated is set when the winning scope's
-// file OR any HIGHER-precedence file was truncated (a higher truncated file could hide an overriding
-// value); when nothing is defined anywhere it is set if ANY consulted file was truncated. The same
-// OR-logic applies to configError. Relative paths resolve against workTree and /dev/null disables the
-// default hooks path, as in mergeCoreHooksPath.
+// resolveEffectiveHooksPath merges system, global and repo-local config in Git's precedence order
+// (repo-local > global > system; the highest scope that defines a value wins). The system scope is
+// the default Apple Git installation. It returns the effective hooksPathConfig for a repository:
+//   - raw, resolved, defined, disabled, origin and scope describe the winning value.
+//   - scopesSearched lists the consulted scopes in precedence order. "global" is absent when the
+//     owner's home cannot be resolved.
+//   - configTruncated and configError are set when the winning file or a higher-precedence file is
+//     truncated or has an error. When no repo-local or global value wins, the files of the other Git
+//     installations count too. With no winner, any consulted file counts.
+//   - An error in one file does not remove a value from another file of the same scope.
+//   - systemCandidates and configFileIssues are set whatever scope wins. systemDiffers is set only
+//     when no repo-local or global value wins.
+//
+// Relative paths resolve against workTree, and /dev/null disables the default hooks path.
 func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint64, rc *runConfigCache) hooksPathConfig {
 	system := rc.systemConfig()
 	global := rc.globalConfig(ownerUID)
@@ -2231,11 +2261,7 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	candidates := gitHooksSystemCandidates(rc.systemInstalls, workTree)
 	// config_file_issues lists the issues of every scope and every Git installation, whatever scope
 	// wins.
-	var configFileIssues []gitHooksConfigFileIssue
-	for _, install := range rc.systemInstalls {
-		configFileIssues = mergeGitHooksConfigFileIssues(configFileIssues, install.result.configFileIssues)
-	}
-	configFileIssues = mergeGitHooksConfigFileIssues(configFileIssues, global.configFileIssues, repoLocal.configFileIssues)
+	configFileIssues := mergeGitHooksConfigFileIssues(nil, rc.systemConfigFileIssues, global.configFileIssues, repoLocal.configFileIssues)
 
 	switch {
 	case repoLocal.defined:
@@ -2705,9 +2731,10 @@ func recognizedHookUncertainReasons(s uncertainReasonSet) []string {
 	return reasons
 }
 
-// uncertainReasonSetFromConfig converts the config-level uncertainty (truncated/error) for a recognized
-// hook row into the set, seeding it with config_includes_env_not_evaluated which every recognized
-// executable / stat-error hook row carries. The caller then sets the per-row case/stat/executable flags.
+// uncertainReasonSetFromConfig converts the config-level uncertainty of a recognized hook row into the
+// set: config truncated, config error and system config differs by Git installation. It also sets
+// config_includes_env_not_evaluated, which every recognized executable or stat-error row carries.
+// The caller then sets the per-row case, stat and executable flags.
 func uncertainReasonSetFromConfig(hpc hooksPathConfig, hookSource string) uncertainReasonSet {
 	return uncertainReasonSet{
 		configTruncated:   hpc.configTruncated && hookSource != hookSourceSubmodule,
@@ -2824,11 +2851,10 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 		}
 		hookSource := hookSourceForDirectory(dir, hpc, defaultHooksDir)
 		dirActive := hookDirIsActive(hookSource, hpc, defaultHooksDir)
-		// Config uncertainty marks rows as active_by_git_uncertain when the repository-local
-		// hooksPath scan was incomplete or a core.hooksPath assignment was malformed. Git config is
-		// last-value-wins, so a truncated scan makes the effective path unknown; a malformed parsed
-		// hooksPath value likewise means the decoded path must not be treated as definitive.
-		// submodule_hooks are independent of the parent repo's core.hooksPath uncertainty.
+		// Config uncertainty marks rows as active_by_git_uncertain. The causes are: a consulted config
+		// file was truncated or had an error, or the Git installations have different system values.
+		// Git config is last-value-wins, so a truncated scan makes the effective path unknown.
+		// submodule_hooks do not depend on the parent repository's core.hooksPath uncertainty.
 		configUncertainReasons := coreHooksPathConfigUncertainReasons(hpc, hookSource)
 
 		entries, err := os.ReadDir(dir)
@@ -3806,8 +3832,8 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owne
 		}
 	}
 
-	// Follow a symlinked hook, as Git does, but never block: O_NONBLOCK makes a FIFO swapped in
-	// after the caller's type check open at once, and the fd Stat below rejects it.
+	// Follow a symlinked hook, as Git does, but never block. O_NONBLOCK opens a FIFO at once, also
+	// when it replaced the file after the caller's type check. The fd Stat below rejects it.
 	fd, err := unix.Open(hookPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, false, time.Time{}, fmt.Errorf("git_hooks: open hook %q: %w", hookPath, err)

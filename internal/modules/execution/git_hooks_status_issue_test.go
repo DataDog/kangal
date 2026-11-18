@@ -6,6 +6,8 @@
 package execution
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -122,10 +124,18 @@ func TestStream_gitHooksRepoConfigFileIssuesSetPartial(t *testing.T) {
 		t.Fatal(err)
 	}
 	useSearchRoots(t, scan)
+	useGitHooksSystemPaths(t, isolatedGitHooksSystemPaths(t))
 	records := runGitHooksStreamRecords(t)
 	rec := theRepoRecord(t, records)
-	if paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"]); len(paths) != 1 {
-		t.Fatalf("config_file_issues paths = %v, want the dangling config symlink", paths)
+	issues, ok := rec.Data["config_file_issues"].([]map[string]any)
+	if !ok || len(issues) != 1 {
+		t.Fatalf("config_file_issues = %#v, want one entry for the dangling config symlink", rec.Data["config_file_issues"])
+	}
+	missing := filepath.Join(root, "missing-config")
+	path, _ := issues[0]["path"].(string)
+	text, _ := issues[0]["error"].(string)
+	if filepath.Base(path) != "config" || canonicalRealPath(filepath.Dir(path)) != canonicalRealPath(filepath.Dir(link)) || !strings.Contains(text, "missing target") || !strings.Contains(text, missing) {
+		t.Fatalf("config_file_issues[0] = %v, want path %q and a missing-target error that names %q", issues[0], link, missing)
 	}
 	if status := findRecordByType(t, records, "collection_status"); status.Data["partial"] != true {
 		t.Fatalf("partial = %v, want true with config_file_issues", status.Data["partial"])
@@ -158,5 +168,82 @@ func TestStream_gitHooksNoRepositoryStatusKeepsSystemIssues(t *testing.T) {
 	}
 	if status.Data["partial"] != true {
 		t.Fatalf("partial = %v, want true with system_config_file_issues", status.Data["partial"])
+	}
+}
+
+// TestGitHooksParseConfigSymlinkByteLimitKeepsTarget lowers the byte limit for a symlinked config: the
+// limit issue keeps the symlink target.
+func TestGitHooksParseConfigSymlinkByteLimitKeepsTarget(t *testing.T) {
+	saved := maxConfigScanBytes
+	maxConfigScanBytes = 64
+	t.Cleanup(func() { maxConfigScanBytes = saved })
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real")
+	writeGitHooksTestFile(t, target, strings.Repeat("# padding line\n", 16))
+	link := filepath.Join(dir, "gitconfig")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	res := parseGitHooksConfigWithTimeout(t, link)
+	if len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "scan limit") || !strings.Contains(res.fileIssues[0], target) {
+		t.Fatalf("fileIssues = %q, want one scan-limit issue with the symlink target %q", res.fileIssues, target)
+	}
+}
+
+// gitHooksFailingReader returns its error on every read.
+type gitHooksFailingReader struct{ err error }
+
+func (r gitHooksFailingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// TestGitHooksParseConfigSymlinkReadErrorKeepsTarget injects a read error for a symlinked config: the
+// read issue keeps the symlink target.
+func TestGitHooksParseConfigSymlinkReadErrorKeepsTarget(t *testing.T) {
+	testGitHooksWrapConfigReader = func(io.Reader) io.Reader {
+		return gitHooksFailingReader{err: errors.New("injected read failure")}
+	}
+	t.Cleanup(func() { testGitHooksWrapConfigReader = nil })
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real")
+	writeGitHooksTestFile(t, target, "[core]\n\thooksPath = /tmp/h\n")
+	link := filepath.Join(dir, "gitconfig")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	res := parseGitHooksConfigWithTimeout(t, link)
+	if !res.truncated || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "injected read failure") || !strings.Contains(res.fileIssues[0], target) {
+		t.Fatalf("got truncated=%v fileIssues=%q, want one read issue with the symlink target %q", res.truncated, res.fileIssues, target)
+	}
+}
+
+// TestGitHooksSelectDefaultKeepsInstallIssues checks the cancelled-context branch: the path checks
+// still run, and their issues stay for the status record.
+func TestGitHooksSelectDefaultKeepsInstallIssues(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	p := isolatedGitHooksSystemPaths(t)
+	binDir := filepath.Dir(p.homebrewArm64Git)
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(binDir, 0o755) })
+	useGitHooksSystemPaths(t, p)
+
+	rc := newRunConfigCache()
+	rc.selectDefaultGitInstall()
+	var stats gitHooksStats
+	stats.recordSystemConfigState(rc)
+	if stats.defaultGitInstall != gitHooksInstallAppleCLT {
+		t.Fatalf("defaultGitInstall = %q, want %q", stats.defaultGitInstall, gitHooksInstallAppleCLT)
+	}
+	found := false
+	for _, issue := range stats.systemConfigFileIssues {
+		found = found || issue.path == p.homebrewArm64Git
+	}
+	if !found {
+		t.Fatalf("systemConfigFileIssues = %v, want an issue for %q", stats.systemConfigFileIssues, p.homebrewArm64Git)
 	}
 }

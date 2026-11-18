@@ -28,9 +28,28 @@ const gitHooksTestTimeout = 10 * time.Second
 // The cleanup reports an error when the goroutine still does not return.
 func runGitHooksWithTimeout(t *testing.T, what string, fn func(), fifos ...string) {
 	t.Helper()
+	done := make(chan struct{})
+	timedOut := false
+	// Register the unblock cleanup before the goroutine starts. Cleanups run in reverse order, so
+	// this one runs before the seam resets that the caller registered earlier: a goroutine that is
+	// still running cannot race with them.
+	t.Cleanup(func() {
+		if !timedOut {
+			return
+		}
+		for _, fifo := range fifos {
+			if fd, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+				_ = unix.Close(fd)
+			}
+		}
+		select {
+		case <-done:
+		case <-time.After(gitHooksTestTimeout):
+			t.Errorf("%s: cannot unblock the goroutine through FIFOs %v", what, fifos)
+		}
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), gitHooksTestTimeout)
 	defer cancel()
-	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		fn()
@@ -38,18 +57,7 @@ func runGitHooksWithTimeout(t *testing.T, what string, fn func(), fifos ...strin
 	select {
 	case <-done:
 	case <-ctx.Done():
-		t.Cleanup(func() {
-			for _, fifo := range fifos {
-				if fd, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
-					_ = unix.Close(fd)
-				}
-			}
-			select {
-			case <-done:
-			case <-time.After(gitHooksTestTimeout):
-				t.Errorf("%s: cannot unblock the goroutine through FIFOs %v", what, fifos)
-			}
-		})
+		timedOut = true
 		t.Fatalf("%s did not return: %v", what, context.Cause(ctx))
 	}
 }
