@@ -992,6 +992,31 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 	}
 }
 
+const filesystemNPMGOPATHChildEnv = "KANGAL_TEST_NPM_GOPATH_CHILD"
+
+// The analyst's GOPATH (passed by sudo -E) must not prune the npm walk (pitfall C1).
+// The test runs in a child process so that package initialization sees GOPATH.
+func TestFilesystemNPMIgnoresGOPATH(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "Users", "alice")
+	gopath := filepath.Join(root, "src", "monorepo")
+	if os.Getenv(filesystemNPMGOPATHChildEnv) == "1" {
+		path := filepath.Join(os.Getenv("GOPATH"), "pkg", "web", "node_modules")
+		if !filesystemNPMPathReachable(root, path, true) {
+			t.Errorf("GOPATH=%s: %s is pruned; the environment must not change the npm walk", os.Getenv("GOPATH"), path)
+		}
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestFilesystemNPMIgnoresGOPATH$", "-test.v")
+	cmd.Env = append(os.Environ(), "GOPATH="+gopath, filesystemNPMGOPATHChildEnv+"=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child process with GOPATH=%s: %v\n%s", gopath, err, output)
+	}
+}
+
 func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
 	tests := []struct {
@@ -1020,6 +1045,8 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
 		{name: "Go package cache pruned", path: filepath.Join(root, "go", "pkg"), entryType: fs.ModeDir},
+		{name: "project pkg directory descends", path: filepath.Join(root, "src", "monorepo", "pkg"), entryType: fs.ModeDir, descend: true},
+		{name: "node_modules below a project pkg directory", path: filepath.Join(root, "src", "monorepo", "pkg", "web", "node_modules"), entryType: fs.ModeDir, match: true, descend: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
