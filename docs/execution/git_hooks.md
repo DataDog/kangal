@@ -331,7 +331,7 @@ Each object has these keys:
 - `raw`: the decoded value, at full length. The key is not present when the installation sets no value.
 - `resolved`: the absolute directory, with relative values resolved against the work tree. The key is not present when the value is empty or `/dev/null`.
 - `config_truncated`: `true` when a system file of this installation was not read completely. The key is present only when it is `true`.
-- `config_error`: `true` when a system file of this installation has a `hooksPath` error. The key is present only when it is `true`.
+- `config_error`: `true` when a system file of this installation has a `hooksPath` error, or when a check of an installation path failed. The key is present only when it is `true`.
 - `config_file_issues`: the issues of the system files and installation paths of this installation, with the same shape as the repository `config_file_issues` field.
 
 The winning scope does not change whether the field is present.
@@ -346,6 +346,7 @@ The field is an array with one object for each issue with a consulted config fil
 The collector includes files from every scope and every Git installation.
 The winning scope does not change which files the field includes.
 An issue is a FIFO, a directory or another non-regular target, a failed open or read, a failed `readlink`, or a dangling symlink.
+A malformed `core.hooksPath` line is also an issue.
 A scan that stops at the byte limit or the line limit is also an issue.
 A failed check of a Git installation path, other than "not exist", is also an issue.
 The collector then counts that installation as present, with a config error.
@@ -686,7 +687,7 @@ The collector sets the flag for these rows:
 - Recognised executable rows.
 - Whole-directory placeholders. Their directory-active result has the same limit.
 - Recognised executable `default_hooks` and `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or had a config error (see **`core_hooks_path_config_error`**). A config error is a malformed `core.hooksPath` value, a non-regular config target, or a failed check of a Git installation path.
-- Recognised executable rows when the present Git installations have different system values, or an installation is truncated or invalid (reason `system_config_differs_by_git_install`).
+- Recognised executable rows when the present Git installations have different system values, or the system file of an installation is truncated or invalid (reason `system_config_differs_by_git_install`).
 - Recognised hook names that match only when the collector ignores letter case.
 - Recognised stat-failure placeholders, when the collector cannot get the execute bit.
 

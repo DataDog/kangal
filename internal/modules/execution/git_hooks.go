@@ -1569,6 +1569,9 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	if !truncated && inContinuation {
 		st.consume(logical, cfgPath)
 	}
+	for _, issue := range st.issues {
+		fileIssues = append(fileIssues, withLink(issue))
+	}
 	return coreHooksPathFileResult{
 		raw:           st.raw,
 		defined:       st.defined,
@@ -1692,6 +1695,8 @@ type coreHooksPathParseState struct {
 	raw         string
 	defined     bool
 	configError bool
+	// issues names each malformed core.hooksPath line, so a record can show which file has it.
+	issues []string
 }
 
 func (st *coreHooksPathParseState) markConfigError() {
@@ -1720,6 +1725,7 @@ func (st *coreHooksPathParseState) consume(line []byte, cfgPath string) {
 		if cfgPath != "" {
 			log.Debug().Str("path", cfgPath).Msg("git_hooks: parse core.hooksPath bare config line failed")
 		}
+		st.issues = append(st.issues, fmt.Sprintf("git_hooks: config file %q has a core.hooksPath line with extra text after the key", cfgPath))
 		st.markConfigError()
 		return
 	}
@@ -1729,8 +1735,9 @@ func (st *coreHooksPathParseState) consume(line []byte, cfgPath string) {
 	v, err := parseHooksPathAssignmentValue(rawVal)
 	if err != nil {
 		if cfgPath != "" {
-			log.Debug().Str("path", cfgPath).Msg("git_hooks: parse core.hooksPath config value failed")
+			log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: parse core.hooksPath config value failed")
 		}
+		st.issues = append(st.issues, fmt.Sprintf("git_hooks: config file %q has a malformed core.hooksPath value: %v", cfgPath, err))
 		st.markConfigError()
 		return
 	}
