@@ -47,7 +47,7 @@ The full output of one `crontab -l` run that exited with status 0. Kangal emits 
 
 ### `collection_error`
 
-One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run. A `crontab -l` run fails when the command fails or when Kangal cannot parse all of its output. An output parse error record contains the full output. The record contains the source name and the error text.
+One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run. Kangal writes this record when `crontab -l` fails. It also writes it when Kangal cannot parse all of the output, but it then counts the run as succeeded. An output parse error record contains the full output. The record contains the source name and the error text.
 
 ### `collection_status`
 
@@ -410,7 +410,7 @@ Command used for the user-tab comparison, when available: `crontab -u <user> -l`
 
 **Source:** `crontab -l` output or command result
 
-Failure of the user-tab comparison, on a job record from a user tab file. File records do not include this field. The text contains the full stderr of the command. A run that timed out contains `timed out after 5s`.
+Failure of the user-tab comparison, on a job record from a user tab file. File records do not include this field. The text contains the exec error and the stderr text of the command. The `command_stderr_*` fields of the `collection_error` record keep the exact stderr bytes. A run that timed out contains `timed out after 5s`.
 
 ### `data.command_output_raw`
 

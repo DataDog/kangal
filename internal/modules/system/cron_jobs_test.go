@@ -1819,7 +1819,12 @@ func TestCronStreamCrontabOutputKeepsStderr(t *testing.T) {
 // time with the OUT-2 collection_time token.
 func TestCronStreamCommandOnlyUsesCollectionTime(t *testing.T) {
 	dir := t.TempDir()
-	reconcileUser(t)
+	username := reconcileUser(t)
+	if os.Geteuid() == 0 {
+		// Root runs crontab -u only for tab owners, so it needs a tab file.
+		// Its line differs from the command output, so the job stays command-only.
+		writeFile(t, filepath.Join(dir, "user_tabs", username), "0 8 * * * /opt/other.sh\n")
+	}
 	setCronTargets(t, cronFixtureTargets(dir))
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 		return "0 7 * * * /opt/a.sh\n", "crontab -l (test)", nil
