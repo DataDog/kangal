@@ -698,7 +698,15 @@ The collector does not set the flag for files with names that are not hook names
 
 **Source:** Derived — string array
 
-Present with **`active_by_git_uncertain`**. Known values are **`config_includes_env_not_evaluated`** (on-disk system + global + repo-local config was merged, but environment overrides, `include`/`includeIf`, and per-worktree `config.worktree` are still unread), **`core_hooks_path_config_truncated`**, **`core_hooks_path_config_error`**, **`system_config_differs_by_git_install`**, **`hook_name_case_mismatch`**, **`hook_stat_failed`**, and **`hook_executable_unknown`**.
+The field is present with **`active_by_git_uncertain`**. These are the known values:
+
+- **`config_includes_env_not_evaluated`**: the collector merged the on-disk system, global and repo-local config. It did not read environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree`.
+- **`core_hooks_path_config_truncated`**
+- **`core_hooks_path_config_error`**
+- **`system_config_differs_by_git_install`**
+- **`hook_name_case_mismatch`**
+- **`hook_stat_failed`**
+- **`hook_executable_unknown`**
 
 The reason `system_config_differs_by_git_install` means that the Git installations on the host have different system-scope `core.hooksPath` values.
 The collector computes `active_by_git` for the default Apple Git.
