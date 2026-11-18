@@ -15,7 +15,8 @@ import (
 // uploadPart sends part to uploader. It reads part.file, the file that
 // Kangal wrote and kept open, never a file at the same path. It deletes the
 // local file only after a verified upload, and only without keepLocal. The
-// outcome names the file, also when the upload fails and the file is kept.
+// outcome names the file, also when the upload fails and Kangal keeps the
+// file.
 func uploadPart(uploader Uploader, part archivePart, keepLocal bool) (Outcome, error) {
 	outcome := Outcome{Path: part.path}
 	// Close has no context, and Kangal does not handle signals; an
@@ -38,7 +39,7 @@ func uploadPart(uploader Uploader, part archivePart, keepLocal bool) (Outcome, e
 }
 
 // removePart deletes part only when the path still names the file that
-// Kangal wrote. part.file is still open, so no other file can have the same
+// Kangal created. part.file is still open, so no other file can have the same
 // identity.
 func removePart(part archivePart) error {
 	info, err := os.Lstat(part.path)

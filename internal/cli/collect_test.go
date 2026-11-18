@@ -153,15 +153,15 @@ func TestCloseOutputWriterPrintsOutcomes(t *testing.T) {
 	w := outcomeWriter{
 		closeErr: errTestCloseFailed,
 		outcomes: []output.Outcome{
-			{Path: "run.tar.000"},
 			{Path: "run.tar.001"},
+			{Path: "run.tar.002"},
 		},
 	}
 	err := closeOutputWriter(nil, w, zerolog.Nop(), &stderr)
 	if !errors.Is(err, errTestCloseFailed) {
 		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
 	}
-	if got, want := stderr.String(), "output: run.tar.000\noutput: run.tar.001\n"; got != want {
+	if got, want := stderr.String(), "output: run.tar.001\noutput: run.tar.002\n"; got != want {
 		t.Errorf("stderr = %q, want %q", got, want)
 	}
 }

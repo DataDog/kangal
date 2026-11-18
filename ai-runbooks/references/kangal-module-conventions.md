@@ -560,7 +560,8 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
   Error. Context loggers (`log.Ctx(ctx)`, `zerolog.Ctx(ctx)`) and sub-loggers
   (`log.With()…Logger()`) are not the global `log`; module code does not use
   them.
-- Code outside modules (CLI, orchestration, output, upload) logs at Debug.
+- All code outside `internal/modules/` (for example the CLI, orchestration,
+  registry, output and upload) logs at Debug.
   It logs at Error only for a failure that also reaches the command result:
   the returned error, the exit code or the manifest. It does not use Info or
   Warn. Two Warn lines in `internal/cli/collect.go` (an unknown module, and

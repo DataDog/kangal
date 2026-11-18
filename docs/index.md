@@ -255,6 +255,7 @@ file or directory. For an uploaded file, this line gives the upload result. With
 | S3 accepted the file but sent a different checksum | `upload not verified; local file kept: <file> (sha1 <sha1>; S3 returned CRC-64/NVME "<remote>", Kangal computed <local>)` |
 
 An upload that S3 accepted but did not confirm does not change the exit code.
+A failed upload or a failed delete makes Kangal exit with status 1.
 Without `-v`, Kangal prints log lines only for errors, and for two warnings
 before the collection: an unknown module name, and `KANGAL_S3_PUT_URL`
 without `--s3-upload`.

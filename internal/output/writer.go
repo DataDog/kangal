@@ -63,7 +63,7 @@ type UploadResult struct {
 type Outcome struct {
 	// Path is the output file or directory.
 	Path string
-	// Upload is set when the remote side accepted an upload of Path.
+	// The writer sets Upload when the remote side accepted an upload of Path.
 	Upload *UploadResult
 	// Deleted reports that the writer deleted Path after a verified upload.
 	Deleted bool
@@ -72,8 +72,8 @@ type Outcome struct {
 	DeleteError string
 }
 
-// OutcomeReporter is optionally implemented by writers that report output
-// files, directories or uploads to the user. Call Outcomes after Close
+// Writers that report output files, directories or uploads to the user can
+// implement OutcomeReporter. Call Outcomes after Close
 // returns, not at the same time.
 type OutcomeReporter interface {
 	Outcomes() []Outcome

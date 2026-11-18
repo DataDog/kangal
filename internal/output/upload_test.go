@@ -164,7 +164,7 @@ func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 	// The result line must not tell the user that the replacement is the
 	// kept output.
 	outcomes := mw.Outcomes()
-	if len(outcomes) != 1 || outcomes[0].Deleted || !strings.Contains(outcomes[0].DeleteError, "not the file that Kangal created") {
+	if len(outcomes) != 1 || outcomes[0].Deleted || outcomes[0].DeleteError != path+" is not the file that Kangal created" {
 		t.Errorf("Outcomes() = %v, want one outcome with the delete error", outcomes)
 	}
 	if string(uploader.data) != "real archive" {
@@ -241,11 +241,13 @@ func TestOutFileUploadSkippedNamesKeptFile(t *testing.T) {
 		t.Fatalf("Write() error = %v", err)
 	}
 	uw := w.(*uploadedFileWriter)
-	if err := uw.file.Close(); err != nil { // the gzip trailer write then fails
-		t.Fatal(err)
+	// The first write to the file, the gzip header at the buffer flush,
+	// then fails.
+	if err := uw.file.Close(); err != nil {
+		t.Fatalf("closing %s before Close() error = %v", path, err)
 	}
-	if err := w.Close(); err == nil || !strings.Contains(err.Error(), "upload skipped") {
-		t.Fatalf("Close() error = %v, want upload skipped", err)
+	if err := w.Close(); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "upload skipped") {
+		t.Fatalf("Close() error = %v, want upload skipped after os.ErrClosed", err)
 	}
 	if len(uploader.names) != 0 {
 		t.Errorf("uploaded %v, want no upload", uploader.names)
