@@ -1109,7 +1109,8 @@ func collectReconcileUsers(bundles map[string]*fileBundle) ([]string, error) {
 }
 
 // emitCronAccountLookupError emits the collection_error for a failed lookup of
-// the account that runs Kangal. crontab -l still runs under the fallback name.
+// the account that runs Kangal. crontab -l still runs, without -u, and the
+// fallback name labels its records.
 func emitCronAccountLookupError(fn func(types.Record) error, stats *cronStats, users []string, lookupErr error) error {
 	fallback := ""
 	if len(users) > 0 {

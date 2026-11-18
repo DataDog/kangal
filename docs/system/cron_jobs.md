@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: cron tab files + system crontab + cron.allow/deny + `crontab -l`<br>
 **Default paths**: `/private/var/at/tabs`, `/var/at/tabs`, `/usr/lib/cron/tabs`, `/etc/crontab`, `/etc/cron.d`, `/usr/lib/cron/cron.allow`, `/usr/lib/cron/cron.deny`<br>
 **Source code**: `internal/modules/system/cron_jobs.go`<br>
-**Last updated**: 2026-11-17
+**Last updated**: 2026-11-18
 
 ## Description
 
@@ -86,7 +86,7 @@ Names the source used for `event_time`. Command-only jobs and `crontab_output` r
 
 **collection_status conditions**
 
-Zero job counts with `partial: false` support an empty result for the configured paths. With `partial: true`, check `source_errors` before you interpret the counts. As a normal user, the user tab directories are unreadable. Run as root to read them.
+Zero job counts with `partial: false` support an empty result for the configured paths. With `partial: true`, check `source_errors` before you interpret the counts. A normal user cannot read the user tab directories. Run Kangal as root to read them.
 
 ### `data.source_type`
 
@@ -410,7 +410,7 @@ Command used for the user-tab comparison, when available: `crontab -u <user> -l`
 
 **Source:** `crontab -l` output or command result
 
-Failure of the user-tab comparison, on a job record from a user tab file. File records do not include this field. The text contains the exec error and the stderr text of the command. The `command_stderr_*` fields of the `collection_error` record keep the exact stderr bytes. A run that timed out contains `timed out after 5s`.
+Failure of the user-tab comparison, on a job record from a user tab file. File records do not include this field. The text contains the exec error and the stderr text of the command. When the command fails, the `command_stderr_*` fields of the `collection_error` record keep the exact stderr bytes. A "no crontab" result writes no `collection_error` record. A run that timed out contains `timed out after 5s`.
 
 ### `data.command_output_raw`
 

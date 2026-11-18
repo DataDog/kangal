@@ -891,8 +891,8 @@ func TestCronCurrentUsernameIgnoresEnvironment(t *testing.T) {
 	}
 }
 
-// When the account lookup fails or returns no name, the comparison must
-// still run under the numeric uid (OUT-7).
+// When the account lookup fails or returns no name, the comparison still
+// runs, and the records use the numeric uid as the name (OUT-7).
 func TestCronCurrentUsernameFallsBackToUID(t *testing.T) {
 	want := fmt.Sprintf("uid:%d", os.Getuid())
 	for _, tc := range []struct {
@@ -1500,8 +1500,8 @@ func TestCronRunnerTimeoutCause(t *testing.T) {
 	}
 }
 
-// A failed account lookup still runs crontab -l under the uid fallback name,
-// and it gives one collection_error (OUT-7).
+// A failed account lookup still runs crontab -l, labels the records with the
+// uid fallback name, and gives one collection_error (OUT-7).
 func TestCronStreamAccountLookupFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root runs crontab -u for each tab owner; it does not look up its own account")
@@ -1810,7 +1810,10 @@ func TestCronStreamCrontabOutputKeepsStderr(t *testing.T) {
 		t.Fatal("no crontab_output record")
 	}
 	checkCronStderrFields(t, output.Data, "crontab: warning\n")
-	if *last == nil || (*last).WaitDelay != 5*time.Second {
+	if *last == nil {
+		t.Fatal("no crontab command was built")
+	}
+	if (*last).WaitDelay != 5*time.Second {
 		t.Errorf("crontab command WaitDelay = %v, want 5s", (*last).WaitDelay)
 	}
 }
