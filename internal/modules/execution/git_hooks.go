@@ -1372,7 +1372,7 @@ func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
 }
 
 // openGitHooksCommondir opens a commondir file without following a final symlink and without blocking
-// on a FIFO, then confirms that the descriptor is a regular file (ACQ-2). A missing file returns an
+// on a FIFO, then confirms that the descriptor is a regular file. Kangal only reads it. A missing file returns an
 // error that matches fs.ErrNotExist.
 func openGitHooksCommondir(commondirPath string) (*os.File, error) {
 	fd, err := unix.Open(commondirPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -2731,9 +2731,9 @@ func recognizedHookUncertainReasons(s uncertainReasonSet) []string {
 	return reasons
 }
 
-// uncertainReasonSetFromConfig converts the config-level uncertainty of a recognized hook row into the
+// uncertainReasonSetFromConfig converts the config-level uncertainty of a recognised hook row into the
 // set: config truncated, config error and system config differs by Git installation. It also sets
-// config_includes_env_not_evaluated, which every recognized executable or stat-error row carries.
+// config_includes_env_not_evaluated, which every recognised executable or stat-error row carries.
 // The caller then sets the per-row case, stat and executable flags.
 func uncertainReasonSetFromConfig(hpc hooksPathConfig, hookSource string) uncertainReasonSet {
 	return uncertainReasonSet{

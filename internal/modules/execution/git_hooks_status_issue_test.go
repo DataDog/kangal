@@ -237,7 +237,7 @@ func TestGitHooksSelectDefaultKeepsInstallIssues(t *testing.T) {
 	var stats gitHooksStats
 	stats.recordSystemConfigState(rc)
 	if stats.defaultGitInstall != gitHooksInstallAppleCLT {
-		t.Fatalf("defaultGitInstall = %q, want %q", stats.defaultGitInstall, gitHooksInstallAppleCLT)
+		t.Errorf("defaultGitInstall = %q, want %q", stats.defaultGitInstall, gitHooksInstallAppleCLT)
 	}
 	found := false
 	for _, issue := range stats.systemConfigFileIssues {
