@@ -1846,3 +1846,28 @@ func TestCronStreamCommandOnlyUsesCollectionTime(t *testing.T) {
 		t.Fatal("no command-only job record")
 	}
 }
+
+// Every record of one run carries the run collection time (OUT-1).
+func TestCronStreamRecordsShareCollectionTime(t *testing.T) {
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n# 0 8 * * * /opt/old.sh\n")
+	writeFile(t, filepath.Join(dir, "etc/crontab"), "0 9 * * * root /opt/b.sh\n")
+	writeFile(t, filepath.Join(dir, "etc/cron.allow"), username+"\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withDaemonStatus(t, statusInfo{})
+	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
+		return "0 7 * * * /opt/a.sh\n*/5 * * * * /opt/c.sh\n", "crontab -l (test)", nil
+	})
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	want := cronStatus(t, recs).Collected
+	for _, r := range recs {
+		if !r.Collected.Equal(want) {
+			t.Errorf("%v/%v record Collected = %v, want the run collection time %v", r.Data["record_kind"], r.Data["source_type"], r.Collected, want)
+		}
+	}
+}

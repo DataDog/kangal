@@ -65,11 +65,11 @@ func (m cronJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 	log.Debug().Msg("cron_jobs: starting collection")
 
 	targets := cronTargetsResolver()
+	// ACQ-9 allows counts, not the path lists.
 	log.Debug().
-		Strs("user_tab_dirs", targets.UserTabDirs).
-		Strs("system_paths", targets.SystemPaths).
-		Strs("access_control_files", targets.AccessControlFiles).
-		Bool("command_disabled", m.crontabDisabled).
+		Int("user_tab_dir_count", len(targets.UserTabDirs)).
+		Int("system_path_count", len(targets.SystemPaths)).
+		Int("access_control_file_count", len(targets.AccessControlFiles)).
 		Msg("cron_jobs: resolved sources")
 
 	stats := &cronStats{collectedAt: time.Now().UTC(), sourceErrors: map[string]string{}, unavailable: map[string]struct{}{}}
@@ -724,7 +724,7 @@ func emitAccessControlFiles(ctx context.Context, files []string, stats *cronStat
 			Category:      cronCategory,
 			Hostname:      meta.Hostname,
 			Username:      meta.OwnerUser,
-			Collected:     time.Now().UTC(),
+			Collected:     stats.collectedAt,
 			EventTime:     eventTime,
 			EventTimeDesc: eventDesc,
 			SourcePath:    path,
@@ -1017,7 +1017,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 						cmdErr = &e
 					}
 				}
-				if rec := buildJobRecord(entry, seenInCmd, outputIncomplete, fp, invocation, cmdJob, cmdErr); rec != nil {
+				if rec := buildJobRecord(stats.collectedAt, entry, seenInCmd, outputIncomplete, fp, invocation, cmdJob, cmdErr); rec != nil {
 					jobRecords = append(jobRecords, *rec)
 				}
 			case cronLineComment:
@@ -1029,13 +1029,13 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				parsed.LineNumber = entry.Line.LineNumber
 				parsed.RawLine = entry.Line.RawLine
 				parsed.LeadingComments = entry.Line.LeadingComments
-				if rec := buildCommentedJobRecord(entry, parsed); rec != nil {
+				if rec := buildCommentedJobRecord(stats.collectedAt, entry, parsed); rec != nil {
 					jobRecords = append(jobRecords, *rec)
 				}
 			}
 		}
 
-		if rec := buildFileRecord(bundle, activeJobs, commentedJobs); rec != nil {
+		if rec := buildFileRecord(stats.collectedAt, bundle, activeJobs, commentedJobs); rec != nil {
 			if err := fn(*rec); err != nil {
 				return 0, err
 			}
@@ -1330,7 +1330,7 @@ func jobFingerprint(ln parsedCronLine) string {
 	return strings.Join(parts, "|")
 }
 
-func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.Record {
+func buildFileRecord(collectedAt time.Time, bundle *fileBundle, activeJobs, commentedJobs int) *types.Record {
 	eventTime, eventDesc := bundle.meta.eventTime()
 
 	data := map[string]any{
@@ -1365,7 +1365,7 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 		Category:      cronCategory,
 		Hostname:      bundle.meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    bundle.sourcePath,
@@ -1377,7 +1377,7 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 
 // buildJobRecord builds the record for one active file job. outputIncomplete
 // is true when Kangal could not parse the user's crontab -l output to the end.
-func buildJobRecord(entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
+func buildJobRecord(collectedAt time.Time, entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
 	eventTime, eventDesc := entry.Meta.eventTime()
 
 	data := jobLineData(entry.Line)
@@ -1440,7 +1440,7 @@ func buildJobRecord(entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp,
 		Category:      cronCategory,
 		Hostname:      entry.Meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    entry.SourcePath,
@@ -1454,7 +1454,7 @@ func buildJobRecord(entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp,
 // commented out. The parsed line carries the structured schedule/command
 // fields recovered from the comment text. Reconciliation does not apply —
 // commented entries are by definition not in `crontab -l`.
-func buildCommentedJobRecord(entry *fileEntry, parsed parsedCronLine) *types.Record {
+func buildCommentedJobRecord(collectedAt time.Time, entry *fileEntry, parsed parsedCronLine) *types.Record {
 	eventTime, eventDesc := entry.Meta.eventTime()
 
 	data := jobLineData(parsed)
@@ -1488,7 +1488,7 @@ func buildCommentedJobRecord(entry *fileEntry, parsed parsedCronLine) *types.Rec
 		Category:      cronCategory,
 		Hostname:      entry.Meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    entry.SourcePath,
