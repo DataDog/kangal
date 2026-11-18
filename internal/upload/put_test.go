@@ -81,6 +81,12 @@ func TestS3PutUploadsFileAndVerifiesChecksum(t *testing.T) {
 			if wantSHA1 := fmt.Sprintf("%x", sha1.Sum([]byte(content))); result.SHA1 != wantSHA1 { //nolint:gosec // Kangal file hash convention.
 				t.Errorf("SHA1 = %q, want %q", result.SHA1, wantSHA1)
 			}
+			if result.RemoteChecksum != test.crc {
+				t.Errorf("RemoteChecksum = %q, want %q", result.RemoteChecksum, test.crc)
+			}
+			if result.Checksum != s3CRC {
+				t.Errorf("Checksum = %q, want %q", result.Checksum, s3CRC)
+			}
 			if result.Verified != test.wantVerified {
 				t.Errorf("Verified = %v, want %v", result.Verified, test.wantVerified)
 			}
@@ -103,6 +109,7 @@ func TestS3PutRetries(t *testing.T) {
 		{name: "403 is not retried", statuses: []int{403}, wantRequests: 1, wantErr: "403 Forbidden: AccessDenied: Request has expired"},
 		{name: "other 2xx is not success", statuses: []int{204}, wantRequests: 1, wantErr: "204"},
 		{name: "gives up after three attempts", statuses: []int{503, 503, 503}, wantRequests: 3, wantErr: "attempt 3"},
+		{name: "keeps the error of each attempt", statuses: []int{500, 503, 503}, wantRequests: 3, wantErr: "attempt 1: S3 returned 500"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

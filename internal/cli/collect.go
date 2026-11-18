@@ -340,9 +340,15 @@ func formatOutcome(o output.Outcome) string {
 	case o.Upload == nil:
 		return "output: " + o.Path
 	case !o.Upload.Verified:
-		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s)", o.Path, o.Upload.SHA1)
+		reason := "S3 returned no CRC-64/NVME checksum"
+		if o.Upload.RemoteChecksum != "" {
+			reason = fmt.Sprintf("S3 returned CRC-64/NVME %s, Kangal computed %s", o.Upload.RemoteChecksum, o.Upload.Checksum)
+		}
+		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s; %s)", o.Path, o.Upload.SHA1, reason)
 	case o.Deleted:
 		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file deleted)", o.Path, o.Upload.SHA1)
+	case o.DeleteError != "":
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file not deleted: %s)", o.Path, o.Upload.SHA1, o.DeleteError)
 	default:
 		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file kept)", o.Path, o.Upload.SHA1)
 	}

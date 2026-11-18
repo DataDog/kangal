@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -213,9 +214,7 @@ func (mw *multiWriter) Close() error {
 		return errors.Join(archiveErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
 	}
 	if mw.uploader == nil {
-		for _, part := range parts {
-			mw.outcomes = append(mw.outcomes, Outcome{Path: part.path})
-		}
+		mw.outcomes = partOutcomes(parts)
 		return archiveErr
 	}
 	// archiveDir returns parts only for a complete archive, also when only
@@ -224,15 +223,26 @@ func (mw *multiWriter) Close() error {
 }
 
 // Outcomes names the output directory, or each archive file, after Close.
-func (mw *multiWriter) Outcomes() []Outcome { return mw.outcomes }
+func (mw *multiWriter) Outcomes() []Outcome {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	return slices.Clone(mw.outcomes)
+}
+
+// partOutcomes names each archive part, without an upload.
+func partOutcomes(parts []archivePart) []Outcome {
+	outcomes := make([]Outcome, 0, len(parts))
+	for _, part := range parts {
+		outcomes = append(outcomes, Outcome{Path: part.path})
+	}
+	return outcomes
+}
 
 // uploadArchive sends the one archive file, which archiveDir kept open, to
 // the uploader.
 func (mw *multiWriter) uploadArchive(parts []archivePart) error {
 	if len(parts) != 1 || parts[0].file == nil {
-		for _, part := range parts {
-			mw.outcomes = append(mw.outcomes, Outcome{Path: part.path})
-		}
+		mw.outcomes = partOutcomes(parts)
 		return fmt.Errorf("upload skipped: an upload takes one open archive file, and there are %d parts; output kept at %s.tar*", len(parts), mw.baseDir)
 	}
 	outcome, err := uploadPart(mw.uploader, parts[0], mw.keepLocal)

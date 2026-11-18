@@ -147,6 +147,8 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 // TestCloseOutputWriterPrintsOutcomes checks that the run result reaches
 // stderr as plain lines, also when Close fails and the output is kept.
 func TestCloseOutputWriterPrintsOutcomes(t *testing.T) {
+	originalLogger := log.Logger
+	t.Cleanup(func() { log.Logger = originalLogger })
 	var stderr bytes.Buffer
 	w := outcomeWriter{
 		closeErr: errTestCloseFailed,
@@ -186,15 +188,25 @@ func TestFormatOutcome(t *testing.T) {
 			want:    "uploaded: run.tar (sha1 abc, verified; local file kept)",
 		},
 		{
-			name:    "unverified upload",
-			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc"}},
-			want:    "upload not verified; local file kept: run.tar (sha1 abc)",
+			name:    "verified upload, local file not deleted",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, DeleteError: "run.tar is not the file that Kangal created; not deleted"},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file not deleted: run.tar is not the file that Kangal created; not deleted)",
+		},
+		{
+			name:    "unverified upload, no remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Checksum: "local=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned no CRC-64/NVME checksum)",
+		},
+		{
+			name:    "unverified upload, different remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Checksum: "local==", RemoteChecksum: "remote=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned CRC-64/NVME remote==, Kangal computed local==)",
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if got := formatOutcome(test.outcome); got != test.want {
-				t.Errorf("formatOutcome() = %q, want %q", got, test.want)
+				t.Errorf("formatOutcome(%+v) = %q, want %q", test.outcome, got, test.want)
 			}
 		})
 	}

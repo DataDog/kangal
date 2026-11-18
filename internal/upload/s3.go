@@ -46,9 +46,9 @@ const maxPresignSeconds = 7 * 24 * 60 * 60
 
 // checkPresignedQuery checks that u is a presigned URL that has not expired
 // at now. SigV4 URLs give their expiry as X-Amz-Date plus X-Amz-Expires.
-// SigV2 URLs give it as Expires (Unix seconds). SigV2 is accepted with a
-// warning: AWS deprecated it, and buckets created after June 2020 reject it,
-// but some tools (boto3 with the global endpoint) still make it by default.
+// SigV2 URLs give it as Expires (Unix seconds). Kangal accepts SigV2: AWS
+// deprecated it, and buckets created after June 2020 reject it, but some
+// tools (boto3 with the global endpoint) still make it by default.
 func checkPresignedQuery(u *url.URL, now time.Time) error {
 	q := u.Query()
 	var expires time.Time

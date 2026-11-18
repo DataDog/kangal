@@ -48,6 +48,11 @@ type Uploader interface {
 type UploadResult struct {
 	// SHA1 is the hex SHA-1 of the uploaded bytes.
 	SHA1 string
+	// Checksum is the checksum that Kangal computed for the uploaded bytes,
+	// and RemoteChecksum is the checksum that the remote side returned. An
+	// empty RemoteChecksum means that the remote side returned none.
+	Checksum       string
+	RemoteChecksum string
 	// Verified reports whether the remote side also proved that it stored
 	// the same bytes.
 	Verified bool
@@ -62,13 +67,22 @@ type Outcome struct {
 	Upload *UploadResult
 	// Deleted reports that the writer deleted Path after a verified upload.
 	Deleted bool
+	// DeleteError is the reason why the writer did not delete Path after a
+	// verified upload, for example because another file replaced it.
+	DeleteError string
 }
 
-// OutcomeReporter is optionally implemented by writers that make output
-// files the user did not name. Outcomes is valid after Close.
+// OutcomeReporter is optionally implemented by writers that report output
+// files, directories or uploads to the user. Call Outcomes after Close
+// returns, not at the same time.
 type OutcomeReporter interface {
 	Outcomes() []Outcome
 }
+
+var (
+	_ OutcomeReporter = (*multiWriter)(nil)
+	_ OutcomeReporter = (*uploadedFileWriter)(nil)
+)
 
 // Config selects an output destination and controls file compression and the
 // final archive. NoCompression has no effect when TCPAddr is set. NoArchive,

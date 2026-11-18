@@ -209,12 +209,12 @@ func TestMultiWriterCloseArchivesDirectory(t *testing.T) {
 		t.Errorf("archive members = %v, want %s", names, want)
 	}
 	if got, want := writer.Outcomes(), []Outcome{{Path: writer.baseDir + ".tar"}}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Outcomes() = %+v, want %+v", got, want)
+		t.Errorf("Outcomes() = %v, want %v", got, want)
 	}
 }
 
-// Without an archive, and when Kangal keeps the directory after a failure,
-// the outcome names the directory, so the user can find the output.
+// Without an archive, the outcome names the directory, so the user can find
+// the output.
 func TestMultiWriterOutcomesNameKeptDirectory(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writer, err := newMultiWriter("test-host", time.Time{}, true, false, 0)
@@ -228,7 +228,7 @@ func TestMultiWriterOutcomesNameKeptDirectory(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 	if got, want := writer.Outcomes(), []Outcome{{Path: writer.baseDir}}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Outcomes() = %+v, want %+v", got, want)
+		t.Errorf("Outcomes() = %v, want %v", got, want)
 	}
 }
 
@@ -285,7 +285,7 @@ func TestMultiWriterCloseKeepsDirectoryWhenModuleCloseFails(t *testing.T) {
 		t.Errorf("archive created after a failed module close; stat error = %v", err)
 	}
 	if got, want := writer.Outcomes(), []Outcome{{Path: baseDir}}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Outcomes() = %+v, want %+v", got, want)
+		t.Errorf("Outcomes() = %v, want %v", got, want)
 	}
 }
 

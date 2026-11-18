@@ -99,7 +99,7 @@ func TestMultiWriterUploadsArchive(t *testing.T) {
 			}
 			want := []Outcome{{Path: archive, Upload: test.wantUpload, Deleted: !test.wantLocalTar}}
 			if got := mw.Outcomes(); !reflect.DeepEqual(got, want) {
-				t.Errorf("Outcomes() = %+v, want %+v", got, want)
+				t.Errorf("Outcomes() = %v, want %v", got, want)
 			}
 		})
 	}
@@ -161,6 +161,12 @@ func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not deleted") {
 		t.Fatalf("uploadArchive() error = %v, want not deleted", err)
 	}
+	// The result line must not tell the user that the replacement is the
+	// kept output.
+	outcomes := mw.Outcomes()
+	if len(outcomes) != 1 || outcomes[0].Deleted || !strings.Contains(outcomes[0].DeleteError, "not deleted") {
+		t.Errorf("Outcomes() = %v, want one outcome with the delete error", outcomes)
+	}
 	if string(uploader.data) != "real archive" {
 		t.Errorf("uploaded %q, want the real archive", uploader.data)
 	}
@@ -171,19 +177,22 @@ func TestUploadArchiveUsesOpenFileAndKeepsReplacement(t *testing.T) {
 
 func TestOutFileUpload(t *testing.T) {
 	tests := []struct {
-		name      string
-		keepLocal bool
-		uploadErr error
-		wantLocal bool
+		name       string
+		keepLocal  bool
+		unverified bool
+		uploadErr  error
+		wantLocal  bool
+		wantUpload *UploadResult
 	}{
-		{name: "verified upload deletes the file"},
-		{name: "keep local", keepLocal: true, wantLocal: true},
+		{name: "verified upload deletes the file", wantUpload: &UploadResult{SHA1: fakeUploadSHA1, Verified: true}},
+		{name: "keep local", keepLocal: true, wantLocal: true, wantUpload: &UploadResult{SHA1: fakeUploadSHA1, Verified: true}},
+		{name: "unverified upload keeps the file", unverified: true, wantLocal: true, wantUpload: &UploadResult{SHA1: fakeUploadSHA1}},
 		{name: "failed upload keeps the file", uploadErr: errors.New("S3 returned 403"), wantLocal: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "records.json.gz")
-			uploader := &fakeUploader{err: test.uploadErr}
+			uploader := &fakeUploader{err: test.uploadErr, unverified: test.unverified}
 			w, err := NewWriter(Config{OutPath: path, Uploader: uploader, KeepLocal: test.keepLocal})
 			if err != nil {
 				t.Fatalf("NewWriter() error = %v", err)
@@ -206,6 +215,14 @@ func TestOutFileUpload(t *testing.T) {
 			_, statErr := os.Stat(path)
 			if gotLocal := statErr == nil; gotLocal != test.wantLocal {
 				t.Errorf("local file exists = %v, want %v", gotLocal, test.wantLocal)
+			}
+			reporter, ok := w.(OutcomeReporter)
+			if !ok {
+				t.Fatal("the upload writer does not report outcomes")
+			}
+			want := []Outcome{{Path: path, Upload: test.wantUpload, Deleted: !test.wantLocal}}
+			if got := reporter.Outcomes(); !reflect.DeepEqual(got, want) {
+				t.Errorf("Outcomes() = %v, want %v", got, want)
 			}
 		})
 	}

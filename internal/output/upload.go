@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 )
 
 // uploadPart sends part to uploader. It reads part.file, the file that
@@ -29,6 +30,7 @@ func uploadPart(uploader Uploader, part archivePart, keepLocal bool) (Outcome, e
 		return outcome, nil
 	}
 	if err := removePart(part); err != nil {
+		outcome.DeleteError = err.Error()
 		return outcome, fmt.Errorf("upload succeeded; removing local file: %w", err)
 	}
 	outcome.Deleted = true
@@ -84,6 +86,8 @@ func newUploadedFileWriter(path string, compress bool, uploader Uploader, keepLo
 func (u *uploadedFileWriter) Close() error {
 	defer u.file.Close()
 	path := u.file.Name()
+	// Name the kept file also when Close stops before the upload.
+	u.outcomes = []Outcome{{Path: path}}
 	if err := u.jsonWriter.Close(); err != nil {
 		return errors.Join(err, fmt.Errorf("upload skipped; output kept at %s", path))
 	}
@@ -99,5 +103,5 @@ func (u *uploadedFileWriter) Close() error {
 	return err
 }
 
-// Outcomes reports the uploaded file after Close.
-func (u *uploadedFileWriter) Outcomes() []Outcome { return u.outcomes }
+// Outcomes reports the output file and the upload result after Close.
+func (u *uploadedFileWriter) Outcomes() []Outcome { return slices.Clone(u.outcomes) }
