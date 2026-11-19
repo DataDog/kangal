@@ -38,7 +38,7 @@ func TestSharedPluginBundleAssessmentIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	invoked := false
-	data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
+	data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
 		invoked = true
 		data["fixture_assessment"] = "reported"
 		return os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), []byte("replaced during assessment"), 0600)
@@ -205,7 +205,7 @@ func TestSharedPluginBundleExecutableMutationAcrossCommands(t *testing.T) {
 			} else {
 				assess = func(context.Context, string, map[string]any) error { return mutate() }
 			}
-			data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, signer, assess)
+			data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signer, assess)
 			if data["partial"] != true || data["enrichment_integrity_valid"] != false {
 				t.Errorf("kind %s: partial = %v, want true; enrichment_integrity_valid = %v, want false", kind, data["partial"], data["enrichment_integrity_valid"])
 			}
@@ -510,7 +510,7 @@ func TestSharedPluginBundleRelaxedAppleXML(t *testing.T) {
 			}
 			signing := &prefTestSign{}
 			assessed := false
-			data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
+			data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
 			if data["info_plist_sha1"] != sha1Sum(raw) {
 				t.Fatal("digest must identify original bytes")
 			}
@@ -561,7 +561,7 @@ func TestPluginEvidenceErrorsKeepDistinctDiagnostics(t *testing.T) {
 	t.Cleanup(func() { log.Logger = origLogger })
 	data := map[string]any{"errors": []string{}, "partial": false}
 	for _, message := range []string{"read failed", "read failed", "integrity failed"} {
-		pluginEvidenceError(data, errors.New(message))
+		pluginEvidenceError("test_plugins", data, errors.New(message))
 	}
 	if data["partial"] != true || strings.Join(data["errors"].([]string), ";") != "read failed;integrity failed" {
 		t.Errorf("partial = %v, want true; errors = %q, want %q", data["partial"], strings.Join(data["errors"].([]string), ";"), "read failed;integrity failed")
@@ -615,4 +615,20 @@ func TestOpenPathSearchOnlyIntermediate(t *testing.T) {
 		t.Fatalf("search-only final folder %q: %v", guard, err)
 	}
 	_ = file.Close() // Read-only fixture descriptor.
+}
+
+// The shared helper logs with the caller's module name as the message
+// prefix (ACQ-9), so the debug log can be filtered by module.
+func TestPluginEvidenceErrorLogsWithModulePrefix(t *testing.T) {
+	var logs bytes.Buffer
+	original := log.Logger
+	log.Logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = original })
+
+	data := map[string]any{"bundle_path": "/Library/X.bundle", "errors": []string{}}
+	pluginEvidenceError("preference_panes", data, errors.New("read failed"))
+
+	if !strings.Contains(logs.String(), `"message":"preference_panes: plugin evidence is partial"`) {
+		t.Errorf("log = %s, want the module name prefix", logs.String())
+	}
 }
