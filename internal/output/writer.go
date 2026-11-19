@@ -6,7 +6,6 @@ package output
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"time"
 
@@ -17,24 +16,6 @@ import (
 type Writer interface {
 	Write(context.Context, types.Record) error
 	Close() error
-}
-
-// LogWriterProvider is optionally implemented by writers that can provide
-// an io.Writer for sending debug logs.
-type LogWriterProvider interface {
-	LogWriter() io.Writer
-}
-
-// BufferedLogFlusher is optionally implemented by log writers that buffer
-// logs until the connection is established.
-type BufferedLogFlusher interface {
-	Flush() error
-}
-
-// EarlyConnector is optionally implemented by writers that can establish
-// their connection early (before the first write).
-type EarlyConnector interface {
-	Connect(ctx context.Context) error
 }
 
 // Uploader sends one finished output file to remote storage. Upload reads f

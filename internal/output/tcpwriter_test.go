@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/types"
@@ -61,5 +62,67 @@ func TestTCPWriterPreservesNestedDescriptorArrays(t *testing.T) {
 	descriptor, ok := descriptors[0].(map[string]any)
 	if !ok || descriptor["fd"] != float64(9) || descriptor["name"] != `/tmp/a"b\\c` {
 		t.Errorf("nested descriptor = %#v, want lossless TCP round trip", descriptors[0])
+	}
+}
+
+// Records and debug log records reach the TCP writer from two goroutines.
+// The writer connects once and sends whole lines; go test -race checks the
+// connection state.
+func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan int, 4)
+	lines := make(chan int, 1)
+	go func() {
+		count := 0
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- 1
+			go func() {
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var r types.Record
+					if json.Unmarshal(scanner.Bytes(), &r) == nil {
+						count++
+					}
+				}
+				lines <- count
+			}()
+		}
+	}()
+
+	writer, err := newTCPWriter(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perWriter = 50
+	var wg sync.WaitGroup
+	for _, module := range []string{"records", "kangal_debug"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWriter {
+				if err := writer.Write(t.Context(), types.Record{Module: module, Data: map[string]any{}}); err != nil {
+					t.Errorf("Write(%s) error = %v", module, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got := <-lines; got != 2*perWriter {
+		t.Errorf("whole records received = %d, want %d", got, 2*perWriter)
+	}
+	if got := len(accepted); got != 1 {
+		t.Errorf("connections = %d, want 1", got)
 	}
 }

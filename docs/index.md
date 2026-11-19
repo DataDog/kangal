@@ -241,7 +241,8 @@ Kangal deletes the local file only when S3 confirms it stored the same bytes.
 A run that succeeds prints nothing. With `-v`, Kangal logs one Debug line
 for each output file or directory when the run ends. For an uploaded file,
 this line gives the SHA-1 and the upload result. With `--tcp`, or with
-`--out` and no `--s3-upload`, Kangal logs no such line.
+`--out` and no `--s3-upload`, Kangal logs no such line. Kangal logs these
+lines after it closes the output, so the debug log does not contain them.
 
 | Result | Debug line |
 |---|---|
@@ -260,6 +261,23 @@ A failed upload or a failed delete makes Kangal exit with status 1.
 Without `-v`, Kangal prints log lines only for errors, and for two warnings
 before the collection: an unknown module name, and `KANGAL_S3_PUT_URL`
 without `--s3-upload`.
+
+### Debug log
+
+`collect` always writes every log line to its output, also without `-v`.
+Each line becomes one record with module `kangal_debug` and category
+`collection_meta`. The record `data` holds every field of the line, and
+`event_time` is the time of the line.
+
+- Default mode: the file `collection_meta/kangal-debug.json.gz` in the run
+  directory. It is in the `.tar` file and in the upload.
+- `--out`: the same file as the other records.
+- `--tcp`: the same connection as the other records.
+
+`-v` also prints each line on stderr as readable text. If Kangal cannot write
+a debug log record, it stops the debug log and reports the error at the end
+of the run. Log lines do not contain artifact content. They can contain the
+paths that Kangal opened and account names.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

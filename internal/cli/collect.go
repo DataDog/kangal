@@ -124,29 +124,17 @@ var collectCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		// The debug log writes the lines that it queued since startup, and
+		// every later line, to the output.
+		debug := activeDebugLog
+		activeDebugLog = nil // one collect run uses it
+		if debug != nil {
+			debug.Start(context.WithoutCancel(ctx), w, collectionID)
+		}
 		fallbackLogger := log.Logger
 		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger)
+			err = closeOutputWriter(err, w, fallbackLogger, debug)
 		}()
-
-		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
-		// then connect and flush buffered logs
-		if lwp, ok := w.(output.LogWriterProvider); ok && opts.Verbose {
-			tcpLogWriter := lwp.LogWriter()
-			log.Logger = zerolog.New(tcpLogWriter).With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Str("collection_id", collectionID).Logger().Level(zerolog.DebugLevel)
-
-			if ec, ok := w.(output.EarlyConnector); ok {
-				if err := ec.Connect(ctx); err != nil {
-					return fmt.Errorf("tcp connect failed: %w", err)
-				}
-			}
-
-			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
-				if err := flusher.Flush(); err != nil {
-					log.Debug().Err(err).Msg("failed to flush buffered logs")
-				}
-			}
-		}
 
 		// Write the started manifest synchronously before any module runs.
 		startedRec := collection.NewStartedManifest(collectionID, requestedModules, resolvedModuleNames, startedErrors)
@@ -317,11 +305,17 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// closeOutputWriter closes w. It logs where the output is and what the
-// upload did at Debug, so a run without -v prints nothing on success.
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
+// closeOutputWriter closes debug, then w, so the archive holds the whole
+// debug log. It logs where the output is and what the upload did at Debug,
+// so a run without -v prints nothing on success. These last lines come after
+// the debug log closes, so only the -v console shows them.
+func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger, debug *debugLog) error {
 	log.Logger = fallbackLogger
-	closeErr := w.Close()
+	var debugErr error
+	if debug != nil {
+		debugErr = debug.Close()
+	}
+	closeErr := errors.Join(debugErr, w.Close())
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
 		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
 	}

@@ -241,7 +241,14 @@ Kangal removes `KANGAL_S3_PUT_URL` from its environment at startup, so the
 commands it runs do not inherit the URL.
 
 Manifests use their own file in multi-file mode. Single-file and TCP output
-put manifests and module records in one stream. The writer controls routing
+put manifests and module records in one stream.
+
+The debug log follows the same routing. `collect` sends every log line, at
+every level, to a queue. One goroutine writes the queue to the output writer
+as `kangal_debug` records, so the writer can log while it writes without a
+deadlock. The queue keeps lines that come before the writer exists. Kangal
+closes the debug log before the writer, so the archive contains it. Lines
+after that point appear only on the `-v` console. The writer controls routing
 and child-writer closure.
 
 Flush boundaries let gzip readers read completed members after process

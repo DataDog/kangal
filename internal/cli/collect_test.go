@@ -132,7 +132,7 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 		log.Logger = originalLogger
 	})
 
-	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs))
+	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs), nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("closeOutputWriter() error = %v, want context.Canceled", err)
 	}
@@ -162,7 +162,7 @@ func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
 			{Path: "run.tar.002"},
 		},
 	}
-	err := closeOutputWriter(nil, w, zerolog.New(&logs))
+	err := closeOutputWriter(nil, w, zerolog.New(&logs), nil)
 	if !errors.Is(err, errTestCloseFailed) {
 		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
 	}

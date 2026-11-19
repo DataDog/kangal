@@ -176,6 +176,9 @@ The following example uses port `9000`:
 ./kangal collect -m chrome_history -t 9000 -v
 ```
 
+The receiver gets the records and the `kangal_debug` log records. `-v` also
+prints the log lines on stderr.
+
 !!! note "Local receiver"
     Start the receiver before this command. Use a receiver that you control,
     because collection records can contain personal and sensitive data.

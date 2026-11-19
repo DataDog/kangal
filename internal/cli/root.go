@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"runtime"
@@ -75,16 +76,14 @@ var rootCmd = &cobra.Command{
 	Use:   "kangal",
 	Short: "Kangal - macOS forensics",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Logging setup
+		// Logging setup. collect writes every Debug line to its output
+		// (debugLog); -v also prints Debug lines on stderr.
 		verbose, _ := cmd.Flags().GetBool("verbose")
-		lvl := zerolog.InfoLevel
-		if verbose {
-			lvl = zerolog.DebugLevel
+		activeDebugLog = nil
+		if cmd.Name() == collectCmd.Name() {
+			activeDebugLog = newDebugLog()
 		}
-		zerolog.SetGlobalLevel(lvl)
-		zerolog.TimeFieldFormat = time.RFC3339
-		log.Logger = zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}).
-			With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Logger().Level(lvl)
+		log.Logger = newLogger(os.Stderr, verbose, activeDebugLog)
 
 		if runtime.GOOS != "darwin" {
 			log.Debug().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
@@ -164,6 +163,31 @@ func resolveTCPAddr(flag string) (string, error) {
 		return "", fmt.Errorf("--tcp %q does not contain a port", flag)
 	}
 	return "127.0.0.1:" + port, nil
+}
+
+// activeDebugLog is the debug log of the collect command, set before the
+// command runs. It is nil for other commands.
+var activeDebugLog *debugLog
+
+// newLogger returns the Kangal logger. It logs at Debug level. The console
+// on stderr shows Debug lines with verbose, and Info and above without it.
+// When sink is not nil, it gets every line as JSON.
+func newLogger(stderr io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	consoleLevel := zerolog.InfoLevel
+	if verbose {
+		consoleLevel = zerolog.DebugLevel
+	}
+	writers := []io.Writer{&zerolog.FilteredLevelWriter{
+		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: stderr, TimeFormat: time.RFC3339}},
+		Level:  consoleLevel,
+	}}
+	if sink != nil {
+		writers = append(writers, sink)
+	}
+	return zerolog.New(zerolog.MultiLevelWriter(writers...)).
+		With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Logger()
 }
 
 // Execute runs the CLI.
