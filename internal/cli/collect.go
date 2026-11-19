@@ -123,6 +123,14 @@ var collectCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		// A TCP receiver must listen before the run starts. Without one, each
+		// record would retry the connection.
+		if c, ok := w.(output.Connector); ok {
+			if err := c.Connect(ctx); err != nil {
+				return fmt.Errorf("tcp connect failed: %w", err)
+			}
+		}
+
 		// The debug log writes the lines that it queued since startup, and
 		// the later lines until Close, to the output.
 		debug := activeDebugLog

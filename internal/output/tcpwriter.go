@@ -15,15 +15,26 @@ import (
 )
 
 type tcpWriter struct {
-	addr string
-	conn net.Conn
-	w    *bufio.Writer
-	mu   sync.Mutex // protects conn and w: several goroutines write records, manifests and debug log records
+	addr    string
+	backoff time.Duration // first wait between dial attempts; it doubles
+	conn    net.Conn
+	w       *bufio.Writer
+	mu      sync.Mutex // protects conn and w: several goroutines write records, manifests and debug log records
 }
 
 // TODO: Add TLS support in options when needed.
 func newTCPWriter(addr string) (*tcpWriter, error) {
-	return &tcpWriter{addr: addr}, nil
+	return &tcpWriter{addr: addr, backoff: 500 * time.Millisecond}, nil
+}
+
+var _ Connector = (*tcpWriter)(nil)
+
+// Connect connects before the first record, so collect can stop at once when
+// no receiver listens.
+func (t *tcpWriter) Connect(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ensureConn(ctx)
 }
 
 // ensureConn connects when there is no connection. The caller holds t.mu, so
@@ -34,7 +45,7 @@ func (t *tcpWriter) ensureConn(ctx context.Context) error {
 		return nil
 	}
 	var lastErr error
-	backoff := 500 * time.Millisecond
+	backoff := t.backoff
 	for i := 0; i < 5; i++ {
 		d := &net.Dialer{}
 		log.Debug().Str("addr", t.addr).Int("attempt", i+1).Msg("tcp dial attempt")

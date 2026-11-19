@@ -288,8 +288,9 @@ error in `data.parse_error`.
 
 `-v` also prints each line on stderr as readable text. If Kangal cannot write
 a debug log record, it stops the debug log. At the end of the run, it reports
-the error and the number of lines that it got and did not write. The last
-record before the error can be incomplete. Kangal then exits with status 1.
+the error and the minimum number of lines that it got and did not write.
+Lines from earlier writes that were still in a buffer can also be lost, and
+the last record before the error can be incomplete. Kangal then exits with status 1.
 
 Kangal code must not log artifact content. Log lines can still
 contain the paths that Kangal opened, account names, command invocations and

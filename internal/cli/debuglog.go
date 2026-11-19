@@ -119,8 +119,8 @@ func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID stri
 
 // Close waits while the goroutine writes the lines that are still in the
 // queue, then stops it. Without Start, Close drops the queue. It returns the
-// first write error, with the number of lines that the log got and did not
-// write. After a write error, the log stops writing. Without this stop, a
+// first write error, with the minimum number of lines that the log got and
+// did not write. After a write error, the log stops writing. Without this stop, a
 // failing writer that logs on each attempt could keep the queue from
 // becoming empty.
 func (d *debugLog) Close() error {
@@ -138,7 +138,9 @@ func (d *debugLog) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.err != nil {
-		return fmt.Errorf("%w (debug log lines not written: %d)", d.err, d.dropped)
+		// At least: lines from earlier writes that were still buffered can
+		// also be lost when the failing write flushes the buffer.
+		return fmt.Errorf("%w (debug log lines not written: at least %d)", d.err, d.dropped)
 	}
 	return nil
 }

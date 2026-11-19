@@ -135,7 +135,7 @@ func TestDebugLogStopsAfterWriteError(t *testing.T) {
 		t.Errorf("write attempts = %d, want 1", got)
 	}
 	// The failed line and the writer's retry line are not written.
-	if debug.dropped != 2 || !strings.Contains(err.Error(), "debug log lines not written: 2") {
+	if debug.dropped != 2 || !strings.Contains(err.Error(), "debug log lines not written: at least 2") {
 		t.Errorf("dropped = %d, Close() error = %v; want 2 lines not written", debug.dropped, err)
 	}
 }

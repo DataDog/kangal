@@ -136,3 +136,24 @@ func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
 		t.Errorf("connections = %d, want 1", got)
 	}
 }
+
+// With no receiver, Connect fails after its attempts, so collect can stop
+// before it runs modules.
+func TestTCPWriterConnectFailsWithoutReceiver(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := newTCPWriter(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.backoff = time.Millisecond
+	if err := writer.Connect(t.Context()); err == nil {
+		t.Fatal("Connect() error = nil, want a connection error")
+	}
+}

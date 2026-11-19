@@ -18,6 +18,12 @@ type Writer interface {
 	Close() error
 }
 
+// Connector is optionally implemented by writers that connect to a receiver.
+// collect calls Connect before it runs modules and stops when it fails.
+type Connector interface {
+	Connect(ctx context.Context) error
+}
+
 // Uploader sends one finished output file to remote storage. Upload reads f
 // from offset 0 and does not close it. It returns a nil error only after the
 // remote side accepted the whole file.
