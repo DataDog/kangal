@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sync"
 	"time"
 
@@ -142,8 +143,13 @@ func (d *debugLog) Close() error {
 	return nil
 }
 
+// logSourcePattern matches the "<name>: " prefix that ACQ-9 asks for: a module
+// name, or the package name of a helper that several modules share.
+var logSourcePattern = regexp.MustCompile(`^([a-z][a-z0-9_]*): `)
+
 // debugLogRecord makes a kangal_debug record from one zerolog JSON line. data
-// holds every field of the line. For a line that is not valid JSON, data.raw
+// holds every field of the line. When the message starts with "<name>: ",
+// data.log_source holds the name, so the debug log can be filtered by module. For a line that is not valid JSON, data.raw
 // keeps the text and data.parse_error keeps the error.
 func debugLogRecord(line []byte, collectionID string) types.Record {
 	line = bytes.TrimRight(line, "\n")
@@ -152,6 +158,11 @@ func debugLogRecord(line []byte, collectionID string) types.Record {
 	dec.UseNumber()
 	if err := dec.Decode(&data); err != nil {
 		data = map[string]any{"raw": string(line), "parse_error": err.Error()}
+	}
+	if msg, ok := data[zerolog.MessageFieldName].(string); ok {
+		if m := logSourcePattern.FindStringSubmatch(msg); m != nil {
+			data["log_source"] = m[1]
+		}
 	}
 	rec := types.NewRecord(collection.DebugLogModule, data)
 	rec.Category = collection.ManifestCategory

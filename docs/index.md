@@ -267,7 +267,10 @@ without `--s3-upload`.
 `collect` writes its log lines to its output, with or without `-v`. Lines
 that Kangal logs while or after it closes the output are not in the debug
 log. Each line becomes one record with module `kangal_debug` and category
-`collection_meta`. The record `data` holds every field of the line.
+`collection_meta`. The record `data` holds every field of the line. When
+the message starts with `<name>: `, `data.log_source` holds that name: the
+module, or the package of a helper that several modules share. To get the
+lines of one module, filter on `data.log_source`, for example `cron_jobs`.
 
 `event_time` is the time of the line, and `event_time_desc` is `log_time`.
 A line without a time that Kangal can read gets the record's `collected`

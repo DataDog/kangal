@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -467,6 +468,40 @@ func TestRootLoggerWithoutDebugLogDoesNotPanic(t *testing.T) {
 			// Without -v the console drops this Debug line. The old
 			// typed-nil sink made it panic.
 			log.Debug().Msg("debug line")
+		})
+	}
+}
+
+// log_source names the module, or the package of a shared helper, from the
+// "<name>: " prefix of the message (ACQ-9), so the debug log can be filtered
+// by module.
+func TestDebugLogRecordLogSource(t *testing.T) {
+	tests := []struct {
+		message string
+		want    string // empty: no log_source field
+	}{
+		{message: "cron_jobs: resolved sources", want: "cron_jobs"},
+		{message: "chrome: symlinked profile directory entry skipped", want: "chrome"},
+		{message: "kernel_extensions: collected kext", want: "kernel_extensions"},
+		{message: "starting planned collection"},
+		{message: "Upload failed: S3 returned 503"},
+		{message: "tcp dial attempt"},
+		{message: "cron_jobs:no space"},
+	}
+	for _, test := range tests {
+		t.Run(test.message, func(t *testing.T) {
+			line, _ := json.Marshal(map[string]any{"message": test.message})
+			rec := debugLogRecord(line, "")
+			got, ok := rec.Data["log_source"].(string)
+			if test.want == "" {
+				if ok {
+					t.Errorf("log_source = %q, want no field", got)
+				}
+				return
+			}
+			if got != test.want {
+				t.Errorf("log_source = %q, want %q", got, test.want)
+			}
 		})
 	}
 }
