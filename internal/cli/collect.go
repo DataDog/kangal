@@ -18,7 +18,6 @@ import (
 	"github.com/DataDog/kangal/internal/upload"
 
 	"github.com/google/uuid"
-	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -124,29 +123,24 @@ var collectCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		fallbackLogger := log.Logger
-		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger)
-		}()
-
-		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
-		// then connect and flush buffered logs
-		if lwp, ok := w.(output.LogWriterProvider); ok && opts.Verbose {
-			tcpLogWriter := lwp.LogWriter()
-			log.Logger = zerolog.New(tcpLogWriter).With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Str("collection_id", collectionID).Logger().Level(zerolog.DebugLevel)
-
-			if ec, ok := w.(output.EarlyConnector); ok {
-				if err := ec.Connect(ctx); err != nil {
-					return fmt.Errorf("tcp connect failed: %w", err)
-				}
-			}
-
-			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
-				if err := flusher.Flush(); err != nil {
-					log.Debug().Err(err).Msg("failed to flush buffered logs")
-				}
+		// A TCP receiver must listen before the run starts. Without one, each
+		// record would retry the connection.
+		if c, ok := w.(output.Connector); ok {
+			if err := c.Connect(ctx); err != nil {
+				return fmt.Errorf("tcp connect failed: %w", err)
 			}
 		}
+
+		// The debug log writes the lines that it queued since startup, and
+		// the later lines until Close, to the output.
+		debug := activeDebugLog
+		activeDebugLog = nil // one collect run uses it
+		if debug != nil {
+			debug.Start(context.WithoutCancel(ctx), w, collectionID)
+		}
+		defer func() {
+			err = closeOutputWriter(err, w, debug)
+		}()
 
 		// Write the started manifest synchronously before any module runs.
 		startedRec := collection.NewStartedManifest(collectionID, requestedModules, resolvedModuleNames, startedErrors)
@@ -317,11 +311,18 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// closeOutputWriter closes w. It logs where the output is and what the
-// upload did at Debug, so a run without -v prints nothing on success.
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
-	log.Logger = fallbackLogger
-	closeErr := w.Close()
+// closeOutputWriter closes debug, then w, so the output contains the debug
+// log lines from before the close. Lines that Kangal logs while w closes come
+// after the debug log closes. The lines below, about the output location and
+// the upload result, also come after it. Only stderr shows these lines: Debug
+// lines with -v, and Error lines always. A run without -v prints nothing on
+// success.
+func closeOutputWriter(commandErr error, w output.Writer, debug *debugLog) error {
+	var debugErr error
+	if debug != nil {
+		debugErr = debug.Close()
+	}
+	closeErr := errors.Join(debugErr, w.Close())
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
 		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
 	}
@@ -416,11 +417,24 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 // is joined into writeErr so none are silently dropped.
 func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
 	moduleRecordCounts = make(map[string]int)
+	// After a TCP receiver stops reading, every later write fails at once.
+	// The drain then stops writing and reports one error with a count.
+	var stalled error
+	notWritten := 0
 	profileRegion(ctx, "writer", "", func(profileCtx context.Context) {
 		for r := range recordsCh {
+			if stalled != nil {
+				notWritten++
+				continue
+			}
 			r.CollectionID = collectionID
 			if err := w.Write(profileCtx, r); err != nil {
 				log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				if errors.Is(err, output.ErrReceiverStalled) {
+					stalled = err
+					notWritten++
+					continue
+				}
 				writeErr = errors.Join(writeErr, err)
 				continue
 			}
@@ -428,6 +442,9 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 			totalRecords++
 		}
 	})
+	if stalled != nil {
+		writeErr = errors.Join(writeErr, fmt.Errorf("%d records not written: %w", notWritten, stalled))
+	}
 	return totalRecords, moduleRecordCounts, writeErr
 }
 

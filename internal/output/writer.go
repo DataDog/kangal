@@ -6,7 +6,6 @@ package output
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"time"
 
@@ -19,21 +18,9 @@ type Writer interface {
 	Close() error
 }
 
-// LogWriterProvider is optionally implemented by writers that can provide
-// an io.Writer for sending debug logs.
-type LogWriterProvider interface {
-	LogWriter() io.Writer
-}
-
-// BufferedLogFlusher is optionally implemented by log writers that buffer
-// logs until the connection is established.
-type BufferedLogFlusher interface {
-	Flush() error
-}
-
-// EarlyConnector is optionally implemented by writers that can establish
-// their connection early (before the first write).
-type EarlyConnector interface {
+// Connector is optionally implemented by writers that connect to a receiver.
+// collect calls Connect before it runs modules and stops when it fails.
+type Connector interface {
 	Connect(ctx context.Context) error
 }
 

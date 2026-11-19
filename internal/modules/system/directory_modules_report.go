@@ -99,7 +99,7 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 	stderr := &directoryReportStream{budget: budget, digest: sha1.New()} // #nosec G401 -- Forensic correlation hash, not authenticity.
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	log.Debug().Str("module", directoryPluginsName).Str("source_path", path).Msg("reading current loaded module report")
+	log.Debug().Str("module", directoryPluginsName).Str("source_path", path).Msg(directoryPluginsName + ": reading current loaded module report")
 	err = command(callCtx, stdout, stderr)
 	interrupted := callCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)
 	data["stdout"], data["stderr"] = stdout.evidence(!interrupted), stderr.evidence(!interrupted)
@@ -126,5 +126,5 @@ func directoryReportError(data map[string]any, err error) {
 	}
 	data["partial"] = true
 	data["errors"] = append(data["errors"].([]string), err.Error())
-	log.Debug().Err(err).Str("module", directoryPluginsName).Str("source_path", "/usr/bin/odutil").Msg("loaded module report evidence is partial")
+	log.Debug().Err(err).Str("module", directoryPluginsName).Str("source_path", "/usr/bin/odutil").Msg(directoryPluginsName + ": loaded module report evidence is partial")
 }

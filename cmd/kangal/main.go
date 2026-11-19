@@ -17,8 +17,9 @@ import (
 )
 
 func init() {
-	// Set default log level to Info to suppress debug logs during module registration
-	// This will be overridden in PersistentPreRunE if --verbose is passed
+	// Default logger for the paths where PersistentPreRunE does not run: the
+	// keychain helper, flag, argument and unknown-command errors, and --help.
+	// PersistentPreRunE replaces this logger when a command runs.
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	zerolog.TimeFieldFormat = time.RFC3339
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}).Level(zerolog.InfoLevel)

@@ -50,7 +50,7 @@ func init() { registry.Register(directoryPluginsModule{}) }
 var _ registry.Module = directoryPluginsModule{}
 
 func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) (retErr error) {
-	log.Debug().Str("module", m.Name()).Msg("directory module collection started")
+	log.Debug().Str("module", m.Name()).Msg(m.Name() + ": collection started")
 	roots := m.roots
 	if roots == nil {
 		roots = directoryPluginRoots()
@@ -98,7 +98,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 		if retErr != nil {
 			counts["error"] = retErr.Error()
 		}
-		log.Debug().Str("module", m.Name()).Int("bundle_records", counts["bundle_records"].(int)).Int("source_errors", counts["source_errors"].(int)).Int("partial_records", counts["partial_records"].(int)).Msg("plugin collection finished")
+		log.Debug().Str("module", m.Name()).Int("bundle_records", counts["bundle_records"].(int)).Int("source_errors", counts["source_errors"].(int)).Int("partial_records", counts["partial_records"].(int)).Msg(m.Name() + ": plugin collection finished")
 		rootOwner = ""
 		err := record(directoryPluginRoot{Scope: "collection"}, "", "collection_status", counts, time.Now().UTC(), "collection time")
 		if err != nil {
@@ -118,7 +118,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 	}
 	for _, root := range roots {
 		rootOwner = "root"
-		log.Debug().Str("module", m.Name()).Str("source_path", root.Path).Msg("collecting fixed plugin root")
+		log.Debug().Str("module", m.Name()).Str("source_path", root.Path).Msg(m.Name() + ": collecting fixed plugin root")
 		if err := collectDirectoryRoot(ctx, root, sha, signing, counts, record, m.readDir); err != nil {
 			return err
 		}
@@ -149,7 +149,7 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 	record := func(path, kind string, data map[string]any, event time.Time, desc string) error {
 		return emit(source, path, kind, data, event, desc)
 	}
-	log.Debug().Str("module", directoryPluginsName).Str("source_path", root).Msg("collecting fixed plugin root")
+	log.Debug().Str("module", directoryPluginsName).Str("source_path", root).Msg(directoryPluginsName + ": collecting fixed plugin root")
 	dir, err := openPluginPath(ctx, root, true)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -157,7 +157,7 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			return record(root, "source_status", map[string]any{"status": "absent"}, time.Now().UTC(), "collection time")
 		}
 		counts["source_errors"] = counts["source_errors"].(int) + 1
-		log.Debug().Err(err).Str("source_path", root).Msg("plugin root unavailable")
+		log.Debug().Err(err).Str("source_path", root).Msg(directoryPluginsName + ": plugin root unavailable")
 		return record(root, "source_status", map[string]any{"status": "unavailable", "error": err.Error(), "source_entry": pluginSourceObservation(ctx, root, err)}, time.Now().UTC(), "collection time")
 	}
 	defer func() {
@@ -200,7 +200,7 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			data["source_entry"] = observation
 			if observationErr != nil {
 				observation["observation_error"] = observationErr.Error()
-				pluginEvidenceError(data, observationErr)
+				pluginEvidenceError(directoryPluginsName, data, observationErr)
 			} else {
 				identity := pluginIdentity(stat)
 				metadata := pluginMetadata(identity)
@@ -211,18 +211,18 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
 					observation["symlink_target"] = target
-					pluginEvidenceError(data, errors.New("bundle symlink not followed"))
+					pluginEvidenceError(directoryPluginsName, data, errors.New("bundle symlink not followed"))
 					if linkErr != nil {
 						observation["observation_error"] = linkErr.Error()
-						pluginEvidenceError(data, linkErr)
+						pluginEvidenceError(directoryPluginsName, data, linkErr)
 					}
 				case unix.S_IFDIR:
-					parsed := inspectPluginBundle(ctx, path, identity, sha, signing, nil)
+					parsed := inspectPluginBundle(ctx, directoryPluginsName, path, identity, sha, signing, nil)
 					for key, value := range parsed {
 						data[key] = value
 					}
 				default:
-					pluginEvidenceError(data, fmt.Errorf("unexpected non-directory plugin entry: %s", pluginEntryType(identity.Mode)))
+					pluginEvidenceError(directoryPluginsName, data, fmt.Errorf("unexpected non-directory plugin entry: %s", pluginEntryType(identity.Mode)))
 				}
 			}
 			if ctx.Err() != nil {
@@ -248,7 +248,7 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			}
 			sourceFailed = true
 			counts["source_errors"] = counts["source_errors"].(int) + 1
-			log.Debug().Err(readErr).Str("source_path", root).Msg("plugin directory enumeration failed")
+			log.Debug().Err(readErr).Str("source_path", root).Msg(directoryPluginsName + ": plugin directory enumeration failed")
 			if err := record(root, "source_status", map[string]any{"status": "partial", "error": readErr.Error(), "scope": source.Scope}, time.Now().UTC(), "collection time"); err != nil {
 				return err
 			}

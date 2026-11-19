@@ -47,7 +47,7 @@ func (documentPluginModule) Plan() collection.ModulePlan {
 func init() { registry.Register(newSpotlightImportersModule()) }
 
 func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) (retErr error) {
-	log.Debug().Str("module", m.Name()).Msg("document plugin collection started")
+	log.Debug().Str("module", m.Name()).Msg(m.Name() + ": document plugin collection started")
 	counts := map[string]any{"evidence_chunk_records": 0, "source_directories": 0, "source_entries": 0, "candidate_entries": 0, "bundle_records": 0, "partial_records": 0, "source_errors": 0, "missing_roots": 0, "event_time_fallbacks": 0}
 	callbackFailed := false
 	record := func(root documentPluginRoot, path, kind string, data map[string]any, event time.Time, desc string) error {
@@ -72,7 +72,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		if counts["partial_records"].(int) > 0 || counts["source_errors"].(int) > 0 || retErr != nil {
 			counts["status"] = "partial"
 		}
-		log.Debug().Str("module", m.Name()).Fields(counts).Msg("document plugin collection complete")
+		log.Debug().Str("module", m.Name()).Fields(counts).Msg(m.Name() + ": document plugin collection complete")
 		counts["scope"] = "installed_bundles_in_declared_roots"
 		counts["home_scope"] = "discovered_local_accounts"
 		if retErr != nil {
@@ -101,7 +101,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		log.Debug().Str("module", m.Name()).Str("source_path", root.path).Msg("enumerating document plugin root")
+		log.Debug().Str("module", m.Name()).Str("source_path", root.path).Msg(m.Name() + ": enumerating document plugin root")
 		dir, err := openPluginPath(ctx, root.path, true)
 		if err != nil {
 			status := "unavailable"
@@ -161,7 +161,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			counts["candidate_entries"] = counts["candidate_entries"].(int) + 1
 			found++
 			path := filepath.Join(root.path, entry.Name())
-			log.Debug().Str("module", m.Name()).Str("source_path", path).Msg("processing document plugin entry")
+			log.Debug().Str("module", m.Name()).Str("source_path", path).Msg(m.Name() + ": processing document plugin entry")
 			var stat unix.Stat_t
 			statErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
 			data := map[string]any{"scope": root.scope, "bundle_path": path, "partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
@@ -170,7 +170,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			recordRoot := root
 			if statErr != nil {
 				observation["observation_error"] = statErr.Error()
-				pluginEvidenceError(data, statErr)
+				pluginEvidenceError(m.Name(), data, statErr)
 			} else {
 				identity := pluginIdentity(stat)
 				observedMetadata := pluginMetadata(identity)
@@ -184,16 +184,16 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
 					observation["symlink_target"] = target
-					pluginEvidenceError(data, errors.New("bundle symlink not followed"))
-					pluginEvidenceError(data, linkErr)
+					pluginEvidenceError(m.Name(), data, errors.New("bundle symlink not followed"))
+					pluginEvidenceError(m.Name(), data, linkErr)
 				case unix.S_IFDIR:
-					parsed := inspectPluginBundle(ctx, path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
+					parsed := inspectPluginBundle(ctx, m.Name(), path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
 						result, verifyErr := signing.VerifyAppleBundle(ctx, path)
 						fields["apple_signature"] = map[string]any{"status": result.Status, "diagnostic": result.Diagnostic, "signature_valid": result.SignatureValid, "apple_anchor": result.AppleAnchor, "source": result.Source, "error": result.Error}
-						pluginEvidenceError(fields, serviceResultError(verifyErr, result.Error))
+						pluginEvidenceError(m.Name(), fields, serviceResultError(verifyErr, result.Error))
 						assessment, assessmentErr := policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
 						fields["notarization"] = notarizationInfoFromResult(assessment, assessmentErr).toMap()
-						pluginEvidenceError(fields, serviceResultError(assessmentErr, assessment.Error))
+						pluginEvidenceError(m.Name(), fields, serviceResultError(assessmentErr, assessment.Error))
 						return nil
 					})
 					for key, value := range parsed {
@@ -202,7 +202,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 					if values, ok := data["info_plist"].(map[string]any); ok {
 						utis, typeErr := documentPluginTypes(values)
 						data["supported_utis"] = utis
-						pluginEvidenceError(data, typeErr)
+						pluginEvidenceError(m.Name(), data, typeErr)
 					}
 					if data["enrichment_integrity_valid"] == true {
 						if verification, ok := data["apple_signature"].(map[string]any); ok {
@@ -221,7 +221,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 						data["apple_signature"] = map[string]any{"status": "unknown", "signature_valid": nil, "apple_anchor": nil, "association_valid": false, "observed_verification": observedVerification, "source": "bundle/plist/executable integrity check", "error": "bundle/plist/executable generation association could not be verified"}
 					}
 				default:
-					pluginEvidenceError(data, fmt.Errorf("unexpected non-directory bundle: %s", pluginEntryType(identity.Mode)))
+					pluginEvidenceError(m.Name(), data, fmt.Errorf("unexpected non-directory bundle: %s", pluginEntryType(identity.Mode)))
 				}
 			}
 			if err := ctx.Err(); err != nil {

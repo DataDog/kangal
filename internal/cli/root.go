@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"runtime"
@@ -75,16 +76,14 @@ var rootCmd = &cobra.Command{
 	Use:   "kangal",
 	Short: "Kangal - macOS forensics",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Logging setup
+		// Logging setup. collect writes each log line to its output
+		// (debugLog). -v also prints Debug lines on stderr.
 		verbose, _ := cmd.Flags().GetBool("verbose")
-		lvl := zerolog.InfoLevel
-		if verbose {
-			lvl = zerolog.DebugLevel
+		activeDebugLog = nil
+		if cmd.Name() == collectCmd.Name() {
+			activeDebugLog = newDebugLog()
 		}
-		zerolog.SetGlobalLevel(lvl)
-		zerolog.TimeFieldFormat = time.RFC3339
-		log.Logger = zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}).
-			With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Logger().Level(lvl)
+		installLogger(os.Stderr, verbose, activeDebugLog)
 
 		if runtime.GOOS != "darwin" {
 			log.Debug().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
@@ -164,6 +163,45 @@ func resolveTCPAddr(flag string) (string, error) {
 		return "", fmt.Errorf("--tcp %q does not contain a port", flag)
 	}
 	return "127.0.0.1:" + port, nil
+}
+
+// activeDebugLog is the debug log of the collect command, set before the
+// command runs. It is nil for other commands.
+var activeDebugLog *debugLog
+
+// installLogger sets the global level to Debug and the time format to RFC
+// 3339 with nanoseconds, then installs the Kangal logger as log.Logger. debug
+// can be nil.
+func installLogger(console io.Writer, verbose bool, debug *debugLog) {
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	// sink stays an untyped nil without a debug log: a nil *debugLog in an
+	// io.Writer is not nil, and every log line would then panic.
+	var sink io.Writer
+	if debug != nil {
+		sink = debug
+	}
+	log.Logger = newLogger(console, verbose, sink)
+}
+
+// newLogger returns the Kangal logger. The console shows Debug lines with
+// verbose, and Info and above without it. When sink is not nil, it gets every
+// line as JSON. installLogger sets the global level and time format that the
+// logger needs.
+func newLogger(console io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
+	consoleLevel := zerolog.InfoLevel
+	if verbose {
+		consoleLevel = zerolog.DebugLevel
+	}
+	writers := []io.Writer{&zerolog.FilteredLevelWriter{
+		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: console, TimeFormat: time.RFC3339}},
+		Level:  consoleLevel,
+	}}
+	if sink != nil {
+		writers = append(writers, sink)
+	}
+	return zerolog.New(zerolog.MultiLevelWriter(writers...)).
+		With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Logger()
 }
 
 // Execute runs the CLI.

@@ -127,12 +127,12 @@ func TestCollectReturnsStreamErrorAfterDrainingRecords(t *testing.T) {
 func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 	var logs bytes.Buffer
 	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
+	log.Logger = zerolog.New(&logs)
 	t.Cleanup(func() {
 		log.Logger = originalLogger
 	})
 
-	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs))
+	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("closeOutputWriter() error = %v, want context.Canceled", err)
 	}
@@ -155,6 +155,7 @@ func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
 	})
 	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs)
 	w := outcomeWriter{
 		closeErr: errTestCloseFailed,
 		outcomes: []output.Outcome{
@@ -162,7 +163,7 @@ func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
 			{Path: "run.tar.002"},
 		},
 	}
-	err := closeOutputWriter(nil, w, zerolog.New(&logs))
+	err := closeOutputWriter(nil, w, nil)
 	if !errors.Is(err, errTestCloseFailed) {
 		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
 	}
@@ -382,11 +383,7 @@ func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)
@@ -404,11 +401,7 @@ func TestCollectOptionsIncludeNoCompression(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)
@@ -941,6 +934,48 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 		}
 	}
 }
+
+// After the receiver stops reading, the drain stops writing and reports one
+// error with the number of records it did not write, not one per record.
+func TestDrainRecordsStopsAfterReceiverStalls(t *testing.T) {
+	recordsCh := make(chan types.Record, 5)
+	for i := range 5 {
+		recordsCh <- types.Record{Module: "m", Data: map[string]any{"k": i}}
+	}
+	close(recordsCh)
+	w := &stallingWriter{stallAfter: 1}
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "")
+
+	if total != 1 {
+		t.Errorf("totalRecords = %d, want 1", total)
+	}
+	if w.attempts != 2 {
+		t.Errorf("write attempts = %d, want 2 (no write after the stall)", w.attempts)
+	}
+	if !errors.Is(writeErr, output.ErrReceiverStalled) || !strings.Contains(writeErr.Error(), "4 records not written") {
+		t.Errorf("writeErr = %v, want one stall error for 4 records", writeErr)
+	}
+	if got := len(collection.FlattenErrors(writeErr)); got != 1 {
+		t.Errorf("flattened writeErr count = %d, want 1", got)
+	}
+}
+
+// stallingWriter accepts stallAfter records, then fails like a TCP receiver
+// that stopped reading.
+type stallingWriter struct {
+	stallAfter int
+	attempts   int
+}
+
+func (w *stallingWriter) Write(context.Context, types.Record) error {
+	w.attempts++
+	if w.attempts > w.stallAfter {
+		return fmt.Errorf("%w: test receiver", output.ErrReceiverStalled)
+	}
+	return nil
+}
+
+func (w *stallingWriter) Close() error { return nil }
 
 type fakeWriter struct {
 	failOnMod string

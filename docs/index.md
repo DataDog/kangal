@@ -234,6 +234,9 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
+With `--tcp`, Kangal connects before the run and stops if no receiver
+listens. If the receiver stops reading for 30 seconds, Kangal stops sending.
+It reports how many records it did not write, and exits with status 1.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
@@ -241,7 +244,8 @@ Kangal deletes the local file only when S3 confirms it stored the same bytes.
 A run that succeeds prints nothing. With `-v`, Kangal logs one Debug line
 for each output file or directory when the run ends. For an uploaded file,
 this line gives the SHA-1 and the upload result. With `--tcp`, or with
-`--out` and no `--s3-upload`, Kangal logs no such line.
+`--out` and no `--s3-upload`, Kangal logs no such line. Kangal logs these
+lines after it closes the output, so the debug log does not contain them.
 
 | Result | Debug line |
 |---|---|
@@ -260,6 +264,41 @@ A failed upload or a failed delete makes Kangal exit with status 1.
 Without `-v`, Kangal prints log lines only for errors, and for two warnings
 before the collection: an unknown module name, and `KANGAL_S3_PUT_URL`
 without `--s3-upload`.
+
+### Debug log
+
+`collect` writes its log lines to its output, with or without `-v`. Lines
+that Kangal logs while or after it closes the output are not in the debug
+log. Each line becomes one record with module `kangal_debug` and category
+`collection_meta`. The record `data` holds every field of the line. When
+the message starts with `<name>: `, `data.log_source` holds that name: the
+module, or the package of a helper that several modules share. To get the
+lines of one module, filter on `data.log_source`, for example `cron_jobs`.
+
+`event_time` is the time of the line, and `event_time_desc` is `log_time`.
+A line without a time that Kangal can read gets the record's `collected`
+time instead.
+Its `event_time_desc` is `collection_time (log line has no parseable time field)`.
+A line that is not valid JSON keeps its text in `data.raw` and the parser
+error in `data.parse_error`.
+
+- Default mode: the file `collection_meta/kangal-debug.json.gz` in the
+  timestamped directory (`kangal-debug.json` with `--no-compression`). It is
+  in the `.tar` file or its parts, and in the upload with `--s3-upload`. With
+  `--no-archive`, it stays in the directory.
+- `--out`: the same file as the other records.
+- `--tcp`: the same connection as the other records.
+
+`-v` also prints each line on stderr as readable text. If Kangal cannot write
+a debug log record, it stops the debug log. At the end of the run, it reports
+the error and the minimum number of lines that it got and did not write.
+Lines from earlier writes that were still in a buffer can also be lost, and
+the last record before the error can be incomplete. Kangal then exits with status 1.
+
+Kangal code must not log artifact content. Log lines can still
+contain the paths that Kangal opened, account names, command invocations and
+error text. Some module log lines also contain values from artifacts, such as
+symlink targets or key names.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.

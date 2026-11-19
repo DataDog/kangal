@@ -70,7 +70,7 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	}
 
 	log.Debug().
-		Msg("launchd: starting collection")
+		Msg("launch_items: starting collection")
 
 	seen := make(map[string]struct{})
 	overrides := loadLaunchdOverrides()
@@ -81,12 +81,12 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	}
 	targets := resolveTargets(homes)
 	resolveStatus := newLaunchctlStatusResolver()
-	log.Debug().Int("candidate_targets", len(targets)).Msg("launchd: built target list")
+	log.Debug().Int("candidate_targets", len(targets)).Msg("launch_items: built target list")
 
 	for _, target := range targets {
 		entries, err := os.ReadDir(target.Dir)
 		if err != nil {
-			log.Debug().Err(err).Str("dir", target.Dir).Msg("launchd: skip directory")
+			log.Debug().Err(err).Str("dir", target.Dir).Msg("launch_items: skip directory")
 			continue
 		}
 		for _, ent := range entries {
@@ -108,7 +108,7 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 		}
 	}
 
-	log.Debug().Int("items_processed", len(seen)).Msg("launchd: finished processing launch items")
+	log.Debug().Int("items_processed", len(seen)).Msg("launch_items: finished processing launch items")
 	return nil
 }
 
@@ -200,7 +200,7 @@ func loadLaunchdOverrides() launchdOverrides {
 	baseDir := "/private/var/db/launchd.db"
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
-		log.Debug().Err(err).Str("dir", baseDir).Msg("launchd: overrides enumeration failed")
+		log.Debug().Err(err).Str("dir", baseDir).Msg("launch_items: overrides enumeration failed")
 		return ov
 	}
 
@@ -317,7 +317,7 @@ func emitLaunchdRecord(
 		if len(plistRaw) > 0 {
 			data["plist_raw_base64"] = base64.StdEncoding.EncodeToString(plistRaw)
 		}
-		log.Debug().Err(plistErr).Str("path", path).Str("label", label).Msg("launchd: plist decode failed; raw plist captured")
+		log.Debug().Err(plistErr).Str("path", path).Str("label", label).Msg("launch_items: plist decode failed; raw plist captured")
 	}
 
 	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
@@ -1117,7 +1117,7 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	// account and fell back to filesystem enumeration.
 	out, err := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory").Output()
 	if err != nil {
-		log.Debug().Err(err).Msg("launchd: dscl enumeration failed")
+		log.Debug().Err(err).Msg("system: dscl enumeration failed")
 		if ctx.Err() != nil {
 			// The run was cancelled: the consumer returns the cause.
 			return nil, nil
@@ -1166,7 +1166,7 @@ func dsclStderrDetail(stderr []byte) string {
 func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 	var records []map[string]any
 	if _, err := plist.Unmarshal(out, &records); err != nil {
-		log.Debug().Err(err).Msg("launchd: cannot decode dscl plist output")
+		log.Debug().Err(err).Msg("system: cannot decode dscl plist output")
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_decode_failed", ParseError: err.Error()}}
 	}
 	var homes []userHome
@@ -1177,7 +1177,7 @@ func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 		if uidErr != nil {
 			// The rejected input can carry arbitrary text. Log and keep only
 			// the failure category, never the unvalidated value.
-			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("launchd: skip dscl entry with unusable uid")
+			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("system: skip dscl entry with unusable uid")
 		}
 		name := firstDsclValue(record, "dsAttrTypeStandard:RecordName")
 		published := dsclValues(record, "dsAttrTypeStandard:NFSHomeDirectory")
@@ -1317,13 +1317,13 @@ func parseOverrideUID(name string) uint64 {
 func parseDisabledOverrides(path string) []string {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Debug().Err(err).Str("path", path).Msg("launchd: override read failed")
+		log.Debug().Err(err).Str("path", path).Msg("launch_items: override read failed")
 		return nil
 	}
 
 	var parsed map[string]any
 	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&parsed); err != nil {
-		log.Debug().Err(err).Str("path", path).Msg("launchd: override decode failed")
+		log.Debug().Err(err).Str("path", path).Msg("launch_items: override decode failed")
 		return nil
 	}
 

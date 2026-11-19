@@ -32,7 +32,7 @@ func init() { registry.Register(vscodeModule{}) }
 // package.json, and merges relevant metadata from extensions.json when available.
 func (vscodeModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	log.Debug().
-		Msg("vscode: starting collection")
+		Msg("vscode_extensions: starting collection")
 
 	homes := CandidateHomes()
 	if len(homes) == 0 {
@@ -44,7 +44,7 @@ func (vscodeModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 		roots = append(roots, filepath.Join(h, ".vscode", "extensions"))
 	}
 	roots = dedupeExisting(roots)
-	log.Debug().Int("candidate_roots", len(roots)).Msg("vscode: built extensions roots list")
+	log.Debug().Int("candidate_roots", len(roots)).Msg("vscode_extensions: built extensions roots list")
 
 	hostname, _ := os.Hostname()
 	total := 0
@@ -62,7 +62,7 @@ func (vscodeModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 
 		entries, err := os.ReadDir(root)
 		if err != nil {
-			log.Debug().Err(err).Str("root", root).Msg("vscode: unable to read extensions root")
+			log.Debug().Err(err).Str("root", root).Msg("vscode_extensions: unable to read extensions root")
 			continue
 		}
 		for _, e := range entries {
@@ -93,9 +93,9 @@ func (vscodeModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 	}
 
 	if total == 0 {
-		log.Debug().Msg("vscode: no records collected")
+		log.Debug().Msg("vscode_extensions: no records collected")
 	} else {
-		log.Debug().Int("records", total).Msg("vscode: collected records")
+		log.Debug().Int("records", total).Msg("vscode_extensions: collected records")
 	}
 	return nil
 }

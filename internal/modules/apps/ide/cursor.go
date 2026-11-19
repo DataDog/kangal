@@ -32,7 +32,7 @@ func init() { registry.Register(cursorModule{}) }
 // package.json, and merges relevant metadata from extensions.json when available.
 func (cursorModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	log.Debug().
-		Msg("cursor: starting collection")
+		Msg("cursor_extensions: starting collection")
 
 	homes := CandidateHomes()
 	if len(homes) == 0 {
@@ -44,7 +44,7 @@ func (cursorModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 		roots = append(roots, filepath.Join(h, ".cursor", "extensions"))
 	}
 	roots = dedupeExisting(roots)
-	log.Debug().Int("candidate_roots", len(roots)).Msg("cursor: built extensions roots list")
+	log.Debug().Int("candidate_roots", len(roots)).Msg("cursor_extensions: built extensions roots list")
 
 	hostname, _ := os.Hostname()
 	total := 0
@@ -62,7 +62,7 @@ func (cursorModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 
 		entries, err := os.ReadDir(root)
 		if err != nil {
-			log.Debug().Err(err).Str("root", root).Msg("cursor: unable to read extensions root")
+			log.Debug().Err(err).Str("root", root).Msg("cursor_extensions: unable to read extensions root")
 			continue
 		}
 		for _, e := range entries {
@@ -93,9 +93,9 @@ func (cursorModule) Stream(ctx context.Context, _ *collection.Run, fn func(types
 	}
 
 	if total == 0 {
-		log.Debug().Msg("cursor: no records collected")
+		log.Debug().Msg("cursor_extensions: no records collected")
 	} else {
-		log.Debug().Int("records", total).Msg("cursor: collected records")
+		log.Debug().Int("records", total).Msg("cursor_extensions: collected records")
 	}
 	return nil
 }

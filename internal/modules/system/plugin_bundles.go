@@ -186,7 +186,7 @@ func pluginReadlinkAt(fd int, name string) (string, error) {
 // evidence; the real error text is kept in the record.
 var errPluginEvidenceLogged = errors.New("plugin evidence is incomplete: the record errors list holds the details")
 
-func pluginEvidenceError(data map[string]any, err error) {
+func pluginEvidenceError(module string, data map[string]any, err error) {
 	if err == nil {
 		return
 	}
@@ -196,7 +196,7 @@ func pluginEvidenceError(data map[string]any, err error) {
 	}
 	// The error text can quote plist or tool output (ACQ-9): it stays in the
 	// record's errors list, and the log gets a constant error.
-	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg("plugin evidence is partial")
+	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin evidence is partial")
 }
 
 // verifyPluginSources re-checks the bundle directory and every already-observed
@@ -218,10 +218,10 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // full-plist exception avoids a duplicate shared Bundle.Metadata read.
 // assess runs only after source generation checks. Its conclusions remain usable
 // only when enrichment_integrity_valid is true after final checks.
-func inspectPluginBundle(ctx context.Context, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) map[string]any {
+func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) map[string]any {
 	data := map[string]any{"bundle_path": path, "partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		return data
 	}
 	plistPath := filepath.Join(path, "Contents", "Info.plist")
@@ -231,7 +231,7 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 	var executableVerified bool
 	var plistVerified bool
 	if err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
 			data["info_plist_observation"] = map[string]any{"path": plistPath, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
@@ -239,7 +239,7 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 	} else {
 		plistIdentity, err = pluginDescriptorIdentity(file)
 		if err != nil {
-			pluginEvidenceError(data, err)
+			pluginEvidenceError(module, data, err)
 		} else {
 			data["info_plist_file"] = pluginMetadata(plistIdentity)
 			raw, digest, oversized, readErr := readPluginPlist(ctx, file)
@@ -252,18 +252,18 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 				validationErr = errors.Join(validationErr, errors.New("Info.plist changed during read"))
 			}
 			if readErr != nil || statErr != nil || validationErr != nil {
-				pluginEvidenceError(data, errors.Join(readErr, statErr, validationErr))
+				pluginEvidenceError(module, data, errors.Join(readErr, statErr, validationErr))
 				data["info_plist_raw"] = pluginRawData(raw)
 			} else {
 				data["info_plist_sha1"] = digest
 				if oversized {
-					pluginEvidenceError(data, fmt.Errorf("Info.plist exceeds %d-byte retention limit; full stream hashed but parsing incomplete", pluginPlistLimit))
+					pluginEvidenceError(module, data, fmt.Errorf("Info.plist exceeds %d-byte retention limit; full stream hashed but parsing incomplete", pluginPlistLimit))
 					data["info_plist_raw"] = pluginRawData(raw)
 					data["info_plist_truncated"] = true
 				} else {
 					object, decodeMode, decodeErr := decodePluginPlist(raw)
 					if decodeErr != nil {
-						pluginEvidenceError(data, decodeErr)
+						pluginEvidenceError(module, data, decodeErr)
 						data["info_plist_raw"] = pluginRawData(raw)
 					} else {
 						if decodeMode != "" {
@@ -273,25 +273,25 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 						data["info_plist"] = object
 						if values, ok := object.(map[string]any); ok {
 							plistVerified = true
-							executableReference, executableVerified = inspectPluginExecutable(ctx, path, values, sha, data)
+							executableReference, executableVerified = inspectPluginExecutable(ctx, module, path, values, sha, data)
 						} else {
-							pluginEvidenceError(data, errors.New("Info.plist root is not a dictionary"))
+							pluginEvidenceError(module, data, errors.New("Info.plist root is not a dictionary"))
 						}
 					}
 				}
 			}
 		}
 		if err := file.Close(); err != nil {
-			pluginEvidenceError(data, err)
+			pluginEvidenceError(module, data, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		return data
 	}
 	bundleErr, plistErr, executableErr := verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	if err := errors.Join(bundleErr, plistErr, executableErr); err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		return data
 	}
 	if !plistVerified || !executableVerified {
@@ -300,23 +300,23 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 	}
 	result, signErr := signing.InspectBundle(ctx, path)
 	data["code_signing"] = map[string]any{"authority_chain_present": result.Signed, "authorities": result.Authorities, "identifier": result.Identifier, "team_id": result.TeamID, "source": result.Source}
-	pluginEvidenceError(data, signErr)
+	pluginEvidenceError(module, data, signErr)
 	if result.Error != "" && (signErr == nil || result.Error != signErr.Error()) {
-		pluginEvidenceError(data, errors.New(result.Error))
+		pluginEvidenceError(module, data, errors.New(result.Error))
 	}
 
 	bundleErr, plistErr, executableErr = verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	if err := errors.Join(bundleErr, plistErr, executableErr); err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		return data
 	}
 	if assess != nil {
-		pluginEvidenceError(data, assess(ctx, path, data))
+		pluginEvidenceError(module, data, assess(ctx, path, data))
 	}
 	finalBundleErr, finalPlistErr, finalExecutableErr := verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
-	pluginEvidenceError(data, finalBundleErr)
-	pluginEvidenceError(data, finalPlistErr)
-	pluginEvidenceError(data, finalExecutableErr)
+	pluginEvidenceError(module, data, finalBundleErr)
+	pluginEvidenceError(module, data, finalPlistErr)
+	pluginEvidenceError(module, data, finalExecutableErr)
 	data["enrichment_integrity_valid"] = finalBundleErr == nil && finalPlistErr == nil && finalExecutableErr == nil && !plistIdentity.IsZero() && executableVerified
 	return data
 }
@@ -325,10 +325,10 @@ func inspectPluginBundle(ctx context.Context, path string, identity collection.F
 func pluginRawData(raw []byte) map[string]any {
 	return map[string]any{"length": len(raw), "sha1": sha1Sum(raw), "base64": base64.StdEncoding.EncodeToString(raw)}
 }
-func inspectPluginExecutable(ctx context.Context, path string, values map[string]any, sha collection.SHA1Handle, data map[string]any) (collection.FileReference, bool) {
+func inspectPluginExecutable(ctx context.Context, module, path string, values map[string]any, sha collection.SHA1Handle, data map[string]any) (collection.FileReference, bool) {
 	name, ok := values["CFBundleExecutable"].(string)
 	if !ok || name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\\x00\r\n") {
-		pluginEvidenceError(data, errors.New("CFBundleExecutable is missing or is not a safe basename"))
+		pluginEvidenceError(module, data, errors.New("CFBundleExecutable is missing or is not a safe basename"))
 		return collection.FileReference{}, false
 	}
 	executable := filepath.Join(path, "Contents", "MacOS", name)
@@ -342,7 +342,7 @@ func inspectPluginExecutable(ctx context.Context, path string, values map[string
 		data["executable_file"].(map[string]any)["original_path"] = reference.OriginalPath
 	}
 	if err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		// A refused ancestor link, such as a linked Contents/MacOS, leaves the
 		// reference empty. Keep the link's identity as a diagnostic
 		// observation, separate from the unobserved executable.
@@ -354,7 +354,7 @@ func inspectPluginExecutable(ctx context.Context, path string, values map[string
 	}
 	digest, err := sha.Digest(ctx, reference)
 	if err != nil {
-		pluginEvidenceError(data, err)
+		pluginEvidenceError(module, data, err)
 		return reference, false
 	}
 	data["executable_sha1"] = digest.Digest

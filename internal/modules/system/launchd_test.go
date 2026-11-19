@@ -6,6 +6,7 @@
 package system
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -1548,5 +1551,20 @@ func TestHomeDiscoveryStatusIssueLimit(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Home discovery is shared by several modules, so its dscl lines use the
+// package prefix, not one module's name.
+func TestLaunchdDsclDiscoveryLogsWithSharedPrefix(t *testing.T) {
+	var logs bytes.Buffer
+	original := log.Logger
+	log.Logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = original })
+
+	parseDsclUsers([]byte("not a plist"))
+
+	if !strings.Contains(logs.String(), `"message":"system: cannot decode dscl plist output"`) {
+		t.Errorf("log = %s, want the shared system prefix", logs.String())
 	}
 }

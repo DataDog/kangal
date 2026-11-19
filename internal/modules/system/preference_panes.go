@@ -69,7 +69,7 @@ type preferencePaneCounters struct {
 }
 
 func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) (returnErr error) {
-	log.Debug().Str("module", m.Name()).Msg("plugin collection started")
+	log.Debug().Str("module", m.Name()).Msg(m.Name() + ": plugin collection started")
 	snapshot := collection.Snapshot{}
 	if run != nil {
 		snapshot = run.Snapshot()
@@ -100,7 +100,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		if returnErr != nil {
 			data["error"] = returnErr.Error()
 		}
-		log.Debug().Str("module", m.Name()).Int("source_roots", counts.Roots).Int("bundle_records", counts.Emitted).Int("source_errors", counts.Errors).Int("partial_records", counts.Partial).Msg("plugin collection finished")
+		log.Debug().Str("module", m.Name()).Int("source_roots", counts.Roots).Int("bundle_records", counts.Emitted).Int("source_errors", counts.Errors).Int("partial_records", counts.Partial).Msg(m.Name() + ": plugin collection finished")
 		returnErr = errors.Join(returnErr, record(preferencePaneRoot{Scope: "collection"}, "", "collection_status", data, snapshot.StartedAt(), "collection start time"))
 	}()
 	if err := ctx.Err(); err != nil {
@@ -258,7 +258,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 	event, description := time.Now().UTC(), "collection time; source modification time unavailable"
 	if observeErr != nil {
 		observation["observation_error"] = observeErr.Error()
-		pluginEvidenceError(data, observeErr)
+		pluginEvidenceError(preferencePanesName, data, observeErr)
 		return data, event, description
 	}
 	entryIdentity := pluginIdentity(stat)
@@ -268,7 +268,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 	event, description = time.Unix(entryIdentity.MTimeSec, entryIdentity.MTimeNsec).UTC(), "bundle entry modification time; not installation or execution time"
 	switch entryIdentity.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
-		parsed := inspectPluginBundle(ctx, path, entryIdentity, scan.sha, scan.signing, func(ctx context.Context, path string, fields map[string]any) error {
+		parsed := inspectPluginBundle(ctx, preferencePanesName, path, entryIdentity, scan.sha, scan.signing, func(ctx context.Context, path string, fields map[string]any) error {
 			result, err := scan.policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
 			fields["notarization"] = notarizationInfoFromResult(result, err).toMap()
 			fields["notarization"].(map[string]any)["assessment_kind"] = "execute"
@@ -282,10 +282,10 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 	case unix.S_IFLNK:
 		target, linkErr := pluginReadlinkAt(dirFd, name)
 		observation["symlink_target"] = target
-		pluginEvidenceError(data, errors.New("preference pane symlink not followed"))
-		pluginEvidenceError(data, linkErr)
+		pluginEvidenceError(preferencePanesName, data, errors.New("preference pane symlink not followed"))
+		pluginEvidenceError(preferencePanesName, data, linkErr)
 	default:
-		pluginEvidenceError(data, fmt.Errorf("preference pane entry is %s, not a bundle directory", pluginEntryType(entryIdentity.Mode)))
+		pluginEvidenceError(preferencePanesName, data, fmt.Errorf("preference pane entry is %s, not a bundle directory", pluginEntryType(entryIdentity.Mode)))
 	}
 	return data, event, description
 }

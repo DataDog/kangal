@@ -571,7 +571,9 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
 - Logs are optional diagnostics. The durable record (OUT-4, OUT-7) is the
   contract; a missing log line is never a defect on its own.
 - Prefix every message with `"<module_name>: "`. A helper shared by several
-  modules in one package uses the package name.
+  modules uses the caller's module name when it gets it as a parameter, and
+  the package name otherwise. The `collect` debug log copies the prefix into
+  `data.log_source`, so analysts filter on it.
 - The only allowed structured fields are values Kangal derives: `module`, counts,
   `err` (set with `.Err()`), the path Kangal opened (`path`, `db`,
   `src_path`), and the directory service account name (`user`, ACQ-6).

@@ -7,8 +7,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -61,5 +67,161 @@ func TestTCPWriterPreservesNestedDescriptorArrays(t *testing.T) {
 	descriptor, ok := descriptors[0].(map[string]any)
 	if !ok || descriptor["fd"] != float64(9) || descriptor["name"] != `/tmp/a"b\\c` {
 		t.Errorf("nested descriptor = %#v, want lossless TCP round trip", descriptors[0])
+	}
+}
+
+// Records and debug log records reach the TCP writer from two goroutines.
+// The writer connects once and sends whole lines; go test -race checks the
+// connection state.
+func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan int, 4)
+	lines := make(chan int, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- 1:
+			default: // more connections than expected; the test fails on the count
+			}
+			go func() {
+				defer conn.Close()
+				count := 0
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var r types.Record
+					if json.Unmarshal(scanner.Bytes(), &r) == nil {
+						count++
+					}
+				}
+				lines <- count
+			}()
+		}
+	}()
+
+	writer, err := newTCPWriter(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const perWriter = 50
+	var wg sync.WaitGroup
+	for _, module := range []string{"records", "kangal_debug"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWriter {
+				if err := writer.Write(t.Context(), types.Record{Module: module, Data: map[string]any{}}); err != nil {
+					t.Errorf("Write(%s) error = %v", module, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	select {
+	case got := <-lines:
+		if got != 2*perWriter {
+			t.Errorf("whole records received = %d, want %d", got, 2*perWriter)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the listener did not finish reading")
+	}
+	if got := len(accepted); got != 1 {
+		t.Errorf("connections = %d, want 1", got)
+	}
+}
+
+// With no receiver, Connect fails after its attempts, so collect can stop
+// before it runs modules.
+func TestTCPWriterConnectFailsWithoutReceiver(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := newTCPWriter(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.backoff = time.Millisecond
+	if err := writer.Connect(t.Context()); err == nil {
+		t.Fatal("Connect() error = nil, want a connection error")
+	}
+}
+
+// A receiver that accepts but stops reading makes a write fail after the
+// write timeout. Later writes fail at once with the same error and do not
+// reconnect, so the run ends instead of hanging.
+func TestTCPWriterFailsWhenReceiverStopsReading(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted atomic.Int32
+	var heldMu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			heldMu.Lock()
+			held = append(held, conn) // keep it open and never read
+			heldMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		heldMu.Lock()
+		defer heldMu.Unlock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+
+	writer, err := newTCPWriter(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.writeTimeout = 100 * time.Millisecond
+	record := types.Record{Module: "test", Data: map[string]any{"blob": strings.Repeat("x", 64<<10)}}
+
+	var writeErr error
+	for range 1000 { // the socket buffers fill after a few MiB at most
+		if writeErr = writer.Write(t.Context(), record); writeErr != nil {
+			break
+		}
+	}
+	if !errors.Is(writeErr, os.ErrDeadlineExceeded) || !strings.Contains(writeErr.Error(), "did not read") {
+		t.Fatalf("Write() error = %v, want a stalled-receiver timeout", writeErr)
+	}
+
+	start := time.Now()
+	if err := writer.Write(t.Context(), record); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Write() after the timeout = %v, want the same error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("Write() after the timeout took %v, want an immediate error", elapsed)
+	}
+	if err := writer.Close(); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Close() error = %v", err)
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Errorf("connections = %d, want 1 (no reconnect after the timeout)", got)
 	}
 }

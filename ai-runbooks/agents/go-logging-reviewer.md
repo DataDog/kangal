@@ -41,8 +41,15 @@ Never use these in production code:
 The global logger is configured in `internal/cli/root.go`. Code that uses the global `log` package from zerolog inherits this configuration.
 
 **Current configuration:**
-- Console output with RFC3339 timestamps (via `zerolog.ConsoleWriter`)
-- Level controlled by `--verbose` flag (Info default, Debug when verbose)
+- `PersistentPreRunE` sets the global level to Debug. A console writer on
+  stderr shows Info and above, or Debug and above with `--verbose`.
+  `cmd/kangal/main.go` sets an Info logger for the paths before it runs.
+- For `collect`, a second writer sends each log line as JSON to the output
+  (`internal/cli/debuglog.go`), until the debug log closes.
+- Level rule (ACQ-9): Debug everywhere. Error only for a failure that also
+  reaches the command result. Warn only for the two pre-run warnings in
+  `internal/cli/collect.go`. No Info, Trace, Fatal or Panic. Where an example
+  in this file uses Info, read it as Debug.
 
 ### Zerolog Fluent API
 
@@ -109,9 +116,10 @@ log.Info().Int("count", n).Dur("elapsed", duration).Msg("operation summary")
 **For other code** (CLI, utilities, one-off messages): Plain descriptive messages are acceptable. The goal is to avoid fake structured logging (`key=value`), not to ban all string formatting.
 
 ```go
-// OK for non-module code - descriptive message (no key=value pattern)
-log.Info().Msgf("start step took longer than expected (%v)", latency)
-log.Info().Msgf("Processing complete: found %d items", count)
+// OK for non-module code - Debug, descriptive message (no key=value pattern).
+// ACQ-9: non-module code does not use Info or Warn.
+log.Debug().Msgf("start step took longer than expected (%v)", latency)
+log.Debug().Msgf("Processing complete: found %d items", count)
 
 // Module code, when it logs - ACQ-9 fields only
 log.Debug().Int("count", count).Msg("module_name: processing complete")
@@ -189,12 +197,12 @@ Use appropriate log levels in non-module code (CLI, output, utilities):
 
 | Level | Usage |
 |-------|-------|
-| `log.Trace()` | Very verbose diagnostic info (rarely used) |
-| `log.Debug()` | Verbose diagnostic info, disabled by default |
-| `log.Info()` | Normal operational messages |
-| `log.Error()` | Errors that need attention but don't stop execution |
-| `log.Fatal()` | Critical errors, calls `os.Exit(1)` after logging |
-| `log.Panic()` | Critical errors, calls `panic()` after logging |
+| `log.Trace()` | Not used in Kangal (ACQ-9) |
+| `log.Debug()` | Diagnostic info; always in the `collect` debug log, on the console only with `-v` |
+| `log.Info()` | Not used in Kangal (ACQ-9) |
+| `log.Error()` | Only a failure that also reaches the command result (ACQ-9) |
+| `log.Fatal()` | Not used in Kangal: return the error to `main` |
+| `log.Panic()` | Not used in Kangal: return the error to `main` |
 
 **For Kangal modules**: the level rule is [ACQ-9](../references/kangal-module-conventions.md#acq-9-logging); flag any violation.
 
