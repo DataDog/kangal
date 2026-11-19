@@ -76,14 +76,20 @@ var rootCmd = &cobra.Command{
 	Use:   "kangal",
 	Short: "Kangal - macOS forensics",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Logging setup. collect writes every log line to its output
+		// Logging setup. collect writes each log line to its output
 		// (debugLog). -v also prints Debug lines on stderr.
 		verbose, _ := cmd.Flags().GetBool("verbose")
 		activeDebugLog = nil
+		// sink stays an untyped nil without a debug log: a nil *debugLog in
+		// an io.Writer is not nil, and every log line would then panic.
+		var sink io.Writer
 		if cmd.Name() == collectCmd.Name() {
 			activeDebugLog = newDebugLog()
+			sink = activeDebugLog
 		}
-		log.Logger = newLogger(os.Stderr, verbose, activeDebugLog)
+		zerolog.SetGlobalLevel(zerolog.DebugLevel)
+		zerolog.TimeFieldFormat = time.RFC3339Nano
+		log.Logger = newLogger(os.Stderr, verbose, sink)
 
 		if runtime.GOOS != "darwin" {
 			log.Debug().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
@@ -169,18 +175,17 @@ func resolveTCPAddr(flag string) (string, error) {
 // command runs. It is nil for other commands.
 var activeDebugLog *debugLog
 
-// newLogger returns the Kangal logger. It logs at Debug level. The console
-// on stderr shows Debug lines with verbose, and Info and above without it.
-// When sink is not nil, it gets every line as JSON.
-func newLogger(stderr io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
-	zerolog.SetGlobalLevel(zerolog.DebugLevel)
-	zerolog.TimeFieldFormat = time.RFC3339Nano
+// newLogger returns the Kangal logger. The console shows Debug lines with
+// verbose, and Info and above without it. When sink is not nil, it gets every
+// line as JSON. The caller sets the global level to Debug and the time format
+// to RFC 3339 with nanoseconds.
+func newLogger(console io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
 	consoleLevel := zerolog.InfoLevel
 	if verbose {
 		consoleLevel = zerolog.DebugLevel
 	}
 	writers := []io.Writer{&zerolog.FilteredLevelWriter{
-		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: stderr, TimeFormat: time.RFC3339}},
+		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: console, TimeFormat: time.RFC3339}},
 		Level:  consoleLevel,
 	}}
 	if sink != nil {

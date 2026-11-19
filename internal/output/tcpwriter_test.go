@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -75,9 +76,8 @@ func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	accepted := make(chan int, 4)
-	lines := make(chan int, 1)
+	lines := make(chan int, 4)
 	go func() {
-		count := 0
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -85,6 +85,7 @@ func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
 			}
 			accepted <- 1
 			go func() {
+				count := 0
 				scanner := bufio.NewScanner(conn)
 				for scanner.Scan() {
 					var r types.Record
@@ -119,8 +120,13 @@ func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if got := <-lines; got != 2*perWriter {
-		t.Errorf("whole records received = %d, want %d", got, 2*perWriter)
+	select {
+	case got := <-lines:
+		if got != 2*perWriter {
+			t.Errorf("whole records received = %d, want %d", got, 2*perWriter)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the listener did not finish reading")
 	}
 	if got := len(accepted); got != 1 {
 		t.Errorf("connections = %d, want 1", got)

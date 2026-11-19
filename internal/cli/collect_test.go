@@ -375,19 +375,6 @@ func TestCollectCollectionIDFlagContract(t *testing.T) {
 	}
 }
 
-// isolateLogging restores the logging state that the root command changes
-// (logger, level, time format and the collect debug log) after the test.
-func isolateLogging(t *testing.T) {
-	t.Helper()
-	logger, level, timeFormat, debug := log.Logger, zerolog.GlobalLevel(), zerolog.TimeFieldFormat, activeDebugLog
-	t.Cleanup(func() {
-		log.Logger = logger
-		zerolog.SetGlobalLevel(level)
-		zerolog.TimeFieldFormat = timeFormat
-		activeDebugLog = debug
-	})
-}
-
 func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	cmd := &cobra.Command{Use: "collect"}
 	cmd.Flags().String("collection-id", "", "")

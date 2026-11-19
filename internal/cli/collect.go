@@ -124,7 +124,7 @@ var collectCmd = &cobra.Command{
 			return err
 		}
 		// The debug log writes the lines that it queued since startup, and
-		// every later line, to the output.
+		// the later lines until Close, to the output.
 		debug := activeDebugLog
 		activeDebugLog = nil // one collect run uses it
 		if debug != nil {
@@ -304,10 +304,11 @@ func isInterrupted(err error) bool {
 }
 
 // closeOutputWriter closes debug, then w, so the output contains the debug
-// log lines from before the close. Lines that Kangal logs while w closes, and
-// the lines below about where the output is and what the upload did, come
-// after the debug log closes. Only stderr shows them: Debug lines with -v,
-// and Error lines always. A run without -v prints nothing on success.
+// log lines from before the close. Lines that Kangal logs while w closes come
+// after the debug log closes. The lines below, about the output location and
+// the upload result, also come after it. Only stderr shows these lines: Debug
+// lines with -v, and Error lines always. A run without -v prints nothing on
+// success.
 func closeOutputWriter(commandErr error, w output.Writer, debug *debugLog) error {
 	var debugErr error
 	if debug != nil {

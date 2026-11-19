@@ -17,8 +17,8 @@ import (
 )
 
 func init() {
-	// Set default log level to Info to suppress debug logs during module registration
-	// This will be overridden in PersistentPreRunE if --verbose is passed
+	// Log at Info during module registration, so registration Debug lines do
+	// not print. PersistentPreRunE always replaces this logger.
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	zerolog.TimeFieldFormat = time.RFC3339
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}).Level(zerolog.InfoLevel)

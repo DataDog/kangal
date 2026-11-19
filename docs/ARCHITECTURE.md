@@ -198,7 +198,9 @@ After execution and record draining, Kangal tries the final write with a
 bounded context that does not inherit command cancellation. Output errors or
 that deadline can prevent it. Final-write and writer-close errors occur too
 late to change the prepared final status or its error list. This is also
-true for a debug log write error: Kangal reports it when the run ends.
+true for a debug log write error: Kangal reports it when the run ends. A
+flush error on the debug log file during the run can still make the run
+partial.
 
 Record counts include module records whose `Write` returned `nil`. They do not
 include manifests or `kangal_debug` records. Buffered data or a later flush failure can prevent delivery
@@ -239,7 +241,8 @@ it closes, with up to three attempts. It deletes the local file only when the
 CRC-64/NVME checksum that S3 returns matches the file, unless `--keep-local`
 is set. If the upload fails, the file stays and Kangal exits with an error.
 The upload runs after the final manifest and after the debug log closes, so
-only stderr with `-v` shows its result.
+the output does not record its result. Stderr shows the result line with
+`-v`, and an upload error always.
 Kangal removes `KANGAL_S3_PUT_URL` from its environment at startup, so the
 commands it runs do not inherit the URL.
 
@@ -247,11 +250,14 @@ Manifests use their own file in multi-file mode. Single-file and TCP output
 put manifests and module records in one stream. The writer controls routing
 and child-writer closure.
 
-The debug log follows the same routing. `collect` sends every log line, at
-every level, to a queue. One goroutine writes the queue to the output writer
-as `kangal_debug` records, so the writer can log while it writes. The queue
-keeps lines that come before the writer exists. Kangal closes the debug log
-before the writer, so the output contains it. In one stream, debug log
+The debug log uses the same writer. In multi-file mode, its records have
+their own file, `collection_meta/kangal-debug.json.gz`. `collect` sends each
+log line, at every level, to a queue. One goroutine writes the queue to the
+writer as `kangal_debug` records, so the writer can log while it writes. The
+queue keeps lines from before the writer exists. Lines that Kangal logs
+while or after the writer closes are not in the output.
+
+Kangal closes the debug log before the writer. In one stream, debug log
 records can come before the started manifest and after the final manifest.
 
 Flush boundaries let gzip readers read completed members after process

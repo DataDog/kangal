@@ -18,6 +18,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"github.com/spf13/cobra"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
@@ -132,6 +133,10 @@ func TestDebugLogStopsAfterWriteError(t *testing.T) {
 	if got := len(w.records); got != 1 {
 		t.Errorf("write attempts = %d, want 1", got)
 	}
+	// The failed line and the writer's retry line are not written.
+	if !strings.Contains(err.Error(), "debug log lines not written: 2") {
+		t.Errorf("Close() error = %v, want the count of lines not written", err)
+	}
 }
 
 func TestDebugLogIgnoresLinesAfterClose(t *testing.T) {
@@ -141,7 +146,8 @@ func TestDebugLogIgnoresLinesAfterClose(t *testing.T) {
 	if err := debug.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if n, err := debug.Write([]byte(`{"message":"late"}`)); err != nil || n == 0 {
+	late := []byte(`{"message":"late"}`)
+	if n, err := debug.Write(late); err != nil || n != len(late) {
 		t.Errorf("Write() after Close = %d, %v; want the full length and no error", n, err)
 	}
 	if len(w.records) != 0 {
@@ -157,6 +163,8 @@ func TestDebugLogRecordKeepsLineThatIsNotJSON(t *testing.T) {
 }
 
 func TestNewLoggerSendsDebugToSinkAndToConsoleOnlyWithVerbose(t *testing.T) {
+	isolateLogging(t)
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	for _, verbose := range []bool{false, true} {
 		var console, sink bytes.Buffer
 		logger := newLogger(&console, verbose, &sink)
@@ -175,16 +183,26 @@ func TestNewLoggerSendsDebugToSinkAndToConsoleOnlyWithVerbose(t *testing.T) {
 	}
 }
 
+// isolateLogging restores the logging state that the root command changes
+// (logger, level, time format and the collect debug log) after the test.
+func isolateLogging(t *testing.T) {
+	t.Helper()
+	logger, level, timeFormat, debug := log.Logger, zerolog.GlobalLevel(), zerolog.TimeFieldFormat, activeDebugLog
+	t.Cleanup(func() {
+		log.Logger = logger
+		zerolog.SetGlobalLevel(level)
+		zerolog.TimeFieldFormat = timeFormat
+		activeDebugLog = debug
+	})
+}
+
 // useDebugLog installs a debug log and its logger for one test, as the root
 // command does for collect.
 func useDebugLog(t *testing.T, verbose bool, console io.Writer) {
 	t.Helper()
-	originalLogger, originalLevel, originalDebug := log.Logger, zerolog.GlobalLevel(), activeDebugLog
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-		zerolog.SetGlobalLevel(originalLevel)
-		activeDebugLog = originalDebug
-	})
+	isolateLogging(t)
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	zerolog.TimeFieldFormat = time.RFC3339Nano
 	activeDebugLog = newDebugLog()
 	log.Logger = newLogger(console, verbose, activeDebugLog)
 }
@@ -278,22 +296,31 @@ func TestCollectWritesDebugLogIntoOutFile(t *testing.T) {
 	}
 }
 
-func TestDebugLogStartTwiceDoesNothing(t *testing.T) {
+func TestDebugLogStartTwiceWritesEachLineOnce(t *testing.T) {
 	debug := newDebugLog()
 	w := &recordingWriter{}
 	debug.Start(t.Context(), w, "")
 	debug.Start(t.Context(), w, "")
+	logger := zerolog.New(debug)
+	logger.Debug().Msg("once")
 	if err := debug.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
+	if got := w.messages(); !slices.Equal(got, []string{"once"}) {
+		t.Errorf("messages = %q, want the line once", got)
+	}
+	debug.Start(t.Context(), w, "") // after Close: does nothing
 }
 
 // closeWatchingWriter fails a Write after Close, so a test can see a debug
 // record that arrives after the output closed.
 type closeWatchingWriter struct {
 	recordingWriter
-	closed   bool
-	writeErr error
+	closed  bool
+	failErr error
+	// debug, when set, lets Close check that the debug log stopped first.
+	debug             *debugLog
+	closedBeforeDebug bool
 }
 
 func (w *closeWatchingWriter) Write(ctx context.Context, r types.Record) error {
@@ -306,13 +333,20 @@ func (w *closeWatchingWriter) Write(ctx context.Context, r types.Record) error {
 	if err := w.recordingWriter.Write(ctx, r); err != nil {
 		return err
 	}
-	return w.writeErr
+	return w.failErr
 }
 
 func (w *closeWatchingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
+	if w.debug != nil {
+		select {
+		case <-w.debug.done:
+		default:
+			w.closedBeforeDebug = true
+		}
+	}
 	return nil
 }
 
@@ -321,12 +355,15 @@ func (w *closeWatchingWriter) Close() error {
 func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
 	t.Run("lines reach the output before it closes", func(t *testing.T) {
 		debug := newDebugLog()
-		w := &closeWatchingWriter{}
+		w := &closeWatchingWriter{debug: debug}
 		debug.Start(t.Context(), w, "")
 		logger := zerolog.New(debug)
 		logger.Debug().Msg("last line")
 		if err := closeOutputWriter(nil, w, debug); err != nil {
 			t.Fatalf("closeOutputWriter() error = %v", err)
+		}
+		if w.closedBeforeDebug {
+			t.Error("the writer closed before the debug log stopped")
 		}
 		if got := w.messages(); !slices.Equal(got, []string{"last line"}) {
 			t.Errorf("messages = %q, want the last line", got)
@@ -335,7 +372,7 @@ func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
 	t.Run("debug log write error is returned", func(t *testing.T) {
 		debug := newDebugLog()
 		writeErr := errors.New("disk full")
-		w := &closeWatchingWriter{writeErr: writeErr}
+		w := &closeWatchingWriter{failErr: writeErr}
 		debug.Start(t.Context(), w, "")
 		logger := zerolog.New(debug)
 		logger.Debug().Msg("first")
@@ -347,9 +384,56 @@ func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
 	})
 }
 
-func TestDebugLogRecordWithoutTimeUsesCollectionTime(t *testing.T) {
-	rec := debugLogRecord([]byte(`{"level":"debug","message":"no time"}`), "")
-	if rec.EventTimeDesc != debugLogNoTimeDesc || !rec.EventTime.Equal(rec.Collected) {
-		t.Errorf("event time = %v (%q), want the collection time and %q", rec.EventTime, rec.EventTimeDesc, debugLogNoTimeDesc)
+func TestDebugLogRecordEventTime(t *testing.T) {
+	logTime := time.Date(2026, 11, 19, 10, 0, 3, 123456789, time.UTC)
+	tests := []struct {
+		name     string
+		line     string
+		wantDesc string
+		wantLog  bool // event_time is logTime, not the collection time
+	}{
+		{name: "log time", line: `{"time":"` + logTime.Format(time.RFC3339Nano) + `"}`, wantDesc: debugLogEventTimeDesc, wantLog: true},
+		{name: "no time field", line: `{"message":"no time"}`, wantDesc: debugLogNoTimeDesc},
+		{name: "time that does not parse", line: `{"time":"bogus"}`, wantDesc: debugLogNoTimeDesc},
+		{name: "not JSON", line: `not json`, wantDesc: debugLogNoTimeDesc},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rec := debugLogRecord([]byte(test.line), "")
+			if rec.EventTimeDesc != test.wantDesc {
+				t.Errorf("EventTimeDesc = %q, want %q", rec.EventTimeDesc, test.wantDesc)
+			}
+			want := rec.Collected
+			if test.wantLog {
+				want = logTime
+			}
+			if !rec.EventTime.Equal(want) {
+				t.Errorf("EventTime = %v, want %v", rec.EventTime, want)
+			}
+			if rec.Module != collection.DebugLogModule || rec.Category != collection.ManifestCategory {
+				t.Errorf("module/category = %s/%s", rec.Module, rec.Category)
+			}
+		})
+	}
+}
+
+// Commands other than collect have no debug log. Their logger must work: a
+// typed nil *debugLog in the writer list made every log line panic.
+func TestRootLoggerWithoutDebugLogDoesNotPanic(t *testing.T) {
+	for _, name := range []string{"show", "list", "version"} {
+		t.Run(name, func(t *testing.T) {
+			isolateLogging(t)
+			cmd := &cobra.Command{Use: name}
+			cmd.SetContext(t.Context())
+			if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+				t.Fatalf("PersistentPreRunE() error = %v", err)
+			}
+			if activeDebugLog != nil {
+				t.Errorf("activeDebugLog is set for %s, want nil", name)
+			}
+			// Without -v the console drops Debug lines, so only the sink
+			// list gets this line.
+			log.Debug().Msg("debug line")
+		})
 	}
 }

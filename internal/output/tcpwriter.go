@@ -27,8 +27,8 @@ func newTCPWriter(addr string) (*tcpWriter, error) {
 }
 
 // ensureConn connects when there is no connection. The caller holds t.mu, so
-// other writers wait while it dials and backs off. Its log lines go to the
-// debug log queue, which does not write through this lock.
+// other writers wait while it dials and backs off. Its log lines only join
+// the debug log queue, so logging here does not wait for this lock.
 func (t *tcpWriter) ensureConn(ctx context.Context) error {
 	if t.conn != nil {
 		return nil
@@ -77,7 +77,7 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 		_ = t.closeUnlocked()
 	}
 	t.mu.Unlock()
-	// Log after the unlock, as Close does.
+	// Log after the unlock, so other writers do not wait for the log line.
 	if writeErr != nil {
 		log.Debug().Str("addr", t.addr).Err(writeErr).Msg("tcp write failed; closing connection")
 	}
@@ -109,7 +109,7 @@ func (t *tcpWriter) Close() error {
 	}
 	t.mu.Unlock()
 
-	// Log after the unlock.
+	// Log after the unlock, so other writers do not wait for the log line.
 	if remote != "" {
 		if err == nil {
 			log.Debug().Str("remote", remote).Msg("tcp connection closed")

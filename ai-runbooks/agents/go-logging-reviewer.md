@@ -41,8 +41,10 @@ Never use these in production code:
 The global logger is configured in `internal/cli/root.go`. Code that uses the global `log` package from zerolog inherits this configuration.
 
 **Current configuration:**
-- Console output with RFC3339 timestamps (via `zerolog.ConsoleWriter`)
-- Level controlled by `--verbose` flag (Info default, Debug when verbose)
+- The global level is always Debug. A console writer on stderr shows Info
+  and above, or Debug and above with `--verbose`.
+- For `collect`, a second writer sends every line as JSON to the output
+  (`internal/cli/debuglog.go`).
 
 ### Zerolog Fluent API
 
@@ -109,9 +111,10 @@ log.Info().Int("count", n).Dur("elapsed", duration).Msg("operation summary")
 **For other code** (CLI, utilities, one-off messages): Plain descriptive messages are acceptable. The goal is to avoid fake structured logging (`key=value`), not to ban all string formatting.
 
 ```go
-// OK for non-module code - descriptive message (no key=value pattern)
-log.Info().Msgf("start step took longer than expected (%v)", latency)
-log.Info().Msgf("Processing complete: found %d items", count)
+// OK for non-module code - Debug, descriptive message (no key=value pattern).
+// ACQ-9: non-module code does not use Info or Warn.
+log.Debug().Msgf("start step took longer than expected (%v)", latency)
+log.Debug().Msgf("Processing complete: found %d items", count)
 
 // Module code, when it logs - ACQ-9 fields only
 log.Debug().Int("count", count).Msg("module_name: processing complete")
@@ -190,8 +193,8 @@ Use appropriate log levels in non-module code (CLI, output, utilities):
 | Level | Usage |
 |-------|-------|
 | `log.Trace()` | Very verbose diagnostic info (rarely used) |
-| `log.Debug()` | Verbose diagnostic info, disabled by default |
-| `log.Info()` | Normal operational messages |
+| `log.Debug()` | Diagnostic info; always in the `collect` debug log, on the console only with `-v` |
+| `log.Info()` | Not used in Kangal (ACQ-9) |
 | `log.Error()` | Errors that need attention but don't stop execution |
 | `log.Fatal()` | Critical errors, calls `os.Exit(1)` after logging |
 | `log.Panic()` | Critical errors, calls `panic()` after logging |

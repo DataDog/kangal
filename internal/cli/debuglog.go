@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rs/zerolog"
+
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/types"
@@ -24,14 +26,18 @@ const (
 	debugLogNoTimeDesc    = "collection_time (log line has no parseable time field)"
 )
 
-// debugLog writes every zerolog JSON line to the output as a kangal_debug
-// record. The output keeps the log lines of every level, with or without -v.
+// debugLog writes each zerolog JSON line that it gets to the output as a
+// kangal_debug record, at every level, with or without -v. It stops after
+// Close or after the first write error.
 //
 // Write only adds the line to a queue. One goroutine (Start) writes the
 // queue to the output writer. The output writer logs while it writes, and
 // some writers hold a lock at that time, so a direct write could deadlock.
-// The queue has no size limit, so a full queue never drops a line. Lines
-// that arrive before Start wait in the queue.
+// The queue has no size limit, so a slow writer does not cause lost lines.
+// Lines that arrive before Start wait in the queue.
+//
+// Close ends because no output writer logs on a successful Write. A writer
+// that logged on each Write would keep the queue full.
 type debugLog struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -40,7 +46,7 @@ type debugLog struct {
 	stopped bool // nothing writes the queue any more
 	started bool
 	err     error // first write error; the log stops writing after it
-	dropped int   // lines not written after err
+	dropped int   // lines not written: the failed line and the lines after it
 	done    chan struct{}
 }
 
@@ -50,9 +56,9 @@ func newDebugLog() *debugLog {
 	return d
 }
 
-// Write adds one log line to the queue. The goroutine still writes the lines
-// that the writer logs during the last writes after Close. After the log
-// stops, Write ignores the line; stderr still shows it at the console level.
+// Write adds one log line to the queue. After Close, the goroutine still
+// writes the lines that the writer logs while it writes the last lines. After
+// the log stops, Write ignores the line; stderr shows it at the console level.
 func (d *debugLog) Write(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -63,8 +69,8 @@ func (d *debugLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Start writes the queued lines, and every later line, to w as records with
-// collectionID. A second call, or a call after Close, does nothing.
+// Start writes the queued lines, and the later lines until Close, to w as
+// records with collectionID. A second call, or a call after Close, does nothing.
 func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID string) {
 	d.mu.Lock()
 	if d.started || d.closed {
@@ -88,18 +94,20 @@ func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID stri
 			if stop {
 				return
 			}
+			if d.failed() {
+				d.mu.Lock()
+				d.dropped += len(lines)
+				d.mu.Unlock()
+				continue
+			}
 			for i, line := range lines {
-				if d.failed() {
-					d.mu.Lock()
-					d.dropped += len(lines) - i
-					d.mu.Unlock()
-					break
-				}
 				// Do not log here: the line would come back to this queue.
 				if err := w.Write(ctx, debugLogRecord(line, collectionID)); err != nil {
 					d.mu.Lock()
 					d.err = fmt.Errorf("write debug log: %w", err)
+					d.dropped += len(lines) - i
 					d.mu.Unlock()
+					break
 				}
 			}
 		}
@@ -112,10 +120,11 @@ func (d *debugLog) failed() bool {
 	return d.err != nil
 }
 
-// Close writes the lines that are still in the queue, then stops. It returns
-// the first write error, with the number of lines that it did not write.
-// After a write error, the log stops writing. A writer that fails can log on
-// each attempt, so the queue would never become empty.
+// Close waits while the goroutine writes the lines that are still in the
+// queue, then stops it. It returns the first write error, with the number of
+// lines that the log did not write. After a write error, the log stops
+// writing. Without this stop, a failing writer that logs on each attempt
+// could keep the queue from becoming empty.
 func (d *debugLog) Close() error {
 	d.mu.Lock()
 	d.closed = true
@@ -130,10 +139,10 @@ func (d *debugLog) Close() error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.err != nil && d.dropped > 0 {
-		return fmt.Errorf("%w (%d later debug log lines not written)", d.err, d.dropped)
+	if d.err != nil {
+		return fmt.Errorf("%w (debug log lines not written: %d)", d.err, d.dropped)
 	}
-	return d.err
+	return nil
 }
 
 // debugLogRecord makes a kangal_debug record from one zerolog JSON line. data
@@ -152,7 +161,7 @@ func debugLogRecord(line []byte, collectionID string) types.Record {
 	rec.CollectionID = collectionID
 	rec.EventTime = rec.Collected
 	rec.EventTimeDesc = debugLogNoTimeDesc
-	if s, ok := data["time"].(string); ok {
+	if s, ok := data[zerolog.TimestampFieldName].(string); ok {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			rec.EventTime = t.UTC()
 			rec.EventTimeDesc = debugLogEventTimeDesc
