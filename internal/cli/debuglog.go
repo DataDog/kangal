@@ -27,8 +27,8 @@ const (
 )
 
 // debugLog writes each zerolog JSON line that it gets to the output as a
-// kangal_debug record, at every level, with or without -v. It stops after
-// Close or after the first write error.
+// kangal_debug record, at every level, with or without -v. It stops writing
+// after Close or after the first write error.
 //
 // Write only adds the line to a queue. One goroutine (Start) writes the
 // queue to the output writer. The output writer logs while it writes, and
@@ -36,8 +36,9 @@ const (
 // The queue has no size limit, so a slow writer does not cause lost lines.
 // Lines that arrive before Start wait in the queue.
 //
-// Close ends because no output writer logs on a successful Write. A writer
-// that logged on each Write would keep the queue full.
+// Close ends because an output writer logs on a successful Write only when it
+// connects (TCP). A writer that logged on each Write could keep the queue from
+// becoming empty.
 type debugLog struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -90,14 +91,15 @@ func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID stri
 			d.queue = nil
 			stop := d.closed && len(lines) == 0
 			d.stopped = stop
+			failed := d.err != nil
+			if failed {
+				d.dropped += len(lines)
+			}
 			d.mu.Unlock()
 			if stop {
 				return
 			}
-			if d.failed() {
-				d.mu.Lock()
-				d.dropped += len(lines)
-				d.mu.Unlock()
+			if failed {
 				continue
 			}
 			for i, line := range lines {
@@ -114,17 +116,12 @@ func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID stri
 	}()
 }
 
-func (d *debugLog) failed() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.err != nil
-}
-
 // Close waits while the goroutine writes the lines that are still in the
-// queue, then stops it. It returns the first write error, with the number of
-// lines that the log did not write. After a write error, the log stops
-// writing. Without this stop, a failing writer that logs on each attempt
-// could keep the queue from becoming empty.
+// queue, then stops it. Without Start, Close drops the queue. It returns the
+// first write error, with the number of lines that the log got and did not
+// write. After a write error, the log stops writing. Without this stop, a
+// failing writer that logs on each attempt could keep the queue from
+// becoming empty.
 func (d *debugLog) Close() error {
 	d.mu.Lock()
 	d.closed = true

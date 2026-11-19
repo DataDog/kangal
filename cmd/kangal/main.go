@@ -17,8 +17,9 @@ import (
 )
 
 func init() {
-	// Log at Info during module registration, so registration Debug lines do
-	// not print. PersistentPreRunE always replaces this logger.
+	// Default logger for the paths where PersistentPreRunE does not run: the
+	// keychain helper, flag, argument and unknown-command errors, and --help.
+	// PersistentPreRunE replaces this logger when a command runs.
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	zerolog.TimeFieldFormat = time.RFC3339
 	log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.RFC3339}).Level(zerolog.InfoLevel)

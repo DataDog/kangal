@@ -83,8 +83,12 @@ func TestTCPWriterConcurrentWritesConnectOnce(t *testing.T) {
 			if err != nil {
 				return
 			}
-			accepted <- 1
+			select {
+			case accepted <- 1:
+			default: // more connections than expected; the test fails on the count
+			}
 			go func() {
+				defer conn.Close()
 				count := 0
 				scanner := bufio.NewScanner(conn)
 				for scanner.Scan() {

@@ -241,8 +241,8 @@ it closes, with up to three attempts. It deletes the local file only when the
 CRC-64/NVME checksum that S3 returns matches the file, unless `--keep-local`
 is set. If the upload fails, the file stays and Kangal exits with an error.
 The upload runs after the final manifest and after the debug log closes, so
-the output does not record its result. Stderr shows the result line with
-`-v`, and an upload error always.
+the output does not record its result. With `-v`, stderr shows the result
+line. Stderr always shows an upload error.
 Kangal removes `KANGAL_S3_PUT_URL` from its environment at startup, so the
 commands it runs do not inherit the URL.
 
@@ -251,7 +251,8 @@ put manifests and module records in one stream. The writer controls routing
 and child-writer closure.
 
 The debug log uses the same writer. In multi-file mode, its records have
-their own file, `collection_meta/kangal-debug.json.gz`. `collect` sends each
+their own file, `collection_meta/kangal-debug.json.gz` (`kangal-debug.json`
+with `--no-compression`). `collect` sends each
 log line, at every level, to a queue. One goroutine writes the queue to the
 writer as `kangal_debug` records, so the writer can log while it writes. The
 queue keeps lines from before the writer exists. Lines that Kangal logs

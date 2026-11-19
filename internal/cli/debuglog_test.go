@@ -134,8 +134,8 @@ func TestDebugLogStopsAfterWriteError(t *testing.T) {
 		t.Errorf("write attempts = %d, want 1", got)
 	}
 	// The failed line and the writer's retry line are not written.
-	if !strings.Contains(err.Error(), "debug log lines not written: 2") {
-		t.Errorf("Close() error = %v, want the count of lines not written", err)
+	if debug.dropped != 2 || !strings.Contains(err.Error(), "debug log lines not written: 2") {
+		t.Errorf("dropped = %d, Close() error = %v; want 2 lines not written", debug.dropped, err)
 	}
 }
 
@@ -201,10 +201,8 @@ func isolateLogging(t *testing.T) {
 func useDebugLog(t *testing.T, verbose bool, console io.Writer) {
 	t.Helper()
 	isolateLogging(t)
-	zerolog.SetGlobalLevel(zerolog.DebugLevel)
-	zerolog.TimeFieldFormat = time.RFC3339Nano
 	activeDebugLog = newDebugLog()
-	log.Logger = newLogger(console, verbose, activeDebugLog)
+	installLogger(console, verbose, activeDebugLog)
 }
 
 func registerDebugLogTestModule(t *testing.T, name string) {
@@ -309,7 +307,41 @@ func TestDebugLogStartTwiceWritesEachLineOnce(t *testing.T) {
 	if got := w.messages(); !slices.Equal(got, []string{"once"}) {
 		t.Errorf("messages = %q, want the line once", got)
 	}
-	debug.Start(t.Context(), w, "") // after Close: does nothing
+	// Start after Close does nothing, and later lines are not written.
+	closed := newDebugLog()
+	if err := closed.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	other := &recordingWriter{}
+	closed.Start(t.Context(), other, "")
+	logger = zerolog.New(closed)
+	logger.Debug().Msg("late")
+	if len(other.records) != 0 {
+		t.Errorf("records after Close then Start = %v, want none", other.records)
+	}
+}
+
+// The root setup sets the level and time format that the debug log needs,
+// and gives collect a debug log.
+func TestRootSetupSetsDebugLevelAndTimeFormat(t *testing.T) {
+	isolateLogging(t)
+	t.Setenv(s3PutURLEnv, "")
+	zerolog.SetGlobalLevel(zerolog.InfoLevel) // as main's init logger
+	zerolog.TimeFieldFormat = time.RFC3339
+	cmd := &cobra.Command{Use: collectCmd.Name()}
+	cmd.SetContext(t.Context())
+	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+		t.Fatalf("PersistentPreRunE() error = %v", err)
+	}
+	if got := zerolog.GlobalLevel(); got != zerolog.DebugLevel {
+		t.Errorf("global level = %v, want debug", got)
+	}
+	if zerolog.TimeFieldFormat != time.RFC3339Nano {
+		t.Errorf("TimeFieldFormat = %q, want RFC 3339 with nanoseconds", zerolog.TimeFieldFormat)
+	}
+	if activeDebugLog == nil {
+		t.Error("activeDebugLog is nil for collect")
+	}
 }
 
 // closeWatchingWriter fails a Write after Close, so a test can see a debug
@@ -387,12 +419,12 @@ func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
 func TestDebugLogRecordEventTime(t *testing.T) {
 	logTime := time.Date(2026, 11, 19, 10, 0, 3, 123456789, time.UTC)
 	tests := []struct {
-		name     string
-		line     string
-		wantDesc string
-		wantLog  bool // event_time is logTime, not the collection time
+		name        string
+		line        string
+		wantDesc    string
+		wantLogTime bool // event_time is logTime, not the collection time
 	}{
-		{name: "log time", line: `{"time":"` + logTime.Format(time.RFC3339Nano) + `"}`, wantDesc: debugLogEventTimeDesc, wantLog: true},
+		{name: "log time", line: `{"time":"` + logTime.Format(time.RFC3339Nano) + `"}`, wantDesc: debugLogEventTimeDesc, wantLogTime: true},
 		{name: "no time field", line: `{"message":"no time"}`, wantDesc: debugLogNoTimeDesc},
 		{name: "time that does not parse", line: `{"time":"bogus"}`, wantDesc: debugLogNoTimeDesc},
 		{name: "not JSON", line: `not json`, wantDesc: debugLogNoTimeDesc},
@@ -401,17 +433,17 @@ func TestDebugLogRecordEventTime(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			rec := debugLogRecord([]byte(test.line), "")
 			if rec.EventTimeDesc != test.wantDesc {
-				t.Errorf("EventTimeDesc = %q, want %q", rec.EventTimeDesc, test.wantDesc)
+				t.Errorf("debugLogRecord(%s) EventTimeDesc = %q, want %q", test.line, rec.EventTimeDesc, test.wantDesc)
 			}
 			want := rec.Collected
-			if test.wantLog {
+			if test.wantLogTime {
 				want = logTime
 			}
 			if !rec.EventTime.Equal(want) {
-				t.Errorf("EventTime = %v, want %v", rec.EventTime, want)
+				t.Errorf("debugLogRecord(%s) EventTime = %v, want %v", test.line, rec.EventTime, want)
 			}
 			if rec.Module != collection.DebugLogModule || rec.Category != collection.ManifestCategory {
-				t.Errorf("module/category = %s/%s", rec.Module, rec.Category)
+				t.Errorf("module/category = %s/%s, want %s/%s", rec.Module, rec.Category, collection.DebugLogModule, collection.ManifestCategory)
 			}
 		})
 	}
@@ -423,6 +455,7 @@ func TestRootLoggerWithoutDebugLogDoesNotPanic(t *testing.T) {
 	for _, name := range []string{"show", "list", "version"} {
 		t.Run(name, func(t *testing.T) {
 			isolateLogging(t)
+			t.Setenv(s3PutURLEnv, "")
 			cmd := &cobra.Command{Use: name}
 			cmd.SetContext(t.Context())
 			if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
@@ -431,8 +464,8 @@ func TestRootLoggerWithoutDebugLogDoesNotPanic(t *testing.T) {
 			if activeDebugLog != nil {
 				t.Errorf("activeDebugLog is set for %s, want nil", name)
 			}
-			// Without -v the console drops Debug lines, so only the sink
-			// list gets this line.
+			// Without -v the console drops this Debug line. The old
+			// typed-nil sink made it panic.
 			log.Debug().Msg("debug line")
 		})
 	}

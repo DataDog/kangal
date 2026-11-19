@@ -80,16 +80,10 @@ var rootCmd = &cobra.Command{
 		// (debugLog). -v also prints Debug lines on stderr.
 		verbose, _ := cmd.Flags().GetBool("verbose")
 		activeDebugLog = nil
-		// sink stays an untyped nil without a debug log: a nil *debugLog in
-		// an io.Writer is not nil, and every log line would then panic.
-		var sink io.Writer
 		if cmd.Name() == collectCmd.Name() {
 			activeDebugLog = newDebugLog()
-			sink = activeDebugLog
 		}
-		zerolog.SetGlobalLevel(zerolog.DebugLevel)
-		zerolog.TimeFieldFormat = time.RFC3339Nano
-		log.Logger = newLogger(os.Stderr, verbose, sink)
+		installLogger(os.Stderr, verbose, activeDebugLog)
 
 		if runtime.GOOS != "darwin" {
 			log.Debug().Str("goos", runtime.GOOS).Msg("Kangal targets macOS; functionality is limited on non-darwin")
@@ -175,10 +169,25 @@ func resolveTCPAddr(flag string) (string, error) {
 // command runs. It is nil for other commands.
 var activeDebugLog *debugLog
 
+// installLogger sets the global level to Debug and the time format to RFC
+// 3339 with nanoseconds, then installs the Kangal logger as log.Logger. debug
+// can be nil.
+func installLogger(console io.Writer, verbose bool, debug *debugLog) {
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	// sink stays an untyped nil without a debug log: a nil *debugLog in an
+	// io.Writer is not nil, and every log line would then panic.
+	var sink io.Writer
+	if debug != nil {
+		sink = debug
+	}
+	log.Logger = newLogger(console, verbose, sink)
+}
+
 // newLogger returns the Kangal logger. The console shows Debug lines with
 // verbose, and Info and above without it. When sink is not nil, it gets every
-// line as JSON. The caller sets the global level to Debug and the time format
-// to RFC 3339 with nanoseconds.
+// line as JSON. installLogger sets the global level and time format that the
+// logger needs.
 func newLogger(console io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
 	consoleLevel := zerolog.InfoLevel
 	if verbose {

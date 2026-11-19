@@ -270,7 +270,8 @@ log. Each line becomes one record with module `kangal_debug` and category
 `collection_meta`. The record `data` holds every field of the line.
 
 `event_time` is the time of the line, and `event_time_desc` is `log_time`.
-A line without a time that Kangal can read gets the collection time instead.
+A line without a time that Kangal can read gets the record's `collected`
+time instead.
 Its `event_time_desc` is `collection_time (log line has no parseable time field)`.
 A line that is not valid JSON keeps its text in `data.raw` and the parser
 error in `data.parse_error`.
@@ -284,8 +285,8 @@ error in `data.parse_error`.
 
 `-v` also prints each line on stderr as readable text. If Kangal cannot write
 a debug log record, it stops the debug log. At the end of the run, it reports
-the error and the number of lines that it did not write. Kangal then exits
-with status 1.
+the error and the number of lines that it got and did not write. The last
+record before the error can be incomplete. Kangal then exits with status 1.
 
 Kangal code must not log artifact content. Log lines can still
 contain the paths that Kangal opened, account names, command invocations and
