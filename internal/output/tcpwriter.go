@@ -6,7 +6,10 @@ package output
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -14,17 +17,28 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// ErrReceiverStalled marks a write that failed because the TCP receiver
+// stopped reading. The writer stays failed after it, so callers can stop
+// writing instead of failing once for each record.
+var ErrReceiverStalled = errors.New("tcp receiver stopped reading")
+
+// tcpWriteTimeout is the longest time that one write can wait for the
+// receiver to read. A receiver that still reads resets it with each write.
+const tcpWriteTimeout = 30 * time.Second
+
 type tcpWriter struct {
-	addr    string
-	backoff time.Duration // first wait between dial attempts; it doubles
-	conn    net.Conn
-	w       *bufio.Writer
-	mu      sync.Mutex // protects conn and w: several goroutines write records, manifests and debug log records
+	addr         string
+	backoff      time.Duration // first wait between dial attempts; it doubles
+	writeTimeout time.Duration // 0 means tcpWriteTimeout
+	conn         net.Conn
+	w            *bufio.Writer
+	stalled      error      // set after a write timeout; later writes return it at once
+	mu           sync.Mutex // protects conn, w and stalled: several goroutines write records, manifests and debug log records
 }
 
 // TODO: Add TLS support in options when needed.
 func newTCPWriter(addr string) (*tcpWriter, error) {
-	return &tcpWriter{addr: addr, backoff: 500 * time.Millisecond}, nil
+	return &tcpWriter{addr: addr, backoff: 500 * time.Millisecond, writeTimeout: tcpWriteTimeout}, nil
 }
 
 var _ Connector = (*tcpWriter)(nil)
@@ -68,14 +82,32 @@ func (t *tcpWriter) ensureConn(ctx context.Context) error {
 	return lastErr
 }
 
+func (t *tcpWriter) timeout() time.Duration {
+	if t.writeTimeout > 0 {
+		return t.writeTimeout
+	}
+	return tcpWriteTimeout
+}
+
+// Write sends r. A receiver that does not read for writeTimeout makes the
+// write fail. The writer then stays failed and does not reconnect: the
+// receiver still accepts connections, so each record would wait again.
 func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 	t.mu.Lock()
+	if t.stalled != nil {
+		err := t.stalled
+		t.mu.Unlock()
+		return err
+	}
 	if err := t.ensureConn(ctx); err != nil {
 		t.mu.Unlock()
 		log.Debug().Str("addr", t.addr).Err(err).Msg("tcp ensureConn failed")
 		return err
 	}
 	writeErr := writeRecordLines(ctx, r, func(line []byte) error {
+		if err := t.conn.SetWriteDeadline(time.Now().Add(t.timeout())); err != nil {
+			return err
+		}
 		if _, err := t.w.Write(line); err != nil {
 			return err
 		}
@@ -84,6 +116,10 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 		}
 		return t.w.Flush()
 	})
+	if errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		writeErr = fmt.Errorf("%w: %s did not read for %s: %w", ErrReceiverStalled, t.addr, t.timeout(), writeErr)
+		t.stalled = writeErr
+	}
 	if writeErr != nil {
 		_ = t.closeUnlocked()
 	}
@@ -96,8 +132,10 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 }
 
 // closeUnlocked closes the connection without acquiring the mutex (caller must hold it).
+// The flush keeps the write deadline, so a stalled receiver cannot block it.
 func (t *tcpWriter) closeUnlocked() error {
 	if t.conn != nil {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(t.timeout()))
 		_ = t.w.Flush()
 		err := t.conn.Close()
 		t.conn = nil
@@ -112,6 +150,7 @@ func (t *tcpWriter) Close() error {
 	var remote string
 	var err error
 	if t.conn != nil {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(t.timeout()))
 		_ = t.w.Flush()
 		remote = t.conn.RemoteAddr().String()
 		err = t.conn.Close()

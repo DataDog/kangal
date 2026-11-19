@@ -417,11 +417,24 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 // is joined into writeErr so none are silently dropped.
 func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
 	moduleRecordCounts = make(map[string]int)
+	// After a TCP receiver stops reading, every later write fails at once.
+	// The drain then stops writing and reports one error with a count.
+	var stalled error
+	notWritten := 0
 	profileRegion(ctx, "writer", "", func(profileCtx context.Context) {
 		for r := range recordsCh {
+			if stalled != nil {
+				notWritten++
+				continue
+			}
 			r.CollectionID = collectionID
 			if err := w.Write(profileCtx, r); err != nil {
 				log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				if errors.Is(err, output.ErrReceiverStalled) {
+					stalled = err
+					notWritten++
+					continue
+				}
 				writeErr = errors.Join(writeErr, err)
 				continue
 			}
@@ -429,6 +442,9 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 			totalRecords++
 		}
 	})
+	if stalled != nil {
+		writeErr = errors.Join(writeErr, fmt.Errorf("%d records not written: %w", notWritten, stalled))
+	}
 	return totalRecords, moduleRecordCounts, writeErr
 }
 

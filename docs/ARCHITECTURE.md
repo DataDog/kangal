@@ -213,7 +213,8 @@ See the [collection command](https://github.com/DataDog/kangal/blob/main/interna
 ## Output Strategies
 
 File output is streaming gzip by default; `--no-compression` selects plain JSONL.
-TCP uses plain JSONL. `--out` selects one file for all records. Without
+TCP uses plain JSONL. Each TCP write must finish within 30 seconds. After a
+write times out, the writer stays failed and the drain stops writing. `--out` selects one file for all records. Without
 `--out` or `--tcp`, Kangal makes a timestamped directory with category
 subdirectories and files for each module. The directory name is
 `YYYYMMDD-HHMMSS-<host>-kangal`: the UTC start time and a file-safe form of

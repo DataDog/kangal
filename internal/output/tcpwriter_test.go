@@ -7,8 +7,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,5 +159,69 @@ func TestTCPWriterConnectFailsWithoutReceiver(t *testing.T) {
 	writer.backoff = time.Millisecond
 	if err := writer.Connect(t.Context()); err == nil {
 		t.Fatal("Connect() error = nil, want a connection error")
+	}
+}
+
+// A receiver that accepts but stops reading makes a write fail after the
+// write timeout. Later writes fail at once with the same error and do not
+// reconnect, so the run ends instead of hanging.
+func TestTCPWriterFailsWhenReceiverStopsReading(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var accepted atomic.Int32
+	var heldMu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			heldMu.Lock()
+			held = append(held, conn) // keep it open and never read
+			heldMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		heldMu.Lock()
+		defer heldMu.Unlock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	})
+
+	writer, err := newTCPWriter(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.writeTimeout = 100 * time.Millisecond
+	record := types.Record{Module: "test", Data: map[string]any{"blob": strings.Repeat("x", 64<<10)}}
+
+	var writeErr error
+	for range 1000 { // the socket buffers fill after a few MiB at most
+		if writeErr = writer.Write(t.Context(), record); writeErr != nil {
+			break
+		}
+	}
+	if !errors.Is(writeErr, os.ErrDeadlineExceeded) || !strings.Contains(writeErr.Error(), "did not read") {
+		t.Fatalf("Write() error = %v, want a stalled-receiver timeout", writeErr)
+	}
+
+	start := time.Now()
+	if err := writer.Write(t.Context(), record); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Write() after the timeout = %v, want the same error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("Write() after the timeout took %v, want an immediate error", elapsed)
+	}
+	if err := writer.Close(); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Close() error = %v", err)
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Errorf("connections = %d, want 1 (no reconnect after the timeout)", got)
 	}
 }

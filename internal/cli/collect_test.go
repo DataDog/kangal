@@ -935,6 +935,48 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	}
 }
 
+// After the receiver stops reading, the drain stops writing and reports one
+// error with the number of records it did not write, not one per record.
+func TestDrainRecordsStopsAfterReceiverStalls(t *testing.T) {
+	recordsCh := make(chan types.Record, 5)
+	for i := range 5 {
+		recordsCh <- types.Record{Module: "m", Data: map[string]any{"k": i}}
+	}
+	close(recordsCh)
+	w := &stallingWriter{stallAfter: 1}
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "")
+
+	if total != 1 {
+		t.Errorf("totalRecords = %d, want 1", total)
+	}
+	if w.attempts != 2 {
+		t.Errorf("write attempts = %d, want 2 (no write after the stall)", w.attempts)
+	}
+	if !errors.Is(writeErr, output.ErrReceiverStalled) || !strings.Contains(writeErr.Error(), "4 records not written") {
+		t.Errorf("writeErr = %v, want one stall error for 4 records", writeErr)
+	}
+	if got := len(collection.FlattenErrors(writeErr)); got != 1 {
+		t.Errorf("flattened writeErr count = %d, want 1", got)
+	}
+}
+
+// stallingWriter accepts stallAfter records, then fails like a TCP receiver
+// that stopped reading.
+type stallingWriter struct {
+	stallAfter int
+	attempts   int
+}
+
+func (w *stallingWriter) Write(context.Context, types.Record) error {
+	w.attempts++
+	if w.attempts > w.stallAfter {
+		return fmt.Errorf("%w: test receiver", output.ErrReceiverStalled)
+	}
+	return nil
+}
+
+func (w *stallingWriter) Close() error { return nil }
+
 type fakeWriter struct {
 	failOnMod string
 	written   []types.Record

@@ -234,6 +234,9 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
+With `--tcp`, Kangal connects before the run and stops if no receiver
+listens. If the receiver stops reading for 30 seconds, Kangal stops sending.
+It reports how many records it did not write, and exits with status 1.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
