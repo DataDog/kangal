@@ -4,6 +4,9 @@
 package upload
 
 import (
+	"context"
+	"crypto/sha1" //nolint:gosec // Kangal's file hash convention.
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,12 +76,21 @@ func TestS3PutUploadsFileAndVerifiesChecksum(t *testing.T) {
 			}))
 			defer server.Close()
 
-			verified, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content))
+			result, err := newTestPut(t, server).Upload(t.Context(), openTestFile(t, content))
 			if err != nil {
 				t.Fatalf("Upload() error = %v", err)
 			}
-			if verified != test.wantVerified {
-				t.Errorf("verified = %v, want %v", verified, test.wantVerified)
+			if wantSHA1 := fmt.Sprintf("%x", sha1.Sum([]byte(content))); result.SHA1 != wantSHA1 { //nolint:gosec // Kangal file hash convention.
+				t.Errorf("SHA1 = %q, want %q", result.SHA1, wantSHA1)
+			}
+			if result.RemoteChecksum != test.crc {
+				t.Errorf("Upload() RemoteChecksum = %q, want %q", result.RemoteChecksum, test.crc)
+			}
+			if result.LocalChecksum != s3CRC {
+				t.Errorf("Upload() LocalChecksum = %q, want %q", result.LocalChecksum, s3CRC)
+			}
+			if result.Verified != test.wantVerified {
+				t.Errorf("Verified = %v, want %v", result.Verified, test.wantVerified)
 			}
 			if gotBody != content || gotSignature != testSignature {
 				t.Errorf("request body %q signature %q", gotBody, gotSignature)
@@ -99,6 +111,7 @@ func TestS3PutRetries(t *testing.T) {
 		{name: "403 is not retried", statuses: []int{403}, wantRequests: 1, wantErr: "403 Forbidden: AccessDenied: Request has expired"},
 		{name: "other 2xx is not success", statuses: []int{204}, wantRequests: 1, wantErr: "204"},
 		{name: "gives up after three attempts", statuses: []int{503, 503, 503}, wantRequests: 3, wantErr: "attempt 3"},
+		{name: "keeps the error of each attempt", statuses: []int{500, 503, 503}, wantRequests: 3, wantErr: "attempt 1: S3 returned 500"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -142,6 +155,9 @@ func TestS3PutRetries(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("Upload() error = %v, want %q", err, test.wantErr)
+			}
+			if strings.Contains(err.Error(), "\n") {
+				t.Errorf("Upload() error has a newline; want one line: %q", err)
 			}
 			for _, secret := range []string{testSignature, "AKIDSECRET"} {
 				if strings.Contains(err.Error(), secret) {
@@ -213,6 +229,43 @@ func TestS3PutRejectsFileOverLimit(t *testing.T) {
 	if requests.Load() != 0 {
 		t.Errorf("sent %d requests for a file over the limit", requests.Load())
 	}
+}
+
+// A cancellation between attempts keeps the earlier attempt errors and the
+// cancellation, on one line.
+func TestS3PutCancelBetweenAttempts(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	p := newTestPut(t, server)
+	p.backoff = time.Hour // the cancellation must end the wait
+	p.client.Transport = cancelAfterResponse{next: p.client.Transport, cancel: cancel}
+
+	_, err := p.Upload(ctx, openTestFile(t, "data"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Upload() error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "attempt 1: S3 returned 503") {
+		t.Errorf("Upload() error = %v, want the attempt 1 error", err)
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("Upload() error has a newline; want one line: %q", err)
+	}
+}
+
+// cancelAfterResponse cancels the upload context after the first response
+// arrives, so the cancellation happens between attempts.
+type cancelAfterResponse struct {
+	next   http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterResponse) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := c.next.RoundTrip(r)
+	c.cancel()
+	return resp, err
 }
 
 func TestS3PutAttemptTimeout(t *testing.T) {

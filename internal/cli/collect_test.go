@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/orchestration"
+	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 
@@ -142,6 +143,93 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 		t.Fatalf("close failure was not logged after cancellation: %s", logs.String())
 	}
 }
+
+// TestCloseOutputWriterLogsOutcomes checks that a run prints no result line,
+// and that -v (Debug) still shows each outcome, also when Close fails and
+// Kangal keeps the output.
+func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
+	originalLogger, originalLevel := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	var logs bytes.Buffer
+	w := outcomeWriter{
+		closeErr: errTestCloseFailed,
+		outcomes: []output.Outcome{
+			{Path: "run.tar.001"},
+			{Path: "run.tar.002"},
+		},
+	}
+	err := closeOutputWriter(nil, w, zerolog.New(&logs))
+	if !errors.Is(err, errTestCloseFailed) {
+		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
+	}
+	for _, want := range []string{
+		`{"level":"debug","message":"output: run.tar.001"}`,
+		`{"level":"debug","message":"output: run.tar.002"}`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+func TestFormatOutcome(t *testing.T) {
+	tests := []struct {
+		name    string
+		outcome output.Outcome
+		want    string
+	}{
+		{
+			name:    "local output",
+			outcome: output.Outcome{Path: "run.tar"},
+			want:    "output: run.tar",
+		},
+		{
+			name:    "verified upload, local file deleted",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, Deleted: true},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file deleted)",
+		},
+		{
+			name:    "verified upload, local file kept",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file kept)",
+		},
+		{
+			name:    "verified upload, local file not deleted",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, DeleteError: "run.tar is not the file that Kangal created"},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file not deleted: run.tar is not the file that Kangal created)",
+		},
+		{
+			name:    "unverified upload, no remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned no CRC-64/NVME checksum)",
+		},
+		{
+			name:    "unverified upload, different remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local==", RemoteChecksum: "remote=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned CRC-64/NVME \"remote==\", Kangal computed local==)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := formatOutcome(test.outcome); got != test.want {
+				t.Errorf("formatOutcome(%+v) = %q, want %q", test.outcome, got, test.want)
+			}
+		})
+	}
+}
+
+type outcomeWriter struct {
+	closeErr error
+	outcomes []output.Outcome
+}
+
+func (outcomeWriter) Write(context.Context, types.Record) error { return nil }
+func (w outcomeWriter) Close() error                            { return w.closeErr }
+func (w outcomeWriter) Outcomes() []output.Outcome              { return w.outcomes }
 
 type closeErrorWriter struct{}
 

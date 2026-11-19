@@ -39,10 +39,44 @@ type EarlyConnector interface {
 
 // Uploader sends one finished output file to remote storage. Upload reads f
 // from offset 0 and does not close it. It returns a nil error only after the
-// remote side accepted the whole file. verified reports whether the remote
-// side also proved that it stored the same bytes.
+// remote side accepted the whole file.
 type Uploader interface {
-	Upload(ctx context.Context, f *os.File) (verified bool, err error)
+	Upload(ctx context.Context, f *os.File) (UploadResult, error)
+}
+
+// UploadResult describes one upload that the remote side accepted.
+type UploadResult struct {
+	// SHA1 is the hex SHA-1 of the uploaded bytes.
+	SHA1 string
+	// LocalChecksum is the checksum that Kangal computed for the uploaded
+	// bytes. RemoteChecksum is the checksum that the remote side returned,
+	// empty when it returned none. For S3, both are base64 CRC-64/NVME.
+	LocalChecksum  string
+	RemoteChecksum string
+	// Verified reports whether the remote side also proved that it stored
+	// the same bytes.
+	Verified bool
+}
+
+// Outcome names one output file or directory that a writer finished, so the
+// CLI can tell the user where the output is.
+type Outcome struct {
+	// Path is the output file or directory.
+	Path string
+	// The writer sets Upload when the remote side accepted an upload of Path.
+	Upload *UploadResult
+	// Deleted reports that the writer deleted Path after a verified upload.
+	Deleted bool
+	// DeleteError is the reason why the writer did not delete Path after a
+	// verified upload, for example because another file replaced it.
+	DeleteError string
+}
+
+// Writers that report output files, directories or uploads to the user can
+// implement OutcomeReporter. Call Outcomes after Close
+// returns, not at the same time.
+type OutcomeReporter interface {
+	Outcomes() []Outcome
 }
 
 // Config selects an output destination and controls file compression and the

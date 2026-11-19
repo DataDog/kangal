@@ -560,6 +560,14 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
   Error. Context loggers (`log.Ctx(ctx)`, `zerolog.Ctx(ctx)`) and sub-loggers
   (`log.With()…Logger()`) are not the global `log`; module code does not use
   them.
+- All code outside `internal/modules/` (for example the CLI, orchestration,
+  registry, output and upload) logs at Debug.
+  It logs at Error only for a failure that also reaches the command result:
+  the returned error, the exit code or the manifest. It does not use Info or
+  Warn. Two Warn lines in `internal/cli/collect.go` (an unknown module, and
+  `KANGAL_S3_PUT_URL` without `--s3-upload`) stay until pre-run checks
+  replace them. A run that succeeds prints nothing. The CLI logs run
+  results, such as the output path and the upload result, at Debug.
 - Logs are optional diagnostics. The durable record (OUT-4, OUT-7) is the
   contract; a missing log line is never a defect on its own.
 - Prefix every message with `"<module_name>: "`. A helper shared by several

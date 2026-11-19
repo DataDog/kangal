@@ -12,8 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/rs/zerolog/log"
 )
 
 // s3HostPattern matches Amazon S3 endpoint host names: path style
@@ -48,9 +46,9 @@ const maxPresignSeconds = 7 * 24 * 60 * 60
 
 // checkPresignedQuery checks that u is a presigned URL that has not expired
 // at now. SigV4 URLs give their expiry as X-Amz-Date plus X-Amz-Expires.
-// SigV2 URLs give it as Expires (Unix seconds). SigV2 is accepted with a
-// warning: AWS deprecated it, and buckets created after June 2020 reject it,
-// but some tools (boto3 with the global endpoint) still make it by default.
+// SigV2 URLs give it as Expires (Unix seconds). Kangal accepts SigV2. AWS
+// deprecated it, and buckets created after June 2020 reject it. Some tools
+// (boto3 with the global endpoint) still make it by default.
 func checkPresignedQuery(u *url.URL, now time.Time) error {
 	q := u.Query()
 	var expires time.Time
@@ -81,7 +79,6 @@ func checkPresignedQuery(u *url.URL, now time.Time) error {
 			return fmt.Errorf("%s: Expires is missing or not valid", Redact(u))
 		}
 		expires = time.Unix(seconds, 0)
-		log.Warn().Str("upload_destination", Redact(u)).Msg("SigV2 presigned URL: S3 buckets created after June 2020 reject SigV2; if the upload fails, make a SigV4 URL")
 	default:
 		return fmt.Errorf("%s: not a presigned URL (no X-Amz-Signature or Signature query parameter)", Redact(u))
 	}

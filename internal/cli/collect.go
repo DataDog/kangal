@@ -143,7 +143,7 @@ var collectCmd = &cobra.Command{
 
 			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
 				if err := flusher.Flush(); err != nil {
-					log.Warn().Err(err).Msg("failed to flush buffered logs")
+					log.Debug().Err(err).Msg("failed to flush buffered logs")
 				}
 			}
 		}
@@ -317,13 +317,41 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// closeOutputWriter closes w. It logs where the output is and what the
+// upload did at Debug, so a run without -v prints nothing on success.
 func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
 	log.Logger = fallbackLogger
 	closeErr := w.Close()
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
 		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
 	}
+	if reporter, ok := w.(output.OutcomeReporter); ok {
+		for _, outcome := range reporter.Outcomes() {
+			log.Debug().Msg(formatOutcome(outcome))
+		}
+	}
 	return errors.Join(commandErr, closeErr)
+}
+
+// formatOutcome gives the result line for one output file or directory.
+func formatOutcome(o output.Outcome) string {
+	switch {
+	case o.Upload == nil:
+		return "output: " + o.Path
+	case !o.Upload.Verified:
+		reason := "S3 returned no CRC-64/NVME checksum"
+		if o.Upload.RemoteChecksum != "" {
+			// %q: the value is an S3 response header, so it can hold any bytes.
+			reason = fmt.Sprintf("S3 returned CRC-64/NVME %q, Kangal computed %s", o.Upload.RemoteChecksum, o.Upload.LocalChecksum)
+		}
+		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s; %s)", o.Path, o.Upload.SHA1, reason)
+	case o.Deleted:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file deleted)", o.Path, o.Upload.SHA1)
+	case o.DeleteError != "":
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file not deleted: %s)", o.Path, o.Upload.SHA1, o.DeleteError)
+	default:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file kept)", o.Path, o.Upload.SHA1)
+	}
 }
 
 func validateModuleConcurrency(concurrency int) error {

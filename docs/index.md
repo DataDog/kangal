@@ -238,6 +238,29 @@ To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
 
+A run that succeeds prints nothing. With `-v`, Kangal logs one Debug line
+for each output file or directory when the run ends. For an uploaded file,
+this line gives the SHA-1 and the upload result. With `--tcp`, or with
+`--out` and no `--s3-upload`, Kangal logs no such line.
+
+| Result | Debug line |
+|---|---|
+| Archive | `output: <timestamp>-<host>-kangal.tar` |
+| Split archive | One line for each part: `output: <timestamp>-<host>-kangal.tar.001`, `output: <timestamp>-<host>-kangal.tar.002`, and so on |
+| Directory (`--no-archive`, or Kangal kept it after an error) | `output: <timestamp>-<host>-kangal` |
+| Failed or skipped upload (Kangal also prints the error) | `output: <file>` |
+| S3 confirmed the bytes | `uploaded: <file> (sha1 <sha1>, verified; local file deleted)` |
+| S3 confirmed the bytes, with `--keep-local` | `uploaded: <file> (sha1 <sha1>, verified; local file kept)` |
+| S3 confirmed the bytes, but Kangal could not delete the file (Kangal also prints the error) | `uploaded: <file> (sha1 <sha1>, verified; local file not deleted: <reason>)` |
+| S3 accepted the file but sent no checksum | `upload not verified; local file kept: <file> (sha1 <sha1>; S3 returned no CRC-64/NVME checksum)` |
+| S3 accepted the file but sent a different checksum | `upload not verified; local file kept: <file> (sha1 <sha1>; S3 returned CRC-64/NVME "<remote>", Kangal computed <local>)` |
+
+An upload that S3 accepted but did not confirm does not change the exit code.
+A failed upload or a failed delete makes Kangal exit with status 1.
+Without `-v`, Kangal prints log lines only for errors, and for two warnings
+before the collection: an unknown module name, and `KANGAL_S3_PUT_URL`
+without `--s3-upload`.
+
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.
 

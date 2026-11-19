@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -207,6 +208,59 @@ func TestMultiWriterCloseArchivesDirectory(t *testing.T) {
 	if !slices.Contains(names, want) {
 		t.Errorf("archive members = %v, want %s", names, want)
 	}
+	if got, want := writer.Outcomes(), []Outcome{{Path: writer.baseDir + ".tar"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Outcomes() = %v, want %v", got, want)
+	}
+}
+
+// Without an archive, the outcome names the directory, so the user can find
+// the output.
+func TestMultiWriterOutcomesNameKeptDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writer, err := newMultiWriter("test-host", time.Time{}, true, false, 0)
+	if err != nil {
+		t.Fatalf("newMultiWriter() error = %v", err)
+	}
+	if err := writer.Write(t.Context(), types.Record{Module: "test_module", Category: "test"}); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got, want := writer.Outcomes(), []Outcome{{Path: writer.baseDir}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Outcomes() = %v, want %v", got, want)
+	}
+}
+
+// A split archive gives one outcome for each part, in order.
+func TestMultiWriterOutcomesNameEachArchivePart(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writer, err := newMultiWriter("test-host", time.Time{}, false, true, 1024)
+	if err != nil {
+		t.Fatalf("newMultiWriter() error = %v", err)
+	}
+	record := types.Record{Module: "test_module", Category: "test", Data: map[string]any{"blob": strings.Repeat("x", 8192)}}
+	if err := writer.Write(t.Context(), record); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	parts, err := filepath.Glob(writer.baseDir + ".tar.*")
+	if err != nil || len(parts) < 2 {
+		t.Fatalf("archive parts = %v (error %v), want at least 2", parts, err)
+	}
+	slices.Sort(parts)
+	var got []string
+	for _, outcome := range writer.Outcomes() {
+		if outcome.Upload != nil || outcome.Deleted {
+			t.Errorf("outcome %+v has upload fields without an upload", outcome)
+		}
+		got = append(got, outcome.Path)
+	}
+	if !slices.Equal(got, parts) {
+		t.Errorf("outcome paths = %v, want %v", got, parts)
+	}
 }
 
 func TestMultiWriterCloseKeepsDirectoryWhenModuleCloseFails(t *testing.T) {
@@ -229,6 +283,9 @@ func TestMultiWriterCloseKeepsDirectoryWhenModuleCloseFails(t *testing.T) {
 	}
 	if _, err := os.Stat(baseDir + ".tar"); !os.IsNotExist(err) {
 		t.Errorf("archive created after a failed module close; stat error = %v", err)
+	}
+	if got, want := writer.Outcomes(), []Outcome{{Path: baseDir}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Outcomes() = %v, want %v", got, want)
 	}
 }
 
