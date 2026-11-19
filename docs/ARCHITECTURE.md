@@ -204,7 +204,10 @@ partial.
 
 Record counts include module records whose `Write` returned `nil`. They do not
 include manifests or `kangal_debug` records. Buffered data or a later flush failure can prevent delivery
-of counted records. An unresolved module name never started; it is not a failed module. Only a group member that is not registered can be unresolved: Kangal stops before collection for an unknown name in `-m`.
+of counted records. An unresolved module name never started; it is not a failed module.
+Kangal stops before collection when a name in `-m` is not a module or a
+group. Thus, only a group member that is not a registered module can be
+unresolved.
 
 A started record without its final record does not prove completion.
 Individual evidence records can be useful, but they do not prove full delivery.

@@ -263,13 +263,17 @@ An upload that S3 accepted but did not confirm does not change the exit code.
 A failed upload or a failed delete makes Kangal exit with status 1.
 Without `-v`, Kangal prints log lines only for errors.
 
-Before it collects, Kangal stops with an error for these problems, and
-writes no output:
+### Checks before collection
 
-- a name in `-m` that is not a module or a group. The error names each
-  unknown name. Run `kangal list` to see the names.
-- `KANGAL_S3_PUT_URL` set without `--s3-upload`. Add `--s3-upload`, or unset
-  the variable.
+Before it collects, Kangal stops for these problems. It prints the error,
+exits with status 1, and writes no output.
+
+- A name in `-m` is not a module or a group. The error gives each unknown
+  name. To see the module and group names, run `kangal list`.
+- An item in `-m` is empty, for example in `-m triage,`. Remove the extra
+  comma.
+- `KANGAL_S3_PUT_URL` is set, but `--s3-upload` is not given. Add
+  `--s3-upload`, or unset the variable.
 
 ### Debug log
 

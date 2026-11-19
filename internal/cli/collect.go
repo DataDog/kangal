@@ -66,7 +66,8 @@ var collectCmd = &cobra.Command{
 		// Add collection_id to logger for all subsequent logs
 		log.Logger = log.Logger.With().Str("collection_id", collectionID).Logger()
 
-		// Resolve modules — do NOT early-return; defer errors so manifests can be emitted.
+		// Resolve modules. After the pre-run checks above, do not return early:
+		// the "no modules" and "no valid modules" cases still emit manifests.
 		var preflightErr error
 		var unknownModules []string
 		var mods []registry.Module
@@ -85,8 +86,8 @@ var collectCmd = &cobra.Command{
 				m, ok := registry.Get(name)
 				if !ok {
 					// validateModuleNames rejects unknown names that the user
-					// typed. A name here comes from a group definition.
-					log.Debug().Str("module", name).Msg("group member is not a registered module; skipping")
+					// typed. A name here comes from a group definition, and
+					// ResolveModules already logged it.
 					unknownModules = append(unknownModules, name)
 					continue
 				}
@@ -362,23 +363,30 @@ func formatOutcome(o output.Outcome) string {
 	}
 }
 
-// validateModuleNames rejects each name in -m that is neither a module nor a
-// group, before any module runs or any output exists.
+// validateModuleNames returns an error when a name in -m is empty, or is
+// neither a module nor a group. The error names each unknown name once.
 func validateModuleNames(names []string) error {
 	var unknown []string
+	seen := make(map[string]bool)
 	for _, name := range names {
+		if name == "" {
+			return errors.New("empty name in -m; remove the extra comma")
+		}
 		if _, ok := registry.Get(name); ok {
 			continue
 		}
 		if _, ok := registry.GetGroup(name); ok {
 			continue
 		}
-		unknown = append(unknown, strconv.Quote(name))
+		if !seen[name] {
+			seen[name] = true
+			unknown = append(unknown, strconv.Quote(name))
+		}
 	}
 	if len(unknown) == 0 {
 		return nil
 	}
-	return fmt.Errorf("unknown module or group: %s; run kangal list to see the names", strings.Join(unknown, ", "))
+	return fmt.Errorf("unknown module or group: %s; run kangal list to see the module and group names", strings.Join(unknown, ", "))
 }
 
 func validateModuleConcurrency(concurrency int) error {
@@ -412,7 +420,7 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 			return nil, errors.New("--keep-local needs --s3-upload")
 		}
 		if opts.S3PutURL != "" {
-			return nil, errors.New("KANGAL_S3_PUT_URL is set, but --s3-upload is not; add --s3-upload to upload, or unset KANGAL_S3_PUT_URL")
+			return nil, errors.New("KANGAL_S3_PUT_URL is set, but --s3-upload is not given; add --s3-upload to upload, or unset KANGAL_S3_PUT_URL")
 		}
 		return nil, nil
 	}

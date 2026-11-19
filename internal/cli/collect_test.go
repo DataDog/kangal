@@ -533,13 +533,81 @@ func TestCollectRejectsUnknownModuleBeforeCollection(t *testing.T) {
 		Modules: []string{validModule, "definitely_not_a_module", "also_not_one"},
 	}))
 	err := cmd.RunE(&cmd, nil)
-	if err == nil || !strings.Contains(err.Error(), `"definitely_not_a_module", "also_not_one"`) || !strings.Contains(err.Error(), "kangal list") {
-		t.Fatalf("collect RunE error = %v, want both unknown names and the kangal list hint", err)
+	if err == nil {
+		t.Fatal("collect RunE error = nil, want an unknown-module error")
+	}
+	for _, want := range []string{`"definitely_not_a_module"`, `"also_not_one"`, "kangal list"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("collect RunE error = %v, want %s", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), validModule) {
+		t.Errorf("collect RunE error = %v, names the valid module", err)
 	}
 	if ran {
 		t.Error("the valid module ran; want no collection")
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+	assertEmptyDir(t, dir)
+}
+
+// KANGAL_S3_PUT_URL without --s3-upload stops collect before any output.
+func TestCollectRejectsUnusedS3URLBeforeCollection(t *testing.T) {
+	const validModule = "test_unused_url_valid"
+	registry.Register(collectTestModule{
+		name:   validModule,
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error { return nil },
+	})
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cmd := *collectCmd
+	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
+		Modules:  []string{validModule},
+		S3PutURL: "https://bucket.s3.us-east-1.amazonaws.com/a.tar?X-Amz-Signature=s",
+	}))
+	if err := cmd.RunE(&cmd, nil); err == nil || !strings.Contains(err.Error(), "--s3-upload is not given") {
+		t.Fatalf("collect RunE error = %v, want the unused URL error", err)
+	}
+	assertEmptyDir(t, dir)
+}
+
+func TestValidateModuleNames(t *testing.T) {
+	const module = "test_validate_names_module"
+	registry.Register(collectTestModule{name: module})
+	tests := []struct {
+		name    string
+		names   []string
+		wantErr string // empty: no error
+	}{
+		{name: "module", names: []string{module}},
+		{name: "group", names: []string{"triage"}},
+		{name: "no names", names: nil},
+		{name: "unknown with a group", names: []string{"triage", "nope"}, wantErr: `unknown module or group: "nope";`},
+		{name: "duplicate unknown", names: []string{"nope", "nope", "other"}, wantErr: `unknown module or group: "nope", "other";`},
+		{name: "empty item", names: []string{module, ""}, wantErr: "empty name in -m; remove the extra comma"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateModuleNames(test.names)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateModuleNames(%q) error = %v, want nil", test.names, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validateModuleNames(%q) error = %v, want %q", test.names, err, test.wantErr)
+			}
+		})
+	}
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	if len(entries) != 0 {
 		t.Errorf("output entries = %v, want none", entries)
 	}
 }

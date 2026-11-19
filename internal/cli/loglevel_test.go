@@ -12,10 +12,22 @@ import (
 	"testing"
 )
 
-// ACQ-9: Kangal logs at Debug, and at Error only for a failure that reaches
-// the command result. No code outside tests uses Info or Warn.
+// noInfoOrWarnPattern finds zerolog calls at Info, Warn, Trace, Fatal or
+// Panic level, a WithLevel call, and a Log call (no level). It covers
+// log.<level>(), log.Logger.<level>(), log.Ctx(...).<level>() and
+// zerolog.Ctx(...).<level>(), as CHK-3 in kangal-checks.sh does. It does not
+// find calls on a logger that a variable holds.
+var noInfoOrWarnPattern = regexp.MustCompile(`\b(?:log\.(?:Ctx\((?:[^()]|\([^()]*\))*\)\.|Logger\.)?|zerolog\.Ctx\((?:[^()]|\([^()]*\))*\)\.)(Trace|Info|Warn|Fatal|Panic|WithLevel|Log)\(`)
+
+// chainBreak joins a call chain that continues on the next line, so the
+// pattern also finds "log.\n\tWarn()".
+var chainBreak = regexp.MustCompile(`\.\s*\n\s*`)
+
+// ACQ-9: outside tests, Kangal logs at Debug, and at Error only for a failure
+// that reaches the command result. This test finds the call forms that
+// noInfoOrWarnPattern describes.
 func TestNoInfoOrWarnLogging(t *testing.T) {
-	pattern := regexp.MustCompile(`\blog\.(Info|Warn)\(\)|\.Ctx\([^)]*\)\.(Info|Warn)\(\)`)
+	scanned := map[string]bool{}
 	for _, root := range []string{"../../internal", "../../cmd"} {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -28,15 +40,20 @@ func TestNoInfoOrWarnLogging(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for i, line := range strings.Split(string(src), "\n") {
-				if pattern.MatchString(line) {
-					t.Errorf("%s:%d uses Info or Warn logging (ACQ-9): %s", path, i+1, strings.TrimSpace(line))
-				}
+			scanned[filepath.ToSlash(path)] = true
+			for _, match := range noInfoOrWarnPattern.FindAllString(chainBreak.ReplaceAllString(string(src), "."), -1) {
+				t.Errorf("%s uses %s logging (ACQ-9 allows Debug, and Error for a failure that reaches the command result)", path, match)
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	// The walk must reach the code that it guards.
+	for _, want := range []string{"../../internal/cli/collect.go", "../../cmd/kangal/main.go"} {
+		if !scanned[want] {
+			t.Fatalf("the scan did not read %s", want)
 		}
 	}
 }
