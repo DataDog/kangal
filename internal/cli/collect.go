@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -51,6 +53,9 @@ var collectCmd = &cobra.Command{
 		if err := validateArchiveOptions(opts); err != nil {
 			return err
 		}
+		if err := validateModuleNames(opts.Modules); err != nil {
+			return err
+		}
 		uploader, err := newUploader(opts, time.Now())
 		if err != nil {
 			return err
@@ -79,7 +84,9 @@ var collectCmd = &cobra.Command{
 			for _, name := range resolvedNames {
 				m, ok := registry.Get(name)
 				if !ok {
-					log.Warn().Str("module", name).Msg("unknown module; skipping")
+					// validateModuleNames rejects unknown names that the user
+					// typed. A name here comes from a group definition.
+					log.Debug().Str("module", name).Msg("group member is not a registered module; skipping")
 					unknownModules = append(unknownModules, name)
 					continue
 				}
@@ -355,6 +362,25 @@ func formatOutcome(o output.Outcome) string {
 	}
 }
 
+// validateModuleNames rejects each name in -m that is neither a module nor a
+// group, before any module runs or any output exists.
+func validateModuleNames(names []string) error {
+	var unknown []string
+	for _, name := range names {
+		if _, ok := registry.Get(name); ok {
+			continue
+		}
+		if _, ok := registry.GetGroup(name); ok {
+			continue
+		}
+		unknown = append(unknown, strconv.Quote(name))
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	return fmt.Errorf("unknown module or group: %s; run kangal list to see the names", strings.Join(unknown, ", "))
+}
+
 func validateModuleConcurrency(concurrency int) error {
 	if concurrency < 0 {
 		return fmt.Errorf("--concurrency must be greater than or equal to 0")
@@ -386,7 +412,7 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 			return nil, errors.New("--keep-local needs --s3-upload")
 		}
 		if opts.S3PutURL != "" {
-			log.Warn().Msg("KANGAL_S3_PUT_URL is set but --s3-upload is not; Kangal does not upload")
+			return nil, errors.New("KANGAL_S3_PUT_URL is set, but --s3-upload is not; add --s3-upload to upload, or unset KANGAL_S3_PUT_URL")
 		}
 		return nil, nil
 	}

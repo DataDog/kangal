@@ -23,7 +23,7 @@ func TestNewUploader(t *testing.T) {
 		wantErr    string
 	}{
 		{name: "no upload"},
-		{name: "url without flag does not upload", opts: Opts{S3PutURL: valid}},
+		{name: "url without flag stops the run", opts: Opts{S3PutURL: valid}, wantErr: "KANGAL_S3_PUT_URL is set, but --s3-upload is not"},
 		{name: "upload", opts: Opts{S3Upload: true, S3PutURL: valid}, wantUpload: true},
 		{name: "upload with out", opts: Opts{S3Upload: true, S3PutURL: valid, OutPath: "x"}, wantUpload: true},
 		{name: "flag without url", opts: Opts{S3Upload: true}, wantErr: "--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL"},

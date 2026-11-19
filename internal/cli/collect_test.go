@@ -513,56 +513,34 @@ func TestCollectUsesCustomCollectionIDForRecordsAndLogs(t *testing.T) {
 	}
 }
 
-func TestCollectMixedValidAndUnknownModuleIsCompletedPartially(t *testing.T) {
-	const validModule = "test_mixed_valid"
+// A name in -m that is neither a module nor a group stops collect before
+// any module runs or any output exists. The error names each unknown name.
+func TestCollectRejectsUnknownModuleBeforeCollection(t *testing.T) {
+	const validModule = "test_unknown_check_valid"
+	ran := false
 	registry.Register(collectTestModule{
 		name: validModule,
-		stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
-			return emit(types.Record{
-				Module:   validModule,
-				Category: "test",
-				Tool:     "kangal",
-				Data:     map[string]any{"record_kind": "test_record"},
-			})
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error {
+			ran = true
+			return nil
 		},
 	})
+	dir := t.TempDir()
+	t.Chdir(dir)
 
-	outPath := filepath.Join(t.TempDir(), "out.json")
 	cmd := *collectCmd
 	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
-		OutPath:       outPath,
-		Modules:       []string{validModule, "definitely_not_a_module"},
-		NoCompression: true,
+		Modules: []string{validModule, "definitely_not_a_module", "also_not_one"},
 	}))
-
-	if err := cmd.RunE(&cmd, nil); err != nil {
-		t.Fatalf("collect RunE error = %v", err)
+	err := cmd.RunE(&cmd, nil)
+	if err == nil || !strings.Contains(err.Error(), `"definitely_not_a_module", "also_not_one"`) || !strings.Contains(err.Error(), "kangal list") {
+		t.Fatalf("collect RunE error = %v, want both unknown names and the kangal list hint", err)
 	}
-	out, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("read output: %v", err)
+	if ran {
+		t.Error("the valid module ran; want no collection")
 	}
-	records := decodeJSONL(t, out)
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records (started + module + final), got %d", len(records))
-	}
-
-	// The final manifest must classify a mixed valid/unknown run as
-	// completed_partially, not completed, and surface the unknown name as an
-	// unresolved module rather than a failed one.
-	finalRec := records[2]
-	if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompletedPartially {
-		t.Errorf("final status = %q, want %q", status, collection.StatusCompletedPartially)
-	}
-	if got, _ := finalRec.Data["unresolved_modules"].([]any); len(got) != 1 || got[0] != "definitely_not_a_module" {
-		t.Errorf("unresolved_modules = %v, want [definitely_not_a_module]", finalRec.Data["unresolved_modules"])
-	}
-	if got, _ := finalRec.Data["completed_modules"].([]any); len(got) != 1 || got[0] != validModule {
-		t.Errorf("completed_modules = %v, want [%s]", finalRec.Data["completed_modules"], validModule)
-	}
-	// The valid module's record is still delivered despite the unknown one.
-	if got, _ := finalRec.Data["total_records"].(float64); got != 1 {
-		t.Errorf("total_records = %v, want 1", finalRec.Data["total_records"])
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("output entries = %v, want none", entries)
 	}
 }
 

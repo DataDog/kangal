@@ -261,9 +261,15 @@ lines after it closes the output, so the debug log does not contain them.
 
 An upload that S3 accepted but did not confirm does not change the exit code.
 A failed upload or a failed delete makes Kangal exit with status 1.
-Without `-v`, Kangal prints log lines only for errors, and for two warnings
-before the collection: an unknown module name, and `KANGAL_S3_PUT_URL`
-without `--s3-upload`.
+Without `-v`, Kangal prints log lines only for errors.
+
+Before it collects, Kangal stops with an error for these problems, and
+writes no output:
+
+- a name in `-m` that is not a module or a group. The error names each
+  unknown name. Run `kangal list` to see the names.
+- `KANGAL_S3_PUT_URL` set without `--s3-upload`. Add `--s3-upload`, or unset
+  the variable.
 
 ### Debug log
 
