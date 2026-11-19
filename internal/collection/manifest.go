@@ -19,7 +19,7 @@ const (
 	ManifestCategory = "collection_meta"
 
 	// DebugLogModule is the module of the debug log records. They have
-	// category ManifestCategory, and each record holds one Debug log line.
+	// category ManifestCategory, and each record holds one log line, at any level.
 	DebugLogModule = "kangal_debug"
 
 	StatusStarted            = "started"

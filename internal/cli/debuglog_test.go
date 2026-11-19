@@ -287,3 +287,69 @@ func TestDebugLogStartTwiceDoesNothing(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 }
+
+// closeWatchingWriter fails a Write after Close, so a test can see a debug
+// record that arrives after the output closed.
+type closeWatchingWriter struct {
+	recordingWriter
+	closed   bool
+	writeErr error
+}
+
+func (w *closeWatchingWriter) Write(ctx context.Context, r types.Record) error {
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return errors.New("write after Close")
+	}
+	if err := w.recordingWriter.Write(ctx, r); err != nil {
+		return err
+	}
+	return w.writeErr
+}
+
+func (w *closeWatchingWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	return nil
+}
+
+// closeOutputWriter closes the debug log before the writer, so every queued
+// line reaches the output, and it returns a debug log write error.
+func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
+	t.Run("lines reach the output before it closes", func(t *testing.T) {
+		debug := newDebugLog()
+		w := &closeWatchingWriter{}
+		debug.Start(t.Context(), w, "")
+		logger := zerolog.New(debug)
+		logger.Debug().Msg("last line")
+		if err := closeOutputWriter(nil, w, debug); err != nil {
+			t.Fatalf("closeOutputWriter() error = %v", err)
+		}
+		if got := w.messages(); !slices.Equal(got, []string{"last line"}) {
+			t.Errorf("messages = %q, want the last line", got)
+		}
+	})
+	t.Run("debug log write error is returned", func(t *testing.T) {
+		debug := newDebugLog()
+		writeErr := errors.New("disk full")
+		w := &closeWatchingWriter{writeErr: writeErr}
+		debug.Start(t.Context(), w, "")
+		logger := zerolog.New(debug)
+		logger.Debug().Msg("first")
+		logger.Debug().Msg("second")
+		err := closeOutputWriter(nil, w, debug)
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("closeOutputWriter() error = %v, want %v", err, writeErr)
+		}
+	})
+}
+
+func TestDebugLogRecordWithoutTimeUsesCollectionTime(t *testing.T) {
+	rec := debugLogRecord([]byte(`{"level":"debug","message":"no time"}`), "")
+	if rec.EventTimeDesc != debugLogNoTimeDesc || !rec.EventTime.Equal(rec.Collected) {
+		t.Errorf("event time = %v (%q), want the collection time and %q", rec.EventTime, rec.EventTimeDesc, debugLogNoTimeDesc)
+	}
+}

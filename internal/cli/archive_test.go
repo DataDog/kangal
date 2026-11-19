@@ -17,8 +17,6 @@ import (
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
 
@@ -118,9 +116,7 @@ func newArchiveFlagsCommand(t *testing.T, flags map[string]string) *cobra.Comman
 		}
 	}
 	cmd.SetContext(t.Context())
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() { log.Logger = originalLogger })
+	isolateLogging(t)
 	return cmd
 }
 

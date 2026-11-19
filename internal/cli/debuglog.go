@@ -16,18 +16,22 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// debugLogEventTimeDesc labels the event time of a debug log record.
-const debugLogEventTimeDesc = "log_time"
+// debugLogEventTimeDesc labels the event time of a debug log record. A line
+// without a time field that Kangal can parse gets the collection time and
+// debugLogNoTimeDesc.
+const (
+	debugLogEventTimeDesc = "log_time"
+	debugLogNoTimeDesc    = "collection_time (log line has no parseable time field)"
+)
 
-// debugLog receives every zerolog JSON line and writes it to the output as a
-// kangal_debug record, so the output keeps all Debug lines with or without
-// -v.
+// debugLog writes every zerolog JSON line to the output as a kangal_debug
+// record. The output keeps the log lines of every level, with or without -v.
 //
 // Write only adds the line to a queue. One goroutine (Start) writes the
 // queue to the output writer. The output writer logs while it writes, and
 // some writers hold a lock at that time, so a direct write could deadlock.
-// The queue has no size limit, so Kangal never drops a line. Lines that
-// arrive before Start wait in the queue.
+// The queue has no size limit, so a full queue never drops a line. Lines
+// that arrive before Start wait in the queue.
 type debugLog struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
@@ -36,6 +40,7 @@ type debugLog struct {
 	stopped bool // nothing writes the queue any more
 	started bool
 	err     error // first write error; the log stops writing after it
+	dropped int   // lines not written after err
 	done    chan struct{}
 }
 
@@ -45,9 +50,9 @@ func newDebugLog() *debugLog {
 	return d
 }
 
-// Write adds one log line to the queue. Lines that the writer logs during the
-// last writes after Close are still written. After the log stops, Write
-// ignores the line: the output is closed, and the -v console still shows it.
+// Write adds one log line to the queue. The goroutine still writes the lines
+// that the writer logs during the last writes after Close. After the log
+// stops, Write ignores the line; stderr still shows it at the console level.
 func (d *debugLog) Write(p []byte) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -83,8 +88,11 @@ func (d *debugLog) Start(ctx context.Context, w output.Writer, collectionID stri
 			if stop {
 				return
 			}
-			for _, line := range lines {
+			for i, line := range lines {
 				if d.failed() {
+					d.mu.Lock()
+					d.dropped += len(lines) - i
+					d.mu.Unlock()
 					break
 				}
 				// Do not log here: the line would come back to this queue.
@@ -105,9 +113,9 @@ func (d *debugLog) failed() bool {
 }
 
 // Close writes the lines that are still in the queue, then stops. It returns
-// the first write error. After a write error, the log stops writing, because
-// a writer that fails can log on each attempt, and the queue would then never
-// become empty.
+// the first write error, with the number of lines that it did not write.
+// After a write error, the log stops writing. A writer that fails can log on
+// each attempt, so the queue would never become empty.
 func (d *debugLog) Close() error {
 	d.mu.Lock()
 	d.closed = true
@@ -122,12 +130,15 @@ func (d *debugLog) Close() error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.err != nil && d.dropped > 0 {
+		return fmt.Errorf("%w (%d later debug log lines not written)", d.err, d.dropped)
+	}
 	return d.err
 }
 
 // debugLogRecord makes a kangal_debug record from one zerolog JSON line. data
-// holds every field of the line. A line that is not valid JSON is kept as
-// text in data.raw, with the parse error.
+// holds every field of the line. For a line that is not valid JSON, data.raw
+// keeps the text and data.parse_error keeps the error.
 func debugLogRecord(line []byte, collectionID string) types.Record {
 	line = bytes.TrimRight(line, "\n")
 	data := map[string]any{}
@@ -140,11 +151,12 @@ func debugLogRecord(line []byte, collectionID string) types.Record {
 	rec.Category = collection.ManifestCategory
 	rec.CollectionID = collectionID
 	rec.EventTime = rec.Collected
+	rec.EventTimeDesc = debugLogNoTimeDesc
 	if s, ok := data["time"].(string); ok {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			rec.EventTime = t.UTC()
+			rec.EventTimeDesc = debugLogEventTimeDesc
 		}
 	}
-	rec.EventTimeDesc = debugLogEventTimeDesc
 	return rec
 }

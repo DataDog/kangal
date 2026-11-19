@@ -18,7 +18,7 @@ type tcpWriter struct {
 	addr string
 	conn net.Conn
 	w    *bufio.Writer
-	mu   sync.Mutex // protects conn and w: records and debug log records are written from two goroutines
+	mu   sync.Mutex // protects conn and w: several goroutines write records, manifests and debug log records
 }
 
 // TODO: Add TLS support in options when needed.
@@ -26,7 +26,9 @@ func newTCPWriter(addr string) (*tcpWriter, error) {
 	return &tcpWriter{addr: addr}, nil
 }
 
-// ensureConn connects when there is no connection. The caller holds t.mu.
+// ensureConn connects when there is no connection. The caller holds t.mu, so
+// other writers wait while it dials and backs off. Its log lines go to the
+// debug log queue, which does not write through this lock.
 func (t *tcpWriter) ensureConn(ctx context.Context) error {
 	if t.conn != nil {
 		return nil
@@ -75,7 +77,7 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 		_ = t.closeUnlocked()
 	}
 	t.mu.Unlock()
-	// Log after the unlock, as Close does, so a slow log write never holds the connection.
+	// Log after the unlock, as Close does.
 	if writeErr != nil {
 		log.Debug().Str("addr", t.addr).Err(writeErr).Msg("tcp write failed; closing connection")
 	}
@@ -107,7 +109,7 @@ func (t *tcpWriter) Close() error {
 	}
 	t.mu.Unlock()
 
-	// Log after the unlock, so a slow log write never holds the connection.
+	// Log after the unlock.
 	if remote != "" {
 		if err == nil {
 			log.Debug().Str("remote", remote).Msg("tcp connection closed")

@@ -18,7 +18,6 @@ import (
 	"github.com/DataDog/kangal/internal/upload"
 
 	"github.com/google/uuid"
-	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -131,9 +130,8 @@ var collectCmd = &cobra.Command{
 		if debug != nil {
 			debug.Start(context.WithoutCancel(ctx), w, collectionID)
 		}
-		fallbackLogger := log.Logger
 		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger, debug)
+			err = closeOutputWriter(err, w, debug)
 		}()
 
 		// Write the started manifest synchronously before any module runs.
@@ -305,12 +303,12 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// closeOutputWriter closes debug, then w, so the archive holds the whole
-// debug log. It logs where the output is and what the upload did at Debug,
-// so a run without -v prints nothing on success. These last lines come after
-// the debug log closes, so only the -v console shows them.
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger, debug *debugLog) error {
-	log.Logger = fallbackLogger
+// closeOutputWriter closes debug, then w, so the output contains the debug
+// log lines from before the close. Lines that Kangal logs while w closes, and
+// the lines below about where the output is and what the upload did, come
+// after the debug log closes. Only stderr shows them: Debug lines with -v,
+// and Error lines always. A run without -v prints nothing on success.
+func closeOutputWriter(commandErr error, w output.Writer, debug *debugLog) error {
 	var debugErr error
 	if debug != nil {
 		debugErr = debug.Close()

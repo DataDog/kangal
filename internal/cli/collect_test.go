@@ -127,12 +127,12 @@ func TestCollectReturnsStreamErrorAfterDrainingRecords(t *testing.T) {
 func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 	var logs bytes.Buffer
 	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
+	log.Logger = zerolog.New(&logs)
 	t.Cleanup(func() {
 		log.Logger = originalLogger
 	})
 
-	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs), nil)
+	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("closeOutputWriter() error = %v, want context.Canceled", err)
 	}
@@ -155,6 +155,7 @@ func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
 	})
 	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs)
 	w := outcomeWriter{
 		closeErr: errTestCloseFailed,
 		outcomes: []output.Outcome{
@@ -162,7 +163,7 @@ func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
 			{Path: "run.tar.002"},
 		},
 	}
-	err := closeOutputWriter(nil, w, zerolog.New(&logs), nil)
+	err := closeOutputWriter(nil, w, nil)
 	if !errors.Is(err, errTestCloseFailed) {
 		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
 	}
@@ -374,6 +375,19 @@ func TestCollectCollectionIDFlagContract(t *testing.T) {
 	}
 }
 
+// isolateLogging restores the logging state that the root command changes
+// (logger, level, time format and the collect debug log) after the test.
+func isolateLogging(t *testing.T) {
+	t.Helper()
+	logger, level, timeFormat, debug := log.Logger, zerolog.GlobalLevel(), zerolog.TimeFieldFormat, activeDebugLog
+	t.Cleanup(func() {
+		log.Logger = logger
+		zerolog.SetGlobalLevel(level)
+		zerolog.TimeFieldFormat = timeFormat
+		activeDebugLog = debug
+	})
+}
+
 func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	cmd := &cobra.Command{Use: "collect"}
 	cmd.Flags().String("collection-id", "", "")
@@ -382,11 +396,7 @@ func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)
@@ -404,11 +414,7 @@ func TestCollectOptionsIncludeNoCompression(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)

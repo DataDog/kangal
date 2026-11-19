@@ -76,8 +76,8 @@ var rootCmd = &cobra.Command{
 	Use:   "kangal",
 	Short: "Kangal - macOS forensics",
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		// Logging setup. collect writes every Debug line to its output
-		// (debugLog); -v also prints Debug lines on stderr.
+		// Logging setup. collect writes every log line to its output
+		// (debugLog). -v also prints Debug lines on stderr.
 		verbose, _ := cmd.Flags().GetBool("verbose")
 		activeDebugLog = nil
 		if cmd.Name() == collectCmd.Name() {

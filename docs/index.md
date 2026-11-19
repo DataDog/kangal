@@ -264,20 +264,28 @@ without `--s3-upload`.
 
 ### Debug log
 
-`collect` always writes every log line to its output, also without `-v`.
-Each line becomes one record with module `kangal_debug` and category
-`collection_meta`. The record `data` holds every field of the line, and
-`event_time` is the time of the line.
+`collect` writes its log lines to its output, with or without `-v`. Lines
+that Kangal logs while it closes the output are not in the debug log. Each
+line becomes one record with module `kangal_debug` and category
+`collection_meta`. The record `data` holds every field of the line.
+`event_time` is the time of the line, and `event_time_desc` is `log_time`. A
+line that is not valid JSON keeps its text in `data.raw` and the parser
+error in `data.parse_error`.
 
-- Default mode: the file `collection_meta/kangal-debug.json.gz` in the run
-  directory. It is in the `.tar` file and in the upload.
+- Default mode: the file `collection_meta/kangal-debug.json.gz` in the
+  timestamped directory (`kangal-debug.json` with `--no-compression`). It is
+  in the `.tar` file, and in the upload with `--s3-upload`.
 - `--out`: the same file as the other records.
 - `--tcp`: the same connection as the other records.
 
 `-v` also prints each line on stderr as readable text. If Kangal cannot write
-a debug log record, it stops the debug log and reports the error at the end
-of the run. Log lines do not contain artifact content. They can contain the
-paths that Kangal opened and account names.
+a debug log record, it stops the debug log. It reports the error, and the
+number of lines that it did not write, at the end of the run.
+
+Kangal rules do not allow artifact content in log lines. Log lines can still
+contain the paths that Kangal opened, account names, command invocations and
+error text. Some module log lines also contain values from artifacts, such as
+symlink targets or key names.
 
 Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
 See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.
