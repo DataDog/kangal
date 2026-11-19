@@ -1117,7 +1117,7 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	// account and fell back to filesystem enumeration.
 	out, err := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory").Output()
 	if err != nil {
-		log.Debug().Err(err).Msg("launch_items: dscl enumeration failed")
+		log.Debug().Err(err).Msg("system: dscl enumeration failed")
 		if ctx.Err() != nil {
 			// The run was cancelled: the consumer returns the cause.
 			return nil, nil
@@ -1166,7 +1166,7 @@ func dsclStderrDetail(stderr []byte) string {
 func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 	var records []map[string]any
 	if _, err := plist.Unmarshal(out, &records); err != nil {
-		log.Debug().Err(err).Msg("launch_items: cannot decode dscl plist output")
+		log.Debug().Err(err).Msg("system: cannot decode dscl plist output")
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_decode_failed", ParseError: err.Error()}}
 	}
 	var homes []userHome
@@ -1177,7 +1177,7 @@ func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 		if uidErr != nil {
 			// The rejected input can carry arbitrary text. Log and keep only
 			// the failure category, never the unvalidated value.
-			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("launch_items: skip dscl entry with unusable uid")
+			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("system: skip dscl entry with unusable uid")
 		}
 		name := firstDsclValue(record, "dsAttrTypeStandard:RecordName")
 		published := dsclValues(record, "dsAttrTypeStandard:NFSHomeDirectory")
