@@ -132,7 +132,7 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 		log.Logger = originalLogger
 	})
 
-	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs), io.Discard)
+	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs))
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("closeOutputWriter() error = %v, want context.Canceled", err)
 	}
@@ -144,12 +144,17 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 	}
 }
 
-// TestCloseOutputWriterPrintsOutcomes checks that the run result reaches
-// stderr as plain lines, also when Close fails and the output is kept.
-func TestCloseOutputWriterPrintsOutcomes(t *testing.T) {
-	originalLogger := log.Logger
-	t.Cleanup(func() { log.Logger = originalLogger })
-	var stderr bytes.Buffer
+// TestCloseOutputWriterLogsOutcomes checks that a run prints no result line,
+// and that -v (Debug) still shows each outcome, also when Close fails and
+// Kangal keeps the output.
+func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
+	originalLogger, originalLevel := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	var logs bytes.Buffer
 	w := outcomeWriter{
 		closeErr: errTestCloseFailed,
 		outcomes: []output.Outcome{
@@ -157,12 +162,17 @@ func TestCloseOutputWriterPrintsOutcomes(t *testing.T) {
 			{Path: "run.tar.002"},
 		},
 	}
-	err := closeOutputWriter(nil, w, zerolog.Nop(), &stderr)
+	err := closeOutputWriter(nil, w, zerolog.New(&logs))
 	if !errors.Is(err, errTestCloseFailed) {
 		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
 	}
-	if got, want := stderr.String(), "output: run.tar.001\noutput: run.tar.002\n"; got != want {
-		t.Errorf("stderr = %q, want %q", got, want)
+	for _, want := range []string{
+		`{"level":"debug","message":"output: run.tar.001"}`,
+		`{"level":"debug","message":"output: run.tar.002"}`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs = %s, want %s", logs.String(), want)
+		}
 	}
 }
 

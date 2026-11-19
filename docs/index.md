@@ -238,11 +238,12 @@ To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
 
-When the run ends, Kangal prints one result line on stderr for each output
-file or directory. For an uploaded file, this line gives the upload result. With `--tcp`, or with
-`--out` and no `--s3-upload`, Kangal prints no result line.
+A run that succeeds prints nothing. With `-v`, Kangal logs one Debug line
+for each output file or directory when the run ends. For an uploaded file,
+this line gives the SHA-1 and the upload result. With `--tcp`, or with
+`--out` and no `--s3-upload`, Kangal logs no such line.
 
-| Result | Line |
+| Result | Debug line |
 |---|---|
 | Archive | `output: <timestamp>-<host>-kangal.tar` |
 | Split archive | One line for each part: `output: <timestamp>-<host>-kangal.tar.001`, `output: <timestamp>-<host>-kangal.tar.002`, and so on |

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"time"
 
@@ -127,7 +126,7 @@ var collectCmd = &cobra.Command{
 		}
 		fallbackLogger := log.Logger
 		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger, cmd.ErrOrStderr())
+			err = closeOutputWriter(err, w, fallbackLogger)
 		}()
 
 		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
@@ -318,9 +317,9 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// closeOutputWriter closes w, then tells the user where the output is and
-// what the upload did, on stderr. These lines are the run result, not logs.
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger, stderr io.Writer) error {
+// closeOutputWriter closes w. It logs where the output is and what the
+// upload did at Debug, so a run without -v prints nothing on success.
+func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
 	log.Logger = fallbackLogger
 	closeErr := w.Close()
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
@@ -328,7 +327,7 @@ func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog
 	}
 	if reporter, ok := w.(output.OutcomeReporter); ok {
 		for _, outcome := range reporter.Outcomes() {
-			fmt.Fprintln(stderr, formatOutcome(outcome))
+			log.Debug().Msg(formatOutcome(outcome))
 		}
 	}
 	return errors.Join(commandErr, closeErr)
