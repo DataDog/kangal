@@ -39,10 +39,11 @@ func init() {
 	flags.Bool("no-archive", false, "keep the output directory; do not make a .tar")
 	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G (binary units)")
 	flags.StringP("tcp", "t", "", "send records to this port on localhost; a receiver must listen")
+	flags.BoolP("progress", "p", false, "show live progress on stderr, with the Kangal logo when the terminal can draw images (terminal only)")
 	flags.Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
 	flags.Bool("keep-local", false, "keep the local file after the upload")
 	setHelpGroup(collectCmd, "Collection", "modules", "concurrency", "collection-id")
-	setHelpGroup(collectCmd, "Output", "out", "no-compression", "no-archive", "split-size", "tcp")
+	setHelpGroup(collectCmd, "Output", "out", "no-compression", "no-archive", "split-size", "tcp", "progress")
 	setHelpGroup(collectCmd, "Upload", "s3-upload", "keep-local")
 	collectCmd.SetUsageFunc(collectUsage)
 }
@@ -168,6 +169,11 @@ var collectCmd = &cobra.Command{
 		// the later lines until Close, to the output.
 		debug := activeDebugLog
 		activeDebugLog = nil // one collect run uses it
+		// The display replaces the global logger, so it starts before the
+		// debug log goroutine can log. It finishes after the output closes,
+		// so its summary can give the upload result.
+		display := startProgress(opts, executionPlan, snapshot, collectionID, w, debug)
+		defer display.finish(w)
 		if debug != nil {
 			debug.Start(context.WithoutCancel(ctx), w, collectionID)
 		}
@@ -198,7 +204,7 @@ var collectCmd = &cobra.Command{
 		var moduleRecordCounts map[string]int
 		go func() {
 			defer close(done)
-			totalRecords, moduleRecordCounts, writeErr = drainRecords(ctx, recordsCh, w, collectionID)
+			totalRecords, moduleRecordCounts, writeErr = drainRecords(ctx, recordsCh, w, collectionID, display.onRecord)
 		}()
 
 		// Run modules only if preflight succeeded. Outcomes are recorded into
@@ -348,8 +354,10 @@ func isInterrupted(err error) bool {
 // log lines from before the close. Lines that Kangal logs while w closes come
 // after the debug log closes. The lines below, about the output location and
 // the upload result, also come after it. Only stderr shows these lines: Debug
-// lines with -v, and Error lines always. A run without -v prints nothing on
-// success.
+// lines with -v, and Error lines always. With --progress, these lines go only
+// to the display with -v, and to no place without -v. The final frame does
+// not show them; the summary gives the upload result. A run without -v
+// prints nothing on success.
 func closeOutputWriter(commandErr error, w output.Writer, debug *debugLog) error {
 	var debugErr error
 	if debug != nil {
@@ -474,7 +482,8 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 // not merely emitted — a failed write does not increment the count, so the
 // manifest's total_records is a delivered-records figure. Every write error
 // is joined into writeErr so none are silently dropped.
-func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
+// onWritten, when not nil, gets each record that the writer accepted.
+func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string, onWritten func(types.Record)) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
 	moduleRecordCounts = make(map[string]int)
 	// After a TCP receiver stops reading, every later write fails at once.
 	// The drain then stops writing and reports one error with a count.
@@ -496,6 +505,9 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 				}
 				writeErr = errors.Join(writeErr, err)
 				continue
+			}
+			if onWritten != nil {
+				onWritten(r)
 			}
 			moduleRecordCounts[r.Module]++
 			totalRecords++

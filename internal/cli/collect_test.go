@@ -998,7 +998,13 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	close(recordsCh)
 
 	fw := &fakeWriter{failOnMod: "bad"}
-	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123")
+	var delivered []string
+	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123", func(r types.Record) {
+		delivered = append(delivered, r.Module+"/"+r.CollectionID)
+	})
+	if want := []string{"good/cid-123", "good/cid-123"}; !slices.Equal(delivered, want) {
+		t.Errorf("onWritten got %v, want %v (written records only, with the collection ID)", delivered, want)
+	}
 
 	if total != 2 {
 		t.Errorf("totalRecords = %d, want 2 (delivered records only)", total)
@@ -1031,7 +1037,7 @@ func TestDrainRecordsStopsAfterReceiverStalls(t *testing.T) {
 	}
 	close(recordsCh)
 	w := &stallingWriter{stallAfter: 1}
-	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "")
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "", nil)
 
 	if total != 1 {
 		t.Errorf("totalRecords = %d, want 1", total)

@@ -207,6 +207,7 @@ func (h *unifiedLogHandle) consume(ctx context.Context, fn func(collection.Unifi
 }
 
 type unifiedLogSource struct {
+	progress       atomic.Int64 // lines read so far, for the progress display
 	ctx            context.Context
 	cancel         context.CancelCauseFunc
 	query          collection.UnifiedLogQuery
@@ -569,6 +570,9 @@ func joinUnifiedLogSourceErrors(errs []error) error {
 	}
 }
 
+// Progress returns the number of log lines read so far.
+func (s *unifiedLogSource) Progress() int64 { return s.progress.Load() }
+
 func (s *unifiedLogSource) readAndRoute(ctx context.Context, stdout io.Reader) (collection.UnifiedLogSummary, error) {
 	summary := collection.UnifiedLogSummary{}
 	reader := bufio.NewReaderSize(stdout, 64<<10)
@@ -579,6 +583,7 @@ func (s *unifiedLogSource) readAndRoute(ctx context.Context, stdout io.Reader) (
 		}
 		if line.present {
 			summary.SourceLines++
+			s.progress.Add(1)
 			item, fields, itemErr := newUnifiedLogItem(line)
 			if itemErr != nil {
 				return summary, itemErr

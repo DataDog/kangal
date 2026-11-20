@@ -1002,3 +1002,163 @@ func waitResult(t *testing.T, result <-chan error) error {
 		return nil
 	}
 }
+
+// recordingObserver keeps the events that Execute reports.
+type recordingObserver struct {
+	mu      sync.Mutex
+	events  []string
+	counter func() int64
+}
+
+func (o *recordingObserver) add(event string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, event)
+}
+
+func (o *recordingObserver) ModuleStarted(name string) { o.add("module started " + name) }
+func (o *recordingObserver) ModuleDone(name string)    { o.add("module done " + name) }
+func (o *recordingObserver) ModuleFailed(name string)  { o.add("module failed " + name) }
+func (o *recordingObserver) SourceStarted(name string, count func() int64) {
+	o.mu.Lock()
+	o.counter = count
+	o.mu.Unlock()
+	o.add("source started " + name)
+}
+func (o *recordingObserver) SourceDone(name string)   { o.add("source done " + name) }
+func (o *recordingObserver) SourceFailed(name string) { o.add("source failed " + name) }
+
+func (o *recordingObserver) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.events)
+}
+
+func (o *recordingObserver) has(event string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Contains(o.events, event)
+}
+
+// The observer sees each module start and finish, a module error as
+// failed, and a failed shared source as failed for its consumers too.
+func TestExecuteReportsEventsToObserver(t *testing.T) {
+	runErr := errors.New("walk failed")
+	providers := resourceProviders{
+		filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+			return &testLiveSource{run: func(context.Context) error { return runErr }}, nil, nil
+		},
+	}
+	modules := []registry.Module{
+		testModule{name: "ok"},
+		testModule{name: "bad", stream: func(context.Context, *collection.Run, func(types.Record) error) error {
+			return errors.New("bad stream")
+		}},
+		testModule{name: "consumer", plan: collection.ModulePlan{Filesystem: []collection.FilesystemInterest{collection.FilesystemInterestGitHooks}}},
+	}
+	plan, err := build(modules, 0, providers, nil)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	if got := plan.ModuleNames(); !slices.Equal(got, []string{"ok", "bad", "consumer"}) {
+		t.Errorf("ModuleNames() = %v", got)
+	}
+	if got := plan.SourceNames(); !slices.Equal(got, []string{"filesystem"}) {
+		t.Errorf("SourceNames() = %v, want [filesystem]", got)
+	}
+	if got := plan.SourceConsumers()["filesystem"]; !slices.Equal(got, []string{"consumer"}) {
+		t.Errorf("SourceConsumers()[filesystem] = %v, want [consumer]", got)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	if err := executePlan(t.Context(), plan); !errors.Is(err, runErr) {
+		t.Errorf("executePlan() error = %v, want the walk failure", err)
+	}
+
+	for _, want := range []string{
+		"module started ok", "module done ok",
+		"module started bad", "module failed bad",
+		"module started consumer",
+		"source started filesystem", "source failed filesystem",
+		"module failed consumer",
+	} {
+		if !observer.has(want) {
+			t.Errorf("observer events have no %q: %v", want, observer.snapshot())
+		}
+	}
+}
+
+// countedSource is a live source with a live count, as the filesystem walk
+// and the Unified Log source have.
+type countedSource struct {
+	testLiveSource
+}
+
+func (*countedSource) Progress() int64 { return 42 }
+
+// A source that succeeds reports done, and its live count reaches the
+// observer.
+func TestExecuteReportsSourceDoneAndCountToObserver(t *testing.T) {
+	providers := resourceProviders{
+		filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+			return &countedSource{}, nil, nil
+		},
+	}
+	modules := []registry.Module{
+		testModule{name: "consumer", plan: collection.ModulePlan{Filesystem: []collection.FilesystemInterest{collection.FilesystemInterestGitHooks}}},
+	}
+	plan, err := build(modules, 0, providers, nil)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	if err := executePlan(t.Context(), plan); err != nil {
+		t.Fatalf("executePlan() error = %v", err)
+	}
+	for _, want := range []string{"source started filesystem", "source done filesystem", "module started consumer", "module done consumer"} {
+		if !observer.has(want) {
+			t.Errorf("observer events have no %q: %v", want, observer.snapshot())
+		}
+	}
+	observer.mu.Lock()
+	counter := observer.counter
+	observer.mu.Unlock()
+	if counter == nil {
+		t.Fatal("SourceStarted count = nil, want the source's live count")
+	}
+	if got := counter(); got != 42 {
+		t.Errorf("SourceStarted count() = %d, want 42", got)
+	}
+}
+
+var errPrepareFailed = errors.New("prepare failed")
+
+// A source that fails to prepare reports failed, and so do its consumers.
+func TestExecuteReportsPrepareFailureToObserver(t *testing.T) {
+	providers := resourceProviders{
+		filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+			return &testLiveSource{prepare: func(context.Context) error { return errPrepareFailed }}, nil, nil
+		},
+	}
+	modules := []registry.Module{
+		testModule{name: "consumer", plan: collection.ModulePlan{Filesystem: []collection.FilesystemInterest{collection.FilesystemInterestGitHooks}}},
+	}
+	plan, err := build(modules, 0, providers, nil)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	if err := executePlan(t.Context(), plan); !errors.Is(err, errPrepareFailed) {
+		t.Errorf("executePlan() error = %v, want the prepare failure", err)
+	}
+	for _, want := range []string{"source failed filesystem", "module failed consumer"} {
+		if !observer.has(want) {
+			t.Errorf("observer events have no %q: %v", want, observer.snapshot())
+		}
+	}
+	if observer.has("source started filesystem") {
+		t.Errorf("a source that failed to prepare reported started: %v", observer.snapshot())
+	}
+}

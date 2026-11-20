@@ -195,6 +195,7 @@ type filesystemSource struct {
 	partitionIDsByInode map[uint64][]filesystemDirectoryID
 	timelineScope       filesystemTimelineScope
 	sourceEntries       int
+	progress            atomic.Int64 // live copy of sourceEntries for the progress display
 	sourceDirectories   int
 }
 
@@ -581,6 +582,9 @@ func validateFilesystemRoot(root string) error {
 	return nil
 }
 
+// Progress returns the number of filesystem entries walked so far.
+func (s *filesystemSource) Progress() int64 { return s.progress.Load() }
+
 func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 	rootInterestMask := s.rootInterestMasks[root]
 	return s.walkDir(s.ctx, root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -607,6 +611,7 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 		}
 
 		s.sourceEntries++
+		s.progress.Add(1)
 		anyInterestDescends := false
 		if entry.IsDir() {
 			s.sourceDirectories++

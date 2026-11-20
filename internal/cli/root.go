@@ -45,6 +45,9 @@ type Opts struct {
 	// credential; never log it.
 	S3PutURL  string
 	KeepLocal bool
+	// Progress is --progress: show live progress on stderr, with the logo
+	// when the terminal can draw images.
+	Progress bool
 }
 
 // s3PutURLEnv carries the presigned PUT URL. Kangal takes the URL only from
@@ -106,6 +109,7 @@ var rootCmd = &cobra.Command{
 		s3Upload, _ := cmd.Flags().GetBool("s3-upload")
 		s3PutURL := takeS3PutURL()
 		keepLocal, _ := cmd.Flags().GetBool("keep-local")
+		showProgress, _ := cmd.Flags().GetBool("progress")
 		var splitSize int64
 		if splitSizeFlag != "" {
 			splitSize, err = parseByteSize(splitSizeFlag)
@@ -127,6 +131,7 @@ var rootCmd = &cobra.Command{
 			S3Upload:      s3Upload,
 			S3PutURL:      s3PutURL,
 			KeepLocal:     keepLocal,
+			Progress:      showProgress,
 		}
 		// An explicitly empty -m keeps one empty item, so the name check stops
 		// the run instead of writing a failed collection.
@@ -186,6 +191,10 @@ func installLogger(console io.Writer, verbose bool, debug *debugLog) {
 	log.Logger = newLogger(console, verbose, sink)
 }
 
+// compactConsole is a console that wants short log lines: no time, no
+// colour, and no collection_id, tool or tool_version fields.
+type compactConsole interface{ CompactLog() bool }
+
 // newLogger returns the Kangal logger. The console shows Debug lines with
 // verbose, and Info and above without it. When sink is not nil, it gets every
 // line as JSON. installLogger sets the global level and time format that the
@@ -195,8 +204,16 @@ func newLogger(console io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
 	if verbose {
 		consoleLevel = zerolog.DebugLevel
 	}
+	consoleWriter := zerolog.ConsoleWriter{Out: console, TimeFormat: time.RFC3339}
+	if c, ok := console.(compactConsole); ok && c.CompactLog() {
+		// The progress display shows a few short lines; the debug log keeps
+		// every field.
+		consoleWriter.NoColor = true
+		consoleWriter.PartsExclude = []string{zerolog.TimestampFieldName}
+		consoleWriter.FieldsExclude = []string{"collection_id", "tool", "tool_version"}
+	}
 	writers := []io.Writer{&zerolog.FilteredLevelWriter{
-		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: console, TimeFormat: time.RFC3339}},
+		Writer: zerolog.LevelWriterAdapter{Writer: consoleWriter},
 		Level:  consoleLevel,
 	}}
 	if sink != nil {

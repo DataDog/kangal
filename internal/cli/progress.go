@@ -1,0 +1,157 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+package cli
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/orchestration"
+	"github.com/DataDog/kangal/internal/output"
+	"github.com/DataDog/kangal/internal/progress"
+	"github.com/DataDog/kangal/internal/types"
+)
+
+// Test hooks: the terminal check, the terminal description, the terminal
+// size, and the writers for the display and the console after it.
+var (
+	stderrIsTerminal = func() bool { return progress.IsTerminal(os.Stderr) }
+	detectTerminal   = func() progress.Terminal {
+		return progress.Detect(os.Stderr, os.Getenv, progress.QueryImage)
+	}
+	terminalSize           = func() (int, int) { return progress.Size(os.Stderr) }
+	progressOut  io.Writer = os.Stderr
+	consoleOut   io.Writer = os.Stderr
+)
+
+// progressRun is the --progress display of one collect run. A nil
+// progressRun means no display: its methods then do nothing.
+type progressRun struct {
+	display      *progress.Display
+	opts         Opts
+	collectionID string
+}
+
+// startProgress starts the display when --progress is set and stderr is a
+// terminal. Otherwise it returns nil, and collect prints as without
+// --progress. While the display runs, log lines do not print on stderr. With
+// -v, the last lines show in the display. The debug log keeps the lines from
+// before the output closes.
+// Call it before debug.Start: it replaces the global logger, and no other
+// goroutine may log at that time.
+func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snapshot, collectionID string, w output.Writer, debug *debugLog) *progressRun {
+	if !opts.Progress || !stderrIsTerminal() {
+		return nil
+	}
+	term := detectTerminal()
+	header := progress.Header{
+		Version:      types.Version,
+		Host:         snapshot.Hostname(),
+		CollectionID: collectionID,
+		Group:        describeGroup(opts.Modules),
+		Output:       describeOutput(opts, w),
+	}
+	d := progress.New(progressOut, term, header, plan.SourceNames(), plan.ModuleNames(), opts.Verbose)
+	d.WatchSize(terminalSize)
+	d.SetConsumers(plan.SourceNames(), plan.SourceConsumers())
+	plan.SetObserver(d)
+	var console io.Writer = io.Discard
+	if opts.Verbose {
+		console = d
+	}
+	installLogger(console, opts.Verbose, debug)
+	log.Logger = log.Logger.With().Str("collection_id", collectionID).Logger()
+	d.Start()
+	return &progressRun{display: d, opts: opts, collectionID: collectionID}
+}
+
+// onRecord counts one delivered record, and marks its module as partial
+// when the record is a collection_status record with partial: true.
+func (p *progressRun) onRecord(r types.Record) {
+	if p == nil {
+		return
+	}
+	p.display.RecordWritten(r.Module)
+	if r.Data["record_kind"] == "collection_status" && r.Data["partial"] == true {
+		p.display.ModulePartial(r.Module)
+	}
+}
+
+// finish writes the final list and the summary after the output closed.
+// Then it gives stderr back to the logger, so a command error prints below
+// the summary.
+func (p *progressRun) finish(w output.Writer) {
+	if p == nil {
+		return
+	}
+	// The header gives the output path, so the summary gives only upload
+	// results: the SHA-1 and whether S3 confirmed the bytes.
+	var summary progress.Summary
+	if reporter, ok := w.(output.OutcomeReporter); ok {
+		for _, outcome := range reporter.Outcomes() {
+			if outcome.Upload != nil {
+				summary.Results = append(summary.Results, formatOutcome(outcome))
+			}
+		}
+	}
+	p.display.Finish(summary)
+	installLogger(consoleOut, p.opts.Verbose, nil)
+	log.Logger = log.Logger.With().Str("collection_id", p.collectionID).Logger()
+}
+
+// describeGroup gives a single -m value, such as "triage", for the bar, cut
+// to 20 runes. A list of names gives "": the bar's count then says enough.
+func describeGroup(requested []string) string {
+	const maxLen = 20
+	if len(requested) != 1 {
+		return ""
+	}
+	typed := []rune(requested[0])
+	if len(typed) > maxLen {
+		typed = append(typed[:maxLen-1], '…')
+	}
+	return string(typed)
+}
+
+// fullPath returns the absolute form of path, so the header tells the
+// analyst where the output is. It keeps path when the current directory is
+// not known.
+func fullPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// describeOutput names where the records go, for the header, with the full
+// path.
+func describeOutput(opts Opts, w output.Writer) string {
+	var out string
+	switch {
+	case opts.TCPAddr != "":
+		out = "TCP " + opts.TCPAddr
+	case opts.OutPath != "":
+		out = fullPath(opts.OutPath)
+	default:
+		out = "timestamped directory"
+		if p, ok := w.(interface{ Path() string }); ok {
+			out = fullPath(p.Path())
+		}
+		switch {
+		case opts.NoArchive:
+		case opts.SplitSize > 0:
+			out += ".tar.001, .002, …" // the parts; their number is known only at the end
+		default:
+			out += ".tar"
+		}
+	}
+	if opts.S3Upload {
+		out += ", then S3 upload"
+	}
+	return out
+}
