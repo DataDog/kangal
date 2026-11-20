@@ -288,8 +288,6 @@ does not change the records, stdout or the exit code.
   the upload result.
 - With `-v`, the last log lines show above the bar. The debug log keeps all
   of them.
-- `sudo` removes the variables that identify iTerm2. To see the logo there,
-  use `sudo --preserve-env=TERM_PROGRAM,LC_TERMINAL kangal collect ...`.
 
 ### Debug log
 

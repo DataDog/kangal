@@ -192,6 +192,25 @@ func TestImageFromEnv(t *testing.T) {
 	}
 }
 
+func TestImageFromAnswer(t *testing.T) {
+	const da1 = "\x1b[?62;4c"
+	tests := []struct {
+		name, answer string
+		want         ImageProtocol
+	}{
+		{"kitty", "\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.39.1)\x1b\\" + da1, ImageKitty},
+		{"ghostty", "\x1b_Gi=31;OK\x1b\\\x1bP>|ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"iTerm2", "\x1bP>|iTerm2 3.5.14\x1b\\" + da1, ImageITerm2},
+		{"Terminal.app", da1, ImageNone},
+		{"no answer", "", ImageNone},
+	}
+	for _, test := range tests {
+		if got := imageFromAnswer([]byte(test.answer)); got != test.want {
+			t.Errorf("%s: imageFromAnswer() = %v, want %v", test.name, got, test.want)
+		}
+	}
+}
+
 func TestFormatCountAndElapsed(t *testing.T) {
 	for n, want := range map[int64]string{0: "0", 999: "999", 1000: "1,000", 54310: "54,310", 1234567: "1,234,567"} {
 		if got := formatCount(n); got != want {

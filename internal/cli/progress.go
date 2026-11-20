@@ -18,16 +18,16 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// kittyQueryTimeout bounds the wait for the terminal's answer to the Kitty
-// graphics query.
-const kittyQueryTimeout = 150 * time.Millisecond
+// imageQueryTimeout bounds the wait for the terminal's answer to the image
+// protocol query.
+const imageQueryTimeout = 150 * time.Millisecond
 
 // Test hooks: the terminal check, the terminal description, the terminal
 // size, and the writers for the display and the console after it.
 var (
 	stderrIsTerminal = func() bool { return progress.IsTerminal(os.Stderr) }
 	detectTerminal   = func() progress.Terminal {
-		return progress.Detect(os.Stderr, os.Getenv, func() bool { return progress.QueryKitty(kittyQueryTimeout) })
+		return progress.Detect(os.Stderr, os.Getenv, func() progress.ImageProtocol { return progress.QueryImage(imageQueryTimeout) })
 	}
 	terminalSize           = func() (int, int) { return progress.Size(os.Stderr) }
 	progressOut  io.Writer = os.Stderr

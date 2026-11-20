@@ -64,9 +64,9 @@ func cellAspect(f *os.File) float64 {
 }
 
 // Detect describes the terminal on f. getenv gives the environment, and
-// query, when not nil, asks the terminal on /dev/tty for Kitty graphics
-// support. The environment is only a hint: sudo removes most of it.
-func Detect(f *os.File, getenv func(string) string, query func() bool) Terminal {
+// query, when not nil, asks the terminal on /dev/tty which image protocol it
+// has. The environment is only a hint: sudo removes most of it.
+func Detect(f *os.File, getenv func(string) string, query func() ImageProtocol) Terminal {
 	width, height := Size(f)
 	t := Terminal{Width: width, Height: height, CellAspect: cellAspect(f)}
 	t.NoColor = getenv("NO_COLOR") != ""
@@ -74,8 +74,8 @@ func Detect(f *os.File, getenv func(string) string, query func() bool) Terminal 
 		return t // no colour: no logo image
 	}
 	t.Image = imageFromEnv(getenv)
-	if t.Image == ImageNone && query != nil && query() {
-		t.Image = ImageKitty
+	if t.Image == ImageNone && query != nil {
+		t.Image = query()
 	}
 	colorTerm := strings.ToLower(getenv("COLORTERM"))
 	t.TrueColor = colorTerm == "truecolor" || colorTerm == "24bit" || t.Image != ImageNone
@@ -99,43 +99,45 @@ func imageFromEnv(getenv func(string) string) ImageProtocol {
 // pending input.
 const flushInput = 0x1
 
-// kittyQuery is a Kitty graphics query for a 1 x 1 image, followed by a
-// primary device attributes request. Every terminal answers the second one,
-// so the reader knows when to stop.
-const kittyQuery = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c"
+// imageQuery asks the terminal three things: a Kitty graphics query for a
+// 1 x 1 image, its name and version (XTVERSION), and its primary device
+// attributes. Every terminal answers the last one, so the reader knows when
+// to stop. A terminal that does not know a query does not answer it.
+const imageQuery = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>q\x1b[c"
 
-// QueryKitty asks the terminal on /dev/tty whether it supports Kitty
-// graphics. It waits about timeout for the answer. It asks only when this
-// process is in the terminal's foreground process group: a background job
-// that changes the terminal mode would be stopped.
-func QueryKitty(timeout time.Duration) bool {
+// QueryImage asks the terminal on /dev/tty which image protocol it has, so
+// that a run under sudo, which removes the environment, still finds it. It
+// waits about timeout for the answer. It asks only when this process is in
+// the terminal's foreground process group: a background job that changes
+// the terminal mode would be stopped.
+func QueryImage(timeout time.Duration) ImageProtocol {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return false
+		return ImageNone
 	}
 	defer tty.Close()
 	fd := int(tty.Fd())
 	if pgrp, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err != nil || pgrp != unix.Getpgrp() {
-		return false
+		return ImageNone
 	}
 	saved, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)
 	if err != nil {
-		return false
+		return ImageNone
 	}
 	raw := *saved
 	raw.Lflag &^= unix.ICANON | unix.ECHO
 	raw.Cc[unix.VMIN] = 0
 	raw.Cc[unix.VTIME] = 1 // wait at most 0.1 s for each read
 	if err := unix.IoctlSetTermios(fd, unix.TIOCSETA, &raw); err != nil {
-		return false
+		return ImageNone
 	}
 	defer func() {
 		// Drop an answer that came too late, so it does not reach the shell.
 		_ = unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, flushInput)
 		_ = unix.IoctlSetTermios(fd, unix.TIOCSETA, saved)
 	}()
-	if _, err := tty.WriteString(kittyQuery); err != nil {
-		return false
+	if _, err := tty.WriteString(imageQuery); err != nil {
+		return ImageNone
 	}
 	var answer []byte
 	buf := make([]byte, 256)
@@ -150,5 +152,18 @@ func QueryKitty(timeout time.Duration) bool {
 			break
 		}
 	}
-	return bytes.Contains(answer, []byte("\x1b_Gi=31;OK"))
+	return imageFromAnswer(answer)
+}
+
+// imageFromAnswer reads the terminal's answer to imageQuery. A Kitty "OK"
+// gives Kitty graphics; an XTVERSION answer that names iTerm2 gives iTerm2
+// inline images.
+func imageFromAnswer(answer []byte) ImageProtocol {
+	switch {
+	case bytes.Contains(answer, []byte("\x1b_Gi=31;OK")):
+		return ImageKitty
+	case bytes.Contains(answer, []byte("\x1bP>|iTerm2")):
+		return ImageITerm2
+	}
+	return ImageNone
 }
