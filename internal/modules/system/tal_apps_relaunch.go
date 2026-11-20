@@ -8,11 +8,14 @@ package system
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +68,21 @@ func init() { registry.Register(talModule{}) }
 
 func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      talModuleName,
+		Category:    talCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
+	return st.Finish(ctx, talCollect(ctx, st, collectedAt))
+}
+
+// talCollect emits the records of every home through st and writes the
+// counters to st.
+func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
+	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors"} {
+		st.Add(counter, 0)
+	}
 	log.Debug().
 		Msg("tal_apps_relaunch: starting collection")
 
@@ -72,17 +90,18 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 		return err
 	}
 	homes, homeIssues := resolveTALHomes(ctx)
-	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
+	addHomeDiscovery(st, homeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
 		return err
 	}
+	st.Add("homes_count", len(homes))
 	log.Debug().Int("candidate_homes", len(homes)).Msg("tal_apps_relaunch: built home list")
 
 	for _, uh := range homes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := collectTALFromHome(ctx, uh, collectedAt, fn); err != nil {
+		if err := collectTALFromHome(ctx, st, uh, collectedAt); err != nil {
 			return err
 		}
 	}
@@ -112,12 +131,26 @@ func resolveTALHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	return userHomes(ctx)
 }
 
-func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time, fn func(types.Record) error) error {
-	globPattern := filepath.Join(uh.Home, talByHostDir, talGlobPattern)
-	matches, err := filepath.Glob(globPattern)
+func collectTALFromHome(ctx context.Context, st *collection.Status, uh userHome, collectedAt time.Time) error {
+	byHostDir := filepath.Join(uh.Home, talByHostDir)
+	entries, err := os.ReadDir(byHostDir)
 	if err != nil {
-		log.Debug().Err(err).Str("home", uh.Home).Str("glob", globPattern).Msg("tal_apps_relaunch: glob failed; skipping home")
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost directory; skipping")
+			st.Add("byhost_directories_excluded", 1)
+			return nil
+		}
+		// A failed source (OUT-7): source_errors and a collection_error record.
+		log.Debug().Err(err).Str("home", uh.Home).Str("dir", byHostDir).Msg("tal_apps_relaunch: cannot list ByHost directory; skipping home")
+		st.SourceError(byHostDir, err.Error())
+		return st.Emit(talErrorRecord(collectedAt, byHostDir, uh.Username, err))
+	}
+	var matches []string
+	for _, entry := range entries {
+		// talGlobPattern is a valid pattern, so Match returns no error.
+		if ok, _ := filepath.Match(talGlobPattern, entry.Name()); ok {
+			matches = append(matches, filepath.Join(byHostDir, entry.Name()))
+		}
 	}
 	if len(matches) == 0 {
 		log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost loginwindow plist; skipping")
@@ -128,17 +161,17 @@ func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := processTALPlist(ctx, p, uh.Username, collectedAt, fn); err != nil {
+		if err := processTALPlist(ctx, st, p, uh.Username, collectedAt); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// processTALPlist emits the records of one ByHost plist in a home. username
-// is the home's directory-service account, "" for a home with no account
-// (ACQ-6): never an account from the file owner's UID.
-func processTALPlist(ctx context.Context, plistPath, username string, collectedAt time.Time, fn func(types.Record) error) error {
+// processTALPlist emits the records of one ByHost plist in a home through
+// st. username is the home's directory-service account, "" for a home with
+// no account (ACQ-6): never an account from the file owner's UID.
+func processTALPlist(ctx context.Context, st *collection.Status, plistPath, username string, collectedAt time.Time) error {
 	log.Debug().Str("path", plistPath).Msg("tal_apps_relaunch: checking plist")
 
 	fi, err := os.Lstat(plistPath)
@@ -163,7 +196,7 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 			"entry_count": 0,
 			"plist_error": fmt.Sprintf("lstat %s: %v", plistPath, err),
 		}
-		return fn(newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData))
+		return talEmitFile(st, newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData), nil)
 	}
 
 	meta := buildFileMetadata(plistPath, fi)
@@ -278,7 +311,7 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 	if parseErr != nil {
 		fileData["plist_error"] = parseErr.Error()
 	}
-	if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData)); err != nil {
+	if err := talEmitFile(st, newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData), integrityIssues); err != nil {
 		return err
 	}
 
@@ -310,15 +343,18 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 				"entry_parse_error": fmt.Sprintf("entry at index %d is %T, want map[string]any", i, rawEntry),
 				"entry_raw":         rawEntry,
 			}
-			if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+			if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 				return err
 			}
+			st.Add("entries_emitted", 1)
+			st.Add("malformed_entries_emitted", 1)
 			continue
 		}
 		data := buildTALEntry(entryMap, uuid, plistPath, keyName, i, fileMeta)
-		if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+		if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 			return err
 		}
+		st.Add("entries_emitted", 1)
 	}
 
 	log.Debug().
@@ -328,6 +364,39 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 		Msg("tal_apps_relaunch: collected records")
 
 	return nil
+}
+
+// talEmitFile emits one file record through st and counts it. A file record
+// with plist_error lost the entries of that plist: it counts in plist_errors
+// and adds an issue. A symbolic link is not followed by design, so it adds
+// a symlink_not_followed issue, which does not set partial.
+func talEmitFile(st *collection.Status, rec types.Record, integrityIssues []string) error {
+	if err := st.Emit(rec); err != nil {
+		return err
+	}
+	st.Add("files_emitted", 1)
+	plistErr, _ := rec.Data["plist_error"].(string)
+	switch {
+	case plistErr == "":
+	case slices.Contains(integrityIssues, "symbolic_link"):
+		st.Issue(collection.Issue{Kind: "symlink_not_followed", Path: rec.SourcePath, Error: plistErr, Account: rec.Username})
+	default:
+		st.Add("plist_errors", 1)
+		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: plistErr, Account: rec.Username})
+	}
+	return nil
+}
+
+// talErrorRecord is the collection_error record of one failed source
+// (OUT-7).
+func talErrorRecord(collectedAt time.Time, source, username string, err error) types.Record {
+	data := map[string]any{
+		"record_kind": collection.ErrorRecordKind,
+		"source":      source,
+		"path":        source,
+		"error":       err.Error(),
+	}
+	return newTALRecord(collectedAt, collectedAt, "collection status at collection time", source, cachedHostname(), username, data)
 }
 
 func buildTALEntry(entry map[string]any, uuid, plistPath, keyName string, index int, fileMeta map[string]any) map[string]any {

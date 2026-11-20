@@ -1389,14 +1389,15 @@ func TestHomeDiscoveryStatusClasses(t *testing.T) {
 	}
 }
 
-// launch_items has no status record: each failed discovery source (dscl,
-// /Users) is still surfaced as one collection_error record (OUT-7), and the
-// run continues. A cancelled run reports its cause, never a dscl failure.
+// Each failed discovery source (dscl, /Users) is one collection_error record
+// (OUT-7) and one source_errors entry, and the run continues. A cancelled
+// run reports its cause, never a dscl failure.
 func TestLaunchdSurfacesDsclFailure(t *testing.T) {
-	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs
+	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir
 	t.Cleanup(func() {
-		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs
+		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides
 	})
+	launchdOverridesDir = t.TempDir()
 	activeGUIUserUID = func() uint64 { return 0 }
 	agents := t.TempDir()
 	if err := os.WriteFile(filepath.Join(agents, "com.example.agent.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
@@ -1428,7 +1429,7 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 			launchdUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) {
 				return nil, []dsclDiscoveryIssue{tc.issue}
 			}
-			recs, err := collectSystemTestModule(ctx, launchdModule{}, nil)
+			recs, status, err := collectLaunchd(t, ctx)
 			if tc.cancel {
 				if !errors.Is(err, cause) || len(recs) != 0 {
 					t.Fatalf("collect = %+v, %v; want no record and the cancellation cause", recs, err)
@@ -1444,6 +1445,10 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 			if recs[1].Data["label"] != "com.example.agent" {
 				t.Errorf("second record = %+v, want the agent record", recs[1])
 			}
+			source, _ := tc.want["source"].(string)
+			if want := map[string]string{source: tc.issue.ParseError}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+				t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
+			}
 		})
 	}
 }
@@ -1452,10 +1457,11 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 // a home with no account (ACQ-6): never the account that owns the file's UID
 // today. A global agent outside any home falls back to the file owner.
 func TestLaunchdHomeAttribution(t *testing.T) {
-	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs
+	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir
 	t.Cleanup(func() {
-		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs
+		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides
 	})
+	launchdOverridesDir = t.TempDir()
 	writeAgent := func(dir, label string) {
 		t.Helper()
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1478,7 +1484,7 @@ func TestLaunchdHomeAttribution(t *testing.T) {
 	launchdUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) {
 		return []userHome{{Home: departed, UID: ownerUID(t, departed)}, {Home: alice, UID: 501, Username: "alice"}}, nil
 	}
-	recs, err := collectSystemTestModule(t.Context(), launchdModule{}, nil)
+	recs, _, err := collectLaunchd(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}

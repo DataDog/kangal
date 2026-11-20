@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -17,9 +17,9 @@ The ByHost login-window plist can list applications to reopen after logout or re
 
 ### What Kangal collects
 
-Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A discovery failure can look like zero matches.[^source]
+Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A ByHost directory that Kangal cannot list is a failed source, not zero matches.[^source]
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. This module has no status record, so it does not report other home-discovery issues.
+User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -31,13 +31,27 @@ One source plist, including a failed read or malformed relaunch array.
 
 ### `entry`
 
-One array member, including a malformed member with its source value. There is no terminal status record.
+One array member, including a malformed member with its source value.
 
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source. `data.source` is `dscl` or `/Users`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text. A `dscl` record also has `data.kind`. Other records also have `data.path`.
 
-The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`. In the field reference, "Always" means on every `file` and `entry` record.
+The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`.
+
+### `collection_status`
+
+The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
+
+- `homes_count`: the number of discovered homes.
+- `byhost_directories_excluded`: homes without a `Library/Preferences/ByHost` directory.
+- `files_emitted`: `file` records.
+- `entries_emitted`: `entry` records, malformed members included.
+- `malformed_entries_emitted`: `entry` records for a member that is not a dictionary. The record keeps the source value, so this counter does not set `partial`.
+- `plist_errors`: `file` records with `plist_error`, except symbolic links. Each one is also a `plist` issue in `source_issues`. A symbolic link is a `symlink_not_followed` issue.
+- `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+
+In the field reference, "Always" means on every `file` and `entry` record.
 
 ## Data formatting
 
@@ -65,7 +79,7 @@ Source plist modification time after successful `Lstat`. It is a file-change tim
 
 **Source:** Source ByHost plist path
 
-Source ByHost plist path. Always. A `collection_error` record has `dscl` or `/Users`.
+Source ByHost plist path. Always. A `collection_error` record has its `data.source`.
 
 ### `username`
 
@@ -77,19 +91,19 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error` records.
+A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error` records for `dscl` and `/Users`. A `collection_error` record for a ByHost directory has the account name of the home.
 
 ### `data.record_kind`
 
 **Source:** ByHost login-window plist or its collection result
 
-`file`, `entry`, or `collection_error`. Always, on every record.
+`file`, `entry`, `collection_error`, or `collection_status`. Always, on every record.
 
 ### `data.source`
 
 **Source:** Kangal derivation
 
-The failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Included only on `collection_error` records.
+The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`), or the path of a ByHost directory that Kangal cannot list. Included only on `collection_error` records.
 
 ### `data.error`
 
@@ -163,7 +177,7 @@ Source `BundleID`. Only when a nonempty string.
 
 **Source:** Source entry — `Path`
 
-Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users`, the path `/Users`.
+Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source.
 
 ### `data.hide`
 
@@ -397,6 +411,37 @@ path needs investigation. It does not show maliciousness.
       "owner_group": "staff",
       "hostname": "john-mac"
     }
+  }
+}
+```
+
+### Status record
+
+```json
+{
+  "module": "tal_apps_relaunch",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-06-04T11:30:00.000000000Z",
+  "event_time": "2026-06-04T11:30:00.000000000Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": false,
+    "records_emitted": 3,
+    "homes_count": 2,
+    "byhost_directories_excluded": 1,
+    "files_emitted": 1,
+    "entries_emitted": 2,
+    "malformed_entries_emitted": 0,
+    "plist_errors": 0,
+    "accounts_excluded": 0,
+    "homes_excluded": 0,
+    "source_issue_count": 0
   }
 }
 ```

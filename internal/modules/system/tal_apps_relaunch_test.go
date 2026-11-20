@@ -17,6 +17,7 @@ import (
 
 	"howett.net/plist"
 
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -64,13 +65,26 @@ func setTALHomes(t *testing.T, homes ...string) {
 	t.Cleanup(func() { testHomeDirs = nil })
 }
 
+// collectTAL runs the module, checks its status record and returns the
+// records before the status record.
 func collectTAL(t *testing.T) []types.Record {
+	t.Helper()
+	recs, _ := collectTALWithStatus(t)
+	return recs
+}
+
+// collectTALWithStatus runs the module, checks its status record and
+// returns the records before the status record and the status record.
+func collectTALWithStatus(t *testing.T) ([]types.Record, types.Record) {
 	t.Helper()
 	recs, err := collectSystemTestModule(t.Context(), talModule{}, nil)
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	return recs
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	return recs[:len(recs)-1], recs[len(recs)-1]
 }
 
 func TestTALAppsRelaunchHappyPath(t *testing.T) {
@@ -956,16 +970,16 @@ func TestTALUUIDFromPath(t *testing.T) {
 	}
 }
 
-// tal_apps_relaunch has no status record: a dscl failure is still a failed
-// source, so it emits one collection_error record (OUT-7).
+// A dscl failure is a failed source: one collection_error record (OUT-7)
+// and source_errors["dscl"] in the status record.
 func TestTALSurfacesDsclFailure(t *testing.T) {
 	setHomeDiscoveryFixture(t, nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "exit status 1"}}, nil)
-	recs, err := collectSystemTestModule(t.Context(), talModule{}, nil)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
+	recs, status := collectTALWithStatus(t)
 	if len(recs) != 1 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != "dscl" || recs[0].Data["error"] != "exit status 1" {
 		t.Fatalf("records = %+v, want one dscl collection_error", recs)
+	}
+	if got := status.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"dscl": "exit status 1"}) || status.Data["partial"] != true {
+		t.Errorf("status source_errors = %v, partial = %v; want the dscl error and partial", got, status.Data["partial"])
 	}
 }
 
@@ -1009,7 +1023,7 @@ func TestTALHomeAttributionAndDiscoveryFailures(t *testing.T) {
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}}
 	}
 	recs, err := collectSystemTestModule(ctx, talModule{}, nil)
-	if !errors.Is(err, cause) || len(recs) != 0 {
-		t.Fatalf("cancelled collect = %+v, %v; want no record and the cause", recs, err)
+	if !errors.Is(err, cause) || len(recs) != 1 || recs[0].Data["termination"] != "cancelled" {
+		t.Fatalf("cancelled collect = %+v, %v; want only the cancelled status record and the cause", recs, err)
 	}
 }

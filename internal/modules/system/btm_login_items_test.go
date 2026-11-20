@@ -204,7 +204,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestBTMLoginItemsMissingArtifact(t *testing.T) {
 	home := t.TempDir()
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect should not fail: %v", err)
 	}
@@ -282,7 +282,7 @@ func TestBTMLoginItemsEmitsRecords(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestBTMLoginItemsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := collectSystemTestModule(ctx, btmLoginItemsModule{}, nil)
+	_, err := collectBTM(t, ctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context canceled, got %v", err)
 	}
@@ -353,7 +353,7 @@ func TestBTMLoginItemsUserElection(t *testing.T) {
 				t.Fatalf("write fixture: %v", err)
 			}
 			setBTMLegacyHomeFixture(t, home)
-			recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+			recs, err := collectBTM(t, t.Context())
 			if err != nil {
 				t.Fatalf("collect: %v", err)
 			}
@@ -401,7 +401,7 @@ func TestBTMLoginItemsParseErrorRecord(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect corrupt fixture: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestBTMLoginItemsMissingObjectsRecord(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect missing objects fixture: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestBTMLoginItemsUnreconciledObjects(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect unreconciled fixture: %v", err)
 	}
@@ -500,7 +500,7 @@ func TestBTMLoginItemsNonUIDInternalItemReference(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect non-uid fixture: %v", err)
 	}
@@ -536,7 +536,7 @@ func TestBTMLoginItemsDanglingInternalReference(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect dangling fixture: %v", err)
 	}
@@ -676,12 +676,12 @@ func TestBTMSystemStoreCollect(t *testing.T) {
 
 	// Stub the dscl-backed username resolver so the test is hermetic.
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{userUUID: "alice"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -748,12 +748,12 @@ func TestBTMSystemStoreDisabledAndScope(t *testing.T) {
 	}
 	setBTMSystemStoreFixtures(t, dir)
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{rootUUID: "root"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{rootUUID: "root"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -786,12 +786,12 @@ func TestBTMSystemStoreSurfacesNonObjectBucketMember(t *testing.T) {
 	}
 	setBTMSystemStoreFixtures(t, dir)
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{userUUID: "alice"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -988,9 +988,9 @@ func writeFixtureModernBTM(dir, userUUID string, disposition, itemType int64, ex
 	return f.Close()
 }
 
-// btm_login_items has no status record: each failed discovery source (dscl,
-// /Users) is still one collection_error record (OUT-7). A cancelled run
-// returns its cause, never a dscl failure.
+// Each failed discovery source (dscl, /Users) is one collection_error
+// record (OUT-7) and one source_errors entry. A cancelled run returns its
+// cause, never a dscl failure.
 func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 	original := btmLoginItemTargetsResolver
 	t.Cleanup(func() { btmLoginItemTargetsResolver = original })
@@ -1001,9 +1001,15 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 			{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "permission denied"},
 		}
 	}
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, status, err := collectBTMWithStatus(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect: %v", err)
+	}
+	if want := map[string]string{"dscl": "exit status 1", "/Users": "permission denied"}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+		t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
+	}
+	if status.Data["accounts_excluded"] != 1 {
+		t.Errorf("status accounts_excluded = %v, want 1", status.Data["accounts_excluded"])
 	}
 	var got []map[string]any
 	for _, rec := range recs {
@@ -1023,7 +1029,7 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 		cancel(cause) // cancelled while dscl runs
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}}
 	}
-	recs, err = collectSystemTestModule(ctx, btmLoginItemsModule{}, nil)
+	recs, err = collectBTM(t, ctx)
 	if !errors.Is(err, cause) || len(recs) != 0 {
 		t.Fatalf("cancelled collect = %+v, %v; want no record and the cause", recs, err)
 	}
@@ -1057,7 +1063,7 @@ func TestBTMLoginItemsHomeAttribution(t *testing.T) {
 		t.Fatalf("writeFixtureBTM: %v", err)
 	}
 	setBTMLoginItemTargets(t, btmLoginItemTarget{Home: departed, BTMPath: filepath.Join(departed, btmLoginItemsRelPath), Kind: btmLoginItemSourceBTMUserFile})
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil || len(recs) == 0 {
 		t.Fatalf("collect: %v, %d records", err, len(recs))
 	}

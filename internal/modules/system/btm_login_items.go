@@ -91,6 +91,31 @@ func init() { registry.Register(btmLoginItemsModule{}) }
 var _ registry.Module = btmLoginItemsModule{}
 
 func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      btmLoginItemsModuleName,
+		Category:    btmLoginItemsCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
+	return st.Finish(ctx, m.collect(ctx, run, st, collectedAt))
+}
+
+// btmRecordCounters maps each data record_kind to its status counter.
+var btmRecordCounters = map[string]string{
+	btmLoginItemKindItem:      "items_emitted",
+	btmLoginItemKindContainer: "containers_emitted",
+	btmLoginItemKindFile:      "files_emitted",
+	btmLoginItemKindReference: "unresolved_references_emitted",
+}
+
+// collect emits the records of every BTM store through st and writes the
+// counters to st.
+func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, st *collection.Status, collectedAt time.Time) error {
+	for _, counter := range []string{"stores_count", "stores_excluded", "access_errors", "parse_errors",
+		"items_emitted", "containers_emitted", "files_emitted", "unresolved_references_emitted"} {
+		st.Add(counter, 0)
+	}
 	if ctx.Err() != nil {
 		log.Debug().Err(ctx.Err()).Msg("btm_login_items: context already cancelled at Stream entry")
 		return ctx.Err()
@@ -111,13 +136,25 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 	log.Debug().Msg("btm_login_items: starting collection")
 
 	targets, homeIssues := btmLoginItemTargetsResolver(ctx)
-	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, btmLoginItemsModuleName, btmLoginItemsCategory, time.Now().UTC(), homeIssues); err != nil {
+	addHomeDiscovery(st, homeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, btmLoginItemsModuleName, btmLoginItemsCategory, collectedAt, homeIssues); err != nil {
 		return err
 	}
+	st.Add("stores_count", len(targets))
 	log.Debug().Int("candidate_targets", len(targets)).Msg("btm_login_items: built target list")
 
+	emit := func(rec types.Record) error {
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		if kind, _ := rec.Data["record_kind"].(string); btmRecordCounters[kind] != "" {
+			st.Add(btmRecordCounters[kind], 1)
+		}
+		return nil
+	}
+
 	var systemUserNames map[string]string
+	userNamesLoaded := false
 
 	for _, target := range targets {
 		if ctx.Err() != nil {
@@ -133,13 +170,16 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 			// never mistaken for an absence of login items.
 			if errors.Is(err, fs.ErrNotExist) {
 				log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: artifact absent; skipping")
+				st.Add("stores_excluded", 1)
 				continue
 			}
 			log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: cannot access artifact; emitting error record")
 			rec := buildBTMLoginItemsAccessErrorRecord(target, err)
-			if emitErr := fn(rec); emitErr != nil {
+			if emitErr := emit(rec); emitErr != nil {
 				return emitErr
 			}
+			st.Add("access_errors", 1)
+			st.Issue(collection.Issue{Kind: "access", Path: target.BTMPath, Error: err.Error(), Account: target.Username})
 			continue
 		}
 
@@ -150,17 +190,32 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 		if parseErr != nil {
 			log.Debug().Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: failed to parse artifact; emitting error record")
 			rec := buildBTMLoginItemsErrorRecord(target, meta, eventTime, eventDesc, parseErr, raw)
-			if err := fn(rec); err != nil {
+			if err := emit(rec); err != nil {
 				return err
 			}
+			st.Add("parse_errors", 1)
+			st.Issue(collection.Issue{Kind: "parse", Path: target.BTMPath, Error: parseErr.Error(), Account: target.Username})
 			continue
 		}
 
 		var records []types.Record
 		switch parsed.Schema {
 		case btmSchemaModern:
-			if systemUserNames == nil {
-				systemUserNames = btmUserNameResolver(ctx)
+			if !userNamesLoaded {
+				userNamesLoaded = true
+				var namesErr error
+				systemUserNames, namesErr = btmUserNameResolver(ctx)
+				if namesErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					// A failed source (OUT-7): the records keep their GeneratedUID,
+					// but they name no user.
+					st.SourceError(btmGeneratedUIDSource, namesErr.Error())
+					if err := st.Emit(btmErrorRecord(collectedAt, btmGeneratedUIDSource, namesErr)); err != nil {
+						return err
+					}
+				}
 			}
 			records = buildModernBTMRecords(target, meta, eventTime, eventDesc, parsed.Modern, systemUserNames)
 		case btmSchemaLegacy:
@@ -174,8 +229,10 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 			// this branch is defensive. If it is ever reached, emit an error
 			// record rather than dropping the artifact silently.
 			log.Debug().Str("path", target.BTMPath).Msg("btm_login_items: unknown archive schema; emitting error record")
-			records = []types.Record{buildBTMLoginItemsErrorRecord(target, meta, eventTime, eventDesc,
-				fmt.Errorf("unknown archive schema %q", parsed.Schema), raw)}
+			schemaErr := fmt.Errorf("unknown archive schema %q", parsed.Schema)
+			st.Add("parse_errors", 1)
+			st.Issue(collection.Issue{Kind: "parse", Path: target.BTMPath, Error: schemaErr.Error(), Account: target.Username})
+			records = []types.Record{buildBTMLoginItemsErrorRecord(target, meta, eventTime, eventDesc, schemaErr, raw)}
 		}
 		for i := range records {
 			if ctx.Err() != nil {
@@ -184,7 +241,7 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 			if err := enrichBTMLoginItemSigning(ctx, &records[i], sha1Handle, codeSignHandle, bundleHandle); err != nil {
 				return err
 			}
-			if err := fn(records[i]); err != nil {
+			if err := emit(records[i]); err != nil {
 				return err
 			}
 		}
@@ -194,6 +251,21 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 
 	log.Debug().Int("targets_processed", len(targets)).Msg("btm_login_items: collection complete")
 	return nil
+}
+
+// btmGeneratedUIDSource is the source name of the dscl GeneratedUID
+// listing.
+const btmGeneratedUIDSource = "dscl GeneratedUID"
+
+// btmErrorRecord is the collection_error record of one failed source
+// (OUT-7).
+func btmErrorRecord(collectedAt time.Time, source string, err error) types.Record {
+	return newRecord(btmLoginItemsModuleName, btmLoginItemsCategory, "kangal", collectedAt, collectedAt,
+		"collection status at collection time", source, cachedHostname(), "", map[string]any{
+			"record_kind": collection.ErrorRecordKind,
+			"source":      source,
+			"error":       err.Error(),
+		})
 }
 
 type btmLoginItemTarget struct {
@@ -1203,14 +1275,20 @@ func btmUserScope(uuid, username string) string {
 // package var so tests can stub out the dscl invocation.
 var btmUserNameResolver = loadBTMGeneratedUIDMap
 
-func loadBTMGeneratedUIDMap(ctx context.Context) map[string]string {
+// loadBTMGeneratedUIDMap returns the GeneratedUID map from dscl. It returns
+// an error when dscl fails.
+func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, dsclTimeout)
 	defer cancel()
 
 	out, err := exec.CommandContext(callCtx, "dscl", ".", "-list", "/Users", "GeneratedUID").Output()
 	if err != nil {
 		log.Debug().Err(err).Msg("btm_login_items: dscl GeneratedUID enumeration failed")
-		return nil
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w; %s", err, dsclStderrDetail(exitErr.Stderr))
+		}
+		return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w", err)
 	}
 
 	names := make(map[string]string)
@@ -1223,7 +1301,7 @@ func loadBTMGeneratedUIDMap(ctx context.Context) map[string]string {
 		guid := strings.ToUpper(fields[len(fields)-1])
 		names[guid] = username
 	}
-	return names
+	return names, nil
 }
 
 func collectBTMItems(objects []any) map[int]parsedBTMItem {

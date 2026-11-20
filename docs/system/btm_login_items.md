@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -16,7 +16,7 @@ Background Task Manager stores login-item and background-task state.[^1] Its ena
 
 Kangal reads modern system BTM stores and legacy per-user archives. It emits item records and fallback records for source mismatches. Legacy login-item plists are outside this module.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. This module has no status record, so it does not report other home-discovery issues.
+User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -38,9 +38,23 @@ A legacy container reference does not resolve to a `BackgroundItem`, or a modern
 
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source. `data.source` is `dscl` or `/Users`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
+A source failed. Kangal emits one record for each failed source. `data.error` gives the failure text. `data.source` is one of these sources:
+
+- `dscl` or `/Users`: a home-discovery source. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
+- `dscl GeneratedUID`: the list of account GeneratedUID values. Modern records then have no account name, so `username` gives the scope.
 
 The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`.
+
+### `collection_status`
+
+The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
+
+- `stores_count`: the candidate BTM store paths, legacy and modern.
+- `stores_excluded`: candidate paths that do not exist. Most homes have no legacy store.
+- `access_errors`: stores that exist but that Kangal cannot `Lstat`. Each one is also an `access` issue in `source_issues` and a `file` record with `access_error`.
+- `parse_errors`: stores that Kangal cannot read or decode. Each one is also a `parse` issue in `source_issues` and a `file` record with `parse_error`.
+- `items_emitted`, `containers_emitted`, `files_emitted` and `unresolved_references_emitted`: the records of each kind.
+- `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
 ## Data formatting
 
@@ -90,13 +104,13 @@ BTM file birth time, or modification time when birth time is unavailable. UTC RF
 
 **Source:** BTM archive or Kangal derivation
 
-`file creation time` or `file modification time`. Empty on `access_error` records. `collection status at collection time` on `collection_error` records.
+`file creation time` or `file modification time`. Empty on `access_error` records. `collection status at collection time` on `collection_error` records. `collection_time (status record)` on the `collection_status` record.
 
 ### `data.record_kind`
 
 **Source:** BTM archive or Kangal derivation
 
-Derived: `item`, `container`, `file`, `unresolved_reference`, or `collection_error`. See Record kinds.
+Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`, or `collection_status`. See Record kinds.
 
 **file conditions**
 
@@ -104,19 +118,19 @@ Kangal includes raw bytes with decode failures only when the read returned non-e
 
 **unresolved_reference conditions**
 
-A missing file produces no record. Valid empty stores and modern nil/`$null` padding can also produce no records. This module emits no final `collection_status` record. No output alone does not prove full collection.
+A missing file produces no record. Valid empty stores and modern nil/`$null` padding can also produce no records. Use the `collection_status` record to see if the collection is complete.
 
 ### `data.source`
 
 **Source:** Kangal derivation
 
-The failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Included only on `collection_error` records.
+The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`), or `dscl GeneratedUID` (the list of account GeneratedUID values). Included only on `collection_error` records.
 
 ### `data.error`
 
 **Source:** Kangal derivation
 
-The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source. For a `dscl` or `dscl GeneratedUID` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
 
@@ -877,6 +891,47 @@ are not a macOS bookmark. The length and SHA-1 match these bytes.
     "seen_in_container": true,
     "seen_as_item": true,
     "match_fingerprint": "container=00000000-0000-4000-8000-000000000107|item=00000000-0000-4000-8000-000000000108"
+  }
+}
+```
+
+### Status record
+
+```json
+{
+  "module": "btm_login_items",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-06-04T11:30:00.000000000Z",
+  "event_time": "2026-06-04T11:30:00.000000000Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": true,
+    "records_emitted": 6,
+    "stores_count": 4,
+    "stores_excluded": 2,
+    "access_errors": 1,
+    "parse_errors": 0,
+    "items_emitted": 5,
+    "containers_emitted": 0,
+    "files_emitted": 1,
+    "unresolved_references_emitted": 0,
+    "accounts_excluded": 0,
+    "homes_excluded": 0,
+    "source_issue_count": 1,
+    "source_issues": [
+      {
+        "kind": "access",
+        "path": "/var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm",
+        "error": "lstat /var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm: permission denied",
+        "account": "root"
+      }
+    ]
   }
 }
 ```
