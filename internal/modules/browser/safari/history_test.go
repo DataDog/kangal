@@ -15,6 +15,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -54,17 +55,25 @@ func TestSafariFixture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 record, got %d", len(recs))
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 1 visit record and 1 status record, got %d records", len(recs))
 	}
 	if got, want := recs[0].Module, (module{}).Name(); got != want {
 		t.Errorf("module = %q, want registered name %q", got, want)
 	}
+	status := recs[1].Data
+	if status["visits_emitted"] != 1 || status["partial"] != false {
+		t.Errorf("status visits_emitted = %v, partial = %v, want 1 and false", status["visits_emitted"], status["partial"])
+	}
 }
 
-// TestSafariHistoryStreamStopsOnCallbackError verifies that an unreadable
-// History.db is skipped, while a callback failure is returned instead of being
-// treated as a per-user query failure.
+// TestSafariHistoryStreamStopsOnCallbackError verifies that a History.db
+// without the history tables gives an unsupported_schema issue and the run
+// continues. A callback failure is returned and is not a per-user query
+// failure.
 func TestSafariHistoryStreamStopsOnCallbackError(t *testing.T) {
 	root := t.TempDir()
 	homes := []string{filepath.Join(root, "alice"), filepath.Join(root, "bob"), filepath.Join(root, "carol")}
@@ -94,8 +103,16 @@ func TestSafariHistoryStreamStopsOnCallbackError(t *testing.T) {
 	if err != nil {
 		t.Errorf("Stream() error = %v, want nil after skipping the unreadable History.db", err)
 	}
-	if len(records) != 2 {
-		t.Errorf("Stream() emitted %d records, want 2", len(records))
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if len(records) != 3 {
+		t.Fatalf("Stream() emitted %d records, want 2 visits and 1 status", len(records))
+	}
+	status := records[2].Data
+	issues, _ := status["source_issues"].([]map[string]any)
+	if status["partial"] != true || len(issues) != 1 || issues[0]["kind"] != "unsupported_schema" {
+		t.Errorf("status partial = %v, source_issues = %v, want partial and one unsupported_schema issue", status["partial"], status["source_issues"])
 	}
 
 	sentinel := errors.New("sink failed")

@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Plist + SQLite<br>
 **Default paths**: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db`<br>
 **Source code**: `internal/modules/browser/safari/notifications.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -28,7 +28,7 @@ Kangal reads `PushNotifications.plist` and selected rows from `PerSitePreference
 
 ### Plist record
 
-One flattened aggregate or source array item. The module emits no record-kind discriminator.
+One flattened aggregate or source array item. The record has no `record_kind`.
 
 ### Preference record
 
@@ -36,13 +36,38 @@ One matching database row selected by the schema heuristic.
 
 ### File metadata record
 
-Metadata only after a plist open or decode failure following a successful `Stat`.
+Metadata only after a plist open or decode failure, or for a root that is not an array or a dictionary.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path. The status record uses the same key in `source_errors`.
+- `path`: the source path.
+- `stage`: the step that failed. One of `stat`, `open`, `decode`, `stage`, `query`.
+- `error`: the error text.
+
+The record uses the collection time as `event_time`, with `collection time`.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../status-record.md) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `artifacts_excluded`: the number of `PushNotifications.plist` and `PerSitePreferences.db` files that do not exist.
+- `push_notifications_emitted`: the number of plist records.
+- `metadata_emitted`: the number of file metadata records.
+- `preferences_emitted`: the number of preference records.
+- `row_scan_errors`: the number of database rows that Kangal could not scan. Each row also gives a `row_scan` issue.
+
+A plist root that is not an array or a dictionary gives an `unsupported_schema` issue.
 
 ## Data formatting
 
-A plist dictionary produces one flattened aggregate record. Arrays under `PushNotifications`, `Notifications` and `Sites` also produce per-item records. Thus the same source values can occur in multiple records. A top-level array produces per-item records. Unsupported scalar roots produce nothing.
+A plist dictionary produces one flattened aggregate record. Arrays under `PushNotifications`, `Notifications` and `Sites` also produce per-item records. Thus the same source values can occur in multiple records. A top-level array produces per-item records. An unsupported scalar root produces file metadata and an `unsupported_schema` issue.
 
-Open or decode failure after `Stat` produces file metadata only. Failed `Stat` produces nothing.
+An open or decode failure after `Stat` produces a `collection_error` record and file metadata. A failed `Stat` produces a `collection_error` record, except for an absent file.
 
 For each database table, the parser selects the first available column in each list:
 
@@ -50,9 +75,9 @@ For each database table, the parser selects the first available column in each l
 - Value: `value`, `setting`, `permission`.
 - Domain: `domain`, `host`, `origin`, `website`.
 
-All three columns are required. The parser keeps rows only when the key contains `notification` or `push`, without case sensitivity. It does not collect other columns or unmatched tables. Database, table, query and row failures can produce no records.
+All three columns are required. The parser keeps rows only when the key contains `notification` or `push`, without case sensitivity. It does not collect other columns or unmatched tables. A staging, open, table list, column list or query failure produces a `collection_error` record. Records from earlier tables of the same database stay in the output. A row scan failure gives a `row_scan` issue.
 
-This module adds no `record_kind`, `collection_status`, `collection_error` or `evidence_chunk`. Empty output does not prove that no permissions exist. Source reads can follow symbolic links. Database staging copies the database and attempts `-wal`, `-shm` and `-journal` sidecars separately. This is not an atomic snapshot. Some failures have debug logs; others have no log.
+Empty output with `partial: false` does not prove that no permissions exist. Source reads can follow symbolic links. Database staging copies the database and attempts `-wal`, `-shm` and `-journal` sidecars separately. This is not an atomic snapshot.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -228,6 +253,38 @@ Selected value column; bytes become base64 strings. Database records only.
   "collection_id": "",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A status record for a home without `PushNotifications.plist` and without `PerSitePreferences.db`:
+
+```json
+{
+  "module": "safari_notifications",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 2,
+    "homes_count": 1,
+    "metadata_emitted": 0,
+    "partial": false,
+    "preferences_emitted": 0,
+    "push_notifications_emitted": 0,
+    "record_kind": "collection_status",
+    "records_emitted": 0,
+    "row_scan_errors": 0,
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

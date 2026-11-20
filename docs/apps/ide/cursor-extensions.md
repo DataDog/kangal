@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
 **Default paths**: `~/.cursor/extensions` (and user-specific equivalents)<br>
 **Source code**: `internal/modules/apps/ide/cursor.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -17,7 +17,7 @@ Cursor manifests contain extension identity and function information. They do no
 
 ### What Kangal collects
 
-Kangal reads manifests from fixed `.cursor/extensions` roots and adds directory metadata and matching index entries.[^2] Unreadable sources can produce no record. The module emits no terminal status. Empty output can result from empty or skipped sources.
+Kangal reads manifests from fixed `.cursor/extensions` roots and adds directory metadata and matching index entries.[^2] An unreadable source gives a `collection_error` record. The module ends with a `collection_status` record. Empty output can result from empty sources.
 
 ## Artifacts used
 
@@ -29,7 +29,27 @@ Kangal reads manifests from fixed `.cursor/extensions` roots and adds directory 
 
 ### Extension record
 
-One manifest that Kangal can read and parse, with directory metadata and available index enrichment. The module adds no discriminator or terminal status.[^2]
+One manifest that Kangal can read and parse, with directory metadata and available index enrichment. The record has no `record_kind`.[^2]
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.cursor/extensions` root, each `extensions.json` and each extension `package.json`. An absent root or an absent `extensions.json` is not a failure. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
+- `path`: the source path. It is not present for `home_discovery`.
+- `stage`: the step that failed. One of `discover`, `stat`, `read`, `read_dir`.
+- `error`: the error text. A JSON parse error starts with `parse:`.
+
+The record uses the collection time as `event_time`, with `collection time`. `username` is the owner of the failed path, when Kangal can find it.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../status-record.md) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `extensions_emitted`: the number of extension records.
+- `artifacts_excluded`: the number of extensions roots and `extensions.json` files that do not exist. A root that is not a directory also counts here.
 
 ## Data formatting
 
@@ -44,7 +64,7 @@ Derived timestamps use UTC RFC3339Nano, without trailing fractional zeros that a
 Unavailable directory times use `0001-01-01T00:00:00Z`.
 Copying, moving or replacing a directory can change its timestamps; they do not show initial installation time.
 
-Only the fixed extension roots are in scope. Hidden entries and unreadable or invalid manifests can produce no record. An unreadable or invalid index adds no index-derived values.
+Only the fixed extension roots are in scope. Hidden entries produce no record. An unreadable or invalid manifest gives a `collection_error` record and no extension record. An unreadable or invalid index gives a `collection_error` record and adds no index-derived values.
 
 Index identifiers must have the same case as the calculated identifier. If an identifier occurs more than once, the last entry wins.[^2]
 
@@ -345,6 +365,63 @@ Illustrative record; no current live provenance record is available.
   "tool": "kangal",
   "tool_version": "0.1.0",
   "collection_id": "example-collection"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A `collection_error` record for a `package.json` that Kangal cannot parse:
+
+```json
+{
+  "module": "cursor_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection time",
+  "source_path": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "error": "parse: invalid character 'n' looking for beginning of object key string",
+    "path": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
+    "record_kind": "collection_error",
+    "source": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
+    "stage": "read"
+  }
+}
+```
+
+The status record of the same run:
+
+```json
+{
+  "module": "cursor_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 0,
+    "extensions_emitted": 1,
+    "homes_count": 1,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 2,
+    "source_errors": {
+      "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json": "read: parse: invalid character 'n' looking for beginning of object key string"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Plist + filesystem<br>
 **Default paths**: `~/Library/Safari/Extensions/Extensions.plist`, `~/Library/Safari/Extensions/`<br>
 **Source code**: `internal/modules/browser/safari/extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -28,17 +28,41 @@ Kangal reads `Installed Extensions` from `Extensions.plist` and lists readable e
 
 ### Plist entry
 
-One item from `Installed Extensions`. The module emits no record-kind discriminator.
+One item from `Installed Extensions`. The record has no `record_kind`.
 
 ### Directory entry
 
-One readable entry in the Extensions directory, including other files and directories.
+One entry in the Extensions directory, including other files and directories. When Kangal cannot read the entry metadata, the record has `name`, `is_dir`, `stat_error` and `evidence_partial: true`. It then uses the collection time with `collection time`.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path. The status record uses the same key in `source_errors`.
+- `path`: the source path.
+- `stage`: the step that failed. One of `stat`, `open`, `decode`, `read_dir`.
+- `error`: the error text.
+
+The record uses the collection time as `event_time`, with `collection time`.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../status-record.md) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `artifacts_excluded`: the number of `Extensions.plist` files and Extensions directories that do not exist.
+- `extensions_emitted`: the number of plist entry records.
+- `directory_entries_emitted`: the number of directory entry records.
+- `entry_stat_errors`: the number of directory entries whose metadata Kangal could not read. Each entry also gives a `stat` issue.
+
+A plist root that is not a dictionary gives an `unsupported_schema` issue.
 
 ## Data formatting
 
-A dictionary root with an `Installed Extensions` array produces one record per item. Other roots, missing arrays and decode failures produce no plist records. The directory listing produces one record per readable entry, including other files and directories.
+A dictionary root with an `Installed Extensions` array produces one record per item. Other roots, missing arrays and decode failures produce no plist records. The directory listing produces one record per entry, including other files and directories.
 
-Unreadable sources or entries can produce no records. Some failures have debug logs; others have no log. Empty output does not prove that no extensions exist. This module adds no `record_kind`, `collection_status`, `collection_error` or `evidence_chunk`. Plist reads use `Open`, which can follow symbolic links.
+A source that Kangal cannot read produces a `collection_error` record, except for an absent file or directory. A root that is not a dictionary gives an `unsupported_schema` issue. Empty output with `partial: false` does not prove that no extensions exist. Plist reads use `Open`, which can follow symbolic links.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -209,6 +233,37 @@ Source fields or file metadata.
   "collection_id": "",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A status record for a home without `Extensions.plist` and without an Extensions directory:
+
+```json
+{
+  "module": "safari_extensions",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 2,
+    "directory_entries_emitted": 0,
+    "entry_stat_errors": 0,
+    "extensions_emitted": 0,
+    "homes_count": 1,
+    "partial": false,
+    "record_kind": "collection_status",
+    "records_emitted": 0,
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

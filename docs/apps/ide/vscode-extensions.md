@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
 **Default paths**: `~/.vscode/extensions` (and user-specific equivalents)<br>
 **Source code**: `internal/modules/apps/ide/vscode.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -21,12 +21,33 @@ Kangal reads manifests, matching index entries and directory metadata from fixed
 
 ## Record kinds
 
-The module emits one extension record for each manifest that it can read and decode.
-It does not emit status, error, partial, or chunk records.
-Unreadable directories and unreadable or invalid manifests produce debug logs but no records.
-If the index cannot be read or decoded, extension records have no index enrichment.
-An empty result does not prove that no extensions exist.
+### Extension record
+
+The module emits one extension record for each manifest that it can read and decode. The record has no `record_kind`.
+An unreadable directory and an unreadable or invalid manifest each give a `collection_error` record.
+If the index cannot be read or decoded, a `collection_error` record shows it, and extension records have no index enrichment.
+An empty result with `partial: false` does not prove that no extensions exist.
 The module can read extension directories and manifests through symbolic links.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.vscode/extensions` root, each `extensions.json` and each extension `package.json`. An absent root or an absent `extensions.json` is not a failure. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
+- `path`: the source path. It is not present for `home_discovery`.
+- `stage`: the step that failed. One of `discover`, `stat`, `read`, `read_dir`.
+- `error`: the error text. A JSON parse error starts with `parse:`.
+
+The record uses the collection time as `event_time`, with `collection time`. `username` is the owner of the failed path, when Kangal can find it.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../status-record.md) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `extensions_emitted`: the number of extension records.
+- `artifacts_excluded`: the number of extensions roots and `extensions.json` files that do not exist. A root that is not a directory also counts here.
 
 ## Data formatting
 
@@ -282,6 +303,63 @@ This illustrative record corrects the earlier example structure. Its live proven
   "tool": "kangal",
   "tool_version": "0.1.0",
   "collection_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A `collection_error` record for a `package.json` that Kangal cannot parse:
+
+```json
+{
+  "module": "vscode_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "john.doe",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection time",
+  "source_path": "/Users/john.doe/.vscode/extensions/acme.bad-1.0.0/package.json",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "error": "parse: invalid character 'n' looking for beginning of object key string",
+    "path": "/Users/john.doe/.vscode/extensions/acme.bad-1.0.0/package.json",
+    "record_kind": "collection_error",
+    "source": "/Users/john.doe/.vscode/extensions/acme.bad-1.0.0/package.json",
+    "stage": "read"
+  }
+}
+```
+
+The status record of the same run:
+
+```json
+{
+  "module": "vscode_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 0,
+    "extensions_emitted": 1,
+    "homes_count": 1,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 2,
+    "source_errors": {
+      "/Users/john.doe/.vscode/extensions/acme.bad-1.0.0/package.json": "read: parse: invalid character 'n' looking for beginning of object key string"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 
