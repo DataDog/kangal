@@ -287,7 +287,7 @@ colour and the logo.
 - Each row shows a symbol: `○` pending, `◐` running (the circle turns),
   `✓` done, `!` partial and `✗` failed. A module is partial when its
   `collection_status` record has `partial: true`. That record gives the
-  reason.
+  reasons. See [Status record](status-record.md).
 - A shared source row shows its live count of entries or lines. A module
   row shows the number of records that Kangal wrote for it.
 - While the display runs, Kangal prints no log lines on stderr outside the
@@ -297,6 +297,10 @@ colour and the logo.
 - At the end, a summary gives the counts, each partial or failed module,
   the number of modules that did not finish and the upload result. A
   command error prints below the summary.
+- For each partial module, the summary lists the causes, with up to 3 paths
+  for each cause and a fix hint. For example, the hint tells you to give
+  Full Disk Access or to run as root. See
+  [Partial reasons in the progress display](status-record.md#partial-reasons-in-the-progress-display).
 
 ### Debug log
 

@@ -74,7 +74,7 @@ diff.
 
 | # | Pattern to grep | What to look for | Why it loses evidence |
 |---|---|---|---|
-| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: a BOUNDS count limit, an ACQ-6 skip, or an OUT-4 exception such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
+| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: a BOUNDS count limit (`_skipped`), an ACQ-6 exclusion, or an OUT-4 `_excluded` count such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
 | 2 | `return nil` inside a callback / per-item / parse fn | whole artifact or batch abandoned | every later record in that artifact is lost silently |
 | 3 | `, ok :=` followed by `if !ok {` / `if ok {` … else drop | failed type assertion → record dropped | malformed-but-present evidence is discarded instead of captured raw |
 | 4 | `> max`, `Size()`, `exceeds`, `MaxSize`, `cap`, `limit` | size cap that bails on the whole artifact / field | a large or corrupt artifact yields ZERO output instead of partial + flag |
@@ -101,12 +101,17 @@ After the checklist pass, trace these failure modes explicitly:
 - Status counters ([OUT-4](../references/kangal-module-conventions.md#out-4-terminal-status-record), rated in
   pass 2, so list gaps under Context for pass 2): verify the counters
   cover every scanned, unreadable/unsupported, emitted, and skipped/partial path
-  that exists. A counter that stays zero on an error branch is an OUT-4
-  finding, not A1 (A1 covers a missing, extra or log-only status record).
+  that exists. The module builds the status only with `collection.Status`;
+  a counter's suffix (`_emitted`, `_errors`, `_skipped`, `_excluded`,
+  `_count`) must match what it counts, because `_errors` and `_skipped` set
+  `partial`. Lost evidence counted as `_excluded` or `_count` hides a
+  partial run. A counter that stays zero on an error branch is an OUT-4
+  finding, not A1 (A1 covers a missing, extra, hand-built or log-only status
+  record).
 
 ### Per-finding judgement rule
 - **Absent artifact** (file not found, dir missing): skipping it is OK once it is
-  counted in the status record (OUT-4); a log is then optional
+  counted in `artifacts_excluded` in the status record (OUT-4); a log is then optional
   ([ACQ-9](../references/kangal-module-conventions.md#acq-9-logging)).
 - **Present but unparseable / partially parseable**: MUST emit what you can:
   a partial record or a placeholder carrying the error, with the raw bytes the

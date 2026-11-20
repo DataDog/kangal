@@ -163,21 +163,28 @@ log.Printf("x")
 filepath.Glob(pattern)
 os.UserHomeDir()
 "source_type": kind,
+data["record_kind"] = "status"
+"record_kind": "collection_status",
+"record_kind": "statusx",
+kind := collection.StatusRecordKind
 ''')
         self.put("internal/modules/probe/probe_test.go", 'os.Getenv("TEST")\n')
         output = self.ok(self.call(f"kangal_fix_checks {base}"))
-        for number in range(1, 7):
+        for number in range(1, 8):
             self.assertIn(f"CHK-{number}", output)
         self.assertEqual(output.count("CHK-5-new-limit"), 4)
         self.assertEqual(output.count("CHK-3-log-level"), 7)
         self.assertEqual(output.count("CHK-6-kind-key"), 1)
+        self.assertEqual(output.count("CHK-7-status-record"), 2)
+        for line in ('data["record_kind"] = "status"', '"record_kind": "collection_status"'):
+            self.assertIn(line, output)
         self.assertEqual(output.count("CHK-2-follow-read"), 4)
         self.assertEqual(output.count("CHK-4-env-knob"), 4)
         for line in ("log.Fatal", "log.Trace", "log.WithLevel", "log.Ctx(ctx).Warn",
                      "log.Logger.Error", "zerolog.Ctx(ctx).Info"):
             self.assertIn(line, output)
         for line in ("log.Debug", "catalog.Info", "source_type", "os.Lstat", "unix.Openat",
-                     "log.Printf", '"type": kind'):
+                     "log.Printf", '"type": kind', "statusx", "StatusRecordKind"):
             self.assertNotIn(line, output)
         self.assertNotIn("probe_test.go", output)
         self.assertNotIn("unrelated", output)
@@ -303,7 +310,8 @@ os.UserHomeDir()
         bin_dir.mkdir()
         env = dict(self.env, PATH=str(bin_dir) + ":" + self.env["PATH"])
         for candidate in ("awk", "CHK-1-bare-tool", "CHK-2-follow-read", "CHK-3-log-level",
-                          "CHK-4-env-knob", "CHK-5-new-limit", "CHK-6-kind-key"):
+                          "CHK-4-env-knob", "CHK-5-new-limit", "CHK-6-kind-key",
+                          "CHK-7-status-record"):
             with self.subTest(candidate=candidate):
                 tool = "awk" if candidate == "awk" else "perl"
                 seam = bin_dir / tool

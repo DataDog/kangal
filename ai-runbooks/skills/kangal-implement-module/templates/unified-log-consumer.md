@@ -18,17 +18,18 @@ func (m exampleModule) Stream(
 	fn func(types.Record) error,
 ) error {
 	envelope := newExampleEnvelope(run)
-	stats := &exampleStats{sourceErrors: map[string]string{}}
+	st := newExampleStatus(envelope, fn)
 	handle, err := run.UnifiedLog(exampleName)
 	if err != nil {
-		return finalizeExample(ctx, fn, envelope, stats, nil,
-			fmt.Errorf("acquire unified log handle: %w", err))
+		return st.Finish(ctx, fmt.Errorf("acquire unified log handle: %w", err))
 	}
 
+	line := 0 // the routed item number; it keeps each evidence_id unique
 	summary, err := handle.Consume(ctx, func(item collection.UnifiedLogItem) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
+		line++
 		// Emit every routed item; this template filters none.
 		data := map[string]any{"record_kind": "<record_kind>"}
 		eventTime, eventTimeDesc := envelope.collectedAt, "collection_time (<reason>)" // OUT-2, OUT-8
@@ -37,25 +38,21 @@ func (m exampleModule) Stream(
 			data["evidence_partial"] = true // OUT-7
 			addExampleRawLine(data, item)
 			eventTimeDesc = "collection_time (malformed log line)"
-			stats.parseErrors++
-			stats.partial = true
+			st.Add("parse_errors", 1) // sets partial
 		} else {
 			data["entry"] = item.Fields() // caller-owned copy
 		}
 		rec := newExampleRecord(envelope, "", "", eventTime, eventTimeDesc, data)
-		return emitExampleLogRecord(ctx, fn, stats, rec, item)
+		return emitExampleLogRecord(ctx, st, rec, item, line)
 	})
 	// A provider failure arrives in summary with a nil err (OUT-7).
-	var callbackErr exampleCallbackError
-	if err != nil && ctx.Err() == nil && !errors.As(err, &callbackErr) {
+	if err != nil && ctx.Err() == nil && !errors.As(err, new(*collection.SinkError)) {
 		err = fmt.Errorf("consume unified log: %w", err)
 	}
-	var observed *collection.UnifiedLogSummary // nil: an error return's zero summary is not a count
-	if err == nil {
-		observed = &summary
+	if err == nil { // an error return's zero summary is not a count
+		st.AddUnifiedLogSummary(handle.Query(), summary)
 	}
-	return finalizeExample(ctx, fn, envelope, stats,
-		exampleUnifiedLogStatus(stats, handle.Query(), observed), err)
+	return st.Finish(ctx, err)
 }
 
 const (
@@ -89,13 +86,13 @@ func addExampleRawLine(data map[string]any, item collection.UnifiedLogItem) {
 // raw_line_base64 follows in evidence_chunk records (OUT-6).
 func emitExampleLogRecord(
 	ctx context.Context,
-	fn func(types.Record) error,
-	stats *exampleStats,
+	st *collection.Status,
 	rec types.Record,
 	item collection.UnifiedLogItem,
+	line int,
 ) error {
 	if line, err := rec.JSONLine(); err == nil && len(line) <= maxExampleRecordBytes {
-		return emitExample(fn, stats, rec)
+		return st.Emit(rec)
 	}
 	addExampleRawLine(rec.Data, item)
 	if entry, ok := rec.Data["entry"]; ok { // BOUNDS: an omitted decoded structure is marked
@@ -109,10 +106,10 @@ func emitExampleLogRecord(
 	}
 	raw := item.Raw()
 	count := max(1, (len(raw)+maxExampleChunkBytes-1)/maxExampleChunkBytes)
-	id := fmt.Sprintf("%s-%d", rec.Data["raw_line_sha1"], stats.recordsEmitted)
+	id := fmt.Sprintf("%s-%d", rec.Data["raw_line_sha1"], line)
 	rec.Data["evidence_chunked"] = true
 	rec.Data["evidence_id"] = id
-	if err := emitExample(fn, stats, rec); err != nil {
+	if err := st.Emit(rec); err != nil {
 		return err
 	}
 	for i := range count {
@@ -129,10 +126,10 @@ func emitExampleLogRecord(
 			"raw_line_base64": base64.StdEncoding.EncodeToString(
 				raw[i*maxExampleChunkBytes : min(len(raw), (i+1)*maxExampleChunkBytes)]),
 		}
-		if err := emitExample(fn, stats, chunk); err != nil {
+		if err := st.Emit(chunk); err != nil {
 			return err
 		}
-		stats.chunksEmitted++
+		st.Add("chunks_emitted", 1)
 	}
 	return nil
 }
@@ -143,36 +140,39 @@ This variant also uses `crypto/sha1`, `encoding/base64`, `encoding/hex`,
 [Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming).
 
 When the specification excludes routed items from the module's scope, the module
-must count each filtered item in a `_skipped` status counter. It must never drop
-an item silently. This is a [FIELD](../../../references/kangal-module-conventions.md#field-field-naming) rule and an
-[OUT-4](../../../references/kangal-module-conventions.md#out-4-terminal-status-record) `partial` exception.
+must count each filtered item in an `_excluded` status counter. It must never drop
+an item silently. This is a [FIELD](../../../references/kangal-module-conventions.md#field-field-naming) rule; an
+`_excluded` counter does not set `partial`
+([OUT-4](../../../references/kangal-module-conventions.md#out-4-terminal-status-record)).
 
 A module that declares `UnifiedLogInterestSudoCommands` receives
 `UnifiedLogItemGap` controls on a broad query only
 ([Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
 On a combined query, or a query with one focused interest, the module receives
-the malformed line itself. Emit its record. Then mark the held state as partial.
+the malformed line itself. Emit its record. Its `parse_errors` count then
+sets `partial`.
 
 Switch on `item.Kind()` at the top of the callback. Emit no record for a gap.
-Mark the state the module holds across that position as partial:
+Count it in a `_skipped` counter: part of a held notice can be lost, so the
+counter sets `partial`:
 
 ```go
-switch item.Kind() {
-case collection.UnifiedLogItemGap:
-	stats.partial = true // part of a held notice can be lost
+if item.Kind() == collection.UnifiedLogItemGap {
+	st.Add("gaps_skipped", 1) // part of a held notice can be lost
 	return nil
-case collection.UnifiedLogItemMalformed:
-	stats.partial = true // the line can belong to a held notice
 }
 ```
 
-`exampleUnifiedLogStatus` is a placeholder the author writes:
-`func exampleUnifiedLogStatus(stats *exampleStats, query collection.UnifiedLogQuery, summary *collection.UnifiedLogSummary) map[string]any`.
-It returns the [OUT-4](../../../references/kangal-module-conventions.md#out-4-terminal-status-record) query keys (`query_scope`, `query_end`, `invocation`)
-and, unless `summary` is nil (`Consume` returned an error), the OUT-4 summary
-keys. When a phase error field is set, it records `<phase>: <text>` (`prepare`,
-`start`, `read` or `wait`) in `stats.sourceErrors["unified_log"]` and sets
-`stats.partial` ([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)); `stderr_truncated` also sets `stats.partial` (OUT-4).
+`st.AddUnifiedLogSummary` writes the
+[OUT-4](../../../references/kangal-module-conventions.md#out-4-terminal-status-record)
+query keys (`query_scope`, `query_end`, `invocation`) and the OUT-4 summary
+keys. Call it only when `Consume` returned a nil error. It records a failed
+phase as `<phase>: <text>` (`prepare`, `start`, `read` or `wait`) in
+`source_errors["unified_log"]`
+([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)).
+`stderr_truncated` sets `partial` (OUT-4). A reported count that is not an
+integer becomes a `reported_count_unparsed` issue. Do not copy any of these
+keys by hand.
 Use `UnifiedLogInterestAll` only when the module needs
 the complete retained log. The contract is
 [Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)

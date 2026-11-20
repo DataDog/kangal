@@ -112,19 +112,23 @@ in this runtime review reference.
 ## A. Kangal collection contracts
 
 **A1 - Missing collection status / counter record** - *Critical*
-- **Smell:** a missing, extra or log-only status record: an exit path where
-  the callback remains usable has no `collection_status`, an exit path emits
-  more than one, or counters live only in a log line.
+- **Smell:** a missing, extra, hand-built or log-only status record: an exit
+  path where the callback remains usable does not end in `st.Finish`, an exit
+  path emits more than one status, the module builds the status map itself
+  (a `"collection_status"` literal or `record_kind: "status"`, CHK-7), a
+  record bypasses `st.Emit`, or counters live only in a log line.
 - **Why:** "ran and found nothing" is indistinguishable from "never ran."
-- **Fix:** emit exactly one `collection_status` on every exit where the callback
-  remains usable, with counters named per OUT-4 (`*_emitted`, `*_skipped`,
-  `*_errors`). Cancellation and callback-rejection behaviour is not A1: a
-  defect there is an
+  A hand-built status also drifts from the standard fields that analysts and
+  `--progress` read.
+- **Fix:** build the status with `collection.NewStatus`, send every record
+  through `st.Emit`, and end every exit path in `return st.Finish(ctx, err)`.
+  Name counters per OUT-4 (`*_emitted`, `*_errors`, `*_skipped`,
+  `*_excluded`, `*_count`). Cancellation and callback-rejection behaviour is
+  not A1: a defect there is an
   [OUT-4](kangal-module-conventions.md#out-4-terminal-status-record) finding
-  (Major with a concrete scenario). Use `process.go` only for
-  status on every exit and `terminationClass`, not cancellation handling.
-  `emitStatus` in `unifiedlogs.go` is a known deviation; OUT-4 lists the
-  Unified Log summary keys.
+  (Major with a concrete scenario). The `statustest` checks find most of
+  these defects
+  ([TEST-3](kangal-module-conventions.md#test-3-what-tests-must-prove)).
 
 **A2 - Shared-helper return value discarded** - *Major*
 - **Smell:** a package helper returns `[]types.Record`, but the caller relies only
@@ -193,6 +197,8 @@ in this runtime review reference.
   not return that provider-owned phase error a second time. Handle-acquisition,
   callback, context, and module-processing errors still return normally. Follow
   the orchestration contract's [Unified Log streaming](kangal-collection-orchestration/unified-log.md#unified-log-streaming).
+  Write the query and the summary to the status only through
+  `st.AddUnifiedLogSummary(query, summary)`; do not copy its keys by hand.
 
 **A6 - Shared filesystem contract bypassed or incomplete** - *Major*
 - **Smell:** a filesystem consumer starts `filepath.Walk`/`WalkDir`, keeps a
@@ -238,21 +244,20 @@ in this runtime review reference.
   handling that retains the original observation. Attempt only its target
   manifest. Mark every routed package link partial with
   `target_packages_unexpanded=true`, and count it in
-  `unexpanded_package_link_records`; do not privately walk the target subtree.
+  `unexpanded_package_links_emitted`; do not privately walk the target subtree.
   Match npm local
   `node_modules` anchors and structural package slots without parsing manifests
   in the provider. Route a non-directory direct scope container once, but do not
   enter or resolve it. The npm module must retain its complete observation in a
   partial record, report that child package names are unavailable, and count it
-  in `scope_container_records`. Any later scope expansion belongs in explicit
+  in `scope_containers_emitted`. Any later scope expansion belongs in explicit
   central-provider policy, not a private module walk. Include undeclared nested
   installed packages on real traversed paths, classify from root/path without
   arrival-order dependence, and use bounded context or a safe on-demand lookup
   for `installed_by`. Keep
   the complete decoded object in
-  `data.manifest`. npm's existing top-level mirror and its npm-only counters
-  are preserved deviations (`kangal-module-conventions.md`); do not reuse
-  them in another module. Emit exact
+  `data.manifest`. npm's existing top-level mirror is a preserved deviation
+  (`kangal-module-conventions.md`); do not reuse it in another module. Emit exact
   source/routed totals with a bounded diagnostic prefix. Keep root discovery
   and the queued Darwin bulk walk in the source `Run`; `Plan` and `Prepare`
   perform no disk I/O. For the timeline route, derive mount and firmlink scope
@@ -263,6 +268,10 @@ in this runtime review reference.
   and high-output limits. Compare device values only after accounting for
   `FSOPT_RETURN_REALDEV` and the metadata source. Follow the orchestration
   contract's [Darwin filesystem streaming](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming).
+  Write the walker summary to the status only through
+  `st.AddFilesystemSummary(summary)`: it writes the OUT-4 walker key set,
+  merges the walker issues and records a prepare or walk failure. Do not copy
+  summary keys or phase keys by hand.
 
 **A7 - Shared file identity or SHA-1 contract bypassed** - *Major*
 - **Smell:** a module declares or needs path-based verified whole-file SHA-1

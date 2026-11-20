@@ -166,6 +166,15 @@ For module docs, verify the page matches the code behavior:
   and its known source keys, with a statement that other source keys are kept
   verbatim (a nested source key needs no entry of its own)
 - documented fields the module cannot emit are removed
+- the `collection_status` section has one sentence and a link to the shared
+  [status record page](../../../docs/status-record.md), with the correct
+  relative depth (`../status-record.md` or `../../status-record.md`), then
+  "This module adds:" and only the module's own status fields. The page does
+  not document the standard status fields or the shared walker and Unified
+  Log key sets again, and it does not list renamed or removed keys
+- every status counter on the page ends in `_emitted`, `_errors`,
+  `_skipped`, `_excluded` or `_count` (or a unit such as `_ms`), and its
+  meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
   partial and `evidence_chunk` records included), and its binary, timestamp,
@@ -287,8 +296,8 @@ points:
   retains no private walk or full package graph, preserves complete
   observations and the complete manifest, prevents source keys from replacing
   collector evidence, uses lowercase SHA-1, and documents both coverage
-  boundaries with `scope_container_records` and
-  `unexpanded_package_link_records`;
+  boundaries with `scope_containers_emitted` and
+  `unexpanded_package_links_emitted`;
 - the Unified Log view matches the concrete planned handle and shows one command
   with a fixed whole-second boundary derived from the snapshot, one bounded line
   read and decode, interest routing,

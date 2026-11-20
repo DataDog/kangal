@@ -43,8 +43,10 @@ scheduler only reports to it when a module or a shared source starts,
 finishes or fails. The filesystem walker and the Unified Log provider also
 keep a live count for it. The writer goroutine also gives each record that
 it writes to the progress display (the observer). The display marks a module
-as partial when its `collection_status` record has `partial: true`. It
-writes to the terminal outside its lock. Thus, while modules run, a slow
+as partial when its `collection_status` record has `partial: true`. It reads
+the reasons from the standard status fields through `collection.PartialReasons`.
+A module does not write a separate list of reasons
+([status record](status-record.md)). The display writes to the terminal outside its lock. Thus, while modules run, a slow
 terminal cannot slow the records or the scheduler.
 
 The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps

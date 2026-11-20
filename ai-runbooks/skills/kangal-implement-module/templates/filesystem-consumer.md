@@ -21,11 +21,10 @@ func (m exampleModule) Stream(
 	fn func(types.Record) error,
 ) error {
 	envelope := newExampleEnvelope(run)
-	stats := &exampleStats{sourceErrors: map[string]string{}}
+	st := newExampleStatus(envelope, fn)
 	handle, err := run.Filesystem(exampleName)
 	if err != nil {
-		return finalizeExample(ctx, fn, envelope, stats, nil,
-			fmt.Errorf("acquire filesystem handle: %w", err))
+		return st.Finish(ctx, fmt.Errorf("acquire filesystem handle: %w", err))
 	}
 
 	summary, err := handle.Consume(ctx, collection.FilesystemCallbacks{
@@ -39,41 +38,35 @@ func (m exampleModule) Stream(
 			}
 			// Open, read and parse the candidate here (ACQ-2), adding its
 			// fields to data; record a failure inline, as <stage>_error with
-			// evidence_partial, and in stats (OUT-7).
+			// evidence_partial, and count it with st.Add (OUT-7).
 			// username stays "" unless the specification names its source;
 			// consumer roots come from the provider, not ACQ-6.
 			username := ""
 			eventTime, eventTimeDesc := envelope.collectedAt, "collection_time (<reason>)" // OUT-2, OUT-8
 			rec := newExampleRecord(envelope, username, candidate.Path(), eventTime, eventTimeDesc, data)
-			return emitExample(fn, stats, rec)
+			return st.Emit(rec)
 		},
 	})
 	// A provider failure arrives in summary with a nil err (OUT-7).
-	var callbackErr exampleCallbackError
-	if err != nil && ctx.Err() == nil && !errors.As(err, &callbackErr) {
+	if err != nil && ctx.Err() == nil && !errors.As(err, new(*collection.SinkError)) {
 		err = fmt.Errorf("consume filesystem: %w", err)
 	}
-	var observed *collection.FilesystemSummary // nil: an error return's zero summary is not a count
-	if err == nil {
-		observed = &summary
+	if err == nil { // an error return's zero summary is not a count
+		st.AddFilesystemSummary(summary)
 	}
-	return finalizeExample(ctx, fn, envelope, stats, exampleFilesystemStatus(stats, observed), err)
+	return st.Finish(ctx, err)
 }
 ```
 
-`exampleFilesystemStatus` is a placeholder the author writes:
-`func exampleFilesystemStatus(stats *exampleStats, summary *collection.FilesystemSummary) map[string]any`.
-With a nil `summary` (`Consume` returned an error) it returns nil. Otherwise
-it returns the summary under the OUT-4 walker keys, and adds each
-`summary.Issues` entry through `addExampleIssue` (step 7), setting
-`stats.sourceIssuesTruncated` when `summary.IssuesTruncated`. When
-`summary.PrepareError` or `summary.WalkError` is set, it records
-`prepare: <text>` or `walk: <text>` in `stats.sourceErrors["filesystem"]` and
-sets `stats.partial`
+`st.AddFilesystemSummary` writes the OUT-4 walker key set. It merges
+`summary.Issues` into `source_issues` and `summary.IssueCount` into
+`source_issue_count`. It records `summary.PrepareError` or
+`summary.WalkError` as `prepare: <text>` or `walk: <text>` in
+`source_errors["filesystem"]`
 ([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)).
-It also sets `stats.partial` for any other issue the summary reports
-(`summary.IssueCount > summary.SymlinksNotFollowed`; the summary's scope
-counters are OUT-4 exceptions).
+It sets `partial` when the summary reports more issues than
+`summary.SymlinksNotFollowed`; the summary's scope counters are OUT-4
+exceptions. Do not copy any of these keys by hand.
 
 Author steps; the contract is
 [Darwin filesystem streaming](../../../references/kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)
@@ -88,5 +81,5 @@ and [pitfall A6](../../../references/kangal-common-pitfalls.md#a-kangal-collecti
 3. A broad inventory consumer sets `FilesystemCallbacks.CoverageError` and
    emits every coverage failure as a record.
 4. Git-hooks, npm and timeline consumers follow their sections of the
-   orchestration contract. npm's top-level manifest mirror and npm-only
-   counters are known deviations; do not copy them.
+   orchestration contract. npm's top-level manifest mirror is a known
+   deviation; do not copy it.

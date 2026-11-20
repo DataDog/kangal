@@ -57,8 +57,8 @@ func newExampleUnifiedLogRun(
 Test entry, trailer, malformed, oversized-line, source-phase failure, callback
 and cancellation behaviour through this handle. For a `sudo_commands` consumer,
 also test a gap control on a broad query (the last test below). Make sure that
-it emits no record and marks the status partial. Also test that a malformed line
-marks the status partial. Assert source-global and routed counters separately.
+it emits no record and counts the gap in `gaps_skipped`, which sets `partial`.
+Also test that a malformed line counts in `parse_errors`, which sets `partial`. Assert source-global and routed counters separately.
 
 A malformed item is still emitted with `parse_error`, `evidence_partial` and the
 `raw_line*` keys of `addExampleRawLine` ([OUT-6](../../../references/kangal-module-conventions.md#out-6-raw-evidence),
@@ -227,8 +227,10 @@ func TestExampleStreamGapControlEmitsNoRecord(t *testing.T) {
 	if got, want := exampleKinds(recs), []string{"collection_status"}; !slices.Equal(got, want) {
 		t.Fatalf("Stream(gap) record kinds = %v, want %v", got, want)
 	}
-	if got := recs[0].Data["partial"]; got != true {
-		t.Errorf("Stream(gap) status partial = %v, want true", got)
+	for key, want := range map[string]any{"partial": true, "gaps_skipped": 1} {
+		if got := recs[0].Data[key]; got != want {
+			t.Errorf("Stream(gap) status %s = %v, want %v", key, got, want)
+		}
 	}
 }
 ```

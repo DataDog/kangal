@@ -74,7 +74,10 @@ Read `ai-runbooks/references/kangal-common-pitfalls.md` and audit only the
 active checklist entries in that file. Also audit the OUT, FIELD, BOUNDS and
 ACQ-1–ACQ-8 rules in `ai-runbooks/references/kangal-module-conventions.md`
 that pass 1 does not own, including ACQ-3 staging safety (no-follow opens,
-`O_EXCL` copies, a surfaced sidecar-copy failure; pitfall B1). When pass 1
+`O_EXCL` copies, a surfaced sidecar-copy failure; pitfall B1). For OUT-4,
+check that the module uses `collection.Status` (`st.Emit`, `st.Finish`, the
+summary helpers), that counter suffixes match their meaning, that CHK-7 has no
+hit, and that the module has a `statustest.Completed` test (TEST-3). When pass 1
 returns, rate each item in its "Context for pass 2" list here, or dismiss it
 with the reason. Also rate, under the severity contract, a change the fix
 skill's Invariants reserve for the user that neither the specification nor a

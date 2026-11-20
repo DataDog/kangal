@@ -97,7 +97,7 @@ When changing this contract, test at least:
   blocked scope containers unresolved, retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with
-  `scope_container_records` and `unexpanded_package_link_records`;
+  `scope_containers_emitted` and `unexpanded_package_links_emitted`;
 - npm parent attribution retains at most 1,024 cache entries and 4 KiB per
   decoded name; an oversized source name remains complete in `data.manifest`,
   while child records use the path fallback and report partial lookup evidence;

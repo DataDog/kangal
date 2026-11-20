@@ -94,6 +94,13 @@ Use one or two sentences. Include every kind the source and tests can emit.
 Give the discriminator that the code uses, or explain that it emits none. Keep field
 definitions and detailed status conditions in Field reference.>
 
+### `collection_status`
+
+The last record of the module. It uses the standard fields of the [status record](<../ per directory level>status-record.md).
+
+This module adds: <each status field that the module adds, as a link to its
+Field reference entry, for example [`data.parse_errors`](#dataparse_errors)>.
+
 ## Data formatting
 
 <Describe any special formatting applied to data types:>
@@ -234,6 +241,19 @@ source container by its key and its known source keys, and state that other
 source keys are kept verbatim; a nested source key needs no entry of its own.
 Remove a documented field the module cannot emit.
 
+The standard status fields (`termination`, `partial`, `records_emitted`,
+`source_errors`, `source_issues`, `source_issue_count`,
+`source_issues_truncated`) and the shared walker and Unified Log key sets
+belong to the shared page `docs/status-record.md`. Do not document them on
+the module page. The `### collection_status` section of Record kinds has
+one sentence and a link to that page, then "This module adds:" and the
+module's own status fields. The link depth follows the page's directory:
+`../status-record.md` for `docs/<category>/<page>.md`, and
+`../../status-record.md` for `docs/<category>/<group>/<page>.md`. Document
+each added field in Field reference, for example `data.artifacts_excluded`.
+Give the meaning of its suffix only when the module uses it in a special
+way.
+
 The notes are current only when "Evidence validity" is `current` and
 `kangal_fix_diff "<Implementation identity>" --name-only` (after
 `. ai-runbooks/scripts/kangal-checks.sh`; exit 2 is never a pass) lists no
@@ -323,7 +343,8 @@ every item on each review of this page, per
 - show separate readable diagrams for startup-disk mount/firmlink scope and
   bounded entry/error/status streaming;
 - document `filesystem_entry`, `coverage_error`, and `collection_status`,
-  including every nested observation, coverage, and counter field;
+  including every nested observation and coverage field and every status
+  field that the module adds (the shared page owns the standard fields);
 - distinguish the bounded status issue sample
   ([orchestration contract](../../references/kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming))
   from the complete streamed non-symlink coverage-error records;
@@ -393,7 +414,7 @@ nav:
 - [ ] Description has Evidence context and What Kangal collects, with at most three short paragraphs each
 - [ ] Caveats match the specification's residual risks and the Live-Test Notes gaps
 - [ ] Every Kangal-defined "Emitted keys" path and every error-path key the code can emit is documented with its source and meaning; each source container with its key, its known source keys and the verbatim statement; no field the module cannot emit (or the stale-notes residual risk is stated)
-- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, partial, `evidence_chunk`, and any other); Field reference explains how status identifies failed collection and empty results
+- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, partial, `evidence_chunk`, and any other); the `collection_status` section links the shared status page with the correct relative depth and lists only the fields that the module adds; Field reference explains how those fields identify failed collection and empty results
 - [ ] Enum/bitfield `_label` and out-of-range timestamp `_error` keys are documented when emitted
 - [ ] Example output uses real (anonymized) data from a root + Full Disk Access live test, a partial run's real records with its residual risk stated, or the approved fallback (labelled fixture, `alpha: true`, with the real status/error record identified in the Live-Test Notes), and states its provenance, with the "Example provenance" line written
 - [ ] Field names and `event_time_desc` follow FIELD and OUT-2 in `ai-runbooks/references/kangal-module-conventions.md`

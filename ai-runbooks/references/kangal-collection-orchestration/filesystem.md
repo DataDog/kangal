@@ -258,7 +258,7 @@ retain the original candidate observation and link text. It must not enumerate
 the target subtree. Every routed package-slot link
 sets `target_packages_unexpanded=true` and `evidence_partial=true`, even when
 target validation or the manifest read fails. Count it in
-`unexpanded_package_link_records`. Other consumers do not gain implicit
+`unexpanded_package_links_emitted`. Other consumers do not gain implicit
 permission to read a symlink target. This exception does not apply to a
 non-directory direct `@scope` entry. The npm parser must not resolve or
 enumerate that scope container. Count reachable symlinks that were not followed.
@@ -342,7 +342,7 @@ local anchor, it reads the sibling project manifest through the safely opened
 parent. A package-slot symlink uses the explicit safe target flow above. It
 attempts the target manifest only. It remains partial with
 `target_packages_unexpanded=true`, and it contributes to
-`unexpanded_package_link_records` whether or not target or manifest access
+`unexpanded_package_links_emitted` whether or not target or manifest access
 succeeds. Nested packages that are available only through that target are not
 collected. A blocked scope container produces one durable partial record
 without an open, target resolution, or child enumeration. That record has the complete walker
@@ -377,8 +377,8 @@ for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
 status record with source-global, routed, parsed, partial, pruned, symlink,
 integrity, queue-pressure, blocked-scope, and bounded source-issue information.
-The coverage-boundary counts are `scope_container_records` and
-`unexpanded_package_link_records`.
+The coverage-boundary counts are `scope_containers_emitted` and
+`unexpanded_package_links_emitted`.
 
 `filesystem_timeline` consumes entry observations and coverage failures inline.
 Emit one `filesystem_entry` with the complete `filesystem_observation` for each
@@ -396,10 +396,10 @@ no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
 mount and firmlink no-descent counters, exact source issue total, bounded issue
-sample, queue pressure, `prepare_error`, `walk_error`, `acquisition_error`, and
-`consume_error` (flat keys, a known deviation; a new consumer uses OUT-7's
-`source_errors` entry). Emit exactly one terminal status when the callback remains
-usable. The module belongs to the automatic `filesystem` and `all` groups;
+sample and queue pressure, through `st.AddFilesystemSummary`. A prepare or
+walk failure goes to `source_errors["filesystem"]`, and a handle or consume
+error goes to `source_errors` through `st.Finish` (OUT-4, OUT-7). Emit exactly
+one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of
 records and multiple gigabytes.
 
