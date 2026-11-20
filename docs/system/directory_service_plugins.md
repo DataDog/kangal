@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Native and legacy module bundles, property lists, reported signing, and current loaded-module diagnostics<br>
 **Default paths**: `/System/Library/OpenDirectory/Modules/`, `/Library/OpenDirectory/Modules/`, `/Library/DirectoryServices/PlugIns/`<br>
 **Source code**: `internal/modules/system/directory_service_plugins.go`, `internal/modules/system/directory_modules_report.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -36,9 +36,28 @@ A source root that is empty, missing, unavailable, or only partly read. The stat
 
 Raw output from the current odutil diagnostic, with capture and command errors.
 
+### `collection_error`
+
+One failed source: a plug-in root that Kangal could not open or read completely, or a partial odutil report. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The matching `source_status` record or report keeps the observation.
+
 ### `collection_status`
 
-One final status attempt unless an output callback has failed. Cancellation can produce a final status.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../status-record.md) page describes the standard fields.
+
+This module adds:
+
+| Field | Meaning |
+|---|---|
+| `roots_count` | Fixed roots that Kangal planned to read. |
+| `roots_scanned_count` | Roots that Kangal opened safely. |
+| `roots_excluded` | Roots that do not exist. An absent root does not set `partial`. |
+| `entries_count` | Immediate entries that the roots returned, unexpected types included. |
+| `bundles_emitted` | `bundle` records written, partial records included. |
+| `evidence_partial_emitted` | `bundle` records with `partial: true`. The record keeps its own errors, so this counter does not set `partial`. |
+| `source_read_errors` | Root open, descriptor, directory read, close and final root identity failures. Each failed root is also in `source_errors` under its path. |
+| `loaded_reports_emitted` | `loaded_modules_report` records written. |
+| `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`. |
+| `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
 
 ### `evidence_chunk`
 
@@ -46,7 +65,7 @@ A linked part of a large record. The parent summary keeps the original record ty
 
 ## Data formatting
 
-- `record_kind` distinguishes bundle evidence, the raw loaded-module report, source status, final collection status, and linked `evidence_chunk` records.
+- `record_kind` distinguishes bundle evidence, the raw loaded-module report, source status, failed sources, final collection status, and linked `evidence_chunk` records.
 - `info_plist` keeps the complete decoded source structure. Unknown and nested keys remain present. Source keys cannot replace Kangal envelope fields.
 - Plist byte values become Base64 strings. Ordinary plist dates become timestamp strings.
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
@@ -64,7 +83,7 @@ Kangal reads each fixed directory in batches and keeps every immediate entry, in
 
 **Source:** Derived
 
-Bundle records use the observed entry modification time. This is not installation or execution time. Status and loaded-report records use collection time.
+Bundle records use the observed entry modification time. This is not installation or execution time. Source status, failed-source and loaded-report records use collection time. The `collection_status` record uses the time the module started.
 
 If entry metadata is unavailable, the bundle record uses collection time.
 
@@ -88,7 +107,7 @@ Check status, counters and errors before you interpret zero bundle records. Reco
 
 Source scope: `builtin_modern` for system OpenDirectory entries, `system_modern` for third-party OpenDirectory entries, or `legacy` for DirectoryService entries.
 
-The loaded-module report uses `loaded_snapshot`. Final status uses `collection`.
+The loaded-module report and its `collection_error` record use `loaded_snapshot`. A `collection_error` record for a root uses the scope of that root.
 
 ### `data.bundle_path`
 
@@ -1691,9 +1710,9 @@ The report preserves text and exact bytes instead of interpreting table columns.
 
 Each stream map has:
 
-Exactly one final `collection_status` is attempted while the callback remains usable. Callback failure stops further delivery. Cancellation can produce one final status attempt. Empty roots do not prevent collection from the other roots or acquisition of the diagnostic report.
+The module writes one `collection_status` record as its last record, also after a cancellation or a failure. After an output callback failure, the module writes no more records. Empty roots do not prevent collection from the other roots or acquisition of the diagnostic report.
 
-The standard `username` field identifies the observed source owner when a UID lookup succeeds. Fixed system-root status records identify the system source owner. The diagnostic and collection records have no account attribution. This field does not identify an actor.
+The standard `username` field identifies the observed source owner when a UID lookup succeeds. Fixed system-root status records identify the system source owner. The loaded-module report and the `collection_status` record have no account attribution. This field does not identify an actor.
 
 Field paths in the tables below are relative to the named container unless they start with `data.`.
 Metadata also applies to refused-component observations and command metadata.
@@ -1862,77 +1881,27 @@ No timeout, cancellation, or pipe-wait interruption was recorded. A nonzero proc
 
 ### `data.status`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** Source observation
 
-`empty`, `absent`, `unavailable`, or `partial`. `empty` requires a completed scan with zero immediate entries and a stable root. A read or final root-identity failure prevents that status.
-
-`complete` means no observed collection error; it does not prove coverage beyond these sources. Otherwise `partial`.
+The outcome of one source root in a `source_status` record: `empty`, `absent`, `unavailable`, or `partial`. `empty` requires a completed scan with zero immediate entries and a stable root. A read or final root-identity failure prevents that status.
 
 ### `data.error`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** Source observation
 
-Optional acquisition, cancellation, or fatal diagnostic.
+The error text of a failed root in a `source_status` or `collection_error` record.
 
-### `data.source_roots`
+### `data.source`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** Source observation or odutil report
 
-Planned fixed roots.
+The failed source in a `collection_error` record: the root path, or `odutil` for the loaded-module report.
 
-### `data.source_directories`
+### `data.path`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** Source observation or odutil report
 
-Safely opened source directories.
-
-### `data.roots_absent`
-
-**Source:** Bundle, source observation or odutil report
-
-Roots that did not exist.
-
-### `data.source_entries`
-
-**Source:** Bundle, source observation or odutil report
-
-All immediate entries returned, including unexpected types.
-
-### `data.bundle_records`
-
-**Source:** Bundle, source observation or odutil report
-
-Bundle-role records delivered successfully, including partial records.
-
-### `data.partial_records`
-
-**Source:** Bundle, source observation or odutil report
-
-Bundle records marked partial.
-
-### `data.source_errors`
-
-**Source:** Bundle, source observation or odutil report
-
-Root-open, descriptor, directory-read, close, and final root-integrity failures.
-
-### `data.loaded_reports`
-
-**Source:** Bundle, source observation or odutil report
-
-Raw diagnostic reports collected, including failed-command reports.
-
-### `data.command_errors`
-
-**Source:** Bundle, source observation or odutil report
-
-Reports marked partial from command, capture, truncation, or command-integrity errors.
-
-### `data.evidence_chunk_records`
-
-**Source:** Bundle, source observation or odutil report
-
-Successfully delivered large-record evidence chunks. Bundle and report counters count original records.
+The path of the failed source in a `collection_error` record.
 
 ## Example output
 
@@ -2181,26 +2150,27 @@ Current live-test notes for these samples are unavailable. The examples show bun
 {
   "module": "directory_service_plugins",
   "category": "system",
-  "username": "",
-  "collected": "2026-10-02T13:09:53.414837Z",
-  "event_time": "2026-10-02T13:09:53.414837Z",
-  "event_time_desc": "collection time",
+  "collected": "2026-10-02T13:09:53.395102Z",
+  "event_time": "2026-10-02T13:09:53.395102Z",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "bundle_records": 16,
+    "bundles_emitted": 16,
+    "chunks_emitted": 0,
     "command_errors": 0,
-    "evidence_chunk_records": 0,
-    "loaded_reports": 1,
-    "partial_records": 0,
+    "entries_count": 16,
+    "evidence_partial_emitted": 0,
+    "loaded_reports_emitted": 1,
+    "partial": false,
     "record_kind": "collection_status",
-    "roots_absent": 0,
-    "scope": "collection",
-    "source_directories": 3,
-    "source_entries": 16,
-    "source_errors": 0,
-    "source_roots": 3,
-    "status": "complete"
+    "records_emitted": 17,
+    "roots_count": 3,
+    "roots_excluded": 0,
+    "roots_scanned_count": 3,
+    "source_issue_count": 0,
+    "source_read_errors": 0,
+    "termination": "completed"
   }
 }
 ```

@@ -94,7 +94,7 @@ func TestSpotlightInventoryPreservesCompletePlist(t *testing.T) {
 				t.Fatal("missing assessments")
 			}
 			status := records[len(records)-1].Data
-			if status["record_kind"] != "collection_status" || status["bundle_records"] != 1 || status["partial_records"] != 0 {
+			if status["record_kind"] != "collection_status" || status["bundles_emitted"] != 1 || status["evidence_partial_emitted"] != 0 {
 				t.Fatalf("status %#v", status)
 			}
 		})
@@ -180,7 +180,7 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 		}
 	}
 	status := records[len(records)-1].Data
-	if status["partial_records"] != 5 || status["candidate_entries"] != 6 || status["source_entries"] != 7 {
+	if status["evidence_partial_emitted"] != 5 || status["candidate_entries_count"] != 6 || status["entries_count"] != 7 {
 		t.Fatalf("status %#v", status)
 	}
 }
@@ -192,7 +192,7 @@ func TestSpotlightStreamBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 2 || records[0].Data["status"] != "missing" || records[1].Data["missing_roots"] != 1 {
+	if len(records) != 2 || records[0].Data["status"] != "missing" || records[1].Data["roots_excluded"] != 1 || records[1].Data["partial"] != false {
 		t.Fatalf("missing source records %#v", records)
 	}
 	sentinel := errors.New("callback stopped")
@@ -209,8 +209,8 @@ func TestSpotlightStreamBoundaries(t *testing.T) {
 	}
 	records = nil
 	err = m.Stream(t.Context(), nil, func(rec types.Record) error { records = append(records, rec); return nil })
-	if err == nil || len(records) != 1 || records[0].Data["status"] != "partial" {
-		t.Fatal("missing resource did not emit partial status")
+	if err == nil || len(records) != 1 || records[0].Data["termination"] != "failed" || records[0].Data["partial"] != true {
+		t.Fatal("missing resource did not emit a failed status")
 	}
 }
 
@@ -385,7 +385,7 @@ func TestDocumentPluginLargeDataPreservesSourceAndCounts(t *testing.T) {
 		t.Fatalf("bundle/chunk count: bundles=%d chunks=%d", len(documentPluginBundles(records)), chunks)
 	}
 	status := records[len(records)-1].Data
-	if status["bundle_records"] != 1 || status["evidence_chunk_records"] != chunks {
+	if status["bundles_emitted"] != 1 || status["chunks_emitted"] != chunks {
 		t.Fatalf("status counts=%v, want one bundle and %d chunks", status, chunks)
 	}
 	sentinel := errors.New("chunk output failed")
@@ -429,8 +429,17 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 		t.Fatalf("discovery evidence=%v, want %v", seen, issues)
 	}
 	status := records[len(records)-1].Data
-	if len(documentPluginBundles(records)) != len(roots) || status["source_errors"] != len(issues) || status["source_directories"] != len(roots) {
+	if len(documentPluginBundles(records)) != len(roots) || status["home_discovery_errors"] != len(issues) || status["source_issue_count"] != len(issues) || status["roots_scanned_count"] != len(roots) || status["partial"] != true {
 		t.Fatalf("root or failure counts=%v, issues=%v", status, seen)
+	}
+	failures := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind && record.Data["source"] == "home_discovery" {
+			failures++
+		}
+	}
+	if failures != len(issues) {
+		t.Fatalf("collection_error records=%d, want %d", failures, len(issues))
 	}
 }
 
@@ -456,8 +465,11 @@ func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			partial := 0
+			partial, failures := 0, 0
 			for _, record := range records {
+				if record.Data["record_kind"] == collection.ErrorRecordKind && record.SourcePath == root {
+					failures++
+				}
 				if record.Data["record_kind"] == "source_status" {
 					if record.Data["status"] == "empty" {
 						t.Fatal("failed scan must not claim empty")
@@ -472,7 +484,7 @@ func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
 				expectedBundles = 1
 			}
 			status := records[len(records)-1].Data
-			if partial != 1 || len(documentPluginBundles(records)) != expectedBundles || status["source_errors"] != 1 || status["source_entries"] != 1 {
+			if partial != 1 || failures != 1 || len(documentPluginBundles(records)) != expectedBundles || status["source_read_errors"] != 1 || status["entries_count"] != 1 || status["source_errors"].(map[string]string)[root] == "" {
 				t.Fatalf("prefix/scan counts incorrect: %v", status)
 			}
 		})

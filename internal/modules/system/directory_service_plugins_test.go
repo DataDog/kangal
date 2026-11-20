@@ -189,7 +189,7 @@ func TestDirectoryPluginsPreservePlistAndMetadata(t *testing.T) {
 			if !strings.Contains(data[0].EventTimeDesc, "not installation") {
 				t.Fatal("timestamp semantics missing")
 			}
-			if pluginTestStatus(t, records)["bundle_records"] != 1 {
+			if pluginTestStatus(t, records)["bundles_emitted"] != 1 {
 				t.Fatal("counter mismatch")
 			}
 		})
@@ -227,7 +227,7 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 	if len(sign.calls) > 0 || len(sha.observed) > 0 {
 		t.Fatal("unsafe target enriched")
 	}
-	if pluginTestStatus(t, records)["partial_records"] != 2 {
+	if pluginTestStatus(t, records)["evidence_partial_emitted"] != 2 {
 		t.Fatal("partial counter mismatch")
 	}
 }
@@ -332,7 +332,7 @@ func TestDirectoryPluginsEmptyMissingAndRootSymlink(t *testing.T) {
 				t.Fatal("source unexpectedly parsed")
 			}
 			status := pluginTestStatus(t, records)
-			if kind == "empty" && status["status"] != "complete" {
+			if kind == "empty" && (status["termination"] != "completed" || status["partial"] != false) {
 				t.Fatal(status)
 			}
 			if kind == "linked" {
@@ -340,7 +340,7 @@ func TestDirectoryPluginsEmptyMissingAndRootSymlink(t *testing.T) {
 					t.Fatal("root link evidence lost")
 				}
 			}
-			if kind == "linked" && status["source_errors"] != 1 {
+			if kind == "linked" && (status["source_read_errors"] != 1 || status["partial"] != true || len(status["source_errors"].(map[string]string)) != 1) {
 				t.Fatal(status)
 			}
 		})
@@ -435,7 +435,7 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 		}
 	}
 	status := pluginTestStatus(t, records)
-	if reports != 1 || status["source_roots"] != 3 || status["source_directories"] != 3 || status["command_errors"] != 1 || status["loaded_reports"] != 1 || status["status"] != "partial" {
+	if reports != 1 || status["roots_count"] != 3 || status["roots_scanned_count"] != 3 || status["command_errors"] != 1 || status["loaded_reports_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] == "" {
 		t.Fatalf("status=%v", status)
 	}
 }
@@ -521,7 +521,7 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 		}
 	}
 	status := pluginTestStatus(t, records)
-	if status["bundle_records"] != 1 || status["loaded_reports"] != 1 || status["evidence_chunk_records"] != delivered {
+	if status["bundles_emitted"] != 1 || status["loaded_reports_emitted"] != 1 || status["chunks_emitted"] != delivered {
 		t.Fatalf("chunk counters=%v", status)
 	}
 }
@@ -567,7 +567,7 @@ func TestDirectoryPluginsChunkCancellationStatus(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	status := pluginTestStatus(t, records)
-	if status["evidence_chunk_records"] != 1 || status["status"] != "partial" || len(records) != 3 {
+	if status["chunks_emitted"] != 1 || status["termination"] != "cancelled" || status["partial"] != true || len(records) != 3 {
 		t.Fatalf("records=%d status=%v", len(records), status)
 	}
 }
@@ -601,8 +601,11 @@ func TestDirectoryPluginsFailedScanDoesNotReportEmpty(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			partial := 0
+			partial, failures := 0, 0
 			for _, r := range records {
+				if r.Data["record_kind"] == collection.ErrorRecordKind && r.SourcePath == root && r.Data["error"] != "" {
+					failures++
+				}
 				if r.Data["record_kind"] != "source_status" {
 					continue
 				}
@@ -617,11 +620,11 @@ func TestDirectoryPluginsFailedScanDoesNotReportEmpty(t *testing.T) {
 			if kind == "root_mutation_after_read_failure" {
 				expectedErrors = 2
 			}
-			if partial != expectedErrors || len(pluginTestData(records)) != expectedEntries {
-				t.Fatalf("partial=%d entries=%d", partial, len(pluginTestData(records)))
+			if partial != expectedErrors || failures != expectedErrors || len(pluginTestData(records)) != expectedEntries {
+				t.Fatalf("partial=%d collection_error=%d entries=%d", partial, failures, len(pluginTestData(records)))
 			}
 			status := pluginTestStatus(t, records)
-			if status["source_errors"] != expectedErrors || status["source_entries"] != expectedEntries || status["bundle_records"] != expectedEntries || status["status"] != "partial" || status["loaded_reports"] != 1 {
+			if status["source_read_errors"] != expectedErrors || status["entries_count"] != expectedEntries || status["bundles_emitted"] != expectedEntries || status["partial"] != true || status["loaded_reports_emitted"] != 1 {
 				t.Fatalf("status=%v", status)
 			}
 		})

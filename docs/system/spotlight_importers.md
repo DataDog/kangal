@@ -7,7 +7,7 @@ new: true
 **Evidence type**: plist + filesystem + code signing/Gatekeeper<br>
 **Default paths**: `/System/Library/Spotlight`, `/Library/Spotlight`, each discovered local account's `~/Library/Spotlight`<br>
 **Source code**: `internal/modules/system/spotlight_importers.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -33,9 +33,33 @@ One matching immediate directory entry. For a link, an observation failure, or a
 
 One source-scope result, including an empty, missing, or unreadable root.
 
+### `collection_error`
+
+One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. The matching `source_status` record keeps the observation.
+
 ### `collection_status`
 
-Final counters and coverage state. Acquisition, cancellation, encoding, or output failure can prevent it.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../status-record.md) page describes the standard fields.
+
+This module adds:
+
+| Field | Meaning |
+|---|---|
+| `scope` | Always `installed_bundles_in_declared_roots`. |
+| `home_scope` | Always `discovered_local_accounts`. |
+| `roots_count` | Selected roots: the fixed roots and one root for each discovered home. |
+| `roots_scanned_count` | Roots with an acquired directory identity. |
+| `roots_excluded` | Roots that do not exist. A missing root does not set `partial`. |
+| `entries_count` | All immediate entries in the scanned roots. |
+| `candidate_entries_count` | Entries with the `.mdimporter` suffix. |
+| `bundles_emitted` | `bundle` records written. |
+| `evidence_partial_emitted` | `bundle` records with evidence gaps. The record keeps its own errors, so this counter does not set `partial`. |
+| `source_read_errors` | Root open, identity, read, close or integrity failures. Each failed root is also in `source_errors` under its path. |
+| `home_discovery_errors` | Account or home discovery issues. Each issue is also in `source_issues` with kind `home_discovery`. |
+| `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
+| `chunks_emitted` | `evidence_chunk` records written for large records. |
+
+A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
 ### `evidence_chunk`
 
@@ -84,7 +108,7 @@ Host name; can be empty without a run.
 
 **Source:** Record construction
 
-Account for a user root, or observed owner for a bundle in another root. This is not actor attribution. Final status uses an empty string.
+Account for a user root, or observed owner for a bundle in another root. This is not actor attribution. The `collection_status` record has no username.
 
 ### `collected`
 
@@ -96,19 +120,19 @@ Time when Kangal builds the record.
 
 **Source:** Record construction
 
-Bundle entry modification time when available, otherwise collection time. Source-root status uses time of collection; final and home-discovery status use collection start time. Chunks and summaries copy the parent time. These times do not prove installation or execution.
+Bundle entry modification time when available, otherwise collection time. Source status and `collection_error` records use collection time. The `collection_status` record uses the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
 
 ### `event_time_desc`
 
 **Source:** Record construction
 
-`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Status uses `collection start time` or `collection time` according to its scope.
+`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status and `collection_error` records use `collection time`. The `collection_status` record uses `collection_time (status record)`.
 
 ### `source_path`
 
 **Source:** Record construction
 
-Unresolved source path; not included when empty, including final status.
+Unresolved source path; not included when empty, as in the `collection_status` record.
 
 ### `tool`
 
@@ -132,13 +156,13 @@ Record fields described below.
 
 **Source:** Record role
 
-`bundle`, `source_status`, `collection_status`, or `evidence_chunk`.
+`bundle`, `source_status`, `collection_error`, `collection_status`, or `evidence_chunk`.
 
 ### `data.scope`
 
 **Source:** Selected root
 
-`system`, `local`, `user`, `home_discovery`, or final `installed_bundles_in_declared_roots`.
+`system`, `local`, `user`, or `home_discovery`. The `collection_status` record uses `installed_bundles_in_declared_roots`.
 
 ### `data.source_entry`
 
@@ -1422,73 +1446,25 @@ Included when non-empty; also added to data.errors.
 
 **Source:** Acquisition result
 
-Source: `empty`, `missing`, `unavailable`, or `partial`. Final: `complete` or `partial`. A final result without errors and with zero bundles means no matching entry was found in the selected roots. Missing roots alone do not make collection partial. Without final status, coverage is unknown.
+The outcome of one source in a `source_status` record: `empty`, `missing`, `unavailable`, or `partial`.
 
 ### `data.error`
 
 **Source:** Acquisition failure
 
-Optional on source or final status; Kangal does not include this field without a failure.
+The error text in a `source_status` or `collection_error` record. A `source_status` record without a failure has no `error`.
 
-### `data.source_directories`
+### `data.source`
 
-**Source:** Final collection counters
+**Source:** Acquisition failure
 
-Roots with acquired directory identity.
+The failed source in a `collection_error` record: the root path, or `home_discovery`.
 
-### `data.source_entries`
+### `data.path`
 
-**Source:** Final collection counters
+**Source:** Acquisition failure
 
-All immediate entries.
-
-### `data.candidate_entries`
-
-**Source:** Final collection counters
-
-Suffix-matched entries.
-
-### `data.bundle_records`
-
-**Source:** Final collection counters
-
-Successfully delivered bundles.
-
-### `data.partial_records`
-
-**Source:** Final collection counters
-
-Bundles found to be not full before delivery.
-
-### `data.source_errors`
-
-**Source:** Final collection counters
-
-Root and discovery errors.
-
-### `data.missing_roots`
-
-**Source:** Final collection counters
-
-Missing roots.
-
-### `data.event_time_fallbacks`
-
-**Source:** Final collection counters
-
-Not available entry modification times.
-
-### `data.evidence_chunk_records`
-
-**Source:** Final collection counters
-
-Successfully delivered child chunks.
-
-### `data.home_scope`
-
-**Source:** Final collection scope
-
-`discovered_local_accounts`.
+The path of the failed source in a `collection_error` record.
 
 ### `data.evidence_chunked`
 
@@ -1822,7 +1798,7 @@ These are selected-field excerpts from existing examples. No current same-run pr
 
 ### Collection status
 
-This status is from the same real run. Small source records required no evidence chunks.
+This status has the counts of the same real run in the current schema. The user root paths are placeholders. Small source records required no evidence chunks.
 
 ```json
 {
@@ -1830,26 +1806,34 @@ This status is from the same real run. Small source records required no evidence
   "category": "system",
   "collection_id": "example-collection",
   "hostname": "john-mac",
-  "username": "",
   "collected": "2026-10-02T13:09:07.880325Z",
   "event_time": "2026-10-02T13:09:07.880325Z",
-  "event_time_desc": "collection time",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "bundle_records": 18,
-    "candidate_entries": 18,
-    "event_time_fallbacks": 0,
-    "evidence_chunk_records": 0,
+    "bundles_emitted": 18,
+    "candidate_entries_count": 18,
+    "chunks_emitted": 0,
+    "entries_count": 19,
+    "event_time_fallback_count": 0,
+    "evidence_partial_emitted": 18,
+    "home_discovery_errors": 0,
     "home_scope": "discovered_local_accounts",
-    "missing_roots": 1,
-    "partial_records": 18,
+    "partial": true,
     "record_kind": "collection_status",
+    "records_emitted": 23,
+    "roots_count": 5,
+    "roots_excluded": 1,
+    "roots_scanned_count": 2,
     "scope": "installed_bundles_in_declared_roots",
-    "source_directories": 2,
-    "source_entries": 19,
-    "source_errors": 2,
-    "status": "partial"
+    "source_errors": {
+      "/Users/example/Library/Spotlight": "open plugin path component \"Library\": operation not permitted",
+      "/Users/other/Library/Spotlight": "open plugin path component \"Library\": operation not permitted"
+    },
+    "source_issue_count": 0,
+    "source_read_errors": 2,
+    "termination": "completed"
   }
 }
 ```
