@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: plist + filesystem + `profiles` command output<br>
 **Default paths**: `/private/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Preferences/com.apple.loginwindow.plist`, per-user `~/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Managed Preferences/...`, `/usr/bin/profiles`<br>
 **Source code**: `internal/modules/system/login_hooks.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -25,13 +25,9 @@ Kangal can read absolute hook targets through safe, no-follow reads. It never ex
 
 ## Record kinds
 
-### `status`
-
-Final run counters and the `profiles` command result. Cancellation or an output callback error can prevent this record.
-
 ### `file`
 
-One existing preference or managed plist, including read/decode failures. An absent path has no record and increases `paths_skipped`.
+One existing preference or managed plist, including read/decode failures. An absent path has no record and increases `paths_excluded`.
 
 When `Lstat` fails for a different reason, Kangal emits a placeholder `file` record and increases `path_errors`. Its `data` has `source_type`, `record_kind`, `scope`, `source_path`, `stat_error` and `evidence_partial`. It also has `shortname` when the home has an account name. It has no `file` map, and its `event_time` is the collection time.
 
@@ -47,16 +43,43 @@ One managed script entry, including malformed entries. A malformed array produce
 
 One selected `com.apple.loginwindow` or `com.apple.mcxloginscripts` payload from decoded `profiles` output. Its payload copy contains selected keys only.
 
+### `profiles_output`
+
+One record per run with the `profiles` command result: `profiles_command_attempted`, `profiles_command_invocation`, `profiles_command_error`, `profiles_command_stderr`, `profiles_command_stderr_truncated`, `profiles_output_raw`, `profiles_output_truncated` and `profiles_output_plist_error`. Kangal writes it after the preference and payload records. An error or a cancellation before that point stops the record.
+
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source. `data.source` is `dscl` or `/Users`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`. The status record also shows the failure in `source_errors` and `partial`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`. A `profiles` record also has `data.invocation`. The status record also shows the failure in `source_errors`.
+
+### `collection_status`
+
+The last record of the run. It uses the [standard status fields](../status-record.md).
+
+This module adds:
+
+- `targets_count`: preference and managed plist paths scheduled for this run, before deduplication.
+- `paths_excluded`: preference or managed plist paths that do not exist. Kangal emits no record for these paths.
+- `path_errors`: preference or managed plist paths where `lstat` failed for a reason other than absence, for example permission denied. Kangal emits a placeholder `file` record with `stat_error` for each of these paths.
+- `files_count`: existing, deduplicated plist paths.
+- `files_parsed_count`: plist paths that Kangal decoded.
+- `hooks_emitted`: classic `LoginHook` and `LogoutHook` records.
+- `managed_scripts_emitted`: `loginscripts` and `logoutscripts` entry records, malformed entries included.
+- `profile_payloads_emitted`: `com.apple.loginwindow` and `com.apple.mcxloginscripts` payloads from `profiles` stdout.
+- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `plist_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts.
+- `accounts_excluded` and `homes_excluded`: from [home discovery](../ARCHITECTURE.md#home-discovery).
+
+`source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
+
+- `output_truncated`: the `profiles` stdout or stderr is larger than 256 KiB. The `profiles_output` record keeps the first 256 KiB.
+- `plist_decode`: the `profiles` stdout is not plist XML, or it does not decode. The `profiles_output` record keeps the raw output.
+- `stderr`: the `profiles` command succeeded and wrote to stderr. This kind does not set `partial`.
 
 ## Data formatting
 
 - **File metadata** (`data.file`, `data.referenced_target`): timestamps as RFC3339Nano UTC strings; `mode` as a permission string (e.g. `0644`).
 - **Binary blobs:** `plist_raw` and `filedata` use full-input sizes and SHA-1 hashes, but their base64 can contain only the first 256 KiB.
   You cannot check those hashes from truncated base64 alone. `target_content_sha1` instead covers the captured target prefix.
-  `profiles` stdout/stderr on status records also have a 256 KiB cap.
+  `profiles` stdout/stderr on the `profiles_output` record also have a 256 KiB cap.
 - **Managed / profile script `filedata`**: in `extracted` or `payload`, embedded as `{ "filedata_base64", "filedata_size", "filedata_sha1", "filedata_truncated?" }` rather than raw bytes on the record.
 - **Plist decode:** Kangal reads preference plists up to **4 MiB** for parsing. Decode-failure `plist_raw_base64` contains at most **256 KiB**.
   Successful reads include `data.plist`, with other top-level source keys unchanged. Dictionary entries in `loginscripts` and `logoutscripts` keep selected keys only.
@@ -75,31 +98,31 @@ Kangal can also copy identically named script-item keys. Their execution meaning
 - **Disk vs. cfprefsd:** This module reads on-disk plist layers (root, system-global, managed, per-user). These are the persisted artifacts and are authoritative on disk images. The OS-merged effective value served by `cfprefsd` may differ by a short flush window immediately after a `defaults write`, but for post-hoc forensic collection that lag is not a practical concern. To cross-check the live merged state use `sudo defaults read com.apple.loginwindow`; note that `defaults read` causes cfprefsd to load/cache the domain, which is a minor read-side footprint.
 - **ByHost loginwindow plist (`TALAppsToRelaunchAtLogin`):** This module does **not** collect `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist`, which holds the per-user "reopen windows at login" array (MITRE [T1547.007](https://attack.mitre.org/techniques/T1547/007/)). That technique is distinct from classic LoginHook/LogoutHook execution. Use the [`tal_apps_relaunch`](tal_apps_relaunch.md) module to collect those ByHost plists.
 - **`profiles` scope:** Device-level configuration profiles require **root** (or `sudo kangal`). When `euid` is 0, the collector runs `profiles show -type configuration -output stdout-xml -all` per profiles(1)[^10]. Non-root runs query the current user's profiles only; plain-text stdout (common when the user is not in the local directory service) is not parsed—use on-disk `/Library/Managed Preferences/` file records instead. Non-zero exit with valid plist XML stdout still allows payload parsing. The subprocess times out after **5 seconds** (`hooksCmdTimeout`). For profile inventory only, `profiles list -output stdout-xml` is an alternative CLI (this module uses `show` for full payload content).
-- **Counter semantics:** `files_seen` counts deduplicated paths that exist on disk. `files_parsed` counts successful plist decodes.
+- **Counter semantics:** `files_count` counts deduplicated paths that exist on disk. `files_parsed_count` counts successful plist decodes.
 
 ## Field reference
 
 ### `event_time`
 
-**Source:** Derived — preference plist file timestamps, or collection time for status / profile-payload records
+**Source:** Derived — preference plist file timestamps, or collection time for other records
 
-For **file**, **hook**, and **managed_script** records: file birth time when available, otherwise modification time (RFC3339Nano UTC). A placeholder `file` record has the collection timestamp. For **status**, **collection_error**, and **profile_payload** records: collection timestamp.
+For **file**, **hook**, and **managed_script** records: file birth time when available, otherwise modification time (RFC3339Nano UTC). A placeholder `file` record has the collection timestamp. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: collection timestamp.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-`file creation time`, `file modification time`, `collection_time (lstat failed)` (placeholder `file` record), `login hooks collection status`, `collection status at collection time` (`collection_error`), or `profiles command collection time`.
+`file creation time`, `file modification time`, `collection_time (lstat failed)` (placeholder `file` record), `collection_time (status record)` (`collection_status`), `collection status at collection time` (`collection_error`), or `profiles command collection time` (`profiles_output` and `profile_payload`).
 
 ### `data.record_kind`
 
 **Source:** Derived
 
-One of: `status`, `file`, `hook`, `managed_script`, `profile_payload`, `collection_error`.
+One of: `file`, `hook`, `managed_script`, `profile_payload`, `profiles_output`, `collection_error`, `collection_status`.
 
-**status conditions**
+**collection_status conditions**
 
-Zero hook records alone does not prove there are no hooks. Check `partial`, `path_errors`, command errors, decode errors, and truncation.
+Zero hook records alone does not prove there are no hooks. Check the status `partial`, `source_errors` and `source_issues`.
 
 **hook conditions**
 
@@ -115,7 +138,7 @@ A malformed array member has its zero-based index.
 
 | Value | Meaning |
 |---|---|
-| `collection_status` | Run summary |
+| `profiles_output` | `profiles` command result |
 | `loginwindow_preferences` | `com.apple.loginwindow.plist` |
 | `managed_preferences` | Managed preference plist |
 | `login_hook` / `logout_hook` | Classic hook value record |
@@ -126,7 +149,7 @@ A malformed array member has its zero-based index.
 
 **Source:** Derived
 
-The failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Included only on `collection_error` records.
+The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`) or `profiles` (the `profiles show` command). Included only on `collection_error` records.
 
 ### `data.error`
 
@@ -148,6 +171,12 @@ How `dscl` failed: `exec` (the command failed), `deadline` (the command did not 
 
 The path `/Users`. Included only on `collection_error` records for `/Users`.
 
+### `data.invocation`
+
+**Source:** Derived
+
+The `profiles` command line. Included only on `collection_error` records for `profiles`.
+
 ### `username`
 
 **Source:** Directory service, or file ownership for a file outside a home
@@ -158,63 +187,15 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner. For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths. For **status**, **collection_error**, and **profile_payload** records: empty string (collection is host-wide, not tied to a single preference file owner).
+For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner. For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: empty string (collection is host-wide, not tied to a single preference file owner).
 
 ---
-
-### `data.targets_considered`
-
-**Source:** Derived
-
-Included on every `status` record. Count of preference and managed plist paths scheduled for this run (before deduplication).
-
-### `data.paths_skipped`
-
-**Source:** Derived
-
-Included on every `status` record. Count of preference or managed plist paths that do not exist. Kangal emits no record for these paths. This count does not set `partial`.
-
-### `data.path_errors`
-
-**Source:** Derived
-
-Included on every `status` record. Count of preference or managed plist paths where `lstat` failed for a reason other than absence, for example permission denied. Kangal emits a placeholder `file` record with `stat_error` for each of these paths.
-
-### `data.files_seen`
-
-**Source:** Derived
-
-Included on every `status` record. Existing, deduplicated plist paths encountered.
-
-### `data.files_parsed`
-
-**Source:** Derived
-
-Included on every `status` record. Plist paths decoded successfully.
-
-### `data.hooks_emitted`
-
-**Source:** Derived
-
-Included on every `status` record. Classic `LoginHook` / `LogoutHook` records emitted.
-
-### `data.managed_scripts_emitted`
-
-**Source:** Derived
-
-Included on every `status` record. `loginscripts` / `logoutscripts` entry records emitted (including malformed entries).
-
-### `data.profile_payloads_emitted`
-
-**Source:** Derived
-
-Included on every `status` record. `com.apple.loginwindow` or `com.apple.mcxloginscripts` payloads parsed from `profiles` stdout.
 
 ### `data.profiles_command_attempted`
 
 **Source:** Derived — command execution
 
-Included on every `status` record. True when Kangal invoked the `profiles show` command; otherwise false.
+Included on every `profiles_output` record. True when Kangal invoked the `profiles show` command; otherwise false.
 
 ### `data.profiles_command_invocation`
 
@@ -226,7 +207,7 @@ Command line, e.g. `/usr/bin/profiles show -type configuration -output stdout-xm
 
 **Source:** Derived
 
-Error string when `profiles` exits non-zero (stdout may still be present).
+Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text.
 
 ### `data.profiles_command_stderr`
 
@@ -244,7 +225,7 @@ Capped at 256 KiB; see `profiles_command_stderr_truncated`.
 
 **Source:** Derived — capped stdout
 
-Full XML/text stdout on the **status record only** (not duplicated on payload records). Capped at 256 KiB.
+Full XML/text stdout on the **`profiles_output` record only** (not duplicated on payload records). Capped at 256 KiB.
 
 ### `data.profiles_output_truncated`
 
@@ -257,68 +238,6 @@ Full XML/text stdout on the **status record only** (not duplicated on payload re
 **Source:** Derived
 
 Plist decode failure for `profiles` stdout, parse skipped because output was truncated or over cap, or stdout was not plist XML (e.g. plain-text error message from `profiles`).
-
-### `data.accounts_skipped`
-
-**Source:** Derived — home discovery
-
-Included on every `status` record. Count of directory-service accounts and home values that give no home. The causes are no home value, `/var/empty`, a relative path, or a path that does not exist. The home of the user that runs Kangal also counts when the account database gives an empty or relative home.
-
-### `data.homes_skipped`
-
-**Source:** Derived — home discovery
-
-Included on every `status` record. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
-
-### `data.source_issues`
-
-**Source:** Derived — home discovery
-
-Status only. Not included when empty. List of home-discovery issues. Each issue has `kind`, `path` and `error`. `error` gives only failure text. A `shared_home` issue also has `account`.
-
-`shared_home` and `home_without_account` do not set `partial`. The other kinds set `partial`, because Kangal did not read one or more homes.
-
-See [Home discovery](../ARCHITECTURE.md#home-discovery) for the common issue kinds.
-
-A failure to list `/Users` is not a `source_issues` entry. It is a failed source in `source_errors`.
-
-The list keeps at most 256 issues. Kangal uses all issues for the counters and `partial`, including issues after the first 256.
-
-### `data.source_issues_truncated`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Kangal sets this flag to `true` when the limit prevents it from adding an issue to `source_issues`.
-This flag alone does not set `partial`.
-
-### `data.source_errors`
-
-**Source:** Derived — home discovery
-
-Status only. Included only when a home-discovery source fails. The map has one key for each failed source, `dscl` or `/Users`, and its value gives the failure text. Kangal also emits a `collection_error` record for each failed source.
-
-### `data.partial`
-
-**Source:** Derived
-
-Status only. Included on every `status` record. `true` when the run surfaced a failure. These failures set it:
-
-- `source_errors` is not empty.
-- `source_issues` has a kind that sets `partial`.
-- `path_errors` is more than zero.
-- A `file`, `hook`, `managed_script` or `profile_payload` record has `read_error`, `plist_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`.
-- One of these records has a field that ends in `_truncated` with the value `true`, for example `plist_raw_truncated`, `target_content_truncated` or `filedata_truncated`.
-- A decoded script array holds one of these fields in an item, for example
-  `data.plist.loginscripts[0].filedata_truncated` in `data.plist`, `data.extracted` or
-  `data.payload`. A source key inside `data.plist` with the same name as one of
-  these fields also sets `partial`, even when no item failed.
-- The record has `profiles_command_error`.
-- The record has `profiles_output_plist_error`.
-- The record has `profiles_output_truncated` or `profiles_command_stderr_truncated`.
-
-Otherwise `false`. A path that increases `paths_skipped` does not set it.
-
----
 
 ### `data.scope`
 
@@ -600,7 +519,7 @@ Which loginwindow plist supplied the observed value.
 
 **Source:** Profile payload — bounded copy
 
-Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the status record only.
+Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only.
 
 `data.extracted` copies only `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, and `logoutscripts`.
 Values can be string, number, boolean, null, array, or object. Kangal includes these keys only when they exist in the source.
@@ -890,9 +809,9 @@ LoginHook/LogoutHook preferences and managed MCX script plists persist until rem
 
 ## Example output
 
-No current live or fixture provenance record is available for these selected-field excerpts. All three omit `collection_id`.
+The file and hook excerpts have no live or fixture provenance record. The `profiles_output` and status excerpts come from one live run. All excerpts omit `collection_id`.
 The hook excerpt also omits the required target result: `referenced_target`, `target_read_error`, or both.
-The examples are not evidence from one run.
+The file and hook excerpts are not from that run.
 
 
 **File excerpt:** a captured plist with no classic hooks.
@@ -937,36 +856,50 @@ The examples are not evidence from one run.
 }
 ```
 
-**Status excerpt:** command failure with file records counted.
+**`profiles_output` and status excerpts:** from a live run on macOS as a user that is not root, 2026-11-20. Kangal cannot `lstat` some per-user paths, so `path_errors` and `item_errors` set `partial`.
 
 ```json
 {
   "module": "login_hooks",
   "category": "system",
-  "hostname": "john-mac",
-  "username": "",
-  "collected": "2026-05-28T13:30:27.2046Z",
-  "event_time": "2026-05-28T13:30:27.2046Z",
-  "event_time_desc": "login hooks collection status",
-  "source_path": "",
-  "tool": "kangal",
-  "tool_version": "dev",
+  "event_time_desc": "profiles command collection time",
+  "source_path": "/usr/bin/profiles",
   "data": {
-    "record_kind": "status",
-    "source_type": "collection_status",
-    "targets_considered": 17,
-    "paths_skipped": 12,
-    "path_errors": 0,
-    "files_seen": 5,
-    "files_parsed": 5,
+    "record_kind": "profiles_output",
+    "source_type": "profiles_output",
+    "profiles_command_attempted": true,
+    "profiles_command_invocation": "/usr/bin/profiles show -type configuration -output stdout-xml",
+    "profiles_output_raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>"
+  }
+}
+```
+
+```json
+{
+  "module": "login_hooks",
+  "category": "system",
+  "event_time_desc": "collection_time (status record)",
+  "data": {
+    "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": true,
+    "records_emitted": 41,
+    "targets_count": 167,
+    "paths_excluded": 127,
+    "path_errors": 35,
+    "files_count": 5,
+    "files_parsed_count": 5,
     "hooks_emitted": 0,
     "managed_scripts_emitted": 0,
     "profile_payloads_emitted": 0,
-    "profiles_command_attempted": true,
-    "profiles_command_invocation": "/usr/bin/profiles show -type configuration -output stdout-xml",
-    "profiles_command_error": "exit status 1",
-    "profiles_output_plist_error": "plist: error parsing text property list: ...",
-    "partial": true
+    "item_errors": 35,
+    "accounts_excluded": 81,
+    "homes_excluded": 2,
+    "source_issue_count": 2,
+    "source_issues": [
+      {"kind": "shared_home", "path": "/var/root", "account": "daemon", "error": ""},
+      {"kind": "shared_home", "path": "/var/virusmails", "account": "_amavisd", "error": ""}
+    ]
   }
 }
 ```

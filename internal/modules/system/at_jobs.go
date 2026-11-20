@@ -6,10 +6,12 @@
 package system
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -76,10 +78,26 @@ func init() { registry.Register(newAtJobsModule()) }
 // Compile-time interface verification.
 var _ registry.Module = atJobsModule{}
 
+// Stream emits the at(1) records, the atrun_daemon record and one
+// collection_status record. The status record comes from st.Finish on every
+// exit path.
 func (m atJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      atModuleName,
+		Category:    atCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
+	return st.Finish(ctx, m.stream(ctx, st, collectedAt))
+}
+
+func (m atJobsModule) stream(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
 	log.Debug().
 		Msg("at_jobs: starting collection")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	targets := m.resolveTargets()
 	log.Debug().
@@ -90,23 +108,32 @@ func (m atJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(typ
 		Msg("at_jobs: resolved sources")
 
 	daemonStatus := m.resolveAtrun(ctx)
-
-	if err := streamAtACL(ctx, targets.AccessControlFiles, collectedAt, fn); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := emitAtDaemonFailures(st, daemonStatus, collectedAt); err != nil {
 		return err
 	}
 
-	jobCount, atqRes, err := m.streamAtJobs(ctx, targets, daemonStatus, collectedAt, fn)
+	if err := streamAtACL(ctx, st, targets.AccessControlFiles, collectedAt); err != nil {
+		return err
+	}
+
+	jobCount, atqRes, err := m.streamAtJobs(ctx, st, targets, daemonStatus, collectedAt)
 	if err != nil {
 		return err
 	}
 
-	spoolCount, err := streamAtOutputSpool(ctx, targets.SpoolDirs, collectedAt, fn)
+	spoolCount, err := streamAtOutputSpool(ctx, st, targets.SpoolDirs, collectedAt)
 	if err != nil {
 		return err
 	}
 
-	rec := buildAtDaemonStatusRecord(daemonStatus, collectedAt, m.effectiveAtrunPlistPath(), m.atqDisabled, &atqRes)
-	if err := fn(rec); err != nil {
+	if err := emitAtqOutcome(st, &atqRes, collectedAt); err != nil {
+		return err
+	}
+	rec := buildAtDaemonRecord(daemonStatus, collectedAt, m.effectiveAtrunPlistPath(), m.atqDisabled, &atqRes)
+	if err := st.Emit(rec); err != nil {
 		return err
 	}
 
@@ -115,6 +142,66 @@ func (m atJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(typ
 		Int("output_spool_records_processed", spoolCount).
 		Msg("at_jobs: finished collection")
 	return nil
+}
+
+// atSourceFailure records one failed source (U7). The status gets the error
+// text under source_errors, and a collection_error record names the source.
+// path is empty for a source that is not a file.
+func atSourceFailure(st *collection.Status, collectedAt time.Time, source, path string, err error) error {
+	text := err.Error()
+	st.SourceError(source, text)
+	data := map[string]any{
+		"record_kind": collection.ErrorRecordKind,
+		"source":      source,
+		"error":       text,
+	}
+	if path != "" {
+		data["path"] = path
+	}
+	return st.Emit(newRecord(atModuleName, atCategory, "kangal", collectedAt, collectedAt,
+		"collection status at collection time", cmp.Or(path, source), cachedHostname(), "", data))
+}
+
+// emitAtDaemonFailures records each atrun daemon source that failed: the
+// atrun plist, the override plist and `launchctl print-disabled system`. A
+// failed `launchctl print` is not a failure: launchd does not know the job
+// when atrun is not loaded, and the at_daemon map keeps the error text.
+func emitAtDaemonFailures(st *collection.Status, daemon *atDaemonStatus, collectedAt time.Time) error {
+	if daemon == nil {
+		return nil
+	}
+	if ev := daemon.PlistReadEvidence; ev != nil {
+		path, _ := ev["path"].(string)
+		text, _ := ev["parse_error"].(string)
+		if err := atSourceFailure(st, collectedAt, cmp.Or(path, "atrun_plist"), path, errors.New(text)); err != nil {
+			return err
+		}
+	}
+	if daemon.OverridePlistErr != "" {
+		if err := atSourceFailure(st, collectedAt, atOverridePlistPath, atOverridePlistPath, errors.New(daemon.OverridePlistErr)); err != nil {
+			return err
+		}
+	}
+	if daemon.printDisabledErr != "" {
+		return atSourceFailure(st, collectedAt, "launchctl print-disabled system", "", errors.New(daemon.printDisabledErr))
+	}
+	return nil
+}
+
+// emitAtqOutcome records a failed atq command under source_errors["atq"]
+// with a collection_error record, and a cut atq output as an issue.
+func emitAtqOutcome(st *collection.Status, atqRes *atqResult, collectedAt time.Time) error {
+	if atqRes == nil || !atqRes.Attempted {
+		return nil
+	}
+	if len(atqRes.Raw) > atCommandStdoutCap {
+		st.Issue(collection.Issue{Kind: "output_truncated", Path: cmp.Or(atqRes.Invocation, "atq"),
+			Error: fmt.Sprintf("atq output is larger than %d bytes; the atrun_daemon record keeps the first %d bytes", atCommandStdoutCap, atCommandStdoutCap)})
+	}
+	if atqRes.Err == "" {
+		return nil
+	}
+	return atSourceFailure(st, collectedAt, "atq", "", errors.New(atqRes.Err))
 }
 
 func (m atJobsModule) resolveAtrun(ctx context.Context) *atDaemonStatus {
@@ -171,9 +258,9 @@ const (
 )
 
 const (
-	atKindFile   = "file"
-	atKindJob    = "job"
-	atKindStatus = "status"
+	atKindFile        = "file"
+	atKindJob         = "job"
+	atKindAtrunDaemon = "atrun_daemon"
 )
 
 // atFilename decodes Apple/macOS at spool filenames such as a0001a019bdcd2:
@@ -236,16 +323,25 @@ type atFileEntry struct {
 }
 
 // streamAtACL emits one file record per at.allow/at.deny artifact.
-func streamAtACL(ctx context.Context, files []string, collectedAt time.Time, fn func(types.Record) error) error {
+func streamAtACL(ctx context.Context, st *collection.Status, files []string, collectedAt time.Time) error {
 	seen := map[string]struct{}{}
+	st.Add("access_control_files_emitted", 0)
 	for _, path := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
 		fi, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			st.Add("artifacts_excluded", 1)
+			log.Debug().Str("path", path).Msg("at_jobs: access control file absent; skipping")
+			continue
+		}
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).Msg("at_jobs: access control file unreadable; skipping")
+			if err := atSourceFailure(st, collectedAt, path, path, err); err != nil {
+				return err
+			}
 			continue
 		}
 		dedupeKey := canonicalPath(path)
@@ -282,6 +378,7 @@ func streamAtACL(ctx context.Context, files []string, collectedAt time.Time, fn 
 			if err != nil {
 				log.Debug().Err(err).Str("path", path).Msg("at_jobs: access control file content unreadable; emitting partial record")
 				data["read_error"] = err.Error()
+				st.Issue(collection.Issue{Kind: "read", Path: path, Error: err.Error()})
 			} else {
 				data["content_raw"] = string(content)
 				data["sha1"] = sha1Sum(content)
@@ -302,9 +399,10 @@ func streamAtACL(ctx context.Context, files []string, collectedAt time.Time, fn 
 			ToolVersion:   types.Version,
 			Data:          data,
 		}
-		if err := fn(rec); err != nil {
+		if err := st.Emit(rec); err != nil {
 			return err
 		}
+		st.Add("access_control_files_emitted", 1)
 	}
 	return nil
 }
@@ -331,14 +429,14 @@ func parseAtAccessControlUsers(content string) []string {
 	return users
 }
 
-func emitJobSpoolControlFile(ctx context.Context, path string, collectedAt time.Time, fn func(types.Record) error) error {
+func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path string, collectedAt time.Time) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("at_jobs: job spool control file unreadable; skipping")
-		return nil
+		return atSourceFailure(st, collectedAt, path, path, err)
 	}
 	meta := buildFileMetadata(path, fi)
 	eventTime, eventDesc := meta.eventTime()
@@ -359,6 +457,7 @@ func emitJobSpoolControlFile(ctx context.Context, path string, collectedAt time.
 		atAppendIntegrityIssues(data, openIssues)
 		if readErr != nil {
 			data["read_error"] = readErr.Error()
+			st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 		} else {
 			data["content_raw"] = string(content)
 			data["sha1"] = sha1Sum(content)
@@ -380,7 +479,11 @@ func emitJobSpoolControlFile(ctx context.Context, path string, collectedAt time.
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
-	return fn(rec)
+	if err := st.Emit(rec); err != nil {
+		return err
+	}
+	st.Add("spool_control_files_emitted", 1)
+	return nil
 }
 
 func parseAtSeqFields(data map[string]any, content []byte) {
@@ -404,22 +507,24 @@ func parseAtSeqFields(data map[string]any, content []byte) {
 	data["seq_parse_error"] = "malformed .SEQ value"
 }
 
-func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atDaemonStatus, collectedAt time.Time, fn func(types.Record) error) (int, atqResult, error) {
+func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t atTargets, daemon *atDaemonStatus, collectedAt time.Time) (int, atqResult, error) {
 	entries := map[string]*atFileEntry{} // keyed by canonical path
 	var spoolIngested, invalidSpoolNames, atqMatched int
+	st.Add("spool_control_files_emitted", 0)
+	st.Add("jobs_emitted", 0)
 
-	ingestJobSpoolFile := func(path string, parsed atFilename) {
+	ingestJobSpoolFile := func(path string, parsed atFilename) error {
 		fi, err := os.Lstat(path)
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).Msg("at_jobs: job file unreadable; skipping")
-			return
+			return atSourceFailure(st, collectedAt, path, path, err)
 		}
 		if fi.IsDir() {
-			return
+			return nil
 		}
 		dedupeKey := atJobSpoolDedupeKey(path, fi)
 		if _, ok := entries[dedupeKey]; ok {
-			return
+			return nil
 		}
 		meta := buildFileMetadata(path, fi)
 		entry := &atFileEntry{
@@ -444,7 +549,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 			entries[dedupeKey] = entry
 			spoolIngested++
 			log.Debug().Str("path", path).Str("target", meta.Symlink).Msg("at_jobs: symlink spool entry; emitting partial integrity record")
-			return
+			return nil
 		}
 		content, openIssues, err := readAtJobFileNoFollow(path, fi, maxAtJobFileBytes)
 		if len(openIssues) > 0 {
@@ -454,9 +559,10 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).Msg("at_jobs: job file content unreadable; emitting partial record")
 			entry.ReadError = err.Error()
+			st.Issue(collection.Issue{Kind: "read", Path: path, Error: err.Error()})
 			entries[dedupeKey] = entry
 			spoolIngested++
-			return
+			return nil
 		}
 		entry.Content = content
 		body, parseErr := parseAtJobBody(content)
@@ -480,18 +586,19 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 		} else {
 			log.Debug().Str("path", path).Str("filename", base).Msg("at_jobs: ingested spool file")
 		}
+		return nil
 	}
 
-	addJobFile := func(path string) {
+	addJobFile := func(path string) error {
 		base := filepath.Base(path)
 		if base == "" || base == ".SEQ" || base == ".lockfile" {
-			return
+			return nil
 		}
 		parsed := parseAtJobFilename(base)
 		if parsed.Err != "" {
 			invalidSpoolNames++
 		}
-		ingestJobSpoolFile(path, parsed)
+		return ingestJobSpoolFile(path, parsed)
 	}
 
 	atqRes := atqResult{Attempted: false}
@@ -500,8 +607,16 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 			return 0, atqRes, ctx.Err()
 		}
 		ents, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			st.Add("artifacts_excluded", 1)
+			log.Debug().Str("dir", dir).Msg("at_jobs: jobs directory absent; skipping")
+			continue
+		}
 		if err != nil {
 			log.Debug().Err(err).Str("dir", dir).Msg("at_jobs: cannot read jobs directory; skipping")
+			if err := atSourceFailure(st, collectedAt, dir, dir, err); err != nil {
+				return 0, atqRes, err
+			}
 			continue
 		}
 		log.Debug().Str("dir", dir).Int("entries", len(ents)).Msg("at_jobs: read jobs directory")
@@ -512,12 +627,14 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 			path := filepath.Join(dir, ent.Name())
 			base := ent.Name()
 			if base == ".SEQ" || base == ".lockfile" {
-				if err := emitJobSpoolControlFile(ctx, path, collectedAt, fn); err != nil {
+				if err := emitJobSpoolControlFile(ctx, st, path, collectedAt); err != nil {
 					return 0, atqRes, err
 				}
 				continue
 			}
-			addJobFile(path)
+			if err := addJobFile(path); err != nil {
+				return 0, atqRes, err
+			}
 		}
 	}
 
@@ -551,11 +668,12 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 
 		rec := buildAtJobRecord(entry, daemon, collectedAt, seenInAtq, atqRanOK, &atqRes, line)
 		if ref, jobID := atCRefForFileEntry(entry); !m.atCDisabled && ref != "" {
-			m.enrichWithAtC(ctx, rec, ref, jobID, !entry.ExecutionEligible)
+			m.enrichWithAtC(ctx, st, rec, ref, jobID, !entry.ExecutionEligible)
 		}
-		if err := fn(*rec); err != nil {
+		if err := st.Emit(*rec); err != nil {
 			return emitted, atqRes, err
 		}
+		st.Add("jobs_emitted", 1)
 		emitted++
 	}
 
@@ -567,11 +685,12 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 		line = annotatePOSIXAtqCommandOnlyLine(line, filesByJobID)
 		rec := buildAtCommandOnlyRecord(line, daemon, atqRes, collectedAt)
 		if ref, jobID := atCRefForLine(line); !m.atCDisabled && ref != "" {
-			m.enrichWithAtC(ctx, rec, ref, jobID, false)
+			m.enrichWithAtC(ctx, st, rec, ref, jobID, false)
 		}
-		if err := fn(*rec); err != nil {
+		if err := st.Emit(*rec); err != nil {
 			return emitted, atqRes, err
 		}
+		st.Add("jobs_emitted", 1)
 		emitted++
 	}
 
@@ -579,11 +698,12 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, t atTargets, daemon *atD
 		line = annotatePOSIXAtqCommandOnlyLine(line, filesByJobID)
 		rec := buildAtCommandOnlyRecord(line, daemon, atqRes, collectedAt)
 		if ref, jobID := atCRefForLine(line); !m.atCDisabled && ref != "" {
-			m.enrichWithAtC(ctx, rec, ref, jobID, false)
+			m.enrichWithAtC(ctx, st, rec, ref, jobID, false)
 		}
-		if err := fn(*rec); err != nil {
+		if err := st.Emit(*rec); err != nil {
 			return emitted, atqRes, err
 		}
+		st.Add("jobs_emitted", 1)
 		emitted++
 	}
 
@@ -1147,6 +1267,9 @@ type atDaemonStatus struct {
 	Disabled         *bool
 	OverridePlist    string
 	OverridePlistErr string
+	// printDisabledErr is the error of `launchctl print-disabled system`.
+	// The status record reports it; the at_daemon map does not.
+	printDisabledErr string
 }
 
 func (d *atDaemonStatus) toMap() map[string]any {
@@ -1193,9 +1316,13 @@ func (m atJobsModule) resolveAtrunDaemonStatus(ctx context.Context) *atDaemonSta
 		daemon.Disabled = &disabled
 	}
 
-	if runtimeDisabled, found := m.resolveAtrunRuntimeDisabled(ctx); found {
+	runtimeDisabled, found, printDisabledErr := m.resolveAtrunRuntimeDisabled(ctx)
+	if found {
 		daemon.RuntimeDisabled = &runtimeDisabled
 		daemon.Disabled = &runtimeDisabled
+	}
+	if printDisabledErr != nil {
+		daemon.printDisabledErr = printDisabledErr.Error()
 	}
 
 	m.applyAtrunPlistFallback(daemon)
@@ -1209,15 +1336,16 @@ func (m atJobsModule) resolveAtrunDaemonStatus(ctx context.Context) *atDaemonSta
 	return daemon
 }
 
-func (m atJobsModule) resolveAtrunRuntimeDisabled(ctx context.Context) (bool, bool) {
+func (m atJobsModule) resolveAtrunRuntimeDisabled(ctx context.Context) (bool, bool, error) {
 	callCtx, cancel := context.WithTimeout(ctx, atCommandTimeout)
 	defer cancel()
 	out, err := runLaunchctl(callCtx, "print-disabled", "system")
 	if err != nil {
 		log.Debug().Err(err).Msg("at_jobs: launchctl print-disabled system failed")
-		return false, false
+		return false, false, err
 	}
-	return parseLaunchctlPrintDisabled(string(out), atAtrunLabel)
+	disabled, found := parseLaunchctlPrintDisabled(string(out), atAtrunLabel)
+	return disabled, found, nil
 }
 
 func (m atJobsModule) effectiveAtrunPlistPath() string {
@@ -1362,12 +1490,16 @@ func addAtqCommandStatusFields(data map[string]any, commandDisabled bool, atqRes
 	}
 }
 
-func buildAtDaemonStatusRecord(daemon *atDaemonStatus, collectedAt time.Time, plistPath string, commandDisabled bool, atqRes *atqResult) types.Record {
+// buildAtDaemonRecord returns the atrun_daemon evidence record: the
+// at_daemon map and the atq command fields.
+func buildAtDaemonRecord(daemon *atDaemonStatus, collectedAt time.Time, plistPath string, commandDisabled bool, atqRes *atqResult) types.Record {
 	data := map[string]any{
 		"source_type": string(atSourceAtrunDaemon),
-		"record_kind": atKindStatus,
+		"record_kind": atKindAtrunDaemon,
 	}
-	addAtDaemonStatus(data, daemon)
+	if daemon != nil {
+		data["at_daemon"] = daemon.toMap()
+	}
 	addAtqCommandStatusFields(data, commandDisabled, atqRes)
 
 	return types.Record{
@@ -1600,7 +1732,7 @@ func atqFields(data map[string]any, line atqLine) {
 	}
 }
 
-func (m atJobsModule) enrichWithAtC(ctx context.Context, rec *types.Record, jobRef string, jobID int64, recordIneligible bool) {
+func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, rec *types.Record, jobRef string, jobID int64, recordIneligible bool) {
 	jobRef = strings.TrimSpace(jobRef)
 	if rec == nil || rec.Data == nil || jobRef == "" {
 		return
@@ -1622,10 +1754,12 @@ func (m atJobsModule) enrichWithAtC(ctx context.Context, rec *types.Record, jobR
 		rec.Data["at_c_output"] = capped
 		if truncated {
 			rec.Data["at_c_output_truncated"] = true
+			st.Issue(collection.Issue{Kind: "output_truncated", Path: cmp.Or(inv, "at -c "+jobRef), Error: fmt.Sprintf("at -c output is larger than %d bytes; the record keeps the first %d bytes", atCommandStdoutCap, atCommandStdoutCap)})
 		}
 	}
 	if err != nil {
 		rec.Data["at_c_command_error"] = err.Error()
+		st.Issue(collection.Issue{Kind: "at_c", Path: cmp.Or(inv, "at -c "+jobRef), Error: err.Error()})
 	}
 }
 
@@ -1871,16 +2005,25 @@ func atExecutionStateFields(data map[string]any, entry *atFileEntry, collectedAt
 	}
 }
 
-func streamAtOutputSpool(ctx context.Context, dirs []string, collectedAt time.Time, fn func(types.Record) error) (int, error) {
+func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []string, collectedAt time.Time) (int, error) {
 	seen := map[string]struct{}{}
 	emitted := 0
+	st.Add("output_spool_files_emitted", 0)
 	for _, dir := range dirs {
 		if ctx.Err() != nil {
 			return emitted, ctx.Err()
 		}
 		ents, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			st.Add("artifacts_excluded", 1)
+			log.Debug().Str("dir", dir).Msg("at_jobs: output spool directory absent; skipping")
+			continue
+		}
 		if err != nil {
 			log.Debug().Err(err).Str("dir", dir).Msg("at_jobs: cannot read output spool directory; skipping")
+			if err := atSourceFailure(st, collectedAt, dir, dir, err); err != nil {
+				return emitted, err
+			}
 			continue
 		}
 		for _, ent := range ents {
@@ -1894,6 +2037,9 @@ func streamAtOutputSpool(ctx context.Context, dirs []string, collectedAt time.Ti
 			fi, err := os.Lstat(path)
 			if err != nil {
 				log.Debug().Err(err).Str("path", path).Msg("at_jobs: output spool file unreadable; skipping")
+				if err := atSourceFailure(st, collectedAt, path, path, err); err != nil {
+					return emitted, err
+				}
 				continue
 			}
 			dedupeKey := atJobSpoolDedupeKey(path, fi)
@@ -1920,10 +2066,12 @@ func streamAtOutputSpool(ctx context.Context, dirs []string, collectedAt time.Ti
 				atAppendIntegrityIssues(data, openIssues)
 				if readErr != nil {
 					data["read_error"] = readErr.Error()
+					st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 				} else {
 					data["content_raw"] = string(content)
 					if truncated {
 						data["content_truncated"] = true
+						st.Issue(collection.Issue{Kind: "file_truncated", Path: path, Error: fmt.Sprintf("output spool file is larger than %d bytes; the record keeps the first %d bytes", maxAtOutputSpoolBytes, maxAtOutputSpoolBytes)})
 						data["sha1_truncated_content"] = sha1Sum(content)
 					} else {
 						data["sha1"] = sha1Sum(content)
@@ -1944,9 +2092,10 @@ func streamAtOutputSpool(ctx context.Context, dirs []string, collectedAt time.Ti
 				ToolVersion:   types.Version,
 				Data:          data,
 			}
-			if err := fn(rec); err != nil {
+			if err := st.Emit(rec); err != nil {
 				return emitted, err
 			}
+			st.Add("output_spool_files_emitted", 1)
 			emitted++
 		}
 	}

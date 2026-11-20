@@ -501,7 +501,7 @@ func TestStreamAtJobsFromFixtureDir(t *testing.T) {
 			if recs[i].Data["policy"] == "at.deny" {
 				fileRec = &recs[i]
 			}
-		case atKindStatus:
+		case atKindAtrunDaemon:
 			statusRec = &recs[i]
 		}
 	}
@@ -572,7 +572,7 @@ func TestAtJobsEmitsDaemonStatusOnEmptyQueue(t *testing.T) {
 	}
 	var statusCount int
 	for _, r := range recs {
-		if r.Data["record_kind"] == atKindStatus {
+		if r.Data["record_kind"] == atKindAtrunDaemon {
 			statusCount++
 		}
 		if r.Data["record_kind"] == atKindJob {
@@ -603,7 +603,7 @@ func TestAtJobsStatusRecordEmitted(t *testing.T) {
 	}
 	var statusCount int
 	for _, r := range recs {
-		if r.Data["record_kind"] == atKindStatus {
+		if r.Data["record_kind"] == atKindAtrunDaemon {
 			statusCount++
 		}
 	}
@@ -756,7 +756,7 @@ func TestAtJobsEmitsUnparsedAtqLines(t *testing.T) {
 	var statusRec *types.Record
 	for i := range recs {
 		switch recs[i].Data["record_kind"] {
-		case atKindStatus:
+		case atKindAtrunDaemon:
 			statusRec = &recs[i]
 		case atKindJob:
 			jobCount++
@@ -1106,7 +1106,7 @@ func TestAtJobsAtqErrorOnEmptyQueueInStatusRecord(t *testing.T) {
 	}
 	var statusRec *types.Record
 	for i := range recs {
-		if recs[i].Data["record_kind"] == atKindStatus {
+		if recs[i].Data["record_kind"] == atKindAtrunDaemon {
 			statusRec = &recs[i]
 		}
 	}
@@ -1142,7 +1142,7 @@ func TestAtJobsAtqDisabledOnEmptyQueueStatusRecord(t *testing.T) {
 	}
 	var statusRec *types.Record
 	for i := range recs {
-		if recs[i].Data["record_kind"] == atKindStatus {
+		if recs[i].Data["record_kind"] == atKindAtrunDaemon {
 			statusRec = &recs[i]
 		}
 	}
@@ -1898,11 +1898,16 @@ func TestAtJobsStreamStopsOnCallbackError(t *testing.T) {
 	}
 
 	sentinel := fmt.Errorf("stop")
+	calls := 0
 	err := m.Stream(t.Context(), newTestCollectionRun(m), func(types.Record) error {
+		calls++
 		return sentinel
 	})
-	if err != sentinel {
+	if !errors.Is(err, sentinel) {
 		t.Fatalf("Stream returned %v, want sentinel error", err)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls = %d, want 1: no call after the sink error", calls)
 	}
 }
 
@@ -2192,7 +2197,7 @@ func TestAtJobsCollectAtqErrorPreservesStdoutOnStatusRecord(t *testing.T) {
 	var job *types.Record
 	for i := range recs {
 		switch recs[i].Data["record_kind"] {
-		case atKindStatus:
+		case atKindAtrunDaemon:
 			statusRec = &recs[i]
 		case atKindJob:
 			if recs[i].Data["source_type"] == string(atSourceJobFile) {
