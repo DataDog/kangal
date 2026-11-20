@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -265,21 +266,21 @@ func TestNestedSubagentTranscriptsAreCollected(t *testing.T) {
 
 	errs := byKind(recs, recordKindSourceError)
 	if len(errs) != 1 {
-		t.Fatalf("expected 1 source_error record, got %d: %#v", len(errs), errs)
+		t.Fatalf("expected 1 collection_error record, got %d: %#v", len(errs), errs)
 	}
 	if got := errs[0].Data["reason"]; got != reasonUnrecognized {
 		t.Errorf("reason = %v, want %s", got, reasonUnrecognized)
 	}
 	if got := errs[0].Data["subagent_dir_from_path"]; got != wantDir {
-		t.Errorf("source_error subagent_dir_from_path = %v, want %s", got, wantDir)
+		t.Errorf("collection_error subagent_dir_from_path = %v, want %s", got, wantDir)
 	}
 
 	st := statusRecord(t, recs)
-	if got := st.Data["subagent_dirs"]; got != 2 {
-		t.Errorf("subagent_dirs = %v, want 2 (workflows and wf_7)", got)
+	if got := st.Data["subagent_dirs_count"]; got != 2 {
+		t.Errorf("subagent_dirs_count = %v, want 2 (workflows and wf_7)", got)
 	}
-	if got := st.Data["subagent_transcripts"]; got != 1 {
-		t.Errorf("subagent_transcripts = %v, want 1", got)
+	if got := st.Data["subagent_transcripts_count"]; got != 1 {
+		t.Errorf("subagent_transcripts_count = %v, want 1", got)
 	}
 }
 
@@ -305,7 +306,7 @@ func TestSubagentNestingBeyondTheBoundIsReported(t *testing.T) {
 
 	errs := byKind(recs, recordKindSourceError)
 	if len(errs) != 1 {
-		t.Fatalf("expected 1 source_error record, got %d: %#v", len(errs), errs)
+		t.Fatalf("expected 1 collection_error record, got %d: %#v", len(errs), errs)
 	}
 	if got := errs[0].Data["reason"]; got != reasonMaxDepth {
 		t.Errorf("reason = %v, want %s", got, reasonMaxDepth)
@@ -314,12 +315,15 @@ func TestSubagentNestingBeyondTheBoundIsReported(t *testing.T) {
 		t.Errorf("subagent_dir_from_path = %v, want %s", got, filepath.Join(levels...))
 	}
 	if got := errs[0].Data["error"]; got == nil {
-		t.Error("source_error carries no error describing the bound")
+		t.Error("collection_error carries no error describing the bound")
 	}
 
 	st := statusRecord(t, recs)
-	if got := st.Data["subagent_dirs"]; got != maxSubagentDepth {
-		t.Errorf("subagent_dirs = %v, want %d", got, maxSubagentDepth)
+	if got := st.Data["subagent_dirs_count"]; got != maxSubagentDepth {
+		t.Errorf("subagent_dirs_count = %v, want %d", got, maxSubagentDepth)
+	}
+	if st.Data["subagent_dirs_skipped"] != 1 || st.Data["partial"] != true {
+		t.Errorf("subagent_dirs_skipped = %v, partial = %v, want 1 and true", st.Data["subagent_dirs_skipped"], st.Data["partial"])
 	}
 }
 
@@ -460,7 +464,7 @@ func TestEntryWithoutTimestampFallsBackAndIsLabelled(t *testing.T) {
 	if _, ok := entries[0].Data["source_file_modified"].(string); !ok {
 		t.Error("source_file_modified missing on timestamp-less entry")
 	}
-	if got := statusRecord(t, collect(t)).Data["timestamp_missing"]; got != 1 {
+	if got := statusRecord(t, collect(t)).Data["timestamp_missing_count"]; got != 1 {
 		t.Errorf("status timestamp_missing = %v, want 1", got)
 	}
 }
@@ -526,8 +530,8 @@ func TestEnvelopeKeyCollisionPreservesSourceValue(t *testing.T) {
 	if entry.Data["kangal_kangal_record_kind"] != recordKindEntry {
 		t.Errorf("Kangal value not stored at the next free key: %#v", entry.Data)
 	}
-	if got := statusRecord(t, recs).Data["envelope_key_collisions"]; got != 1 {
-		t.Errorf("envelope_key_collisions = %v, want 1", got)
+	if got := statusRecord(t, recs).Data["envelope_key_collisions_count"]; got != 1 {
+		t.Errorf("envelope_key_collisions_count = %v, want 1", got)
 	}
 }
 
@@ -548,7 +552,7 @@ func TestSymlinkedTranscriptSurfacedNotFollowed(t *testing.T) {
 	}
 	errs := byKind(recs, recordKindSourceError)
 	if len(errs) != 1 {
-		t.Fatalf("expected 1 source_error record, got %d", len(errs))
+		t.Fatalf("expected 1 collection_error record, got %d", len(errs))
 	}
 	if errs[0].Data["reason"] != reasonSymlink {
 		t.Errorf("reason = %v, want %s", errs[0].Data["reason"], reasonSymlink)
@@ -582,7 +586,7 @@ func TestUnrecognizedEntriesAreSurfaced(t *testing.T) {
 
 	errs := byKind(collect(t), recordKindSourceError)
 	if len(errs) != 2 {
-		t.Fatalf("expected 2 source_error records, got %d", len(errs))
+		t.Fatalf("expected 2 collection_error records, got %d", len(errs))
 	}
 	for _, r := range errs {
 		if r.Data["reason"] != reasonUnrecognized {
@@ -608,13 +612,20 @@ func TestUnreadableFileSurfacedAsSourceError(t *testing.T) {
 	recs := collect(t)
 	errs := byKind(recs, recordKindSourceError)
 	if len(errs) != 1 {
-		t.Fatalf("expected 1 source_error record, got %d", len(errs))
+		t.Fatalf("expected 1 collection_error record, got %d", len(errs))
 	}
 	if errs[0].Data["reason"] != reasonUnreadable {
 		t.Errorf("reason = %v, want %s", errs[0].Data["reason"], reasonUnreadable)
 	}
-	if got := statusRecord(t, recs).Data["source_errors"]; got != 1 {
-		t.Errorf("status source_errors = %v, want 1", got)
+	status := statusRecord(t, recs).Data
+	if got := status["source_read_errors"]; got != 1 {
+		t.Errorf("status source_read_errors = %v, want 1", got)
+	}
+	if got, ok := status["source_errors"].(map[string]string); !ok || !strings.HasPrefix(got[path], reasonUnreadable+": ") {
+		t.Errorf("status source_errors = %#v, want an entry for %s", status["source_errors"], path)
+	}
+	if status["partial"] != true {
+		t.Errorf("status partial = %v, want true", status["partial"])
 	}
 }
 
@@ -648,20 +659,20 @@ func TestStatusCountersMatchEmittedRecords(t *testing.T) {
 	if got, want := st["entries_emitted"], len(byKind(recs, recordKindEntry)); got != want {
 		t.Errorf("entries_emitted = %v, want %d", got, want)
 	}
-	if got := st["main_transcripts"]; got != 1 {
-		t.Errorf("main_transcripts = %v, want 1", got)
+	if got := st["main_transcripts_count"]; got != 1 {
+		t.Errorf("main_transcripts_count = %v, want 1", got)
 	}
-	if got := st["subagent_transcripts"]; got != 1 {
-		t.Errorf("subagent_transcripts = %v, want 1", got)
+	if got := st["subagent_transcripts_count"]; got != 1 {
+		t.Errorf("subagent_transcripts_count = %v, want 1", got)
 	}
-	if got, want := st["subagent_metadata"], len(byKind(recs, recordKindSubagentMeta)); got != want {
-		t.Errorf("subagent_metadata = %v, want %d", got, want)
+	if got, want := st["subagent_metadata_count"], len(byKind(recs, recordKindSubagentMeta)); got != want {
+		t.Errorf("subagent_metadata_count = %v, want %d", got, want)
 	}
-	if got, want := st["tool_result_files"], len(byKind(recs, recordKindToolResultFile)); got != want {
-		t.Errorf("tool_result_files = %v, want %d", got, want)
+	if got, want := st["tool_result_files_count"], len(byKind(recs, recordKindToolResultFile)); got != want {
+		t.Errorf("tool_result_files_count = %v, want %d", got, want)
 	}
-	if got := st["project_dirs"]; got != 1 {
-		t.Errorf("project_dirs = %v, want 1", got)
+	if got := st["project_dirs_count"]; got != 1 {
+		t.Errorf("project_dirs_count = %v, want 1", got)
 	}
 }
 
@@ -732,8 +743,8 @@ func TestMultipleHomesAreScannedAndAttributed(t *testing.T) {
 			t.Errorf("Username = %q, want %q (ownership-derived)", r.Username, u.Username)
 		}
 	}
-	if got := statusRecord(t, recs).Data["homes_scanned"]; got != 2 {
-		t.Errorf("homes_scanned = %v, want 2", got)
+	if got := statusRecord(t, recs).Data["homes_scanned_count"]; got != 2 {
+		t.Errorf("homes_scanned_count = %v, want 2", got)
 	}
 }
 
@@ -783,8 +794,8 @@ func TestContextCancellationStillEmitsStatus(t *testing.T) {
 		t.Errorf("Stream error = %v, want context.Canceled", err)
 	}
 	st := statusRecord(t, recs)
-	if st.Data["canceled"] != true {
-		t.Errorf("status canceled = %v, want true", st.Data["canceled"])
+	if st.Data["termination"] != collection.TerminationCancelled || st.Data["partial"] != true {
+		t.Errorf("status termination = %v, partial = %v, want cancelled and true", st.Data["termination"], st.Data["partial"])
 	}
 }
 
@@ -807,11 +818,11 @@ func TestCanceledRunReportsNoHomesScanned(t *testing.T) {
 	})
 
 	st := statusRecord(t, recs)
-	if got := st.Data["homes_scanned"]; got != 0 {
-		t.Errorf("homes_scanned = %v, want 0 for a run cancelled before any home was entered", got)
+	if got := st.Data["homes_scanned_count"]; got != 0 {
+		t.Errorf("homes_scanned_count = %v, want 0 for a run cancelled before any home was entered", got)
 	}
-	if st.Data["canceled"] != true {
-		t.Errorf("canceled = %v, want true", st.Data["canceled"])
+	if st.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("termination = %v, want cancelled", st.Data["termination"])
 	}
 }
 
@@ -944,30 +955,46 @@ func TestPartitionHomeEntriesAccountsForEveryEntry(t *testing.T) {
 }
 
 func TestSkippedHomesBecomeSourceErrors(t *testing.T) {
-	// A skipped home must be visible in the output, not merely counted.
-	prev := testHomeDirs
-	testHomeDirs = nil
-	t.Cleanup(func() { testHomeDirs = prev })
-
+	// A skipped home must be visible in the output, not merely counted. A
+	// symlinked home is excluded by design; an unreadable /Users is an error.
 	var recs []types.Record
-	st := &collectStats{}
-	skipped := []skippedHome{{path: "/Users/ghost", reason: reasonSymlink}}
+	fn := func(r types.Record) error {
+		recs = append(recs, r)
+		return nil
+	}
+	st := &collectStats{status: collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: category}, fn)}
+	skipped := []skippedHome{
+		{path: "/Users/ghost", reason: reasonSymlink},
+		{path: usersDir, reason: reasonDirUnreadable, err: errors.New("operation not permitted")},
+	}
 	for _, s := range skipped {
-		if err := emitSourceError(func(r types.Record) error {
-			recs = append(recs, r)
-			return nil
-		}, time.Now().UTC(), st, pathLoc(s.path), artifactOrigin{}, s.reason, s.err); err != nil {
-			t.Fatalf("emitSourceError: %v", err)
+		if err := emitNotCollected(st.status.Emit, time.Now().UTC(), st, pathLoc(s.path), artifactOrigin{}, s.reason, s.err, true); err != nil {
+			t.Fatalf("emitNotCollected: %v", err)
 		}
 	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 source_error record, got %d", len(recs))
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 collection_error records, got %d", len(recs))
 	}
-	if recs[0].Data["reason"] != reasonSymlink {
-		t.Errorf("reason = %v", recs[0].Data["reason"])
+	if recs[0].Data["record_kind"] != collection.ErrorRecordKind || recs[0].Data["reason"] != reasonSymlink || recs[0].Data["path"] != "/Users/ghost" {
+		t.Errorf("symlinked home record = %#v", recs[0].Data)
 	}
-	if st.sourceErrors != 1 {
-		t.Errorf("sourceErrors = %d, want 1", st.sourceErrors)
+	if st.homesExcluded != 1 || st.artifactsExcluded != 0 {
+		t.Errorf("homesExcluded = %d, artifactsExcluded = %d, want 1 and 0", st.homesExcluded, st.artifactsExcluded)
+	}
+	if st.sourceReadErrors != 1 || st.directoryErrors != 1 {
+		t.Errorf("sourceReadErrors = %d, directoryErrors = %d, want 1 and 1", st.sourceReadErrors, st.directoryErrors)
+	}
+	addStatusFields(st)
+	if err := st.status.Finish(t.Context(), nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	status := recs[len(recs)-1].Data
+	want := map[string]string{usersDir: "directory_unreadable: operation not permitted"}
+	if got, ok := status["source_errors"].(map[string]string); !ok || len(got) != 1 || got[usersDir] != want[usersDir] {
+		t.Errorf("source_errors = %#v, want %#v", status["source_errors"], want)
+	}
+	if status["partial"] != true || status["homes_excluded"] != 1 {
+		t.Errorf("partial = %v, homes_excluded = %v, want true and 1", status["partial"], status["homes_excluded"])
 	}
 }
 
@@ -1070,7 +1097,12 @@ func TestSymlinkedCompanionFileNotFollowed(t *testing.T) {
 	}
 	errs := byKind(recs, recordKindSourceError)
 	if len(errs) != 1 || errs[0].Data["reason"] != reasonSymlink {
-		t.Fatalf("expected 1 symlink source_error, got %#v", errs)
+		t.Fatalf("expected 1 symlink collection_error, got %#v", errs)
+	}
+	// Kangal does not follow the symlink by design, so the run is not partial.
+	status := statusRecord(t, recs).Data
+	if status["artifacts_excluded"] != 1 || status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("artifacts_excluded = %v, partial = %v, source_errors = %v, want 1, false and none", status["artifacts_excluded"], status["partial"], status["source_errors"])
 	}
 	for _, r := range recs {
 		if strings.Contains(marshaledData(t, r), "MUST-NOT-APPEAR") {
@@ -1159,7 +1191,7 @@ func TestSymlinkedDirectoryNotFollowed(t *testing.T) {
 
 			errs := byKind(recs, recordKindSourceError)
 			if len(errs) != 1 {
-				t.Fatalf("expected 1 source_error record, got %d: %#v", len(errs), errs)
+				t.Fatalf("expected 1 collection_error record, got %d: %#v", len(errs), errs)
 			}
 			if errs[0].Data["reason"] != reasonSymlink {
 				t.Errorf("reason = %v, want %s", errs[0].Data["reason"], reasonSymlink)

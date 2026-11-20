@@ -318,7 +318,7 @@ func TestUtmpxMissingAndEmptySources(t *testing.T) {
 			t.Fatal(err)
 		}
 		status, rest := splitUtmpx(t, recs)
-		if len(rest) != 0 || status.Data["artifacts_skipped"] != 1 || status.Data["partial"] != false {
+		if len(rest) != 0 || status.Data["artifacts_excluded"] != 1 || status.Data["partial"] != false {
 			t.Errorf("status = %v", status.Data)
 		}
 	})
@@ -442,8 +442,9 @@ func TestUtmpxCallbackRejection(t *testing.T) {
 		if !errors.Is(err, sinkErr) || calls != failAt {
 			t.Errorf("failAt %d: err %v, calls %d", failAt, err, calls)
 		}
-		if failAt < 3 && err != sinkErr {
-			t.Errorf("failAt %d: data callback error must be returned unwrapped, got %v", failAt, err)
+		var sinkFailure *collection.SinkError
+		if failAt < 3 && !errors.As(err, &sinkFailure) {
+			t.Errorf("failAt %d: a data callback error must come back as a SinkError, got %v", failAt, err)
 		}
 	}
 }

@@ -35,18 +35,18 @@ One metadata object for a subagent transcript. A decode failure keeps the raw co
 
 One file that contains large tool output from Claude Code. Kangal keeps the file bytes.
 
-### `source_error`
+### `collection_error`
 
-One path that exists but was not collected. The path can be unreadable, a symlink, or outside the documented layouts.
+One path that exists but was not collected. The path can be unreadable, a symlink, or outside the documented layouts. `data.reason` gives the cause.
 
 ### `collection_status`
 
-One run summary with counters, retention observations and failure flags, including empty and cancelled runs. A consumer error stops streaming and prevents this record; Kangal logs the counters instead.
+The last record of the run. The [status record](../../status-record.md) page gives the standard fields. This module adds the walk counters, `retention` and `note`. Each failed read has an entry in `source_errors` under its path, or under `home` when the path is empty.
 
 ## Data formatting
 
 - **Passthrough fields**: Every field in a transcript entry is copied into `data` under its original (camelCase) name. The field set varies by entry `type` and by Claude Code version; the collector imposes no schema.
-- **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry ever does use one, **the source value wins** and kangal's value moves to a `kangal_`-prefixed key (repeating the prefix if needed); the run counts the collision in `envelope_key_collisions`.
+- **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry ever does use one, **the source value wins** and kangal's value moves to a `kangal_`-prefixed key (repeating the prefix if needed); the run counts the collision in `envelope_key_collisions_count`.
 - **Large integers** are decoded with `json.Number`, so token counts and identifiers are never rounded by floating-point coercion.
 - **Nested structures** — `message.content` blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`), `toolUseResult` (which may be an object, a list, or a string) — are preserved with their full structure.
 - **Non-UTF-8 tool-output files** additionally carry `content_b64` plus a `content_encoding_note`, because JSON encoding would otherwise replace invalid bytes with the replacement character.
@@ -62,7 +62,7 @@ One run summary with counters, retention observations and failure flags, includi
 
 **Source and collection conditions**
 
-- **Version instability**: Anthropic states the format changes between releases.[^2] Verbatim capture means kangal will not *lose* new fields, but downstream queries keyed to specific fields can break. Unrecognized files and directories are emitted as `source_error` records rather than skipped, so a layout change surfaces as visible evidence.
+- **Version instability**: Anthropic states the format changes between releases.[^2] Verbatim capture means kangal will not *lose* new fields, but downstream queries keyed to specific fields can break. Unrecognized files and directories are emitted as `collection_error` records rather than skipped, so a layout change surfaces as visible evidence.
 - **Do not naively walk `parentUuid` chains**: `file-history-snapshot` entries carry a `messageId` that can collide with a real entry's `uuid`, corrupting chain traversal.[^7] The collector preserves entries exactly as written and performs no chain repair.
 - **Do not sum per-entry `usage`**: an assistant turn with several content blocks is written as multiple lines that each repeat the same usage object, so naive summation overcounts tokens.
 - **Session continuation**: a resumed session can open a new file whose leading entries carry the *previous* session's `sessionId`, so the filename stem and in-file `sessionId` are not guaranteed to agree.
@@ -70,7 +70,7 @@ One run summary with counters, retention observations and failure flags, includi
 
 
 
-The directory walk stops at eight levels. A directory beyond this limit produces a source error. Source files and directories use descriptor-relative, no-follow opens; symlinks are reported without reading targets.
+The directory walk stops at eight levels. A directory beyond this limit produces a `collection_error` record and counts in `subagent_dirs_skipped`. Source files and directories use descriptor-relative, no-follow opens; symlinks are reported without reading targets.
 
 ## Field reference
 
@@ -102,7 +102,7 @@ Always serialised; empty if lookup fails.
 
 **Source:** Source file owner lookup
 
-Owner name for entries, metadata and tool-result files; empty if lookup fails. Always empty for `source_error` and `collection_status`.
+Owner name for entries, metadata and tool-result files; empty if lookup fails. Always empty for `collection_error` and `collection_status`.
 
 ### `collected`
 
@@ -130,9 +130,9 @@ Missing timestamps can occur on any entry type. Bookkeeping types are examples, 
 | Unparseable transcript line | Module start time | `collection time (transcript line unparseable)` |
 | Subagent metadata, also with unparseable content | Source file modification time | `subagent metadata file modification time` |
 | Tool-result file | Source file modification time | `tool-result file modification time` |
-| Source error with readable metadata | Source modification time | `source file modification time` |
-| Source error without readable metadata | Module start time | `collection time (source not collected)` |
-| Collection status | Module start time | `claude_transcripts collection status at collection time` |
+| Collection error with readable metadata | Source modification time | `source file modification time` |
+| Collection error without readable metadata | Module start time | `collection time (source not collected)` |
+| Collection status | Module start time | `collection_time (status record)` |
 
 ### `event_time_desc`
 
@@ -144,7 +144,7 @@ Gives the timestamp rule, not a separate event.
 
 **Source:** Source filesystem path
 
-Missing on `collection_status` and when a source-error path is empty, such as `home_unresolved`.
+Missing on `collection_status` and when a `collection_error` path is empty, such as `home_unresolved`.
 
 By default, Claude Code replaces non-alphanumeric path characters with `-` in the project directory name.
 For encoded names longer than 200 characters, Claude Code truncates the name and adds a hash.
@@ -197,19 +197,19 @@ Candidate-file counters do not show successful reads. Successful output counters
 
 Entries, metadata and tool-result records only; values are listed under Record kinds.
 
-`transcript_entry`, `subagent_metadata`, and `tool_result_file` records carry `data.source_kind`, identifying which part of the session tree they came from: `main_transcript`, `subagent_transcript`, `subagent_metadata`, or `tool_result_file`. `source_error` and `collection_status` records do not carry it.
+`transcript_entry`, `subagent_metadata`, and `tool_result_file` records carry `data.source_kind`, identifying which part of the session tree they came from: `main_transcript`, `subagent_transcript`, `subagent_metadata`, or `tool_result_file`. `collection_error` and `collection_status` records do not carry it.
 
 ### `data.project_dir_name`
 
 **Source:** Project directory name
 
-Entries, metadata and tool-result records; also source errors when known. Keeps the directory name unchanged.
+Entries, metadata and tool-result records; also `collection_error` records when known. Keeps the directory name unchanged.
 
 ### `data.session_id_from_path`
 
 **Source:** Session filename or directory
 
-Entries, metadata and tool-result records; also source errors when known. Can differ from source `sessionId`.
+Entries, metadata and tool-result records; also `collection_error` records when known. Can differ from source `sessionId`.
 
 ### `data.agent_id_from_path`
 
@@ -229,7 +229,7 @@ Only for nested subagent paths, for example `workflows/wf_7`.
 
 Entries, metadata, tool-result and source-error records. Members are listed below.
 
-These members describe the opened file. For a source error, they describe the available path metadata instead.
+These members describe the opened file. For a `collection_error` record, they describe the available path metadata instead.
 If metadata cannot be read, `data.file` contains only `path` and `hostname`.
 
 ### `data.source_file_modified`
@@ -312,27 +312,39 @@ Accompanies `content_b64`; explains that it holds the source bytes.
 
 ### `data.reason`
 
-**Source:** Source-error classification
+**Source:** Collection-error classification
 
-Source errors only; values are listed below.
+`collection_error` records only. The table gives the values and the status counter that counts each value. An `_errors` or `_skipped` counter sets `partial`. An `_excluded` counter does not set `partial`.
 
-| `data.reason` | Meaning |
-|---|---|
-| `symlink` | Link content was not collected. |
-| `non_regular_file` | A file that is not regular was not collected. |
-| `unreadable` | The source could not be read. |
-| `unrecognized_entry` | The entry is outside the recognised layout. |
-| `directory_unreadable` | A directory could not be opened or listed. |
-| `directory_identity_mismatch` | Directory identity differed between enumeration and open; the directory was not traversed. |
-| `max_subagent_depth_exceeded` | A directory more than eight levels below `subagents/` was not traversed. |
-| `non_user_account` | A `/Users` entry such as `Shared` or `Guest` was excluded. |
-| `home_unresolved` | The invoking user's home could not be determined. |
+| `data.reason` | Meaning | Status counter |
+|---|---|---|
+| `symlink` | Link content was not collected. | `homes_excluded` or `artifacts_excluded` |
+| `non_regular_file` | A file that is not regular was not collected. | `artifacts_excluded` |
+| `unreadable` | The source could not be read. | `source_read_errors` |
+| `unrecognized_entry` | The entry is outside the recognised layout. | `homes_excluded` or `artifacts_excluded` |
+| `directory_unreadable` | A directory could not be opened or listed. | `source_read_errors` and `directory_errors` |
+| `directory_identity_mismatch` | Directory identity differed between enumeration and open; the directory was not traversed. | `source_read_errors` |
+| `max_subagent_depth_exceeded` | A directory more than eight levels below `subagents/` was not traversed. | `subagent_dirs_skipped` |
+| `non_user_account` | A `/Users` entry such as `Shared` or `Guest` was excluded. | `homes_excluded` |
+| `home_unresolved` | The invoking user's home could not be determined. | `source_read_errors` |
+
+### `data.source`
+
+**Source:** Kangal
+
+`collection_error` records only. The path that was not collected, or `home` when the path is empty. A failed read has a `source_errors` entry under the same name.
+
+### `data.path`
+
+**Source:** Source filesystem path
+
+`collection_error` records only, when the path is not empty.
 
 ### `data.error`
 
 **Source:** Underlying source error
 
-Source errors only, when an underlying error is available.
+`collection_error` records only, when an underlying error is available.
 
 ### `data.file.path`
 
@@ -400,61 +412,67 @@ Only when a positive birth time is available; UTC RFC3339Nano.
 
 Only when link text is available; the module does not read the target content.
 
-### `data.homes_scanned`
+### `data.homes_scanned_count`
 
 **Source:** Collection loop
 
 Always; homes entered. Does not show a full scan.
 
-### `data.homes_skipped`
+### `data.homes_excluded`
 
 **Source:** Home selection
 
-Always; candidate homes excluded from collection.
+Always; candidate homes excluded by design: `non_user_account`, `symlink` and `unrecognized_entry`. Each has a `collection_error` record.
 
-### `data.project_dirs`
+### `data.project_dirs_count`
 
 **Source:** Project walk
 
 Always; project directories successfully opened.
 
-### `data.session_dirs`
+### `data.session_dirs_count`
 
 **Source:** Session walk
 
 Always; session directories successfully opened.
 
-### `data.subagent_dirs`
+### `data.subagent_dirs_count`
 
 **Source:** Nested subagent walk
 
 Always; nested directories successfully opened below `subagents/`, excluding its root.
 
-### `data.main_transcripts`
+### `data.subagent_dirs_skipped`
+
+**Source:** Nested subagent walk
+
+Always; directories more than eight levels below `subagents/` that Kangal did not walk.
+
+### `data.main_transcripts_count`
 
 **Source:** Project walk
 
 Always; main transcript candidates encountered before read attempts.
 
-### `data.subagent_transcripts`
+### `data.subagent_transcripts_count`
 
 **Source:** Subagent walk
 
 Always; subagent transcript candidates encountered before read attempts.
 
-### `data.subagent_metadata`
+### `data.subagent_metadata_count`
 
 **Source:** Subagent walk
 
 Always; metadata candidates encountered before read attempts.
 
-### `data.tool_result_files`
+### `data.tool_result_files_count`
 
 **Source:** Tool-result walk
 
 Always; non-directory candidates encountered before read attempts.
 
-### `data.lines_read`
+### `data.lines_read_count`
 
 **Source:** Transcript reader
 
@@ -472,41 +490,35 @@ Always; parsed entries plus unparseable non-blank lines. Excludes metadata and t
 
 Always; unparseable transcript lines plus metadata parse errors.
 
-### `data.timestamp_missing`
+### `data.timestamp_missing_count`
 
 **Source:** Accepted parsed entries
 
 Always; entries with missing, null, empty, non-string or unparseable timestamps. Excludes raw-line records.
 
-### `data.source_errors`
+### `data.source_read_errors`
 
-**Source:** Accepted source-error records
+**Source:** Accepted `collection_error` records
 
-Always; source errors emitted.
+Always; paths that Kangal could not read. The reasons are `unreadable`, `directory_unreadable`, `directory_identity_mismatch` and `home_unresolved`.
 
-### `data.directory_failures`
+### `data.directory_errors`
 
-**Source:** Accepted source-error records
+**Source:** Accepted `collection_error` records
 
-Always; source errors whose reason is `directory_unreadable` only.
+Always; the part of `source_read_errors` whose reason is `directory_unreadable`.
 
-### `data.envelope_key_collisions`
+### `data.artifacts_excluded`
+
+**Source:** Accepted `collection_error` records
+
+Always; paths in the tree that Kangal did not read by design: `symlink`, `non_regular_file` and `unrecognized_entry`.
+
+### `data.envelope_key_collisions_count`
 
 **Source:** Kangal key insertion
 
 Always; Kangal keys moved to prefixed names in accepted content records.
-
-### `data.canceled`
-
-**Source:** Collection return error
-
-Always; true for cancellation or deadline expiry.
-
-### `data.callback_failed`
-
-**Source:** Consumer return error
-
-Always false in emitted status; a prior consumer failure prevents status emission.
 
 ### `data.retention`
 
@@ -518,7 +530,7 @@ Only when a home retention observation exists. Members are listed below.
 
 **Source:** Kangal absence explanation
 
-Only when `entries_emitted` is zero; gives possible reasons for missing transcripts.
+Only when `entries_emitted` is zero; a sentence that gives possible reasons for missing transcripts.
 
 ### `data.retention[].settings_path`
 

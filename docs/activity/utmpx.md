@@ -7,7 +7,7 @@ new: true
 **Evidence type**: Binary file (fixed-size records)<br>
 **Default paths**: `/private/var/run/utmpx` (`/var/run/utmpx`)<br>
 **Source code**: `internal/modules/activity/utmpx.go`<br>
-**Last updated**: 2026-11-02
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -35,7 +35,7 @@ Kangal could not open, examine or read the file, or the path is a symbolic link 
 
 ### `collection_status`
 
-The last record of the collection. It gives the result, the counters, and the result of the signature check.
+The last record of the collection. The [status record](../status-record.md) page gives the standard fields. This module adds `artifacts_excluded`, `parse_errors`, `entries_skipped`, `signature_valid` and `file_truncated`.
 
 ## Data formatting
 
@@ -304,7 +304,7 @@ The same time in Unix nanoseconds.
 
 **Source:** Derived
 
-`true` when the file has more than 8 MiB. Kangal decodes only the bytes before the 8 MiB limit. `file_sha1` and `file_original_length` include all of the file.
+`true` when the file has more than 8 MiB. Kangal decodes only the bytes before the 8 MiB limit. `file_sha1` and `file_original_length` include all of the file. Kangal writes this field on each `utmpx_entry` record and on `collection_status`.
 
 ### `data.source`
 
@@ -330,53 +330,29 @@ On `collection_error`: the error text, for example `open: …` or `read: …`.
 
 On `collection_error`: the path in the symbolic link, when the path is a symbolic link. Kangal does not follow the symbolic link.
 
-### `data.termination`
+### `data.artifacts_excluded`
 
 **Source:** Derived
 
-On `collection_status`: `completed`, `cancelled` or `failed`.
-
-### `data.partial`
-
-**Source:** Derived
-
-On `collection_status`: `true` when Kangal did not collect some data, or could not decode all of the data.
-
-### `data.records_emitted`
-
-**Source:** Derived
-
-On `collection_status`: the number of records before the status record.
-
-### `data.artifacts_skipped`
-
-**Source:** Derived
-
-On `collection_status`: `1` when the file is not there. `0` when Kangal found the file.
+On `collection_status`: `1` when the file is not there. `0` when Kangal found the file. This counter does not set `partial`.
 
 ### `data.parse_errors`
 
 **Source:** Derived
 
-On `collection_status`: the number of slots with a `parse_error`.
+On `collection_status`: the number of slots with a `parse_error`. A value above 0 sets `partial`.
 
 ### `data.entries_skipped`
 
 **Source:** Derived
 
-On `collection_status`: the number of file slots that Kangal did not write. This includes slots after slot 4,095, slots after the 8 MiB limit, and slots that Kangal could not read.
+On `collection_status`: the number of file slots that Kangal did not write. This includes slots after slot 4,095, slots after the 8 MiB limit, and slots that Kangal could not read. A value above 0 sets `partial`.
 
 ### `data.signature_valid`
 
 **Source:** Derived
 
 On `collection_status`: `true` when slot 0 is the `utmpx-1.00` signature. `false` for an empty file, or when slot 0 is a different entry. An empty file can show that a person or program removed the entries.
-
-### `data.source_errors`
-
-**Source:** Derived
-
-On `collection_status`: the source name and error text when Kangal could not read the file.
 
 ## Retention period
 
