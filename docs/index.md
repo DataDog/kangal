@@ -275,6 +275,24 @@ exits with status 1, and writes no output.
 - `KANGAL_S3_PUT_URL` is set, but `--s3-upload` is not given. Add
   `--s3-upload`, or unset the variable.
 
+### Progress display
+
+`--progress` shows the Kangal logo and the live state of the run on stderr.
+It works only when stderr is a terminal; otherwise Kangal ignores it. The
+display does not change the records or stdout.
+
+- The logo is the image itself in Ghostty, kitty, WezTerm and iTerm2. In
+  other terminals, Kangal draws it with coloured block characters.
+- Each shared source and each module has one line. `○` is pending, a turning
+  circle is running, `✓` is done, `!` is partial and `✗` is failed. A module
+  line gives its record count.
+- The bar gives the finished modules, the time and the record count.
+- With `-v`, the last six debug lines show in grey above the bar. The debug
+  log has every line.
+- At the end, Kangal shows the final list, the output path, the upload result
+  and where the debug log is. A command error prints below it.
+- `NO_COLOR` turns colour off.
+
 ### Debug log
 
 `collect` writes its log lines to its output, with or without `-v`. Lines

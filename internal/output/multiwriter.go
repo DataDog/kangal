@@ -222,6 +222,9 @@ func (mw *multiWriter) Close() error {
 	return errors.Join(archiveErr, mw.uploadArchive(parts))
 }
 
+// Path returns the timestamped output directory.
+func (mw *multiWriter) Path() string { return mw.baseDir }
+
 // Outcomes reports the output directory, or each archive file with its
 // upload result, after Close.
 func (mw *multiWriter) Outcomes() []Outcome {

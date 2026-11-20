@@ -1002,3 +1002,77 @@ func waitResult(t *testing.T, result <-chan error) error {
 		return nil
 	}
 }
+
+// recordingObserver keeps the events that Execute reports.
+type recordingObserver struct {
+	mu      sync.Mutex
+	events  []string
+	counter func() int64
+}
+
+func (o *recordingObserver) add(event string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, event)
+}
+
+func (o *recordingObserver) ModuleStarted(name string) { o.add("module started " + name) }
+func (o *recordingObserver) ModuleDone(name string)    { o.add("module done " + name) }
+func (o *recordingObserver) ModuleFailed(name string)  { o.add("module failed " + name) }
+func (o *recordingObserver) SourceStarted(name string, count func() int64) {
+	o.mu.Lock()
+	o.counter = count
+	o.mu.Unlock()
+	o.add("source started " + name)
+}
+func (o *recordingObserver) SourceDone(name string)   { o.add("source done " + name) }
+func (o *recordingObserver) SourceFailed(name string) { o.add("source failed " + name) }
+
+func (o *recordingObserver) has(event string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Contains(o.events, event)
+}
+
+// The observer sees each module start and finish, a module error as
+// failed, and a failed shared source as failed for its consumers too.
+func TestExecuteReportsEventsToObserver(t *testing.T) {
+	runErr := errors.New("walk failed")
+	providers := resourceProviders{
+		filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+			return &testLiveSource{run: func(context.Context) error { return runErr }}, nil, nil
+		},
+	}
+	modules := []registry.Module{
+		testModule{name: "ok"},
+		testModule{name: "bad", stream: func(context.Context, *collection.Run, func(types.Record) error) error {
+			return errors.New("bad stream")
+		}},
+		testModule{name: "consumer", plan: collection.ModulePlan{Filesystem: []collection.FilesystemInterest{collection.FilesystemInterestGitHooks}}},
+	}
+	plan, err := build(modules, 0, providers, nil)
+	if err != nil {
+		t.Fatalf("build() error = %v", err)
+	}
+	if got := plan.ModuleNames(); !slices.Equal(got, []string{"ok", "bad", "consumer"}) {
+		t.Errorf("ModuleNames() = %v", got)
+	}
+	if got := plan.SourceNames(); !slices.Equal(got, []string{"filesystem"}) {
+		t.Errorf("SourceNames() = %v, want [filesystem]", got)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	_ = executePlan(t.Context(), plan)
+
+	for _, want := range []string{
+		"module started ok", "module done ok",
+		"module started bad", "module failed bad",
+		"module started consumer",
+		"source started filesystem", "source failed filesystem",
+		"module failed consumer",
+	} {
+		if !observer.has(want) {
+			t.Errorf("observer events have no %q: %v", want, observer.events)
+		}
+	}
+}

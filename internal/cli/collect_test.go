@@ -998,7 +998,7 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	close(recordsCh)
 
 	fw := &fakeWriter{failOnMod: "bad"}
-	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123")
+	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123", nil)
 
 	if total != 2 {
 		t.Errorf("totalRecords = %d, want 2 (delivered records only)", total)
@@ -1031,7 +1031,7 @@ func TestDrainRecordsStopsAfterReceiverStalls(t *testing.T) {
 	}
 	close(recordsCh)
 	w := &stallingWriter{stallAfter: 1}
-	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "")
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "", nil)
 
 	if total != 1 {
 		t.Errorf("totalRecords = %d, want 1", total)

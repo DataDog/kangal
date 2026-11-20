@@ -1,0 +1,540 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+// Package progress draws the collect --progress display on stderr: the
+// Kangal logo with the run details, one line for each shared source and
+// module, the last debug lines with -v, and a progress bar. It never writes
+// records or stdout.
+package progress
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// write sends s to the terminal. A failed write to stderr has nowhere to be
+// reported, and the run goes on without the display.
+func (d *Display) write(s string) { _, _ = io.WriteString(d.out, s) }
+
+// state of one row in the list.
+type state int
+
+const (
+	statePending state = iota
+	stateRunning
+	stateDone
+	statePartial
+	stateFailed
+)
+
+const (
+	reset  = "\x1b[0m"
+	grey   = "\x1b[90m"
+	green  = "\x1b[32m"
+	yellow = "\x1b[33m"
+	red    = "\x1b[31m"
+	bold   = "\x1b[1m"
+)
+
+// escapeSequence matches an ANSI CSI sequence, such as a colour.
+var escapeSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+
+// spinner frames for a running row.
+var spinner = []string{"◐", "◓", "◑", "◒"}
+
+// logLines is the number of -v debug lines that the display shows.
+const logLines = 6
+
+// tickInterval is the redraw interval.
+const tickInterval = 100 * time.Millisecond
+
+// Header gives the run details next to the logo.
+type Header struct {
+	Version      string
+	Host         string
+	CollectionID string
+	Modules      string // for example "12 (triage)"
+	Output       string // for example "20261120-…-kangal.tar"
+}
+
+// Summary gives the end-of-run lines below the final list.
+type Summary struct {
+	Results  []string // output and upload result lines
+	DebugLog string   // where the debug log is
+}
+
+type row struct {
+	name    string
+	unit    string // "entries" or "lines" for a source; empty for a module
+	state   state
+	count   int64
+	counter func() int64
+}
+
+// Display is the --progress display. Its methods are safe to call from
+// several goroutines.
+type Display struct {
+	mu      sync.Mutex
+	out     io.Writer
+	term    Terminal
+	header  Header
+	verbose bool
+	sources []*row
+	modules []*row
+	byName  map[string]*row
+	records int64
+	log     []string
+	logPart []byte
+	start   time.Time
+	now     func() time.Time
+	frame   int
+	drawn   int // lines of the last frame, to move the cursor back up
+	stop    chan struct{}
+	stopped chan struct{}
+	running bool
+}
+
+// New returns a display that writes to out. modules are the planned modules,
+// in order, and sources the shared sources ("filesystem", "unified_log").
+func New(out io.Writer, term Terminal, header Header, sources, modules []string, verbose bool) *Display {
+	d := &Display{out: out, term: term, header: header, verbose: verbose, byName: map[string]*row{}, now: time.Now}
+	for _, name := range sources {
+		r := &row{name: sourceLabel(name), unit: sourceUnit(name)}
+		d.sources = append(d.sources, r)
+		d.byName["source:"+name] = r
+	}
+	for _, name := range modules {
+		r := &row{name: name}
+		d.modules = append(d.modules, r)
+		d.byName[name] = r
+	}
+	return d
+}
+
+func sourceLabel(name string) string {
+	switch name {
+	case "filesystem":
+		return "filesystem walk"
+	case "unified_log":
+		return "unified log"
+	}
+	return name
+}
+
+func sourceUnit(name string) string {
+	if name == "unified_log" {
+		return "lines"
+	}
+	return "entries"
+}
+
+// Start draws the header and starts the redraw loop.
+func (d *Display) Start() {
+	d.mu.Lock()
+	d.start = d.now()
+	d.running = true
+	d.stop = make(chan struct{})
+	d.stopped = make(chan struct{})
+	d.write("\x1b[?25l") // hide the cursor while the frame redraws
+	d.write(d.renderHeader())
+	d.drawLocked()
+	d.mu.Unlock()
+	go func() {
+		defer close(d.stopped)
+		ticker := time.NewTicker(tickInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.stop:
+				return
+			case <-ticker.C:
+				d.mu.Lock()
+				d.frame++
+				d.drawLocked()
+				d.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// Finish stops the redraw loop and writes the final list and the summary.
+// Later calls do nothing.
+func (d *Display) Finish(summary Summary) {
+	d.mu.Lock()
+	if !d.running {
+		d.mu.Unlock()
+		return
+	}
+	d.running = false
+	d.mu.Unlock()
+	close(d.stop)
+	<-d.stopped
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.clearLocked()
+	lines := d.listLines(len(d.sources) + len(d.modules)) // the full list, not collapsed
+	lines = append(lines, "", d.barLine())
+	lines = append(lines, d.summaryLines(summary)...)
+	for _, line := range lines {
+		d.write(d.fit(line) + "\n")
+	}
+	d.write("\x1b[?25h")
+}
+
+// ModuleStarted marks a module as running.
+func (d *Display) ModuleStarted(name string) { d.set(name, stateRunning) }
+
+// ModuleDone marks a module as done. A partial or failed module stays so.
+func (d *Display) ModuleDone(name string) { d.set(name, stateDone) }
+
+// ModulePartial marks a module as partial: it finished with an omission.
+func (d *Display) ModulePartial(name string) { d.set(name, statePartial) }
+
+// ModuleFailed marks a module as failed.
+func (d *Display) ModuleFailed(name string) { d.set(name, stateFailed) }
+
+// SourceStarted marks a shared source as running. counter, when not nil,
+// gives its live count.
+func (d *Display) SourceStarted(name string, counter func() int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r := d.byName["source:"+name]; r != nil {
+		r.counter = counter
+		r.state = max(r.state, stateRunning)
+	}
+}
+
+// SourceDone marks a shared source as done.
+func (d *Display) SourceDone(name string) { d.set("source:"+name, stateDone) }
+
+// SourceFailed marks a shared source as failed.
+func (d *Display) SourceFailed(name string) { d.set("source:"+name, stateFailed) }
+
+// RecordWritten counts one record of module.
+func (d *Display) RecordWritten(module string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.records++
+	if r := d.byName[module]; r != nil {
+		r.count++
+	}
+}
+
+// set moves a row to s. A row never goes back: failed beats partial, and
+// partial beats done.
+func (d *Display) set(key string, s state) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r := d.byName[key]; r != nil && s > r.state {
+		r.state = s
+	}
+}
+
+// CompactLog asks the logger for short console lines without the time and
+// the fields that every line has.
+func (d *Display) CompactLog() bool { return true }
+
+// Write takes console log text for the -v lines. It keeps the last logLines
+// lines. It never fails.
+func (d *Display) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// The console writer colours its text; the display paints the lines grey.
+	d.logPart = append(d.logPart, escapeSequence.ReplaceAll(p, nil)...)
+	for {
+		i := bytes.IndexByte(d.logPart, '\n')
+		if i < 0 {
+			break
+		}
+		d.log = append(d.log, string(d.logPart[:i]))
+		d.logPart = d.logPart[i+1:]
+	}
+	if len(d.log) > logLines {
+		d.log = append([]string(nil), d.log[len(d.log)-logLines:]...)
+	}
+	return len(p), nil
+}
+
+func (d *Display) drawLocked() {
+	d.clearLocked()
+	lines := d.frameLines()
+	for _, line := range lines {
+		d.write(d.fit(line) + "\n")
+	}
+	d.drawn = len(lines)
+}
+
+// clearLocked moves the cursor to the start of the last frame and clears
+// the screen below it.
+func (d *Display) clearLocked() {
+	if d.drawn > 0 {
+		d.write(fmt.Sprintf("\x1b[%dA\r\x1b[J", d.drawn))
+		d.drawn = 0
+	}
+}
+
+// frameLines returns the lines below the header. The frame must fit the
+// terminal height, or the cursor cannot move back to its start.
+func (d *Display) frameLines() []string {
+	fixed := 2 // blank line and bar
+	if d.verbose {
+		fixed += logLines + 1
+	}
+	room := max(d.term.Height-fixed-1, 3)
+	lines := d.listLines(room)
+	if d.verbose {
+		lines = append(lines, "")
+		for i := 0; i < logLines; i++ {
+			text := ""
+			if i < len(d.log) {
+				text = "  " + d.log[i]
+			}
+			lines = append(lines, d.paint(grey, text))
+		}
+	}
+	return append(lines, "", d.barLine())
+}
+
+// listLines returns the source and module rows. When they do not fit in
+// room lines, it keeps the running, partial and failed rows and counts the
+// others.
+func (d *Display) listLines(room int) []string {
+	rows := append(append([]*row(nil), d.sources...), d.modules...)
+	width := 0
+	for _, r := range rows {
+		width = max(width, utf8.RuneCountInString(r.name))
+	}
+	if len(rows) <= room {
+		lines := make([]string, 0, len(rows))
+		for _, r := range rows {
+			lines = append(lines, d.rowLine(r, width))
+		}
+		return lines
+	}
+	var lines []string
+	done, pending := 0, 0
+	for _, r := range rows {
+		switch r.state {
+		case stateDone:
+			done++
+		case statePending:
+			pending++
+		default:
+			if len(lines) < room-2 {
+				lines = append(lines, d.rowLine(r, width))
+			}
+		}
+	}
+	lines = append(lines,
+		fmt.Sprintf("  %s %d done", d.paint(green, "✓"), done),
+		fmt.Sprintf("  %s %d pending", d.paint(grey, "○"), pending))
+	return lines
+}
+
+func (d *Display) rowLine(r *row, width int) string {
+	symbol := d.symbol(r.state)
+	count := r.count
+	if r.counter != nil {
+		count = r.counter()
+	}
+	detail := ""
+	switch {
+	case r.unit != "" && r.state != statePending:
+		detail = fmt.Sprintf("%s %s", formatCount(count), r.unit)
+	case r.unit == "" && r.state != statePending:
+		detail = formatCount(count)
+	}
+	line := fmt.Sprintf("  %s %-*s  %10s", symbol, width, r.name, detail)
+	switch r.state {
+	case statePartial:
+		line += "  " + d.paint(yellow, "partial")
+	case stateFailed:
+		line += "  " + d.paint(red, "failed")
+	}
+	return strings.TrimRight(line, " ")
+}
+
+func (d *Display) symbol(s state) string {
+	switch s {
+	case stateRunning:
+		return d.paint(d.tan(), spinner[d.frame%len(spinner)])
+	case stateDone:
+		return d.paint(green, "✓")
+	case statePartial:
+		return d.paint(yellow, "!")
+	case stateFailed:
+		return d.paint(red, "✗")
+	}
+	return d.paint(grey, "○")
+}
+
+func (d *Display) barLine() string {
+	total, finished := len(d.modules), 0
+	for _, r := range d.modules {
+		if r.state >= stateDone {
+			finished++
+		}
+	}
+	const barWidth = 24
+	filled := 0
+	percent := 100
+	if total > 0 {
+		filled = finished * barWidth / total
+		percent = finished * 100 / total
+	}
+	bar := d.paint(d.tan(), strings.Repeat("█", filled)) + d.paint(grey, strings.Repeat("░", barWidth-filled))
+	return fmt.Sprintf("  %s  %d/%d  %d%%  %s  %s records", bar, finished, total, percent,
+		formatElapsed(d.now().Sub(d.start)), formatCount(d.records))
+}
+
+func (d *Display) summaryLines(s Summary) []string {
+	counts := map[state]int{}
+	for _, r := range d.modules {
+		counts[r.state]++
+	}
+	lines := []string{"", fmt.Sprintf("  %s %d done   %s %d partial   %s %d failed",
+		d.paint(green, "✓"), counts[stateDone], d.paint(yellow, "!"), counts[statePartial], d.paint(red, "✗"), counts[stateFailed])}
+	for _, r := range d.modules {
+		switch r.state {
+		case statePartial:
+			lines = append(lines, fmt.Sprintf("  %s %s: partial (see its collection_status record)", d.paint(yellow, "!"), r.name))
+		case stateFailed:
+			lines = append(lines, fmt.Sprintf("  %s %s: failed (see the final manifest)", d.paint(red, "✗"), r.name))
+		}
+	}
+	for _, result := range s.Results {
+		lines = append(lines, "  "+result)
+	}
+	if s.DebugLog != "" {
+		lines = append(lines, "  debug log: "+s.DebugLog)
+	}
+	return lines
+}
+
+func (d *Display) renderHeader() string {
+	details := []string{
+		d.paint(bold+d.tan(), "Kangal") + " " + d.header.Version,
+		"host     " + d.header.Host,
+		"run      " + d.header.CollectionID,
+		"modules  " + d.header.Modules,
+		"output   " + d.header.Output,
+	}
+	var b strings.Builder
+	switch d.term.Image {
+	case ImageKitty:
+		b.WriteString(kittyLogo())
+		for i := 0; i < logoRows; i++ {
+			text := ""
+			if i >= 3 && i-3 < len(details) {
+				text = details[i-3]
+			}
+			fmt.Fprintf(&b, "\x1b[%dC %s\n", logoCols+1, text)
+		}
+	case ImageITerm2:
+		b.WriteString(iterm2Logo())
+		fmt.Fprintf(&b, "\r\x1b[%dA", logoRows-1)
+		for i := 0; i < logoRows; i++ {
+			text := ""
+			if i >= 3 && i-3 < len(details) {
+				text = details[i-3]
+			}
+			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", logoCols+1, text)
+		}
+	default:
+		logo, err := halfBlockLogo(d.term.TrueColor)
+		if err != nil || d.term.NoColor {
+			for _, text := range details {
+				b.WriteString("  " + text + "\n")
+			}
+			break
+		}
+		for i, line := range logo {
+			text := ""
+			if i >= 3 && i-3 < len(details) {
+				text = details[i-3]
+			}
+			b.WriteString(line + "  " + text + "\n")
+		}
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (d *Display) tan() string {
+	if d.term.TrueColor {
+		return "\x1b[38;2;201;164;108m"
+	}
+	return "\x1b[38;5;180m"
+}
+
+// paint wraps text in a colour, unless colour is off.
+func (d *Display) paint(color, text string) string {
+	if d.term.NoColor || text == "" {
+		return text
+	}
+	return color + text + reset
+}
+
+// fit cuts line to the terminal width, so a frame line never wraps. It
+// counts only visible runes, not ANSI escape sequences.
+func (d *Display) fit(line string) string {
+	width := d.term.Width
+	if width <= 0 {
+		return line
+	}
+	var b strings.Builder
+	visible := 0
+	for i := 0; i < len(line); {
+		if line[i] == '\x1b' {
+			j := i + 1
+			if j < len(line) && line[j] == '[' {
+				j++
+				for j < len(line) && (line[j] < 0x40 || line[j] > 0x7e) {
+					j++
+				}
+				j++
+			}
+			b.WriteString(line[i:min(j, len(line))])
+			i = j
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if visible == width-1 {
+			break
+		}
+		b.WriteRune(r)
+		visible++
+		i += size
+	}
+	if strings.Contains(line, "\x1b[") && !d.term.NoColor {
+		b.WriteString(reset)
+	}
+	return b.String()
+}
+
+func formatCount(n int64) string {
+	s := fmt.Sprint(n)
+	var b strings.Builder
+	for i, r := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func formatElapsed(d time.Duration) string {
+	s := int(d.Seconds())
+	if s >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", s/3600, s/60%60, s%60)
+	}
+	return fmt.Sprintf("%02d:%02d", s/60, s%60)
+}
