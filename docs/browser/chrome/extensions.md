@@ -12,7 +12,7 @@ alpha: true
 - Same layout under `Google/Chrome Canary`, `Google/Chrome Beta`, and `Chromium`
 
 **Source code**: `internal/modules/browser/chrome/extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -43,6 +43,18 @@ Kangal reads version manifests and per-extension settings from Chrome-family pro
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields.
 
+### `collection_error`
+
+One record for each source that failed: a Chrome directory or a `Preferences`
+file that Kangal could not read or parse, an `Extensions` or extension
+directory that Kangal could not read, or a version manifest that is absent,
+unreadable or invalid.
+
+### `collection_status`
+
+The last record of the module. Refer to
+[`collection_status`](#collection_status_1) in the field reference.
+
 ## Data formatting
 
 The collector parses JSON objects. Source objects named `manifest`,
@@ -56,12 +68,11 @@ string; `formatted` is RFC3339Nano UTC. Numeric JSON `state`, `location`, and
 separate from those integers. Unknown location codes have no `location_name`.
 The collector does not include other settings with the wrong source type.
 
-Fields from `Preferences` are absent when the file is unreadable, unparseable, or does not contain an entry for the extension ID. When this occurs, a debug log is emitted identifying the affected extension ID.
+Fields from `Preferences` are absent when the file is unreadable, unparseable, or does not contain an entry for the extension ID. An unreadable or unparseable file also gives a `collection_error` record.
 
-The reads are live and non-atomic. The module can skip unreadable directories,
-invalid extension IDs, non-directory entries, and unreadable or invalid manifests.
-An on-disk record does not prove that every version was parsed. Inspect logs for
-available diagnostics. No current live-test field inventory is available; the
+The reads are live and non-atomic. The module skips invalid extension IDs and
+non-directory entries. An unreadable directory and an absent, unreadable or
+invalid manifest give a `collection_error` record. No current live-test field inventory is available; the
 reference uses source and tests. No current live provenance record is available for these examples.
 
 **Parsed manifest records collection conditions**
@@ -77,9 +88,9 @@ records have no `manifest` or `version_dir`. Missing directories, read failures,
 and invalid manifests can all lead to this shape. It does not prove deletion.
 `source_path` is the expected ID directory, not a recorded version path.
 
-The module writes no status or error records. Empty output does not show
-that no extensions existed or that collection covered all sources. A return without an error
-does not show full coverage.
+When evidence is missing, the status record has `partial: true`. Empty output
+with `partial: false` does not show that no extensions existed: a profile
+outside the search paths is not read.
 
 ## Field reference
 
@@ -571,6 +582,31 @@ Original decimal timestamp string
 
 Converted saved update time
 
+### `collection_error` records
+
+One record for each source that failed. The record also has `chrome_profile`
+when the failure is in a profile. `source_path` is the path of the failed
+source. The status record has a `source_errors` entry under the same path.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | `profile_discovery`, `Preferences`, `Extensions`, `extension_directory` or `manifest` |
+| `data.stage` | The step that failed: `stat`, `stage` (temporary copy), `open`, `query` or `read` |
+| `data.path` | Path of the failed source |
+| `data.error` | Error text |
+
+### `collection_status`
+
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profiles that the module processed.
+- `extensions_emitted`: written extension records, on-disk and
+  Preferences-only.
+- `artifacts_excluded`: absent `Extensions` directories and absent
+  `Preferences` files.
 ## Example output
 
 These illustrative examples use anonymised account and collection values.
@@ -688,6 +724,36 @@ where they explain the format.
   "collected": "2026-03-11T10:00:00Z",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+values. One source failed, so `partial` is `true`.
+
+```json
+{
+  "module": "chrome_extensions",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T16:11:26.723815Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 1,
+    "extensions_emitted": 41,
+    "profiles_count": 3,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 42,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json": "read: open /Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json: no such file or directory"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

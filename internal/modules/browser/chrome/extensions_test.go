@@ -167,9 +167,9 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(prefs), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw := readPreferences(dir)
-		if raw == nil {
-			t.Fatal("readPreferences returned nil")
+		raw, err := readPreferences(dir)
+		if err != nil || raw == nil {
+			t.Fatalf("readPreferences = %v, %v; want a map and no error", raw, err)
 		}
 		got := extractExtensionSettings(raw)
 		if got[validExtID] == nil {
@@ -184,9 +184,12 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 	})
 
 	t.Run("file not found", func(t *testing.T) {
-		raw := readPreferences(t.TempDir())
+		raw, err := readPreferences(t.TempDir())
 		if raw != nil {
 			t.Errorf("readPreferences returned non-nil for missing file")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("readPreferences error = %v, want os.ErrNotExist", err)
 		}
 		got := extractExtensionSettings(raw)
 		if len(got) != 0 {
@@ -199,9 +202,12 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte("{broken"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw := readPreferences(dir)
+		raw, err := readPreferences(dir)
 		if raw != nil {
 			t.Errorf("readPreferences returned non-nil for malformed JSON")
+		}
+		if err == nil {
+			t.Error("readPreferences returned no error for malformed JSON")
 		}
 		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %v, want empty", got)
@@ -213,7 +219,8 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(`{"profile":{"name":"Default"}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := extractExtensionSettings(readPreferences(dir)); len(got) != 0 {
+		raw, _ := readPreferences(dir)
+		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %d entries, want 0", len(got))
 		}
 	})
@@ -223,7 +230,8 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(`{"extensions":{}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := extractExtensionSettings(readPreferences(dir)); len(got) != 0 {
+		raw, _ := readPreferences(dir)
+		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %d entries, want 0", len(got))
 		}
 	})
@@ -277,7 +285,7 @@ func TestExtensionsFixture(t *testing.T) {
 	old := chromeHomesOverride
 	chromeHomesOverride = dir
 	t.Cleanup(func() { chromeHomesOverride = old })
-	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -315,7 +323,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -337,7 +345,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -359,7 +367,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -380,7 +388,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -424,7 +432,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -446,7 +454,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -470,7 +478,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -494,7 +502,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -512,7 +520,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -533,7 +541,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -555,7 +563,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -577,7 +585,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -599,7 +607,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -618,7 +626,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -636,7 +644,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -655,7 +663,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -687,7 +695,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -705,7 +713,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -723,7 +731,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -742,7 +750,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -760,7 +768,7 @@ func TestExtensionsNewFields(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -790,7 +798,7 @@ func TestPhantomExtensions(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -837,7 +845,7 @@ func TestPhantomExtensions(t *testing.T) {
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
 
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -859,7 +867,7 @@ func TestPhantomExtensions(t *testing.T) {
 		old := chromeHomesOverride
 		chromeHomesOverride = dir
 		t.Cleanup(func() { chromeHomesOverride = old })
-		recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+		recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 		if err != nil {
 			t.Fatalf("Stream: %v", err)
 		}
@@ -879,7 +887,7 @@ func TestRecordStructure(t *testing.T) {
 	old := chromeHomesOverride
 	chromeHomesOverride = dir
 	t.Cleanup(func() { chromeHomesOverride = old })
-	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -920,7 +928,7 @@ func TestInstallTimeEventTime(t *testing.T) {
 	t.Cleanup(func() { chromeHomesOverride = old })
 
 	installTime := chromeTimeToUTC(13375694621000000)
-	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -945,7 +953,7 @@ func TestMissingArtifact(t *testing.T) {
 	old := chromeHomesOverride
 	chromeHomesOverride = dir
 	t.Cleanup(func() { chromeHomesOverride = old })
-	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
 	if err != nil {
 		t.Fatalf("should not error on missing artifacts: %v", err)
 	}
@@ -1013,9 +1021,9 @@ func TestFindProfilesContextSymlinkSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	profiles, err := findProfilesContext(t.Context(), dir)
+	profiles, _, err := findProfiles(t.Context(), dir)
 	if err != nil {
-		t.Fatalf("findProfilesContext: %v", err)
+		t.Fatalf("findProfiles: %v", err)
 	}
 
 	// Only the real profile must be found; the symlinked entry must be skipped.
@@ -1037,7 +1045,7 @@ func TestContextCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	recs, err := collectTestRecords(t, ctx, extensionsModule{})
+	recs, err := collectDataRecords(t, ctx, extensionsModule{})
 	// Either zero records are returned or a context error is set; a panic is not acceptable.
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Errorf("unexpected error: %v", err)

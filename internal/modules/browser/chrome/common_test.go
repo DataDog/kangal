@@ -58,7 +58,7 @@ func TestForEachProfileStopsAtFirstError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			visited := 0
-			err := forEachProfile(tt.ctx, iter, func(info profileInfo) error {
+			err := forEachProfileReport(tt.ctx, iter, nil, func(info profileInfo) error {
 				visited++
 				if info.hostname != "host" {
 					t.Errorf("profile hostname = %q, want %q", info.hostname, "host")
@@ -69,17 +69,17 @@ func TestForEachProfileStopsAtFirstError(t *testing.T) {
 				return nil
 			})
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("forEachProfile() error = %v, want %v", err, tt.wantErr)
+				t.Errorf("forEachProfileReport() error = %v, want %v", err, tt.wantErr)
 			}
 			if visited != tt.want {
-				t.Errorf("forEachProfile() visited %d profiles, want %d", visited, tt.want)
+				t.Errorf("forEachProfileReport() visited %d profiles, want %d", visited, tt.want)
 			}
 		})
 	}
 }
 
-// TestStreamStopsAtFirstCallbackError verifies that an unreadable per-profile
-// database is skipped, while a callback failure stops collection across cookie
+// TestStreamStopsAtFirstCallbackError verifies that a database with an
+// unsupported schema is skipped and reported as an issue, while a callback failure stops collection across cookie
 // databases and profiles instead of reaching fn again.
 func TestStreamStopsAtFirstCallbackError(t *testing.T) {
 	root := t.TempDir()
@@ -116,12 +116,17 @@ func TestStreamStopsAtFirstCallbackError(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.module.Name(), func(t *testing.T) {
-			records, err := collectTestRecords(t, t.Context(), tt.module)
+			records, err := collectDataRecords(t, t.Context(), tt.module)
 			if err != nil {
 				t.Errorf("Stream() error = %v, want nil after skipping unreadable databases", err)
 			}
 			if len(records) != tt.want {
 				t.Errorf("Stream() emitted %d records, want %d", len(records), tt.want)
+			}
+			status := collectStatus(t, tt.module)
+			issues, _ := status["source_issues"].([]map[string]any)
+			if status["partial"] != true || len(issues) != 1 || issues[0]["kind"] != "unsupported_schema" {
+				t.Errorf("status = %v, want partial with one unsupported_schema issue", status)
 			}
 
 			calls := 0

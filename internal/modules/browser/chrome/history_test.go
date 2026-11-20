@@ -42,7 +42,7 @@ func TestRecordModule(t *testing.T) {
 		browserName: "Chrome",
 	}
 	var records []types.Record
-	count, err := streamQueryAllColumns(t.Context(), db, info, "/test/History", func(record types.Record) error {
+	count, _, err := streamHistoryRows(t.Context(), db, info, "/test/History", func(record types.Record) error {
 		records = append(records, record)
 		return nil
 	})

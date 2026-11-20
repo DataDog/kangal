@@ -10,7 +10,7 @@
 - `~/Library/Application Support/Chromium/[Profile]/History` (Chromium)<br>
 
 **Source code**: `internal/modules/browser/chrome/history.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -39,7 +39,18 @@ Join performed: `visits.url = urls.id` to produce a complete record with both UR
 
 ### Joined visit rows
 
-One record contains a visit joined to its URL row and `data.chrome_profile`. There is no `record_kind` field, terminal status, or durable error record.
+One record contains a visit joined to its URL row and `data.chrome_profile`. A visit row has no `record_kind` field.
+
+### `collection_error`
+
+One record for each source that failed: a Chrome directory or a `Preferences`
+file that discovery could not read, or a History database that Kangal could not
+stat, copy, open or query.
+
+### `collection_status`
+
+The last record of the module. Refer to
+[`collection_status`](#collection_status_1) in the field reference.
 
 ## Data formatting
 
@@ -71,16 +82,18 @@ The collector applies special formatting to certain data types:
 **Joined visit rows collection conditions**
 
 One record contains a visit joined to its URL row and `data.chrome_profile`.
-There is no `record_kind` field, terminal status, or durable error record.
-Unreadable source files, failed copies, database open failures, and failed queries
-can skip profiles. Failed row scans skip rows. Debug logs contain available
-query and row diagnostics. Empty output does not prove an empty artifact.
+A failed source becomes a `collection_error` record, and collection continues
+with the next profile. An absent History database counts in
+`artifacts_excluded`. A database without usable `urls` and `visits` tables
+becomes a source issue of kind `unsupported_schema`. A row that cannot be
+scanned counts in `row_scan_errors`. When evidence is missing, the status
+record has `partial: true`.
 
 Discovery uses standard Chrome-family roots and requires `Preferences`. Unreadable
 roots and linked profile directories can be skipped; custom paths are outside
 this search. Database and sidecar copies are sequential, not an atomic snapshot.
-A sidecar copy failure can leave a readable main copy. Some sidecar checks have
-no log message. A return without an error does not prove full coverage.
+A sidecar copy failure can leave a readable main copy. A sidecar copy failure
+is in the debug log only.
 
 No current live-test field inventory is available. This reference uses source
 and tests. No current live provenance record is available for this example.
@@ -537,6 +550,33 @@ Exact base64 bytes
 
 Zero for both NULL and empty bytes
 
+### `collection_error` records
+
+One record for each source that failed. The record also has `chrome_profile`
+when the failure is in a profile. `source_path` is the path of the failed
+source. The status record has a `source_errors` entry under the same path.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | `profile_discovery` or `History` |
+| `data.stage` | The step that failed: `stat`, `stage` (temporary copy), `open`, `query` or `read` |
+| `data.path` | Path of the failed source |
+| `data.error` | Error text |
+
+### `collection_status`
+
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profiles that the module processed.
+- `visits_emitted`: written visit records.
+- `artifacts_excluded`: profiles without a History database.
+- `row_scan_errors`: joined rows that SQLite could not scan. A value above 0
+  sets `partial`.
+- `source_issues` of kind `unsupported_schema`: a database without usable
+  `urls` and `visits` tables.
 ## Example output
 
 This illustrative example uses anonymised account and collection values.
@@ -601,6 +641,37 @@ where they explain the format.
       "value": 13403281551295622
     },
     "v_visited_link_id": 0
+  }
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+values. One source failed, so `partial` is `true`.
+
+```json
+{
+  "module": "chrome_history",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T16:11:26.723815Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 0,
+    "profiles_count": 3,
+    "row_scan_errors": 0,
+    "visits_emitted": 25110,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 25111,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/History": "query: failed to get urls columns: file is not a database (26)"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
   }
 }
 ```

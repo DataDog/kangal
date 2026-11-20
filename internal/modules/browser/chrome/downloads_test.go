@@ -446,7 +446,7 @@ func TestChromeDownloadsErrorOnlySourcesKeepAcquisition(t *testing.T) {
 					}
 				}
 			}
-			if seen == 0 || records[len(records)-1].Data["evidence_partial"] != true {
+			if seen == 0 || records[len(records)-1].Data["partial"] != true {
 				t.Fatalf("missing expected %s diagnostic or partial status", tc.stage)
 			}
 		})
@@ -510,7 +510,7 @@ INSERT INTO downloads_slices VALUES(1,10,'prefix'),(2,20,'unread-primary'),(999,
 				t.Fatal("complete companion columns lost")
 			}
 			status := records[len(records)-1].Data
-			if status["download_records"] != tc.primaries || status["orphan_records"] != 0 || status["recovery_records"] != 6 || status["url_chain_rows"] != 3 || status["slice_rows"] != 3 || status["evidence_partial"] != true {
+			if status["downloads_emitted"] != tc.primaries || status["orphans_emitted"] != 0 || status["recoveries_emitted"] != 6 || status["url_chain_rows_count"] != 3 || status["slice_rows_count"] != 3 || status["partial"] != true {
 				t.Fatalf("recovery counters wrong: %v", status)
 			}
 		})
@@ -564,7 +564,7 @@ INSERT INTO downloads_slices VALUES(1,10,NULL);`)
 				}
 			}
 			status := records[len(records)-1].Data
-			if len(seen) != 2 || status["orphan_records"] != 0 || status["recovery_records"] != 0 || status["unassociated_records"] != 2 || status["url_chain_rows"] != 1 || status["slice_rows"] != 1 || status["evidence_partial"] != true {
+			if len(seen) != 2 || status["orphans_emitted"] != 0 || status["recoveries_emitted"] != 0 || status["unassociated_emitted"] != 2 || status["url_chain_rows_count"] != 1 || status["slice_rows_count"] != 1 || status["partial"] != true {
 				t.Fatalf("unassociated counts wrong: %v", status)
 			}
 		})
@@ -742,7 +742,7 @@ func TestChromeDownloadsCompleteContract(t *testing.T) {
 		t.Fatal("orphan evidence lost")
 	}
 	status := records[3].Data
-	if status["download_records"] != 1 || status["url_chain_rows"] != 3 || status["slice_rows"] != 2 || status["errors"] != 0 || status["companion_counts_complete"] != true {
+	if status["downloads_emitted"] != 1 || status["url_chain_rows_count"] != 3 || status["slice_rows_count"] != 2 || status["source_read_errors"] != 0 || status["partial"] != false || status["companion_counts_complete"] != true {
 		t.Fatalf("status=%v", status)
 	}
 	acq := d.Data["acquisition"].(map[string]any)
@@ -776,7 +776,7 @@ func TestChromeDownloadsMissingCompanionsAndTimes(t *testing.T) {
 			}
 		}
 	}
-	if count != 3 || records[len(records)-1].Data["errors"] != 2 {
+	if count != 3 || records[len(records)-1].Data["source_read_errors"] != 2 {
 		t.Fatalf("records=%v", records)
 	}
 }
@@ -815,7 +815,7 @@ func TestChromeDownloadsEmptyAndRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 1 || records[0].Data["record_kind"] != "collection_status" || records[0].Data["profiles"] != 0 {
+	if len(records) != 1 || records[0].Data["record_kind"] != "collection_status" || records[0].Data["profiles_count"] != 0 {
 		t.Fatalf("records=%v", records)
 	}
 	if !reflect.DeepEqual(m.Plan(), collection.ModulePlan{}) {
@@ -843,9 +843,13 @@ func TestChromeDownloadsCallbackAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	calls = 0
-	err = m.Stream(ctx, newTestCollectionRun(t, m), func(types.Record) error { calls++; return nil })
-	if !errors.Is(err, context.Canceled) || calls != 0 {
+	var status types.Record
+	err = m.Stream(ctx, newTestCollectionRun(t, m), func(r types.Record) error { calls++; status = r; return nil })
+	if !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("cancel error=%v calls=%d", err, calls)
+	}
+	if status.Data["record_kind"] != "collection_status" || status.Data["termination"] != "cancelled" {
+		t.Fatalf("cancel status=%v", status.Data)
 	}
 }
 func TestChromeDownloadsUnsafeSources(t *testing.T) {
@@ -901,7 +905,7 @@ func TestChromeDownloadsUnsafeSources(t *testing.T) {
 					failures++
 				}
 			}
-			if failures == 0 || records[len(records)-1].Data["evidence_partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
+			if failures == 0 || records[len(records)-1].Data["partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
 				t.Fatalf("missing failure evidence: %v", records)
 			}
 		})
@@ -984,7 +988,7 @@ func TestChromeDownloadsDuplicateIDs(t *testing.T) {
 			t.Fatal("duplicate association unmarked")
 		}
 	}
-	if status := records[len(records)-1].Data; status["download_records"] != 2 || status["url_chain_rows"] != 1 {
+	if status := records[len(records)-1].Data; status["downloads_emitted"] != 2 || status["url_chain_rows_count"] != 1 {
 		t.Fatalf("source counts wrong: %v", status)
 	}
 }
@@ -1074,7 +1078,7 @@ func TestChromeDownloadsReadDirPrefixSurvivesError(t *testing.T) {
 			issues++
 		}
 	}
-	if downloads != 1 || issues != 1 || records[len(records)-1].Data["evidence_partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
+	if downloads != 1 || issues != 1 || records[len(records)-1].Data["partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
 		t.Fatalf("prefix lost: downloads=%d issues=%d", downloads, issues)
 	}
 }

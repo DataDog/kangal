@@ -21,7 +21,7 @@ alpha: true
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
 
 **Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -71,7 +71,14 @@ Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per
 
 ### `collection_status`
 
-Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profile directories that the module processed.
+- `read_errors`: artifacts that the module could not open, parse or decode.
+  Each one also has a `parser_diagnostic` record. A value above 0 sets
+  `partial`.
 
 ## Data formatting
 
@@ -143,13 +150,11 @@ A final-component symlink or other non-regular `.ldb` path produces a diagnostic
 
 **collection_status collection conditions**
 
-Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
-The status record has no `source_path`, `data.source` or `data.chrome_profile`.
-Its `event_time` is the module-start time, with `collection time`.
-
-`status = "ok"` means only that the stream has no stored error.
-Handled unreadable artifacts can increase `unreadable` while status stays `ok`. `partial` has an `error` string.
-`records_emitted` excludes the final status record. These values do not prove full parsing or full source coverage.
+The module writes the status record on completion, on a stream error and on
+cancellation. After a callback failure, the module does not call the callback
+again, so no status record follows. The status record has no `source_path`,
+`data.source` or `data.chrome_profile`. These values do not prove full parsing
+or full source coverage.
 
 ## Field reference
 
@@ -268,7 +273,7 @@ Source identifier: `preferences` for Preferences records, or `platform_notificat
 
 **Source:** Kangal routing
 
-Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable` and `collection_status`.
+Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable` and `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
 
 Platform entries keep their parsed prefix, including `DATA` for notification content and `RESOURCES` for resource bytes. Other parsed WAL prefixes can also occur.
 
@@ -322,40 +327,19 @@ Browser name before profile discovery.
 
 Browser variant name for diagnostics emitted before a profile directory is available, such as `phase = "chrome_variant_directory_open"` and `phase = "chrome_variant_directory_read"`. These records do not include `data.chrome_profile`.
 
-### `data.profiles_processed`
-
-
-**Source:** Module counters
-
-Number of profiles processed. Included only on module status.
-
-### `data.records_emitted`
-
-
-**Source:** Module counters
-
-Number of records emitted before the final status record. Included only on module status.
-
-### `data.unreadable`
-
-
-**Source:** Module counters
-
-Count of handled unreadable artifacts. Included only on module status; a positive count can occur with `status = "ok"`.
-
 ### `data.status`
 
-**Source:** Kangal diagnostic or status
+**Source:** Kangal diagnostic
 
-Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+Status code of a diagnostic record. The conditions for each path apply.
 
 Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They preserve parser status for cases such as unreadable/malformed `Preferences` (`raw_preferences` is emitted when JSON bytes were read but parsing failed, and as a capped prefix for size/read failures when bytes were recoverable), `size_limit_exceeded` with `max_size_bytes`, Chrome variant or profile directory open/read failures (`phase = "chrome_variant_directory_open"`, `"chrome_variant_directory_read"`, or `"profile_directory_open"`), wrong-type Preferences subtrees (`unexpected_json_type` with `json_path`, `expected`, `raw_type`, and `raw`), malformed permission settings (`setting_parse_status`, `setting_raw_type`, `setting_raw`), final-component symlink or non-regular files (`non_regular_file` with `mode`), unparseable platform-notification keys, short or malformed WriteBatch payloads, CRC-mismatched physical WAL records (`crc_mismatch` with raw WAL record bytes), trailing partial WAL headers (`trailing_partial_header`), empty-key deletions, per-log WAL parse aborts (`platform_log_parse_aborted`), and unsupported regular `.ldb` SSTables. Common fields include `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `mode`, `phase`, `chrome_variant`, `ldb_op`, `ldb_seq`, `batch_offset`, `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current`, `records_emitted_before_error`, `stat_error`, and `integrity_issues` depending on what was recoverable.
 
 ### `data.error`
 
-**Source:** Kangal diagnostic or status
+**Source:** Kangal diagnostic
 
-Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+Error text of a diagnostic record. The conditions for each path apply.
 
 ### `data.origin`
 
@@ -2190,6 +2174,33 @@ Platform notification write: selected-field excerpt. The required `data.raw_valu
     }
   },
   "collection_id": ""
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+host values. One profile had a `Preferences` file that the module could not
+parse, so `read_errors` is 1 and `partial` is `true`.
+
+```json
+{
+  "module": "chrome_notifications",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-10T09:00:00Z",
+  "event_time": "2026-03-10T09:00:00Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "partial": true,
+    "profiles_count": 2,
+    "read_errors": 1,
+    "record_kind": "collection_status",
+    "records_emitted": 14,
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

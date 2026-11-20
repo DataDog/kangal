@@ -91,7 +91,7 @@ type notificationsModule struct {
 }
 
 // collectionStats accumulates cross-profile counters that are reported in the
-// collection_status summary record at the end of every Stream run.
+// collection_status record at the end of every Stream run.
 type collectionStats struct {
 	unreadable int // artifacts that could not be opened, parsed, or decoded
 }
@@ -116,8 +116,12 @@ func init() { registry.Register(notificationsModule{}) }
 // Stream collects Chrome notification permissions from Preferences and platform
 // notification history from LevelDB WAL logs, for each user's Chrome profile.
 // Any error from fn aborts iteration across all remaining profiles (streaming contract).
-func (m notificationsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+func (m notificationsModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
 	log.Debug().Msg("chrome_notifications: starting collection")
+	st := newModuleStatus(moduleName, run, sink)
+	// Every record goes through the status. After a sink error, Emit does
+	// not call the sink again, and Finish does not write the status record.
+	fn := st.Emit
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_notifications: built home list")
@@ -125,7 +129,6 @@ func (m notificationsModule) Stream(ctx context.Context, _ *collection.Run, fn f
 	var profilesProcessed, recordsEmitted int
 	var stats collectionStats
 	var streamErr error
-	collectedAt := time.Now().UTC()
 
 outer:
 	for _, home := range iter.Homes {
@@ -235,25 +238,9 @@ outer:
 	}
 	log.Debug().Int("profiles_processed", profilesProcessed).Int("records_emitted", recordsEmitted).Msg("chrome_notifications: finished iterating profiles")
 
-	// Emit collection-status record so zero-result runs are visible in JSONL/TCP output.
-	rb := newRecordBuilder(moduleName)
-	statusData := map[string]any{
-		"record_kind":        "collection_status",
-		"profiles_processed": profilesProcessed,
-		"records_emitted":    recordsEmitted,
-		"unreadable":         stats.unreadable,
-		"status":             "ok",
-	}
-	if streamErr != nil {
-		statusData["status"] = "partial"
-		statusData["error"] = streamErr.Error()
-	}
-	statusRec := rb.RecordBuilder.BuildRecord("", iter.Hostname, "", collectedAt, "collection time", statusData)
-	if emitErr := emitNotificationRecord(fn, statusRec); emitErr != nil && streamErr == nil {
-		streamErr = emitErr
-	}
-
-	return streamErr
+	st.Add("profiles_count", profilesProcessed)
+	st.Add("read_errors", stats.unreadable)
+	return st.Finish(ctx, streamErr)
 }
 
 func findNotificationProfiles(ctx context.Context, home string) ([]notificationProfileLocation, error) {

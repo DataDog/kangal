@@ -44,17 +44,13 @@ func (downloadsModule) Category() string            { return "browser" }
 func (downloadsModule) Plan() collection.ModulePlan { return collection.ModulePlan{} }
 func init()                                         { registry.Register(downloadsModule{}) }
 
-type downloadsSinkError struct{ err error }
-
-func (e downloadsSinkError) Error() string { return e.err.Error() }
-func (e downloadsSinkError) Unwrap() error { return e.err }
-
 type downloadsState struct {
-	ctx                                                                          context.Context
-	snapshot                                                                     collection.Snapshot
-	emit                                                                         func(types.Record) error
-	profiles, downloads, chains, slices, orphans, recovery, unassociated, issues int
-	incompleteCounts                                                             bool
+	ctx                                                                  context.Context
+	snapshot                                                             collection.Snapshot
+	st                                                                   *collection.Status
+	profiles, downloads, chains, slices, orphans, recovery, unassociated int
+	issues                                                               int
+	incompleteCounts                                                     bool
 }
 
 func (s *downloadsState) record(info profileInfo, path, kind string, data map[string]any, event time.Time, desc string) error {
@@ -63,11 +59,8 @@ func (s *downloadsState) record(info profileInfo, path, kind string, data map[st
 	}
 	data["record_kind"] = kind
 	data["chrome_profile"] = map[string]any{"directory": info.profileName, "browser": info.browserName}
-	err := s.emit(types.Record{Module: downloadsModuleName, Category: "browser", CollectionID: s.snapshot.CollectionID(), Hostname: s.snapshot.Hostname(), Username: info.username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data})
-	if err != nil {
-		return downloadsSinkError{err}
-	}
-	return nil
+	// Emit returns a *collection.SinkError when the sink fails.
+	return s.st.Emit(types.Record{Module: downloadsModuleName, Category: "browser", CollectionID: s.snapshot.CollectionID(), Hostname: s.snapshot.Hostname(), Username: info.username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data})
 }
 func (s *downloadsState) issue(info profileInfo, path, stage string, err error, evidence map[string]any) error {
 	s.issues++
@@ -83,17 +76,40 @@ func (s *downloadsState) issue(info profileInfo, path, stage string, err error, 
 	if errors.As(err, &link) {
 		evidence["refused_component"] = map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}
 	}
+	s.st.SourceError(path, stage+": "+err.Error())
 	evidence["stage"] = stage
 	evidence["error"] = err.Error()
 	evidence["evidence_partial"] = true
 	return s.record(info, path, "collection_error", evidence, s.snapshot.StartedAt(), "collection start time; source event time unavailable")
 }
 
+// Stream calls emit for each download, companion row and collection_error
+// record. The last record is the collection_status record.
 func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) error {
-	if err := ctx.Err(); err != nil {
+	snapshot := run.Snapshot()
+	st := collection.NewStatus(collection.StatusEnvelope{Module: downloadsModuleName, Category: "browser", Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID(), CollectedAt: time.Now().UTC()}, emit)
+	s := &downloadsState{ctx: ctx, snapshot: snapshot, st: st}
+	err := s.collect(m)
+	st.Add("profiles_count", s.profiles)
+	st.Add("downloads_emitted", s.downloads)
+	st.Add("url_chain_rows_count", s.chains)
+	st.Add("slice_rows_count", s.slices)
+	st.Add("orphans_emitted", s.orphans)
+	st.Add("recoveries_emitted", s.recovery)
+	st.Add("unassociated_emitted", s.unassociated)
+	st.Add("source_read_errors", s.issues)
+	st.Set("acquisition_is_atomic", false)
+	st.Set("companion_counts_complete", !s.incompleteCounts)
+	log.Debug().Str("module", downloadsModuleName).Int("profiles", s.profiles).Int("downloads", s.downloads).Int("errors", s.issues).Msg("chrome_downloads: collection finished")
+	return st.Finish(ctx, err)
+}
+
+// collect visits every browser root of every home. It returns only a
+// context error or a sink error.
+func (s *downloadsState) collect(m downloadsModule) error {
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	s := &downloadsState{ctx: ctx, snapshot: run.Snapshot(), emit: emit}
 	log.Debug().Str("module", downloadsModuleName).Msg("chrome_downloads: starting collection")
 	homes := m.homes
 	if homes == nil {
@@ -118,8 +134,7 @@ func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit f
 			}
 		}
 	}
-	log.Debug().Str("module", downloadsModuleName).Int("profiles", s.profiles).Int("downloads", s.downloads).Int("errors", s.issues).Msg("chrome_downloads: collection finished")
-	return s.record(profileInfo{}, "", "collection_status", map[string]any{"profiles": s.profiles, "download_records": s.downloads, "url_chain_rows": s.chains, "slice_rows": s.slices, "orphan_records": s.orphans, "recovery_records": s.recovery, "unassociated_records": s.unassociated, "errors": s.issues, "evidence_partial": s.issues > 0, "acquisition_is_atomic": false, "companion_counts_complete": !s.incompleteCounts}, s.snapshot.StartedAt(), "collection start time")
+	return nil
 }
 
 // Each root descriptor stays open through enumeration and relative link reads,
@@ -573,9 +588,9 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			return s.record(info, source, "download", data, event, desc)
 		})
 		if err != nil {
-			var cb downloadsSinkError
+			var cb *collection.SinkError
 			if errors.As(err, &cb) {
-				return cb.err
+				return err
 			}
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()
@@ -631,9 +646,9 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			return s.record(info, source, kind, data, s.snapshot.StartedAt(), desc)
 		})
 		if err != nil {
-			var cb downloadsSinkError
+			var cb *collection.SinkError
 			if errors.As(err, &cb) {
-				return cb.err
+				return err
 			}
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()

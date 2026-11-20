@@ -14,7 +14,7 @@ alpha: true
 
 Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
 **Source code**: `internal/modules/browser/chrome/cookies.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -48,8 +48,19 @@ This means two cookies with identical `name` and `host_key` can coexist if they 
 
 ### Cookie rows
 
-One record contains one readable cookie row and `data.chrome_profile`. The module
-does not add `record_kind`, status records, or error records.
+One record contains one readable cookie row and `data.chrome_profile`. A cookie
+row has no `record_kind` field.
+
+### `collection_error`
+
+One record for each source that failed: a Chrome directory or a `Preferences`
+file that discovery could not read, or a cookie database that Kangal could not
+stat, copy, open or query.
+
+### `collection_status`
+
+The last record of the module. Refer to
+[`collection_status`](#collection_status_1) in the field reference.
 
 ## Data formatting
 
@@ -73,12 +84,14 @@ The collector applies special formatting to certain data types:
 
 **Cookie rows collection conditions**
 
-One record contains one readable cookie row and `data.chrome_profile`. The module
-does not add `record_kind`, status records, or error records. Collection is best
-effort. Source discovery, file copy, database open, schema, and query failures can
-skip a source. A row scan failure skips that row. A return without an error or empty
-output does not prove full coverage or an empty cookie database. Inspect the
-logs for available diagnostics; some source checks have no log message.
+One record contains one readable cookie row and `data.chrome_profile`.
+Collection is best effort. A failed source becomes a `collection_error` record,
+and collection continues with the next source. An absent database counts in
+`artifacts_excluded`. A database without a usable `cookies` table becomes a
+source issue of kind `unsupported_schema`. A row that cannot be scanned counts
+in `row_scan_errors`. When evidence is missing, the status record has
+`partial: true`. Empty output with `partial: false` does not prove an empty
+cookie database: a profile outside the search paths is not read.
 
 Profile discovery requires a `Preferences` file in a standard browser directory.
 Unreadable browser roots and linked profile directories can be skipped. Custom
@@ -516,6 +529,33 @@ Known label or `unknown(N)`
 
 Known label or `unknown(N)`
 
+### `collection_error` records
+
+One record for each source that failed. The record also has `chrome_profile`
+when the failure is in a profile. `source_path` is the path of the failed
+source. The status record has a `source_errors` entry under the same path.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | `profile_discovery`, or the database name: `Cookies`, `Extension Cookies` or `Safe Browsing Cookies` |
+| `data.stage` | The step that failed: `stat`, `stage` (temporary copy), `open`, `query` or `read` |
+| `data.path` | Path of the failed source |
+| `data.error` | Error text |
+
+### `collection_status`
+
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profiles that the module processed.
+- `cookies_emitted`: written cookie records.
+- `artifacts_excluded`: cookie databases that are absent from a profile.
+- `row_scan_errors`: cookie rows that SQLite could not scan. A value above 0
+  sets `partial`.
+- `source_issues` of kind `unsupported_schema`: a database without a usable
+  `cookies` table.
 ## Example output
 
 This is an illustrative example with anonymised account and collection values.
@@ -594,6 +634,37 @@ not actual encrypted cookie data.
     },
     "top_frame_site_key": "",
     "value": ""
+  }
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+values. One source failed, so `partial` is `true`.
+
+```json
+{
+  "module": "chrome_cookies",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T16:11:26.723815Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 4,
+    "cookies_emitted": 1842,
+    "profiles_count": 3,
+    "row_scan_errors": 0,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 1843,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies": "stage: open /Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies: operation not permitted"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
   }
 }
 ```

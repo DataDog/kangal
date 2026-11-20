@@ -7,7 +7,7 @@ new: true
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Application Support/Google/Chrome/<profile>/History`, `Google/Chrome Canary/<profile>/History`, `Google/Chrome Beta/<profile>/History`, and `Chromium/<profile>/History` under the same Application Support directory<br>
 **Source code**: `internal/modules/browser/chrome/downloads.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -75,7 +75,26 @@ A detected source, schema, query, or integrity failure. `stage`, `error`, and
 
 ### `collection_status`
 
-One terminal summary when collection finishes and the callback stays usable. Cancellation or callback failure can prevent delivery.
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: History databases that the module processed.
+- `downloads_emitted`: written `download` records.
+- `url_chain_rows_count`, `slice_rows_count`: rows in the readable companion
+  tables. Each row counts once, also when a join is ambiguous.
+- `orphans_emitted`: written `orphan_chain` and `orphan_slice` records.
+- `recoveries_emitted`: written `recovery_chain` and `recovery_slice` records.
+  They come after a failed primary scan and can repeat earlier attachments.
+- `unassociated_emitted`: written `unassociated_chain` and `unassociated_slice`
+  records.
+- `source_read_errors`: source errors and primary rows with an ID that is not
+  an integer. Each source error also has a `collection_error` record and a
+  `source_errors` entry under its path. A value above 0 sets `partial`.
+- `acquisition_is_atomic`: always `false`. The copies are sequential.
+- `companion_counts_complete`: `false` when discovery, acquisition, SQLite
+  open or integrity, schema, or a companion count prevents full source counts.
+  The counts then describe only the readable sources.
 
 ## Data formatting
 
@@ -101,11 +120,10 @@ Readable rows can follow an error record.
 
 **collection_status collection conditions**
 
-One terminal summary when collection finishes and the callback stays usable.
-Cancellation or callback failure can prevent delivery. Zero data counts with
-`errors=0`, `evidence_partial=false`, and `companion_counts_complete=true` describe
-no rows in the processed scope. Missing status or detected errors do not show
-an empty artifact. This module has no `termination` or `partial` field.
+The module writes the status record on completion, on a source failure and on
+cancellation. It does not write it after a callback failure. Zero data counts
+with `partial=false` and `companion_counts_complete=true` describe no rows in
+the processed scope.
 
 No current live-test field inventory or example receipt is available. This page
 uses source and tests for its inventory. No current record shows the examples’
@@ -189,7 +207,7 @@ A valid nonzero modern start time gives the browser download start time. If it i
 
 **Source:** Derived
 
-`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `collection_error`, or `collection_status`
+`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `collection_error`, or `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
 
 ### `data.chrome_profile.directory`
 
@@ -482,7 +500,7 @@ Failed discovery, acquisition, schema, integrity, or query step
 
 A source or interpretation gap was detected
 
-Terminal status is emitted once if collection finishes and the callback remains usable. Callback failure or cancellation stops delivery. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
+The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
 
 Profile-link identities use the same metadata shape as acquired-file identities. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
 
@@ -570,66 +588,6 @@ For every source BLOB container, `value`, `hex`, and `base64` are strings and
 `base64` give exact bytes. For every non-finite REAL container, `type`, `value`,
 and `ieee754_binary64` are strings with the meanings in Data formatting. These
 members apply inside any kept source row and timestamp `value`.
-
-### `data.companion_counts_complete`
-
-**Source:** Terminal count validity
-
-False when discovery, acquisition, SQLite opening/integrity, schema, or a companion count prevents full source counts; readable-source totals are available
-
-### `data.profiles`
-
-**Source:** Terminal count
-
-History candidates processed
-
-### `data.download_records`
-
-**Source:** Terminal count
-
-Written primary download rows
-
-### `data.url_chain_rows`
-
-**Source:** Terminal source counts
-
-Rows in readable companion tables, counted once despite ambiguous joins
-
-### `data.slice_rows`
-
-**Source:** Terminal source counts
-
-Rows in readable companion tables, counted once despite ambiguous joins
-
-### `data.orphan_records`
-
-**Source:** Terminal count
-
-Written unmatched companion rows
-
-### `data.recovery_records`
-
-**Source:** Terminal count
-
-Written companion recovery rows after failed primary scans; excludes true orphans and can repeat earlier attachments
-
-### `data.unassociated_records`
-
-**Source:** Terminal count
-
-Written companion rows with unavailable association keys; excludes true orphan and recovery counts
-
-### `data.errors`
-
-**Source:** Terminal count
-
-Source errors and invalid primary-ID diagnostics
-
-### `data.acquisition_is_atomic`
-
-**Source:** Terminal acquisition limit
-
-Always false
 
 ### `data.chrome_profile`
 
@@ -1137,10 +1095,10 @@ stored state. The example has no transfer slices.
 }
 ```
 
-No current provenance record is available for this terminal example. It is not
+No current provenance record is available for this status example. It is not
 a same-run companion to the data example above. Its four source errors prevent
 full host-wide companion totals. The counters describe readable sources.
-Host and collection labels are anonymised.
+Host, path and collection labels are anonymised.
 
 ```json
 {
@@ -1150,27 +1108,30 @@ Host and collection labels are anonymised.
   "hostname": "john-mac",
   "username": "",
   "collected": "2026-10-02T14:17:42.198799Z",
-  "event_time": "2026-10-02T14:17:41.294399Z",
-  "event_time_desc": "collection start time",
+  "event_time": "2026-10-02T14:17:42.198799Z",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "acquisition_is_atomic": false,
-    "chrome_profile": {
-      "browser": "",
-      "directory": ""
-    },
     "companion_counts_complete": false,
-    "download_records": 808,
-    "errors": 4,
-    "evidence_partial": true,
-    "orphan_records": 0,
-    "profiles": 5,
+    "downloads_emitted": 808,
+    "orphans_emitted": 0,
+    "partial": true,
+    "profiles_count": 5,
     "record_kind": "collection_status",
-    "recovery_records": 0,
-    "slice_rows": 0,
-    "unassociated_records": 0,
-    "url_chain_rows": 1028
+    "records_emitted": 812,
+    "recoveries_emitted": 0,
+    "slice_rows_count": 0,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History": "schema: missing or unsupported table downloads_slices; companion_count: missing or unsupported table downloads_url_chains",
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 4/History": "acquisition: open History: permission denied; schema: missing or unsupported table downloads_slices"
+    },
+    "source_issue_count": 0,
+    "source_read_errors": 4,
+    "termination": "completed",
+    "unassociated_emitted": 0,
+    "url_chain_rows_count": 1028
   }
 }
 ```

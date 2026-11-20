@@ -78,18 +78,27 @@ type profileLocation struct {
 	browserName string
 }
 
-// findProfilesContext returns all Chrome-family profile directories for a given home.
+// profileFailure is one directory or Preferences file that profile discovery
+// could not read.
+type profileFailure struct {
+	path string
+	err  error
+}
+
+// findProfiles returns all Chrome-family profile directories for a given home.
 // Profiles are identified by the presence of a Preferences file, which every Chrome
 // profile contains regardless of browsing history. This avoids missing profiles
-// whose History file was deleted. Only context errors are returned; unreadable
-// variant directories are logged and skipped.
-func findProfilesContext(ctx context.Context, home string) ([]profileLocation, error) {
+// whose History file was deleted. Only context errors are returned. A variant
+// directory or a Preferences file that cannot be read becomes a profileFailure;
+// an absent one does not.
+func findProfiles(ctx context.Context, home string) ([]profileLocation, []profileFailure, error) {
 	appSupportBase := filepath.Join(home, "Library", "Application Support")
 	var profiles []profileLocation
+	var failures []profileFailure
 
 	for _, variant := range chromeVariants {
 		if err := ctx.Err(); err != nil {
-			return profiles, err
+			return profiles, failures, err
 		}
 		chromeDir := filepath.Join(appSupportBase, variant.dir)
 		// Verify the resolved path stays within appSupportBase. filepath.Join
@@ -101,18 +110,19 @@ func findProfilesContext(ctx context.Context, home string) ([]profileLocation, e
 		entries, err := readDirNoFollow(chromeDir)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return profiles, ctxErr
+				return profiles, failures, ctxErr
 			}
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			log.Debug().Str("path", chromeDir).Err(err).Msg("chrome: failed to read Chrome directory")
+			failures = append(failures, profileFailure{path: chromeDir, err: err})
 			continue
 		}
 
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
-				return profiles, err
+				return profiles, failures, err
 			}
 			if entry.Type()&os.ModeSymlink != 0 {
 				// Do not follow profile symlinks.
@@ -125,18 +135,23 @@ func findProfilesContext(ctx context.Context, home string) ([]profileLocation, e
 			profilePath := filepath.Join(chromeDir, name)
 			prefsPath := filepath.Join(profilePath, "Preferences")
 
-			if _, err := os.Stat(prefsPath); err == nil {
+			_, err := os.Stat(prefsPath)
+			switch {
+			case err == nil:
 				profiles = append(profiles, profileLocation{
 					path:        profilePath,
 					browserName: variant.name,
 				})
 				log.Debug().Str("path", prefsPath).Msg("chrome: found profile")
-			} else if ctxErr := ctx.Err(); ctxErr != nil {
-				return profiles, ctxErr
+			case ctx.Err() != nil:
+				return profiles, failures, ctx.Err()
+			case !errors.Is(err, os.ErrNotExist):
+				log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to stat Preferences")
+				failures = append(failures, profileFailure{path: prefsPath, err: err})
 			}
 		}
 	}
-	return profiles, nil
+	return profiles, failures, nil
 }
 
 func readDirNoFollow(path string) ([]os.DirEntry, error) {
@@ -153,13 +168,22 @@ func readDirNoFollow(path string) ([]os.DirEntry, error) {
 	return f.ReadDir(-1)
 }
 
-// forEachProfile calls fn for each Chrome-family profile found in the iterator's
-// user homes. It stops at and returns the first context or fn error.
-func forEachProfile(ctx context.Context, iter browser.UserIterator, fn func(info profileInfo) error) error {
+// forEachProfileReport calls fn for each Chrome-family profile found in the
+// iterator's user homes. It stops at and returns the first context, report or
+// fn error. report gets each discovery failure with the user of the home.
+// When report is nil, the failures are dropped.
+func forEachProfileReport(ctx context.Context, iter browser.UserIterator, report func(info profileInfo, failure profileFailure) error, fn func(info profileInfo) error) error {
 	return iter.ForEach(ctx, func(home, username, hostname string) error {
-		locations, err := findProfilesContext(ctx, home)
+		locations, failures, err := findProfiles(ctx, home)
 		if err != nil {
 			return err
+		}
+		if report != nil {
+			for _, failure := range failures {
+				if err := report(profileInfo{username: username, hostname: hostname}, failure); err != nil {
+					return err
+				}
+			}
 		}
 		for _, loc := range locations {
 			if err := ctx.Err(); err != nil {
