@@ -5,6 +5,8 @@ package progress
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -38,8 +40,8 @@ func IsTerminal(f *os.File) bool {
 	return err == nil
 }
 
-// Size returns the rows and columns of the terminal f, or 24 x 80 when the
-// size is not known.
+// Size returns the width and height of the terminal f, in cells, or 80 x 24
+// when the size is not known.
 func Size(f *os.File) (width, height int) {
 	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
 	if err != nil || ws.Col == 0 || ws.Row == 0 {
@@ -77,13 +79,19 @@ func imageFromEnv(getenv func(string) string) ImageProtocol {
 	return ImageNone
 }
 
+// flushInput is FREAD from <sys/fcntl.h>: TIOCFLUSH with it drops the
+// pending input.
+const flushInput = 0x1
+
 // kittyQuery is a Kitty graphics query for a 1 x 1 image, followed by a
 // primary device attributes request. Every terminal answers the second one,
 // so the reader knows when to stop.
 const kittyQuery = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c"
 
 // QueryKitty asks the terminal on /dev/tty whether it supports Kitty
-// graphics. It waits at most timeout for the answer.
+// graphics. It waits about timeout for the answer. It asks only when this
+// process is in the terminal's foreground process group: a background job
+// that changes the terminal mode would be stopped.
 func QueryKitty(timeout time.Duration) bool {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
@@ -91,6 +99,9 @@ func QueryKitty(timeout time.Duration) bool {
 	}
 	defer tty.Close()
 	fd := int(tty.Fd())
+	if pgrp, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err != nil || pgrp != unix.Getpgrp() {
+		return false
+	}
 	saved, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)
 	if err != nil {
 		return false
@@ -102,7 +113,11 @@ func QueryKitty(timeout time.Duration) bool {
 	if err := unix.IoctlSetTermios(fd, unix.TIOCSETA, &raw); err != nil {
 		return false
 	}
-	defer func() { _ = unix.IoctlSetTermios(fd, unix.TIOCSETA, saved) }()
+	defer func() {
+		// Drop an answer that came too late, so it does not reach the shell.
+		_ = unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, flushInput)
+		_ = unix.IoctlSetTermios(fd, unix.TIOCSETA, saved)
+	}()
 	if _, err := tty.WriteString(kittyQuery); err != nil {
 		return false
 	}
@@ -110,8 +125,11 @@ func QueryKitty(timeout time.Duration) bool {
 	buf := make([]byte, 256)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		n, _ := tty.Read(buf)
+		n, err := tty.Read(buf)
 		answer = append(answer, buf[:n]...)
+		if err != nil && !errors.Is(err, io.EOF) {
+			break
+		}
 		if bytes.Contains(answer, []byte("\x1b[?")) && bytes.HasSuffix(bytes.TrimRight(answer, "\x00"), []byte("c")) {
 			break
 		}

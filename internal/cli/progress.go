@@ -24,6 +24,18 @@ import (
 // graphics query.
 const kittyQueryTimeout = 150 * time.Millisecond
 
+// Test hooks: the terminal check, the terminal description, and the
+// writers for the display and the console after it.
+var (
+	stderrIsTerminal = func() bool { return progress.IsTerminal(os.Stderr) }
+	detectTerminal   = func() progress.Terminal {
+		return progress.Detect(os.Stderr, os.Getenv, func() bool { return progress.QueryKitty(kittyQueryTimeout) })
+	}
+	terminalSize           = func() (int, int) { return progress.Size(os.Stderr) }
+	progressOut  io.Writer = os.Stderr
+	consoleOut   io.Writer = os.Stderr
+)
+
 // progressRun is the --progress display of one collect run. A nil
 // progressRun means no display: its methods then do nothing.
 type progressRun struct {
@@ -35,12 +47,14 @@ type progressRun struct {
 // startProgress starts the display when --progress is set and stderr is a
 // terminal. Otherwise it returns nil, and collect prints as without
 // --progress. While the display runs, log lines do not print on stderr: with
-// -v they go to the display's debug lines, and the debug log has them all.
+// -v the last ones show in the display, and the debug log keeps them. Call
+// it before debug.Start: it replaces the global logger, and no other
+// goroutine may log at that time.
 func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snapshot, collectionID string, w output.Writer, debug *debugLog) *progressRun {
-	if !opts.Progress || !progress.IsTerminal(os.Stderr) {
+	if !opts.Progress || !stderrIsTerminal() {
 		return nil
 	}
-	term := progress.Detect(os.Stderr, os.Getenv, func() bool { return progress.QueryKitty(kittyQueryTimeout) })
+	term := detectTerminal()
 	header := progress.Header{
 		Version:      types.Version,
 		Host:         snapshot.Hostname(),
@@ -48,7 +62,8 @@ func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snap
 		Modules:      describeModules(plan.ModuleNames(), opts.Modules),
 		Output:       describeOutput(opts, w),
 	}
-	d := progress.New(os.Stderr, term, header, plan.SourceNames(), plan.ModuleNames(), opts.Verbose)
+	d := progress.New(progressOut, term, header, plan.SourceNames(), plan.ModuleNames(), opts.Verbose)
+	d.WatchSize(terminalSize)
 	plan.SetObserver(d)
 	var console io.Writer = io.Discard
 	if opts.Verbose {
@@ -86,18 +101,18 @@ func (p *progressRun) finish(w output.Writer) {
 		}
 	}
 	p.display.Finish(summary)
-	installLogger(os.Stderr, p.opts.Verbose, nil)
+	installLogger(consoleOut, p.opts.Verbose, nil)
 	log.Logger = log.Logger.With().Str("collection_id", p.collectionID).Logger()
 }
 
 // describeModules gives "<count> (<names as typed>)" for the header.
 func describeModules(planned []string, requested []string) string {
 	const maxLen = 40
-	typed := strings.Join(requested, ",")
+	typed := []rune(strings.Join(requested, ","))
 	if len(typed) > maxLen {
-		typed = typed[:maxLen-1] + "…"
+		typed = append(typed[:maxLen-1], '…')
 	}
-	return fmt.Sprintf("%d (%s)", len(planned), typed)
+	return fmt.Sprintf("%d (%s)", len(planned), string(typed))
 }
 
 // describeOutput names where the records go, for the header.

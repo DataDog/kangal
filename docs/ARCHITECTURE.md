@@ -37,6 +37,12 @@ After planning, execution sets up the collection snapshot, writer, selected
 providers, and one `collection.Run`. Source preparation can run at the same time as module execution and does not use module permits.
 Other modules can run while a cohort waits for source preparation.
 
+Before execution, `collect --progress` can set an observer on the plan. The
+plan stays the same; the scheduler only reports to the observer when a module
+or a shared source starts, finishes or fails. The filesystem walk and the
+Unified Log reader also keep a live count for it. The observer does not wait
+for the terminal, so a slow terminal cannot slow the collection.
+
 The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps
 its own name, status, callback, and ordinary permit. Source workers do not use module permits. A module keeps its permit through `Stream`, source
 release, and result publication. Pending modules hold no permit or goroutine.
@@ -246,7 +252,8 @@ CRC-64/NVME checksum that S3 returns matches the file, unless `--keep-local`
 is set. If the upload fails, the file stays and Kangal exits with an error.
 The upload runs after the final manifest and after the debug log closes, so
 the output does not record its result. With `-v`, stderr shows the result
-line. Stderr always shows an upload error.
+line, and with `--progress` the summary shows it. Stderr always shows an
+upload error.
 Kangal removes `KANGAL_S3_PUT_URL` from its environment at startup, so the
 commands it runs do not inherit the URL.
 

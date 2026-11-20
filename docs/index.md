@@ -279,19 +279,26 @@ exits with status 1, and writes no output.
 
 `--progress` shows the Kangal logo and the live state of the run on stderr.
 It works only when stderr is a terminal; otherwise Kangal ignores it. The
-display does not change the records or stdout.
+display does not change the records, stdout or the exit code.
 
-- The logo is the image itself in Ghostty, kitty, WezTerm and iTerm2. In
-  other terminals, Kangal draws it with coloured block characters.
-- Each shared source and each module has one line. `○` is pending, a turning
-  circle is running, `✓` is done, `!` is partial and `✗` is failed. A module
-  line gives its record count.
-- The bar gives the finished modules, the time and the record count.
-- With `-v`, the last six debug lines show in grey above the bar. The debug
-  log has every line.
-- At the end, Kangal shows the final list, the output path, the upload result
-  and where the debug log is. A command error prints below it.
-- `NO_COLOR` turns colour off.
+- Ghostty, kitty, WezTerm and iTerm2 show the logo image. Other terminals
+  show it with coloured block characters. Under `sudo`, use `sudo -E` so
+  that Kangal can find iTerm2; it asks the other terminals directly.
+- Each shared source has one line with its entry or line count. Each module
+  has one line with the number of records written. `○` is pending, a
+  turning circle is running, `✓` is done, `!` is partial and `✗` is failed.
+  A module is partial when its `collection_status` record has
+  `partial: true`.
+- In a short terminal, the list keeps the running, partial and failed
+  lines and counts the others.
+- The bar gives the finished modules, the elapsed time and the record count.
+- While the display runs, log lines do not print on stderr. The debug log
+  keeps them. With `-v`, the last six log lines show in grey above the bar.
+- At the end, Kangal shows the full list and a summary: the done, partial
+  and failed counts, each partial or failed module, the output and upload
+  result lines, and where the debug log is. A command error prints below the
+  summary.
+- `NO_COLOR` turns colour off and shows the run details without the logo.
 
 ### Debug log
 

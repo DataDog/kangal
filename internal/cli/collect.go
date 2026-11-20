@@ -169,13 +169,14 @@ var collectCmd = &cobra.Command{
 		// the later lines until Close, to the output.
 		debug := activeDebugLog
 		activeDebugLog = nil // one collect run uses it
+		// The display replaces the global logger, so it starts before the
+		// debug log goroutine can log. It finishes after the output closes,
+		// so its summary can give the output path and the upload result.
+		display := startProgress(opts, executionPlan, snapshot, collectionID, w, debug)
+		defer display.finish(w)
 		if debug != nil {
 			debug.Start(context.WithoutCancel(ctx), w, collectionID)
 		}
-		// The display finishes after the output closes, so its summary can
-		// give the output path and the upload result.
-		display := startProgress(opts, executionPlan, snapshot, collectionID, w, debug)
-		defer display.finish(w)
 		defer func() {
 			err = closeOutputWriter(err, w, debug)
 		}()

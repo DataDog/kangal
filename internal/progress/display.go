@@ -94,7 +94,8 @@ type Display struct {
 	start   time.Time
 	now     func() time.Time
 	frame   int
-	drawn   int // lines of the last frame, to move the cursor back up
+	drawn   int               // lines of the last frame, to move the cursor back up
+	size    func() (int, int) // when not nil, gives the terminal width and height on each redraw
 	stop    chan struct{}
 	stopped chan struct{}
 	running bool
@@ -134,17 +135,26 @@ func sourceUnit(name string) string {
 	return "entries"
 }
 
+// WatchSize makes the display read the terminal size from size on each
+// redraw, so a resized window keeps a correct frame. Call it before Start.
+func (d *Display) WatchSize(size func() (width, height int)) { d.size = size }
+
 // Start draws the header and starts the redraw loop.
+//
+// The display never writes to the terminal while it holds its lock. The
+// record path and the scheduler take the lock, and a terminal that stops
+// reading (Ctrl-S, a stalled ssh session) must stall only the display, not
+// the collection. The cursor stays visible, so an interrupted run leaves the
+// terminal usable.
 func (d *Display) Start() {
 	d.mu.Lock()
 	d.start = d.now()
 	d.running = true
 	d.stop = make(chan struct{})
 	d.stopped = make(chan struct{})
-	d.write("\x1b[?25l") // hide the cursor while the frame redraws
-	d.write(d.renderHeader())
-	d.drawLocked()
+	text := d.renderHeader() + d.renderFrameLocked()
 	d.mu.Unlock()
+	d.write(text)
 	go func() {
 		defer close(d.stopped)
 		ticker := time.NewTicker(tickInterval)
@@ -156,8 +166,9 @@ func (d *Display) Start() {
 			case <-ticker.C:
 				d.mu.Lock()
 				d.frame++
-				d.drawLocked()
+				text := d.renderFrameLocked()
 				d.mu.Unlock()
+				d.write(text)
 			}
 		}
 	}()
@@ -177,15 +188,20 @@ func (d *Display) Finish(summary Summary) {
 	<-d.stopped
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.clearLocked()
-	lines := d.listLines(len(d.sources) + len(d.modules)) // the full list, not collapsed
-	lines = append(lines, "", d.barLine())
-	lines = append(lines, d.summaryLines(summary)...)
-	for _, line := range lines {
-		d.write(d.fit(line) + "\n")
+	var b strings.Builder
+	b.WriteString(d.clearLocked())
+	// The full list, not collapsed. The list lines fit the width; the
+	// summary lines do not: they can hold a path and a SHA-1 that must stay
+	// whole, so the terminal wraps them.
+	for _, line := range d.listLines(len(d.sources) + len(d.modules) + 1) {
+		b.WriteString(d.fit(line) + "\n")
 	}
-	d.write("\x1b[?25h")
+	b.WriteString("\n" + d.fit(d.barLine()) + "\n")
+	for _, line := range d.summaryLines(summary) {
+		b.WriteString(line + "\n")
+	}
+	d.mu.Unlock()
+	d.write(b.String())
 }
 
 // ModuleStarted marks a module as running.
@@ -253,7 +269,7 @@ func (d *Display) Write(p []byte) (int, error) {
 		if i < 0 {
 			break
 		}
-		d.log = append(d.log, string(d.logPart[:i]))
+		d.log = append(d.log, printable(string(d.logPart[:i])))
 		d.logPart = d.logPart[i+1:]
 	}
 	if len(d.log) > logLines {
@@ -262,34 +278,64 @@ func (d *Display) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (d *Display) drawLocked() {
-	d.clearLocked()
-	lines := d.frameLines()
-	for _, line := range lines {
-		d.write(d.fit(line) + "\n")
-	}
-	d.drawn = len(lines)
+// printable replaces tabs with a space and drops other control characters,
+// so a log line cannot move the cursor or change the terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0:
+			return -1
+		}
+		return r
+	}, s)
 }
 
-// clearLocked moves the cursor to the start of the last frame and clears
-// the screen below it.
-func (d *Display) clearLocked() {
-	if d.drawn > 0 {
-		d.write(fmt.Sprintf("\x1b[%dA\r\x1b[J", d.drawn))
-		d.drawn = 0
+// renderFrameLocked returns the text that replaces the last frame with the
+// current one. Each frame line fits the width, so it takes one row.
+func (d *Display) renderFrameLocked() string {
+	if d.size != nil {
+		d.term.Width, d.term.Height = d.size()
 	}
+	var b strings.Builder
+	b.WriteString(d.clearLocked())
+	lines := d.frameLines()
+	for _, line := range lines {
+		b.WriteString(d.fit(line) + "\n")
+	}
+	d.drawn = len(lines)
+	return b.String()
+}
+
+// clearLocked returns the text that moves the cursor to the start of the
+// last frame and clears the screen below it.
+func (d *Display) clearLocked() string {
+	if d.drawn == 0 {
+		return ""
+	}
+	text := fmt.Sprintf("\x1b[%dA\r\x1b[J", d.drawn)
+	d.drawn = 0
+	return text
 }
 
 // frameLines returns the lines below the header. The frame must fit the
-// terminal height, or the cursor cannot move back to its start.
+// terminal height, or the cursor cannot move back to its start: the frame
+// and the cursor line take at most Height rows. In a short terminal, the
+// log lines go first.
 func (d *Display) frameLines() []string {
+	const minList = 3
+	if d.term.Height < 5 { // too short for a list: show only the bar
+		return []string{d.barLine()}
+	}
 	fixed := 2 // blank line and bar
-	if d.verbose {
+	showLog := d.verbose && d.term.Height-fixed-1-(logLines+1) >= minList
+	if showLog {
 		fixed += logLines + 1
 	}
-	room := max(d.term.Height-fixed-1, 3)
+	room := max(d.term.Height-fixed-1, 2)
 	lines := d.listLines(room)
-	if d.verbose {
+	if showLog {
 		lines = append(lines, "")
 		for i := 0; i < logLines; i++ {
 			text := ""
@@ -319,7 +365,7 @@ func (d *Display) listLines(room int) []string {
 		return lines
 	}
 	var lines []string
-	done, pending := 0, 0
+	done, pending, more := 0, 0, 0
 	for _, r := range rows {
 		switch r.state {
 		case stateDone:
@@ -327,15 +373,20 @@ func (d *Display) listLines(room int) []string {
 		case statePending:
 			pending++
 		default:
-			if len(lines) < room-2 {
+			if len(lines) < room-3 {
 				lines = append(lines, d.rowLine(r, width))
+			} else {
+				more++
 			}
 		}
+	}
+	if more > 0 {
+		lines = append(lines, fmt.Sprintf("  + %d more running, partial or failed", more))
 	}
 	lines = append(lines,
 		fmt.Sprintf("  %s %d done", d.paint(green, "✓"), done),
 		fmt.Sprintf("  %s %d pending", d.paint(grey, "○"), pending))
-	return lines
+	return lines[max(len(lines)-room, 0):]
 }
 
 func (d *Display) rowLine(r *row, width int) string {
@@ -399,8 +450,12 @@ func (d *Display) summaryLines(s Summary) []string {
 	for _, r := range d.modules {
 		counts[r.state]++
 	}
-	lines := []string{"", fmt.Sprintf("  %s %d done   %s %d partial   %s %d failed",
-		d.paint(green, "✓"), counts[stateDone], d.paint(yellow, "!"), counts[statePartial], d.paint(red, "✗"), counts[stateFailed])}
+	line := fmt.Sprintf("  %s %d done   %s %d partial   %s %d failed",
+		d.paint(green, "✓"), counts[stateDone], d.paint(yellow, "!"), counts[statePartial], d.paint(red, "✗"), counts[stateFailed])
+	if n := counts[statePending] + counts[stateRunning]; n > 0 {
+		line += fmt.Sprintf("   %d not finished", n)
+	}
+	lines := []string{"", line}
 	for _, r := range d.modules {
 		switch r.state {
 		case statePartial:
@@ -421,10 +476,10 @@ func (d *Display) summaryLines(s Summary) []string {
 func (d *Display) renderHeader() string {
 	details := []string{
 		d.paint(bold+d.tan(), "Kangal") + " " + d.header.Version,
-		"host     " + d.header.Host,
-		"run      " + d.header.CollectionID,
-		"modules  " + d.header.Modules,
-		"output   " + d.header.Output,
+		"host       " + d.header.Host,
+		"collection " + d.header.CollectionID,
+		"modules    " + d.header.Modules,
+		"output     " + d.header.Output,
 	}
 	var b strings.Builder
 	switch d.term.Image {
@@ -506,17 +561,37 @@ func (d *Display) fit(line string) string {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(line[i:])
-		if visible == width-1 {
+		w := cellWidth(r)
+		if visible+w > width-1 {
 			break
 		}
 		b.WriteRune(r)
-		visible++
+		visible += w
 		i += size
 	}
 	if strings.Contains(line, "\x1b[") && !d.term.NoColor {
 		b.WriteString(reset)
 	}
 	return b.String()
+}
+
+// cellWidth returns the terminal cells of r: 2 for East Asian wide and most
+// emoji runes, 1 for the others. It is close enough to keep a frame line on
+// one row.
+func cellWidth(r rune) int {
+	switch {
+	case r >= 0x1100 && r <= 0x115f,
+		r >= 0x2e80 && r <= 0xa4cf,
+		r >= 0xac00 && r <= 0xd7a3,
+		r >= 0xf900 && r <= 0xfaff,
+		r >= 0xfe30 && r <= 0xfe4f,
+		r >= 0xff00 && r <= 0xff60,
+		r >= 0xffe0 && r <= 0xffe6,
+		r >= 0x1f300 && r <= 0x1faff,
+		r >= 0x20000 && r <= 0x3fffd:
+		return 2
+	}
+	return 1
 }
 
 func formatCount(n int64) string {

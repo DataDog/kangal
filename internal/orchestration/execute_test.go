@@ -1028,6 +1028,12 @@ func (o *recordingObserver) SourceStarted(name string, count func() int64) {
 func (o *recordingObserver) SourceDone(name string)   { o.add("source done " + name) }
 func (o *recordingObserver) SourceFailed(name string) { o.add("source failed " + name) }
 
+func (o *recordingObserver) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.events)
+}
+
 func (o *recordingObserver) has(event string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -1072,7 +1078,7 @@ func TestExecuteReportsEventsToObserver(t *testing.T) {
 		"module failed consumer",
 	} {
 		if !observer.has(want) {
-			t.Errorf("observer events have no %q: %v", want, observer.events)
+			t.Errorf("observer events have no %q: %v", want, observer.snapshot())
 		}
 	}
 }

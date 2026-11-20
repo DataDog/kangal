@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -169,7 +170,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 
 	text := visible(out.String())
 	for _, want := range []string{
-		"Kangal abc123", "host     host1",
+		"Kangal abc123", "host       host1", "collection run-1",
 		"✓ 1 done   ! 1 partial   ✗ 1 failed",
 		"launch_items: partial (see its collection_status record)",
 		"tcc_sudo: failed (see the final manifest)",
@@ -183,8 +184,9 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 	if strings.Contains(text, "second") {
 		t.Error("a second Finish wrote output")
 	}
-	if !strings.HasSuffix(out.String(), "\x1b[?25h") {
-		t.Error("Finish does not show the cursor again")
+	// The cursor stays visible, so an interrupted run leaves it usable.
+	if strings.Contains(out.String(), "\x1b[?25l") {
+		t.Error("the display hides the cursor")
 	}
 }
 
@@ -221,5 +223,123 @@ func TestFormatCountAndElapsed(t *testing.T) {
 	}
 	if got := formatElapsed(3723 * time.Second); got != "1:02:03" {
 		t.Errorf("formatElapsed = %q", got)
+	}
+}
+
+// blockingWriter accepts writes until block is closed, then blocks every
+// write until release is closed, as a terminal that stops reading does.
+type blockingWriter struct {
+	mu      sync.Mutex
+	blocked bool
+	hit     chan struct{} // closed when the first write blocks
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	blocked := w.blocked
+	w.mu.Unlock()
+	if blocked {
+		w.once.Do(func() { close(w.hit) })
+		<-w.release
+	}
+	return len(p), nil
+}
+
+// A terminal that stops reading must not stop the collection: the record
+// path and the observer calls must not wait for the terminal.
+func TestBlockedTerminalDoesNotBlockRecords(t *testing.T) {
+	w := &blockingWriter{hit: make(chan struct{}), release: make(chan struct{})}
+	d := New(w, plainTerminal(80, 24), Header{}, nil, []string{"m"}, false)
+	d.Start()
+	w.mu.Lock()
+	w.blocked = true
+	w.mu.Unlock()
+	select {
+	case <-w.hit: // the redraw loop is now blocked in a write
+	case <-time.After(5 * time.Second):
+		t.Fatal("the redraw loop did not write")
+	}
+	done := make(chan struct{})
+	go func() {
+		d.RecordWritten("m")
+		d.ModuleDone("m")
+		_, _ = d.Write([]byte("DBG line\n"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RecordWritten waited for the blocked terminal")
+	}
+	close(w.release)
+	d.Finish(Summary{})
+}
+
+// Every frame, with and without -v, fits the terminal height with the cursor
+// line, or the redraw cannot move back to its start.
+func TestFrameFitsTerminalHeight(t *testing.T) {
+	modules := make([]string, 30)
+	for i := range modules {
+		modules[i] = "module_" + string(rune('a'+i))
+	}
+	for _, verbose := range []bool{false, true} {
+		for _, height := range []int{4, 6, 8, 12, 16, 24, 60} {
+			d := New(&bytes.Buffer{}, plainTerminal(80, height), Header{}, []string{"filesystem"}, modules, verbose)
+			for i, m := range modules {
+				switch i % 3 {
+				case 0:
+					d.ModuleStarted(m)
+				case 1:
+					d.ModuleFailed(m)
+				}
+			}
+			if got := len(d.frameLines()); got > height-1 {
+				t.Errorf("verbose=%v height=%d: frame has %d lines", verbose, height, got)
+			}
+		}
+	}
+}
+
+// A wide character takes two cells, so fit keeps the line on one row.
+func TestFitCountsWideCharacters(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10, NoColor: true}, false)
+	cells := 0
+	for _, r := range d.fit(strings.Repeat("漢", 30)) {
+		cells += cellWidth(r)
+	}
+	if cells > 19 {
+		t.Errorf("fit kept %d cells, want at most 19", cells)
+	}
+}
+
+// Summary lines keep their full text: they can hold a path and a SHA-1.
+func TestSummaryLinesAreNotCut(t *testing.T) {
+	d, out := newTestDisplay(t, plainTerminal(40, 24), false)
+	d.Start()
+	long := "upload not verified; local file kept: /a/very/long/path/to/the/output.tar (sha1 " + strings.Repeat("a", 40) + ")"
+	d.Finish(Summary{Results: []string{long}})
+	if !strings.Contains(out.String(), long) {
+		t.Errorf("the summary cut the result line:\n%s", out.String())
+	}
+}
+
+func TestSummaryCountsModulesThatDidNotFinish(t *testing.T) {
+	d, out := newTestDisplay(t, plainTerminal(100, 24), false)
+	d.Start()
+	d.ModuleStarted("cron_jobs")
+	d.Finish(Summary{})
+	if !strings.Contains(visible(out.String()), "3 not finished") {
+		t.Errorf("summary has no not-finished count:\n%s", visible(out.String()))
+	}
+}
+
+// Log text cannot move the cursor or change the terminal.
+func TestLogLinesDropControlCharacters(t *testing.T) {
+	d, _ := newTestDisplay(t, plainTerminal(100, 40), true)
+	_, _ = d.Write([]byte("DBG a\tb\rc\x1b]0;title\x07d\x1b[31me\n"))
+	if got := d.log[len(d.log)-1]; got != "DBG a bc]0;titlede" {
+		t.Errorf("log line = %q", got)
 	}
 }
