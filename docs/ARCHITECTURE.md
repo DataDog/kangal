@@ -40,8 +40,11 @@ Other modules can run while a cohort waits for source preparation.
 Before execution, `collect --progress` can set an observer on the plan. The
 plan stays the same; the scheduler only reports to the observer when a module
 or a shared source starts, finishes or fails. The filesystem walk and the
-Unified Log reader also keep a live count for it. The observer does not wait
-for the terminal, so a slow terminal cannot slow the collection.
+Unified Log provider also keep a live count for it. The record writer counts
+each written record, and marks a module as partial from its
+`collection_status` record. The display writes to the terminal outside its
+lock, so while modules run, a slow terminal cannot slow the records or the
+scheduler.
 
 The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps
 its own name, status, callback, and ordinary permit. Source workers do not use module permits. A module keeps its permit through `Stream`, source

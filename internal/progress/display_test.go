@@ -6,6 +6,7 @@ package progress
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -226,7 +227,7 @@ func TestFormatCountAndElapsed(t *testing.T) {
 	}
 }
 
-// blockingWriter accepts writes until block is closed, then blocks every
+// blockingWriter accepts writes until blocked is set, then blocks every
 // write until release is closed, as a terminal that stops reading does.
 type blockingWriter struct {
 	mu      sync.Mutex
@@ -251,8 +252,13 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 // path and the observer calls must not wait for the terminal.
 func TestBlockedTerminalDoesNotBlockRecords(t *testing.T) {
 	w := &blockingWriter{hit: make(chan struct{}), release: make(chan struct{})}
-	d := New(w, plainTerminal(80, 24), Header{}, nil, []string{"m"}, false)
+	d := New(w, plainTerminal(80, 24), Header{}, []string{"filesystem"}, []string{"m"}, false)
 	d.Start()
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(w.release) })
+		d.Finish(Summary{})
+	})
 	w.mu.Lock()
 	w.blocked = true
 	w.mu.Unlock()
@@ -263,18 +269,18 @@ func TestBlockedTerminalDoesNotBlockRecords(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
+		d.SourceStarted("filesystem", nil)
+		d.ModuleStarted("m")
 		d.RecordWritten("m")
-		d.ModuleDone("m")
+		d.ModuleFailed("m")
 		_, _ = d.Write([]byte("DBG line\n"))
 		close(done)
 	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("RecordWritten waited for the blocked terminal")
+		t.Fatal("the record path waited for the blocked terminal")
 	}
-	close(w.release)
-	d.Finish(Summary{})
 }
 
 // Every frame, with and without -v, fits the terminal height with the cursor
@@ -285,7 +291,7 @@ func TestFrameFitsTerminalHeight(t *testing.T) {
 		modules[i] = "module_" + string(rune('a'+i))
 	}
 	for _, verbose := range []bool{false, true} {
-		for _, height := range []int{4, 6, 8, 12, 16, 24, 60} {
+		for _, height := range []int{1, 4, 5, 6, 8, 11, 12, 13, 16, 24, 60} {
 			d := New(&bytes.Buffer{}, plainTerminal(80, height), Header{}, []string{"filesystem"}, modules, verbose)
 			for i, m := range modules {
 				switch i % 3 {
@@ -295,8 +301,8 @@ func TestFrameFitsTerminalHeight(t *testing.T) {
 					d.ModuleFailed(m)
 				}
 			}
-			if got := len(d.frameLines()); got > height-1 {
-				t.Errorf("verbose=%v height=%d: frame has %d lines", verbose, height, got)
+			if got, want := len(d.frameLines()), max(height-1, 1); got > want {
+				t.Errorf("verbose=%v height=%d: frame has %d lines, want at most %d", verbose, height, got, want)
 			}
 		}
 	}
@@ -305,12 +311,8 @@ func TestFrameFitsTerminalHeight(t *testing.T) {
 // A wide character takes two cells, so fit keeps the line on one row.
 func TestFitCountsWideCharacters(t *testing.T) {
 	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10, NoColor: true}, false)
-	cells := 0
-	for _, r := range d.fit(strings.Repeat("漢", 30)) {
-		cells += cellWidth(r)
-	}
-	if cells > 19 {
-		t.Errorf("fit kept %d cells, want at most 19", cells)
+	if got, want := d.fit(strings.Repeat("漢", 30)), strings.Repeat("漢", 9); got != want {
+		t.Errorf("fit = %q, want %q (9 wide runes fill 18 of 19 cells)", got, want)
 	}
 }
 
@@ -329,17 +331,66 @@ func TestSummaryCountsModulesThatDidNotFinish(t *testing.T) {
 	d, out := newTestDisplay(t, plainTerminal(100, 24), false)
 	d.Start()
 	d.ModuleStarted("cron_jobs")
+	d.ModuleDone("launch_items")
 	d.Finish(Summary{})
-	if !strings.Contains(visible(out.String()), "3 not finished") {
-		t.Errorf("summary has no not-finished count:\n%s", visible(out.String()))
+	if !strings.Contains(visible(out.String()), "2 not finished") {
+		t.Errorf("summary has no not-finished count of 2:\n%s", visible(out.String()))
 	}
+
+	all, allOut := newTestDisplay(t, plainTerminal(100, 24), false)
+	all.Start()
+	for _, m := range []string{"cron_jobs", "launch_items", "tcc_sudo"} {
+		all.ModuleDone(m)
+	}
+	all.Finish(Summary{})
+	if strings.Contains(visible(allOut.String()), "not finished") {
+		t.Error("summary has a not-finished count when every module finished")
+	}
+}
+
+// At 5 rows the list has room for only two lines; they still count the
+// running, partial and failed modules.
+func TestShortFrameCountsEveryState(t *testing.T) {
+	d := New(&bytes.Buffer{}, plainTerminal(80, 5), Header{}, nil, []string{"a", "b", "c"}, false)
+	d.ModuleStarted("a")
+	d.ModuleFailed("b")
+	frame := visible(strings.Join(d.frameLines(), "\n"))
+	if !strings.Contains(frame, "+ 2 running, partial or failed") || !strings.Contains(frame, "○ 1 pending") {
+		t.Errorf("short frame = %q", frame)
+	}
+}
+
+// After a resize, the next frame fits the new height and clears the lines of
+// the last frame.
+func TestFrameFollowsResize(t *testing.T) {
+	modules := make([]string, 30)
+	for i := range modules {
+		modules[i] = "module_" + string(rune('a'+i))
+	}
+	d := New(&bytes.Buffer{}, plainTerminal(80, 40), Header{}, nil, modules, false)
+	height := 40
+	d.WatchSize(func() (int, int) { return 80, height })
+	first := d.renderFrameLocked()
+	firstLines := d.drawn
+	height = 8
+	second := d.renderFrameLocked()
+	if !strings.HasPrefix(second, fmt.Sprintf("\x1b[%dA", firstLines)) {
+		t.Errorf("second frame does not move up %d lines: %q", firstLines, second[:12])
+	}
+	if d.drawn > 8-1 {
+		t.Errorf("frame after resize has %d lines for 8 rows", d.drawn)
+	}
+	_ = first
 }
 
 // Log text cannot move the cursor or change the terminal.
 func TestLogLinesDropControlCharacters(t *testing.T) {
 	d, _ := newTestDisplay(t, plainTerminal(100, 40), true)
 	_, _ = d.Write([]byte("DBG a\tb\rc\x1b]0;title\x07d\x1b[31me\n"))
-	if got := d.log[len(d.log)-1]; got != "DBG a bc]0;titlede" {
-		t.Errorf("log line = %q", got)
+	if len(d.log) != 1 {
+		t.Fatalf("log has %d lines, want 1", len(d.log))
+	}
+	if got, want := d.log[0], "DBG a bc]0;titlede"; got != want {
+		t.Errorf("log line = %q, want %q", got, want)
 	}
 }

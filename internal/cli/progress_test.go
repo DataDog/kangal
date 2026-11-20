@@ -33,32 +33,27 @@ func TestStartProgressNeedsATerminal(t *testing.T) {
 	p.finish(nil)
 }
 
-// While the display runs, log lines do not print on the console; after
-// finish, the console gets them again, so a command error prints below the
-// summary. A collection_status record with partial: true marks its module.
-func TestStartProgressSwapsAndRestoresLogger(t *testing.T) {
+// useProgressHooks makes startProgress see a terminal and write the display
+// and the console to buffers, as the root command does with stderr.
+func useProgressHooks(t *testing.T) (display, console *bytes.Buffer) {
+	t.Helper()
 	isolateLogging(t)
-	var display, console bytes.Buffer
-	originals := []func(){}
-	setHook := func(restore func()) { originals = append(originals, restore) }
-	oldTerm, oldDetect, oldSize, oldOut, oldConsole := stderrIsTerminal, detectTerminal, terminalSize, progressOut, consoleOut
-	setHook(func() {
-		stderrIsTerminal, detectTerminal, terminalSize, progressOut, consoleOut = oldTerm, oldDetect, oldSize, oldOut, oldConsole
-	})
+	isTerminal, detect, size, out, cons := stderrIsTerminal, detectTerminal, terminalSize, progressOut, consoleOut
 	t.Cleanup(func() {
-		for _, restore := range originals {
-			restore()
-		}
+		stderrIsTerminal, detectTerminal, terminalSize, progressOut, consoleOut = isTerminal, detect, size, out, cons
 	})
+	display, console = &bytes.Buffer{}, &bytes.Buffer{}
 	stderrIsTerminal = func() bool { return true }
 	detectTerminal = func() progress.Terminal { return progress.Terminal{Width: 100, Height: 40, NoColor: true} }
 	terminalSize = func() (int, int) { return 100, 40 }
-	progressOut, consoleOut = &display, &console
+	progressOut, consoleOut = display, console
+	installLogger(console, false, nil) // the console logger before the display, as the root command does
+	return display, console
+}
 
-	const module = "test_progress_swap"
-	registry.Register(collectTestModule{name: module})
-	m, _ := registry.Get(module)
-	plan, err := orchestration.Build([]registry.Module{m}, 1, nil)
+func startTestProgress(t *testing.T, module string) *progressRun {
+	t.Helper()
+	plan, err := orchestration.Build([]registry.Module{collectTestModule{name: module}}, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,8 +61,16 @@ func TestStartProgressSwapsAndRestoresLogger(t *testing.T) {
 	if p == nil {
 		t.Fatal("startProgress returned nil with a terminal")
 	}
+	return p
+}
+
+// While the display runs, log lines do not print on the console; after
+// finish, the console gets them again, so a command error prints below the
+// summary.
+func TestStartProgressSwapsAndRestoresLogger(t *testing.T) {
+	display, console := useProgressHooks(t)
+	p := startTestProgress(t, "test_progress_swap")
 	log.Error().Msg("live error")
-	p.onRecord(types.Record{Module: module, Data: map[string]any{"record_kind": "collection_status", "partial": true}})
 	p.finish(nil)
 	log.Error().Msg("after the display")
 
@@ -77,7 +80,19 @@ func TestStartProgressSwapsAndRestoresLogger(t *testing.T) {
 	if !strings.Contains(console.String(), "after the display") {
 		t.Errorf("console did not get log lines after finish: %q", console.String())
 	}
-	for _, want := range []string{"host       host1", "! test_progress_swap", "! 1 partial"} {
+	if !strings.Contains(display.String(), "host       host1") {
+		t.Errorf("display has no header:\n%s", display.String())
+	}
+}
+
+// A collection_status record with partial: true marks its module as partial.
+func TestProgressMarksPartialModule(t *testing.T) {
+	display, _ := useProgressHooks(t)
+	const module = "test_progress_partial"
+	p := startTestProgress(t, module)
+	p.onRecord(types.Record{Module: module, Data: map[string]any{"record_kind": "collection_status", "partial": true}})
+	p.finish(nil)
+	for _, want := range []string{"! test_progress_partial", "! 1 partial"} {
 		if !strings.Contains(display.String(), want) {
 			t.Errorf("display has no %q:\n%s", want, display.String())
 		}
@@ -107,8 +122,9 @@ func TestDescribeOutputAndDebugLog(t *testing.T) {
 
 func TestDescribeModulesCutsLongNames(t *testing.T) {
 	got := describeModules(make([]string, 90), []string{strings.Repeat("é", 60)})
-	if !strings.HasPrefix(got, "90 (") || !strings.HasSuffix(got, "…)") || !utf8.ValidString(got) {
-		t.Errorf("describeModules = %q", got)
+	want := "90 (" + strings.Repeat("é", 39) + "…)"
+	if got != want || !utf8.ValidString(got) {
+		t.Errorf("describeModules(90 modules, 60 é) = %q, want %q", got, want)
 	}
 }
 

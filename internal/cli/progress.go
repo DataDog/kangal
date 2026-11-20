@@ -24,8 +24,8 @@ import (
 // graphics query.
 const kittyQueryTimeout = 150 * time.Millisecond
 
-// Test hooks: the terminal check, the terminal description, and the
-// writers for the display and the console after it.
+// Test hooks: the terminal check, the terminal description, the terminal
+// size, and the writers for the display and the console after it.
 var (
 	stderrIsTerminal = func() bool { return progress.IsTerminal(os.Stderr) }
 	detectTerminal   = func() progress.Terminal {

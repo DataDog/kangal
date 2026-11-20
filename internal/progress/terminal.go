@@ -57,6 +57,9 @@ func Detect(f *os.File, getenv func(string) string, query func() bool) Terminal 
 	width, height := Size(f)
 	t := Terminal{Width: width, Height: height}
 	t.NoColor = getenv("NO_COLOR") != ""
+	if t.NoColor {
+		return t // no colour: no logo image and no coloured blocks
+	}
 	t.Image = imageFromEnv(getenv)
 	if t.Image == ImageNone && query != nil && query() {
 		t.Image = ImageKitty

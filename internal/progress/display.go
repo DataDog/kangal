@@ -3,7 +3,7 @@
 
 // Package progress draws the collect --progress display on stderr: the
 // Kangal logo with the run details, one line for each shared source and
-// module, the last debug lines with -v, and a progress bar. It never writes
+// module, the last log lines with -v, and a progress bar. It never writes
 // records or stdout.
 package progress
 
@@ -48,7 +48,7 @@ var escapeSequence = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 // spinner frames for a running row.
 var spinner = []string{"◐", "◓", "◑", "◒"}
 
-// logLines is the number of -v debug lines that the display shows.
+// logLines is the number of -v log lines that the display shows.
 const logLines = 6
 
 // tickInterval is the redraw interval.
@@ -193,7 +193,7 @@ func (d *Display) Finish(summary Summary) {
 	// The full list, not collapsed. The list lines fit the width; the
 	// summary lines do not: they can hold a path and a SHA-1 that must stay
 	// whole, so the terminal wraps them.
-	for _, line := range d.listLines(len(d.sources) + len(d.modules) + 1) {
+	for _, line := range d.listLines(len(d.sources) + len(d.modules)) {
 		b.WriteString(d.fit(line) + "\n")
 	}
 	b.WriteString("\n" + d.fit(d.barLine()) + "\n")
@@ -380,13 +380,19 @@ func (d *Display) listLines(room int) []string {
 			}
 		}
 	}
+	if room < 3 {
+		// Too short for a row: count every state in two lines.
+		return []string{
+			fmt.Sprintf("  + %d running, partial or failed   %s %d done", len(lines)+more, d.paint(green, "✓"), done),
+			fmt.Sprintf("  %s %d pending", d.paint(grey, "○"), pending),
+		}
+	}
 	if more > 0 {
 		lines = append(lines, fmt.Sprintf("  + %d more running, partial or failed", more))
 	}
-	lines = append(lines,
+	return append(lines,
 		fmt.Sprintf("  %s %d done", d.paint(green, "✓"), done),
 		fmt.Sprintf("  %s %d pending", d.paint(grey, "○"), pending))
-	return lines[max(len(lines)-room, 0):]
 }
 
 func (d *Display) rowLine(r *row, width int) string {
@@ -575,11 +581,20 @@ func (d *Display) fit(line string) string {
 	return b.String()
 }
 
-// cellWidth returns the terminal cells of r: 2 for East Asian wide and most
-// emoji runes, 1 for the others. It is close enough to keep a frame line on
-// one row.
+// cellWidth returns the terminal cells of r: 2 for East Asian wide runes and
+// for emoji that terminals draw wide, 1 for the others. Glyphs of ambiguous
+// width, such as the bar and spinner, count as 1.
 func cellWidth(r rune) int {
 	switch {
+	case r == 0x231a, r == 0x231b, r >= 0x23e9 && r <= 0x23ec, r == 0x23f0, r == 0x23f3,
+		r == 0x25fd, r == 0x25fe, r == 0x2614, r == 0x2615, r >= 0x2648 && r <= 0x2653,
+		r == 0x267f, r == 0x2693, r == 0x26a1, r == 0x26aa, r == 0x26ab, r == 0x26bd, r == 0x26be,
+		r == 0x26c4, r == 0x26c5, r == 0x26ce, r == 0x26d4, r == 0x26ea, r == 0x26f2, r == 0x26f3,
+		r == 0x26f5, r == 0x26fa, r == 0x26fd, r == 0x2705, r == 0x270a, r == 0x270b, r == 0x2728,
+		r == 0x274c, r == 0x274e, r >= 0x2753 && r <= 0x2755, r == 0x2757, r >= 0x2795 && r <= 0x2797,
+		r == 0x27b0, r == 0x27bf, r == 0x2b1b, r == 0x2b1c, r == 0x2b50, r == 0x2b55,
+		r == 0x1f004, r == 0x1f0cf, r == 0x1f18e, r >= 0x1f191 && r <= 0x1f19a, r >= 0x1f200 && r <= 0x1f2ff:
+		return 2
 	case r >= 0x1100 && r <= 0x115f,
 		r >= 0x2e80 && r <= 0xa4cf,
 		r >= 0xac00 && r <= 0xd7a3,
