@@ -19,14 +19,12 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-func init() {
-	rootCmd.AddCommand(showCmd)
-}
-
 var showCmd = &cobra.Command{
-	Use:   "show [module]",
-	Short: "Run one module and pretty-print results to stdout",
-	Args:  cobra.ExactArgs(1),
+	Use:     "show <module> [flags]",
+	Short:   "Run one module and print its records in readable form",
+	Long:    "Run one module and print its records in readable form.\nKangal writes no output files.",
+	Example: "  kangal show launch_items",
+	Args:    cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
 		name := args[0]

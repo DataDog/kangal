@@ -27,23 +27,48 @@ import (
 const defaultModuleConcurrency = 8
 
 func init() {
-	rootCmd.AddCommand(collectCmd)
-	// Flags relevant only to 'collect'
-	collectCmd.Flags().StringP("out", "o", "", "output file path for JSONL records (timestamped multi-file output if empty)")
-	collectCmd.Flags().StringP("tcp", "t", "", "port for tcp writer (connects to localhost)")
-	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
-	collectCmd.Flags().Bool("no-archive", false, "keep the timestamped output directory instead of packing it into one .tar file")
-	collectCmd.Flags().String("split-size", "", "divide the final .tar into parts of this size, e.g. 500M or 2G (binary units)")
-	collectCmd.Flags().Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL ⚠️ use sudo -E")
-	collectCmd.Flags().Bool("keep-local", false, "keep the local file after a successful upload")
-	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
-	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
-	collectCmd.Flags().Int("concurrency", defaultModuleConcurrency, "maximum number of modules to run concurrently (0 = unlimited)")
+	// Flags relevant only to 'collect'. Flags are listed in help in the
+	// order they are defined here, inside their help group.
+	flags := collectCmd.Flags()
+	flags.SortFlags = false
+	flags.StringP("modules", "m", "", "modules or groups to run, comma-separated (see kangal list)")
+	flags.Int("concurrency", defaultModuleConcurrency, "maximum modules that run at the same time; 0 means no limit")
+	flags.String("collection-id", "", "ID for this run (default: a new UUID)")
+	flags.StringP("out", "o", "", "write all records to this one file (gzip JSONL unless --no-compression)")
+	flags.Bool("no-compression", false, "write plain JSONL, not gzip")
+	flags.Bool("no-archive", false, "keep the output directory; do not make a .tar")
+	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G (binary units)")
+	flags.StringP("tcp", "t", "", "send records to this port on localhost; a receiver must listen")
+	flags.Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
+	flags.Bool("keep-local", false, "keep the local file after the upload")
+	setHelpGroup(collectCmd, "Collection", "modules", "concurrency", "collection-id")
+	setHelpGroup(collectCmd, "Output", "out", "no-compression", "no-archive", "split-size", "tcp")
+	setHelpGroup(collectCmd, "Upload", "s3-upload", "keep-local")
+	collectCmd.SetUsageFunc(collectUsage)
 }
 
 var collectCmd = &cobra.Command{
-	Use:   "collect",
-	Short: "Run specified modules to collect artifacts",
+	Use:   "collect -m <modules> [flags]",
+	Short: "Run modules and write their records to files, TCP or S3",
+	Long: `Run modules and write their records. By default, Kangal writes one file,
+<timestamp>-<host>-kangal.tar, in the current directory.`,
+	Example: `  # Run the triage group
+  kangal collect -m triage
+
+  # Keep the output directory; do not make a .tar
+  kangal collect -m browser --no-archive
+
+  # Send records as plain JSONL to a receiver on localhost port 9000
+  kangal collect -m triage --tcp 9000
+
+  # Upload the .tar to S3. Kangal deletes the local file only after S3
+  # confirms the upload.
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --s3-upload
+
+  # Upload one gzip JSONL file for a log pipeline
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --out records.json.gz --s3-upload`,
 	RunE: func(cmd *cobra.Command, args []string) (err error) {
 		ctx := cmd.Context()
 		opts := FromContext(ctx)

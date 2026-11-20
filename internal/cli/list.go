@@ -15,13 +15,9 @@ import (
 
 const listGroupLineWidth = 120
 
-func init() {
-	rootCmd.AddCommand(listCmd)
-}
-
 var listCmd = &cobra.Command{
 	Use:   "list",
-	Short: "List available modules and groups",
+	Short: "List the modules and groups",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out := cmd.OutOrStdout()
 
