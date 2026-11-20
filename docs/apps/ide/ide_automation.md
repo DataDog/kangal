@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Shared filesystem candidates + JSON/JSONC files<br>
 **Default paths**: User home directories, with bounded IDE-interest pruning<br>
 **Source code**: `internal/modules/apps/ide/ide_automation.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -25,9 +25,28 @@ Kangal collects `hooks.json` and `tasks.json` candidates from user homes within 
 
 Each candidate record describes one discovered `hooks.json` or `tasks.json` entry. Readable files include the content that Kangal keeps.
 
+### `collection_error`
+
+One failed stage of the shared filesystem source. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, `consume:` when the stream stops with an unexpected error, or `prepare:` or `walk:` when the shared walker fails. The same text is in `source_errors["filesystem"]` of the status record.
+
 ### `collection_status`
 
-After collection completes, the module emits one record with `record_kind` and `source_type` set to `collection_status`. If it cannot acquire the filesystem handle, it tries to emit status before it returns the error.
+The module writes the standard [status record](../../status-record.md) as its last record.
+
+This module adds:
+
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- `candidates_count`: candidates that the module started to process.
+- `evidence_emitted`: candidate records written.
+- `observation_errors`: candidates with an observation error.
+- `symlinks_emitted`: symlink records. The module does not follow the link.
+- `non_regular_emitted`: records for entries that are not regular files.
+- `read_errors`: candidates with an open, initial stat, pre-read identity, read or close failure.
+- `parse_errors`: candidates that are not valid JSON or JSONC.
+- `truncated_files_skipped`: files larger than the 8 MiB retained prefix. The content after the prefix is not in the output.
+- `integrity_errors`: identity and read-length issues of all candidates.
+
+An expected `symlink_not_followed` policy event alone does not make the status partial. The matching symlink record still has `evidence_partial: true`.
 
 ## Data formatting
 
@@ -87,14 +106,14 @@ Root discovery does not follow a final symlink. Directory symlinks are not follo
 **Source:** File modification time or collection time
 
 If `data.modified` exists, the record uses that modification time, including a valid zero source value.
-Otherwise it uses collection time. Status records use collection time at emission.
+Otherwise it uses collection time. Diagnostic records use collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived from timestamp selection
 
 Candidate descriptions are `file modification time` or `collection time (file modification time unavailable)`.
-Status uses `collection time (status record)`.
+`collection_error` uses `collection_time (source error)`.
 
 ### `data.file_type`
 
@@ -606,7 +625,7 @@ Observation at the stage named above.
 
 **Source:** Derived
 
-Always `collection_status`.
+`collection_error` or `collection_status`.
 
 **Candidate evidence conditions**
 
@@ -614,163 +633,7 @@ Links, non-regular files, and failed reads keep metadata and diagnostics. Candid
 
 **Collection status conditions**
 
-Cancellation, a deadline, a callback error, or another `Consume` error can stop output without status. A provider diagnostic returned in the summary can be in status. Without terminal status, collection completeness is unconfirmed. The source counters describe the shared walk. Route and parser counters describe this module. A `partial: false` status with zero evidence records means no matching evidence within the stated scope. `partial: true` means discovery or processing has a gap. An expected `symlink_not_followed` policy event alone does not make status partial. The matching link record still has `evidence_partial: true`.
-
-### `data.source_type`
-
-**Source:** Derived
-
-Always `collection_status`.
-
-### `data.source_roots`
-
-**Source:** Provider summary
-
-Selected roots; null if no summary roots exist.
-
-### `data.source_entries`
-
-**Source:** Provider summary
-
-Entries observed in the shared walk.
-
-### `data.source_directories`
-
-**Source:** Provider summary
-
-Directories processed in the shared walk.
-
-### `data.routed_candidates`
-
-**Source:** Provider summary
-
-Candidates routed to this module.
-
-### `data.pruned_directories`
-
-**Source:** Provider summary
-
-Directories excluded by the route policy.
-
-### `data.symlinks_not_followed`
-
-**Source:** Provider summary
-
-Links that the walker did not follow.
-
-### `data.source_issue_count`
-
-**Source:** Provider summary
-
-Total source issues, including those beyond the detail limit.
-
-### `data.source_issues`
-
-**Source:** Provider summary
-
-Issue details that Kangal keeps; each has string keys `kind`, `path`, and `error`.
-
-### `data.source_issues_truncated`
-
-**Source:** Provider summary
-
-Some issue details exceed the retention limit.
-
-### `data.queue_capacity`
-
-**Source:** Provider summary
-
-Maximum route queue entries.
-
-### `data.backpressure_events`
-
-**Source:** Provider summary
-
-Events when queue pressure delayed the provider.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Provider summary
-
-Total queue-pressure delay in milliseconds.
-
-### `data.prepare_error`
-
-**Source:** Provider summary
-
-Source preparation error.
-
-### `data.walk_error`
-
-**Source:** Provider summary
-
-Source walk error.
-
-### `data.acquisition_error`
-
-**Source:** Handle acquisition
-
-Filesystem handle error.
-
-### `data.candidates_processed`
-
-**Source:** Module processing
-
-Candidate callbacks started.
-
-### `data.evidence_records`
-
-**Source:** Module processing
-
-Candidate records accepted by the output callback.
-
-### `data.observation_errors`
-
-**Source:** Module processing
-
-Candidates with an observation error.
-
-### `data.symlink_records`
-
-**Source:** Module processing
-
-Link outcomes.
-
-### `data.non_regular_records`
-
-**Source:** Module processing
-
-Non-regular outcomes.
-
-### `data.read_errors`
-
-**Source:** Module processing
-
-Candidate read-path failures, including open, initial stat, pre-read identity, read, and close failures.
-
-### `data.parse_errors`
-
-**Source:** Module processing
-
-Candidates that failed JSON and JSONC parsing.
-
-### `data.truncated_files`
-
-**Source:** Module processing
-
-Files beyond the limit for the prefix that Kangal keeps.
-
-### `data.integrity_issue_count`
-
-**Source:** Module processing
-
-Total identity and read-length issues.
-
-### `data.partial`
-
-**Source:** Derived
-
-Source or processing gaps described under Record kinds.
+Cancellation and a failed source stage still write the status record. Only an output failure stops output without status. Without that record, collection completeness is unconfirmed. A `partial: false` status with zero evidence records means no matching evidence within the stated scope.
 
 ### `data.opened_identity.device`
 
@@ -1101,24 +964,6 @@ Birth time in the same raw and formatted forms.
 **Source:** Shared filesystem walker
 
 Birth time in the same raw and formatted forms.
-
-### `data.source_issues[].kind`
-
-**Source:** Shared walker
-
-Failure class for one sampled source issue.
-
-### `data.source_issues[].path`
-
-**Source:** Shared walker
-
-Affected path for one sampled source issue.
-
-### `data.source_issues[].error`
-
-**Source:** Shared walker
-
-Error text for one sampled source issue.
 
 ## Example output
 

@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -127,7 +128,7 @@ func TestNPMStreamProcessesMixedPackageCandidatesWithoutOrderDependency(t *testi
 		t.Errorf("record attribution is incomplete: %+v", byName["global-name"])
 	}
 	statusData := status[0].Data
-	if statusData["source_entries"] != 42 || statusData["package_records"] != 5 || statusData["backpressure_events"] != 2 {
+	if statusData["source_entries"] != 42 || statusData["packages_emitted"] != 5 || statusData["backpressure_events"] != 2 {
 		t.Errorf("status = %#v", statusData)
 	}
 	if statusData["partial"] != false {
@@ -388,9 +389,11 @@ func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *tes
 		t.Fatalf("status records = %d, want 1", len(statuses))
 	}
 	status := statuses[0].Data
-	if status["package_records"] != 1 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
-		status["unexpanded_package_link_records"] != 1 || status["partial"] != true {
-		t.Errorf("status = %#v, want one partial package symlink with unexpanded children", status)
+	// An unexpanded package link is the no-follow policy, as a symlink that
+	// the walker does not follow. It does not make the status partial.
+	if status["packages_emitted"] != 1 || status["evidence_partial_emitted"] != 1 || status["symlinks_emitted"] != 1 ||
+		status["unexpanded_package_links_emitted"] != 1 || status["partial"] != false {
+		t.Errorf("status = %#v, want one package symlink with unexpanded children", status)
 	}
 }
 
@@ -427,8 +430,8 @@ func TestNPMStreamReportsUnexpandedPackageLinkWhenManifestIsMissing(t *testing.T
 		t.Errorf("read_error = %#v, want missing package.json error", data["read_error"])
 	}
 	status := statuses[0].Data
-	if status["package_records"] != 0 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
-		status["unexpanded_package_link_records"] != 1 || status["read_errors"] != 1 || status["partial"] != true {
+	if status["packages_emitted"] != 0 || status["evidence_partial_emitted"] != 1 || status["symlinks_emitted"] != 1 ||
+		status["unexpanded_package_links_emitted"] != 1 || status["read_errors"] != 1 || status["partial"] != true {
 		t.Errorf("status = %#v, want one partial package symlink with a missing manifest", status)
 	}
 }
@@ -479,7 +482,7 @@ func TestNPMStreamEmitsSymlinkScopeContainerWithoutExpansion(t *testing.T) {
 		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
 	}
 	status := statuses[0].Data
-	if status["scope_container_records"] != 1 || status["partial_records"] != 1 || status["non_regular_records"] != 1 {
+	if status["scope_containers_emitted"] != 1 || status["evidence_partial_emitted"] != 1 || status["non_regular_emitted"] != 1 {
 		t.Errorf("status = %#v, want one partial scope container", status)
 	}
 }
@@ -512,7 +515,7 @@ func TestNPMStreamEmitsNonDirectoryScopeContainer(t *testing.T) {
 	if got := data["filesystem_observation"]; !reflect.DeepEqual(got, candidate.ObservationData()) {
 		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
 	}
-	if statuses[0].Data["scope_container_records"] != 1 {
+	if statuses[0].Data["scope_containers_emitted"] != 1 {
 		t.Errorf("status = %#v, want one scope container", statuses[0].Data)
 	}
 }
@@ -572,7 +575,7 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 		}
 	}
 	status := statuses[0].Data
-	if status["partial"] != true || status["partial_records"] != 5 || status["parse_errors"] != 1 || status["validation_errors"] != 1 {
+	if status["partial"] != true || status["evidence_partial_emitted"] != 5 || status["parse_errors"] != 1 || status["validation_errors"] != 1 {
 		t.Errorf("status = %#v", status)
 	}
 	observationError, ok := ordinary[0].Data["observation_error"].(string)
@@ -760,9 +763,17 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 		if err == nil {
 			t.Fatal("Stream() error = nil, want missing handle error")
 		}
-		_, statuses := splitNPMRecords(records)
-		if len(statuses) != 1 || statuses[0].Data["acquisition_error"] == "" {
-			t.Errorf("records = %#v", records)
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || ordinary[0].Data["record_kind"] != collection.ErrorRecordKind ||
+			!strings.HasPrefix(ordinary[0].Data["error"].(string), "acquire: ") {
+			t.Errorf("records = %#v, want one acquire collection_error", records)
+		}
+		sourceErrors, _ := statuses[0].Data["source_errors"].(map[string]string)
+		if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") || statuses[0].Data["termination"] != collection.TerminationFailed {
+			t.Errorf("status = %#v", statuses[0].Data)
 		}
 	})
 
@@ -782,10 +793,15 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 	t.Run("pre-canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		calls := 0
-		err := module{}.Stream(ctx, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), func(types.Record) error { calls++; return nil })
-		if !errors.Is(err, context.Canceled) || calls != 0 {
-			t.Fatalf("error = %v calls = %d", err, calls)
+		records, err := streamNPMTest(ctx, newNPMTestRun(t, &fakeNPMFilesystemHandle{}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+			t.Fatalf("records = %#v, want one cancelled status", records)
 		}
 	})
 
@@ -796,9 +812,34 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Stream() error = %v", err)
 		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
 		ordinary, statuses := splitNPMRecords(records)
-		if len(ordinary) != 0 || len(statuses) != 1 || statuses[0].Data["partial"] != true || statuses[0].Data["walk_error"] != "walk failed" {
-			t.Errorf("records = %#v", records)
+		if len(ordinary) != 2 || ordinary[0].Data["error"] != "prepare: prepare failed" || ordinary[1].Data["error"] != "walk: walk failed" {
+			t.Errorf("records = %#v, want two collection_error records", records)
+		}
+		sourceErrors, _ := statuses[0].Data["source_errors"].(map[string]string)
+		if statuses[0].Data["partial"] != true || sourceErrors["filesystem"] != "prepare: prepare failed; walk: walk failed" {
+			t.Errorf("status = %#v", statuses[0].Data)
+		}
+	})
+
+	t.Run("consume failure is status", func(t *testing.T) {
+		wantErr := errors.New("filesystem stream stopped")
+		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{err: wantErr}))
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Stream() error = %v, want %v", err, wantErr)
+		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || ordinary[0].Data["error"] != "consume: "+wantErr.Error() {
+			t.Errorf("records = %#v, want one consume collection_error", records)
+		}
+		if statuses[0].Data["termination"] != collection.TerminationFailed {
+			t.Errorf("status = %#v", statuses[0].Data)
 		}
 	})
 }
@@ -1020,7 +1061,7 @@ func TestNPMStreamPreservesCachedInstalledByLookupFailures(t *testing.T) {
 		}
 	}
 	status := statuses[0].Data
-	if status["installed_by_lookup_errors"] != 2 || status["partial_records"] != 2 || status["partial"] != true {
+	if status["installed_by_lookup_errors"] != 2 || status["evidence_partial_emitted"] != 2 || status["partial"] != true {
 		t.Errorf("status = %#v, want two cached lookup failures", status)
 	}
 }
@@ -1085,7 +1126,7 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 			}
 
 			status := statuses[0].Data
-			if status["package_records"] != 2 || status["partial_records"] != 1 ||
+			if status["packages_emitted"] != 2 || status["evidence_partial_emitted"] != 1 ||
 				status["installed_by_lookup_errors"] != 1 || status["partial"] != true {
 				t.Errorf("status = %#v, want one partial child attribution", status)
 			}
@@ -1326,7 +1367,7 @@ func streamNPMTest(ctx context.Context, run *collection.Run) ([]types.Record, er
 func splitNPMRecords(records []types.Record) ([]types.Record, []types.Record) {
 	var ordinary, status []types.Record
 	for _, record := range records {
-		if record.Data["record_kind"] == npmStatusRecordKind {
+		if record.Data["record_kind"] == collection.StatusRecordKind {
 			status = append(status, record)
 		} else {
 			ordinary = append(ordinary, record)

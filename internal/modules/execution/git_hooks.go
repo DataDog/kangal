@@ -451,11 +451,6 @@ func gitHooksDataInt(data map[string]any, key string) int {
 	return value
 }
 
-type gitHooksCallbackError struct{ err error }
-
-func (e gitHooksCallbackError) Error() string { return e.err.Error() }
-func (e gitHooksCallbackError) Unwrap() error { return e.err }
-
 const gitEntryRequiredMetadata = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode
 
 // gitEntryAccess pins the routed .git seed that was observed by the shared
@@ -811,29 +806,29 @@ func gitHooksAppendUniqueIssues(issues, added []string) []string {
 // local because those paths depend on the content of each routed anchor.
 func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("git_hooks: starting collection")
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	hostname := ""
+	snapshot := collection.Snapshot{}
 	if run != nil {
-		hostname = run.Snapshot().Hostname()
+		snapshot = run.Snapshot()
 	}
+	hostname := snapshot.Hostname()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       gitHooksModuleName,
+		Category:     gitHooksCategory,
+		Hostname:     hostname,
+		CollectionID: snapshot.CollectionID(),
+	}, fn)
 	stats := &gitHooksStats{}
+	if ctx.Err() != nil {
+		return finishGitHooks(ctx, st, stats, hostname, nil)
+	}
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		// No walk runs. Always name the default installation (path checks only). Read the system
-		// config files for their issues only while the context is live.
+		// No walk runs. Read the system config files for the default
+		// installation and their issues.
 		rc := newRunConfigCache()
-		if ctx.Err() == nil {
-			rc.systemConfig()
-		} else {
-			rc.selectDefaultGitInstall()
-		}
+		rc.systemConfig()
 		stats.recordSystemConfigState(rc)
-		if statusErr := emitGitHooksStatus(fn, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
-			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
-		}
-		return err
+		return gitHooksSourceFailure(ctx, st, stats, hostname, "acquire: "+err.Error(), err)
 	}
 
 	seenWorkTrees := make(map[string]struct{})
@@ -861,8 +856,8 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			if recordType == "repository" || recordType == "repo_resolve_error" {
 				record.Data["filesystem_observation"] = candidate.ObservationData()
 			}
-			if err := fn(record); err != nil {
-				return gitHooksCallbackError{err: err}
+			if err := st.Emit(record); err != nil {
+				return err
 			}
 			stats.observeEmittedRecord(record)
 			return nil
@@ -966,110 +961,119 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		}
 		return nil
 	}})
-	var callbackErr gitHooksCallbackError
-	if errors.As(consumeErr, &callbackErr) || errors.Is(consumeErr, context.Canceled) || errors.Is(consumeErr, context.DeadlineExceeded) {
-		return consumeErr
-	}
-	if err := context.Cause(ctx); err != nil {
-		return err
+	stats.recordSystemConfigState(runCfg)
+	st.AddFilesystemSummary(summary)
+
+	var sinkErr *collection.SinkError
+	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		return finishGitHooks(ctx, st, stats, hostname, consumeErr)
 	}
 	if consumeErr != nil {
-		return consumeErr
+		return gitHooksSourceFailure(ctx, st, stats, hostname, "consume: "+consumeErr.Error(), consumeErr)
 	}
-	stats.recordSystemConfigState(runCfg)
-	if err := emitGitHooksStatus(fn, hostname, summary, stats, ""); err != nil {
-		return fmt.Errorf("emit collection status: %w", err)
-	}
-
-	log.Debug().Int("candidates", stats.candidates).Int("repositories", stats.repositories).Int("hooks", stats.hooks).Msg("git_hooks: collection complete")
-	return nil
-}
-
-func emitGitHooksStatus(
-	emit func(types.Record) error,
-	hostname string,
-	summary collection.FilesystemSummary,
-	stats *gitHooksStats,
-	acquisitionError string,
-) error {
-	issues := make([]map[string]any, 0, len(summary.Issues))
-	for _, issue := range summary.Issues {
-		issues = append(issues, map[string]any{
-			"kind":  issue.Kind,
-			"path":  issue.Path,
-			"error": issue.Error,
-		})
-	}
-	now := time.Now().UTC()
-	data := map[string]any{
-		"record_kind":                   "collection_status",
-		"source_type":                   "collection_status",
-		"source_roots":                  summary.Roots,
-		"source_entries":                summary.SourceEntries,
-		"source_directories":            summary.SourceDirectories,
-		"routed_candidates":             summary.RoutedCandidates,
-		"pruned_directories":            summary.PrunedDirectories,
-		"symlinks_not_followed":         summary.SymlinksNotFollowed,
-		"source_issue_count":            summary.IssueCount,
-		"source_issues":                 issues,
-		"source_issues_truncated":       summary.IssuesTruncated,
-		"queue_capacity":                summary.QueueCapacity,
-		"backpressure_events":           summary.BackpressureEvents,
-		"backpressure_duration_ms":      summary.BackpressureDuration.Milliseconds(),
-		"prepare_error":                 summary.PrepareError,
-		"walk_error":                    summary.WalkError,
-		"acquisition_error":             acquisitionError,
-		"candidates_processed":          stats.candidates,
-		"evidence_records":              stats.evidenceRecords,
-		"repository_records":            stats.repositories,
-		"hook_records":                  stats.hooks,
-		"resolve_error_records":         stats.resolveErrors,
-		"observation_errors":            stats.observationErrors,
-		"duplicate_repositories":        stats.duplicateRepos,
-		"parser_error_count":            stats.parserErrorCount(),
-		"hook_read_errors":              stats.hookReadErrors,
-		"hook_directory_errors":         stats.hookDirectoryErrors,
-		"modules_walk_errors":           stats.modulesWalkErrors,
-		"config_truncated_repositories": stats.configTruncatedRepositories,
-		"config_error_repositories":     stats.configErrorRepositories,
-		"commondir_errors":              stats.commondirErrors,
-		"shared_hook_read_errors":       stats.sharedHookReadErrors,
-		"hook_symlink_read_errors":      stats.hookSymlinkReadErrors,
-		"default_git_install":           stats.defaultGitInstall,
-		"partial": acquisitionError != "" || gitHooksFilesystemSummaryIsPartial(summary) ||
-			stats.resolveErrors > 0 || stats.observationErrors > 0 || stats.parserErrorCount() > 0 ||
-			stats.xcodeSelectLinkError != "" || stats.configFileIssueRepositories > 0 ||
-			len(stats.systemConfigFileIssues) > 0,
-	}
-	if len(stats.systemConfigFileIssues) > 0 {
-		data["system_config_file_issues"] = gitHooksConfigFileIssueRows(stats.systemConfigFileIssues)
-	}
-	if stats.xcodeSelectLinkError != "" {
-		data["xcode_select_link_error"] = stats.xcodeSelectLinkError
-	}
-	return emit(types.Record{
-		Module:        gitHooksModuleName,
-		Category:      gitHooksCategory,
-		Hostname:      hostname,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time (status record)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
-}
-
-func gitHooksFilesystemSummaryIsPartial(summary collection.FilesystemSummary) bool {
-	if summary.PrepareError != "" || summary.WalkError != "" || summary.IssueCount > summary.SymlinksNotFollowed {
-		return true
-	}
-	for _, issue := range summary.Issues {
-		if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed {
-			return true
+	// AddFilesystemSummary wrote the prepare and walk errors to
+	// source_errors. Each one also gets a collection_error record.
+	for _, text := range gitHooksFilesystemSummaryErrors(summary) {
+		if err := st.Emit(gitHooksCollectionErrorRecord(hostname, "filesystem", "", text)); err != nil {
+			return finishGitHooks(ctx, st, stats, hostname, err)
 		}
 	}
-	return false
+
+	log.Debug().Int("candidates_count", stats.candidates).Int("repositories_emitted", stats.repositories).Int("hooks_emitted", stats.hooks).Msg("git_hooks: collection complete")
+	return finishGitHooks(ctx, st, stats, hostname, nil)
+}
+
+// gitHooksSourceFailure records a failed stage of the shared filesystem
+// source. It writes text to source_errors["filesystem"], emits one
+// collection_error record and then the status record. The module result is
+// sourceErr.
+func gitHooksSourceFailure(ctx context.Context, st *collection.Status, stats *gitHooksStats, hostname, text string, sourceErr error) error {
+	log.Debug().Err(sourceErr).Msg("git_hooks: filesystem source failed")
+	st.SourceError("filesystem", text)
+	if err := st.Emit(gitHooksCollectionErrorRecord(hostname, "filesystem", "", text)); err != nil {
+		return finishGitHooks(ctx, st, stats, hostname, err)
+	}
+	return finishGitHooks(ctx, st, stats, hostname, sourceErr)
+}
+
+// gitHooksFilesystemSummaryErrors returns the prepare and walk errors of the
+// shared walker summary, with the same text as in source_errors.
+func gitHooksFilesystemSummaryErrors(summary collection.FilesystemSummary) []string {
+	var texts []string
+	if summary.PrepareError != "" {
+		texts = append(texts, "prepare: "+summary.PrepareError)
+	}
+	if summary.WalkError != "" {
+		texts = append(texts, "walk: "+summary.WalkError)
+	}
+	return texts
+}
+
+// gitHooksCollectionErrorRecord is the collection_error record of one failed
+// source. path is optional.
+func gitHooksCollectionErrorRecord(hostname, source, path, text string) types.Record {
+	now := time.Now().UTC()
+	data := map[string]any{
+		"record_kind": collection.ErrorRecordKind,
+		"source":      source,
+		"error":       text,
+	}
+	if path != "" {
+		data["path"] = path
+	}
+	return newGitHooksRecord(hostname, path, now, "collection_time (source error)", "", data)
+}
+
+// finishGitHooks writes the xcode-select failure, adds the module fields and
+// writes the status record. The collection_error record of the xcode-select
+// failure is emitted only while the context is live.
+func finishGitHooks(ctx context.Context, st *collection.Status, stats *gitHooksStats, hostname string, err error) error {
+	if text := stats.xcodeSelectLinkError; text != "" {
+		st.SourceError("xcode-select", text)
+		if ctx.Err() == nil {
+			link := currentGitHooksSystemPaths().xcodeSelectLink
+			if emitErr := st.Emit(gitHooksCollectionErrorRecord(hostname, "xcode-select", link, text)); emitErr != nil {
+				err = emitErr
+			}
+		}
+	}
+	addGitHooksStatus(st, stats)
+	return st.Finish(ctx, err)
+}
+
+// addGitHooksStatus adds the module counters, the default Git installation
+// and the system config issues to the status record.
+func addGitHooksStatus(st *collection.Status, stats *gitHooksStats) {
+	for _, counter := range []struct {
+		name  string
+		value int
+	}{
+		{"candidates_count", stats.candidates},
+		{"evidence_emitted", stats.evidenceRecords},
+		{"repositories_emitted", stats.repositories},
+		{"hooks_emitted", stats.hooks},
+		{"resolve_errors", stats.resolveErrors},
+		{"observation_errors", stats.observationErrors},
+		{"duplicate_repositories_excluded", stats.duplicateRepos},
+		{"parser_errors", stats.parserErrorCount()},
+		{"hook_read_errors", stats.hookReadErrors},
+		{"hook_directory_errors", stats.hookDirectoryErrors},
+		{"modules_walk_errors", stats.modulesWalkErrors},
+		{"config_truncated_skipped", stats.configTruncatedRepositories},
+		{"config_errors", stats.configErrorRepositories},
+		{"config_file_errors", stats.configFileIssueRepositories},
+		{"commondir_errors", stats.commondirErrors},
+		{"shared_hook_read_errors", stats.sharedHookReadErrors},
+		{"hook_symlink_read_errors", stats.hookSymlinkReadErrors},
+	} {
+		st.Add(counter.name, counter.value)
+	}
+	if stats.defaultGitInstall != "" {
+		st.Set("default_git_install", stats.defaultGitInstall)
+	}
+	for _, issue := range stats.systemConfigFileIssues {
+		st.Issue(collection.Issue{Kind: "system_config", Path: issue.path, Error: issue.err})
+	}
 }
 
 // newGitHooksRecord builds a types.Record envelope with the module's six constant fields (Module,

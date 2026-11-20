@@ -35,7 +35,6 @@ import (
 const (
 	npmModuleName              = "npm_packages"
 	npmModuleCategory          = "packages"
-	npmStatusRecordKind        = "collection_status"
 	npmPackageRecordKind       = "package"
 	npmManifestName            = "package.json"
 	npmManifestRetainedBytes   = 8 << 20
@@ -164,29 +163,30 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	}
 }
 
-type npmCallbackError struct{ err error }
-
-func (e npmCallbackError) Error() string { return e.err.Error() }
-func (e npmCallbackError) Unwrap() error { return e.err }
-
 // Stream consumes package-directory candidates from the shared Darwin walker.
-// It keeps no candidate catalog and performs no fallback filesystem walk.
+// It keeps no candidate catalog and performs no fallback filesystem walk. The
+// last record is always the collection_status record, except after a sink
+// failure.
 func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) error {
 	log.Debug().Str("module", m.Name()).Msg("npm_packages: starting collection")
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	hostname := ""
+	snapshot := collection.Snapshot{}
 	if run != nil {
-		hostname = run.Snapshot().Hostname()
+		snapshot = run.Snapshot()
 	}
+	hostname := snapshot.Hostname()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       npmModuleName,
+		Category:     npmModuleCategory,
+		Hostname:     hostname,
+		CollectionID: snapshot.CollectionID(),
+	}, emit)
 	stats := &npmStats{}
+	if ctx.Err() != nil {
+		return finishNPM(ctx, st, stats, nil)
+	}
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		if statusErr := emitNPMStatus(emit, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
-			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
-		}
-		return err
+		return npmSourceFailure(ctx, st, stats, hostname, "acquire: "+err.Error(), err)
 	}
 
 	installedByNames := newNPMBoundedCache[npmInstalledByCacheEntry](npmNameCacheCapacity)
@@ -204,28 +204,94 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 		if outcome.partial {
 			log.Debug().Str("path", candidate.Path()).Msg("npm_packages: captured partial candidate evidence")
 		}
-		if err := emit(outcome.record); err != nil {
-			return npmCallbackError{err: err}
+		if err := st.Emit(outcome.record); err != nil {
+			return err
 		}
 		stats.evidenceRecords++
 		return nil
 	}})
-	var callbackErr npmCallbackError
-	if errors.As(consumeErr, &callbackErr) || errors.Is(consumeErr, context.Canceled) || errors.Is(consumeErr, context.DeadlineExceeded) {
-		return consumeErr
-	}
-	if err := context.Cause(ctx); err != nil {
-		return err
+	st.AddFilesystemSummary(summary)
+
+	var sinkErr *collection.SinkError
+	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		return finishNPM(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		return consumeErr
+		return npmSourceFailure(ctx, st, stats, hostname, "consume: "+consumeErr.Error(), consumeErr)
 	}
-	if err := emitNPMStatus(emit, hostname, summary, stats, ""); err != nil {
-		return fmt.Errorf("emit collection status: %w", err)
+	// AddFilesystemSummary wrote the prepare and walk errors to
+	// source_errors. Each one also gets a collection_error record.
+	for _, text := range npmFilesystemSummaryErrors(summary) {
+		if err := st.Emit(npmCollectionErrorRecord(hostname, text)); err != nil {
+			return finishNPM(ctx, st, stats, err)
+		}
 	}
-	log.Debug().Int("candidates", stats.candidates).Int("package_records", stats.packageRecords).
-		Int("partial_records", stats.partialRecords).Msg("npm_packages: collection complete")
-	return nil
+	log.Debug().Int("candidates_count", stats.candidates).Int("packages_emitted", stats.packageRecords).
+		Int("evidence_partial_emitted", stats.partialRecords).Msg("npm_packages: collection complete")
+	return finishNPM(ctx, st, stats, nil)
+}
+
+// npmSourceFailure records a failed stage of the shared filesystem source. It
+// writes text to source_errors["filesystem"], emits one collection_error
+// record and then the status record. The module result is sourceErr.
+func npmSourceFailure(ctx context.Context, st *collection.Status, stats *npmStats, hostname, text string, sourceErr error) error {
+	log.Debug().Err(sourceErr).Msg("npm_packages: filesystem source failed")
+	st.SourceError("filesystem", text)
+	if err := st.Emit(npmCollectionErrorRecord(hostname, text)); err != nil {
+		return finishNPM(ctx, st, stats, err)
+	}
+	return finishNPM(ctx, st, stats, sourceErr)
+}
+
+// npmFilesystemSummaryErrors returns the prepare and walk errors of the shared
+// walker summary, with the same text as in source_errors.
+func npmFilesystemSummaryErrors(summary collection.FilesystemSummary) []string {
+	var texts []string
+	if summary.PrepareError != "" {
+		texts = append(texts, "prepare: "+summary.PrepareError)
+	}
+	if summary.WalkError != "" {
+		texts = append(texts, "walk: "+summary.WalkError)
+	}
+	return texts
+}
+
+// npmCollectionErrorRecord is the collection_error record of a failed
+// filesystem source stage.
+func npmCollectionErrorRecord(hostname, text string) types.Record {
+	now := time.Now().UTC()
+	return types.Record{Module: npmModuleName, Category: npmModuleCategory, Hostname: hostname, Collected: now,
+		EventTime: now, EventTimeDesc: "collection_time (source error)", Tool: "kangal", ToolVersion: types.Version,
+		Data: map[string]any{"record_kind": collection.ErrorRecordKind, "source": "filesystem", "error": text}}
+}
+
+// finishNPM adds the module counters and writes the status record.
+func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err error) error {
+	for _, counter := range []struct {
+		name  string
+		value int
+	}{
+		{"candidates_count", stats.candidates},
+		{"evidence_emitted", stats.evidenceRecords},
+		{"packages_emitted", stats.packageRecords},
+		{"evidence_partial_emitted", stats.partialRecords},
+		{"observation_errors", stats.observationErrors},
+		{"anchors_emitted", stats.anchors},
+		{"scope_containers_emitted", stats.scopeContainers},
+		{"unexpanded_package_links_emitted", stats.unexpandedPkgLinks},
+		{"symlinks_emitted", stats.symlinks},
+		{"non_regular_emitted", stats.nonRegular},
+		{"open_errors", stats.openErrors},
+		{"read_errors", stats.readErrors},
+		{"parse_errors", stats.parseErrors},
+		{"validation_errors", stats.validationErrors},
+		{"integrity_errors", stats.integrityErrors},
+		{"truncated_manifests_skipped", stats.truncatedManifests},
+		{"installed_by_lookup_errors", stats.parentLookupErrors},
+	} {
+		st.Add(counter.name, counter.value)
+	}
+	return st.Finish(ctx, err)
 }
 
 type npmBoundedCache[T any] struct {
@@ -1169,43 +1235,4 @@ func npmRecord(
 	}
 	return types.Record{Module: npmModuleName, Category: npmModuleCategory, Hostname: hostname, Username: username,
 		Collected: collected, EventTime: eventTime, EventTimeDesc: eventDesc, SourcePath: sourcePath, Tool: "kangal", ToolVersion: types.Version, Data: data}
-}
-
-func emitNPMStatus(emit func(types.Record) error, hostname string, summary collection.FilesystemSummary, stats *npmStats, acquisitionError string) error {
-	issues := make([]map[string]any, 0, len(summary.Issues))
-	for _, issue := range summary.Issues {
-		issues = append(issues, map[string]any{"kind": issue.Kind, "path": issue.Path, "error": issue.Error})
-	}
-	now := time.Now().UTC()
-	data := map[string]any{
-		"record_kind": npmStatusRecordKind, "source_type": npmStatusRecordKind, "source_roots": summary.Roots,
-		"source_entries": summary.SourceEntries, "source_directories": summary.SourceDirectories, "routed_candidates": summary.RoutedCandidates,
-		"pruned_directories": summary.PrunedDirectories, "symlinks_not_followed": summary.SymlinksNotFollowed,
-		"source_issue_count": summary.IssueCount, "source_issues": issues, "source_issues_truncated": summary.IssuesTruncated,
-		"queue_capacity": summary.QueueCapacity, "backpressure_events": summary.BackpressureEvents,
-		"backpressure_duration_ms": summary.BackpressureDuration.Milliseconds(), "prepare_error": summary.PrepareError,
-		"walk_error": summary.WalkError, "acquisition_error": acquisitionError, "candidates_processed": stats.candidates,
-		"evidence_records": stats.evidenceRecords, "package_records": stats.packageRecords, "partial_records": stats.partialRecords,
-		"observation_errors": stats.observationErrors, "anchor_records": stats.anchors,
-		"scope_container_records": stats.scopeContainers, "unexpanded_package_link_records": stats.unexpandedPkgLinks,
-		"symlink_records":     stats.symlinks,
-		"non_regular_records": stats.nonRegular, "open_errors": stats.openErrors, "read_errors": stats.readErrors,
-		"parse_errors": stats.parseErrors, "validation_errors": stats.validationErrors, "integrity_errors": stats.integrityErrors,
-		"truncated_manifests": stats.truncatedManifests, "installed_by_lookup_errors": stats.parentLookupErrors,
-	}
-	data["partial"] = acquisitionError != "" || summary.PrepareError != "" || summary.WalkError != "" || npmFilesystemSummaryIsPartial(summary) || stats.partialRecords > 0
-	return emit(types.Record{Module: npmModuleName, Category: npmModuleCategory, Hostname: hostname, Collected: now,
-		EventTime: now, EventTimeDesc: "collection completion time", Tool: "kangal", ToolVersion: types.Version, Data: data})
-}
-
-func npmFilesystemSummaryIsPartial(summary collection.FilesystemSummary) bool {
-	if summary.PrepareError != "" || summary.WalkError != "" || summary.IssueCount > summary.SymlinksNotFollowed {
-		return true
-	}
-	for _, issue := range summary.Issues {
-		if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed {
-			return true
-		}
-	}
-	return false
 }

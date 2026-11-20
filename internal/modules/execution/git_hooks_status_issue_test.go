@@ -137,8 +137,8 @@ func TestStream_gitHooksRepoConfigFileIssuesSetPartial(t *testing.T) {
 	if filepath.Base(path) != "config" || canonicalRealPath(filepath.Dir(path)) != canonicalRealPath(filepath.Dir(link)) || !strings.Contains(text, "missing target") || !strings.Contains(text, missing) {
 		t.Fatalf("config_file_issues[0] = %v, want path %q and a missing-target error that names %q", issues[0], link, missing)
 	}
-	if status := findRecordByType(t, records, "collection_status"); status.Data["partial"] != true {
-		t.Fatalf("partial = %v, want true with config_file_issues", status.Data["partial"])
+	if status := findRecordByType(t, records, "collection_status"); status.Data["partial"] != true || status.Data["config_file_errors"] != 1 {
+		t.Fatalf("status = %v, want partial true and config_file_errors 1 with config_file_issues", status.Data)
 	}
 }
 
@@ -163,11 +163,18 @@ func TestStream_gitHooksNoRepositoryStatusKeepsSystemIssues(t *testing.T) {
 	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
 		t.Fatalf("default_git_install = %v, want %q", got, gitHooksInstallAppleCLT)
 	}
-	if paths := gitHooksConfigFileIssuePaths(t, status.Data["system_config_file_issues"]); !slices.Contains(paths, p.etcGitconfig) {
-		t.Fatalf("system_config_file_issues paths = %v, want %q", paths, p.etcGitconfig)
+	var paths []string
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	for _, issue := range issues {
+		if issue["kind"] == "system_config" {
+			paths = append(paths, issue["path"].(string))
+		}
+	}
+	if !slices.Contains(paths, p.etcGitconfig) {
+		t.Fatalf("system_config issue paths = %v, want %q; source_issues=%v", paths, p.etcGitconfig, issues)
 	}
 	if status.Data["partial"] != true {
-		t.Fatalf("partial = %v, want true with system_config_file_issues", status.Data["partial"])
+		t.Fatalf("partial = %v, want true with a system_config issue", status.Data["partial"])
 	}
 }
 

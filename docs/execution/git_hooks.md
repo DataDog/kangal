@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Shared filesystem candidates, Git metadata, and hook scripts<br>
 **Default paths**: `.git` candidates under `/`, selected home roots, and npm roots; then resolved Git config and hook paths<br>
 **Source code**: `internal/modules/execution/git_hooks.go`<br>
-**Last updated**: 2026-11-17
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -36,14 +36,40 @@ Shared global and system hook directories are inventoried once by canonical path
 
 One `.git` candidate that could not be resolved. Its timestamp is a missing-time sentinel.
 
+### `collection_error`
+
+One failed source. `data.source` is `filesystem` for a failed stage of the shared filesystem source. `data.error` then starts with the stage: `acquire:`, `consume:`, `prepare:` or `walk:`. `data.source` is `xcode-select` when the collector cannot read `/var/db/xcode_select_link` as a symlink, for a reason other than "not exist". `data.path` is then the link path. The same text is in `source_errors` of the status record, under the same source name.
+
 ### `collection_status`
 
-One summary after normal or provider-summary completion, if the output callback stays usable. Cancellation or callback failure can prevent it.
+The module writes the standard [status record](../status-record.md) as its last record.
+
+This module adds:
+
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
+- `candidates_count`: `.git` candidates that the module started to process.
+- `evidence_emitted`: `repository`, `hook` and `repo_resolve_error` records written.
+- `repositories_emitted`, `hooks_emitted`: records written of each kind.
+- `resolve_errors`: `repo_resolve_error` records written.
+- `observation_errors`: candidates whose shared observation has an error.
+- `duplicate_repositories_excluded`: candidates that work-tree deduplication left out.
+- `parser_errors`: the sum of the parser counters below.
+- `hook_read_errors`, `hook_directory_errors`, `modules_walk_errors`: the sums of `hooks_read_error_count`, `hooks_dir_read_error_count` and `modules_walk_error_count` of the repository records.
+- `config_truncated_skipped`: repository records with `core_hooks_path_config_truncated: true`.
+- `config_errors`: repository records with `core_hooks_path_config_error: true`.
+- `config_file_errors`: repository records with `config_file_issues`.
+- `commondir_errors`: repositories whose `commondir` the collector cannot read or validate.
+- `shared_hook_read_errors`: read or not-directory failures of shared global or system `core.hooksPath` records. One placeholder adds at most one failure.
+- `hook_symlink_read_errors`: hook records with content but without the symlink text.
+- `default_git_install`: the Apple Git installation that the `core_hooks_path_*` fields of the run use, `apple_xcode` or `apple_clt`. See [System config per Git installation](#system-config-per-git-installation). The field is not present when the run stops before the system config read.
+- Issues of kind `system_config` in `source_issues`: one for each open, read or presence-check failure of a system config file or installation path. The status record has them also when no repository record exists.
+
+Symlink-not-followed issues alone do not make the status partial.
 
 ## Data formatting
 
 - **Record schema**: The module emits `repository`, `hook`,
-  `repo_resolve_error`, and `collection_status` record types. A resolved
+  `repo_resolve_error`, `collection_error`, and `collection_status` record types. A resolved
   repository has one **repository** record plus one **hook** record per
   inventoried hook, including placeholder rows. Hook records correlate back to
   their repository record through **`repository_path`** (plus
@@ -53,7 +79,7 @@ One summary after normal or provider-summary completion, if the output callback 
 - **File mode**: `file.mode` is Go’s `FileMode.String()` (e.g. `-rwxr-xr-x`); `file.mode_perm` is the permission bits in octal (e.g. `0755`).
 - **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file, read in a **streaming**, **uncapped** pass — so the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 is chosen for speed and broad IOC-feed matchability. The digest lives at the hook record's top level (**`data.sha1`**), not in the nested `file` map, and is present whenever the file was read (omitted only on `read_error`).
 - **Preview**: Hook bodies are captured for successfully read non-binary hooks. `content_preview` is the **full hook body up to a 256 KiB read window** (`maxHookPreviewBytes`) and is omitted when empty; `shebang` is omitted when absent; `preview_truncated` is set when the body exceeds the read window or the encoded-size guard trims it; it is omitted when false. `is_binary` is derived from the first-read buffer — set when the buffer contains a NUL byte or invalid UTF-8 — and when set, textual `content_preview` / `shebang` are suppressed for that hook. Because each hook record is its own Datadog entry with a ~1 MiB hard limit, an **encoded-size guard** (`maxHookRecordEncodedBytes`, 920 KiB) trims (or drops) `content_preview` after JSON escaping so the record fits; when that happens `content_preview_size_capped` is set alongside `preview_truncated`. The `sha1` is always the full-file digest regardless of preview trimming.
-- **Errors**: Every regular file in a hook directory is inventoried regardless of execute bit (`*.sample` templates too, marked `is_sample: true` and `active_by_git: false`); non-executable rows carry `executable: false` and `active_by_git: false`. If a hook file cannot be read after `stat`, its hook record includes `read_error` and omits `sha1` / nested `file` content-derived fields, and **`data.hooks_read_error_count`** (on the repository record) is incremented. If an entry cannot be stat'd, the hook record additionally carries **`executable_unknown: true`** and uncertainty reasons. If a whole hooks **directory** cannot be read, cannot be stat'd, or is present but not a directory, a placeholder `hook` record carrying `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory` is emitted and **`data.hooks_dir_read_error_count`** is incremented. If a path under `$GIT_DIR/modules/` cannot be **walked** or validated during submodule hook discovery, a placeholder `hook` record carrying `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory` is emitted and **`data.modules_walk_error_count`** is incremented (placeholder kinds are excluded from `hooks_executable_count`). Shared-walker coverage and pressure appear in the terminal **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`) carrying `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence but are not always logged by this module.
+- **Errors**: Every regular file in a hook directory is inventoried regardless of execute bit (`*.sample` templates too, marked `is_sample: true` and `active_by_git: false`); non-executable rows carry `executable: false` and `active_by_git: false`. If a hook file cannot be read after `stat`, its hook record includes `read_error` and omits `sha1` / nested `file` content-derived fields, and **`data.hooks_read_error_count`** (on the repository record) is incremented. If an entry cannot be stat'd, the hook record additionally carries **`executable_unknown: true`** and uncertainty reasons. If a whole hooks **directory** cannot be read, cannot be stat'd, or is present but not a directory, a placeholder `hook` record carrying `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory` is emitted and **`data.hooks_dir_read_error_count`** is incremented. If a path under `$GIT_DIR/modules/` cannot be **walked** or validated during submodule hook discovery, a placeholder `hook` record carrying `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory` is emitted and **`data.modules_walk_error_count`** is incremented (placeholder kinds are excluded from `hooks_executable_count`). Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`) carrying `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence but are not always logged by this module.
 
 **Relative hook paths**
 
@@ -105,7 +131,7 @@ UTC time when the record was built.
 
 **Source:** Derived — varies by `record_kind`
 
-UTC timestamp for timeline correlation. On a **hook** record it is that hook's **own** logical time: for a real hook, `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime; for placeholder rows it is the best-effort time described by **`event_time_desc`** (hook directory mtime, hook entry `lstat` time, etc.). On a **repository** record it is the **aggregate**: the latest hook logical time among that repo's hook records, else `git_dir` stat mtime, then work tree root mtime. `repo_resolve_error` records use the zero-time sentinel `0001-01-01T00:00:00Z`. Do not include this value in artifact timelines. A `collection_status` record uses its collection time.
+UTC timestamp for timeline correlation. On a **hook** record it is that hook's **own** logical time: for a real hook, `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime; for placeholder rows it is the best-effort time described by **`event_time_desc`** (hook directory mtime, hook entry `lstat` time, etc.). On a **repository** record it is the **aggregate**: the latest hook logical time among that repo's hook records, else `git_dir` stat mtime, then work tree root mtime. `repo_resolve_error` records use the zero-time sentinel `0001-01-01T00:00:00Z`. Do not include this value in artifact timelines. A `collection_status` or `collection_error` record uses collection time.
 
 ### `event_time_desc`
 
@@ -123,7 +149,7 @@ Human-readable description of how **`event_time`** was derived. On a **repositor
 
 **Source:** Filesystem — record-specific path
 
-On a **repository** record, the absolute path to the checkout directory (the **working tree** root, parent of the `.git` entry). On a **hook** record, the path the hook is keyed on: **`hook_path`** for a real hook, or **`hook_dir`** for a directory/walk placeholder. A `collection_status` record has no artifact source path.
+On a **repository** record, the absolute path to the checkout directory (the **working tree** root, parent of the `.git` entry). On a **hook** record, the path the hook is keyed on: **`hook_path`** for a real hook, or **`hook_dir`** for a directory/walk placeholder. A `collection_status` record has no artifact source path. A `collection_error` record has the failed path when one is known.
 
 ### `tool`
 
@@ -143,7 +169,7 @@ The `data` fields below are grouped by record type. **Correlation fields** (**`r
 
 **Source:** Derived — record discriminator
 
-`"repository"` on a repository summary record. The full set of values the module emits is `repository`, `hook`, `repo_resolve_error`, and `collection_status`.
+`"repository"` on a repository summary record. The full set of values the module emits is `repository`, `hook`, `repo_resolve_error`, `collection_error`, and `collection_status`.
 
 **hook record (`record_kind: hook`)**
 
@@ -151,7 +177,7 @@ The `data` fields below are grouped by record type. **Correlation fields** (**`r
 
 **collection_status conditions**
 
-Check `partial`, source errors, and parser counters before you interpret zero hook records.
+Check `partial`, `source_errors`, and the parser counters before you interpret zero hook records. Cancellation and a failed source still write the status record. Only an output failure stops the module without it.
 
 ### `data.repository_name`
 
@@ -958,246 +984,6 @@ Number of hooks **directory candidates** that could not be read, could not be st
 
 Number of paths under `$GIT_DIR/modules/` whose subtree could not be walked or whose hook-directory candidate could not be validated (e.g. an unreadable submodule `hooks/` tree at mode `000`, a dangling `modules/<sub>/hooks` symlink, a symlinked intermediate `modules/<sub>` entry that `filepath.WalkDir` will not descend, a non-directory `modules` path, or a failing mount). Each contributes one placeholder **`hook`** record carrying `hook_dir`, `hook_source` (`submodule_hooks`), `active_by_git` (`false`), and `walk_error` or `not_directory`, so a submodule hook hidden behind an unreadable or unwalked directory is not silently dropped. Symlinked intermediate entries always carry **`skip_reason: symlinked_modules_intermediate_dir`**, **`not_descended: true`**, best-effort **`symlink_target`**, and an unresolved absolute **`hook_dir`** for the symlink entry itself; the target type is not validated. Excluded from **`hooks_executable_count`**. Omitted when zero. Logged at **`Debug`**.
 
-### `data.source_roots`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: admitted shared-walker roots.
-
-### `data.source_entries`
-
-**Source:** Kangal record construction
-
-Number of entries observed by the shared filesystem source.
-
-### `data.source_directories`
-
-**Source:** Kangal record construction
-
-Number of directories observed by the shared filesystem source.
-
-### `data.routed_candidates`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: `.git` candidates sent to this module.
-
-### `data.pruned_directories`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: exact Git-route prune count. Paths are not retained.
-
-### `data.symlinks_not_followed`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: exact count of reachable symlinks whose targets the broad provider did not enter.
-
-### `data.source_issue_count`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: exact source issue count.
-
-### `data.source_issues`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: up to 256 retained issue objects, each with `kind`, `path`, and `error`. When the buffer is full, non-symlink failures replace routine symlink-not-followed details.
-
-### `data.source_issues_truncated`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: `true` when more issue details exist.
-
-### `data.queue_capacity`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: candidate queue capacity, normally 64.
-
-### `data.backpressure_events`
-
-**Source:** Kangal record construction
-
-Number of queue backpressure events for this route.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Kangal record construction
-
-Time spent in queue backpressure for this route, in milliseconds.
-
-### `data.prepare_error`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: source or handle failures; empty on success.
-
-### `data.walk_error`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: source or handle failures; empty on success.
-
-### `data.acquisition_error`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: source or handle failures; empty on success.
-
-### `data.candidates_processed`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: candidates accepted by the module callback.
-
-### `data.evidence_records`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: repository, hook, and resolution records emitted before status.
-
-### `data.repository_records`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: emitted records by evidence type.
-
-### `data.hook_records`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: emitted records by evidence type.
-
-### `data.resolve_error_records`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: emitted records by evidence type.
-
-### `data.observation_errors`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: candidates whose shared observation was partial.
-
-### `data.duplicate_repositories`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: candidates suppressed by work-tree deduplication.
-
-### `data.parser_error_count`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: total parser error signals from the counters below.
-
-### `data.hook_read_errors`
-
-**Source:** Kangal record construction
-
-Sum of `hooks_read_error_count` from emitted repository records. This counts hook-file read failures.
-
-### `data.hook_directory_errors`
-
-**Source:** Kangal record construction
-
-Sum of `hooks_dir_read_error_count` from emitted repository records. This counts hook-directory failures.
-
-### `data.modules_walk_errors`
-
-**Source:** Kangal record construction
-
-Sum of `modules_walk_error_count` from emitted repository records. This counts submodule-walk failures.
-
-### `data.config_truncated_repositories`
-
-**Source:** Kangal record construction
-
-Number of emitted repository records with `core_hooks_path_config_truncated: true`.
-
-### `data.config_error_repositories`
-
-**Source:** Kangal record construction
-
-Number of emitted repository records with `core_hooks_path_config_error: true`.
-
-### `data.commondir_errors`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: repositories whose `commondir` could not be read or validated.
-
-### `data.shared_hook_read_errors`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: read or not-directory failures for deduplicated global or system `core.hooksPath` records, which do not belong to one repository. One placeholder contributes at most one failure.
-
-### `data.hook_symlink_read_errors`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: hook records for which the hook content was read but the symlink text was not available.
-
-### `data.default_git_install`
-
-**Source:** Derived — default Apple Git selection
-
-The value is the Apple Git installation that the `core_hooks_path_*` fields of the run use: `apple_xcode` or `apple_clt`.
-See [System config per Git installation](#system-config-per-git-installation).
-The field is always present on the status record.
-
-### `data.xcode_select_link_error`
-
-**Source:** Filesystem — `readlink` on `/var/db/xcode_select_link`
-
-The value is the Go error text when the collector cannot read `/var/db/xcode_select_link` as a symlink, for a reason other than "not exist".
-The collector then applies the Xcode and Command Line Tools rule, and sets `partial`.
-The field is not present when the link was read or does not exist.
-
-### `data.system_config_file_issues`
-
-**Source:** Filesystem — system config open and read errors
-
-The value is the `config_file_issues` list of the system files and installation paths of every Git installation.
-The status record carries it also when no repository record exists.
-The field is not present when no system file or installation path has an issue.
-
-### `data.partial`
-
-**Source:** Kangal record construction
-
-Derived from the provider or parser: `true` when acquisition, prepare, walk, a non-symlink source issue, observation, repository resolution, or any parser error reports incomplete coverage. An `xcode_select_link_error`, a repository record with `config_file_issues`, or `system_config_file_issues` also sets it. Symlink-not-followed issues alone do not set it.
-
-### `data.source_type`
-
-**Source:** Kangal record construction
-
-Derived: collection_status
-
-### `data.source_issues[].kind`
-
-**Source:** Kangal record construction
-
-Shared provider: issue category
-
-### `data.source_issues[].path`
-
-**Source:** Kangal record construction
-
-Shared provider: affected path
-
-### `data.source_issues[].error`
-
-**Source:** Kangal record construction
-
-Shared provider: error text
-
 ### `data.git_entry_path`
 
 **Source:** Kangal record construction
@@ -1340,20 +1126,7 @@ Native stat: Birth time: nanosecond component
 
 **Source:** Module output
 
-Emitted once after normal or provider-summary completion while the output
-callback remains usable. A callback failure or context cancellation can stop
-the module before this final record. It separates source-wide work from
-Git-routed and parser work. In a combined filesystem run, source-wide entry and
-directory counts describe the one shared walk, not only Git. The record
-includes:
-
-The record uses `data.source_type: "collection_status"` for compatibility. A
-full-disk Git run can report non-followed symlinks without becoming partial:
-non-traversal is the shared-provider policy. The counts remain explicit
-coverage evidence, not an in-memory backlog; only the bounded issue-detail set
-is retained.
-
-Emitted instead of dropping a repository when a `.git` entry was found but the repository could not be fully resolved. `source_path` is the best-effort work tree path.
+A `repo_resolve_error` record is emitted instead of dropping a repository when a `.git` entry was found but the repository could not be fully resolved. `source_path` is the best-effort work tree path.
 
 - **`data.repository_path`** — best-effort absolute work tree path (what was known at the failure point).
 - **`data.git_entry_path`** — the `.git` entry (directory or pointer file) that triggered resolution.
@@ -1537,19 +1310,24 @@ Hook record (the `pre-commit` hook above):
 
 The `pre-commit` body in this example is exactly `#!/bin/bash\necho hi\n` (20 bytes), and `sha1` `e3cf5b39bc793e8151d1893fb3992ebdad89c0d2` is the SHA-1 of that body — it matches `printf '#!/bin/bash\necho hi\n' | sha1sum`. Note `sha1` and `hook_path` live at the hook record's top level, not inside the nested `file` map. For real-world hook abuse patterns on macOS, see CrowdStrike’s write-ups on CVE-2025-48384 and developer supply chains[^1][^2].
 
-This illustrative status excerpt shortens the envelope, but
-its `data` object shows all status field names with small illustrative counts:
+This illustrative status excerpt shortens the envelope. Its `data` object
+shows the status fields of a clean run with small illustrative counts:
 
 ```json
 {
   "module": "git_hooks",
   "category": "execution",
   "hostname": "john-mac",
+  "event_time": "2026-11-20T17:18:54.760573Z",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "record_kind": "collection_status",
-    "source_type": "collection_status",
+    "termination": "completed",
+    "partial": false,
+    "records_emitted": 2,
+    "source_issue_count": 0,
     "source_roots": [
       "/",
       "/Users/john.doe"
@@ -1559,33 +1337,29 @@ its `data` object shows all status field names with small illustrative counts:
     "routed_candidates": 1,
     "pruned_directories": 13,
     "symlinks_not_followed": 0,
-    "source_issue_count": 0,
-    "source_issues": [],
-    "source_issues_truncated": false,
+    "mount_boundaries_not_descended": 0,
+    "firmlink_duplicates_not_descended": 0,
     "queue_capacity": 64,
     "backpressure_events": 0,
     "backpressure_duration_ms": 0,
-    "prepare_error": "",
-    "walk_error": "",
-    "acquisition_error": "",
-    "candidates_processed": 1,
-    "evidence_records": 2,
-    "repository_records": 1,
-    "hook_records": 1,
-    "resolve_error_records": 0,
+    "candidates_count": 1,
+    "evidence_emitted": 2,
+    "repositories_emitted": 1,
+    "hooks_emitted": 1,
+    "resolve_errors": 0,
     "observation_errors": 0,
-    "duplicate_repositories": 0,
-    "parser_error_count": 0,
+    "duplicate_repositories_excluded": 0,
+    "parser_errors": 0,
     "hook_read_errors": 0,
     "hook_directory_errors": 0,
     "modules_walk_errors": 0,
-    "config_truncated_repositories": 0,
-    "config_error_repositories": 0,
+    "config_truncated_skipped": 0,
+    "config_errors": 0,
+    "config_file_errors": 0,
     "commondir_errors": 0,
     "shared_hook_read_errors": 0,
     "hook_symlink_read_errors": 0,
-    "default_git_install": "apple_clt",
-    "partial": false
+    "default_git_install": "apple_clt"
   }
 }
 ```

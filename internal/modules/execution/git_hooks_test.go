@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -123,15 +124,19 @@ func TestGitHooksStreamRequiresSharedFilesystemHandle(t *testing.T) {
 	if err == nil {
 		t.Fatal("Stream() error = nil, want unavailable shared-filesystem error")
 	}
-	if len(records) != 1 {
-		t.Fatalf("Stream() records = %d, want one acquisition status", len(records))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
 	}
-	status := records[0]
-	if status.Data["record_kind"] != "collection_status" || status.Data["partial"] != true {
-		t.Fatalf("status = %v, want partial collection_status", status.Data)
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("Stream() records = %#v, want one collection_error and the status", records)
 	}
-	if acquisitionError, _ := status.Data["acquisition_error"].(string); acquisitionError == "" {
-		t.Fatalf("acquisition_error is empty: %v", status.Data)
+	status := records[1]
+	if status.Data["termination"] != collection.TerminationFailed || status.Data["partial"] != true {
+		t.Fatalf("status = %v, want a failed partial collection_status", status.Data)
+	}
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") {
+		t.Fatalf("source_errors = %v, want the acquire error", status.Data["source_errors"])
 	}
 	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
 		t.Fatalf("default_git_install = %v, want %q on the failure status record", got, gitHooksInstallAppleCLT)
@@ -168,26 +173,28 @@ func TestGitHooksStatusReportsParserFailures(t *testing.T) {
 	}})
 
 	var status types.Record
-	if err := emitGitHooksStatus(func(record types.Record) error {
+	st := collection.NewStatus(collection.StatusEnvelope{Module: gitHooksModuleName, Category: gitHooksCategory}, func(record types.Record) error {
 		status = record
 		return nil
-	}, "test-host", collection.FilesystemSummary{}, stats, ""); err != nil {
+	})
+	addGitHooksStatus(st, stats)
+	if err := st.Finish(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]any{
-		"evidence_records":              4,
-		"repository_records":            1,
-		"hook_records":                  3,
-		"parser_error_count":            15,
-		"hook_read_errors":              2,
-		"hook_directory_errors":         3,
-		"modules_walk_errors":           4,
-		"config_truncated_repositories": 1,
-		"config_error_repositories":     1,
-		"commondir_errors":              1,
-		"shared_hook_read_errors":       2,
-		"hook_symlink_read_errors":      1,
-		"partial":                       true,
+		"evidence_emitted":         4,
+		"repositories_emitted":     1,
+		"hooks_emitted":            3,
+		"parser_errors":            15,
+		"hook_read_errors":         2,
+		"hook_directory_errors":    3,
+		"modules_walk_errors":      4,
+		"config_truncated_skipped": 1,
+		"config_errors":            1,
+		"commondir_errors":         1,
+		"shared_hook_read_errors":  2,
+		"hook_symlink_read_errors": 1,
+		"partial":                  true,
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -245,7 +252,7 @@ func TestGitHooksStreamPreservesRepositoryObservationAndSourceStatus(t *testing.
 	status := findRecordByType(t, records, "collection_status")
 	for key, want := range map[string]any{
 		"source_entries": 9, "source_directories": 4, "routed_candidates": 1,
-		"candidates_processed": 1, "repository_records": 1, "hook_records": 1,
+		"candidates_count": 1, "repositories_emitted": 1, "hooks_emitted": 1,
 		"observation_errors": 1, "source_issue_count": 1, "partial": true,
 	} {
 		if got := status.Data[key]; got != want {
@@ -304,14 +311,14 @@ func TestGitHooksStreamPreservesResolveErrorObservationAndCounts(t *testing.T) {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))
 	}
 	for key, want := range map[string]any{
-		"candidates_processed":   1,
-		"evidence_records":       1,
-		"repository_records":     0,
-		"hook_records":           0,
-		"resolve_error_records":  1,
-		"observation_errors":     1,
-		"duplicate_repositories": 0,
-		"partial":                true,
+		"candidates_count":                1,
+		"evidence_emitted":                1,
+		"repositories_emitted":            0,
+		"hooks_emitted":                   0,
+		"resolve_errors":                  1,
+		"observation_errors":              1,
+		"duplicate_repositories_excluded": 0,
+		"partial":                         true,
 	} {
 		if got := statusRecords[0].Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -358,14 +365,14 @@ func TestGitHooksStreamDeduplicatesRepeatedCandidate(t *testing.T) {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))
 	}
 	for key, want := range map[string]any{
-		"routed_candidates":      2,
-		"candidates_processed":   2,
-		"evidence_records":       2,
-		"repository_records":     1,
-		"hook_records":           1,
-		"resolve_error_records":  0,
-		"duplicate_repositories": 1,
-		"partial":                false,
+		"routed_candidates":               2,
+		"candidates_count":                2,
+		"evidence_emitted":                2,
+		"repositories_emitted":            1,
+		"hooks_emitted":                   1,
+		"resolve_errors":                  0,
+		"duplicate_repositories_excluded": 1,
+		"partial":                         false,
 	} {
 		if got := statusRecords[0].Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -503,7 +510,7 @@ func TestGitHooksStreamRejectsReplacedQueuedGitEntry(t *testing.T) {
 		t.Fatalf("filesystem_observation = %#v, want original queued observation", resolve.Data["filesystem_observation"])
 	}
 	status := findRecordByType(t, records, "collection_status")
-	if status.Data["resolve_error_records"] != 1 || status.Data["partial"] != true {
+	if status.Data["resolve_errors"] != 1 || status.Data["partial"] != true {
 		t.Fatalf("status = %v, want one partial resolve error", status.Data)
 	}
 }
@@ -3607,7 +3614,8 @@ func TestStream_repoUnderDependencyDirScanned(t *testing.T) {
 }
 
 // TestStream_contextCancellation verifies a pre-canceled context aborts collection before any
-// record is produced. Omits t.Parallel() because it mutates the useSearchRoots seam.
+// evidence record. Only the cancelled status record is emitted. Omits t.Parallel() because it
+// mutates the useSearchRoots seam.
 func TestStream_contextCancellation(t *testing.T) {
 	useSearchRoots(t, setupSingleRepoFixture(t))
 
@@ -3621,8 +3629,11 @@ func TestStream_contextCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if len(records) != 0 {
-		t.Fatalf("expected 0 records after cancellation, got %d", len(records))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+		t.Fatalf("expected one cancelled status record, got %#v", records)
 	}
 }
 
