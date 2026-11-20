@@ -225,7 +225,7 @@ func (d *Display) Finish(summary Summary) {
 	for _, line := range d.listLines(len(d.sources) + len(d.modules)) {
 		b.WriteString(d.fit(line) + "\n")
 	}
-	b.WriteString("\n" + d.fit(d.barLine()) + "\n")
+	b.WriteString("\n" + d.fit(d.barLine()) + "\n" + d.fit(d.legend()) + "\n")
 	for _, line := range d.summaryLines(summary) {
 		b.WriteString(line + "\n")
 	}
@@ -357,7 +357,13 @@ func (d *Display) frameLines() []string {
 	if d.term.Height < 5 { // too short for a list: show only the bar
 		return []string{d.barLine()}
 	}
-	fixed := 2 // blank line and bar
+	// The blank line and the bar, and the legend when the list keeps at
+	// least 2 rows.
+	showLegend := d.term.Height-1-3 >= 2
+	fixed := 2
+	if showLegend {
+		fixed++
+	}
 	showLog := d.verbose && d.term.Height-fixed-1-(logLines+1) >= minList
 	if showLog {
 		fixed += logLines + 1
@@ -374,11 +380,15 @@ func (d *Display) frameLines() []string {
 			lines = append(lines, d.paint(grey, text))
 		}
 	}
-	return append(lines, "", d.barLine())
+	lines = append(lines, "", d.barLine())
+	if showLegend {
+		lines = append(lines, d.legend())
+	}
+	return lines
 }
 
-// twoColumnMin is the number of standalone modules from which the list uses
-// two columns, when the terminal is wide enough.
+// twoColumnMin is the number of list lines from which the list uses two
+// columns, when the terminal is wide enough.
 const twoColumnMin = 9
 
 // listLines returns the source and module rows. When they do not fit in
@@ -392,8 +402,12 @@ func (d *Display) listLines(room int) []string {
 }
 
 // fullListLines returns every row: each shared source with the modules that
-// read it as a tree, then the other modules, in two columns for a long list.
+// read it as a tree, then the other modules. A long list uses two columns,
+// where each source with its tree is one block.
 func (d *Display) fullListLines() []string {
+	if cols := d.twoColumns(); cols != nil {
+		return cols
+	}
 	nameW := 0
 	for _, r := range d.modules {
 		nameW = max(nameW, utf8.RuneCountInString(r.name))
@@ -406,18 +420,8 @@ func (d *Display) fullListLines() []string {
 		lines = append(lines, d.rowLine(source, "  ", nameW+4))
 		kids := d.children[source]
 		for i, r := range kids {
-			branch := "├"
-			if i == len(kids)-1 {
-				branch = "└"
-			}
-			lines = append(lines, d.rowLine(r, "    "+d.paint(grey, branch)+" ", nameW))
+			lines = append(lines, d.rowLine(r, "    "+d.paint(grey, branch(i, len(kids)))+" ", nameW))
 		}
-	}
-	if len(d.sources) > 0 && len(d.standalone) > 0 {
-		lines = append(lines, "")
-	}
-	if cols := d.twoColumns(); cols != nil {
-		return append(lines, cols...)
 	}
 	for _, r := range d.standalone {
 		lines = append(lines, d.rowLine(r, "  ", nameW+4))
@@ -425,42 +429,123 @@ func (d *Display) fullListLines() []string {
 	return lines
 }
 
-// twoColumns returns the standalone modules in two columns, filled top to
-// bottom, or nil when the list is short or the terminal is too narrow.
+func branch(i, n int) string {
+	if i == n-1 {
+		return "└"
+	}
+	return "├"
+}
+
+// listCell is one line of a block in the two-column list.
+type listCell struct {
+	indent string // "" for a source or module, "  ├ " or "  └ " for a tree child
+	r      *row
+}
+
+// blocks returns the list as blocks: each source with its tree, then each
+// other module alone. A block never splits across the two columns.
+func (d *Display) blocks() [][]listCell {
+	var blocks [][]listCell
+	for _, source := range d.sources {
+		block := []listCell{{r: source}}
+		kids := d.children[source]
+		for i, r := range kids {
+			block = append(block, listCell{indent: "  " + branch(i, len(kids)) + " ", r: r})
+		}
+		blocks = append(blocks, block)
+	}
+	for _, r := range d.standalone {
+		blocks = append(blocks, []listCell{{r: r}})
+	}
+	return blocks
+}
+
+// twoColumns returns the list in two columns, or nil when it is short or the
+// terminal is too narrow. The blocks fill the left column, then the right,
+// so the columns have about the same height.
 func (d *Display) twoColumns() []string {
-	rows := d.standalone
-	if len(rows) < twoColumnMin {
+	blocks := d.blocks()
+	total, labelW := 0, 0
+	for _, block := range blocks {
+		total += len(block)
+		for _, c := range block {
+			labelW = max(labelW, utf8.RuneCountInString(c.indent)+utf8.RuneCountInString(c.r.name))
+		}
+	}
+	if total < twoColumnMin {
 		return nil
 	}
-	nameW := 0
-	for _, r := range rows {
-		nameW = max(nameW, utf8.RuneCountInString(r.name))
-	}
 	const countW, gap = 7, 3
-	cellW := 2 + nameW + 1 + countW
+	cellW := 2 + labelW + 1 + countW
 	if d.term.Width > 0 && 2+2*cellW+gap > d.term.Width-1 {
 		return nil
 	}
-	half := (len(rows) + 1) / 2
-	lines := make([]string, 0, half)
-	for i := 0; i < half; i++ {
-		line := "  " + d.cell(rows[i], nameW, countW)
-		if j := i + half; j < len(rows) {
-			line += strings.Repeat(" ", gap) + d.cell(rows[j], nameW, countW)
+	// Fill the left column to half of the lines, in order. The first block
+	// that does not fit starts the right column.
+	half := (total + 1) / 2
+	var left, right []listCell
+	for _, block := range blocks {
+		if len(left) == 0 || len(right) == 0 && len(left)+len(block) <= half {
+			left = append(left, block...)
+		} else {
+			right = append(right, block...)
+		}
+	}
+	lines := make([]string, 0, max(len(left), len(right)))
+	for i := 0; i < max(len(left), len(right)); i++ {
+		line := "  "
+		if i < len(left) {
+			line += d.cell(left[i], labelW, countW)
+		} else {
+			line += strings.Repeat(" ", cellW)
+		}
+		if i < len(right) {
+			line += strings.Repeat(" ", gap) + d.cell(right[i], labelW, countW)
 		}
 		lines = append(lines, strings.TrimRight(line, " "))
 	}
 	return lines
 }
 
-// cell is one module in the two-column list: its symbol, name and count.
-// The symbol alone shows partial and failed, to keep the columns narrow.
-func (d *Display) cell(r *row, nameW, countW int) string {
+// cell is one line in the two-column list: the tree branch, the symbol, the
+// name and the count. The symbol alone shows partial and failed, to keep the
+// columns narrow; the legend under the bar explains the symbols. A source
+// count is short, such as 12.9M.
+func (d *Display) cell(c listCell, labelW, countW int) string {
+	r := c.r
 	count := ""
-	if r.state != statePending {
+	switch {
+	case r.state == statePending:
+	case r.counter != nil:
+		count = formatShort(r.counter())
+	case r.unit != "":
+		count = formatShort(r.count)
+	default:
 		count = formatCount(r.count)
 	}
-	return fmt.Sprintf("%s %-*s %*s", d.symbol(r.state), nameW, r.name, countW, count)
+	label := d.paint(grey, c.indent) + d.symbol(r.state) + " " + r.name
+	pad := labelW - utf8.RuneCountInString(c.indent) - utf8.RuneCountInString(r.name)
+	return label + strings.Repeat(" ", pad) + " " + fmt.Sprintf("%*s", countW, count)
+}
+
+// formatShort gives a count in at most 6 characters: 41,230 is "41.2k" and
+// 12,867,968 is "12.9M".
+func formatShort(n int64) string {
+	switch {
+	case n >= 1_000_000_000:
+		return fmt.Sprintf("%.1fG", float64(n)/1e9)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 10_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1e3)
+	}
+	return formatCount(n)
+}
+
+// legend explains the list symbols.
+func (d *Display) legend() string {
+	return fmt.Sprintf("  %s pending  %s running  %s done  %s partial  %s failed",
+		d.paint(grey, "○"), d.paint(d.tan(), "◐"), d.paint(green, "✓"), d.paint(yellow, "!"), d.paint(red, "✗"))
 }
 
 // collapsedLines counts the rows that do not fit: it keeps the running,

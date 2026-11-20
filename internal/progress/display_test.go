@@ -464,3 +464,45 @@ func TestStandaloneModulesUseTwoColumns(t *testing.T) {
 		t.Errorf("narrow terminal: %d lines for 12 modules, want 12", got)
 	}
 }
+
+func TestTwoColumnsKeepATreeTogether(t *testing.T) {
+	modules := []string{"git_hooks", "ide_automation"}
+	for i := 0; i < 12; i++ {
+		modules = append(modules, "module_"+string(rune('a'+i)))
+	}
+	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, []string{"filesystem"}, modules, false)
+	d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"git_hooks", "ide_automation"}})
+	d.ModuleStarted("git_hooks")
+	d.ModulePartial("git_hooks")
+	lines := d.fullListLines()
+	if len(lines) != 8 {
+		t.Fatalf("%d lines for 15 list lines, want 8:\n%s", len(lines), visible(strings.Join(lines, "\n")))
+	}
+	for i, want := range []string{"  ○ filesystem walk", "    ├ ! git_hooks", "    └ ○ ide_automation"} {
+		if got := visible(lines[i]); !strings.HasPrefix(got, want) {
+			t.Errorf("line %d = %q, want the prefix %q", i, got, want)
+		}
+	}
+	if got := visible(lines[0]); !strings.Contains(got, "module_f") {
+		t.Errorf("line 0 = %q, want module_f in the right column", got)
+	}
+	if got := visible(strings.Join(lines, "\n")); strings.Contains(got, "partial") {
+		t.Errorf("two-column list has a state label, want the symbol only:\n%s", got)
+	}
+}
+
+func TestFrameHasLegend(t *testing.T) {
+	d, _ := newTestDisplay(t, plainTerminal(100, 40), false)
+	got := visible(strings.Join(d.frameLines(), "\n"))
+	if !strings.Contains(got, "○ pending  ◐ running  ✓ done  ! partial  ✗ failed") {
+		t.Errorf("frame has no legend:\n%s", got)
+	}
+}
+
+func TestFormatShort(t *testing.T) {
+	for n, want := range map[int64]string{0: "0", 9_999: "9,999", 41_230: "41.2k", 12_867_968: "12.9M", 2_500_000_000: "2.5G"} {
+		if got := formatShort(n); got != want {
+			t.Errorf("formatShort(%d) = %q, want %q", n, got, want)
+		}
+	}
+}

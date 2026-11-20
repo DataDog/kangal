@@ -289,11 +289,11 @@ display does not change the records, stdout or the exit code.
   keep only those: `sudo --preserve-env=TERM_PROGRAM,LC_TERMINAL,NO_COLOR`.
 - Each shared source has one line with its entry or line count. The modules
   that read it show under it as a tree. Each module has one line with the
-  number of records that Kangal wrote. A long list of the other modules uses
-  two columns. `○` is pending, a
-  turning circle is running, `✓` is done, `!` is partial and `✗` is failed.
-  A module is partial when its `collection_status` record has
-  `partial: true`.
+  number of records that Kangal wrote. A long list uses two columns, and a
+  source with its tree stays in one column. `○` is pending, a turning circle
+  is running, `✓` is done, `!` is partial and `✗` is failed. A legend under
+  the bar gives these symbols. A module is partial when its
+  `collection_status` record has `partial: true`.
 - In a short terminal, the display first removes the log lines. Then the
   list keeps the running, partial and failed lines that fit, and counts the
   others. In a very short terminal, only the bar shows.
