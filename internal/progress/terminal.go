@@ -29,9 +29,12 @@ const (
 // Terminal describes what the display can use on stderr.
 type Terminal struct {
 	Width, Height int
-	TrueColor     bool
-	NoColor       bool
-	Image         ImageProtocol
+	// CellAspect is the cell height divided by the cell width. 0 means not
+	// known; the display then uses 2.
+	CellAspect float64
+	TrueColor  bool
+	NoColor    bool
+	Image      ImageProtocol
 }
 
 // IsTerminal reports whether f is a terminal.
@@ -50,12 +53,22 @@ func Size(f *os.File) (width, height int) {
 	return int(ws.Col), int(ws.Row)
 }
 
+// cellAspect returns the cell height divided by the cell width of the
+// terminal f, from the pixel size that the terminal reports, or 0.
+func cellAspect(f *os.File) float64 {
+	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 || ws.Row == 0 || ws.Xpixel == 0 || ws.Ypixel == 0 {
+		return 0
+	}
+	return (float64(ws.Ypixel) / float64(ws.Row)) / (float64(ws.Xpixel) / float64(ws.Col))
+}
+
 // Detect describes the terminal on f. getenv gives the environment, and
 // query, when not nil, asks the terminal on /dev/tty for Kitty graphics
 // support. The environment is only a hint: sudo removes most of it.
 func Detect(f *os.File, getenv func(string) string, query func() bool) Terminal {
 	width, height := Size(f)
-	t := Terminal{Width: width, Height: height}
+	t := Terminal{Width: width, Height: height, CellAspect: cellAspect(f)}
 	t.NoColor = getenv("NO_COLOR") != ""
 	if t.NoColor {
 		return t // no colour: no logo image and no coloured blocks

@@ -36,7 +36,8 @@ func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes
 
 func TestHalfBlockLogoSize(t *testing.T) {
 	for _, trueColor := range []bool{true, false} {
-		lines, err := halfBlockLogo(trueColor)
+		cols := logoCols(0)
+		lines, err := halfBlockLogo(cols, trueColor)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -44,11 +45,11 @@ func TestHalfBlockLogoSize(t *testing.T) {
 			t.Fatalf("trueColor=%v: %d lines, want %d", trueColor, len(lines), logoRows)
 		}
 		for i, line := range lines {
-			if n := utf8.RuneCountInString(visible(line)); n != logoCols {
-				t.Errorf("trueColor=%v line %d: %d cells, want %d", trueColor, i, n, logoCols)
+			if n := utf8.RuneCountInString(visible(line)); n != cols {
+				t.Errorf("trueColor=%v line %d: %d cells, want %d", trueColor, i, n, cols)
 			}
 		}
-		again, _ := halfBlockLogo(trueColor)
+		again, _ := halfBlockLogo(cols, trueColor)
 		if strings.Join(again, "\n") != strings.Join(lines, "\n") {
 			t.Error("halfBlockLogo is not deterministic")
 		}
@@ -57,7 +58,7 @@ func TestHalfBlockLogoSize(t *testing.T) {
 
 func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 	seq := kittyLogo()
-	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,c=10,r=6,C=1,q=2,m=1;") {
+	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,r=8,C=1,q=2,m=1;") {
 		t.Fatalf("kitty logo starts with %q", seq[:40])
 	}
 	chunks := regexp.MustCompile(`\x1b_G(?:[^;]*);([A-Za-z0-9+/=]*)\x1b\\`).FindAllStringSubmatch(seq, -1)
@@ -75,8 +76,8 @@ func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 }
 
 func TestITerm2LogoHasTheImageSize(t *testing.T) {
-	seq := iterm2Logo()
-	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=10;height=6;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
+	seq := iterm2Logo(logoCols(0))
+	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=14;height=8;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
 		t.Fatalf("iterm2 logo framing = %q…", seq[:60])
 	}
 }
@@ -392,5 +393,35 @@ func TestLogLinesDropControlCharacters(t *testing.T) {
 	}
 	if got, want := d.log[0], "DBG a bc]0;titlede"; got != want {
 		t.Errorf("log line = %q, want %q", got, want)
+	}
+}
+
+// The logo width keeps the shape of the PNG for the cell shape that the
+// terminal reports, so the image is not squeezed or stretched.
+func TestLogoColsKeepThePNGShape(t *testing.T) {
+	for _, aspect := range []float64{0, 2, 2.2, 2.5} {
+		cols := logoCols(aspect)
+		cellAspect := aspect
+		if cellAspect == 0 {
+			cellAspect = 2
+		}
+		// Width over height of the logo box, in pixels of one cell width.
+		got := float64(cols) / (logoRows * cellAspect)
+		want := float64(logoPixelsW) / logoPixelsH
+		if diff := got/want - 1; diff > 0.07 || diff < -0.07 {
+			t.Errorf("aspect %v: %d cols give a shape off by %.0f%%", aspect, cols, diff*100)
+		}
+	}
+}
+
+// The six header lines sit in the middle of the taller logo.
+func TestHeaderCentresTextNextToLogo(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true}, false)
+	lines := strings.Split(visible(d.renderHeader()), "\n")
+	if !strings.Contains(lines[1], "Kangal abc123") || !strings.Contains(lines[2], "macOS Forensics") || !strings.Contains(lines[6], "output") {
+		t.Errorf("header lines = %q", lines[:logoRows])
+	}
+	if strings.Contains(lines[0], "Kangal") || strings.Contains(lines[7], "output") {
+		t.Errorf("text is not centred: %q", lines[:logoRows])
 	}
 }

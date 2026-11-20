@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"image/color"
 	"image/png"
+	"math"
 	"strings"
 )
 
@@ -18,17 +19,29 @@ import (
 //go:embed logo.png
 var logoPNG []byte
 
-// Logo size in terminal cells: six rows, the height of the header text.
-// A cell is about twice as tall as wide, so 10 x 6 cells keep the shape of
-// the 160 x 184 pixel PNG.
+// logoRows is the logo height in terminal rows. It is a little taller than
+// the six header lines, so the logo anchors the header.
+const logoRows = 8
+
+// Size of the embedded PNG in pixels.
 const (
-	logoCols = 10
-	logoRows = 6
+	logoPixelsW = 160
+	logoPixelsH = 184
 )
 
-// kittyLogo draws the PNG with the Kitty graphics protocol in logoCols x
-// logoRows cells. C=1 keeps the cursor where it was, so the caller can write
-// the details next to the image.
+// logoCols returns the logo width in cells that keeps the shape of the PNG.
+// aspect is the cell height divided by the cell width; 0 means 2, the usual
+// cell shape.
+func logoCols(aspect float64) int {
+	if aspect <= 0 {
+		aspect = 2
+	}
+	return max(int(math.Round(logoRows*aspect*logoPixelsW/logoPixelsH)), 1)
+}
+
+// kittyLogo draws the PNG with the Kitty graphics protocol in logoRows rows.
+// It gives no width, so the terminal keeps the shape of the image. C=1 keeps
+// the cursor where it was, so the caller can write the details next to it.
 func kittyLogo() string {
 	data := base64.StdEncoding.EncodeToString(logoPNG)
 	var b strings.Builder
@@ -40,7 +53,7 @@ func kittyLogo() string {
 			more = 1
 		}
 		if i == 0 {
-			fmt.Fprintf(&b, "\x1b_Ga=T,f=100,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\", logoCols, logoRows, more, data[i:end])
+			fmt.Fprintf(&b, "\x1b_Ga=T,f=100,r=%d,C=1,q=2,m=%d;%s\x1b\\", logoRows, more, data[i:end])
 		} else {
 			fmt.Fprintf(&b, "\x1b_Gm=%d;%s\x1b\\", more, data[i:end])
 		}
@@ -48,25 +61,25 @@ func kittyLogo() string {
 	return b.String()
 }
 
-// iterm2Logo draws the PNG with the iTerm2 inline image protocol in
-// logoCols x logoRows cells. The cursor moves below the image.
-func iterm2Logo() string {
+// iterm2Logo draws the PNG with the iTerm2 inline image protocol in a box of
+// cols x logoRows cells, keeping its shape. The cursor moves below the image.
+func iterm2Logo(cols int) string {
 	return fmt.Sprintf("\x1b]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1;size=%d:%s\a",
-		logoCols, logoRows, len(logoPNG), base64.StdEncoding.EncodeToString(logoPNG))
+		cols, logoRows, len(logoPNG), base64.StdEncoding.EncodeToString(logoPNG))
 }
 
-// halfBlockLogo draws the logo in logoRows lines of logoCols cells. Each
+// halfBlockLogo draws the logo in logoRows lines of cols cells. Each
 // cell is "▀": the upper pixel is the text colour and the lower pixel is the
 // background colour. A transparent pixel keeps the terminal background.
-func halfBlockLogo(trueColor bool) ([]string, error) {
+func halfBlockLogo(cols int, trueColor bool) ([]string, error) {
 	img, err := png.Decode(bytes.NewReader(logoPNG))
 	if err != nil {
 		return nil, err
 	}
 	b := img.Bounds()
-	// Keep the aspect ratio: a cell is about twice as tall as it is wide,
-	// and each cell holds two pixels, so the pixel grid is square.
-	pixelsW, pixelsH := logoCols, logoRows*2
+	// Each cell holds two pixels, one above the other. cols comes from
+	// logoCols, so the grid keeps the shape of the PNG.
+	pixelsW, pixelsH := cols, logoRows*2
 	sample := func(px, py int) (color.NRGBA, bool) {
 		x0, x1 := b.Min.X+px*b.Dx()/pixelsW, b.Min.X+(px+1)*b.Dx()/pixelsW
 		y0, y1 := b.Min.Y+py*b.Dy()/pixelsH, b.Min.Y+(py+1)*b.Dy()/pixelsH
@@ -89,7 +102,7 @@ func halfBlockLogo(trueColor bool) ([]string, error) {
 	lines := make([]string, 0, logoRows)
 	for row := 0; row < logoRows; row++ {
 		var line strings.Builder
-		for col := 0; col < logoCols; col++ {
+		for col := 0; col < cols; col++ {
 			top, topOK := sample(col, row*2)
 			bottom, bottomOK := sample(col, row*2+1)
 			switch {

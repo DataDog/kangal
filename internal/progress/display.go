@@ -483,8 +483,8 @@ func (d *Display) summaryLines(s Summary) []string {
 const subtitle = "macOS Forensics"
 
 // renderHeader draws the logo with six lines next to it: the title with the
-// version, the subtitle, and the run details. The logo is six rows tall, so
-// the text and the logo have the same height.
+// version, the subtitle, and the run details. The logo is a little taller
+// than the text, and the text is centred next to it.
 func (d *Display) renderHeader() string {
 	details := []string{
 		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, d.header.Version),
@@ -494,27 +494,30 @@ func (d *Display) renderHeader() string {
 		"modules    " + d.header.Modules,
 		"output     " + d.header.Output,
 	}
-	detail := func(i int) string {
-		if i < len(details) {
+	// Centre the text next to the taller logo.
+	top := (logoRows - len(details)) / 2
+	detail := func(row int) string {
+		if i := row - top; i >= 0 && i < len(details) {
 			return details[i]
 		}
 		return ""
 	}
+	cols := logoCols(d.term.CellAspect)
 	var b strings.Builder
 	switch d.term.Image {
 	case ImageKitty:
 		b.WriteString(kittyLogo())
 		for i := 0; i < logoRows; i++ {
-			fmt.Fprintf(&b, "\x1b[%dC %s\n", logoCols+1, detail(i))
+			fmt.Fprintf(&b, "\x1b[%dC %s\n", cols+1, detail(i))
 		}
 	case ImageITerm2:
-		b.WriteString(iterm2Logo())
+		b.WriteString(iterm2Logo(cols))
 		fmt.Fprintf(&b, "\r\x1b[%dA", logoRows-1)
 		for i := 0; i < logoRows; i++ {
-			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", logoCols+1, detail(i))
+			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", cols+1, detail(i))
 		}
 	default:
-		logo, err := halfBlockLogo(d.term.TrueColor)
+		logo, err := halfBlockLogo(cols, d.term.TrueColor)
 		if err != nil || d.term.NoColor {
 			for _, text := range details {
 				b.WriteString("  " + text + "\n")
