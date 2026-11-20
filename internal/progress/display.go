@@ -316,7 +316,9 @@ func (d *Display) Write(p []byte) (int, error) {
 }
 
 // printable replaces tabs with a space and drops other control characters,
-// so a log line cannot move the cursor or change the terminal.
+// so a log line, a header value or a result line cannot move the cursor or
+// change the terminal. Only the display changes; the records keep the
+// values.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
@@ -653,14 +655,33 @@ func (d *Display) rowLine(r *row, prefix string, width int) string {
 	case r.unit == "" && r.state != statePending:
 		detail = formatCount(count)
 	}
-	line := fmt.Sprintf("%s%s %-*s  %10s", prefix, symbol, width, r.name, detail)
+	label := ""
 	switch r.state {
 	case statePartial:
-		line += "  " + d.paint(yellow, "partial")
+		label = "  " + d.paint(yellow, "partial")
 	case stateFailed:
-		line += "  " + d.paint(red, "failed")
+		label = "  " + d.paint(red, "failed")
 	}
+	// In a narrow terminal, the name gets shorter, so the count and the
+	// state stay whole.
+	name := r.name
+	if avail := d.term.Width - 1; avail > 0 {
+		fixed := lineWidth(prefix) + 2 + 2 + max(10, len(detail)) + lineWidth(label)
+		width = min(width, max(avail-fixed, 1))
+		name = shorten(name, width)
+	}
+	line := fmt.Sprintf("%s%s %-*s  %10s", prefix, symbol, width, name, detail) + label
 	return strings.TrimRight(line, " ")
+}
+
+// shorten cuts s to at most width runes, with "…" as the last rune when it
+// cuts.
+func shorten(s string, width int) string {
+	runes := []rune(s)
+	if len(runes) <= width {
+		return s
+	}
+	return string(runes[:max(width-1, 0)]) + "…"
 }
 
 func (d *Display) symbol(s state) string {
@@ -694,7 +715,7 @@ func (d *Display) barLine() string {
 	bar := d.paint(d.tan(), strings.Repeat("█", filled)) + d.paint(grey, strings.Repeat("░", barWidth-filled))
 	group := ""
 	if d.header.Group != "" {
-		group = d.header.Group + "  "
+		group = printable(d.header.Group) + "  "
 	}
 	return fmt.Sprintf("  %s  %s%d/%d  %d%%  %s  %s records", bar, group, finished, total, percent,
 		formatElapsed(d.now().Sub(d.start)), formatCount(d.records))
@@ -720,7 +741,7 @@ func (d *Display) summaryLines(s Summary) []string {
 		}
 	}
 	for _, result := range s.Results {
-		lines = append(lines, "  "+result)
+		lines = append(lines, "  "+printable(result)) // a path can hold control characters
 	}
 	return lines
 }
@@ -733,11 +754,11 @@ const subtitle = "macOS Forensics"
 // than the text, and the text is centred next to it.
 func (d *Display) renderHeader() string {
 	details := []string{
-		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, d.header.Version),
+		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, printable(d.header.Version)),
 		d.paint(d.tan(), subtitle),
-		"host       " + d.header.Host,
-		"collection " + d.header.CollectionID,
-		"output     " + d.header.Output,
+		"host       " + printable(d.header.Host),
+		"collection " + printable(d.header.CollectionID),
+		"output     " + printable(d.header.Output),
 	}
 	// Centre the text next to the taller logo.
 	top := (logoRows - len(details)) / 2

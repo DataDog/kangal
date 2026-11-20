@@ -589,3 +589,46 @@ func visibleWidth(s string) int {
 	}
 	return n
 }
+
+// A one-column row shortens a long name, not the count.
+func TestOneColumnRowKeepsTheCountWhole(t *testing.T) {
+	modules := []string{"directory_service_plugins", "authorization_plugins"}
+	for width := 40; width <= 120; width++ {
+		d := New(&bytes.Buffer{}, plainTerminal(width, 40), Header{}, []string{"filesystem"}, modules, false)
+		d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"authorization_plugins"}})
+		for _, name := range modules {
+			d.ModuleStarted(name)
+			d.ModulePartial(name)
+			d.byName[name].count = 12_345_678
+		}
+		for _, line := range d.fullListLines() {
+			got := visible(d.fit(line))
+			if strings.Contains(got, "plugins") || strings.Contains(got, "…") {
+				if !strings.Contains(got, "12,345,678") {
+					t.Errorf("width %d: %q, want the count 12,345,678", width, got)
+				}
+			}
+		}
+	}
+}
+
+// Control characters in the header and the upload result lines cannot move
+// the cursor or change the terminal.
+func TestHeaderAndResultsDropControlCharacters(t *testing.T) {
+	var out bytes.Buffer
+	d := New(&out, plainTerminal(100, 40), Header{Version: "v1\x1b[2J", Host: "host\r\x1b]0;x\a", CollectionID: "id\n2", Group: "tri\x1bage", Output: "out\x1b[1A.tar"},
+		nil, []string{"at_jobs"}, false)
+	d.Start()
+	d.Finish(Summary{Results: []string{"uploaded: a\x1b[2Kb.tar (sha1 abc)"}})
+	text := out.String()
+	for _, bad := range []string{"\x1b[2J", "host\r", "\x1b]0;", "\x1b[1A", "\x1b[2K", "id\n2", "tri\x1bage"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("output has %q", bad)
+		}
+	}
+	for _, want := range []string{"host]0;x", "id2", "out[1A.tar", "uploaded: a[2Kb.tar (sha1 abc)"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output has no %q", want)
+		}
+	}
+}
