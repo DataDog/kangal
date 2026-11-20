@@ -34,28 +34,6 @@ func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes
 	return d, &out
 }
 
-func TestHalfBlockLogoSize(t *testing.T) {
-	for _, trueColor := range []bool{true, false} {
-		cols := logoCols(0)
-		lines, err := halfBlockLogo(cols, trueColor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(lines) != logoRows {
-			t.Fatalf("trueColor=%v: %d lines, want %d", trueColor, len(lines), logoRows)
-		}
-		for i, line := range lines {
-			if n := utf8.RuneCountInString(visible(line)); n != cols {
-				t.Errorf("trueColor=%v line %d: %d cells, want %d", trueColor, i, n, cols)
-			}
-		}
-		again, _ := halfBlockLogo(cols, trueColor)
-		if strings.Join(again, "\n") != strings.Join(lines, "\n") {
-			t.Error("halfBlockLogo is not deterministic")
-		}
-	}
-}
-
 func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 	seq := kittyLogo()
 	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,r=7,C=1,q=2,m=1;") {
@@ -417,8 +395,10 @@ func TestLogoColsKeepThePNGShape(t *testing.T) {
 // The five header lines sit in the middle of the taller logo, and the
 // header has no modules line: the bar and the list give the modules.
 func TestHeaderCentresTextNextToLogo(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true}, false)
-	lines := strings.Split(visible(d.renderHeader()), "\n")
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true, Image: ImageKitty}, false)
+	header := d.renderHeader()
+	header = header[strings.LastIndex(header, "\x1b\\")+2:] // drop the image
+	lines := strings.Split(visible(header), "\n")
 	if !strings.Contains(lines[1], "Kangal abc123") || !strings.Contains(lines[2], "macOS Forensics") || !strings.Contains(lines[5], "output") {
 		t.Errorf("header lines = %q", lines[:logoRows])
 	}
@@ -503,6 +483,20 @@ func TestFormatShort(t *testing.T) {
 	for n, want := range map[int64]string{0: "0", 9_999: "9,999", 41_230: "41.2k", 12_867_968: "12.9M", 2_500_000_000: "2.5G"} {
 		if got := formatShort(n); got != want {
 			t.Errorf("formatShort(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestHeaderWithoutImageIsTextOnly(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true}, false)
+	header := d.renderHeader()
+	if strings.ContainsAny(header, "▀▄") {
+		t.Errorf("header has block characters, want text only:\n%s", header)
+	}
+	got := visible(header)
+	for _, want := range []string{"  Kangal abc123\n", "  macOS Forensics\n", "  host       host1\n", "  collection run-1\n", "  output     x.tar\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("header has no %q:\n%s", want, got)
 		}
 	}
 }

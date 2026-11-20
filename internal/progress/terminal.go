@@ -18,7 +18,7 @@ import (
 type ImageProtocol int
 
 const (
-	// ImageNone means the terminal draws the half-block logo.
+	// ImageNone means the terminal cannot draw images: the header is text only.
 	ImageNone ImageProtocol = iota
 	// ImageKitty is the Kitty graphics protocol (kitty, Ghostty, WezTerm).
 	ImageKitty
@@ -71,7 +71,7 @@ func Detect(f *os.File, getenv func(string) string, query func() bool) Terminal 
 	t := Terminal{Width: width, Height: height, CellAspect: cellAspect(f)}
 	t.NoColor = getenv("NO_COLOR") != ""
 	if t.NoColor {
-		return t // no colour: no logo image and no coloured blocks
+		return t // no colour: no logo image
 	}
 	t.Image = imageFromEnv(getenv)
 	if t.Image == ImageNone && query != nil && query() {

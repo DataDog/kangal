@@ -709,15 +709,10 @@ func (d *Display) renderHeader() string {
 			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", cols+1, detail(i))
 		}
 	default:
-		logo, err := halfBlockLogo(cols, d.term.TrueColor)
-		if err != nil || d.term.NoColor {
-			for _, text := range details {
-				b.WriteString("  " + text + "\n")
-			}
-			break
-		}
-		for i, line := range logo {
-			b.WriteString(line + "  " + detail(i) + "\n")
+		// Without an image protocol, the header is text only: a logo of
+		// 7 rows in block characters does not show the shape.
+		for _, text := range details {
+			b.WriteString("  " + text + "\n")
 		}
 	}
 	b.WriteString("\n")
