@@ -56,7 +56,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	st := collection.NewStatus(env, emit)
 	st.Set("scope", "installed_bundles_in_declared_roots")
 	st.Set("home_scope", "discovered_local_accounts")
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -243,7 +243,6 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			partial := data["partial"] == true
 			event, desc := time.Now().UTC(), "collection time; source modification time unavailable"
 			if statErr == nil {
 				event = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC()
@@ -255,9 +254,6 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 				return err
 			}
 			st.Add("bundles_emitted", 1)
-			if partial {
-				st.Add("evidence_partial_emitted", 1)
-			}
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {

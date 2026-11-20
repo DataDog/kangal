@@ -70,7 +70,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		snapshot = run.Snapshot()
 	}
 	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID(), CollectedAt: time.Now().UTC()}, emit)
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -219,14 +219,10 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			partial := data["partial"] == true
 			if err := scan.record(root, path, "bundle", data, event, description); err != nil {
 				return err
 			}
 			scan.st.Add("bundles_emitted", 1)
-			if partial {
-				scan.st.Add("evidence_partial_emitted", 1)
-			}
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {

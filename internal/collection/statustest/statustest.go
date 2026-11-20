@@ -173,7 +173,89 @@ func Validate(recs []types.Record) error {
 	if partial && termination == collection.TerminationCompleted && len(collection.PartialReasons(data)) == 0 {
 		fail("status is completed and partial, but no partial reason comes from its standard fields")
 	}
+
+	sourceErrors, _ := data["source_errors"].(map[string]string)
+	evidencePartial := 0
+	for i, rec := range recs[:statusAt] {
+		switch rec.Data["record_kind"] {
+		case collection.ErrorRecordKind:
+			validateErrorRecord(i+1, rec, sourceErrors, fail)
+		case collection.ExcludedRecordKind:
+			validateExcludedRecord(i+1, rec, fail)
+		}
+		if rec.Data["evidence_partial"] == true {
+			evidencePartial++
+		}
+	}
+	counted := int64(0)
+	if v, present := data[collection.EvidencePartialCounter]; present {
+		n, ok := integer(v)
+		if !ok {
+			fail("status %s = %#v, want an integer", collection.EvidencePartialCounter, v)
+		}
+		counted = n
+	}
+	if counted != int64(evidencePartial) {
+		fail("status %s = %d, want %d: the number of records with evidence_partial true (collection.Status.Emit counts them; modules must not)",
+			collection.EvidencePartialCounter, counted, evidencePartial)
+	}
+	if evidencePartial > 0 && !partial {
+		fail("status partial is false, but %d records have evidence_partial true", evidencePartial)
+	}
 	return errors.Join(errs...)
+}
+
+// validateErrorRecord checks that a collection_error record has the R1
+// shape: record_kind, source, error and an optional path, the event_time_desc
+// collection.ErrorEventTimeDesc, and a source in source_errors. Build it with
+// collection.Status.SourceFailure.
+func validateErrorRecord(n int, rec types.Record, sourceErrors map[string]string, fail func(string, ...any)) {
+	source := requireString(n, rec, "collection_error", "source", fail)
+	requireString(n, rec, "collection_error", "error", fail)
+	if v, present := rec.Data["path"]; present {
+		if text, ok := v.(string); !ok || text == "" {
+			fail("record %d collection_error path = %#v, want a non-empty string or no path key", n, v)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(rec.Data)) {
+		switch key {
+		case "record_kind", "source", "error", "path":
+		default:
+			fail("record %d collection_error has key %q, want only record_kind, source, error and path (the stage goes into the error text)", n, key)
+		}
+	}
+	if rec.EventTimeDesc != collection.ErrorEventTimeDesc {
+		fail("record %d collection_error event_time_desc = %q, want %q", n, rec.EventTimeDesc, collection.ErrorEventTimeDesc)
+	}
+	if source != "" {
+		if _, ok := sourceErrors[source]; !ok {
+			fail("record %d collection_error source %q is not a key of status source_errors", n, source)
+		}
+	}
+}
+
+// validateExcludedRecord checks that an excluded_entry record has exactly
+// record_kind, path and reason (R6).
+func validateExcludedRecord(n int, rec types.Record, fail func(string, ...any)) {
+	requireString(n, rec, "excluded_entry", "path", fail)
+	requireString(n, rec, "excluded_entry", "reason", fail)
+	for _, key := range slices.Sorted(maps.Keys(rec.Data)) {
+		switch key {
+		case "record_kind", "path", "reason":
+		default:
+			fail("record %d excluded_entry has key %q, want only record_kind, path and reason", n, key)
+		}
+	}
+}
+
+// requireString checks that rec.Data[key] is a non-empty string and returns
+// it.
+func requireString(n int, rec types.Record, kind, key string, fail func(string, ...any)) string {
+	text, ok := rec.Data[key].(string)
+	if !ok || text == "" {
+		fail("record %d %s %s = %#v, want a non-empty string", n, kind, key, rec.Data[key])
+	}
+	return text
 }
 
 // validateIssues checks source_issues and returns its length.

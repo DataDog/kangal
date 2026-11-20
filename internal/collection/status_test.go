@@ -96,11 +96,12 @@ func TestStatusCompletedEnvelopeAndStandardKeys(t *testing.T) {
 		t.Errorf("EventTimeDesc = %q", rec.EventTimeDesc)
 	}
 	want := map[string]any{
-		"record_kind":        collection.StatusRecordKind,
-		"termination":        collection.TerminationCompleted,
-		"partial":            false,
-		"records_emitted":    1,
-		"source_issue_count": 0,
+		"record_kind":              collection.StatusRecordKind,
+		"termination":              collection.TerminationCompleted,
+		"partial":                  false,
+		"records_emitted":          1,
+		"source_issue_count":       0,
+		"evidence_partial_emitted": 0,
 	}
 	if !reflect.DeepEqual(rec.Data, want) {
 		t.Errorf("data = %#v, want %#v", rec.Data, want)
@@ -691,6 +692,7 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		"backpressure_events":               7,
 		"backpressure_duration_ms":          int64(1500),
 		"source_issue_count":                4,
+		"evidence_partial_emitted":          0,
 		"source_issues": []map[string]any{
 			{"kind": "read", "path": "/mine", "error": "permission denied"},
 			{"kind": "symlink_not_followed", "path": "/l", "error": ""},
@@ -764,6 +766,7 @@ func TestStatusAddUnifiedLogSummary(t *testing.T) {
 		"stderr":                   "warn",
 		"stderr_truncated":         true,
 		"source_issue_count":       1,
+		"evidence_partial_emitted": 0,
 		"source_issues": []map[string]any{
 			{"kind": "reported_count_unparsed", "path": "", "error": "log reported a count that is not an integer: x (string)"},
 		},
@@ -908,5 +911,168 @@ func TestSinkErrorUnwrap(t *testing.T) {
 	err := &collection.SinkError{Err: sentinel}
 	if err.Error() != "x" || !errors.Is(err, sentinel) {
 		t.Errorf("SinkError = %q, Is = %v", err.Error(), errors.Is(err, sentinel))
+	}
+}
+
+func TestStatusSourceFailureRecordsErrorAndEmitsRecord(t *testing.T) {
+	sink := &recordSink{}
+	env := statusTestEnvelope()
+	env.CollectedAt = statusTestTime.Add(500 * time.Millisecond)
+	st := collection.NewStatus(env, sink.fn)
+	if err := st.SourceFailure("/Library/x", "/Library/x", "open", errors.New("permission denied")); err != nil {
+		t.Fatalf("SourceFailure = %v", err)
+	}
+	if err := st.SourceFailure("/Library/x", "/Library/x", "read", errors.New("short read")); err != nil {
+		t.Fatalf("SourceFailure = %v", err)
+	}
+	if err := st.SourceFailure("lsof", "", "run", errors.New("exit status 1")); err != nil {
+		t.Fatalf("SourceFailure = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.records) != 4 {
+		t.Fatalf("records = %d, want 4", len(sink.records))
+	}
+	wantData := []map[string]any{
+		{"record_kind": collection.ErrorRecordKind, "source": "/Library/x", "error": "open: permission denied", "path": "/Library/x"},
+		{"record_kind": collection.ErrorRecordKind, "source": "/Library/x", "error": "read: short read", "path": "/Library/x"},
+		{"record_kind": collection.ErrorRecordKind, "source": "lsof", "error": "run: exit status 1"},
+	}
+	wantPaths := []string{"/Library/x", "/Library/x", ""}
+	for i, want := range wantData {
+		rec := sink.records[i]
+		if !reflect.DeepEqual(rec.Data, want) {
+			t.Errorf("record %d data = %#v, want %#v", i, rec.Data, want)
+		}
+		if rec.Module != "example" || rec.Category != "system" || rec.Hostname != "host" ||
+			rec.CollectionID != "collection" || rec.Tool != "kangal" || rec.ToolVersion != types.Version {
+			t.Errorf("record %d envelope = %+v", i, rec)
+		}
+		if !rec.Collected.Equal(env.CollectedAt) || !rec.EventTime.Equal(env.CollectedAt) {
+			t.Errorf("record %d Collected = %v, EventTime = %v, want %v", i, rec.Collected, rec.EventTime, env.CollectedAt)
+		}
+		if rec.EventTimeDesc != collection.ErrorEventTimeDesc || collection.ErrorEventTimeDesc != "collection_time (source error)" {
+			t.Errorf("record %d EventTimeDesc = %q", i, rec.EventTimeDesc)
+		}
+		if rec.SourcePath != wantPaths[i] {
+			t.Errorf("record %d SourcePath = %q, want %q", i, rec.SourcePath, wantPaths[i])
+		}
+	}
+	data := sink.status(t).Data
+	wantErrors := map[string]string{
+		"/Library/x": "open: permission denied; read: short read",
+		"lsof":       "run: exit status 1",
+	}
+	if !reflect.DeepEqual(data["source_errors"], wantErrors) {
+		t.Errorf("source_errors = %#v, want %#v", data["source_errors"], wantErrors)
+	}
+	if data["partial"] != true || data["records_emitted"] != 3 {
+		t.Errorf("partial = %v, records_emitted = %v, want true and 3", data["partial"], data["records_emitted"])
+	}
+}
+
+func TestStatusSourceFailureReturnsSinkError(t *testing.T) {
+	sink := &recordSink{failAt: 1}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	err := st.SourceFailure("dscl", "", "run", errors.New("x"))
+	var sinkErr *collection.SinkError
+	if !errors.As(err, &sinkErr) || !errors.Is(err, sink.err) {
+		t.Fatalf("SourceFailure = %v, want the *SinkError", err)
+	}
+}
+
+func TestStatusExcludedCountsAndEmitsRecord(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	if err := st.Excluded("roots_excluded", "/System/Volumes/Data", "firmlink duplicate"); err != nil {
+		t.Fatalf("Excluded = %v", err)
+	}
+	if err := st.Excluded("roots_excluded", "/dev", "device files"); err != nil {
+		t.Fatalf("Excluded = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.records) != 3 {
+		t.Fatalf("records = %d, want 3", len(sink.records))
+	}
+	rec := sink.records[0]
+	want := map[string]any{"record_kind": collection.ExcludedRecordKind, "path": "/System/Volumes/Data", "reason": "firmlink duplicate"}
+	if !reflect.DeepEqual(rec.Data, want) || collection.ExcludedRecordKind != "excluded_entry" {
+		t.Errorf("data = %#v, want %#v", rec.Data, want)
+	}
+	if rec.EventTimeDesc != collection.ExcludedEventTimeDesc || collection.ExcludedEventTimeDesc != "collection_time (excluded entry)" {
+		t.Errorf("EventTimeDesc = %q", rec.EventTimeDesc)
+	}
+	if rec.SourcePath != "/System/Volumes/Data" || rec.Module != "example" || rec.Category != "system" ||
+		rec.Hostname != "host" || rec.CollectionID != "collection" || rec.Tool != "kangal" ||
+		!rec.Collected.Equal(statusTestTime) || !rec.EventTime.Equal(statusTestTime) {
+		t.Errorf("envelope = %+v", rec)
+	}
+	data := sink.status(t).Data
+	if data["roots_excluded"] != 2 || data["partial"] != false {
+		t.Errorf("roots_excluded = %v, partial = %v, want 2 and false", data["roots_excluded"], data["partial"])
+	}
+}
+
+func TestStatusExcludedPanicsOnCounterWithoutExcludedSuffix(t *testing.T) {
+	for _, name := range []string{"roots_count", "excluded", "roots_errors", ""} {
+		t.Run(name, func(t *testing.T) {
+			st := collection.NewStatus(statusTestEnvelope(), (&recordSink{}).fn)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Excluded(%q) did not panic", name)
+				}
+			}()
+			_ = st.Excluded(name, "/p", "r")
+		})
+	}
+}
+
+func TestStatusEmitCountsEvidencePartialRecords(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	for _, v := range []any{true, false, "true", nil, true} {
+		data := map[string]any{"record_kind": "item"}
+		if v != nil {
+			data["evidence_partial"] = v
+		}
+		if err := st.Emit(types.Record{Module: "example", Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	data := sink.status(t).Data
+	if data["evidence_partial_emitted"] != 2 || data["partial"] != true {
+		t.Errorf("evidence_partial_emitted = %v, partial = %v, want 2 and true", data["evidence_partial_emitted"], data["partial"])
+	}
+	want := collection.Reasons{{Cause: collection.CauseOther, Source: "evidence_partial_emitted", Text: "2"}}
+	if got := collection.PartialReasons(data); !reflect.DeepEqual(got, want) {
+		t.Errorf("PartialReasons = %#v, want %#v", got, want)
+	}
+}
+
+func TestStatusAddPanicsOnEvidencePartialEmitted(t *testing.T) {
+	st := collection.NewStatus(statusTestEnvelope(), (&recordSink{}).fn)
+	defer func() {
+		if recover() == nil {
+			t.Error(`Add("evidence_partial_emitted") did not panic`)
+		}
+	}()
+	st.Add("evidence_partial_emitted", 1)
+}
+
+func TestPartialReasonsEvidencePartialEmitted(t *testing.T) {
+	data := map[string]any{"termination": "completed", "partial": true, "source_issue_count": 0, "evidence_partial_emitted": float64(3)}
+	want := collection.Reasons{{Cause: collection.CauseOther, Source: "evidence_partial_emitted", Text: "3"}}
+	if got := collection.PartialReasons(data); !reflect.DeepEqual(got, want) {
+		t.Errorf("PartialReasons = %#v, want %#v", got, want)
+	}
+	data["evidence_partial_emitted"] = 0
+	if got := collection.PartialReasons(data); len(got) != 0 {
+		t.Errorf("PartialReasons = %#v, want none for 0", got)
 	}
 }

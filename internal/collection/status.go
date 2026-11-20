@@ -28,6 +28,18 @@ const (
 	ErrorRecordKind = "collection_error"
 	// StatusEventTimeDesc is the event_time_desc of every status record.
 	StatusEventTimeDesc = "collection_time (status record)"
+	// ErrorEventTimeDesc is the event_time_desc of every collection_error
+	// record.
+	ErrorEventTimeDesc = "collection_time (source error)"
+	// ExcludedRecordKind is the record_kind of a record for one path that
+	// the module does not collect by design.
+	ExcludedRecordKind = "excluded_entry"
+	// ExcludedEventTimeDesc is the event_time_desc of every excluded_entry
+	// record.
+	ExcludedEventTimeDesc = "collection_time (excluded entry)"
+	// EvidencePartialCounter counts the records whose evidence_partial is
+	// true. Emit writes it. Add must not write it.
+	EvidencePartialCounter = "evidence_partial_emitted"
 	// MaxStatusIssues is the largest number of entries in source_issues.
 	MaxStatusIssues = 256 // BOUNDS
 	// TerminationCompleted means the module ran to its end.
@@ -67,9 +79,10 @@ var (
 
 	// reservedCounters are helper keys that Add must not write.
 	reservedCounters = map[string]bool{
-		"records_emitted":    true,
-		"source_issue_count": true,
-		"source_errors":      true,
+		"records_emitted":      true,
+		"source_issue_count":   true,
+		"source_errors":        true,
+		EvidencePartialCounter: true,
 	}
 
 	// reservedKeys are helper keys that Set must not write. Every key with
@@ -129,6 +142,9 @@ type Status struct {
 	sinkErr  *SinkError
 	finished bool
 	emitted  int
+	// evidencePartial counts the emitted records whose evidence_partial is
+	// true.
+	evidencePartial int
 
 	descriptive map[string]any
 	counters    map[string]int
@@ -163,8 +179,10 @@ func NewStatus(env StatusEnvelope, fn func(types.Record) error) *Status {
 }
 
 // Emit sends one record to the callback and counts it in records_emitted.
-// Evidence chunk records count too. After a callback error, Emit does not
-// call the callback again and returns the same *SinkError.
+// Evidence chunk records count too. A record whose evidence_partial is true
+// also counts in evidence_partial_emitted, which sets partial. After a
+// callback error, Emit does not call the callback again and returns the same
+// *SinkError.
 func (s *Status) Emit(rec types.Record) error {
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
@@ -188,7 +206,64 @@ func (s *Status) Emit(rec types.Record) error {
 		return s.sinkErr
 	}
 	s.emitted++
+	if rec.Data["evidence_partial"] == true {
+		s.evidencePartial++
+	}
 	return nil
+}
+
+// SourceFailure records one whole source that failed (R1). It writes
+// "<stage>: <err>" to source_errors[source], joined like SourceError, and
+// emits a collection_error record through Emit. The record has the status
+// envelope, the event_time_desc ErrorEventTimeDesc and the path as its
+// source path. path is optional. SourceFailure returns the error of Emit.
+func (s *Status) SourceFailure(source, path, stage string, err error) error {
+	text := emptySourceErrorText
+	if err != nil && err.Error() != "" {
+		text = err.Error()
+	}
+	if stage != "" {
+		text = stage + ": " + text
+	}
+	s.SourceError(source, text)
+	data := map[string]any{"record_kind": ErrorRecordKind, "source": source, "error": text}
+	if path != "" {
+		data["path"] = path
+	}
+	return s.Emit(s.envelopeRecord(path, ErrorEventTimeDesc, data))
+}
+
+// Excluded records one path that the module does not collect by design
+// (R6). It adds 1 to counter and emits an excluded_entry record through
+// Emit with the status envelope and the event_time_desc
+// ExcludedEventTimeDesc. An excluded path does not set partial. Excluded
+// panics when counter does not end in _excluded. It returns the error of
+// Emit.
+func (s *Status) Excluded(counter, path, reason string) error {
+	if !strings.HasSuffix(counter, "_excluded") || counter == "_excluded" {
+		panic(fmt.Sprintf("collection status: counter %q does not end in _excluded", counter))
+	}
+	s.Add(counter, 1)
+	data := map[string]any{"record_kind": ExcludedRecordKind, "path": path, "reason": reason}
+	return s.Emit(s.envelopeRecord(path, ExcludedEventTimeDesc, data))
+}
+
+// envelopeRecord returns a record with the status envelope. Collected and
+// EventTime are the status CollectedAt.
+func (s *Status) envelopeRecord(path, eventTimeDesc string, data map[string]any) types.Record {
+	return types.Record{
+		Module:        s.env.Module,
+		Category:      s.env.Category,
+		CollectionID:  s.env.CollectionID,
+		Hostname:      s.env.Hostname,
+		Collected:     s.env.CollectedAt,
+		EventTime:     s.env.CollectedAt,
+		EventTimeDesc: eventTimeDesc,
+		SourcePath:    path,
+		Tool:          "kangal",
+		ToolVersion:   types.Version,
+		Data:          data,
+	}
 }
 
 // Add adds n to a counter. It creates the key also when n is 0. The name must
@@ -453,6 +528,7 @@ func (s *Status) recordLocked(termination string) types.Record {
 	data["partial"] = s.partialLocked(termination)
 	data["records_emitted"] = s.emitted
 	data["source_issue_count"] = s.issueCount
+	data[EvidencePartialCounter] = s.evidencePartial // always present, like every counter
 	if len(s.sourceErrors) > 0 {
 		data["source_errors"] = maps.Clone(s.sourceErrors)
 	}
@@ -476,7 +552,7 @@ func (s *Status) recordLocked(termination string) types.Record {
 
 func (s *Status) partialLocked(termination string) bool {
 	if termination != TerminationCompleted || len(s.sourceErrors) > 0 || s.lossyIssues ||
-		s.filesystemLossy || s.unifiedLogLossy {
+		s.filesystemLossy || s.unifiedLogLossy || s.evidencePartial > 0 {
 		return true
 	}
 	for key, n := range s.counters {
@@ -571,7 +647,7 @@ type Reasons []Reason
 // PartialReasons returns the causes of a partial status record from its
 // standard fields: termination, source_errors, the source_issues that lose
 // evidence, the issues not in the sample, the _errors and _skipped counters
-// above 0, and stderr_truncated. It accepts the data of a record before and
+// above 0, evidence_partial_emitted above 0, and stderr_truncated. It accepts the data of a record before and
 // after a JSON round trip.
 func PartialReasons(data map[string]any) Reasons {
 	var reasons Reasons
@@ -597,7 +673,7 @@ func PartialReasons(data map[string]any) Reasons {
 	}
 
 	for _, key := range slices.Sorted(maps.Keys(data)) {
-		if !strings.HasSuffix(key, "_errors") && !strings.HasSuffix(key, "_skipped") {
+		if !strings.HasSuffix(key, "_errors") && !strings.HasSuffix(key, "_skipped") && key != EvidencePartialCounter {
 			continue
 		}
 		if n, ok := integerValue(data[key]); ok && n > 0 {

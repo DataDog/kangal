@@ -70,6 +70,68 @@ func dataRecord() types.Record {
 	return types.Record{Module: "m", Category: "c", Tool: "kangal", Data: map[string]any{"record_kind": "item"}}
 }
 
+// errorRecord is a collection_error record in the R1 shape. Its source is in
+// the source_errors of validStatusWithError.
+func errorRecord() types.Record {
+	return types.Record{
+		Module: "m", Category: "c", Tool: "kangal", Collected: fixedTime, EventTime: fixedTime,
+		EventTimeDesc: collection.ErrorEventTimeDesc, SourcePath: "/p",
+		Data: map[string]any{"record_kind": collection.ErrorRecordKind, "source": "/p", "error": "open: x", "path": "/p"},
+	}
+}
+
+func validStatusWithError() types.Record {
+	st := validStatus()
+	st.Data["partial"] = true
+	st.Data["source_errors"] = map[string]string{"/p": "open: x"}
+	return st
+}
+
+func excludedRecord() types.Record {
+	return types.Record{
+		Module: "m", Category: "c", Tool: "kangal", Collected: fixedTime, EventTime: fixedTime,
+		EventTimeDesc: collection.ExcludedEventTimeDesc, SourcePath: "/dev",
+		Data: map[string]any{"record_kind": collection.ExcludedRecordKind, "path": "/dev", "reason": "device files"},
+	}
+}
+
+func TestValidateAcceptsStandardRecordKinds(t *testing.T) {
+	recs := []types.Record{errorRecord(), excludedRecord(), dataRecord(), validStatusWithError()}
+	recs[2].Data["evidence_partial"] = true
+	recs[3].Data["records_emitted"] = 3
+	recs[3].Data["evidence_partial_emitted"] = 1
+	recs[3].Data["dirs_excluded"] = 1
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+func TestValidateAcceptsStatusHelperRecords(t *testing.T) {
+	var recs []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: "m", Category: "c", CollectedAt: fixedTime}, func(r types.Record) error {
+		recs = append(recs, r)
+		return nil
+	})
+	if err := st.SourceFailure("lsof", "", "run", errors.New("exit status 1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SourceFailure("/p", "/p", "open", errors.New("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Excluded("dirs_excluded", "/dev", "device files"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Emit(types.Record{Module: "m", Category: "c", Data: map[string]any{"record_kind": "item", "evidence_partial": true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
 func TestValidateAcceptsValidRecords(t *testing.T) {
 	if err := statustest.Validate([]types.Record{dataRecord(), validStatus()}); err != nil {
 		t.Fatalf("Validate = %v", err)
@@ -154,6 +216,67 @@ func TestValidateRejects(t *testing.T) {
 			return r
 		}, "banned"},
 		{"partial without reasons", func(r []types.Record) []types.Record { r[1].Data["partial"] = true; return r }, "reason"},
+		{"collection_error stage key", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].Data["stage"] = "open"
+			return r
+		}, "stage"},
+		{"collection_error other key", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].Data["kind"] = "dscl"
+			return r
+		}, "kind"},
+		{"collection_error event_time_desc", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].EventTimeDesc = "collection status at collection time"
+			return r
+		}, "event_time_desc"},
+		{"collection_error no source", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			delete(r[0].Data, "source")
+			return r
+		}, "source"},
+		{"collection_error no error", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			delete(r[0].Data, "error")
+			return r
+		}, "error"},
+		{"collection_error path not string", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].Data["path"] = 1
+			return r
+		}, "path"},
+		{"collection_error source not in source_errors", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[1].Data["source_errors"] = map[string]string{"other": "open: x"}
+			return r
+		}, "source_errors"},
+		{"excluded_entry no reason", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			delete(r[0].Data, "reason")
+			return r
+		}, "reason"},
+		{"excluded_entry extra key", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			r[0].Data["error"] = "x"
+			return r
+		}, "error"},
+		{"evidence_partial not counted", func(r []types.Record) []types.Record {
+			r[0].Data["evidence_partial"] = true
+			r[1].Data["partial"] = true
+			r[1].Data["read_errors"] = 1
+			return r
+		}, "evidence_partial_emitted"},
+		{"evidence_partial counted too high", func(r []types.Record) []types.Record {
+			r[1].Data["evidence_partial_emitted"] = 1
+			r[1].Data["partial"] = true
+			return r
+		}, "evidence_partial_emitted"},
+		{"evidence_partial counted, not partial", func(r []types.Record) []types.Record {
+			r[0].Data["evidence_partial"] = true
+			r[1].Data["evidence_partial_emitted"] = 1
+			return r
+		}, "partial"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

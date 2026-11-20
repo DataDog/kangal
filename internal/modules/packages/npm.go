@@ -274,7 +274,6 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"candidates_count", stats.candidates},
 		{"evidence_emitted", stats.evidenceRecords},
 		{"packages_emitted", stats.packageRecords},
-		{"evidence_partial_emitted", stats.partialRecords},
 		{"observation_errors", stats.observationErrors},
 		{"anchors_emitted", stats.anchors},
 		{"scope_containers_emitted", stats.scopeContainers},

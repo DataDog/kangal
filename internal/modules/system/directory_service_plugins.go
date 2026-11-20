@@ -63,7 +63,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 	}
 	st := collection.NewStatus(env, emit)
 	st.Add("roots_count", len(roots))
-	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "loaded_reports_emitted", "command_errors"} {
+	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "source_read_errors", "chunks_emitted", "loaded_reports_emitted", "command_errors"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -230,7 +230,6 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			partial := data["partial"] == true
 			event := time.Now().UTC()
 			desc := "collection time; source modification time unavailable"
 			if observationErr == nil {
@@ -241,9 +240,6 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 				return err
 			}
 			st.Add("bundles_emitted", 1)
-			if partial {
-				st.Add("evidence_partial_emitted", 1)
-			}
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
