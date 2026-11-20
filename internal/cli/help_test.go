@@ -5,6 +5,7 @@ package cli
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,10 +14,14 @@ import (
 
 func helpText(t *testing.T, name string) string {
 	t.Helper()
-	setHelpFlagText(rootCmd) // as Execute does
-	cmd, _, err := rootCmd.Find([]string{name})
-	if err != nil {
-		t.Fatalf("find %s: %v", name, err)
+	rootCmd.InitDefaultHelpCmd() // as Execute does
+	setHelpFlagText(rootCmd)
+	cmd := rootCmd
+	if name != "kangal" {
+		var err error
+		if cmd, _, err = rootCmd.Find([]string{name}); err != nil {
+			t.Fatalf("find %s: %v", name, err)
+		}
 	}
 	var out bytes.Buffer
 	cmd.SetOut(&out)
@@ -34,8 +39,8 @@ func TestCollectFlagsHaveHelpGroup(t *testing.T) {
 		if f.Name == "help" {
 			return
 		}
-		if _, ok := f.Annotations[helpGroupAnnotation]; !ok {
-			t.Errorf("--%s has no help group", f.Name)
+		if values := f.Annotations[helpGroupAnnotation]; len(values) == 0 || !slices.Contains(collectHelpGroups, values[0]) {
+			t.Errorf("--%s help group = %q, want one of %q", f.Name, values, collectHelpGroups)
 		}
 	})
 }
@@ -43,11 +48,8 @@ func TestCollectFlagsHaveHelpGroup(t *testing.T) {
 func TestCollectHelpShowsGroupsAndExamples(t *testing.T) {
 	text := helpText(t, "collect")
 	pos := 0
-	for _, header := range []string{"Usage:", "Examples:", "Collection:", "Output:", "Upload:", "Flags:"} {
-		i := strings.Index(text[pos:], "\n"+header+"\n")
-		if header == "Usage:" {
-			i = strings.Index(text[pos:], header)
-		}
+	for _, header := range []string{"Usage:", "Examples:", "Collection:", "Output:", "Upload:", "Flags:", "Global Flags:"} {
+		i := strings.Index(text[pos:], header+"\n")
 		if i < 0 {
 			t.Fatalf("collect help has no %q after position %d:\n%s", header, pos, text)
 		}
@@ -64,18 +66,56 @@ func TestCollectHelpShowsGroupsAndExamples(t *testing.T) {
 			t.Errorf("collect help has no example with %q", example)
 		}
 	}
-	if !strings.Contains(text, "⚠️") || !strings.Contains(text, "sudo -E") {
-		t.Error("collect help has no sudo -E warning for --s3-upload")
+	if usage := collectCmd.Flags().Lookup("s3-upload").Usage; !strings.Contains(usage, "⚠️ use sudo -E") {
+		t.Errorf("--s3-upload usage = %q, want the sudo -E warning", usage)
 	}
 }
 
-// Help text fits an 80-column terminal.
-func TestHelpLinesFitEightyColumns(t *testing.T) {
-	for _, name := range []string{"collect", "show", "list", "version"} {
-		for i, line := range strings.Split(helpText(t, name), "\n") {
-			if n := len([]rune(line)); n > 80 {
-				t.Errorf("%s help line %d has %d columns: %q", name, i+1, n, line)
-			}
+// Every command, also cobra's help command, has "show help for <command>",
+// and -v is a global flag in every build.
+func TestHelpFlagTextAndVerbose(t *testing.T) {
+	for _, name := range []string{"kangal", "collect", "show", "list", "version", "help"} {
+		helpText(t, "kangal")
+		cmd := rootCmd
+		if name != "kangal" {
+			cmd, _, _ = rootCmd.Find([]string{name})
 		}
+		if f := cmd.Flags().Lookup("help"); f == nil || f.Usage != "show help for "+cmd.Name() {
+			t.Errorf("%s -h usage = %v, want show help for %s", name, f, cmd.Name())
+		}
+	}
+	if f := rootCmd.PersistentFlags().Lookup("verbose"); f == nil || f.Shorthand != "v" {
+		t.Errorf("verbose flag = %v, want a persistent -v", f)
+	}
+}
+
+// wrapUsageTemplate must change cobra's template; a new cobra version with a
+// different template would otherwise leave help unwrapped.
+func TestUsageTemplateWrapsFlags(t *testing.T) {
+	if tpl := rootCmd.UsageTemplate(); strings.Count(tpl, "FlagUsagesWrapped") != 2 {
+		t.Errorf("root usage template does not wrap both flag lists:\n%s", tpl)
+	}
+}
+
+func TestSetHelpGroupRejectsUnknownGroup(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("setHelpGroup with an unknown group did not panic")
+		}
+	}()
+	setHelpGroup(collectCmd, "Outputs", "out")
+}
+
+// Help text fits an 80-column terminal, also in the profiling build. The
+// count is in runes: the only wide character, ⚠️, is 2 runes and 2 columns.
+func TestHelpLinesFitEightyColumns(t *testing.T) {
+	for _, name := range []string{"kangal", "collect", "show", "list", "version"} {
+		t.Run(name, func(t *testing.T) {
+			for i, line := range strings.Split(helpText(t, name), "\n") {
+				if n := len([]rune(line)); n > helpWidth {
+					t.Errorf("line %d has %d columns: %q", i+1, n, line)
+				}
+			}
+		})
 	}
 }

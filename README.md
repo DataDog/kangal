@@ -12,7 +12,7 @@ Collect browser artifacts:
 kangal collect -m browser
 ```
 
-Kangal writes the results to a timestamped directory, with files grouped by module category. Some sources require root access or Full Disk Access.
+Kangal writes one `<timestamp>-<host>-kangal.tar` file. It holds a timestamped directory with files grouped by module category. Some sources require root access or Full Disk Access.
 
 ## Documentation
 

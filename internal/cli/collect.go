@@ -31,19 +31,19 @@ func init() {
 	flags := collectCmd.Flags()
 	flags.SortFlags = false
 	flags.StringP("modules", "m", "", "modules or groups to run, comma-separated (see kangal list)")
-	flags.Int("concurrency", defaultModuleConcurrency, "modules that run at once; 0 means no limit")
+	flags.Int("concurrency", defaultModuleConcurrency, "maximum modules that run at the same time; 0 means no limit")
 	flags.String("collection-id", "", "ID for this run (default: a new UUID)")
-	flags.StringP("out", "o", "", "write all records to this one JSONL file")
+	flags.StringP("out", "o", "", "write all records to this one file (gzip JSONL unless --no-compression)")
 	flags.Bool("no-compression", false, "write plain JSONL, not gzip")
 	flags.Bool("no-archive", false, "keep the output directory; do not make a .tar")
-	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G")
+	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G (binary units)")
 	flags.StringP("tcp", "t", "", "send records to this port on localhost; a receiver must listen")
-	flags.Bool("s3-upload", false, "upload the output file to the S3 URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
+	flags.Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
 	flags.Bool("keep-local", false, "keep the local file after the upload")
 	setHelpGroup(collectCmd, "Collection", "modules", "concurrency", "collection-id")
 	setHelpGroup(collectCmd, "Output", "out", "no-compression", "no-archive", "split-size", "tcp")
 	setHelpGroup(collectCmd, "Upload", "s3-upload", "keep-local")
-	collectCmd.SetUsageFunc(groupedUsage)
+	collectCmd.SetUsageFunc(collectUsage)
 }
 
 var collectCmd = &cobra.Command{
@@ -60,11 +60,13 @@ var collectCmd = &cobra.Command{
   # Send records as plain JSONL to a receiver on localhost port 9000
   kangal collect -m triage --tcp 9000
 
-  # Upload the .tar to S3, then delete the local file
+  # Upload the .tar to S3. Kangal deletes the local file only after S3
+  # confirms the upload.
   export KANGAL_S3_PUT_URL="$PUT_URL"
   sudo -E kangal collect -m all --s3-upload
 
   # Upload one gzip JSONL file for a log pipeline
+  export KANGAL_S3_PUT_URL="$PUT_URL"
   sudo -E kangal collect -m all --out records.json.gz --s3-upload`,
 	RunE: func(cmd *cobra.Command, args []string) (err error) {
 		ctx := cmd.Context()
