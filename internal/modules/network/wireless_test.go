@@ -17,6 +17,7 @@ import (
 
 	"howett.net/plist"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -232,7 +233,15 @@ func TestWirelessMalformedEntry(t *testing.T) {
 	if len(recordsByKind(recs, "wifi_known_network")) != 1 {
 		t.Error("valid network should still be collected alongside the malformed entry")
 	}
-	requireWirelessStatus(t, recs)
+	status := requireWirelessStatus(t, recs)
+	// The malformed_entry record keeps the raw value, so no evidence is missing.
+	if status.Data["malformed_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("malformed_emitted, partial = %v, %v; want 1, false", status.Data["malformed_emitted"], status.Data["partial"])
+	}
+	// stubBluetooth points both optional history plists at absent paths.
+	if status.Data["artifacts_excluded"] != 2 {
+		t.Errorf("artifacts_excluded = %v, want 2", status.Data["artifacts_excluded"])
+	}
 }
 
 func TestWirelessBluetoothError(t *testing.T) {
@@ -258,11 +267,16 @@ func TestWirelessCallbackErrorAborts(t *testing.T) {
 	want := errors.New("callback failed")
 
 	module := wirelessModule{}
+	calls := 0
 	err := module.Stream(t.Context(), newTestCollectionRun(module), func(types.Record) error {
+		calls++
 		return want
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("Stream error = %v, want callback error %v", err, want)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls = %d, want 1: no record after a callback failure", calls)
 	}
 }
 
@@ -279,13 +293,12 @@ func TestWirelessCancellationReturnsErrorAndStatus(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Stream error = %v, want context.Canceled", err)
 	}
-	status := requireWirelessStatus(t, recs)
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok {
-		t.Fatalf("source_errors = %#v, want map", status.Data["source_errors"])
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
 	}
-	if sourceErrors["context"] != context.Canceled.Error() {
-		t.Errorf("context source error = %q, want %q", sourceErrors["context"], context.Canceled.Error())
+	if status.Data["source_errors"] != nil {
+		t.Errorf("source_errors = %#v, want none: cancellation is not a source failure", status.Data["source_errors"])
 	}
 }
 

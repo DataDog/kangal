@@ -10,6 +10,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -79,16 +81,62 @@ func checkInterrupted(ctx context.Context, module string) error {
 	return nil
 }
 
-func mergeSourceMessage(existing, msg string) string {
-	if existing == "" {
-		return msg
+// newNetworkStatus returns the status of one module run. The status record
+// uses the module's collection time and sourcePath as its source_path.
+func newNetworkStatus(module, sourcePath string, at time.Time, fn func(types.Record) error) *collection.Status {
+	return collection.NewStatus(collection.StatusEnvelope{
+		Module:      module,
+		Category:    netCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: at,
+		SourcePath:  sourcePath,
+	}, fn)
+}
+
+// commandFailed reports whether err is a source failure. An error that only
+// tells that ctx stopped the command is not a source failure: the status
+// record then has termination cancelled.
+func commandFailed(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
 	}
-	for _, part := range strings.Split(existing, "; ") {
-		if part == msg {
-			return existing
-		}
+	if ctx.Err() == nil {
+		return true
 	}
-	return existing + "; " + msg
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+// recordCommand writes the result of one command to the status. Command
+// stderr becomes an issue of kind stderr. A failure goes to
+// source_errors[source]. recordCommand reports whether the command failed.
+func recordCommand(ctx context.Context, st *collection.Status, source string, result commandResult, err error) bool {
+	if result.stderr != "" {
+		st.Issue(collection.Issue{Kind: "stderr", Path: source, Error: result.stderr})
+	}
+	if !commandFailed(ctx, err) {
+		return false
+	}
+	st.SourceError(source, err.Error())
+	return true
+}
+
+// collectionErrorRecord builds the collection_error record of one failed
+// source (OUT-7).
+func collectionErrorRecord(module, source string, at time.Time, hostname string, cause error) types.Record {
+	return newRecord(recordSpec{
+		module:      module,
+		tool:        "kangal",
+		collectedAt: at,
+		eventTime:   at,
+		eventDesc:   "collection_time (source error)",
+		sourcePath:  source,
+		hostname:    hostname,
+		data: map[string]any{
+			"record_kind": collection.ErrorRecordKind,
+			"source":      source,
+			"error":       cause.Error(),
+		},
+	})
 }
 
 type recordSpec struct {

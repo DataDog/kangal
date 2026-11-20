@@ -113,40 +113,33 @@ type wirelessStats struct {
 	btDevices       int
 	btLiveDetails   int
 	btPaired        int
-	entriesSkipped  int
-	errors          map[string]string // source -> error
+	malformed       int
+	absent          int
 }
 
 func (m wirelessModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
-	stats := &wirelessStats{errors: map[string]string{}}
-	var interrupted error
+	stats := &wirelessStats{}
+	st := newNetworkStatus(wirelessModuleName, "network", collectedAt, fn)
 
 	log.Debug().
 		Msg("wireless_devices: starting collection")
 
 	steps := []func() error{
-		func() error { return m.collectWiFi(ctx, collectedAt, stats, fn) },
-		func() error { return m.collectAirportPrefs(ctx, collectedAt, stats, fn) },
-		func() error { return m.collectBluetooth(ctx, collectedAt, stats, fn) },
-		func() error { return m.collectBluetoothHistory(ctx, collectedAt, stats, fn) },
+		func() error { return m.collectWiFi(ctx, collectedAt, stats, st) },
+		func() error { return m.collectAirportPrefs(ctx, collectedAt, stats, st) },
+		func() error { return m.collectBluetooth(ctx, collectedAt, stats, st) },
+		func() error { return m.collectBluetoothHistory(ctx, collectedAt, stats, st) },
 	}
-	markInterrupted := func(err error) {
-		if interrupted == nil {
-			interrupted = err
-			stats.errors["context"] = err.Error()
-		}
-	}
+	var runErr error
 	for _, step := range steps {
-		if err := ctx.Err(); err != nil {
-			markInterrupted(err)
+		if ctx.Err() != nil {
 			break
 		}
+		// Each source fails on its own. Only a callback failure or a record
+		// that the module cannot write stops the run.
 		if err := step(); err != nil {
-			return err // only a callback failure aborts the run
-		}
-		if err := ctx.Err(); err != nil {
-			markInterrupted(err)
+			runErr = err
 			break
 		}
 	}
@@ -158,29 +151,31 @@ func (m wirelessModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 		Int("bt_devices", stats.btDevices).
 		Int("bt_live_details", stats.btLiveDetails).
 		Int("bt_paired", stats.btPaired).
-		Int("entries_skipped", stats.entriesSkipped).
-		Int("source_errors", len(stats.errors)).
+		Int("malformed", stats.malformed).
 		Msg("wireless_devices: finished collection")
-	if err := fn(m.statusRecord(collectedAt, stats)); err != nil {
-		return err
-	}
-	if interrupted != nil {
-		return fmt.Errorf("%s: collection interrupted: %w", wirelessModuleName, interrupted)
-	}
-	return nil
+	st.Add("networks_emitted", stats.networks)
+	st.Add("bssids_emitted", stats.bssids)
+	st.Add("airport_networks_emitted", stats.airportNetworks)
+	st.Add("bt_controllers_emitted", stats.btControllers)
+	st.Add("bt_devices_emitted", stats.btDevices)
+	st.Add("bt_live_details_emitted", stats.btLiveDetails)
+	st.Add("bt_paired_emitted", stats.btPaired)
+	st.Add("malformed_emitted", stats.malformed)
+	st.Add("artifacts_excluded", stats.absent)
+	return st.Finish(ctx, runErr)
 }
 
 // --- WiFi --------------------------------------------------------------------
 
-func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, stats *wirelessStats, fn func(types.Record) error) error {
+func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, stats *wirelessStats, st *collection.Status) error {
 	log.Debug().Str("source", wifiKnownNetworksPath).Msg("wireless_devices: reading WiFi known networks")
 	out, err := os.ReadFile(wifiKnownNetworksPath)
 	if err != nil {
-		return m.sourceError(wifiKnownNetworksPath, err, collectedAt, stats, fn)
+		return m.sourceError(wifiKnownNetworksPath, err, collectedAt, stats, st)
 	}
 	var root map[string]any
 	if _, err := plist.Unmarshal(out, &root); err != nil {
-		return m.sourceErrorRaw(wifiKnownNetworksPath, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, fn)
+		return m.sourceErrorRaw(wifiKnownNetworksPath, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
 	}
 	log.Debug().
 		Str("source", wifiKnownNetworksPath).
@@ -195,7 +190,7 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 		}
 		network, ok := raw.(map[string]any)
 		if !ok {
-			if err := m.malformed(wifiKnownNetworksPath, "wifi.known_networks:"+key, raw, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, fn); err != nil {
+			if err := m.malformed(wifiKnownNetworksPath, "wifi.known_networks:"+key, raw, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, st); err != nil {
 				return err
 			}
 			continue
@@ -218,7 +213,7 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 		if !addedAt.IsZero() {
 			data["added_at"] = addedAt.Format(time.RFC3339Nano)
 		}
-		if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, netEventTime, netEventDesc, wifiKnownNetworksPath, hostname, "", data)); err != nil {
+		if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, netEventTime, netEventDesc, wifiKnownNetworksPath, hostname, "", data)); err != nil {
 			return err
 		}
 		stats.networks++
@@ -228,7 +223,7 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 			if !ok {
 				// Present but not an array: surface, then skip (consistent with the
 				// other malformed sites — don't fall through and process it).
-				if err := m.malformed(wifiKnownNetworksPath, "wifi.bsslist", rawBSS, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, fn); err != nil {
+				if err := m.malformed(wifiKnownNetworksPath, "wifi.bsslist", rawBSS, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, st); err != nil {
 					return err
 				}
 				continue
@@ -239,12 +234,12 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 				}
 				bss, ok := b.(map[string]any)
 				if !ok {
-					if err := m.malformed(wifiKnownNetworksPath, "wifi.bsslist_entry", b, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, fn); err != nil {
+					if err := m.malformed(wifiKnownNetworksPath, "wifi.bsslist_entry", b, collectedAt, collectedAt, "collection_time (malformed WiFi known-networks entry)", stats, st); err != nil {
 						return err
 					}
 					continue
 				}
-				if err := m.emitBSSID(fn, bss, ssid, key, addedAt, collectedAt, hostname, stats); err != nil {
+				if err := m.emitBSSID(st, bss, ssid, key, addedAt, collectedAt, hostname, stats); err != nil {
 					return err
 				}
 			}
@@ -253,7 +248,7 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 	return nil
 }
 
-func (m wirelessModule) emitBSSID(fn func(types.Record) error, bss map[string]any, ssid, rawKey string, addedAt, collectedAt time.Time, hostname string, stats *wirelessStats) error {
+func (m wirelessModule) emitBSSID(st *collection.Status, bss map[string]any, ssid, rawKey string, addedAt, collectedAt time.Time, hostname string, stats *wirelessStats) error {
 	bssid, _ := bss["BSSID"].(string)
 	lastAssoc := parsePlistTime(bss["LastAssociatedAt"])
 
@@ -307,7 +302,7 @@ func (m wirelessModule) emitBSSID(fn func(types.Record) error, bss map[string]an
 		}
 	}
 
-	if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, wifiKnownNetworksPath, hostname, "", data)); err != nil {
+	if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, wifiKnownNetworksPath, hostname, "", data)); err != nil {
 		return err
 	}
 	stats.bssids++
@@ -316,27 +311,30 @@ func (m wirelessModule) emitBSSID(fn func(types.Record) error, bss map[string]an
 
 // --- Bluetooth ---------------------------------------------------------------
 
-func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.Time, stats *wirelessStats, fn func(types.Record) error) error {
+func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.Time, stats *wirelessStats, st *collection.Status) error {
 	src := "system_profiler -json " + bluetoothDataType
 	log.Debug().Str("source", src).Msg("wireless_devices: collecting Bluetooth live state")
 	out, err := bluetoothSystemProfilerRunner(ctx, bluetoothDataType, systemProfilerTimeout)
+	if err != nil && !commandFailed(ctx, err) {
+		return nil // ctx stopped the command; the status record has termination cancelled
+	}
 	if err != nil {
-		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, fn)
+		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
 	}
 	var rootMap map[string]any
 	if err := json.Unmarshal(out, &rootMap); err != nil {
-		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, fn)
+		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
 	}
 	rawElements, present := rootMap[bluetoothDataType]
 	if !present {
 		// Valid JSON but the expected top-level key is gone (e.g. a macOS schema
 		// change): surface the raw output rather than silently returning nothing,
 		// so a live-Bluetooth key rename can't read as "no Bluetooth".
-		return m.malformed(src, "bluetooth.root_key_absent", rootMap, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn)
+		return m.malformed(src, "bluetooth.root_key_absent", rootMap, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st)
 	}
 	elements, ok := asSlice(rawElements)
 	if !ok {
-		return m.malformed(src, "bluetooth.root", rawElements, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn)
+		return m.malformed(src, "bluetooth.root", rawElements, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st)
 	}
 	log.Debug().
 		Str("source", src).
@@ -351,7 +349,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 		"record_kind":            "bluetooth_live_detail",
 		"system_profiler_fields": encodeValue(rootMap),
 	}
-	if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", detail)); err != nil {
+	if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", detail)); err != nil {
 		return err
 	}
 	stats.btLiveDetails++
@@ -362,7 +360,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 		}
 		el, ok := raw.(map[string]any)
 		if !ok {
-			if err := m.malformed(src, "bluetooth.element", raw, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn); err != nil {
+			if err := m.malformed(src, "bluetooth.element", raw, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st); err != nil {
 				return err
 			}
 			continue
@@ -377,7 +375,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 			if s, ok := controller["controller_state"].(string); ok {
 				data["controller_state"] = s
 			}
-			if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", data)); err != nil {
+			if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", data)); err != nil {
 				return err
 			}
 			stats.btControllers++
@@ -390,7 +388,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 			entries, ok := asSlice(v)
 			if !ok {
 				// A device_* key present but not an array: surface, don't drop.
-				if err := m.malformed(src, "bluetooth."+key, v, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn); err != nil {
+				if err := m.malformed(src, "bluetooth."+key, v, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st); err != nil {
 					return err
 				}
 				continue
@@ -402,7 +400,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 				}
 				entry, ok := e.(map[string]any)
 				if !ok {
-					if err := m.malformed(src, "bluetooth.device_entry", e, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn); err != nil {
+					if err := m.malformed(src, "bluetooth.device_entry", e, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st); err != nil {
 						return err
 					}
 					continue
@@ -412,7 +410,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 					if !okProps {
 						// Present but not a dict: surface (raw preserved in the
 						// malformed record) rather than emit a degraded record.
-						if err := m.malformed(src, "bluetooth.device_props", propsRaw, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, fn); err != nil {
+						if err := m.malformed(src, "bluetooth.device_props", propsRaw, collectedAt, collectedAt, "collection_time (live Bluetooth diagnostic)", stats, st); err != nil {
 							return err
 						}
 						continue
@@ -432,7 +430,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 							data["device_type"] = ty
 						}
 					}
-					if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", data)); err != nil {
+					if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, collectedAt, "collection_time (live system state)", src, hostname, "", data)); err != nil {
 						return err
 					}
 					stats.btDevices++
@@ -450,7 +448,7 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 // still present on newer macOS). Emits one wifi_known_network per legacy
 // RememberedNetworks/PreferredOrder entry and one wifi_airport_prefs verbatim
 // record. event_time is the plist mtime.
-func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt time.Time, stats *wirelessStats, fn func(types.Record) error) error {
+func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt time.Time, stats *wirelessStats, st *collection.Status) error {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -458,14 +456,15 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 	fi, out, err := readArtifact(airportPrefsPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // absent on machines that never used the legacy store
+			stats.absent++ // absent on machines that never used the legacy store
+			return nil
 		}
-		return m.sourceError(airportPrefsPath, err, collectedAt, stats, fn)
+		return m.sourceError(airportPrefsPath, err, collectedAt, stats, st)
 	}
 	eventTime := fi.ModTime().UTC()
 	var root map[string]any
 	if _, derr := plist.Unmarshal(out, &root); derr != nil {
-		return m.sourceErrorRaw(airportPrefsPath, derr, out, collectedAt, eventTime, "airport preferences plist mtime (decode failed)", stats, fn)
+		return m.sourceErrorRaw(airportPrefsPath, derr, out, collectedAt, eventTime, "airport preferences plist mtime (decode failed)", stats, st)
 	}
 	log.Debug().
 		Str("source", airportPrefsPath).
@@ -481,7 +480,7 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 		}
 		entries, ok := asSlice(raw)
 		if !ok {
-			if err := m.malformed(airportPrefsPath, "airport."+containerKey, raw, collectedAt, eventTime, "airport preferences plist mtime (malformed entry)", stats, fn); err != nil {
+			if err := m.malformed(airportPrefsPath, "airport."+containerKey, raw, collectedAt, eventTime, "airport preferences plist mtime (malformed entry)", stats, st); err != nil {
 				return err
 			}
 			continue
@@ -492,7 +491,7 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 			}
 			net, ok := e.(map[string]any)
 			if !ok {
-				if err := m.malformed(airportPrefsPath, "airport."+containerKey+".entry", e, collectedAt, eventTime, "airport preferences plist mtime (malformed entry)", stats, fn); err != nil {
+				if err := m.malformed(airportPrefsPath, "airport."+containerKey+".entry", e, collectedAt, eventTime, "airport preferences plist mtime (malformed entry)", stats, st); err != nil {
 					return err
 				}
 				continue
@@ -504,7 +503,7 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 				"source":         "airport_preferences",
 				"network_fields": encodeValue(net),
 			}
-			if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "airport preferences plist mtime", airportPrefsPath, hostname, "", data)); err != nil {
+			if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "airport preferences plist mtime", airportPrefsPath, hostname, "", data)); err != nil {
 				return err
 			}
 			stats.airportNetworks++
@@ -514,7 +513,7 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 	// Full verbatim artifact (MAC-randomization keys/timestamps, and any fields
 	// not modeled above).
 	detail := map[string]any{"record_kind": "wifi_airport_prefs", "prefs": encodeValue(root)}
-	return fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "airport preferences plist mtime", airportPrefsPath, hostname, "", detail))
+	return st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "airport preferences plist mtime", airportPrefsPath, hostname, "", detail))
 }
 
 // --- Bluetooth history --------------------------------------------------------
@@ -523,7 +522,7 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 // cached devices that persist after disconnect. Emits one bluetooth_paired record
 // per device in the recognized MAC-keyed containers plus a verbatim detail record.
 // event_time is the plist mtime.
-func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt time.Time, stats *wirelessStats, fn func(types.Record) error) error {
+func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt time.Time, stats *wirelessStats, st *collection.Status) error {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -531,14 +530,15 @@ func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt
 	fi, out, err := readArtifact(bluetoothPlistPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			stats.absent++
 			return nil
 		}
-		return m.sourceError(bluetoothPlistPath, err, collectedAt, stats, fn)
+		return m.sourceError(bluetoothPlistPath, err, collectedAt, stats, st)
 	}
 	eventTime := fi.ModTime().UTC()
 	var root map[string]any
 	if _, derr := plist.Unmarshal(out, &root); derr != nil {
-		return m.sourceErrorRaw(bluetoothPlistPath, derr, out, collectedAt, eventTime, "bluetooth plist mtime (decode failed)", stats, fn)
+		return m.sourceErrorRaw(bluetoothPlistPath, derr, out, collectedAt, eventTime, "bluetooth plist mtime (decode failed)", stats, st)
 	}
 	log.Debug().
 		Str("source", bluetoothPlistPath).
@@ -562,7 +562,7 @@ func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt
 				}
 			}
 		}
-		if err := fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "bluetooth plist mtime", bluetoothPlistPath, hostname, "", data)); err != nil {
+		if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "bluetooth plist mtime", bluetoothPlistPath, hostname, "", data)); err != nil {
 			return err
 		}
 		stats.btPaired++
@@ -578,7 +578,7 @@ func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt
 		if !ok {
 			// Present but not a dict: surface rather than silently drop (parity
 			// with the PairedDevices branch below).
-			if err := m.malformed(bluetoothPlistPath, "bluetooth."+containerKey, raw, collectedAt, eventTime, "bluetooth plist mtime (malformed entry)", stats, fn); err != nil {
+			if err := m.malformed(bluetoothPlistPath, "bluetooth."+containerKey, raw, collectedAt, eventTime, "bluetooth plist mtime (malformed entry)", stats, st); err != nil {
 				return err
 			}
 			continue
@@ -603,13 +603,13 @@ func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt
 					return err
 				}
 			}
-		} else if err := m.malformed(bluetoothPlistPath, "bluetooth.PairedDevices", raw, collectedAt, eventTime, "bluetooth plist mtime (malformed entry)", stats, fn); err != nil {
+		} else if err := m.malformed(bluetoothPlistPath, "bluetooth.PairedDevices", raw, collectedAt, eventTime, "bluetooth plist mtime (malformed entry)", stats, st); err != nil {
 			return err
 		}
 	}
 
 	detail := map[string]any{"record_kind": "bluetooth_history_detail", "plist": encodeValue(root)}
-	return fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "bluetooth plist mtime", bluetoothPlistPath, hostname, "", detail))
+	return st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, "bluetooth plist mtime", bluetoothPlistPath, hostname, "", detail))
 }
 
 // --- helpers: status / error / IO --------------------------------------------
@@ -629,29 +629,32 @@ func readArtifact(path string) (os.FileInfo, []byte, error) {
 
 // malformed emits a diagnostic record for a present-but-unexpected entry (wrong
 // shape) so evidence is never silently dropped, and counts it.
-func (wirelessModule) malformed(source, context string, raw any, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, fn func(types.Record) error) error {
-	stats.entriesSkipped++
-	return fn(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "",
+func (wirelessModule) malformed(source, context string, raw any, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
+	if err := st.Emit(newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "",
 		map[string]any{
 			"record_kind": "malformed_entry",
 			"context":     context,
 			"got_type":    fmt.Sprintf("%T", raw),
 			"raw":         encodeValue(raw),
-		}))
+		})); err != nil {
+		return err
+	}
+	stats.malformed++
+	return nil
 }
 
-func (wirelessModule) sourceError(source string, cause error, at time.Time, stats *wirelessStats, fn func(types.Record) error) error {
-	return wirelessModule{}.sourceErrorRaw(source, cause, nil, at, at, "collection_error at collection time", stats, fn)
+func (wirelessModule) sourceError(source string, cause error, at time.Time, stats *wirelessStats, st *collection.Status) error {
+	return wirelessModule{}.sourceErrorRaw(source, cause, nil, at, at, "collection_error at collection time", stats, st)
 }
 
-func (wirelessModule) sourceErrorRaw(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, fn func(types.Record) error) error {
-	stats.errors[source] = cause.Error()
+func (wirelessModule) sourceErrorRaw(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
+	st.SourceError(source, cause.Error())
 	log.Debug().Err(cause).Str("source", source).Msg("wireless_devices: source collection failed")
 
 	data := map[string]any{"record_kind": "collection_error", "source": source, "error": cause.Error()}
 	if raw == nil {
 		rec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
-		return emitRecordWithinDatadogLimit(source, rec, fn)
+		return emitRecordWithinDatadogLimit(source, rec, st)
 	}
 
 	hash := rawSHA1(raw)
@@ -665,14 +668,14 @@ func (wirelessModule) sourceErrorRaw(source string, cause error, raw []byte, col
 		return err
 	}
 	if fits {
-		return fn(rec)
+		return st.Emit(rec)
 	}
 
 	delete(data, "raw_b64")
 	chunkCount := (len(raw) + rawErrorChunkSize - 1) / rawErrorChunkSize
 	data["raw_chunk_count"] = chunkCount
 	parentRec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
-	if err := emitRecordWithinDatadogLimit(source, parentRec, fn); err != nil {
+	if err := emitRecordWithinDatadogLimit(source, parentRec, st); err != nil {
 		return err
 	}
 	for i := 0; i < chunkCount; i++ {
@@ -694,7 +697,7 @@ func (wirelessModule) sourceErrorRaw(source string, cause error, raw []byte, col
 			"raw_b64":          base64.StdEncoding.EncodeToString(raw[start:end]),
 		}
 		chunkRec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", chunkData)
-		if err := emitRecordWithinDatadogLimit(source, chunkRec, fn); err != nil {
+		if err := emitRecordWithinDatadogLimit(source, chunkRec, st); err != nil {
 			return err
 		}
 	}
@@ -706,7 +709,7 @@ func rawSHA1(raw []byte) string {
 	return fmt.Sprintf("%x", sum[:])
 }
 
-func emitRecordWithinDatadogLimit(source string, rec types.Record, fn func(types.Record) error) error {
+func emitRecordWithinDatadogLimit(source string, rec types.Record, st *collection.Status) error {
 	fits, err := recordFitsDatadogLimit(rec)
 	if err != nil {
 		return err
@@ -714,7 +717,7 @@ func emitRecordWithinDatadogLimit(source string, rec types.Record, fn func(types
 	if !fits {
 		return fmt.Errorf("%s: collection error record for %s exceeds %d bytes", wirelessModuleName, source, datadogLogSizeLimit)
 	}
-	return fn(rec)
+	return st.Emit(rec)
 }
 
 func recordFitsDatadogLimit(rec types.Record) (bool, error) {
@@ -726,22 +729,4 @@ func recordFitsDatadogLimit(rec types.Record) (bool, error) {
 		return false, fmt.Errorf("%s: encode record for size check: %w", wirelessModuleName, err)
 	}
 	return len(line) <= datadogLogSizeLimit, nil
-}
-
-func (wirelessModule) statusRecord(at time.Time, stats *wirelessStats) types.Record {
-	data := map[string]any{
-		"record_kind":              "collection_status",
-		"networks_emitted":         stats.networks,
-		"bssids_emitted":           stats.bssids,
-		"airport_networks_emitted": stats.airportNetworks,
-		"bt_controllers_emitted":   stats.btControllers,
-		"bt_devices_emitted":       stats.btDevices,
-		"bt_live_details_emitted":  stats.btLiveDetails,
-		"bt_paired_emitted":        stats.btPaired,
-		"entries_skipped":          stats.entriesSkipped,
-	}
-	if len(stats.errors) > 0 {
-		data["source_errors"] = stats.errors
-	}
-	return newWirelessRecord(wirelessModuleName, "kangal", at, at, "collection status at collection time", "network", cachedHostname(), "", data)
 }

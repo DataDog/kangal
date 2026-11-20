@@ -4,7 +4,7 @@
 **Evidence type**: live TCP/UDP socket table via `lsof`, with process executable path enrichment from `lsof` text mappings<br>
 **Default paths**: N/A - read from `/usr/sbin/lsof`, not disk<br>
 **Source code**: `internal/modules/network/connections.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -26,15 +26,22 @@ One socket file set with its process fields. Missing or malformed fields stay in
 
 ### `collection_error`
 
-A socket command failed without usable output. This record does not mean that no sockets exist.
+A command failed without usable output, or one process-path fragment did not parse. A command failure does not mean that no sockets exist. A fragment record keeps `parse_error` and the raw `lsof` fields in `raw_fields`.
 
 ### `collection_status`
 
-One summary of socket processing and source failures. Cancellation or an output callback failure can prevent this record.
+The last record of the run uses the standard fields of the [status record](../status-record.md). This module adds:
+
+- `source`: the socket command string.
+- `sockets_emitted`: the number of socket records written.
+- `malformed_emitted`: the number of socket records written with a `parse_error`. Each record keeps its raw fields, so this count does not set `partial`.
+- `process_paths_cached_count`: the number of processes with a cached executable path.
+
+The `source_errors` keys are the command strings. Command stderr becomes a `source_issues` entry of kind `stderr`. Each process-path fragment that did not parse becomes an entry of kind `process_path_parse`.
 
 ## Data formatting
 
-- **Process sets:** `lsof` `p`, `c`, `u`, and `L` fields populate process ID, process name, UID, and login name; the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths` when available. Malformed enrichment fragments are surfaced in `process_path_parse_errors` on the status record with raw fields preserved.
+- **Process sets:** `lsof` `p`, `c`, `u`, and `L` fields populate process ID, process name, UID, and login name; the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths` when available. Each malformed enrichment fragment becomes a `collection_error` record with its raw fields.
 - **File sets:** `f`, `a`, `t`, `P`, `n`, and `T*` fields populate file descriptor, descriptor access mode, address family, transport protocol, endpoint, and TCP/TPI metadata.
 - **Raw preservation:** every selected `lsof` field is preserved in `data.raw_fields`, including unknown `T*` keys.
 - **Malformed records:** if a process or socket file set is present but incomplete, the module still emits it with `parse_error` and `raw_fields`.
@@ -54,7 +61,7 @@ Collection start time, not socket creation time.
 
 **Source:** Derived
 
-Socket: collection_time (live system state); error/status: collection status at collection time.
+Socket: `collection_time (live system state)`; error: `collection_time (source error)`; status: `collection_time (status record)`.
 
 ### `data.record_kind`
 
@@ -66,7 +73,7 @@ socket, collection_error, or collection_status.
 
 **Source:** Derived
 
-lsof on socket records; socket command string on error/status records.
+lsof on socket records; the command string on error and status records.
 
 ### `data.process_id`
 
@@ -314,61 +321,13 @@ Dynamic identifier keys; values are strings or arrays of strings for repeated fi
 
 **Source:** Derived
 
-Combined socket parse errors; Kangal does not include this field on a clean parse.
+Combined socket parse errors, or the process-path fragment error on a `collection_error` record. Kangal does not include this field on a clean parse.
 
 ### `data.error`
 
 **Source:** Command failure
 
-Error record only.
-
-### `data.sockets_emitted`
-
-**Source:** Derived status counters
-
-Number of socket records accepted by the output callback. Read source errors and warnings before you interpret zero. The module does not emit `termination` or `partial`.
-
-### `data.malformed_records`
-
-**Source:** Derived status counters
-
-Number of malformed socket records.
-
-### `data.process_paths_cached`
-
-**Source:** Derived status counters
-
-Number of cached process-path entries.
-
-### `data.source_errors`
-
-**Source:** Command and enrichment results
-
-Source command keys with error messages. A failed socket command with non-empty output keeps its parsed socket records and an error here. Process-path lookup failures also go here. Kangal does not include this field when empty.
-
-### `data.source_warnings`
-
-**Source:** Command and enrichment results
-
-Source command keys with stderr diagnostics from commands that returned no error. Kangal does not include this field when empty.
-
-### `data.process_path_parse_errors`
-
-**Source:** Enrichment parser
-
-Malformed process-path fragments; Kangal does not include this field when empty.
-
-### `data.process_path_parse_errors[].parse_error`
-
-**Source:** Derived
-
-Fragment error.
-
-### `data.process_path_parse_errors[].raw_fields`
-
-**Source:** `lsof` — enrichment fields
-
-Combined process/file identifier keys; string or array of strings values.
+Error record only. The command error, or the process-path fragment error.
 
 ## Example output
 

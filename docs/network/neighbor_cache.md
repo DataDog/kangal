@@ -4,7 +4,7 @@
 **Evidence type**: `arp -a -n` / `arp -a -n -l` (IPv4) + `ndp -a -n` / `ndp -a -n -l` (IPv6) neighbor caches, with default-route context and active reverse-name enrichment<br>
 **Default paths**: N/A — read from the `arp`, `ndp`, and `route` CLIs, not disk<br>
 **Source code**: `internal/modules/network/neighbor_cache.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -44,11 +44,38 @@ One default-route result with raw output and parsed route fields, even when no p
 
 ### `collection_error`
 
-A primary source failed without usable stdout. The record gives the source and error.
+A primary or context source failed without usable stdout. The record gives the source and error.
 
 ### `collection_status`
 
-One collection summary. On interruption, Kangal tries to write status only when it has buffered primary or error records; output failure can prevent it.
+The last record of the run uses the standard fields of the [status record](../status-record.md). This module adds:
+
+- `arp_captured_count`, `ndp_captured_count`: primary ARP and NDP records parsed into memory.
+- `arp_emitted`, `ndp_emitted`: primary ARP and NDP records written, including malformed rows.
+- `arp_parsed_count`, `ndp_parsed_count`: primary ARP and NDP rows without a parse error.
+- `unparsed_lines_count`: primary or context rows with parse errors. Kangal keeps each raw row, so this count does not set `partial`.
+- `unparsed_context_lines`: source command keys with arrays of the raw context rows that did not parse. Not included when empty.
+- `context_enrichers_count`: reachability and route sources with usable context.
+- `unmatched_context_emitted`: unmatched reachability records written.
+- `default_routes_emitted`: default-route records written.
+- `hostname_enrichment_enabled`: always true.
+- `hostname_enrichment_candidates_count`: unique lookup targets.
+- `hostname_enrichment_attempted_count`: unique targets for which Kangal tried a lookup.
+- `hostname_enrichment_completed_count`: resolver calls that returned before the lookup pass ended.
+- `hostname_enrichment_resolved_count`: unique targets that supplied a name.
+- `hostname_records_enriched_count`: primary records updated with a name.
+- `hostname_ineligible_records_excluded`: records with a source name or an address that Kangal does not query.
+- `hostname_enrichment_unresolved_count`: targets for which Kangal tried a lookup but received no name.
+- `hostname_enrichment_timeout_count`: per-lookup timeouts and calls abandoned at the full-pass deadline.
+- `hostname_enrichment_canceled_count`: lookup calls stopped by collection cancellation.
+- `hostname_enrichment_capacity_limited_count`: targets that could not start a system resolver call because all shared slots were occupied.
+- `hostname_enrichment_error_count`: other resolver errors.
+- `hostname_enrichment_skipped_count`: eligible targets whose lookup did not start.
+- `hostname_enrichment_abandoned_in_flight_count`: calls blocked when the full-pass deadline ended.
+- `hostname_enrichment_duration_ms`: elapsed lookup-pass time in milliseconds.
+- `hostname_enrichment_budget_exhausted`: true when the full-pass deadline stopped the work.
+
+When the run is cancelled, Kangal first writes the buffered primary and error records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command strings. Command stderr becomes a `source_issues` entry of kind `stderr`. Route output without a gateway becomes an entry of kind `missing_gateway`.
 
 ## Data formatting
 
@@ -75,7 +102,7 @@ Collection start time for cache, route, error, and status records. This is not c
 
 **Source:** Derived
 
-Cache and route records use `collection_time (live system state)`. Error and status records use `collection status at collection time`.
+Cache and route records use `collection_time (live system state)`. Error records use `collection_time (source error)`. The status record uses `collection_time (status record)`.
 
 ### `data.record_kind`
 
@@ -615,7 +642,7 @@ Source command on data and error records.
 
 **Source:** Command failure or unmatched context
 
-Primary source failure on a `collection_error` record.
+Source failure on a `collection_error` record.
 
 ### `data.raw`
 
@@ -628,186 +655,6 @@ Full source line, including a malformed line.
 **Source:** Source line and parser
 
 Source grammar or conversion failure. The raw record is kept.
-
-### `data.arp_captured`
-
-**Source:** Derived status
-
-Primary ARP records parsed into memory.
-
-### `data.ndp_captured`
-
-**Source:** Derived status
-
-Primary NDP records parsed into memory.
-
-### `data.arp_emitted`
-
-**Source:** Derived status
-
-Primary ARP records accepted by the output callback, including malformed rows.
-
-### `data.ndp_emitted`
-
-**Source:** Derived status
-
-Primary NDP records accepted by the output callback, including malformed rows.
-
-### `data.arp_parsed`
-
-**Source:** Derived status
-
-Primary ARP rows without a parse error.
-
-### `data.ndp_parsed`
-
-**Source:** Derived status
-
-Primary NDP rows without a parse error.
-
-### `data.unparsed_lines`
-
-**Source:** Derived status
-
-Primary or context rows with parse errors.
-
-### `data.context_enrichers`
-
-**Source:** Derived status
-
-Reachability/route sources with usable context.
-
-### `data.unmatched_context_emitted`
-
-**Source:** Derived status
-
-Unmatched reachability records accepted by the output callback.
-
-### `data.default_route_records_emitted`
-
-**Source:** Derived status
-
-Default-route records accepted by the output callback.
-
-### `data.source_errors`
-
-**Source:** Command results
-
-Source command keys with string messages; Kangal does not include this field when empty.
-
-### `data.source_warnings`
-
-**Source:** Command results
-
-Source command keys with string messages; Kangal does not include this field when empty.
-
-### `data.unparsed_context_lines`
-
-**Source:** Context parser
-
-Source command keys with arrays of raw line strings; Kangal does not include this field when empty.
-
-### `data.collection_interrupted`
-
-**Source:** Context error
-
-Context error when interrupted collection reaches status. If no primary or error record was buffered, Kangal does not try to write status.
-
-### `data.hostname_enrichment_enabled`
-
-**Source:** Derived status
-
-Always true.
-
-### `data.hostname_enrichment_candidates`
-
-**Source:** Derived status
-
-Number of unique lookup targets.
-
-### `data.hostname_enrichment_attempted`
-
-**Source:** Derived status
-
-Number of unique targets for which Kangal tried a lookup.
-
-### `data.hostname_enrichment_completed`
-
-**Source:** Derived status
-
-Resolver calls that returned before the lookup pass ended.
-
-### `data.hostname_enrichment_resolved`
-
-**Source:** Derived status
-
-Unique targets that supplied a name.
-
-### `data.hostname_records_enriched`
-
-**Source:** Derived status
-
-Primary records updated with a name.
-
-### `data.hostname_ineligible_records`
-
-**Source:** Derived status
-
-Records with a source name or an address that Kangal does not query.
-
-### `data.hostname_enrichment_unresolved`
-
-**Source:** Derived status
-
-Targets for which Kangal tried a lookup but received no name.
-
-### `data.hostname_enrichment_timeouts`
-
-**Source:** Derived status
-
-Per-lookup timeouts and calls abandoned at the full-pass deadline.
-
-### `data.hostname_enrichment_canceled`
-
-**Source:** Derived status
-
-Lookup calls stopped by collection cancellation.
-
-### `data.hostname_enrichment_capacity_limited`
-
-**Source:** Derived status
-
-Targets that could not start a system resolver call because all shared slots were occupied.
-
-### `data.hostname_enrichment_errors`
-
-**Source:** Derived status
-
-Other resolver errors.
-
-### `data.hostname_enrichment_skipped`
-
-**Source:** Derived status
-
-Eligible targets whose lookup did not start.
-
-### `data.hostname_enrichment_abandoned_in_flight`
-
-**Source:** Derived status
-
-Calls blocked when the full-pass deadline ended.
-
-### `data.hostname_enrichment_duration_ms`
-
-**Source:** Derived status
-
-Elapsed lookup-pass time in milliseconds.
-
-### `data.hostname_enrichment_budget_exhausted`
-
-**Source:** Derived status
-
-True when the full-pass deadline stopped the work.
 
 ## Example output
 

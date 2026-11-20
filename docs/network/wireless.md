@@ -4,7 +4,7 @@
 **Evidence type**: Preferences plists (binary)[^plist] + `system_profiler SPBluetoothDataType`[^system-profiler]<br>
 **Default paths**: `/Library/Preferences/com.apple.wifi.known-networks.plist`, `/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist`, `/Library/Preferences/com.apple.Bluetooth.plist` (+ Bluetooth via CLI)<br>
 **Source code**: `internal/modules/network/wireless.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -66,7 +66,14 @@ One base64 part of decode evidence that cannot fit in the parent error record.
 
 ### `collection_status`
 
-One source-count and error summary. Output, encoding, or error-record size failure can prevent it.
+The last record of the run uses the standard fields of the [status record](../status-record.md). This module adds:
+
+- `networks_emitted`, `bssids_emitted`, `airport_networks_emitted`: the number of current WiFi network, BSSID, and Airport network records written.
+- `bt_controllers_emitted`, `bt_devices_emitted`, `bt_live_details_emitted`, `bt_paired_emitted`: the number of Bluetooth controller, live device, full live source, and history entry records written.
+- `malformed_emitted`: the number of `malformed_entry` records written. Each record keeps the raw value, so this count does not set `partial`.
+- `artifacts_excluded`: the number of optional history plists (Airport, Bluetooth) that are not on the host.
+
+The `source_errors` keys are the source paths or the `system_profiler` command. Read `source_errors` and `malformed_emitted` before you interpret zero counts.
 
 ## Data formatting
 
@@ -93,7 +100,7 @@ Missing, invalid, numeric, and zero-time values do not produce a derived timesta
 | Bluetooth history records | Bluetooth plist mtime | `bluetooth plist mtime` |
 | `malformed_entry` | Collection time for current WiFi/live Bluetooth; source mtime for Airport/Bluetooth history | Source-specific malformed-entry description |
 | `collection_error` and raw chunks | Collection time, except Airport/Bluetooth plist decode errors use the already-read source mtime | `collection_error at collection time`, `airport preferences plist mtime (decode failed)`, or `bluetooth plist mtime (decode failed)` |
-| `collection_status` | Collection time | `collection status at collection time` |
+| `collection_status` | Collection time | `collection_time (status record)` |
 
 ### `event_time_desc`
 
@@ -352,60 +359,6 @@ Zero-based index of this raw-evidence chunk.
 **Source:** Derived
 
 Byte offset of this chunk in the full captured source.
-
-### `data.networks_emitted`
-
-**Source:** Derived status
-
-Number of current WiFi network records accepted by the output callback.
-
-### `data.bssids_emitted`
-
-**Source:** Derived status
-
-Number of BSSID records accepted by the output callback.
-
-### `data.airport_networks_emitted`
-
-**Source:** Derived status
-
-Number of Airport network records accepted by the output callback.
-
-### `data.bt_controllers_emitted`
-
-**Source:** Derived status
-
-Number of Bluetooth controller records accepted by the output callback.
-
-### `data.bt_devices_emitted`
-
-**Source:** Derived status
-
-Number of live Bluetooth device records accepted by the output callback.
-
-### `data.bt_live_details_emitted`
-
-**Source:** Derived status
-
-Number of full live Bluetooth source records accepted by the output callback.
-
-### `data.bt_paired_emitted`
-
-**Source:** Derived status
-
-Number of Bluetooth history entry records accepted by the output callback.
-
-### `data.entries_skipped`
-
-**Source:** Derived status
-
-Malformed source entries reported separately.
-
-### `data.source_errors`
-
-**Source:** Derived status
-
-Source names and error messages. Includes `context` when interruption is detected before the status attempt. Read this field and `entries_skipped` before you interpret zero counts; not included when empty.
 
 ## Example output
 
