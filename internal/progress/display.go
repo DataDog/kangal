@@ -62,7 +62,7 @@ type Header struct {
 	Host         string
 	CollectionID string
 	Group        string // the -m value as typed, for example "triage"; the bar shows it
-	Output       string // for example "20261120-…-kangal.tar"
+	Output       string // the full path, for example "/Users/a/cases/20261120-120626-host-kangal.tar"
 }
 
 // Summary gives the end-of-run lines below the final list.
@@ -776,26 +776,38 @@ func (d *Display) summaryLines(s Summary) []string {
 // subtitle is the second header line.
 const subtitle = "macOS Forensics"
 
-// renderHeader draws the logo with five lines next to it: the title with the
-// version, the subtitle, and the run details. The logo is a little taller
-// than the text, and the text is centred next to it.
+// renderHeader draws the logo with the run details next to it: the title
+// with the version, the subtitle, the host, the collection and the output.
+// The text is centred next to the logo. A long detail wraps in the text
+// column and can go on below the logo.
 func (d *Display) renderHeader() string {
+	cols := logoCols(d.term.CellAspect)
+	textCol := 2 // the text column: after the logo and a space, or after the indent
+	if d.term.Image != ImageNone {
+		textCol = cols + 2
+	}
+	room := 0 // cells for one detail line; 0 means the width is not known
+	if d.term.Width > 0 {
+		room = d.term.Width - 1 - textCol
+	}
 	details := []string{
 		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, printable(d.header.Version)),
 		d.paint(d.tan(), subtitle),
-		"host       " + printable(d.header.Host),
-		"collection " + printable(d.header.CollectionID),
-		"output     " + printable(d.header.Output),
 	}
-	// Centre the text next to the taller logo.
-	top := (logoRows - len(details)) / 2
+	details = append(details, wrapDetail("host       ", printable(d.header.Host), room)...)
+	details = append(details, wrapDetail("collection ", printable(d.header.CollectionID), room)...)
+	details = append(details, wrapDetail("output     ", printable(d.header.Output), room)...)
+	// Centre the text next to the taller logo. A long path can make the text
+	// taller than the logo; it then goes on below the logo, in the same
+	// column.
+	top := max((logoRows-len(details))/2, 0)
+	rows := max(logoRows, top+len(details))
 	detail := func(row int) string {
 		if i := row - top; i >= 0 && i < len(details) {
 			return details[i]
 		}
 		return ""
 	}
-	cols := logoCols(d.term.CellAspect)
 	var b strings.Builder
 	switch d.term.Image {
 	case ImageKitty:
@@ -807,13 +819,13 @@ func (d *Display) renderHeader() string {
 			width = cols
 		}
 		b.WriteString(kittyLogo(width))
-		for i := 0; i < logoRows; i++ {
+		for i := 0; i < rows; i++ {
 			fmt.Fprintf(&b, "\x1b[%dC %s\n", cols+1, detail(i))
 		}
 	case ImageITerm2:
 		b.WriteString(iterm2Logo(cols))
 		fmt.Fprintf(&b, "\r\x1b[%dA", logoRows-1)
-		for i := 0; i < logoRows; i++ {
+		for i := 0; i < rows; i++ {
 			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", cols+1, detail(i))
 		}
 	default:
@@ -825,6 +837,42 @@ func (d *Display) renderHeader() string {
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// wrapDetail returns label and value as one or more header lines that fit
+// room cells. The next lines start under the value, so a long path stays
+// whole and in the text column. With room 0, or a room that leaves fewer
+// than 10 cells for the value, it returns one line, and the terminal wraps
+// it.
+func wrapDetail(label, value string, room int) []string {
+	first := label + value
+	valueRoom := room - utf8.RuneCountInString(label)
+	if room <= 0 || valueRoom < 10 || lineWidth(first) <= room {
+		return []string{first}
+	}
+	indent := strings.Repeat(" ", utf8.RuneCountInString(label))
+	var lines []string
+	var part strings.Builder
+	width := 0
+	for _, r := range value {
+		w := cellWidth(r)
+		if width+w > valueRoom {
+			lines = append(lines, part.String())
+			part.Reset()
+			width = 0
+		}
+		part.WriteRune(r)
+		width += w
+	}
+	lines = append(lines, part.String())
+	for i := range lines {
+		if i == 0 {
+			lines[i] = label + lines[i]
+		} else {
+			lines[i] = indent + lines[i]
+		}
+	}
+	return lines
 }
 
 func (d *Display) tan() string {

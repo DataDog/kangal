@@ -5,6 +5,8 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/orchestration"
+	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/progress"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
@@ -143,22 +146,39 @@ func TestProgressMarksPartialModule(t *testing.T) {
 }
 
 func TestDescribeOutput(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := pathWriter{path: "20261120-120626-host-kangal"} // relative, as the writer reserves it
+	full := filepath.Join(cwd, run.path)
 	tests := []struct {
 		opts Opts
+		w    output.Writer
 		want string
 	}{
 		{opts: Opts{TCPAddr: "127.0.0.1:9000"}, want: "TCP 127.0.0.1:9000"},
-		{opts: Opts{OutPath: "r.json.gz", S3Upload: true}, want: "r.json.gz, then S3 upload"},
-		{opts: Opts{}, want: "timestamped directory.tar"},
-		{opts: Opts{NoArchive: true}, want: "timestamped directory"},
-		{opts: Opts{SplitSize: 1 << 30}, want: "timestamped directory.tar.001, .002, …"},
+		{opts: Opts{OutPath: "r.json.gz", S3Upload: true}, want: filepath.Join(cwd, "r.json.gz") + ", then S3 upload"},
+		{opts: Opts{OutPath: "/var/tmp/r.json.gz"}, want: "/var/tmp/r.json.gz"},
+		{opts: Opts{}, w: run, want: full + ".tar"},
+		{opts: Opts{NoArchive: true}, w: run, want: full},
+		{opts: Opts{SplitSize: 1 << 30}, w: run, want: full + ".tar.001, .002, …"},
+		{opts: Opts{}, want: "timestamped directory.tar"}, // no writer path
 	}
 	for _, test := range tests {
-		if got := describeOutput(test.opts, nil); got != test.want {
+		if got := describeOutput(test.opts, test.w); got != test.want {
 			t.Errorf("describeOutput(%+v) = %q, want %q", test.opts, got, test.want)
 		}
 	}
 }
+
+// pathWriter is an output writer that reports its run folder.
+type pathWriter struct {
+	output.Writer
+	path string
+}
+
+func (w pathWriter) Path() string { return w.path }
 
 func TestDescribeGroupCutsLongNames(t *testing.T) {
 	got := describeGroup([]string{strings.Repeat("é", 40)})

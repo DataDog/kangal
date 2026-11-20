@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -741,5 +742,79 @@ func TestPartialWhileRunningKeepsTheModuleRunning(t *testing.T) {
 	}
 	if got := visible(d.barLine()); !strings.Contains(got, "3/3") {
 		t.Errorf("bar = %q, want 3/3", got)
+	}
+}
+
+// A long output path wraps at the text column, next to the logo, so no part
+// of it goes under the image, and every character shows.
+func TestHeaderWrapsALongPathBesideTheLogo(t *testing.T) {
+	path := "/Users/analyst/cases/2026/incident-0042/" + strings.Repeat("x", 60) + "/20261120-120626-host-kangal.tar"
+	cols := logoCols(0)
+	for _, test := range []struct {
+		image  ImageProtocol
+		prefix string // each detail row starts with this cursor move, past the logo
+	}{
+		{ImageKitty, fmt.Sprintf("\x1b[%dC ", cols+1)},
+		{ImageITerm2, fmt.Sprintf("\r\x1b[%dC ", cols+1)},
+		{ImageNone, "  "},
+	} {
+		d := New(&bytes.Buffer{}, Terminal{Width: 60, Height: 40, NoColor: true, Image: test.image}, Header{Output: path}, nil, nil, false)
+		header := d.renderHeader()
+		if i := strings.LastIndex(header, "\x1b\\"); i >= 0 {
+			header = header[i+2:] // drop the Kitty image
+		}
+		header = regexp.MustCompile(`^[^\n]*\a\r\x1b\[\d+A`).ReplaceAllString(header, "") // drop the iTerm2 image
+		textCol := 2
+		if test.image != ImageNone {
+			textCol = cols + 2
+		}
+		var joined strings.Builder
+		for _, line := range strings.Split(strings.TrimRight(header, "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			if !strings.HasPrefix(line, test.prefix) {
+				t.Errorf("image %v: row %q does not start in the text column", test.image, line)
+				continue
+			}
+			text := strings.TrimPrefix(line, test.prefix)
+			if w := textCol + lineWidth(text); w > 60-1 {
+				t.Errorf("image %v: row ends at column %d, want at most 59: %q", test.image, w, text)
+			}
+			joined.WriteString(strings.TrimSpace(strings.TrimPrefix(text, "output")))
+		}
+		if !strings.Contains(joined.String(), path) {
+			t.Errorf("image %v: header does not hold the whole path:\n%q", test.image, header)
+		}
+	}
+}
+
+func TestWrapDetail(t *testing.T) {
+	const label = "output     " // 11 cells
+	tests := []struct {
+		name  string
+		value string
+		room  int
+		want  []string
+	}{
+		{"fits", "/a/b", 40, []string{label + "/a/b"}},
+		{"unknown width", strings.Repeat("x", 80), 0, []string{label + strings.Repeat("x", 80)}},
+		{"room too small", strings.Repeat("x", 30), 20, []string{label + strings.Repeat("x", 30)}},
+		{"empty value", "", 40, []string{label}},
+		{"wraps", strings.Repeat("x", 25), 21, []string{label + strings.Repeat("x", 10), "           " + strings.Repeat("x", 10), "           xxxxx"}},
+		{"wide rune at the break", strings.Repeat("x", 9) + "界" + "y", 21, []string{label + strings.Repeat("x", 9), "           界y"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := wrapDetail(label, test.value, test.room)
+			if !slices.Equal(got, test.want) {
+				t.Errorf("wrapDetail(%q, %d) = %q, want %q", test.value, test.room, got, test.want)
+			}
+			for _, line := range got {
+				if test.room > 0 && len(got) > 1 && lineWidth(line) > test.room {
+					t.Errorf("line %q is %d cells, want at most %d", line, lineWidth(line), test.room)
+				}
+			}
+		})
 	}
 }

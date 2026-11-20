@@ -118,18 +118,29 @@ func describeGroup(requested []string) string {
 	return string(typed)
 }
 
-// describeOutput names where the records go, for the header.
+// fullPath returns the absolute form of path, so the header tells the
+// analyst where the output is. It keeps path when the current directory is
+// not known.
+func fullPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// describeOutput names where the records go, for the header, with the full
+// path.
 func describeOutput(opts Opts, w output.Writer) string {
 	var out string
 	switch {
 	case opts.TCPAddr != "":
 		out = "TCP " + opts.TCPAddr
 	case opts.OutPath != "":
-		out = opts.OutPath
+		out = fullPath(opts.OutPath)
 	default:
 		out = "timestamped directory"
 		if p, ok := w.(interface{ Path() string }); ok {
-			out = filepath.Base(p.Path())
+			out = fullPath(p.Path())
 		}
 		switch {
 		case opts.NoArchive:
