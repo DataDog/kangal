@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 // write sends s to the terminal. A failed write to stderr has nowhere to be
@@ -63,6 +65,9 @@ type Header struct {
 	CollectionID string
 	Group        string // the -m value as typed, for example "triage"; the bar shows it
 	Output       string // the full path, for example "/Users/a/cases/20261120-120626-host-kangal.tar"
+	// Root is true when the run has root rights. The summary then does not
+	// tell the analyst to run Kangal with sudo.
+	Root bool
 }
 
 // Summary gives the end-of-run lines below the final list.
@@ -79,6 +84,62 @@ type row struct {
 	// A partial status record sets partial. The row shows partial only when
 	// the module is done, so a running module does not count as finished.
 	partial bool
+	// reasons holds the causes from the partial status records, for the
+	// summary.
+	reasons reasonSummary
+}
+
+// samplePaths is the number of paths that the summary shows for each cause.
+const samplePaths = 3
+
+// pathGroup counts the reasons of one cause and keeps the first paths.
+type pathGroup struct {
+	count   int
+	samples []string
+}
+
+func (g *pathGroup) add(path string) {
+	g.count++
+	if len(g.samples) < samplePaths {
+		g.samples = append(g.samples, path)
+	}
+}
+
+// reasonSummary is the short form of the partial reasons of one module:
+// for each cause the count and the first paths, and the other reasons
+// without a path in full. The status record keeps every reason.
+type reasonSummary struct {
+	privacy pathGroup
+	root    pathGroup
+	other   pathGroup // other reasons with a path
+	notes   []string  // other reasons without a path: a source, a counter, the termination
+}
+
+func (s *reasonSummary) empty() bool {
+	return s.privacy.count == 0 && s.root.count == 0 && s.other.count == 0 && len(s.notes) == 0
+}
+
+// add puts the reasons in their groups. A privacy or root reason without a
+// path names its source.
+func (s *reasonSummary) add(reasons collection.Reasons) {
+	for _, r := range reasons {
+		path := r.Path
+		if path == "" {
+			path = r.Source
+		}
+		switch r.Cause {
+		case collection.CausePrivacy:
+			s.privacy.add(printable(path))
+		case collection.CauseRoot:
+			s.root.add(printable(path))
+		default:
+			if r.Path != "" {
+				s.other.add(printable(r.Path + " (" + r.Source + ": " + r.Text + ")"))
+			} else {
+				s.notes = append(s.notes, printable(r.Source+" "+r.Text))
+			}
+		}
+	}
 }
 
 // Display is the --progress display. Its methods are safe to call from
@@ -256,13 +317,15 @@ func (d *Display) ModuleStarted(name string) { d.set(name, stateRunning) }
 // ModuleDone marks a module as done. A partial or failed module stays so.
 func (d *Display) ModuleDone(name string) { d.set(name, stateDone) }
 
-// ModulePartial marks a module as partial: it finished with an omission. The
+// ModulePartial marks a module as partial: it finished with an omission.
+// reasons are the causes from the status record, for the summary. The
 // status record can come before or after ModuleDone.
-func (d *Display) ModulePartial(name string) {
+func (d *Display) ModulePartial(name string, reasons collection.Reasons) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if r := d.byName[name]; r != nil {
 		r.partial = true
+		r.reasons.add(reasons)
 		if r.state == stateDone {
 			r.state = statePartial
 		}
@@ -762,7 +825,7 @@ func (d *Display) summaryLines(s Summary) []string {
 	for _, r := range d.modules {
 		switch r.state {
 		case statePartial:
-			lines = append(lines, fmt.Sprintf("  %s %s: partial (see its collection_status record)", d.paint(yellow, "!"), r.name))
+			lines = append(lines, d.partialLines(r)...)
 		case stateFailed:
 			lines = append(lines, fmt.Sprintf("  %s %s: failed (see the final manifest)", d.paint(red, "✗"), r.name))
 		}
@@ -771,6 +834,51 @@ func (d *Display) summaryLines(s Summary) []string {
 		lines = append(lines, "  "+printable(result)) // a path can hold control characters
 	}
 	return lines
+}
+
+// partialLines gives the summary lines of a partial module: the causes, the
+// first paths of each cause and the fix. The paths stay whole.
+func (d *Display) partialLines(r *row) []string {
+	mark := d.paint(yellow, "!")
+	if r.reasons.empty() {
+		return []string{fmt.Sprintf("  %s %s: partial (see its collection_status record)", mark, r.name)}
+	}
+	lines := []string{fmt.Sprintf("  %s %s: partial", mark, r.name)}
+	group := func(label string, g pathGroup, fix string) {
+		if g.count == 0 {
+			return
+		}
+		lines = append(lines, fmt.Sprintf("      %s: %s", label, countPaths(g.count)))
+		for _, path := range g.samples {
+			lines = append(lines, "        "+path)
+		}
+		if more := g.count - len(g.samples); more > 0 {
+			lines = append(lines, fmt.Sprintf("        and %d more", more))
+		}
+		if fix != "" {
+			lines = append(lines, "      fix: "+fix)
+		}
+	}
+	s := &r.reasons
+	group("macOS privacy (Full Disk Access)", s.privacy, "give Full Disk Access to the terminal app, then run Kangal again")
+	if d.header.Root {
+		group("permission denied as root", s.root, "")
+	} else {
+		group("needs root", s.root, "run Kangal with sudo")
+	}
+	group("other issues", s.other, "")
+	if len(s.notes) > 0 {
+		lines = append(lines, "      other: "+strings.Join(s.notes, "; "))
+	}
+	return lines
+}
+
+// countPaths gives "1 path" or "N paths".
+func countPaths(n int) string {
+	if n == 1 {
+		return "1 path"
+	}
+	return fmt.Sprintf("%d paths", n)
 }
 
 // subtitle is the second header line.
