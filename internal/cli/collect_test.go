@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -393,6 +394,46 @@ func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	}
 }
 
+// An explicitly empty -m value ("-m ”", "--modules=") keeps one empty item,
+// so validateModuleNames rejects it before any output exists. A collect run
+// without -m keeps no items.
+func TestCollectOptionsKeepExplicitlyEmptyModules(t *testing.T) {
+	tests := []struct {
+		name  string
+		set   bool
+		want  []string
+		empty bool // validateModuleNames returns the empty-name error
+	}{
+		{name: "explicitly empty", set: true, want: []string{""}, empty: true},
+		{name: "not given", set: false, want: nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "collect"}
+			cmd.Flags().String("modules", "", "")
+			if test.set {
+				if err := cmd.Flags().Set("modules", ""); err != nil {
+					t.Fatalf("set --modules: %v", err)
+				}
+			}
+			cmd.SetContext(t.Context())
+			isolateLogging(t)
+
+			if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+				t.Fatalf("PersistentPreRunE() error = %v", err)
+			}
+			got := FromContext(cmd.Context()).Modules
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("Modules = %q, want %q", got, test.want)
+			}
+			err := validateModuleNames(got)
+			if gotEmpty := err != nil && strings.Contains(err.Error(), "empty name in -m"); gotEmpty != test.empty {
+				t.Errorf("validateModuleNames(%q) error = %v, want empty-name error %v", got, err, test.empty)
+			}
+		})
+	}
+}
+
 func TestCollectOptionsIncludeNoCompression(t *testing.T) {
 	cmd := &cobra.Command{Use: "collect"}
 	cmd.Flags().Bool("no-compression", false, "")
@@ -513,56 +554,102 @@ func TestCollectUsesCustomCollectionIDForRecordsAndLogs(t *testing.T) {
 	}
 }
 
-func TestCollectMixedValidAndUnknownModuleIsCompletedPartially(t *testing.T) {
-	const validModule = "test_mixed_valid"
+// A name in -m that is neither a module nor a group stops collect before
+// any module runs or any output exists. The error names each unknown name.
+func TestCollectRejectsUnknownModuleBeforeCollection(t *testing.T) {
+	const validModule = "test_unknown_check_valid"
+	ran := false
 	registry.Register(collectTestModule{
 		name: validModule,
-		stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
-			return emit(types.Record{
-				Module:   validModule,
-				Category: "test",
-				Tool:     "kangal",
-				Data:     map[string]any{"record_kind": "test_record"},
-			})
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error {
+			ran = true
+			return nil
 		},
 	})
+	dir := t.TempDir()
+	t.Chdir(dir)
 
-	outPath := filepath.Join(t.TempDir(), "out.json")
 	cmd := *collectCmd
 	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
-		OutPath:       outPath,
-		Modules:       []string{validModule, "definitely_not_a_module"},
-		NoCompression: true,
+		Modules: []string{validModule, "definitely_not_a_module", "also_not_one"},
 	}))
-
-	if err := cmd.RunE(&cmd, nil); err != nil {
-		t.Fatalf("collect RunE error = %v", err)
+	err := cmd.RunE(&cmd, nil)
+	if err == nil {
+		t.Fatal("collect RunE error = nil, want an unknown-module error")
 	}
-	out, err := os.ReadFile(outPath)
+	for _, want := range []string{`"definitely_not_a_module"`, `"also_not_one"`, "kangal list"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("collect RunE error = %v, want %s", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), validModule) {
+		t.Errorf("collect RunE error = %v, names the valid module", err)
+	}
+	if ran {
+		t.Error("the valid module ran; want no collection")
+	}
+	assertEmptyDir(t, dir)
+}
+
+// KANGAL_S3_PUT_URL without --s3-upload stops collect before any output.
+func TestCollectRejectsUnusedS3URLBeforeCollection(t *testing.T) {
+	const validModule = "test_unused_url_valid"
+	registry.Register(collectTestModule{
+		name:   validModule,
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error { return nil },
+	})
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cmd := *collectCmd
+	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
+		Modules:  []string{validModule},
+		S3PutURL: "https://bucket.s3.us-east-1.amazonaws.com/a.tar?X-Amz-Signature=s",
+	}))
+	if err := cmd.RunE(&cmd, nil); err == nil || !strings.Contains(err.Error(), "--s3-upload is not given") {
+		t.Fatalf("collect RunE error = %v, want the unused URL error", err)
+	}
+	assertEmptyDir(t, dir)
+}
+
+func TestValidateModuleNames(t *testing.T) {
+	const module = "test_validate_names_module"
+	registry.Register(collectTestModule{name: module})
+	tests := []struct {
+		name    string
+		names   []string
+		wantErr string // empty: no error
+	}{
+		{name: "module", names: []string{module}},
+		{name: "group", names: []string{"triage"}},
+		{name: "no names", names: nil},
+		{name: "unknown with a group", names: []string{"triage", "nope"}, wantErr: `unknown module or group: "nope";`},
+		{name: "duplicate unknown", names: []string{"nope", "nope", "other"}, wantErr: `unknown module or group: "nope", "other";`},
+		{name: "empty item", names: []string{module, ""}, wantErr: "empty name in -m; give a module or group name, or remove the extra comma"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateModuleNames(test.names)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateModuleNames(%q) error = %v, want nil", test.names, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validateModuleNames(%q) error = %v, want %q", test.names, err, test.wantErr)
+			}
+		})
+	}
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("read output: %v", err)
+		t.Fatalf("read %s: %v", dir, err)
 	}
-	records := decodeJSONL(t, out)
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records (started + module + final), got %d", len(records))
-	}
-
-	// The final manifest must classify a mixed valid/unknown run as
-	// completed_partially, not completed, and surface the unknown name as an
-	// unresolved module rather than a failed one.
-	finalRec := records[2]
-	if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompletedPartially {
-		t.Errorf("final status = %q, want %q", status, collection.StatusCompletedPartially)
-	}
-	if got, _ := finalRec.Data["unresolved_modules"].([]any); len(got) != 1 || got[0] != "definitely_not_a_module" {
-		t.Errorf("unresolved_modules = %v, want [definitely_not_a_module]", finalRec.Data["unresolved_modules"])
-	}
-	if got, _ := finalRec.Data["completed_modules"].([]any); len(got) != 1 || got[0] != validModule {
-		t.Errorf("completed_modules = %v, want [%s]", finalRec.Data["completed_modules"], validModule)
-	}
-	// The valid module's record is still delivered despite the unknown one.
-	if got, _ := finalRec.Data["total_records"].(float64); got != 1 {
-		t.Errorf("total_records = %v, want 1", finalRec.Data["total_records"])
+	if len(entries) != 0 {
+		t.Errorf("output entries = %v, want none", entries)
 	}
 }
 

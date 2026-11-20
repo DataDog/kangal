@@ -57,8 +57,8 @@ deviations that new code must not reuse:
   `unexpanded_package_link_records` and `scope_container_records` (use FIELD,
   OUT-4 and OUT-6), and its 1,024-entry parent-name cache (a limit outside
   BOUNDS; a new module takes its limits from BOUNDS or records an exception);
-- `emitStatus` in `logs/unifiedlogs.go` (a `log.Warn`, `source_count_raw` and
-  `count_mismatch`; use ACQ-9, FIELD and OUT-4), and the `device_log_`-prefixed
+- `emitStatus` in `logs/unifiedlogs.go` (`source_count_raw` and
+  `count_mismatch`; use FIELD and OUT-4), and the `device_log_`-prefixed
   summary keys in `system/connected_devices.go` (use OUT-4's Unified Log keys);
 - `filesystem_timeline`'s `coverage_error` records for terminal provider
   phases, and the flat phase keys on the status record (`prepare_error`, `walk_error`,
@@ -564,10 +564,13 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
   registry, output and upload) logs at Debug.
   It logs at Error only for a failure that also reaches the command result:
   the returned error, the exit code or the manifest. It does not use Info or
-  Warn. Two Warn lines in `internal/cli/collect.go` (an unknown module, and
-  `KANGAL_S3_PUT_URL` without `--s3-upload`) stay until pre-run checks
-  replace them. A run that succeeds prints nothing. The CLI logs run
-  results, such as the output path and the upload result, at Debug.
+  Warn. `TestNoInfoOrWarnLogging` (`internal/cli/loglevel_test.go`) finds
+  Info, Warn, Trace, Fatal, Panic, WithLevel and Log calls on `log`,
+  `log.Logger` and context loggers.
+- When an option or a module name is not correct, the CLI returns an error
+  before collection starts. It does not log a warning. A run that succeeds
+  prints nothing. The CLI logs run results, such as the output path and the
+  upload result, at Debug.
 - Logs are optional diagnostics. The durable record (OUT-4, OUT-7) is the
   contract; a missing log line is never a defect on its own.
 - Prefix every message with `"<module_name>: "`. A helper shared by several

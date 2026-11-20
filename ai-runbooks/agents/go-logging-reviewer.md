@@ -47,8 +47,8 @@ The global logger is configured in `internal/cli/root.go`. Code that uses the gl
 - For `collect`, a second writer sends each log line as JSON to the output
   (`internal/cli/debuglog.go`), until the debug log closes.
 - Level rule (ACQ-9): Debug everywhere. Error only for a failure that also
-  reaches the command result. Warn only for the two pre-run warnings in
-  `internal/cli/collect.go`. No Info, Trace, Fatal or Panic. Where an example
+  reaches the command result. No Info, Warn, Trace, Fatal or Panic
+  (`TestNoInfoOrWarnLogging` checks this). Where an example
   in this file uses Info, read it as Debug.
 
 ### Zerolog Fluent API
