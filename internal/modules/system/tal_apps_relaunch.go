@@ -73,7 +73,7 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 	}
 	homes, homeIssues := resolveTALHomes(ctx)
 	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailures(ctx, fn, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
 		return err
 	}
 	log.Debug().Int("candidate_homes", len(homes)).Msg("tal_apps_relaunch: built home list")

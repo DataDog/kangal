@@ -26,7 +26,7 @@ import (
 
 const (
 	filesystemQueueCapacity = 64
-	filesystemIssueLimit    = 256
+	filesystemIssueLimit    = collection.MaxStatusIssues
 )
 
 var (

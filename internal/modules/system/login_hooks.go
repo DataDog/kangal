@@ -277,7 +277,7 @@ func (m hooksModule) Stream(ctx context.Context, _ *collection.Run, fn func(type
 	log.Debug().Msg("login_hooks: starting collection")
 
 	targets := m.resolveTargets(ctx)
-	if err := emitHomeDiscoveryFailures(ctx, fn, hooksModuleName, hooksCategory, collectedAt, targets.HomeIssues); err != nil {
+	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, hooksModuleName, hooksCategory, collectedAt, targets.HomeIssues); err != nil {
 		return err
 	}
 

@@ -64,7 +64,7 @@ func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 			var parent types.Record
 			var restored []byte
 			calls := 0
-			chunks, failed, err := emitPluginRecord(t.Context(), record, func(r types.Record) error {
+			chunks, failed, err := emitPluginRecordLegacy(t.Context(), record, func(r types.Record) error {
 				line, encodeErr := r.JSONLine()
 				if encodeErr != nil {
 					t.Errorf("kind %s: encode chunk record %d: %v", kind, calls, encodeErr)
@@ -133,7 +133,7 @@ func TestPluginRecordChunksStopOnFailureOrCancellation(t *testing.T) {
 			callbackErr := errors.New("output failed")
 			r := types.Record{Data: map[string]any{"record_kind": "bundle", "payload": strings.Repeat("x", 2*pluginRecordLimit)}}
 			calls := 0
-			chunks, failed, err := emitPluginRecord(ctx, r, func(types.Record) error {
+			chunks, failed, err := emitPluginRecordLegacy(ctx, r, func(types.Record) error {
 				calls++
 				if calls == 2 && cancel {
 					stop()
@@ -159,7 +159,7 @@ func TestPluginRecordSmallStatusAfterCancellation(t *testing.T) {
 	cancel()
 	r := types.Record{Data: map[string]any{"record_kind": "collection_status", "status": "partial"}}
 	calls := 0
-	chunks, failed, err := emitPluginRecord(ctx, r, func(record types.Record) error {
+	chunks, failed, err := emitPluginRecordLegacy(ctx, r, func(record types.Record) error {
 		calls++
 		if record.Data["evidence_chunked"] != nil || record.Data["status"] != "partial" {
 			t.Errorf("small status record = %#v, want unchanged status payload", record.Data)

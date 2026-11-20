@@ -1,0 +1,295 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+package statustest_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/types"
+)
+
+var fixedTime = time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+
+func testRun() *collection.Run {
+	return collection.NewRun(collection.NewSnapshot("collection", fixedTime, "host"))
+}
+
+// goodModule emits n data records and the status through collection.Status.
+type goodModule struct{ n int }
+
+func (goodModule) Name() string     { return "good" }
+func (goodModule) Category() string { return "system" }
+
+func (m goodModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	snap := run.Snapshot()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module: "good", Category: "system", Hostname: snap.Hostname(), CollectionID: snap.CollectionID(), CollectedAt: snap.StartedAt(),
+	}, fn)
+	st.Add("items_emitted", 0)
+	if ctx.Err() == nil {
+		for range m.n {
+			if err := st.Emit(types.Record{Module: "good", Category: "system", Data: map[string]any{"record_kind": "item"}}); err != nil {
+				return st.Finish(ctx, err)
+			}
+			st.Add("items_emitted", 1)
+		}
+	}
+	return st.Finish(ctx, nil)
+}
+
+// funcModule runs a test function as Stream.
+type funcModule struct {
+	stream func(context.Context, func(types.Record) error) error
+}
+
+func (funcModule) Name() string     { return "func" }
+func (funcModule) Category() string { return "system" }
+func (m funcModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+	return m.stream(ctx, fn)
+}
+
+func validStatus() types.Record {
+	return types.Record{
+		Module: "m", Category: "c", Tool: "kangal",
+		Collected: fixedTime, EventTime: fixedTime, EventTimeDesc: collection.StatusEventTimeDesc,
+		Data: map[string]any{
+			"record_kind": collection.StatusRecordKind, "termination": collection.TerminationCompleted,
+			"partial": false, "records_emitted": 1, "source_issue_count": 0,
+		},
+	}
+}
+
+func dataRecord() types.Record {
+	return types.Record{Module: "m", Category: "c", Tool: "kangal", Data: map[string]any{"record_kind": "item"}}
+}
+
+func TestValidateAcceptsValidRecords(t *testing.T) {
+	if err := statustest.Validate([]types.Record{dataRecord(), validStatus()}); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+func TestValidateRejects(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func([]types.Record) []types.Record
+		want   string
+	}{
+		{"no status", func(r []types.Record) []types.Record { return r[:1] }, "collection_status"},
+		{"two statuses", func(r []types.Record) []types.Record {
+			r[0] = validStatus()
+			return r
+		}, "collection_status"},
+		{"status not last", func(r []types.Record) []types.Record { return []types.Record{r[1], r[0]} }, "last"},
+		{"module mismatch", func(r []types.Record) []types.Record { r[0].Module = "other"; return r }, "module"},
+		{"category mismatch", func(r []types.Record) []types.Record { r[0].Category = "other"; return r }, "category"},
+		{"tool", func(r []types.Record) []types.Record { r[1].Tool = "x"; return r }, "tool"},
+		{"zero event time", func(r []types.Record) []types.Record { r[1].EventTime = time.Time{}; return r }, "event_time"},
+		{"event time differs", func(r []types.Record) []types.Record { r[1].EventTime = fixedTime.Add(time.Second); return r }, "event_time"},
+		{"event time desc", func(r []types.Record) []types.Record { r[1].EventTimeDesc = "x"; return r }, "event_time_desc"},
+		{"termination enum", func(r []types.Record) []types.Record { r[1].Data["termination"] = "complete"; return r }, "termination"},
+		{"cancelled not partial", func(r []types.Record) []types.Record {
+			r[1].Data["termination"] = collection.TerminationCancelled
+			return r
+		}, "partial"},
+		{"partial not bool", func(r []types.Record) []types.Record { r[1].Data["partial"] = "false"; return r }, "partial"},
+		{"records_emitted", func(r []types.Record) []types.Record { r[1].Data["records_emitted"] = 2; return r }, "records_emitted"},
+		{"source_errors empty", func(r []types.Record) []types.Record {
+			r[1].Data["source_errors"] = map[string]string{}
+			return r
+		}, "source_errors"},
+		{"source_errors int", func(r []types.Record) []types.Record { r[1].Data["source_errors"] = 3; return r }, "source_errors"},
+		{"source_errors any map", func(r []types.Record) []types.Record {
+			r[1].Data["source_errors"] = map[string]any{"x": "y"}
+			return r
+		}, "source_errors"},
+		{"source_issues too many", func(r []types.Record) []types.Record {
+			issues := make([]map[string]any, collection.MaxStatusIssues+1)
+			for i := range issues {
+				issues[i] = map[string]any{"kind": "walk", "path": "", "error": ""}
+			}
+			r[1].Data["source_issues"] = issues
+			r[1].Data["source_issue_count"] = len(issues)
+			r[1].Data["partial"] = true
+			return r
+		}, "source_issues"},
+		{"source_issues extra key", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": "", "error": "", "x": 1}}
+			r[1].Data["source_issue_count"] = 1
+			return r
+		}, "source_issues"},
+		{"source_issues missing key", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": ""}}
+			r[1].Data["source_issue_count"] = 1
+			return r
+		}, "source_issues"},
+		{"source_issue_count missing", func(r []types.Record) []types.Record {
+			delete(r[1].Data, "source_issue_count")
+			return r
+		}, "source_issue_count"},
+		{"source_issue_count below len", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": "", "error": ""}}
+			return r
+		}, "source_issue_count"},
+		{"truncated false", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues_truncated"] = false
+			return r
+		}, "source_issues_truncated"},
+		{"truncated without more", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues_truncated"] = true
+			return r
+		}, "source_issues_truncated"},
+		{"counter suffix", func(r []types.Record) []types.Record { r[1].Data["entries"] = 3; return r }, "suffix"},
+		{"negative", func(r []types.Record) []types.Record { r[1].Data["items_count"] = -1; return r }, "negative"},
+		{"banned key", func(r []types.Record) []types.Record { r[1].Data["warning"] = "x"; return r }, "banned"},
+		{"banned source_type", func(r []types.Record) []types.Record {
+			r[1].Data["source_type"] = collection.StatusRecordKind
+			return r
+		}, "banned"},
+		{"partial without reasons", func(r []types.Record) []types.Record { r[1].Data["partial"] = true; return r }, "reason"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := tc.mutate([]types.Record{dataRecord(), validStatus()})
+			err := statustest.Validate(recs)
+			if err == nil {
+				t.Fatal("Validate = nil, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Validate = %v, want it to name %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateAcceptsSharedKeySets(t *testing.T) {
+	var recs []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: "m", Category: "c", CollectedAt: fixedTime}, func(r types.Record) error {
+		recs = append(recs, r)
+		return nil
+	})
+	st.AddFilesystemSummary(collection.FilesystemSummary{Roots: []string{"/"}, SourceEntries: 1, SymlinksNotFollowed: 1, IssueCount: 1,
+		Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: "/l"}}})
+	st.AddUnifiedLogSummary(collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestAll, End: fixedTime, Invocation: "log show"},
+		collection.UnifiedLogSummary{SourceLines: 1, SourceCountSet: true, SourceReportedCount: 1, Stderr: "x"})
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+func TestValidateAcceptsPartialWithReasons(t *testing.T) {
+	recs := []types.Record{dataRecord(), validStatus()}
+	recs[1].Data["partial"] = true
+	recs[1].Data["read_errors"] = 1
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+func TestCompletedReturnsStatus(t *testing.T) {
+	rec := statustest.Completed(t, "good", goodModule{n: 2}, testRun())
+	if rec.Data["records_emitted"] != 2 || rec.Data["items_emitted"] != 2 {
+		t.Errorf("status = %#v", rec.Data)
+	}
+}
+
+func TestGoodModulePassesEveryCheck(t *testing.T) {
+	run := testRun()
+	statustest.Cancelled(t, goodModule{n: 1}, run)
+	statustest.RejectAfterCancel(t, goodModule{n: 1}, run)
+	statustest.SinkFailure(t, goodModule{}, run, 1)
+	statustest.SinkFailure(t, goodModule{n: 2}, run, 2)
+}
+
+func TestFailuresReportsChecks(t *testing.T) {
+	run := testRun()
+	cases := []struct {
+		name  string
+		check func(testing.TB)
+		want  string
+	}{
+		{"completed wrong name", func(tb testing.TB) { statustest.Completed(tb, "other", goodModule{}, run) }, "name"},
+		{"completed with error", func(tb testing.TB) {
+			statustest.Completed(tb, "func", funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				return errors.New("boom")
+			}}, run)
+		}, "boom"},
+		{"cancelled ignores cancel", func(tb testing.TB) {
+			statustest.Cancelled(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				st := collection.NewStatus(collection.StatusEnvelope{Module: "func", Category: "system", CollectedAt: fixedTime}, fn)
+				return st.Finish(context.Background(), nil)
+			}}, run)
+		}, "cancel"},
+		{"cancelled returns ctx.Err not cause", func(tb testing.TB) {
+			statustest.Cancelled(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				st := collection.NewStatus(collection.StatusEnvelope{Module: "func", Category: "system", CollectedAt: fixedTime}, fn)
+				_ = st.Finish(ctx, nil)
+				return ctx.Err()
+			}}, run)
+		}, "cause"},
+		{"cancelled no status", func(tb testing.TB) {
+			statustest.Cancelled(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				return context.Cause(ctx)
+			}}, run)
+		}, "collection_status"},
+		{"reject calls fn again", func(tb testing.TB) {
+			statustest.RejectAfterCancel(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				_ = fn(types.Record{})
+				_ = fn(types.Record{})
+				return context.Cause(ctx)
+			}}, run)
+		}, "after"},
+		{"reject no attempt", func(tb testing.TB) {
+			statustest.RejectAfterCancel(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				return context.Cause(ctx)
+			}}, run)
+		}, "status"},
+		{"sink failure calls fn again", func(tb testing.TB) {
+			statustest.SinkFailure(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				_ = fn(types.Record{})
+				return fn(types.Record{})
+			}}, run, 1)
+		}, "after"},
+		{"sink failure swallowed", func(tb testing.TB) {
+			statustest.SinkFailure(tb, funcModule{stream: func(ctx context.Context, fn func(types.Record) error) error {
+				_ = fn(types.Record{})
+				return nil
+			}}, run, 1)
+		}, "sink"},
+		{"sink failure too few records", func(tb testing.TB) {
+			statustest.SinkFailure(tb, goodModule{}, run, 3)
+		}, "at"},
+		{"panic", func(tb testing.TB) {
+			statustest.Completed(tb, "func", funcModule{stream: func(context.Context, func(types.Record) error) error {
+				panic("bad")
+			}}, run)
+		}, "panic"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			failures := statustest.Failures(t, tc.check)
+			if len(failures) == 0 {
+				t.Fatal("Failures = none, want a failure")
+			}
+			if joined := strings.Join(failures, "\n"); !strings.Contains(joined, tc.want) {
+				t.Errorf("Failures = %q, want one that names %q", joined, tc.want)
+			}
+		})
+	}
+}
+
+func TestFailuresEmptyForPassingCheck(t *testing.T) {
+	if failures := statustest.Failures(t, func(tb testing.TB) { statustest.Cancelled(tb, goodModule{}, testRun()) }); len(failures) != 0 {
+		t.Errorf("Failures = %q, want none", failures)
+	}
+}

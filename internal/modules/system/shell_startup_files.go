@@ -310,7 +310,7 @@ func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn fu
 
 	targets := m.resolveTargets(ctx)
 	w.systemRoots = targets.SystemRoots
-	if err := emitHomeDiscoveryFailures(ctx, fn, shellStartupModuleName, shellStartupCategory, w.collectedAt, targets.HomeIssues); err != nil {
+	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, shellStartupModuleName, shellStartupCategory, w.collectedAt, targets.HomeIssues); err != nil {
 		return err
 	}
 	log.Debug().Int("homes", len(targets.Homes)).Msg("shell_startup_files: resolved targets")

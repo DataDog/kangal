@@ -112,7 +112,7 @@ func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn
 
 	targets, homeIssues := btmLoginItemTargetsResolver(ctx)
 	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailures(ctx, fn, btmLoginItemsModuleName, btmLoginItemsCategory, time.Now().UTC(), homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailuresLegacy(ctx, fn, btmLoginItemsModuleName, btmLoginItemsCategory, time.Now().UTC(), homeIssues); err != nil {
 		return err
 	}
 	log.Debug().Int("candidate_targets", len(targets)).Msg("btm_login_items: built target list")

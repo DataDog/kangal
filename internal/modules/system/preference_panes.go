@@ -83,7 +83,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		}
 		data["record_kind"], data["scope"] = kind, root.Scope
 		r := types.Record{Module: m.Name(), Category: m.Category(), CollectionID: snapshot.CollectionID(), Hostname: snapshot.Hostname(), Username: root.Username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: description, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data}
-		chunks, failed, err := emitPluginRecord(ctx, r, emit)
+		chunks, failed, err := emitPluginRecordLegacy(ctx, r, emit)
 		counts.EvidenceChunks += chunks
 		callbackFailed = callbackFailed || failed
 		return err

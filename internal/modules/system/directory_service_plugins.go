@@ -76,7 +76,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 		if kind == "collection_status" {
 			emitCtx = context.WithoutCancel(ctx)
 		}
-		chunks, failed, err := emitPluginRecord(emitCtx, rec, emit)
+		chunks, failed, err := emitPluginRecordLegacy(emitCtx, rec, emit)
 		counts["evidence_chunk_records"] = counts["evidence_chunk_records"].(int) + chunks
 		callbackFailed = callbackFailed || failed
 		if err != nil {

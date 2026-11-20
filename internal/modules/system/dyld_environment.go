@@ -290,7 +290,7 @@ func (w *dyldEnvironmentWalk) homes(ctx context.Context) ([]userHome, error) {
 	if !w.homesDiscovered {
 		w.discoveredHomes, w.homeIssues = userHomes(ctx)
 		w.homesDiscovered = true
-		if err := emitHomeDiscoveryFailures(ctx, w.fn, dyldEnvironmentModuleName, dyldEnvironmentCategory, w.collectedAt, w.homeIssues); err != nil {
+		if err := emitHomeDiscoveryFailuresLegacy(ctx, w.fn, dyldEnvironmentModuleName, dyldEnvironmentCategory, w.collectedAt, w.homeIssues); err != nil {
 			return nil, err
 		}
 	}

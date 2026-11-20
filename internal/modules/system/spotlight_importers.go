@@ -57,7 +57,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 			rec.Hostname = run.Snapshot().Hostname()
 			rec.CollectionID = run.Snapshot().CollectionID()
 		}
-		chunks, failed, err := emitPluginRecord(ctx, rec, emit)
+		chunks, failed, err := emitPluginRecordLegacy(ctx, rec, emit)
 		if chunks != 0 {
 			counts["evidence_chunk_records"] = counts["evidence_chunk_records"].(int) + chunks
 		}

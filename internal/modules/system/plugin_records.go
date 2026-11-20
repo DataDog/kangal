@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -21,12 +22,25 @@ const (
 	pluginChunkBytes  = 192 << 10
 )
 
-// emitPluginRecord keeps each output record below the log intake limit. Large
+// emitPluginRecord emits record through st and keeps each output record
+// below the log intake limit. A large Data map goes completely into linked
+// JSON byte chunks. st counts each chunk in chunks_emitted. After a callback
+// error, the error is a *collection.SinkError.
+func emitPluginRecord(ctx context.Context, st *collection.Status, record types.Record) error {
+	chunks, _, err := emitPluginRecordLegacy(ctx, record, st.Emit)
+	st.Add("chunks_emitted", chunks)
+	return err
+}
+
+// emitPluginRecordLegacy keeps each output record below the log intake limit. Large
 // Data maps are retained completely in linked JSON byte chunks. The return
 // count covers successful chunk callbacks, not bundle or report records.
 // On cancellation the module makes one best-effort status attempt; the
 // production callback rejects post-cancel emits, so delivery is not guaranteed.
-func emitPluginRecord(ctx context.Context, record types.Record, emit func(types.Record) error) (chunks int, callbackFailed bool, err error) {
+//
+// Deprecated: use emitPluginRecord with a collection.Status. Remove this
+// shim when the last caller moves.
+func emitPluginRecordLegacy(ctx context.Context, record types.Record, emit func(types.Record) error) (chunks int, callbackFailed bool, err error) {
 	encoded, err := record.JSONLine()
 	if err != nil {
 		return 0, false, fmt.Errorf("encode plugin evidence: %w", err)
