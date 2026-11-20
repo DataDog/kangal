@@ -36,8 +36,8 @@ const (
 	processKindProcess          = "process"
 	descriptorOwnerKind         = "descriptor_owner"
 	descriptorChunkKind         = "file_descriptor_chunk"
-	processKindCollectionError  = "collection_error"
-	processKindCollectionStatus = "collection_status"
+	processKindCollectionError  = collection.ErrorRecordKind
+	processKindCollectionStatus = collection.StatusRecordKind
 
 	processSourcePS     = "ps"
 	processSourceLSOF   = "lsof"
@@ -47,7 +47,6 @@ const (
 	processEventTimeProcess = "kernel process start time"
 	processEventTimeError   = "process module collection snapshot start time"
 	processEventTimeFD      = "process descriptor snapshot start time (FD/socket creation time unavailable)"
-	processEventTimeStatus  = "process module collection completion time"
 	processEventTimeMinimal = "process start time unavailable (ps args row without structured snapshot context)"
 
 	// association_state values. An lsof source block is folded into a ps
@@ -230,27 +229,15 @@ type processStats struct {
 	orphanedCWD                  int
 	parseErrors                  int
 	emissionErrors               int
-	termination                  string
 	psError                      string
 	lsofError                    string
-	lsofWarnings                 string // bounded lsof stderr, durable coverage evidence
-	lsofWarningsTruncated        bool   // lsof stderr exceeded the bounded evidence cap
+	lsofStderr                   string // lsof stderr of the run, durable coverage evidence
 	psSnapshotTruncated          bool
 	uidUnavailableDiagEmitted    bool
 	concurrentInvocation         bool
 }
 
 func newProcessStats() *processStats { return &processStats{concurrentInvocation: true} }
-
-func (s *processStats) terminationClass(err error) string {
-	if err == nil {
-		return "completed"
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "cancelled"
-	}
-	return "failed"
-}
 
 // Stream runs ps and lsof concurrently, joins their snapshots by PID, and
 // emits process, descriptor_owner, file_descriptor_chunk, collection_error,
@@ -282,14 +269,20 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		collectionID:  snapshot.CollectionID(),
 		stats:         newProcessStats(),
 	}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       processModuleName,
+		Category:     processCategory,
+		Hostname:     state.hostname,
+		CollectionID: state.collectionID,
+		CollectedAt:  snapshotStart,
+	}, sink)
 
 	emit := func(record types.Record) error {
 		record.CollectionID = state.collectionID
 		if err := validateRecordSize(record); err != nil {
 			return err
 		}
-		if err := sink(record); err != nil {
-			state.callbackFailed = true
+		if err := st.Emit(record); err != nil {
 			return fmt.Errorf("process: emit %v record: %w", record.Data["record_kind"], err)
 		}
 		return nil
@@ -309,21 +302,16 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 	aRes, bRes, lRes := <-aCh, <-bCh, <-lCh
 
 	collectErr := collect(ctx, state, aRes, bRes, lRes, emit)
-	state.stats.termination = state.stats.terminationClass(collectErr)
-	if !state.callbackFailed {
-		if statusErr := emit(newProcessStatusRecord(state)); statusErr != nil {
-			if collectErr != nil {
-				collectErr = errors.Join(collectErr, statusErr)
-			} else {
-				collectErr = statusErr
-			}
-			collectErr = joinSourceErrors(collectErr, aRes, bRes, lRes)
-		}
+	addProcessStatus(ctx, st, state, collectErr)
+	// Finish returns the cause, the sink error or the status emit error. The
+	// tool failures stay in the returned error for the caller.
+	if err := st.Finish(ctx, collectErr); err != nil {
+		collectErr = joinSourceErrors(err, aRes, bRes, lRes)
+	} else {
+		collectErr = nil
 	}
-	state.stats.termination = state.stats.terminationClass(collectErr)
 	finished := log.Debug().
 		Str("module", processModuleName).
-		Str("termination", state.stats.termination).
 		Int("processes_listed", state.stats.processesListed).
 		Int("processes_emitted", state.stats.processesEmitted).
 		Int("file_descriptors_emitted", state.stats.fileDescriptorsEmitted).
@@ -337,11 +325,10 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 }
 
 type processRunState struct {
-	snapshotStart  time.Time
-	hostname       string
-	collectionID   string
-	stats          *processStats
-	callbackFailed bool
+	snapshotStart time.Time
+	hostname      string
+	collectionID  string
+	stats         *processStats
 }
 
 // emitParseErrors surfaces parser failures durably: every occurrence is
@@ -414,9 +401,7 @@ func collect(
 	// Stream has already awaited all three runners, so capture their bounded
 	// status before any cancellation or diagnostic callback can return early.
 	// This keeps the final status honest even when parsing never begins.
-	if lRes.res.stderr != "" {
-		state.stats.lsofWarnings, state.stats.lsofWarningsTruncated = truncateRunes(lRes.res.stderr, processMaxRawEvidenceBytes)
-	}
+	state.stats.lsofStderr = lRes.res.stderr
 	if aRes.err != nil {
 		state.stats.psSnapshotTruncated = true
 		logToolFailure("ps structured", aRes.err, aRes.res.stderr)
@@ -1968,65 +1953,64 @@ func newProcessErrorRecord(state *processRunState, source, class, message string
 	}
 }
 
-func newProcessStatusRecord(state *processRunState) types.Record {
-	eligibleDescriptors := state.stats.fileDescriptorsListed - state.stats.socketFDsExcluded
-	unemittedDescriptors := eligibleDescriptors - state.stats.fileDescriptorsEmitted
-	data := map[string]any{
-		"record_kind":                           processKindCollectionStatus,
-		"termination":                           state.stats.termination,
-		"processes_listed":                      state.stats.processesListed,
-		"processes_emitted":                     state.stats.processesEmitted,
-		"processes_not_in_ps_snapshot":          state.stats.processesNotInPSSnapshot,
-		"ps_args_rows_matched":                  state.stats.psArgsRowsMatched,
-		"ps_args_rows_mismatched":               state.stats.psArgsRowsMismatched,
-		"ps_args_rows_unverified":               state.stats.psArgsRowsUnverified,
-		"file_descriptors_listed":               state.stats.fileDescriptorsListed,
-		"file_descriptors_eligible":             eligibleDescriptors,
-		"file_descriptors_emitted":              state.stats.fileDescriptorsEmitted,
-		"file_descriptors_unemitted":            unemittedDescriptors,
-		"file_descriptors_matched":              state.stats.fileDescriptorsMatched,
-		"file_descriptors_mismatched":           state.stats.fileDescriptorsMismatched,
-		"file_descriptors_unverified":           state.stats.fileDescriptorsUnverified,
-		"file_descriptors_inline":               state.stats.fileDescriptorsInline,
-		"file_descriptors_chunked":              state.stats.fileDescriptorsChunked,
-		"descriptor_chunks_emitted":             state.stats.descriptorChunksEmitted,
-		"descriptor_sets_chunked":               state.stats.descriptorSetsChunked,
-		"descriptor_owner_observations_emitted": state.stats.descriptorOwnersEmitted,
-		"socket_fds_excluded":                   state.stats.socketFDsExcluded,
-		"pseudo_fds_excluded":                   state.stats.pseudoFDsExcluded,
-		"working_directories_resolved":          state.stats.workingDirectoriesResolved,
-		"orphaned_cwd":                          state.stats.orphanedCWD,
-		"parse_errors":                          state.stats.parseErrors,
-		"emission_errors":                       state.stats.emissionErrors,
-		"processes_ps_snapshot_truncated":       state.stats.processesPSSnapshotTruncated,
-		"concurrent_invocation":                 state.stats.concurrentInvocation,
+// addProcessStatus writes the counters and the source failures of the run
+// to the status. Each lsof stderr line becomes an issue of kind stderr: the
+// line is kept, so it does not set partial. A failed ps or lsof source goes
+// to source_errors. The source errors are added lsof first, so that the run
+// error of a fatal ps failure goes under "ps".
+func addProcessStatus(ctx context.Context, st *collection.Status, state *processRunState, collectErr error) {
+	stats := state.stats
+	eligibleDescriptors := stats.fileDescriptorsListed - stats.socketFDsExcluded
+	for _, counter := range []struct {
+		name string
+		n    int
+	}{
+		{"processes_listed_count", stats.processesListed},
+		{"processes_emitted", stats.processesEmitted},
+		{"processes_not_in_ps_snapshot_count", stats.processesNotInPSSnapshot},
+		{"processes_ps_snapshot_truncated_count", stats.processesPSSnapshotTruncated},
+		{"ps_args_rows_matched_count", stats.psArgsRowsMatched},
+		{"ps_args_rows_mismatched_count", stats.psArgsRowsMismatched},
+		{"ps_args_rows_unverified_count", stats.psArgsRowsUnverified},
+		{"file_descriptors_listed_count", stats.fileDescriptorsListed},
+		{"file_descriptors_eligible_count", eligibleDescriptors},
+		{"file_descriptors_emitted", stats.fileDescriptorsEmitted},
+		{"file_descriptors_unemitted_count", eligibleDescriptors - stats.fileDescriptorsEmitted},
+		{"file_descriptors_matched_count", stats.fileDescriptorsMatched},
+		{"file_descriptors_mismatched_count", stats.fileDescriptorsMismatched},
+		{"file_descriptors_unverified_count", stats.fileDescriptorsUnverified},
+		{"file_descriptors_inline_count", stats.fileDescriptorsInline},
+		{"file_descriptors_chunked_count", stats.fileDescriptorsChunked},
+		{"descriptor_chunks_emitted", stats.descriptorChunksEmitted},
+		{"descriptor_sets_chunked_count", stats.descriptorSetsChunked},
+		{"descriptor_owner_observations_emitted", stats.descriptorOwnersEmitted},
+		{"socket_fds_excluded", stats.socketFDsExcluded},
+		{"pseudo_fds_excluded", stats.pseudoFDsExcluded},
+		{"working_directories_resolved_count", stats.workingDirectoriesResolved},
+		{"orphaned_cwd_count", stats.orphanedCWD},
+		{"parse_errors", stats.parseErrors},
+		{"emission_errors", stats.emissionErrors},
+	} {
+		st.Add(counter.name, counter.n)
 	}
-	if state.stats.psError != "" {
-		data["ps_error"] = state.stats.psError
+	st.Set("concurrent_invocation", stats.concurrentInvocation)
+	if stats.psSnapshotTruncated {
+		st.Set("ps_snapshot_truncated", true)
 	}
-	if state.stats.lsofError != "" {
-		data["lsof_error"] = state.stats.lsofError
-	}
-	if state.stats.lsofWarnings != "" {
-		data["lsof_warnings"] = state.stats.lsofWarnings
-		if state.stats.lsofWarningsTruncated {
-			data["lsof_warnings_truncated"] = true
+	for _, line := range strings.Split(stats.lsofStderr, "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+			st.Issue(collection.Issue{Kind: "stderr", Path: processLSOFPath, Error: line})
 		}
 	}
-	if state.stats.psSnapshotTruncated {
-		data["ps_snapshot_truncated"] = true
+	if stats.lsofError != "" {
+		st.SourceError(processSourceLSOF, stats.lsofError)
 	}
-	return types.Record{
-		Module:        processModuleName,
-		Category:      processCategory,
-		CollectionID:  state.collectionID,
-		Hostname:      state.hostname,
-		Collected:     state.snapshotStart,
-		EventTime:     time.Now().UTC(),
-		EventTimeDesc: processEventTimeStatus,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
+	if stats.psError != "" {
+		st.SourceError(processSourcePS, stats.psError)
+	}
+	var sinkErr *collection.SinkError
+	if stats.emissionErrors > 0 && collectErr != nil && ctx.Err() == nil && !errors.As(collectErr, &sinkErr) {
+		st.SourceError("output", collectErr.Error())
 	}
 }
 

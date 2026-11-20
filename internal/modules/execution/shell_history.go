@@ -52,7 +52,8 @@ const (
 	shellHistoryKindCommand         = "command"
 	shellHistoryKindCommandRawChunk = "command_raw_chunk"
 	shellHistoryKindFile            = "history_file"
-	shellHistoryKindStatus          = "status"
+	shellHistoryKindStatus          = collection.StatusRecordKind
+	shellHistoryKindError           = collection.ErrorRecordKind
 
 	shellHistoryShellBash    = "bash"
 	shellHistoryShellZsh     = "zsh"
@@ -63,7 +64,10 @@ const (
 	shellHistorySourceSessionActive    = "session_history_active"
 	shellHistorySourceSessionDirectory = "session_directory"
 	shellHistorySourceHomeDirectory    = "home_directory"
-	shellHistorySourceStatus           = "collection_status"
+
+	// shellHistoryStageDiscovery is the source_errors key of a failed home
+	// discovery.
+	shellHistoryStageDiscovery = "home_discovery"
 
 	shellHistoryMaxCommandPreviewBytes    = 64 << 10
 	shellHistoryRawChunkBytes             = 384 << 10
@@ -129,10 +133,11 @@ type shellHistoryStats struct {
 }
 
 type shellHistoryRunState struct {
-	collectedAt    time.Time
-	hostname       string
-	stats          shellHistoryStats
-	callbackFailed bool
+	collectedAt time.Time
+	hostname    string
+	stats       shellHistoryStats
+	// st counts every record and writes the collection status.
+	st *collection.Status
 }
 
 func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, sink func(types.Record) error) error {
@@ -144,9 +149,14 @@ func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, 
 		collectedAt: time.Now().UTC(),
 		hostname:    hostname,
 	}
+	state.st = collection.NewStatus(collection.StatusEnvelope{
+		Module:      shellHistoryModuleName,
+		Category:    shellHistoryCategory,
+		Hostname:    hostname,
+		CollectedAt: state.collectedAt,
+	}, sink)
 	emit := func(record types.Record) error {
-		if err := sink(record); err != nil {
-			state.callbackFailed = true
+		if err := state.st.Emit(record); err != nil {
 			return fmt.Errorf("shell_history: emit %v record: %w", record.Data["record_kind"], err)
 		}
 		return nil
@@ -154,18 +164,10 @@ func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, 
 
 	log.Debug().Str("module", shellHistoryModuleName).Msg("shell_history: starting collection")
 	collectErr := module.run(ctx, state, emit)
-	if !state.callbackFailed {
-		if statusErr := emit(newShellHistoryStatusRecord(state, collectErr)); statusErr != nil {
-			if collectErr != nil {
-				collectErr = errors.Join(collectErr, statusErr)
-			} else {
-				collectErr = statusErr
-			}
-		}
-	}
+	addShellHistoryStatus(state)
+	collectErr = state.st.Finish(ctx, collectErr)
 	log.Debug().
 		Str("module", shellHistoryModuleName).
-		Str("termination", shellHistoryTermination(collectErr)).
 		Str("discovery_source", state.stats.discoverySource).
 		Int("homes_scanned", state.stats.homesScanned).
 		Int("history_files_emitted", state.stats.filesEmitted).
@@ -211,6 +213,12 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 	state.stats.discoverySource = source
 	if err := ctx.Err(); err != nil {
 		return errors.Join(discoveryErr, err)
+	}
+	if discoveryErr != nil {
+		state.st.SourceError(shellHistoryStageDiscovery, discoveryErr.Error())
+		if err := emit(newShellHistoryErrorRecord(state, shellHistoryStageDiscovery, discoveryErr)); err != nil {
+			return errors.Join(discoveryErr, err)
+		}
 	}
 	homes = append([]shellHistoryHome(nil), homes...)
 	sort.Slice(homes, func(i, j int) bool { return homes[i].path < homes[j].path })
@@ -1057,36 +1065,30 @@ func emitShellHistoryRecordWithinLimit(record types.Record, emit func(types.Reco
 	return emit(record)
 }
 
-func newShellHistoryStatusRecord(state *shellHistoryRunState, collectErr error) types.Record {
-	data := map[string]any{
-		"record_kind":            shellHistoryKindStatus,
-		"source_type":            shellHistorySourceStatus,
-		"termination":            shellHistoryTermination(collectErr),
-		"discovery_source":       state.stats.discoverySource,
-		"homes_scanned":          state.stats.homesScanned,
-		"history_files_emitted":  state.stats.filesEmitted,
-		"commands_emitted":       state.stats.commandsEmitted,
-		"command_chunks_emitted": state.stats.commandChunksEmitted,
-		"unreadable":             state.stats.unreadable,
-		"integrity_issues":       state.stats.integrityIssues,
-		"symlinks_not_read":      state.stats.symlinksNotRead,
-		"non_regular_not_read":   state.stats.nonRegularNotRead,
-	}
-	if collectErr != nil {
-		data["collection_error"] = collectErr.Error()
-	}
-	return newShellHistoryRecord("", "", state.collectedAt, "shell history collection status", data, state)
+// addShellHistoryStatus writes the module fields and counters to the
+// status.
+func addShellHistoryStatus(state *shellHistoryRunState) {
+	st, stats := state.st, state.stats
+	st.Set("discovery_source", stats.discoverySource)
+	st.Add("homes_scanned_count", stats.homesScanned)
+	st.Add("history_files_emitted", stats.filesEmitted)
+	st.Add("commands_emitted", stats.commandsEmitted)
+	st.Add("command_chunks_emitted", stats.commandChunksEmitted)
+	st.Add("read_errors", stats.unreadable)
+	st.Add("integrity_errors", stats.integrityIssues)
+	st.Add("symlinks_excluded", stats.symlinksNotRead)
+	st.Add("non_regular_excluded", stats.nonRegularNotRead)
 }
 
-func shellHistoryTermination(err error) string {
-	switch {
-	case err == nil:
-		return "complete"
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return "cancelled"
-	default:
-		return "error"
+// newShellHistoryErrorRecord is the collection_error record of one failed
+// source.
+func newShellHistoryErrorRecord(state *shellHistoryRunState, source string, err error) types.Record {
+	data := map[string]any{
+		"record_kind": shellHistoryKindError,
+		"source":      source,
+		"error":       err.Error(),
 	}
+	return newShellHistoryRecord("", "", state.collectedAt, "shell history collection error at collection time", data, state)
 }
 
 func newShellHistoryHomeRecord(home shellHistoryHome, sourcePath string, eventTime time.Time, eventDescription string, data map[string]any, state *shellHistoryRunState) types.Record {

@@ -224,25 +224,25 @@ func TestProcess_Nominal(t *testing.T) {
 		t.Fatalf("want 1 status record, got %d", len(status))
 	}
 	s := status[0].Data
-	if s["processes_listed"].(int) != 1 {
-		t.Errorf("processes_listed = %v, want 1", s["processes_listed"])
+	if s["processes_listed_count"].(int) != 1 {
+		t.Errorf("processes_listed = %v, want 1", s["processes_listed_count"])
 	}
 	if s["processes_emitted"].(int) != 1 {
 		t.Errorf("processes_emitted = %v, want 1", s["processes_emitted"])
 	}
-	if s["file_descriptors_listed"].(int) != 3 {
-		t.Errorf("file_descriptors_listed = %v, want 3 (f0, f3, and the excluded socket f7)", s["file_descriptors_listed"])
+	if s["file_descriptors_listed_count"].(int) != 3 {
+		t.Errorf("file_descriptors_listed = %v, want 3 (f0, f3, and the excluded socket f7)", s["file_descriptors_listed_count"])
 	}
 	if s["file_descriptors_emitted"].(int) != 2 {
 		t.Errorf("file_descriptors_emitted = %v, want 2", s["file_descriptors_emitted"])
 	}
-	if s["file_descriptors_inline"].(int) != 2 || s["file_descriptors_chunked"].(int) != 0 {
+	if s["file_descriptors_inline_count"].(int) != 2 || s["file_descriptors_chunked_count"].(int) != 0 {
 		t.Errorf("descriptor storage counters = inline %v, chunked %v; want 2, 0",
-			s["file_descriptors_inline"], s["file_descriptors_chunked"])
+			s["file_descriptors_inline_count"], s["file_descriptors_chunked_count"])
 	}
-	if s["file_descriptors_matched"].(int) != 2 || s["file_descriptors_unemitted"].(int) != 0 {
+	if s["file_descriptors_matched_count"].(int) != 2 || s["file_descriptors_unemitted_count"].(int) != 0 {
 		t.Errorf("descriptor reconciliation = matched %v, unemitted %v; want 2, 0",
-			s["file_descriptors_matched"], s["file_descriptors_unemitted"])
+			s["file_descriptors_matched_count"], s["file_descriptors_unemitted_count"])
 	}
 	if s["socket_fds_excluded"].(int) != 1 {
 		t.Errorf("socket_fds_excluded = %v, want 1", s["socket_fds_excluded"])
@@ -250,8 +250,8 @@ func TestProcess_Nominal(t *testing.T) {
 	if s["pseudo_fds_excluded"].(int) != 1 {
 		t.Errorf("pseudo_fds_excluded = %v, want 1", s["pseudo_fds_excluded"])
 	}
-	if s["working_directories_resolved"].(int) != 1 {
-		t.Errorf("working_directories_resolved = %v, want 1", s["working_directories_resolved"])
+	if s["working_directories_resolved_count"].(int) != 1 {
+		t.Errorf("working_directories_resolved = %v, want 1", s["working_directories_resolved_count"])
 	}
 	if s["concurrent_invocation"].(bool) != true {
 		t.Error("concurrent_invocation should be true")
@@ -259,8 +259,8 @@ func TestProcess_Nominal(t *testing.T) {
 	if s["termination"].(string) != "completed" {
 		t.Errorf("termination = %v, want completed", s["termination"])
 	}
-	if byKind[processKindCollectionStatus][0].EventTimeDesc != processEventTimeStatus {
-		t.Errorf("status event_time_desc = %q, want %q", byKind[processKindCollectionStatus][0].EventTimeDesc, processEventTimeStatus)
+	if got := byKind[processKindCollectionStatus][0]; got.EventTimeDesc != collection.StatusEventTimeDesc || !got.EventTime.Equal(got.Collected) {
+		t.Errorf("status event_time/desc = %v/%q, want collected %v and %q", got.EventTime, got.EventTimeDesc, got.Collected, collection.StatusEventTimeDesc)
 	}
 }
 
@@ -382,9 +382,9 @@ func TestProcess_PSArgsSamePIDMismatchStaysIndependent(t *testing.T) {
 				t.Errorf("independent command = %q, want preserved args", independent.Data["command"])
 			}
 			status := byKind[processKindCollectionStatus][0].Data
-			if status["ps_args_rows_matched"] != 0 || status["ps_args_rows_mismatched"] != 1 || status["ps_args_rows_unverified"] != 0 {
+			if status["ps_args_rows_matched_count"] != 0 || status["ps_args_rows_mismatched_count"] != 1 || status["ps_args_rows_unverified_count"] != 0 {
 				t.Errorf("args counters = %v/%v/%v, want 0/1/0",
-					status["ps_args_rows_matched"], status["ps_args_rows_mismatched"], status["ps_args_rows_unverified"])
+					status["ps_args_rows_matched_count"], status["ps_args_rows_mismatched_count"], status["ps_args_rows_unverified_count"])
 			}
 		})
 	}
@@ -434,9 +434,9 @@ func TestProcess_OnlyTCPUDPDescriptorsAreExcluded(t *testing.T) {
 		}
 	}
 	status := byKind[processKindCollectionStatus][0].Data
-	if status["socket_fds_excluded"] != 2 || status["file_descriptors_eligible"] != 3 || status["file_descriptors_unemitted"] != 0 {
+	if status["socket_fds_excluded"] != 2 || status["file_descriptors_eligible_count"] != 3 || status["file_descriptors_unemitted_count"] != 0 {
 		t.Errorf("descriptor status excluded/eligible/unemitted = %v/%v/%v, want 2/3/0",
-			status["socket_fds_excluded"], status["file_descriptors_eligible"], status["file_descriptors_unemitted"])
+			status["socket_fds_excluded"], status["file_descriptors_eligible_count"], status["file_descriptors_unemitted_count"])
 	}
 }
 
@@ -504,7 +504,7 @@ func TestProcess_FDNotInPSSnapshot(t *testing.T) {
 	}
 	// The churn counter counts unique PIDs, not descriptors: two descriptors
 	// of one churned process report one process.
-	if byKind[processKindCollectionStatus][0].Data["processes_not_in_ps_snapshot"].(int) != 1 {
+	if byKind[processKindCollectionStatus][0].Data["processes_not_in_ps_snapshot_count"].(int) != 1 {
 		t.Error("want processes_not_in_ps_snapshot = 1 in status (unique PIDs)")
 	}
 }
@@ -527,8 +527,11 @@ func TestProcess_LSOFWarningsInStatus(t *testing.T) {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
 	st := byKind[processKindCollectionStatus][0].Data
-	if st["lsof_warnings"].(string) != "lsof: WARNING: cannot stat() file: /private" {
-		t.Errorf("lsof_warnings = %v, want the bounded stderr text", st["lsof_warnings"])
+	if got := stderrIssueTexts(st); !slices.Equal(got, []string{"lsof: WARNING: cannot stat() file: /private"}) {
+		t.Errorf("stderr issues = %v, want the lsof stderr text", got)
+	}
+	if st["partial"] != false {
+		t.Errorf("partial = %v, want false: a stderr issue keeps the evidence", st["partial"])
 	}
 }
 
@@ -575,7 +578,7 @@ func TestProcess_OrphanedCWD(t *testing.T) {
 	}
 	if st := byKind[processKindCollectionStatus]; len(st) != 1 {
 		t.Fatalf("want 1 status record, got %d", len(st))
-	} else if got := st[0].Data["orphaned_cwd"].(int); got != 1 {
+	} else if got := st[0].Data["orphaned_cwd_count"].(int); got != 1 {
 		t.Errorf("orphaned_cwd counter = %d, want 1", got)
 	}
 }
@@ -708,22 +711,22 @@ func TestProcess_PSFatalSalvagesIndependentSources(t *testing.T) {
 		t.Fatalf("collection status records = %d, want 1", len(statuses))
 	}
 	status := statuses[0].Data
-	if status["termination"] != "failed" || status["processes_listed"] != 1 || status["processes_emitted"] != 1 {
+	if status["termination"] != "failed" || status["processes_listed_count"] != 1 || status["processes_emitted"] != 1 {
 		t.Errorf("process status termination=%v listed=%v emitted=%v, want failed/1/1",
-			status["termination"], status["processes_listed"], status["processes_emitted"])
+			status["termination"], status["processes_listed_count"], status["processes_emitted"])
 	}
-	if status["file_descriptors_listed"] != 1 || status["file_descriptors_eligible"] != 1 ||
-		status["file_descriptors_emitted"] != 1 || status["file_descriptors_unemitted"] != 0 ||
-		status["file_descriptors_unverified"] != 1 {
+	if status["file_descriptors_listed_count"] != 1 || status["file_descriptors_eligible_count"] != 1 ||
+		status["file_descriptors_emitted"] != 1 || status["file_descriptors_unemitted_count"] != 0 ||
+		status["file_descriptors_unverified_count"] != 1 {
 		t.Errorf("descriptor status listed=%v eligible=%v emitted=%v unemitted=%v unverified=%v, want 1/1/1/0/1",
-			status["file_descriptors_listed"], status["file_descriptors_eligible"],
-			status["file_descriptors_emitted"], status["file_descriptors_unemitted"],
-			status["file_descriptors_unverified"])
+			status["file_descriptors_listed_count"], status["file_descriptors_eligible_count"],
+			status["file_descriptors_emitted"], status["file_descriptors_unemitted_count"],
+			status["file_descriptors_unverified_count"])
 	}
-	if status["descriptor_owner_observations_emitted"] != 1 || status["processes_ps_snapshot_truncated"] != 1 ||
+	if status["descriptor_owner_observations_emitted"] != 1 || status["processes_ps_snapshot_truncated_count"] != 1 ||
 		status["ps_snapshot_truncated"] != true {
 		t.Errorf("salvage status owners=%v truncated_processes=%v snapshot_truncated=%v, want 1/1/true",
-			status["descriptor_owner_observations_emitted"], status["processes_ps_snapshot_truncated"],
+			status["descriptor_owner_observations_emitted"], status["processes_ps_snapshot_truncated_count"],
 			status["ps_snapshot_truncated"])
 	}
 }
@@ -1224,15 +1227,15 @@ func TestProcess_DescriptorChunkingLossless(t *testing.T) {
 		t.Fatal("want collection_status")
 	}
 	s := status.Data
-	if s["file_descriptors_listed"] != len(wantNames) || s["file_descriptors_emitted"] != len(wantNames) ||
-		s["file_descriptors_chunked"] != len(wantNames) || s["file_descriptors_unemitted"] != 0 {
+	if s["file_descriptors_listed_count"] != len(wantNames) || s["file_descriptors_emitted"] != len(wantNames) ||
+		s["file_descriptors_chunked_count"] != len(wantNames) || s["file_descriptors_unemitted_count"] != 0 {
 		t.Errorf("descriptor counters listed=%v emitted=%v chunked=%v unemitted=%v, want %d/%d/%d/0",
-			s["file_descriptors_listed"], s["file_descriptors_emitted"], s["file_descriptors_chunked"],
-			s["file_descriptors_unemitted"], len(wantNames), len(wantNames), len(wantNames))
+			s["file_descriptors_listed_count"], s["file_descriptors_emitted"], s["file_descriptors_chunked_count"],
+			s["file_descriptors_unemitted_count"], len(wantNames), len(wantNames), len(wantNames))
 	}
-	if s["descriptor_chunks_emitted"] != len(chunks) || s["descriptor_sets_chunked"] != 1 {
+	if s["descriptor_chunks_emitted"] != len(chunks) || s["descriptor_sets_chunked_count"] != 1 {
 		t.Errorf("chunk counters = %v chunks, %v sets; want %d, 1",
-			s["descriptor_chunks_emitted"], s["descriptor_sets_chunked"], len(chunks))
+			s["descriptor_chunks_emitted"], s["descriptor_sets_chunked_count"], len(chunks))
 	}
 }
 
@@ -1347,10 +1350,10 @@ func TestProcess_DescriptorTooLargeFailsBeforeParent(t *testing.T) {
 		t.Fatal("want failed collection_status")
 	}
 	if status.Data["termination"] != "failed" || status.Data["file_descriptors_emitted"] != 0 ||
-		status.Data["file_descriptors_unemitted"] != 1 || status.Data["emission_errors"] != 1 {
+		status.Data["file_descriptors_unemitted_count"] != 1 || status.Data["emission_errors"] != 1 {
 		t.Errorf("status termination=%v emitted=%v unemitted=%v emission_errors=%v, want failed/0/1/1",
 			status.Data["termination"], status.Data["file_descriptors_emitted"],
-			status.Data["file_descriptors_unemitted"], status.Data["emission_errors"])
+			status.Data["file_descriptors_unemitted_count"], status.Data["emission_errors"])
 	}
 }
 
@@ -1403,11 +1406,11 @@ func TestProcess_ChunkCancellationCountsEmittedParent(t *testing.T) {
 		t.Fatal("want collection_status after context cancellation")
 	}
 	if status.Data["termination"] != "cancelled" || status.Data["processes_emitted"] != 1 ||
-		status.Data["working_directories_resolved"] != 1 || status.Data["file_descriptors_emitted"] != 0 ||
-		status.Data["file_descriptors_unemitted"] != 60 {
+		status.Data["working_directories_resolved_count"] != 1 || status.Data["file_descriptors_emitted"] != 0 ||
+		status.Data["file_descriptors_unemitted_count"] != 60 {
 		t.Errorf("cancelled status termination=%v processes=%v cwd=%v descriptors=%v unemitted=%v; want cancelled/1/1/0/60",
-			status.Data["termination"], status.Data["processes_emitted"], status.Data["working_directories_resolved"],
-			status.Data["file_descriptors_emitted"], status.Data["file_descriptors_unemitted"])
+			status.Data["termination"], status.Data["processes_emitted"], status.Data["working_directories_resolved_count"],
+			status.Data["file_descriptors_emitted"], status.Data["file_descriptors_unemitted_count"])
 	}
 }
 
@@ -1452,9 +1455,9 @@ func TestProcess_RepeatedLSOFPIDBlocksRemainIndependent(t *testing.T) {
 		}
 	}
 	status := byKind[processKindCollectionStatus][0].Data
-	if status["file_descriptors_unverified"] != 2 || status["descriptor_owner_observations_emitted"] != 2 {
+	if status["file_descriptors_unverified_count"] != 2 || status["descriptor_owner_observations_emitted"] != 2 {
 		t.Errorf("status unverified=%v owners=%v, want 2/2",
-			status["file_descriptors_unverified"], status["descriptor_owner_observations_emitted"])
+			status["file_descriptors_unverified_count"], status["descriptor_owner_observations_emitted"])
 	}
 }
 
@@ -1493,10 +1496,10 @@ func TestProcess_RepeatedLSOFPIDCountsSnapshotAbsence(t *testing.T) {
 				}
 			}
 			status := byKind[processKindCollectionStatus][0].Data
-			if status["processes_not_in_ps_snapshot"] != tc.wantChurned ||
-				status["processes_ps_snapshot_truncated"] != tc.wantTruncated {
+			if status["processes_not_in_ps_snapshot_count"] != tc.wantChurned ||
+				status["processes_ps_snapshot_truncated_count"] != tc.wantTruncated {
 				t.Errorf("absence counters = churned %v, truncated %v; want %d, %d",
-					status["processes_not_in_ps_snapshot"], status["processes_ps_snapshot_truncated"],
+					status["processes_not_in_ps_snapshot_count"], status["processes_ps_snapshot_truncated_count"],
 					tc.wantChurned, tc.wantTruncated)
 			}
 		})
@@ -1577,11 +1580,11 @@ func TestProcess_DescriptorOwnerChunkingKeepsSetsIndependent(t *testing.T) {
 		}
 	}
 	status := byKind[processKindCollectionStatus][0].Data
-	if status["file_descriptors_chunked"] != 100 || status["file_descriptors_unemitted"] != 0 ||
-		status["descriptor_sets_chunked"] != 2 || status["descriptor_owner_observations_emitted"] != 2 {
+	if status["file_descriptors_chunked_count"] != 100 || status["file_descriptors_unemitted_count"] != 0 ||
+		status["descriptor_sets_chunked_count"] != 2 || status["descriptor_owner_observations_emitted"] != 2 {
 		t.Errorf("status chunked=%v unemitted=%v sets=%v owners=%v, want 100/0/2/2",
-			status["file_descriptors_chunked"], status["file_descriptors_unemitted"],
-			status["descriptor_sets_chunked"], status["descriptor_owner_observations_emitted"])
+			status["file_descriptors_chunked_count"], status["file_descriptors_unemitted_count"],
+			status["descriptor_sets_chunked_count"], status["descriptor_owner_observations_emitted"])
 	}
 }
 
@@ -1774,9 +1777,9 @@ func TestProcess_PSArgsUnjoinablePID(t *testing.T) {
 		t.Fatalf("want exactly 1 status record, got %d", len(statusRecords))
 	}
 	status := statusRecords[0].Data
-	if status["processes_listed"] != 2 || status["processes_emitted"] != 2 {
+	if status["processes_listed_count"] != 2 || status["processes_emitted"] != 2 {
 		t.Errorf("process counters = listed %v emitted %v, want 2/2",
-			status["processes_listed"], status["processes_emitted"])
+			status["processes_listed_count"], status["processes_emitted"])
 	}
 	if status["parse_errors"] != 1 {
 		t.Errorf("parse_errors = %v, want 1 ps_args_unjoinable_pid diagnostic", status["parse_errors"])
@@ -1896,28 +1899,6 @@ func TestProcess_EmptyCommOmitsPSComm(t *testing.T) {
 	}
 }
 
-// TestProcess_TerminationClass validates the pure terminationClass function
-// maps each error category to the right status token.
-func TestProcess_TerminationClass(t *testing.T) {
-	s := newProcessStats()
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"nil", nil, "completed"},
-		{"canceled", context.Canceled, "cancelled"},
-		{"deadline", context.DeadlineExceeded, "cancelled"},
-		{"other", errors.New("boom"), "failed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := s.terminationClass(tc.err); got != tc.want {
-				t.Errorf("terminationClass(%v) = %q, want %q", tc.err, got, tc.want)
-			}
-		})
-	}
-}
-
 // TestProcess_Empty validates that a successful ps invocation with no usable
 // structured rows is a failed, explicitly truncated snapshot.
 func TestProcess_Empty(t *testing.T) {
@@ -1949,7 +1930,7 @@ func TestProcess_Empty(t *testing.T) {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
 	s := byKind[processKindCollectionStatus][0].Data
-	if s["processes_listed"].(int) != 0 || s["file_descriptors_emitted"].(int) != 0 {
+	if s["processes_listed_count"].(int) != 0 || s["file_descriptors_emitted"].(int) != 0 {
 		t.Error("empty host should surface zero counters, not omit the status record")
 	}
 	if s["termination"].(string) != "failed" || s["ps_snapshot_truncated"] != true {
@@ -2215,14 +2196,11 @@ func TestProcess_CancelledStatusCapturesSources(t *testing.T) {
 	if status.Data["termination"] != "cancelled" {
 		t.Errorf("termination = %v, want cancelled", status.Data["termination"])
 	}
-	if _, ok := status.Data["ps_error"]; !ok {
-		t.Error("cancelled status omitted ps_error")
+	if errs := processSourceErrors(status.Data); errs["ps"] == "" || errs["lsof"] == "" {
+		t.Errorf("cancelled status source_errors = %v, want ps and lsof", errs)
 	}
-	if _, ok := status.Data["lsof_error"]; !ok {
-		t.Error("cancelled status omitted lsof_error")
-	}
-	if status.Data["lsof_warnings"] != "bounded lsof warning" {
-		t.Errorf("lsof_warnings = %v, want bounded warning", status.Data["lsof_warnings"])
+	if got := stderrIssueTexts(status.Data); !slices.Equal(got, []string{"bounded lsof warning"}) {
+		t.Errorf("stderr issues = %v, want the lsof warning", got)
 	}
 	if status.Data["ps_snapshot_truncated"] != true {
 		t.Errorf("ps_snapshot_truncated = %v, want true", status.Data["ps_snapshot_truncated"])
@@ -2305,8 +2283,8 @@ func TestProcess_ArgsFailureSalvage(t *testing.T) {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
 	st := byKind[processKindCollectionStatus][0].Data
-	if st["ps_error"].(string) == "" {
-		t.Error("want ps_error retained in status on the degraded args path")
+	if processSourceErrors(st)["ps"] == "" {
+		t.Error("want source_errors[ps] retained in status on the degraded args path")
 	}
 	if st["termination"].(string) != "completed" {
 		t.Errorf("termination = %v, want completed (args failure is non-fatal)", st["termination"])
@@ -2383,11 +2361,11 @@ func TestProcess_LSOFPartialSalvage(t *testing.T) {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
 	st := byKind[processKindCollectionStatus][0].Data
-	if st["lsof_error"].(string) == "" {
-		t.Error("want lsof_error retained in status")
+	if processSourceErrors(st)["lsof"] == "" {
+		t.Error("want source_errors[lsof] retained in status")
 	}
-	if st["lsof_warnings"].(string) == "" {
-		t.Error("want lsof_warnings surfaced from the failed invocation's stderr")
+	if len(stderrIssueTexts(st)) == 0 {
+		t.Error("want stderr issues surfaced from the failed invocation's stderr")
 	}
 	if st["termination"].(string) != "completed" {
 		t.Errorf("termination = %v, want completed", st["termination"])
@@ -2564,17 +2542,17 @@ func TestProcess_PSStructuredDegrade(t *testing.T) {
 	if st["ps_snapshot_truncated"].(bool) != true {
 		t.Error("want ps_snapshot_truncated: true in status")
 	}
-	if st["processes_ps_snapshot_truncated"].(int) != 1 {
-		t.Errorf("processes_ps_snapshot_truncated = %v, want 1 (unique PID)", st["processes_ps_snapshot_truncated"])
+	if st["processes_ps_snapshot_truncated_count"].(int) != 1 {
+		t.Errorf("processes_ps_snapshot_truncated = %v, want 1 (unique PID)", st["processes_ps_snapshot_truncated_count"])
 	}
-	if st["processes_not_in_ps_snapshot"].(int) != 0 {
-		t.Errorf("processes_not_in_ps_snapshot = %v, want 0 (truncation is not churn)", st["processes_not_in_ps_snapshot"])
+	if st["processes_not_in_ps_snapshot_count"].(int) != 0 {
+		t.Errorf("processes_not_in_ps_snapshot = %v, want 0 (truncation is not churn)", st["processes_not_in_ps_snapshot_count"])
 	}
-	if st["processes_listed"].(int) != 2 {
-		t.Errorf("processes_listed = %v, want 2 (one core + one recovered args row)", st["processes_listed"])
+	if st["processes_listed_count"].(int) != 2 {
+		t.Errorf("processes_listed = %v, want 2 (one core + one recovered args row)", st["processes_listed_count"])
 	}
-	if st["ps_error"].(string) == "" {
-		t.Error("want ps_error retained in status")
+	if processSourceErrors(st)["ps"] == "" {
+		t.Error("want source_errors[ps] retained in status")
 	}
 	if st["termination"].(string) != "completed" {
 		t.Errorf("termination = %v, want completed (degraded with evidence)", st["termination"])
@@ -2623,7 +2601,7 @@ func TestProcess_PSStructuredZeroCoresFails(t *testing.T) {
 }
 
 // TestProcess_DualPSFailure validates that when both ps invocations fail,
-// ps_error retains both errors rather than the last one winning.
+// source_errors["ps"] retains both errors rather than the last one winning.
 func TestProcess_DualPSFailure(t *testing.T) {
 	aErr := errors.New("ps structured: killed")
 	bErr := errors.New("ps args: timeout")
@@ -2653,9 +2631,9 @@ func TestProcess_DualPSFailure(t *testing.T) {
 	if st.Data["record_kind"] != processKindCollectionStatus {
 		t.Fatalf("last record = %v, want collection_status", st.Data["record_kind"])
 	}
-	psErrText := st.Data["ps_error"].(string)
+	psErrText := processSourceErrors(st.Data)["ps"]
 	if !strings.Contains(psErrText, "killed") || !strings.Contains(psErrText, "timeout") {
-		t.Errorf("ps_error = %q, want both ps failures retained", psErrText)
+		t.Errorf("source_errors[ps] = %q, want both ps failures retained", psErrText)
 	}
 }
 
@@ -2692,11 +2670,11 @@ func TestProcess_TotalOutageRetainsAllSourceErrors(t *testing.T) {
 	if st.Data["record_kind"] != processKindCollectionStatus {
 		t.Fatalf("last record = %v, want collection_status", st.Data["record_kind"])
 	}
-	if psErrText := st.Data["ps_error"].(string); !strings.Contains(psErrText, "killed") {
-		t.Errorf("ps_error = %q, want the structured ps failure", psErrText)
+	if psErrText := processSourceErrors(st.Data)["ps"]; !strings.Contains(psErrText, "killed") {
+		t.Errorf("source_errors[ps] = %q, want the structured ps failure", psErrText)
 	}
-	if lErrText := st.Data["lsof_error"].(string); !strings.Contains(lErrText, "not permitted") {
-		t.Errorf("lsof_error = %q, want the lsof failure retained on the fatal path", lErrText)
+	if lErrText := processSourceErrors(st.Data)["lsof"]; !strings.Contains(lErrText, "not permitted") {
+		t.Errorf("source_errors[lsof] = %q, want the lsof failure retained on the fatal path", lErrText)
 	}
 	if term := st.Data["termination"].(string); term != "failed" {
 		t.Errorf("termination = %q, want failed", term)
@@ -3033,4 +3011,23 @@ func TestProcess_LSOFUIDUnavailable(t *testing.T) {
 	if diagCount != 1 {
 		t.Errorf("lsof_uid_unavailable diagnostics = %d, want exactly one per run", diagCount)
 	}
+}
+
+// processSourceErrors returns the source_errors map of a status record.
+func processSourceErrors(data map[string]any) map[string]string {
+	errs, _ := data["source_errors"].(map[string]string)
+	return errs
+}
+
+// stderrIssueTexts returns the error text of each stderr issue of a status
+// record.
+func stderrIssueTexts(data map[string]any) []string {
+	issues, _ := data["source_issues"].([]map[string]any)
+	var texts []string
+	for _, issue := range issues {
+		if issue["kind"] == "stderr" {
+			texts = append(texts, issue["error"].(string))
+		}
+	}
+	return texts
 }

@@ -71,8 +71,7 @@ func TestAnchorFailure(t *testing.T) {
 			sentinel := errors.New("sink closed")
 			source := &transientReader{source: bytes.NewReader(content)}
 			var records []types.Record
-			c := &collector{snapshot: newTestRun(t).Snapshot(), collectedAt: time.Now().UTC()}
-			c.emit = func(record types.Record) error {
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
 				records = append(records, record)
 				if outcome == "reject callback" {
 					return sentinel
@@ -81,7 +80,7 @@ func TestAnchorFailure(t *testing.T) {
 					cancel()
 				}
 				return nil
-			}
+			})
 			journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
 			store := storeInfo{}
 			_, err := c.parseJournal(ctx, &store, &journal, nil, source)
@@ -98,7 +97,7 @@ func TestAnchorFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := c.emitStatus(nil); err != nil {
+			if err := c.finish(t.Context(), nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			status, byKind := splitModuleRecords(t, records)
@@ -111,7 +110,7 @@ func TestAnchorFailure(t *testing.T) {
 				diagnostic["raw_b64"] != base64.StdEncoding.EncodeToString(content[:8]) || diagnostic["raw_sha256"] != hex.EncodeToString(sum[:]) {
 				t.Errorf("diagnostic = %#v, want first-pass evidence", diagnostic)
 			}
-			for key, want := range map[string]int{"malformed_records": 1, "pages": 1, "events": 2} {
+			for key, want := range map[string]int{"malformed_emitted": 1, "pages_emitted": 1, "events_emitted": 2} {
 				if status.Data[key] != want {
 					t.Errorf("status %s = %v, want %d", key, status.Data[key], want)
 				}
@@ -158,14 +157,14 @@ func TestSymlinkFailure(t *testing.T) {
 				t.Fatalf("metadata = %+v, want symlink mode and read error", meta)
 			}
 			var records []types.Record
-			c := &collector{snapshot: newTestRun(t).Snapshot(), emit: func(record types.Record) error {
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
 				records = append(records, record)
 				return nil
-			}}
+			})
 			if err := c.emitStoreEntry(path, storeInfo{}, "no_log", &meta, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.emitStatus(nil); err != nil {
+			if err := c.finish(t.Context(), nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			status, byKind := splitModuleRecords(t, records)
@@ -241,9 +240,9 @@ func TestEmptyJournals(t *testing.T) {
 			}
 			status, byKind := splitModuleRecords(t, records)
 			for key, want := range map[string]int{
-				"journals_found": 1, "journals_opened": 1, "pages": test.wantPages,
-				"events": 0, "discovery_errors": 0, "store_errors": 0, "journal_errors": 0,
-				"malformed_records": 0, "unsupported_pages": 0, "gzip_members": 1,
+				"journals_found_count": 1, "journals_opened_count": 1, "pages_emitted": test.wantPages,
+				"events_emitted": 0, "discovery_errors": 0, "store_errors": 0, "journal_errors": 0,
+				"malformed_emitted": 0, "unsupported_pages_emitted": 0, "gzip_members_emitted": 1,
 			} {
 				if got := status.Data[key]; got != want {
 					t.Errorf("status %s = %v, want %d", key, got, want)
@@ -257,8 +256,8 @@ func TestEmptyJournals(t *testing.T) {
 					t.Errorf("%s records = %d, want %d", kind, got, want)
 				}
 			}
-			if warning, ok := status.Data["warning"]; ok {
-				t.Errorf("warning = %v, want absent for a valid empty journal", warning)
+			if note, ok := status.Data["note"]; ok {
+				t.Errorf("note = %v, want absent for a valid empty journal", note)
 			}
 		})
 	}
@@ -299,7 +298,7 @@ func TestMultiMemberJournalRecords(t *testing.T) {
 			t.Errorf("member %d = %#v, want source and exact source-member boundaries", index, data)
 		}
 	}
-	if status.Data["gzip_members"] != len(members) || len(byKind["journal_page"]) != 2 || len(byKind["fsevent"]) != 2 {
+	if status.Data["gzip_members_emitted"] != len(members) || len(byKind["journal_page"]) != 2 || len(byKind["fsevent"]) != 2 {
 		t.Errorf("status/pages/events = %#v/%d/%d, want two members, pages, and events",
 			status.Data, len(byKind["journal_page"]), len(byKind["fsevent"]))
 	}
@@ -459,7 +458,7 @@ func TestStoreMetadata(t *testing.T) {
 	if approx["start_date"] != "2026-09-08" || approx["end_date"] != "2026-09-08" || approx["exact"] != false {
 		t.Errorf("approximate_time = %#v, want same-day inexact 2026-09-08 bounds", approx)
 	}
-	if status.Data["events"] != 1 || status.Data["journals_opened"] != 1 || status.Data["stores_found"] != 1 {
+	if status.Data["events_emitted"] != 1 || status.Data["journals_opened_count"] != 1 || status.Data["stores_found_count"] != 1 {
 		t.Errorf("status counters = %#v, want events/journals_opened/stores_found = 1/1/1", status.Data)
 	}
 	member := byKind["gzip_member"][0]
@@ -484,8 +483,8 @@ func TestStoreMetadata(t *testing.T) {
 			t.Errorf("gzip_member contains duplicate provenance key %q", key)
 		}
 	}
-	if status.Data["gzip_members"] != len(byKind["gzip_member"]) {
-		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members"], len(byKind["gzip_member"]))
+	if status.Data["gzip_members_emitted"] != len(byKind["gzip_member"]) {
+		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members_emitted"], len(byKind["gzip_member"]))
 	}
 	if event.Data["no_log"] != true {
 		t.Errorf("no_log = %v, want true", event.Data["no_log"])
@@ -521,8 +520,8 @@ func TestUnknownEntry(t *testing.T) {
 	if !found {
 		t.Fatal("want a volume_store record with entry_kind=unrecognized_entry")
 	}
-	if status.Data["store_unknown_entries"] != 1 {
-		t.Errorf("store_unknown_entries = %v, want 1", status.Data["store_unknown_entries"])
+	if status.Data["store_unknown_entries_count"] != 1 {
+		t.Errorf("store_unknown_entries = %v, want 1", status.Data["store_unknown_entries_count"])
 	}
 }
 
@@ -540,7 +539,7 @@ func TestMissingStore(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want only status", len(records))
 	}
-	if status.Data["stores_absent"] != 1 || len(byKind["fsevent"]) != 0 {
+	if status.Data["stores_absent_excluded"] != 1 || len(byKind["fsevent"]) != 0 {
 		t.Fatalf("status = %#v, fsevents = %d, want stores_absent=1 and fsevents=0", status.Data, len(byKind["fsevent"]))
 	}
 }
@@ -562,14 +561,17 @@ func TestDiscoveryError(t *testing.T) {
 	if got := byKind["collection_error"][0].Data["stage"]; got != "mount_enumeration" {
 		t.Errorf("stage = %v, want mount_enumeration", got)
 	}
-	if status.Data["events"] != 0 {
-		t.Errorf("status events = %v, want 0", status.Data["events"])
+	if status.Data["events_emitted"] != 0 {
+		t.Errorf("status events = %v, want 0", status.Data["events_emitted"])
 	}
 	if got := status.Data["discovery_errors"]; got != 1 {
 		t.Errorf("discovery_errors = %v, want 1", got)
 	}
-	if warning, ok := status.Data["warning"].(string); !ok || warning == "" {
-		t.Errorf("warning = %v, want a nonempty warning for incomplete discovery", status.Data["warning"])
+	if note, ok := status.Data["note"].(string); !ok || note == "" {
+		t.Errorf("note = %v, want a nonempty note for incomplete discovery", status.Data["note"])
+	}
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["mount_enumeration"] == "" || status.Data["partial"] != true {
+		t.Errorf("source_errors/partial = %v/%v, want a mount_enumeration error and partial", status.Data["source_errors"], status.Data["partial"])
 	}
 }
 
@@ -589,17 +591,17 @@ func TestPartialDiscovery(t *testing.T) {
 	if len(byKind["collection_error"]) != 1 {
 		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
 	}
-	if status.Data["store_candidates"] != 1 || status.Data["stores_found"] != 1 {
-		t.Fatalf("status candidates/found = %v/%v, want 1/1", status.Data["store_candidates"], status.Data["stores_found"])
+	if status.Data["store_candidates_count"] != 1 || status.Data["stores_found_count"] != 1 {
+		t.Fatalf("status candidates/found = %v/%v, want 1/1", status.Data["store_candidates_count"], status.Data["stores_found_count"])
 	}
 	if got := status.Data["discovery_errors"]; got != 1 {
 		t.Errorf("discovery_errors = %v, want 1", got)
 	}
-	if status.Data["events"] != 1 || len(byKind["fsevent"]) != 1 {
-		t.Errorf("events/records = %v/%d, want 1/1 despite incomplete discovery", status.Data["events"], len(byKind["fsevent"]))
+	if status.Data["events_emitted"] != 1 || len(byKind["fsevent"]) != 1 {
+		t.Errorf("events/records = %v/%d, want 1/1 despite incomplete discovery", status.Data["events_emitted"], len(byKind["fsevent"]))
 	}
-	if warning, ok := status.Data["warning"]; ok {
-		t.Errorf("warning = %v, want no zero-event warning when events were collected", warning)
+	if note, ok := status.Data["note"]; ok {
+		t.Errorf("note = %v, want no zero-event note when events were collected", note)
 	}
 }
 
@@ -701,7 +703,7 @@ func TestUnreadableStore(t *testing.T) {
 	} else if _, present := byKind["volume_store"][0].Data["volume_uuid"]; present {
 		t.Errorf("store_open_error volume_uuid is present, want absent before directory access")
 	}
-	if status.Data["store_errors"] != 1 || status.Data["events"] != 0 {
+	if status.Data["store_errors"] != 1 || status.Data["events_emitted"] != 0 {
 		t.Errorf("status = %#v, want store_errors=1 and events=0", status.Data)
 	}
 }
@@ -756,14 +758,14 @@ func TestUnsupportedPage(t *testing.T) {
 			t.Errorf("issue %d parser_pass = %v, want %s", i, got, pass)
 		}
 	}
-	if status.Data["unsupported_pages"] != 2 {
-		t.Errorf("unsupported_pages = %v, want 2", status.Data["unsupported_pages"])
+	if status.Data["unsupported_pages_emitted"] != 2 {
+		t.Errorf("unsupported_pages = %v, want 2", status.Data["unsupported_pages_emitted"])
 	}
 	if got := byKind["journal_page"][0].Data["malformed_records"]; got != 0 {
 		t.Errorf("journal_page malformed_records = %v, want 0 (already counted as unsupported_pages)", got)
 	}
-	if status.Data["malformed_records"] != 0 {
-		t.Errorf("status malformed_records = %v, want 0", status.Data["malformed_records"])
+	if status.Data["malformed_emitted"] != 0 {
+		t.Errorf("status malformed_records = %v, want 0", status.Data["malformed_emitted"])
 	}
 }
 
@@ -782,14 +784,14 @@ func TestTruncatedJournal(t *testing.T) {
 	if len(byKind["fsevent"]) != 1 || len(byKind["malformed_record"]) == 0 {
 		t.Fatalf("fsevents/malformed = %d/%d, want 1/at least 1", len(byKind["fsevent"]), len(byKind["malformed_record"]))
 	}
-	if count, ok := status.Data["malformed_records"].(int); !ok || count != len(byKind["malformed_record"]) {
-		t.Errorf("status malformed_records = %v, want integer %d", status.Data["malformed_records"], len(byKind["malformed_record"]))
+	if count, ok := status.Data["malformed_emitted"].(int); !ok || count != len(byKind["malformed_record"]) {
+		t.Errorf("status malformed_records = %v, want integer %d", status.Data["malformed_emitted"], len(byKind["malformed_record"]))
 	}
 	if len(byKind["gzip_member"]) != 1 || byKind["gzip_member"][0].Data["complete"] != false {
 		t.Errorf("gzip members = %#v, want one incomplete member", byKind["gzip_member"])
 	}
-	if status.Data["gzip_members"] != len(byKind["gzip_member"]) {
-		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members"], len(byKind["gzip_member"]))
+	if status.Data["gzip_members_emitted"] != len(byKind["gzip_member"]) {
+		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members_emitted"], len(byKind["gzip_member"]))
 	}
 }
 
@@ -815,7 +817,7 @@ func TestStoreDeduplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, _ := splitModuleRecords(t, records)
-	if status.Data["stores_found"] != 1 || status.Data["stores_deduplicated"] != 1 {
+	if status.Data["stores_found_count"] != 1 || status.Data["stores_deduplicated_excluded"] != 1 {
 		t.Errorf("status = %#v, want stores_found=1 and stores_deduplicated=1", status.Data)
 	}
 }
@@ -844,17 +846,11 @@ func TestIncompleteDeduplication(t *testing.T) {
 	id := fileID{dev: meta.Dev, ino: meta.Ino}
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-		seenStores: map[fileID]seenStore{
-			id: {path: store, incomplete: true},
-		},
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	c.seenStores[id] = seenStore{path: store, incomplete: true}
 	if err := c.collectStore(t.Context(), aliasStore); err != nil {
 		t.Fatalf("collectStore() error = %v", err)
 	}
@@ -904,15 +900,10 @@ func TestAliasRetry(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(store, 0o700) })
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-		seenStores: make(map[fileID]seenStore),
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	if err := c.collectStore(t.Context(), store); err != nil {
 		t.Fatalf("collectStore(store) error = %v", err)
 	}
@@ -996,8 +987,10 @@ func TestStreamCancellation(t *testing.T) {
 		return []string{store}, nil
 	}}
 	events, afterCancel := 0, 0
+	var last types.Record
 	err := m.Stream(ctx, newTestRun(t), func(record types.Record) error {
-		if ctx.Err() != nil {
+		last = record
+		if ctx.Err() != nil && record.Data["record_kind"] != collection.StatusRecordKind {
 			afterCancel++
 		}
 		if record.Data["record_kind"] == "fsevent" {
@@ -1010,7 +1003,10 @@ func TestStreamCancellation(t *testing.T) {
 		t.Errorf("error = %v, want context.Canceled", err)
 	}
 	if events != 1 || afterCancel != 0 {
-		t.Errorf("events/callbacks after cancellation = %d/%d, want 1/0", events, afterCancel)
+		t.Errorf("events/data callbacks after cancellation = %d/%d, want 1/0", events, afterCancel)
+	}
+	if last.Data["record_kind"] != collection.StatusRecordKind || last.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("last record = %#v, want a cancelled collection_status", last.Data)
 	}
 }
 
@@ -1030,8 +1026,8 @@ func TestStreamCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
-	if resolverCalls != 0 || callbackCalls != 0 {
-		t.Fatalf("resolver/callback calls = %d/%d, want 0/0", resolverCalls, callbackCalls)
+	if resolverCalls != 0 || callbackCalls != 1 {
+		t.Fatalf("resolver/callback calls = %d/%d, want 0/1 (the status record only)", resolverCalls, callbackCalls)
 	}
 }
 
@@ -1118,8 +1114,8 @@ func TestJournalDates(t *testing.T) {
 				t.Errorf("next journal estimate = %#v, want accepted previous date %s through %s", estimate, accepted.Format(time.DateOnly), last.Format(time.DateOnly))
 			}
 			for key, want := range map[string]int{
-				"journals_opened": 2, "events": 2, "journal_errors": 0, "journal_changes": 0,
-				"malformed_records": 0, "unsupported_pages": 0,
+				"journals_opened_count": 2, "events_emitted": 2, "journal_errors": 0, "journal_changes_count": 0,
+				"malformed_emitted": 0, "unsupported_pages_emitted": 0,
 			} {
 				if got := status.Data[key]; got != want {
 					t.Errorf("status %s = %v, want %d", key, got, want)
@@ -1174,8 +1170,8 @@ func TestDatedEvents(t *testing.T) {
 			}
 			status, byKind := splitModuleRecords(t, records)
 			events := byKind["fsevent"]
-			if len(events) != 3 || status.Data["date_anchors"] != 2 || status.Data["events"] != 3 {
-				t.Fatalf("events/anchors = %d/%v, want 3/2; status = %#v", len(events), status.Data["date_anchors"], status.Data)
+			if len(events) != 3 || status.Data["date_anchors_count"] != 2 || status.Data["events_emitted"] != 3 {
+				t.Fatalf("events/anchors = %d/%v, want 3/2; status = %#v", len(events), status.Data["date_anchors_count"], status.Data)
 			}
 			for i, event := range events {
 				wantPath, wantID := "file", uint64(15)
@@ -1577,10 +1573,11 @@ func TestJournalSubstitution(t *testing.T) {
 		Dir:  dir,
 	}
 
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-	}
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	journal, ok, err := c.inspectJournal(&store, journalName)
 	if err != nil || !ok {
 		t.Fatalf("inspectJournal() = %+v, %v, %v, want a valid queued journal", journal, ok, err)
@@ -1593,11 +1590,6 @@ func TestJournalSubstitution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var records []types.Record
-	c.emit = func(record types.Record) error {
-		records = append(records, record)
-		return nil
-	}
 	if anchorOK, err := c.collectJournal(t.Context(), &store, &journal, nil); err != nil || anchorOK {
 		t.Fatalf("collectJournal() = %t, %v, want false, nil", anchorOK, err)
 	}
@@ -1653,14 +1645,10 @@ func TestJournalPinning(t *testing.T) {
 	prepareAncestorSwap(t, root, realParent, journalName, "dls3_single.gz")
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	journal, ok, err := c.inspectJournal(&store, journalName)
 	if err != nil || !ok {
 		t.Fatalf("inspectJournal() = %+v, %v, %v, want a valid journal read through the pinned directory", journal, ok, err)
@@ -1728,11 +1716,7 @@ func TestUUIDPinning(t *testing.T) {
 	}
 	replaceAncestor(t, realParent, attackerParent, storePath, attackerStore)
 
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit:        func(types.Record) error { return nil },
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(types.Record) error { return nil })
 	got, err := c.collectUUID(t.Context(), store, fseventsUUIDName)
 	if err != nil {
 		t.Fatalf("collectUUID() error = %v", err)

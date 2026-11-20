@@ -51,7 +51,17 @@ A discovery, filesystem, or source-integrity failure. `stage` identifies the fai
 
 ### `collection_status`
 
-The module emits one status record after traversal completes. Cancellation or an output callback error can prevent this record.
+The module writes one standard [status record](../status-record.md) as its last record, also when the run stops early.
+
+This module adds:
+
+- Discovery: [`store_paths`](#datastore_paths), [`store_candidates_count`](#datastore_candidates_count), [`discovery_errors`](#datadiscovery_errors).
+- Stores: [`stores_found_count`](#datastores_found_count), [`stores_absent_excluded`](#datastores_absent_excluded), [`stores_deduplicated_excluded`](#datastores_deduplicated_excluded), [`store_errors`](#datastore_errors), [`store_entries_count`](#datastore_entries_count), [`store_unknown_entries_count`](#datastore_unknown_entries_count).
+- Journals: [`journals_found_count`](#datajournals_found_count), [`journals_opened_count`](#datajournals_opened_count), [`journal_errors`](#datajournal_errors), [`journal_changes_count`](#datajournal_changes_count).
+- Parsed content: [`gzip_members_emitted`](#datagzip_members_emitted), [`pages_emitted`](#datapages_emitted), [`events_emitted`](#dataevents_emitted), [`malformed_emitted`](#datamalformed_emitted), [`unsupported_pages_emitted`](#dataunsupported_pages_emitted), [`invalid_utf8_paths_count`](#datainvalid_utf8_paths_count), [`unknown_flag_emitted`](#dataunknown_flag_emitted), [`date_anchors_count`](#datadate_anchors_count).
+- Evidence limits: [`event_time_semantics`](#dataevent_time_semantics), [`actor_attribution`](#dataactor_attribution), [`global_order_guaranteed`](#dataglobal_order_guaranteed), [`note`](#datanote).
+
+A failed store or a failed mount enumeration also gets an entry in `source_errors`, under the store path or `mount_enumeration`.
 
 ## Data formatting
 
@@ -101,13 +111,13 @@ The affected evidence can be missing even when other stores supply events.
 
 **collection_status conditions**
 
-Its `event_time` is the module start time. The module does not emit `termination`, `partial`, `source_errors`, or `source_issues`. Check `discovery_errors`, `store_errors`, `journal_errors`, `malformed_records`, and `unsupported_pages` before you interpret zero events. If `events` is zero and one of those counters is positive, the status includes `warning`. Zero counters do not establish complete historical coverage.
+Its `event_time` is the module start time. Check `partial`, `source_errors`, `discovery_errors`, `store_errors`, `journal_errors`, `malformed_emitted`, and `unsupported_pages_emitted` before you interpret zero events. If `events_emitted` is zero and one of those counters is positive, the status includes `note`. Zero counters do not establish complete historical coverage.
 
 ### `data.source_type`
 
 **Source:** Derived — source role
 
-Distinguishes `store`, `store_entry`, `dls_page`, `parser_diagnostic`, `collection_diagnostic`, and `collection_status`. It is absent from `gzip_member` and `fsevent`. Use `record_kind` for those records.
+Distinguishes `store`, `store_entry`, `dls_page`, `parser_diagnostic`, and `collection_diagnostic`. It is absent from `gzip_member`, `fsevent`, and `collection_status`. Use `record_kind` for those records.
 
 **Store and volume provenance**
 
@@ -427,13 +437,13 @@ Header plus payload bytes actually available. Compare with `declared_size` when 
 
 **Source:** Derived — page parse count
 
-Number of full `fsevent` records from the event-collection pass. Do not add this to page counts to estimate filesystem operations.
+Number of full events in this page. Do not add this to page counts to estimate filesystem operations.
 
 ### `data.malformed_records`
 
 **Source:** Derived — page parse count
 
-Number of malformed or truncated parser diagnostics from both passes.
+Number of malformed or truncated records in this page.
 
 One source defect can be counted twice if both reads encounter it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
 
@@ -672,15 +682,15 @@ Base64 string for captured bytes when the collector marks them untruncated and t
 
 **Collection status**
 
-These fields describe this module's run, not macOS activity. Count fields are integers. The summary helps identify collection gaps without reading every event. It does not replace individual diagnostics or establish complete historical coverage.
+These fields are on the `collection_status` record. They describe this module's run, not macOS activity. Count fields are integers. The summary helps identify collection gaps without reading every event. It does not replace individual diagnostics or establish complete historical coverage.
 
 ### `data.discovery_errors`
 
 **Source:** Derived — local-mount enumeration failures
 
-Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect `collection_error` records with `stage: mount_enumeration` for details. If no events were collected, this counter also causes the zero-event warning.
+Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect `collection_error` records with `stage: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If no events were collected, this counter also causes the zero-event `note`.
 
-### `data.store_candidates`
+### `data.store_candidates_count`
 
 **Source:** Derived — fixed paths plus Darwin local-mount snapshot
 
@@ -692,37 +702,37 @@ Number of paths in [`data.store_paths`](#datastore_paths), including absent or i
 
 Ordered candidate paths for `.fseventsd` directories, after path deduplication. A candidate can be absent or inaccessible; this list does not prove readable stores.
 
-### `data.stores_found`
+### `data.stores_found_count`
 
 **Source:** Derived — store discovery
 
 Number of stores opened after identity checks. An existing store that cannot be opened adds an error instead.
 
-### `data.stores_absent`
+### `data.stores_absent_excluded`
 
 **Source:** Derived — store discovery
 
 Number of candidate store paths that do not exist.
 
-### `data.stores_deduplicated`
+### `data.stores_deduplicated_excluded`
 
 **Source:** Derived — store discovery
 
-Number of store aliases skipped after device/inode comparison.
+Number of store aliases left out after device/inode comparison. The first path of the same store supplies its evidence.
 
 ### `data.store_errors`
 
 **Source:** Derived — store and companion failures
 
-Number of store, UUID, or store-entry errors surfaced during collection. This includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
+Number of store, UUID, or store-entry errors surfaced during collection. A failed store also has an entry in `source_errors` under its path. This includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
 
-### `data.store_entries`
+### `data.store_entries_count`
 
 **Source:** Derived — directory enumeration
 
 Number of directory entries listed across the collected stores.
 
-### `data.store_unknown_entries`
+### `data.store_unknown_entries_count`
 
 **Source:** Derived — directory enumeration
 
@@ -730,63 +740,63 @@ Number of listed entries with unrecognised names.
 
 Recognized names are `fseventsd-uuid`, `no_log`, and 16-hex-digit journal names. An unexpected `notes.txt`, backup filename, or directory with another name is an unrecognized entry. Kangal emits its metadata as `volume_store` with `entry_kind: unrecognized_entry`; it does not parse the contents. A 16-hex-named entry of the wrong file type instead produces a journal-type diagnostic.
 
-### `data.journals_found`
+### `data.journals_found_count`
 
 **Source:** Derived — journal admission and safe open
 
-Counts regular 16-hex-name candidates and identity-verified descriptors.
+Counts regular files with a 16-hex-digit journal name.
 
-### `data.journals_opened`
+### `data.journals_opened_count`
 
 **Source:** Derived — journal admission and safe open
 
-Counts regular 16-hex-name candidates and identity-verified descriptors.
+Counts journals that Kangal opened after the identity check.
 
 ### `data.journal_errors`
 
 **Source:** Derived — journal failures and post-read metadata comparison
 
-Counts journal-level errors and files whose size, modification time, device, or inode changed during the fixed-size snapshot read.
+Counts journal-level errors. This includes journals that changed during the fixed-size snapshot read.
 
-### `data.journal_changes`
+### `data.journal_changes_count`
 
-**Source:** Derived — journal failures and post-read metadata comparison
+**Source:** Derived — post-read metadata comparison
 
-Counts journal-level errors and files whose size, modification time, device, or inode changed during the fixed-size snapshot read.
+Counts journals whose size, modification time, device, or inode changed during the fixed-size snapshot read. Each one also counts in `journal_errors`.
 
-### `data.gzip_members`
+### `data.gzip_members_emitted`
 
 **Source:** Derived — source gzip members emitted during event collection
 
 Integer count of emitted `gzip_member` records. It excludes the anchor-discovery pass. Compare it with record-kind counts to detect incomplete output handling.
 
-### `data.pages`
+### `data.pages_emitted`
 
 **Source:** Derived — emitted supported content
 
-Number of page records from the event-collection pass, including unsupported or incomplete pages. Pages and events are different levels of the source hierarchy.
+Number of `journal_page` records from the event-collection pass, including unsupported or incomplete pages. Pages and events are different levels of the source hierarchy.
 
-### `data.unsupported_pages`
+### `data.unsupported_pages_emitted`
 
 **Source:** Derived — parser diagnostics
 
-Number of unsupported-page diagnostics from both passes. These include unknown signatures and declared page sizes above 64 MiB.
+Number of `unsupported_page` records from both passes. These include unknown signatures and declared page sizes above 64 MiB.
 
-This field has the same [two-pass count limits](#datamalformed_records).
+This field has the same [two-pass count limits](#datamalformed_emitted).
 
-### `data.invalid_utf8_paths`
-
-**Source:** Derived — fidelity warnings
-
-Counts event paths requiring lossless byte preservation and events with non-zero unknown flag bits.
-
-### `data.unknown_flag_records`
+### `data.invalid_utf8_paths_count`
 
 **Source:** Derived — fidelity warnings
 
-Counts event paths requiring lossless byte preservation and events with non-zero unknown flag bits.
+Counts event paths that are not valid UTF-8. Each one keeps its original bytes in `path_raw`.
 
-### `data.date_anchors`
+### `data.unknown_flag_emitted`
+
+**Source:** Derived — fidelity warnings
+
+Counts emitted events with non-zero unknown flag bits.
+
+### `data.date_anchors_count`
 
 **Source:** Derived — per-journal enrichment pass
 
@@ -804,13 +814,27 @@ Reminders, present only on `collection_status`, that mtime is not operation time
 
 Reminders, present only on `collection_status`, that mtime is not operation time and FSEvents does not identify an actor.
 
+### `data.events_emitted`
+
+**Source:** Derived — event-collection pass
+
+Number of `fsevent` records from the event-collection pass.
+
+### `data.malformed_emitted`
+
+**Source:** Derived — parser diagnostics
+
+Number of `malformed_record` records from both passes.
+
+One source defect can be counted twice if both reads encounter it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
+
 ### `data.global_order_guaranteed`
 
 **Source:** Derived — traversal contract
 
 Always `false`. Sort downstream by `volume_uuid` and `event_id_hex` when volume-stream ordering is needed.
 
-### `data.warning`
+### `data.note`
 
 **Source:** Derived — zero-event failure summary
 
@@ -823,7 +847,7 @@ Present when no events were emitted and errors, malformed records, or unsupporte
 `data.file`, `data.header`, `data.event_flags`, and `data.approximate_time` are objects.
 Their fields and source conditions are listed below. A field for another record kind is not present.
 
-Choose `data.record_kind` before interpreting a field. For example, `data.events` is an integer count on a page or status record; individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
+Choose `data.record_kind` before interpreting a field. For example, `data.events` is an integer count on a page record; individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
 
 ## Retention period
 
@@ -831,7 +855,7 @@ Do not assume a fixed retention window. Apple describes retained history as advi
 
 **This module cannot determine whether a purge occurred or when the last purge happened from one collection.** It emits no purge record or purge timestamp. Missing IDs alone do not prove deletion of history. A changed FSEvents UUID across independent observations signals a different stream, but does not distinguish purging from reformatting, ID wrap, or other stream changes.[^8]
 
-`journal_changes` has a narrower meaning: journal metadata changed while Kangal read it. It is not a historical purge detector. A zero value does not establish uninterrupted retention. To investigate possible history loss, preserve previous collections and compare stream identity and retained ranges with independent host evidence.
+`journal_changes_count` has a narrower meaning: journal metadata changed while Kangal read it. It is not a historical purge detector. A zero value does not establish uninterrupted retention. To investigate possible history loss, preserve previous collections and compare stream identity and retained ranges with independent host evidence.
 
 ## Example output
 

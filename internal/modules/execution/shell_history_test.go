@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -413,7 +414,7 @@ func TestShellHistoryCollectsFixedSourcesEndToEnd(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status record count = %d, want 1", len(status))
 	}
-	if status[0].Data["termination"] != "complete" || status[0].Data["homes_scanned"] != 1 || status[0].Data["commands_emitted"] != 6 {
+	if status[0].Data["termination"] != collection.TerminationCompleted || status[0].Data["homes_scanned_count"] != 1 || status[0].Data["commands_emitted"] != 6 {
 		t.Errorf("status = %#v, want complete with one home and six commands", status[0].Data)
 	}
 }
@@ -907,7 +908,7 @@ func TestShellHistoryStatusOnEmptyAndCancelledRuns(t *testing.T) {
 	module := shellHistoryFixtureModule(shellHistoryHome{accountNames: []string{"alice"}, path: home})
 	empty := collectShellHistory(t, module)
 	status := shellHistoryRecordsByKind(empty, shellHistoryKindStatus)
-	if len(status) != 1 || status[0].Data["termination"] != "complete" || status[0].Data["commands_emitted"] != 0 {
+	if len(status) != 1 || status[0].Data["termination"] != collection.TerminationCompleted || status[0].Data["commands_emitted"] != 0 {
 		t.Fatalf("empty status = %#v, want one complete zero-command status", status)
 	}
 
@@ -922,7 +923,7 @@ func TestShellHistoryStatusOnEmptyAndCancelledRuns(t *testing.T) {
 		t.Fatalf("cancelled Stream error = %v, want context.Canceled", err)
 	}
 	cancelledStatus := shellHistoryRecordsByKind(cancelledRecords, shellHistoryKindStatus)
-	if len(cancelledStatus) != 1 || cancelledStatus[0].Data["termination"] != "cancelled" {
+	if len(cancelledStatus) != 1 || cancelledStatus[0].Data["termination"] != collection.TerminationCancelled {
 		t.Fatalf("cancelled status = %#v, want one cancelled status", cancelledStatus)
 	}
 }
@@ -1028,8 +1029,15 @@ func TestShellHistoryDiscoveryFailureRemainsVisibleAfterPartialCollection(t *tes
 		t.Fatalf("commands = %#v, want partial home evidence", commands)
 	}
 	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
-	if len(status) != 1 || status[0].Data["termination"] != "error" || !strings.Contains(status[0].Data["collection_error"].(string), wantErr.Error()) {
-		t.Fatalf("status = %#v, want durable discovery error", status)
+	if len(status) != 1 || status[0].Data["termination"] != collection.TerminationFailed || status[0].Data["partial"] != true {
+		t.Fatalf("status = %#v, want a failed partial status", status)
+	}
+	if errs, _ := status[0].Data["source_errors"].(map[string]string); !strings.Contains(errs[shellHistoryStageDiscovery], wantErr.Error()) {
+		t.Fatalf("source_errors = %v, want the discovery error under %s", errs, shellHistoryStageDiscovery)
+	}
+	errorRecords := shellHistoryRecordsByKind(records, shellHistoryKindError)
+	if len(errorRecords) != 1 || errorRecords[0].Data["source"] != shellHistoryStageDiscovery || errorRecords[0].Data["error"] != wantErr.Error() {
+		t.Fatalf("collection_error records = %#v, want one discovery error record", errorRecords)
 	}
 }
 

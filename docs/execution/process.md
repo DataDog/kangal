@@ -41,7 +41,18 @@ A source, parser, or record-size error. Diagnostic fields identify the affected 
 
 ### `collection_status`
 
-The module emits one status record if the output callback stays usable. `termination` is `completed`, `cancelled`, or `failed`.
+The module writes one standard [status record](../status-record.md) as its last record.
+
+This module adds:
+
+- Processes: [`processes_listed_count`](#dataprocesses_listed_count), [`processes_emitted`](#dataprocesses_emitted), [`processes_not_in_ps_snapshot_count`](#dataprocesses_not_in_ps_snapshot_count), [`processes_ps_snapshot_truncated_count`](#dataprocesses_ps_snapshot_truncated_count), [`ps_snapshot_truncated`](#dataps_snapshot_truncated).
+- Args rows: [`ps_args_rows_matched_count`](#dataps_args_rows_matched_count), [`ps_args_rows_mismatched_count`](#dataps_args_rows_mismatched_count), [`ps_args_rows_unverified_count`](#dataps_args_rows_unverified_count).
+- Descriptors: [`file_descriptors_listed_count`](#datafile_descriptors_listed_count), [`socket_fds_excluded`](#datasocket_fds_excluded), [`pseudo_fds_excluded`](#datapseudo_fds_excluded), [`file_descriptors_eligible_count`](#datafile_descriptors_eligible_count), [`file_descriptors_matched_count`](#datafile_descriptors_matched_count), [`file_descriptors_mismatched_count`](#datafile_descriptors_mismatched_count), [`file_descriptors_unverified_count`](#datafile_descriptors_unverified_count), [`file_descriptors_emitted`](#datafile_descriptors_emitted), [`file_descriptors_unemitted_count`](#datafile_descriptors_unemitted_count), [`file_descriptors_inline_count`](#datafile_descriptors_inline_count), [`file_descriptors_chunked_count`](#datafile_descriptors_chunked_count), [`descriptor_chunks_emitted`](#datadescriptor_chunks_emitted), [`descriptor_sets_chunked_count`](#datadescriptor_sets_chunked_count), [`descriptor_owner_observations_emitted`](#datadescriptor_owner_observations_emitted).
+- Working directories: [`working_directories_resolved_count`](#dataworking_directories_resolved_count), [`orphaned_cwd_count`](#dataorphaned_cwd_count).
+- Errors: [`parse_errors`](#dataparse_errors), [`emission_errors`](#dataemission_errors).
+- Invocation: [`concurrent_invocation`](#dataconcurrent_invocation).
+
+A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. A `stderr` issue keeps the evidence, so it does not set `partial`. A failure because a record cannot fit the output limit goes under `output`.
 
 ## Data formatting
 
@@ -65,8 +76,8 @@ The module emits one status record if the output callback stays usable. `termina
 `ps` is setuid root on macOS and normally lists every process. `lsof` is not
 setuid: an unprivileged Kangal run usually sees descriptors only for the
 caller's processes. Kangal does not elevate privileges. lsof warnings and
-failures are retained in `collection_status` so partial descriptor coverage is
-not mistaken for a complete host view.
+failures are kept in `collection_status` (`source_issues` and `source_errors`)
+so partial descriptor coverage is not mistaken for a complete host view.
 
 Only TCP and UDP descriptors are excluded because the
 `network_connections` module[^3] owns those endpoint records. Unix sockets,
@@ -174,7 +185,7 @@ An error record does not prove that the affected source was empty.
 
 **collection_status conditions**
 
-The module does not emit `partial`, `source_errors`, or `source_issues`. A completed run can have source errors. Check the error fields, warnings, and counters before you interpret zero records. A failed callback can prevent the status record.
+A completed run can have source errors. Then `partial` is `true`. Check `source_errors`, `source_issues`, and the counters before you interpret zero records. A failed callback can prevent the status record.
 
 ### `event_time`
 
@@ -191,8 +202,9 @@ with the raw value, `process_start_time_ambiguous: true`, and an explicit event
 description. Minimal args-only processes use snapshot start because their
 start-time field is association evidence, not a safely joined process time.
 
-`descriptor_owner`, `file_descriptor_chunk`, and `collection_error` use the
-snapshot-start time. `collection_status` uses collection completion time. The
+`descriptor_owner`, `file_descriptor_chunk`, `collection_error`, and
+`collection_status` use the snapshot-start time. For `collection_status`,
+`event_time` is equal to `collected`. The
 matching `event_time_desc` states those semantics explicitly.
 
 The envelope `username` is the ps real username for `process`, the lsof login
@@ -676,56 +688,50 @@ Bounded identity for an unrepresentable process parent
 
 Bounded identity for an unrepresentable process parent
 
-### `data.termination`
+**Collection status**
 
-**Source:** Kangal record construction
-
-`completed`, `cancelled`, or `failed`
-
-`collection_status` always appears once when the output callback remains
-usable. All status fields are Kangal-derived reconciliation or coverage
-metadata:
+These fields are on the `collection_status` record. All of them are
+Kangal-derived reconciliation or coverage metadata.
 
 For a completed run:
 
 Eligible descriptors equal matched plus mismatched plus unverified descriptors. Emitted descriptors equal inline plus chunked descriptors.
 Unemitted descriptors equal eligible minus emitted descriptors; a completed run has zero unemitted descriptors.
 
-`processes_not_in_ps_snapshot` counts unique lsof PIDs absent from a complete
-structured ps snapshot. `processes_ps_snapshot_truncated` counts unique lsof
-PIDs beyond salvaged structured ps output instead. `orphaned_cwd` counts lsof
+`processes_not_in_ps_snapshot_count` counts unique lsof PIDs absent from a complete
+structured ps snapshot. `processes_ps_snapshot_truncated_count` counts unique lsof
+PIDs beyond salvaged structured ps output instead. `orphaned_cwd_count` counts lsof
 source-block observations with a parseable PID and cwd evidence whose PID is
 absent from structured ps; the cwd itself remains on the corresponding
 `descriptor_owner`.
 
-`ps_error`, `lsof_error`, bounded `lsof_warnings`, and
-`lsof_warnings_truncated` describe source coverage. A source failure with
-usable salvaged evidence can still finish with `termination: completed`; the
-error and warnings distinguish it from a clean run. A structured ps invocation
-with no usable process row fails even when the command exited successfully. It
-emits `ps_no_usable_rows`, sets `ps_snapshot_truncated: true`, and still
-salvages independent args/lsof evidence. Cancellation and unrepresentable
-records also fail the run.
+`source_errors["ps"]`, `source_errors["lsof"]`, and the `stderr` issues
+describe source coverage. A source failure with usable salvaged evidence can
+still finish with `termination: completed` and `partial: true`. A structured ps
+invocation with no usable process row fails even when the command exited
+successfully. It emits `ps_no_usable_rows`, sets `ps_snapshot_truncated: true`,
+and still salvages independent args/lsof evidence. Cancellation and
+unrepresentable records also stop the run.
 
-### `data.processes_listed`
+### `data.processes_listed_count`
 
 **Source:** Kangal record construction
 
-Process rows accepted and successfully emitted
+Process rows accepted from structured `ps`
 
 ### `data.processes_emitted`
 
 **Source:** Kangal record construction
 
-Process rows accepted and successfully emitted
+Process records successfully emitted
 
-### `data.processes_not_in_ps_snapshot`
+### `data.processes_not_in_ps_snapshot_count`
 
 **Source:** Kangal record construction
 
 Unique lsof PIDs absent from a complete structured ps snapshot
 
-### `data.processes_ps_snapshot_truncated`
+### `data.processes_ps_snapshot_truncated_count`
 
 **Source:** Kangal record construction
 
@@ -737,25 +743,25 @@ Number of unique lsof PIDs absent from a truncated structured `ps` snapshot.
 
 True when the structured `ps` snapshot is truncated. Otherwise, Kangal does not include this field.
 
-### `data.ps_args_rows_matched`
+### `data.ps_args_rows_matched_count`
 
 **Source:** Kangal record construction
 
 Complete args rows grouped by structured-snapshot association trust
 
-### `data.ps_args_rows_mismatched`
+### `data.ps_args_rows_mismatched_count`
 
 **Source:** Kangal record construction
 
 Complete args rows grouped by structured-snapshot association trust
 
-### `data.ps_args_rows_unverified`
+### `data.ps_args_rows_unverified_count`
 
 **Source:** Kangal record construction
 
 Complete args rows grouped by structured-snapshot association trust
 
-### `data.file_descriptors_listed`
+### `data.file_descriptors_listed_count`
 
 **Source:** Kangal record construction
 
@@ -773,25 +779,25 @@ Number of numeric TCP or UDP descriptors excluded from this module.
 
 Number of non-numeric pseudo-descriptors excluded from the descriptor set.
 
-### `data.file_descriptors_eligible`
+### `data.file_descriptors_eligible_count`
 
 **Source:** Kangal record construction
 
 Listed numeric descriptors minus TCP/UDP descriptors owned by `network_connections`
 
-### `data.file_descriptors_matched`
+### `data.file_descriptors_matched_count`
 
 **Source:** Kangal record construction
 
 Eligible descriptors grouped by association trust
 
-### `data.file_descriptors_mismatched`
+### `data.file_descriptors_mismatched_count`
 
 **Source:** Kangal record construction
 
 Eligible descriptors grouped by association trust
 
-### `data.file_descriptors_unverified`
+### `data.file_descriptors_unverified_count`
 
 **Source:** Kangal record construction
 
@@ -803,19 +809,19 @@ Eligible descriptors grouped by association trust
 
 Successfully emitted eligible descriptors and the exact remainder
 
-### `data.file_descriptors_unemitted`
+### `data.file_descriptors_unemitted_count`
 
 **Source:** Kangal record construction
 
 Successfully emitted eligible descriptors and the exact remainder
 
-### `data.file_descriptors_inline`
+### `data.file_descriptors_inline_count`
 
 **Source:** Kangal record construction
 
 Emitted descriptors grouped by storage shape
 
-### `data.file_descriptors_chunked`
+### `data.file_descriptors_chunked_count`
 
 **Source:** Kangal record construction
 
@@ -827,7 +833,7 @@ Emitted descriptors grouped by storage shape
 
 Successfully emitted overflow chunks and complete chunked sets
 
-### `data.descriptor_sets_chunked`
+### `data.descriptor_sets_chunked_count`
 
 **Source:** Kangal record construction
 
@@ -839,13 +845,13 @@ Successfully emitted overflow chunks and complete chunked sets
 
 Successfully emitted non-matched lsof source-block parents, including owners with zero numeric descriptors
 
-### `data.working_directories_resolved`
+### `data.working_directories_resolved_count`
 
 **Source:** Kangal record construction
 
 Number of emitted parent records with an lsof working-directory value.
 
-### `data.orphaned_cwd`
+### `data.orphaned_cwd_count`
 
 **Source:** Kangal record construction
 
@@ -855,43 +861,19 @@ Number of lsof working-directory observations whose PID is absent from the struc
 
 **Source:** Kangal record construction
 
-Source parse failures and hard record-representability failures
+Source parse failures. Each one has a `collection_error` record.
 
 ### `data.emission_errors`
 
 **Source:** Kangal record construction
 
-Source parse failures and hard record-representability failures
+Hard record-representability failures. Each one stops the run.
 
 ### `data.concurrent_invocation`
 
 **Source:** Kangal record construction
 
 True because the production ps and lsof invocations run concurrently
-
-### `data.ps_error`
-
-**Source:** Kangal record construction
-
-Sanitized invocation errors, present only for failed source commands
-
-### `data.lsof_error`
-
-**Source:** Kangal record construction
-
-Sanitized invocation errors, present only for failed source commands
-
-### `data.lsof_warnings`
-
-**Source:** Kangal record construction
-
-Captured lsof stderr, subject to the output limit. Included only when non-empty.
-
-### `data.lsof_warnings_truncated`
-
-**Source:** Kangal record construction
-
-True when the lsof stderr tail was not kept. Otherwise, Kangal does not include this field.
 
 ### `data`
 

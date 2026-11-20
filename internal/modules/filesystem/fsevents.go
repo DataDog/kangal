@@ -102,9 +102,10 @@ type collectionStats struct {
 type collector struct {
 	snapshot    collection.Snapshot
 	collectedAt time.Time
-	emit        func(types.Record) error
-	stats       collectionStats
-	seenStores  map[fileID]seenStore
+	// st counts every record and writes the collection status.
+	st         *collection.Status
+	stats      collectionStats
+	seenStores map[fileID]seenStore
 }
 
 type fileID struct {
@@ -176,14 +177,34 @@ type dateAnchor struct {
 }
 
 func (m fseventsModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	c := newCollector(run.Snapshot(), emit)
+	storePaths, err := m.collect(ctx, c)
+	return c.finish(ctx, storePaths, err)
+}
+
+// newCollector returns a collector that sends every record through one
+// collection status.
+func newCollector(snapshot collection.Snapshot, emit func(types.Record) error) *collector {
+	collectedAt := time.Now().UTC()
+	return &collector{
+		snapshot:    snapshot,
+		collectedAt: collectedAt,
+		st: collection.NewStatus(collection.StatusEnvelope{
+			Module:       fseventsModuleName,
+			Category:     fseventsCategory,
+			Hostname:     snapshot.Hostname(),
+			CollectionID: snapshot.CollectionID(),
+			CollectedAt:  collectedAt,
+		}, emit),
+		seenStores: make(map[fileID]seenStore),
 	}
-	c := &collector{
-		snapshot:    run.Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit:        emit,
-		seenStores:  make(map[fileID]seenStore),
+}
+
+// collect reads every live store. It returns the store paths and the error
+// that stops the run. Finish writes the status for every result.
+func (m fseventsModule) collect(ctx context.Context, c *collector) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	log.Debug().Str("module", m.Name()).Msg("fsevents: starting collection")
 
@@ -195,27 +216,28 @@ func (m fseventsModule) Stream(ctx context.Context, run *collection.Run, emit fu
 	storePaths = uniqueSortedPaths(storePaths)
 	c.stats.storeCandidates = len(storePaths)
 	if err := ctx.Err(); err != nil {
-		return err
+		return storePaths, err
 	}
 	if resolveErr != nil {
 		c.stats.discoveryErrors++
+		c.st.SourceError("mount_enumeration", resolveErr.Error())
 		if err := c.emitCollectionError("", "mount_enumeration", resolveErr, nil); err != nil {
-			return err
+			return storePaths, err
 		}
 	}
 
 	log.Debug().Int("store_candidates", len(storePaths)).Msg("fsevents: resolved live store candidates")
 	for _, storePath := range storePaths {
 		if err := ctx.Err(); err != nil {
-			return err
+			return storePaths, err
 		}
 		if err := c.collectStore(ctx, storePath); err != nil {
-			return err
+			return storePaths, err
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return storePaths, err
 	}
 	log.Debug().
 		Int("discovery_errors", c.stats.discoveryErrors).
@@ -227,7 +249,7 @@ func (m fseventsModule) Stream(ctx context.Context, run *collection.Run, emit fu
 		Int("malformed_records", c.stats.malformed).
 		Int("unsupported_pages", c.stats.unsupported).
 		Msg("fsevents: collection complete")
-	return c.emitStatus(storePaths)
+	return storePaths, nil
 }
 
 func defaultStorePaths(ctx context.Context) ([]string, error) {
@@ -313,17 +335,14 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 			log.Debug().Str("store", storePath).Msg("fsevents: live store is absent")
 			return nil
 		}
-		c.stats.storeErrors++
-		return c.emitCollectionError(storePath, "store_lstat", err, nil)
+		return c.storeFailure(storePath, "store_lstat", err, nil)
 	}
 	meta := buildFileMeta(storePath, info)
 	if info.Mode()&os.ModeSymlink != 0 {
-		c.stats.storeErrors++
-		return c.emitCollectionError(storePath, "store_symlink", errors.New("store is a symbolic link, target not followed"), &meta)
+		return c.storeFailure(storePath, "store_symlink", errors.New("store is a symbolic link, target not followed"), &meta)
 	}
 	if !info.IsDir() {
-		c.stats.storeErrors++
-		return c.emitCollectionError(storePath, "store_type", errors.New("store is not a directory"), &meta)
+		return c.storeFailure(storePath, "store_type", errors.New("store is not a directory"), &meta)
 	}
 	id := fileID{dev: meta.Dev, ino: meta.Ino}
 	if first, duplicate := c.seenStores[id]; duplicate {
@@ -359,9 +378,8 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 		return ctx.Err()
 	}
 	if readErr != nil {
-		c.stats.storeErrors++
 		c.seenStores[id] = seenStore{path: storePath, incomplete: true}
-		if err := c.emitCollectionError(storePath, "store_readdir", readErr, &meta); err != nil {
+		if err := c.storeFailure(storePath, "store_readdir", readErr, &meta); err != nil {
 			return err
 		}
 	}
@@ -403,6 +421,7 @@ func (c *collector) emitStoreOpenFailure(storePath string, meta fileMeta, integr
 	if err := c.emitRecord(storePath, meta.ModTime, "FSEvents store modification time", data); err != nil {
 		return err
 	}
+	c.st.SourceError(storePath, "store_open: "+openErr.Error())
 	return c.emitCollectionError(storePath, "store_open", openErr, &meta)
 }
 
@@ -880,6 +899,14 @@ func (c *collector) emitStoreEntry(
 	return c.emitRecord(path, meta.ModTime, "FSEvents store entry modification time", data)
 }
 
+// storeFailure counts one failed store, records it under source_errors and
+// emits its collection_error record.
+func (c *collector) storeFailure(storePath, stage string, sourceErr error, meta *fileMeta) error {
+	c.stats.storeErrors++
+	c.st.SourceError(storePath, stage+": "+sourceErr.Error())
+	return c.emitCollectionError(storePath, stage, sourceErr, meta)
+}
+
 // emitCollectionError records a collection-time diagnostic. A nil sourceErr is
 // recorded as an explicit unspecified-error marker rather than dropped, so a
 // caller mistake can never silently discard a failure boundary.
@@ -908,40 +935,49 @@ func (c *collector) emitCollectionError(path, stage string, sourceErr error, met
 	return c.emitRecord(path, eventTime, eventDesc, data)
 }
 
-func (c *collector) emitStatus(storePaths []string) error {
-	data := map[string]any{
-		"record_kind":             "collection_status",
-		"source_type":             "collection_status",
-		"discovery_errors":        c.stats.discoveryErrors,
-		"store_candidates":        c.stats.storeCandidates,
-		"store_paths":             storePaths,
-		"stores_found":            c.stats.storesFound,
-		"stores_absent":           c.stats.storesAbsent,
-		"stores_deduplicated":     c.stats.storesDeduplicated,
-		"store_errors":            c.stats.storeErrors,
-		"store_entries":           c.stats.storeEntries,
-		"store_unknown_entries":   c.stats.storeUnknownEntries,
-		"journals_found":          c.stats.journalsFound,
-		"journals_opened":         c.stats.journalsOpened,
-		"journal_errors":          c.stats.journalErrors,
-		"journal_changes":         c.stats.journalChanges,
-		"gzip_members":            c.stats.gzipMembers,
-		"pages":                   c.stats.pages,
-		"events":                  c.stats.events,
-		"malformed_records":       c.stats.malformed,
-		"unsupported_pages":       c.stats.unsupported,
-		"invalid_utf8_paths":      c.stats.invalidUTF8Paths,
-		"unknown_flag_records":    c.stats.unknownFlagRecords,
-		"date_anchors":            c.stats.dateAnchors,
-		"event_time_semantics":    "per-event event_time is source journal mtime, not operation time",
-		"actor_attribution":       "not present in FSEvents",
-		"global_order_guaranteed": false,
+// finish adds the module fields to the status and writes it. It runs on
+// every exit path.
+func (c *collector) finish(ctx context.Context, storePaths []string, err error) error {
+	st := c.st
+	if storePaths == nil {
+		storePaths = []string{}
+	}
+	st.Set("store_paths", storePaths)
+	st.Set("event_time_semantics", "per-event event_time is source journal mtime, not operation time")
+	st.Set("actor_attribution", "not present in FSEvents")
+	st.Set("global_order_guaranteed", false)
+	for _, counter := range []struct {
+		name string
+		n    int
+	}{
+		{"discovery_errors", c.stats.discoveryErrors},
+		{"store_candidates_count", c.stats.storeCandidates},
+		{"stores_found_count", c.stats.storesFound},
+		{"stores_absent_excluded", c.stats.storesAbsent},
+		{"stores_deduplicated_excluded", c.stats.storesDeduplicated},
+		{"store_errors", c.stats.storeErrors},
+		{"store_entries_count", c.stats.storeEntries},
+		{"store_unknown_entries_count", c.stats.storeUnknownEntries},
+		{"journals_found_count", c.stats.journalsFound},
+		{"journals_opened_count", c.stats.journalsOpened},
+		{"journal_errors", c.stats.journalErrors},
+		{"journal_changes_count", c.stats.journalChanges},
+		{"gzip_members_emitted", c.stats.gzipMembers},
+		{"pages_emitted", c.stats.pages},
+		{"events_emitted", c.stats.events},
+		{"malformed_emitted", c.stats.malformed},
+		{"unsupported_pages_emitted", c.stats.unsupported},
+		{"invalid_utf8_paths_count", c.stats.invalidUTF8Paths},
+		{"unknown_flag_emitted", c.stats.unknownFlagRecords},
+		{"date_anchors_count", c.stats.dateAnchors},
+	} {
+		st.Add(counter.name, counter.n)
 	}
 	if c.stats.events == 0 &&
 		(c.stats.discoveryErrors > 0 || c.stats.storeErrors > 0 || c.stats.journalErrors > 0 || c.stats.malformed > 0 || c.stats.unsupported > 0) {
-		data["warning"] = "no FSEvent records collected; inspect collection_error records and run with root/Full Disk Access when required"
+		st.Set("note", "No FSEvent record was collected. Inspect the collection_error records. Run as root with Full Disk Access when required.")
 	}
-	return c.emitRecord("", c.collectedAt, "FSEvents collection status at collection time", data)
+	return st.Finish(ctx, err)
 }
 
 func (c *collector) emitRecord(sourcePath string, eventTime time.Time, eventDesc string, data map[string]any) error {
@@ -958,7 +994,7 @@ func (c *collector) emitRecord(sourcePath string, eventTime time.Time, eventDesc
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
-	return c.emit(record)
+	return c.st.Emit(record)
 }
 
 // openPinnedDirectory uses O_NOFOLLOW and verifies the opened directory identity.
