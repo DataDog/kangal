@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -393,6 +394,46 @@ func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	}
 }
 
+// An explicitly empty -m value ("-m ”", "--modules=") keeps one empty item,
+// so validateModuleNames rejects it before any output exists. A collect run
+// without -m keeps no items.
+func TestCollectOptionsKeepExplicitlyEmptyModules(t *testing.T) {
+	tests := []struct {
+		name  string
+		set   bool
+		want  []string
+		empty bool // validateModuleNames returns the empty-name error
+	}{
+		{name: "explicitly empty", set: true, want: []string{""}, empty: true},
+		{name: "not given", set: false, want: nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "collect"}
+			cmd.Flags().String("modules", "", "")
+			if test.set {
+				if err := cmd.Flags().Set("modules", ""); err != nil {
+					t.Fatalf("set --modules: %v", err)
+				}
+			}
+			cmd.SetContext(t.Context())
+			isolateLogging(t)
+
+			if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+				t.Fatalf("PersistentPreRunE() error = %v", err)
+			}
+			got := FromContext(cmd.Context()).Modules
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("Modules = %q, want %q", got, test.want)
+			}
+			err := validateModuleNames(got)
+			if gotEmpty := err != nil && strings.Contains(err.Error(), "empty name in -m"); gotEmpty != test.empty {
+				t.Errorf("validateModuleNames(%q) error = %v, want empty-name error %v", got, err, test.empty)
+			}
+		})
+	}
+}
+
 func TestCollectOptionsIncludeNoCompression(t *testing.T) {
 	cmd := &cobra.Command{Use: "collect"}
 	cmd.Flags().Bool("no-compression", false, "")
@@ -583,7 +624,7 @@ func TestValidateModuleNames(t *testing.T) {
 		{name: "no names", names: nil},
 		{name: "unknown with a group", names: []string{"triage", "nope"}, wantErr: `unknown module or group: "nope";`},
 		{name: "duplicate unknown", names: []string{"nope", "nope", "other"}, wantErr: `unknown module or group: "nope", "other";`},
-		{name: "empty item", names: []string{module, ""}, wantErr: "empty name in -m; remove the extra comma"},
+		{name: "empty item", names: []string{module, ""}, wantErr: "empty name in -m; give a module or group name, or remove the extra comma"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

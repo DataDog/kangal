@@ -370,7 +370,7 @@ func validateModuleNames(names []string) error {
 	seen := make(map[string]bool)
 	for _, name := range names {
 		if name == "" {
-			return errors.New("empty name in -m; remove the extra comma")
+			return errors.New("empty name in -m; give a module or group name, or remove the extra comma")
 		}
 		if _, ok := registry.Get(name); ok {
 			continue

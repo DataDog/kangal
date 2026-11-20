@@ -270,8 +270,8 @@ exits with status 1, and writes no output.
 
 - A name in `-m` is not a module or a group. The error gives each unknown
   name. To see the module and group names, run `kangal list`.
-- An item in `-m` is empty, for example in `-m triage,`. Remove the extra
-  comma.
+- An item in `-m` is empty, for example in `-m triage,` or `-m ''`. Give a
+  module or group name, or remove the extra comma.
 - `KANGAL_S3_PUT_URL` is set, but `--s3-upload` is not given. Add
   `--s3-upload`, or unset the variable.
 

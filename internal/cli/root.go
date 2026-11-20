@@ -128,7 +128,9 @@ var rootCmd = &cobra.Command{
 			S3PutURL:      s3PutURL,
 			KeepLocal:     keepLocal,
 		}
-		if modulesStr != "" {
+		// An explicitly empty -m keeps one empty item, so the name check stops
+		// the run instead of writing a failed collection.
+		if modulesStr != "" || cmd.Flags().Changed("modules") {
 			parts := strings.Split(modulesStr, ",")
 			for i := range parts {
 				parts[i] = strings.TrimSpace(parts[i])
