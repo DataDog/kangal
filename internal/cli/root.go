@@ -45,7 +45,8 @@ type Opts struct {
 	// credential; never log it.
 	S3PutURL  string
 	KeepLocal bool
-	// Progress is --progress: show the logo and live progress on stderr.
+	// Progress is --progress: show live progress on stderr, with the logo
+	// when the terminal can draw images.
 	Progress bool
 }
 

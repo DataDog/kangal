@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -61,7 +62,47 @@ func startTestProgress(t *testing.T, module string) *progressRun {
 	if p == nil {
 		t.Fatal("startProgress returned nil with a terminal")
 	}
+	t.Cleanup(func() { p.finish(nil) }) // finish is idempotent
 	return p
+}
+
+// With -v, the debug log keeps every line with the collection ID, and the
+// display shows the last lines.
+func TestStartProgressKeepsDebugLogAndShowsVerboseLines(t *testing.T) {
+	display, console := useProgressHooks(t)
+	plan, err := orchestration.Build([]registry.Module{collectTestModule{name: "test_progress_verbose"}}, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := &lockedBuffer{}
+	progressOut = screen // the redraw loop writes while the test reads
+	debug := newDebugLog()
+	p := startProgress(Opts{Progress: true, Verbose: true, Modules: []string{"test_progress_verbose"}}, plan,
+		collection.NewSnapshot("cid-7", time.Unix(0, 0), "host1"), "cid-7", nil, debug)
+	if p == nil {
+		t.Fatal("startProgress returned nil with a terminal")
+	}
+	log.Debug().Msg("test_progress_verbose: a live line")
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(screen.String(), "a live line") && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	p.finish(nil)
+
+	debug.mu.Lock()
+	queued := string(bytes.Join(debug.queue, nil))
+	debug.mu.Unlock()
+	if !strings.Contains(queued, "a live line") || !strings.Contains(queued, `"collection_id":"cid-7"`) {
+		t.Errorf("debug log = %q, want the line with collection_id cid-7", queued)
+	}
+	if !strings.Contains(screen.String(), "a live line") {
+		t.Errorf("display has no -v line: %q", screen.String())
+	}
+	if display.Len() != 0 {
+		t.Errorf("the default display buffer got output: %q", display.String())
+	}
+	if strings.Contains(console.String(), "a live line") {
+		t.Errorf("console got the live line while the display ran: %q", console.String())
+	}
 }
 
 // While the display runs, log lines do not print on the console; after
@@ -90,7 +131,9 @@ func TestProgressMarksPartialModule(t *testing.T) {
 	display, _ := useProgressHooks(t)
 	const module = "test_progress_partial"
 	p := startTestProgress(t, module)
+	p.display.ModuleStarted(module) // the scheduler reports start and done
 	p.onRecord(types.Record{Module: module, Data: map[string]any{"record_kind": "collection_status", "partial": true}})
+	p.display.ModuleDone(module)
 	p.finish(nil)
 	for _, want := range []string{"! test_progress_partial", "! 1 partial"} {
 		if !strings.Contains(display.String(), want) {
@@ -149,3 +192,22 @@ func TestNewLoggerCompactConsoleForDisplay(t *testing.T) {
 type compactBuffer struct{ bytes.Buffer }
 
 func (*compactBuffer) CompactLog() bool { return true }
+
+// lockedBuffer is a bytes.Buffer that one goroutine can write while another
+// reads.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

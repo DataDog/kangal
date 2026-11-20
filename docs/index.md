@@ -261,7 +261,8 @@ lines after it closes the output, so the debug log does not contain them.
 
 An upload that S3 accepted but did not confirm does not change the exit code.
 A failed upload or a failed delete makes Kangal exit with status 1.
-Without `-v`, Kangal prints log lines only for errors.
+Without `-v`, Kangal prints log lines only for errors. While the
+`--progress` display runs, Kangal prints no log lines outside the display.
 
 ### Checks before collection
 
@@ -277,17 +278,25 @@ exits with status 1, and writes no output.
 
 ### Progress display
 
-`--progress` (`-p`) shows the Kangal logo, the run details and the live
-state of each module on stderr. It works only when stderr is a terminal. It
-does not change the records, stdout or the exit code.
+`--progress` (`-p`) shows the run details and the live state of each
+module on stderr. When the terminal can draw images, the header also shows
+the Kangal logo. The display works only when stderr is a terminal. It does
+not change the records, stdout or the exit code. `NO_COLOR` turns off the
+colour and the logo.
 
-- `○` pending, a turning circle running, `✓` done, `!` partial, `✗` failed.
-  A module is partial when its `collection_status` record has
-  `partial: true`. That record tells what Kangal could not read.
-- At the end, a summary gives the counts, each partial or failed module and
-  the upload result.
-- With `-v`, the last log lines show above the bar. The debug log keeps all
-  of them.
+- Each row shows a symbol: `○` pending, `◐` running (the circle turns),
+  `✓` done, `!` partial and `✗` failed. A module is partial when its
+  `collection_status` record has `partial: true`. That record gives the
+  reason.
+- A shared source row shows its live count of entries or lines. A module
+  row shows the number of records that Kangal wrote for it.
+- While the display runs, Kangal prints no log lines on stderr outside the
+  display. This includes error lines. The debug log keeps the lines from before the output
+  closes. With `-v`, the last log lines show in the display, above the bar,
+  when the terminal is tall enough.
+- At the end, a summary gives the counts, each partial or failed module,
+  the number of modules that did not finish and the upload result. A
+  command error prints below the summary.
 
 ### Debug log
 

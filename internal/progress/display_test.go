@@ -67,6 +67,7 @@ func TestFrameShowsRowsAndBar(t *testing.T) {
 	d.RecordWritten("cron_jobs")
 	d.ModuleDone("cron_jobs")
 	d.ModulePartial("launch_items")
+	d.ModuleDone("launch_items") // partial shows when the module is done
 	d.ModuleFailed("tcc_sudo")
 	d.ModuleDone("tcc_sudo") // a failed module stays failed
 
@@ -145,6 +146,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 	d.Start()
 	d.ModuleDone("cron_jobs")
 	d.ModulePartial("launch_items")
+	d.ModuleDone("launch_items")
 	d.ModuleFailed("tcc_sudo")
 	d.Finish(Summary{Results: []string{"uploaded: x.tar (sha1 abc, verified; local file deleted)"}})
 	d.Finish(Summary{Results: []string{"second"}})
@@ -473,6 +475,7 @@ func TestTwoColumnsKeepATreeTogether(t *testing.T) {
 	d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"git_hooks", "ide_automation"}})
 	d.ModuleStarted("git_hooks")
 	d.ModulePartial("git_hooks")
+	d.ModuleDone("git_hooks")
 	lines := d.fullListLines()
 	if len(lines) != 8 {
 		t.Fatalf("%d lines for 15 list lines, want 8:\n%s", len(lines), visible(strings.Join(lines, "\n")))
@@ -525,14 +528,15 @@ func TestHeaderWithoutImageIsTextOnly(t *testing.T) {
 func TestClearCountsWrappedRowsAfterNarrowing(t *testing.T) {
 	modules := []string{"a_module_with_a_long_name_number_one", "a_module_with_a_long_name_number_two"}
 	d := New(&bytes.Buffer{}, plainTerminal(80, 40), Header{}, nil, modules, false)
+	clock := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	d.now = func() time.Time { return clock }
+	d.start = clock
 	width := 80
 	d.WatchSize(func() (int, int) { return width, 40 })
 	d.renderFrameLocked()
-	want := 0
-	for _, line := range d.frameLines() {
-		w := visibleWidth(d.fit(line))
-		want += max(1, (w+19)/20)
-	}
+	// At 80 columns the frame has 5 lines of 40, 40, 0, 53 and 51 cells. At
+	// 20 columns they take 2 + 2 + 1 + 3 + 3 rows.
+	const want = 11
 	width = 20
 	second := d.renderFrameLocked()
 	if !strings.HasPrefix(second, fmt.Sprintf("\x1b[%dA", want)) {
@@ -563,10 +567,19 @@ func TestListShowsLongCountsWhole(t *testing.T) {
 		d := New(&bytes.Buffer{}, plainTerminal(width, 40), Header{}, nil, modules, false)
 		d.ModuleStarted("module_l")
 		d.byName["module_l"].count = 12_345_678
+		found := false
 		for _, line := range d.fullListLines() {
-			if got := visible(d.fit(line)); strings.Contains(got, "module_l") && !strings.Contains(got, "12,345,678") {
+			got := visible(d.fit(line))
+			if !strings.Contains(got, "module_l") {
+				continue
+			}
+			found = true
+			if !strings.Contains(got, "12,345,678") {
 				t.Errorf("width %d: %q, want the count 12,345,678", width, got)
 			}
+		}
+		if !found {
+			t.Errorf("width %d: no line shows module_l", width)
 		}
 	}
 }
@@ -582,14 +595,6 @@ func TestTwoColumnsBalanceBlocks(t *testing.T) {
 	}
 }
 
-func visibleWidth(s string) int {
-	n := 0
-	for _, r := range visible(s) {
-		n += cellWidth(r)
-	}
-	return n
-}
-
 // A one-column row shortens a long name, not the count.
 func TestOneColumnRowKeepsTheCountWhole(t *testing.T) {
 	modules := []string{"directory_service_plugins", "authorization_plugins"}
@@ -599,6 +604,7 @@ func TestOneColumnRowKeepsTheCountWhole(t *testing.T) {
 		for _, name := range modules {
 			d.ModuleStarted(name)
 			d.ModulePartial(name)
+			d.ModuleDone(name)
 			d.byName[name].count = 12_345_678
 		}
 		for _, line := range d.fullListLines() {
@@ -630,5 +636,110 @@ func TestHeaderAndResultsDropControlCharacters(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("output has no %q", want)
 		}
+	}
+}
+
+// countingWriter counts the writes that hold the header subtitle and all
+// writes.
+type countingWriter struct {
+	mu      sync.Mutex
+	headers int
+	writes  int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	if strings.Contains(string(p), subtitle) {
+		w.headers++
+	}
+	return len(p), nil
+}
+
+func (w *countingWriter) counts() (int, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.headers, w.writes
+}
+
+// A second Start does nothing: one header, and no redraw loop runs after
+// Finish.
+func TestStartTwiceStartsOneRedrawLoop(t *testing.T) {
+	var w countingWriter
+	d := New(&w, plainTerminal(80, 24), Header{}, nil, []string{"at_jobs"}, false)
+	d.Start()
+	d.Start()
+	d.Finish(Summary{})
+	headers, writes := w.counts()
+	if headers != 1 {
+		t.Errorf("%d headers, want 1", headers)
+	}
+	time.Sleep(3 * tickInterval)
+	if _, later := w.counts(); later != writes {
+		t.Errorf("%d writes after Finish, want none: a redraw loop still runs", later-writes)
+	}
+}
+
+// Format characters, such as a bidi override or a zero-width space, cannot
+// change how a hostname looks.
+func TestPrintableDropsFormatCharacters(t *testing.T) {
+	if got := printable("ho\u202est\u200b\u2066x\u2069"); got != "hostx" {
+		t.Errorf("printable() = %q, want %q", got, "hostx")
+	}
+}
+
+// The two-column list reads a live source count once for each frame, so
+// the width and the cell use the same value.
+func TestTwoColumnsReadALiveCountOnce(t *testing.T) {
+	modules := make([]string, 12)
+	for i := range modules {
+		modules[i] = "module_" + string(rune('a'+i))
+	}
+	d := New(&bytes.Buffer{}, plainTerminal(120, 40), Header{}, []string{"filesystem"}, modules, false)
+	d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"module_a"}})
+	calls := int64(0)
+	d.SourceStarted("filesystem", func() int64 { calls++; return 9_999_999 + calls })
+	if lines := d.fullListLines(); len(lines) >= 13 {
+		t.Fatalf("one column (%d lines), want two columns", len(lines))
+	}
+	if calls != 1 {
+		t.Errorf("the live count was read %d times in one frame, want 1", calls)
+	}
+}
+
+// A partial status record that comes while the module still runs does not
+// finish the module: the bar counts it when the module is done. The record
+// can also come after ModuleDone.
+var stateNames = map[state]string{statePending: "pending", stateRunning: "running", stateDone: "done", statePartial: "partial", stateFailed: "failed"}
+
+func TestPartialWhileRunningKeepsTheModuleRunning(t *testing.T) {
+	d, _ := newTestDisplay(t, plainTerminal(100, 40), false)
+	d.ModuleStarted("cron_jobs")
+	d.ModulePartial("cron_jobs")
+	if got := visible(d.barLine()); !strings.Contains(got, "0/3") {
+		t.Errorf("bar = %q, want 0/3 while cron_jobs runs", got)
+	}
+	if r := d.byName["cron_jobs"]; r.state != stateRunning {
+		t.Errorf("state = %s, want running", stateNames[r.state])
+	}
+	d.ModuleDone("cron_jobs")
+	if r := d.byName["cron_jobs"]; r.state != statePartial {
+		t.Errorf("state after done = %s, want partial", stateNames[r.state])
+	}
+	d.ModuleStarted("launch_items")
+	d.ModuleDone("launch_items")
+	d.ModulePartial("launch_items") // the record comes after ModuleDone
+	if r := d.byName["launch_items"]; r.state != statePartial {
+		t.Errorf("launch_items state = %s, want partial", stateNames[r.state])
+	}
+	d.ModuleStarted("tcc_sudo")
+	d.ModulePartial("tcc_sudo")
+	d.ModuleFailed("tcc_sudo")
+	if r := d.byName["tcc_sudo"]; r.state != stateFailed {
+		t.Errorf("tcc_sudo state = %s, want failed", stateNames[r.state])
+	}
+	if got := visible(d.barLine()); !strings.Contains(got, "3/3") {
+		t.Errorf("bar = %q, want 3/3", got)
 	}
 }

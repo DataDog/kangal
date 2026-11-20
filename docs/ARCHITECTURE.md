@@ -38,13 +38,14 @@ providers, and one `collection.Run`. Source preparation can run at the same time
 Other modules can run while a cohort waits for source preparation.
 
 Before execution, `collect --progress` can set an observer on the plan. The
-plan stays the same; the scheduler only reports to the observer when a module
-or a shared source starts, finishes or fails. The filesystem walk and the
-Unified Log provider also keep a live count for it. The record writer counts
-each written record, and marks a module as partial from its
-`collection_status` record. The display writes to the terminal outside its
-lock, so while modules run, a slow terminal cannot slow the records or the
-scheduler.
+observer does not change the modules, sources, cohorts or limits. The
+scheduler only reports to it when a module or a shared source starts,
+finishes or fails. The filesystem walker and the Unified Log provider also
+keep a live count for it. The writer goroutine also gives each record that
+it writes to the progress display (the observer). The display marks a module
+as partial when its `collection_status` record has `partial: true`. It
+writes to the terminal outside its lock. Thus, while modules run, a slow
+terminal cannot slow the records or the scheduler.
 
 The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps
 its own name, status, callback, and ordinary permit. Source workers do not use module permits. A module keeps its permit through `Stream`, source

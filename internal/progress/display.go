@@ -1,10 +1,11 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-// Package progress draws the collect --progress display on stderr: the
-// Kangal logo with the run details, one line for each shared source and
-// module, the last log lines with -v, and a progress bar. It never writes
-// records or stdout.
+// Package progress draws the collect --progress display on stderr. The
+// display has a header with the run details and, when the terminal can draw
+// images, the Kangal logo. Then it has one line for each shared source and
+// module, the last log lines with -v, a progress bar and a legend. It never
+// writes records or stdout.
 package progress
 
 import (
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -74,6 +76,9 @@ type row struct {
 	state   state
 	count   int64
 	counter func() int64
+	// A partial status record sets partial. The row shows partial only when
+	// the module is done, so a running module does not count as finished.
+	partial bool
 }
 
 // Display is the --progress display. Its methods are safe to call from
@@ -94,9 +99,9 @@ type Display struct {
 	now     func() time.Time
 	frame   int
 	drawn   int // lines of the last frame, to move the cursor back up
-	// drawnWidths holds the cell width of each line of the last frame, and
-	// drawnCols the terminal width then: a narrower terminal wraps the lines
-	// into more rows.
+	// drawnWidths holds the cell width of each line of the last frame.
+	// drawnCols is the terminal width at that time. A narrower terminal
+	// wraps the lines into more rows.
 	drawnWidths []int
 	drawnCols   int
 	size        func() (int, int) // when not nil, gives the terminal width and height on each redraw
@@ -176,26 +181,30 @@ func (d *Display) WatchSize(size func() (width, height int)) { d.size = size }
 // Start draws the header and starts the redraw loop.
 //
 // The display never writes to the terminal while it holds its lock. The
-// record path and the scheduler take the lock, and a terminal that stops
-// reading (Ctrl-S, a stalled ssh session) must stall only the display, not
-// the collection. The cursor stays visible, so an interrupted run leaves the
+// record path and the scheduler take the lock. A terminal that stops reading
+// (Ctrl-S, a stalled ssh session) must stall only the display, not the
+// collection. The cursor stays visible, so an interrupted run leaves the
 // terminal usable.
 func (d *Display) Start() {
 	d.mu.Lock()
+	if d.running {
+		d.mu.Unlock()
+		return // already started: one redraw loop only
+	}
 	d.start = d.now()
 	d.running = true
-	d.stop = make(chan struct{})
-	d.stopped = make(chan struct{})
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	d.stop, d.stopped = stop, stopped
 	text := d.renderHeader() + d.renderFrameLocked()
 	d.mu.Unlock()
 	d.write(text)
 	go func() {
-		defer close(d.stopped)
+		defer close(stopped)
 		ticker := time.NewTicker(tickInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-d.stop:
+			case <-stop:
 				return
 			case <-ticker.C:
 				d.mu.Lock()
@@ -227,9 +236,9 @@ func (d *Display) Finish(summary Summary) {
 	}
 	var b strings.Builder
 	b.WriteString(d.clearLocked())
-	// The full list, not collapsed. The list lines fit the width; the
-	// summary lines do not: they can hold a path and a SHA-1 that must stay
-	// whole, so the terminal wraps them.
+	// The full list, not collapsed. The list lines fit the width. The
+	// summary lines can hold a path and a SHA-1 that must stay whole, so
+	// they do not fit the width: the terminal wraps them.
 	for _, line := range d.listLines(len(d.sources) + len(d.modules)) {
 		b.WriteString(d.fit(line) + "\n")
 	}
@@ -247,8 +256,18 @@ func (d *Display) ModuleStarted(name string) { d.set(name, stateRunning) }
 // ModuleDone marks a module as done. A partial or failed module stays so.
 func (d *Display) ModuleDone(name string) { d.set(name, stateDone) }
 
-// ModulePartial marks a module as partial: it finished with an omission.
-func (d *Display) ModulePartial(name string) { d.set(name, statePartial) }
+// ModulePartial marks a module as partial: it finished with an omission. The
+// status record can come before or after ModuleDone.
+func (d *Display) ModulePartial(name string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if r := d.byName[name]; r != nil {
+		r.partial = true
+		if r.state == stateDone {
+			r.state = statePartial
+		}
+	}
+}
 
 // ModuleFailed marks a module as failed.
 func (d *Display) ModuleFailed(name string) { d.set(name, stateFailed) }
@@ -285,8 +304,13 @@ func (d *Display) RecordWritten(module string) {
 func (d *Display) set(key string, s state) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if r := d.byName[key]; r != nil && s > r.state {
-		r.state = s
+	if r := d.byName[key]; r != nil {
+		if s == stateDone && r.partial {
+			s = statePartial
+		}
+		if s > r.state {
+			r.state = s
+		}
 	}
 }
 
@@ -315,17 +339,17 @@ func (d *Display) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// printable replaces tabs with a space and drops other control characters,
-// so a log line, a header value or a result line cannot move the cursor or
-// change the terminal. Only the display changes; the records keep the
-// values.
+// printable replaces tabs with a space and drops the other control and
+// format characters. Thus a log line, a header value or a result line cannot
+// move the cursor or change the terminal. Only the display changes; the
+// records keep the values.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\t':
 			return ' '
-		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0:
-			return -1
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0, unicode.Is(unicode.Cf, r):
+			return -1 // control and format characters (bidi, zero width)
 		}
 		return r
 	}, s)
@@ -391,7 +415,7 @@ func lineWidth(line string) int {
 }
 
 // frameLines returns the lines below the header. The frame must fit the
-// terminal height, or the cursor cannot move back to its start: the frame
+// terminal height, or the cursor cannot move back to its start. The frame
 // and the cursor line take at most Height rows. In a short terminal, the
 // log lines go first.
 func (d *Display) frameLines() []string {
@@ -482,6 +506,7 @@ func branch(i, n int) string {
 type listCell struct {
 	indent string // "" for a source or module, "  ├ " or "  └ " for a tree child
 	r      *row
+	count  string // the count text of this frame, from cellCount
 }
 
 // blocks returns the list as blocks: each source with its tree, then each
@@ -511,9 +536,11 @@ func (d *Display) twoColumns() []string {
 	total, labelW, countW := 0, 0, 7
 	for _, block := range blocks {
 		total += len(block)
-		for _, c := range block {
+		for i := range block {
+			c := &block[i]
+			c.count = cellCount(c.r) // read a live count once for each frame
 			labelW = max(labelW, utf8.RuneCountInString(c.indent)+utf8.RuneCountInString(c.r.name))
-			countW = max(countW, len(cellCount(c.r)))
+			countW = max(countW, len(c.count))
 		}
 	}
 	if total < twoColumnMin {
@@ -563,7 +590,7 @@ func (d *Display) twoColumns() []string {
 // count is short, such as 12.9M.
 func (d *Display) cell(c listCell, labelW, countW int) string {
 	r := c.r
-	count := cellCount(r)
+	count := c.count
 	label := d.paint(grey, c.indent) + d.symbol(r.state) + " " + r.name
 	pad := labelW - utf8.RuneCountInString(c.indent) - utf8.RuneCountInString(r.name)
 	return label + strings.Repeat(" ", pad) + " " + fmt.Sprintf("%*s", countW, count)

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -18,16 +17,12 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// imageQueryTimeout bounds the wait for the terminal's answer to the image
-// protocol query.
-const imageQueryTimeout = 150 * time.Millisecond
-
 // Test hooks: the terminal check, the terminal description, the terminal
 // size, and the writers for the display and the console after it.
 var (
 	stderrIsTerminal = func() bool { return progress.IsTerminal(os.Stderr) }
 	detectTerminal   = func() progress.Terminal {
-		return progress.Detect(os.Stderr, os.Getenv, func() progress.ImageProtocol { return progress.QueryImage(imageQueryTimeout) })
+		return progress.Detect(os.Stderr, os.Getenv, progress.QueryImage)
 	}
 	terminalSize           = func() (int, int) { return progress.Size(os.Stderr) }
 	progressOut  io.Writer = os.Stderr
@@ -44,9 +39,10 @@ type progressRun struct {
 
 // startProgress starts the display when --progress is set and stderr is a
 // terminal. Otherwise it returns nil, and collect prints as without
-// --progress. While the display runs, log lines do not print on stderr: with
-// -v the last ones show in the display, and the debug log keeps them. Call
-// it before debug.Start: it replaces the global logger, and no other
+// --progress. While the display runs, log lines do not print on stderr. With
+// -v, the last lines show in the display. The debug log keeps the lines from
+// before the output closes.
+// Call it before debug.Start: it replaces the global logger, and no other
 // goroutine may log at that time.
 func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snapshot, collectionID string, w output.Writer, debug *debugLog) *progressRun {
 	if !opts.Progress || !stderrIsTerminal() {
@@ -86,9 +82,9 @@ func (p *progressRun) onRecord(r types.Record) {
 	}
 }
 
-// finish writes the final list and the summary after the output closed,
-// then gives stderr back to the logger, so a command error prints below the
-// summary.
+// finish writes the final list and the summary after the output closed.
+// Then it gives stderr back to the logger, so a command error prints below
+// the summary.
 func (p *progressRun) finish(w output.Writer) {
 	if p == nil {
 		return

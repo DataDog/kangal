@@ -5,13 +5,8 @@ package progress
 
 import (
 	"bytes"
-	"errors"
-	"io"
-	"os"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // ImageProtocol is the way a terminal can draw the PNG logo.
@@ -37,51 +32,6 @@ type Terminal struct {
 	Image      ImageProtocol
 }
 
-// IsTerminal reports whether f is a terminal.
-func IsTerminal(f *os.File) bool {
-	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TIOCGETA)
-	return err == nil
-}
-
-// Size returns the width and height of the terminal f, in cells, or 80 x 24
-// when the size is not known.
-func Size(f *os.File) (width, height int) {
-	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
-	if err != nil || ws.Col == 0 || ws.Row == 0 {
-		return 80, 24
-	}
-	return int(ws.Col), int(ws.Row)
-}
-
-// cellAspect returns the cell height divided by the cell width of the
-// terminal f, from the pixel size that the terminal reports, or 0.
-func cellAspect(f *os.File) float64 {
-	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
-	if err != nil || ws.Col == 0 || ws.Row == 0 || ws.Xpixel == 0 || ws.Ypixel == 0 {
-		return 0
-	}
-	return (float64(ws.Ypixel) / float64(ws.Row)) / (float64(ws.Xpixel) / float64(ws.Col))
-}
-
-// Detect describes the terminal on f. getenv gives the environment, and
-// query, when not nil, asks the terminal on /dev/tty which image protocol it
-// has. The environment is only a hint: sudo removes most of it.
-func Detect(f *os.File, getenv func(string) string, query func() ImageProtocol) Terminal {
-	width, height := Size(f)
-	t := Terminal{Width: width, Height: height, CellAspect: cellAspect(f)}
-	t.NoColor = getenv("NO_COLOR") != ""
-	if t.NoColor {
-		return t // no colour: no logo image
-	}
-	t.Image = imageFromEnv(getenv)
-	if t.Image == ImageNone && query != nil {
-		t.Image = query()
-	}
-	colorTerm := strings.ToLower(getenv("COLORTERM"))
-	t.TrueColor = colorTerm == "truecolor" || colorTerm == "24bit" || t.Image != ImageNone
-	return t
-}
-
 func imageFromEnv(getenv func(string) string) ImageProtocol {
 	term := getenv("TERM")
 	program := getenv("TERM_PROGRAM")
@@ -95,64 +45,57 @@ func imageFromEnv(getenv func(string) string) ImageProtocol {
 	return ImageNone
 }
 
-// flushInput is FREAD from <sys/fcntl.h>: TIOCFLUSH with it drops the
-// pending input.
-const flushInput = 0x1
-
-// imageQuery asks the terminal three things: a Kitty graphics query for a
-// 1 x 1 image, its name and version (XTVERSION), and its primary device
-// attributes. Every terminal answers the last one, so the reader knows when
-// to stop. A terminal that does not know a query does not answer it.
+// imageQuery asks the terminal three things. They are a Kitty graphics query
+// for a 1 x 1 image, the terminal name and version (XTVERSION), and the
+// primary device attributes. Almost all terminals answer the last one, so the
+// reader knows when to stop. Otherwise the read stops after answerTimeout. A
+// terminal that does not know a query does not answer it.
 const imageQuery = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>q\x1b[c"
 
-// QueryImage asks the terminal on /dev/tty which image protocol it has, so
-// that a run under sudo, which removes the environment, still finds it. It
-// waits about timeout for the answer. It asks only when this process is in
-// the terminal's foreground process group: a background job that changes
-// the terminal mode would be stopped.
-func QueryImage(timeout time.Duration) ImageProtocol {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return ImageNone
-	}
-	defer tty.Close()
-	fd := int(tty.Fd())
-	if pgrp, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP); err != nil || pgrp != unix.Getpgrp() {
-		return ImageNone
-	}
-	saved, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)
-	if err != nil {
-		return ImageNone
-	}
-	raw := *saved
-	raw.Lflag &^= unix.ICANON | unix.ECHO
-	raw.Cc[unix.VMIN] = 0
-	raw.Cc[unix.VTIME] = 1 // wait at most 0.1 s for each read
-	if err := unix.IoctlSetTermios(fd, unix.TIOCSETA, &raw); err != nil {
-		return ImageNone
-	}
-	defer func() {
-		// Drop an answer that came too late, so it does not reach the shell.
-		_ = unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, flushInput)
-		_ = unix.IoctlSetTermios(fd, unix.TIOCSETA, saved)
-	}()
-	if _, err := tty.WriteString(imageQuery); err != nil {
-		return ImageNone
-	}
+// answerTimeout bounds the wait for the terminal's answer to imageQuery.
+// The reader waits for the device attributes answer, which most terminals
+// send at once. Each read can wait 0.1 s more, so the wait is at most about
+// 1.1 s. An answer that comes later, on a very slow link, can still reach
+// the shell.
+const answerTimeout = time.Second
+
+// readAnswer reads the answer to imageQuery with read. It stops when the
+// device attributes answer is complete or when timeout passes. read returns
+// 0 bytes when no byte came in its wait (VTIME) or when a signal interrupted
+// it.
+func readAnswer(read func([]byte) (int, error), now func() time.Time, timeout time.Duration) []byte {
 	var answer []byte
 	buf := make([]byte, 256)
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		n, err := tty.Read(buf)
-		answer = append(answer, buf[:n]...)
-		if err != nil && !errors.Is(err, io.EOF) {
-			break
+	deadline := now().Add(timeout)
+	for now().Before(deadline) {
+		n, err := read(buf)
+		if n > 0 {
+			answer = append(answer, buf[:n]...)
 		}
-		if bytes.Contains(answer, []byte("\x1b[?")) && bytes.HasSuffix(bytes.TrimRight(answer, "\x00"), []byte("c")) {
+		if err != nil || daComplete(answer) {
 			break
 		}
 	}
-	return imageFromAnswer(answer)
+	return answer
+}
+
+// daComplete reports whether answer holds a complete device attributes
+// answer after its last ESC [ ?: digits and semicolons, then c.
+func daComplete(answer []byte) bool {
+	i := bytes.LastIndex(answer, []byte("\x1b[?"))
+	if i < 0 {
+		return false
+	}
+	for _, c := range answer[i+3:] {
+		switch {
+		case c >= '0' && c <= '9', c == ';':
+		case c == 'c':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // imageFromAnswer reads the terminal's answer to imageQuery. A Kitty "OK"
