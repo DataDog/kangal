@@ -4,11 +4,9 @@
 package cli
 
 import (
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -59,11 +57,12 @@ func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snap
 		Version:      types.Version,
 		Host:         snapshot.Hostname(),
 		CollectionID: collectionID,
-		Modules:      describeModules(plan.ModuleNames(), opts.Modules),
+		Group:        describeGroup(opts.Modules),
 		Output:       describeOutput(opts, w),
 	}
 	d := progress.New(progressOut, term, header, plan.SourceNames(), plan.ModuleNames(), opts.Verbose)
 	d.WatchSize(terminalSize)
+	d.SetConsumers(plan.SourceNames(), plan.SourceConsumers())
 	plan.SetObserver(d)
 	var console io.Writer = io.Discard
 	if opts.Verbose {
@@ -94,10 +93,14 @@ func (p *progressRun) finish(w output.Writer) {
 	if p == nil {
 		return
 	}
-	summary := progress.Summary{DebugLog: describeDebugLog(p.opts)}
+	// The header gives the output path, so the summary gives only upload
+	// results: the SHA-1 and whether S3 confirmed the bytes.
+	var summary progress.Summary
 	if reporter, ok := w.(output.OutcomeReporter); ok {
 		for _, outcome := range reporter.Outcomes() {
-			summary.Results = append(summary.Results, formatOutcome(outcome))
+			if outcome.Upload != nil {
+				summary.Results = append(summary.Results, formatOutcome(outcome))
+			}
 		}
 	}
 	p.display.Finish(summary)
@@ -105,14 +108,18 @@ func (p *progressRun) finish(w output.Writer) {
 	log.Logger = log.Logger.With().Str("collection_id", p.collectionID).Logger()
 }
 
-// describeModules gives "<count> (<names as typed>)" for the header.
-func describeModules(planned []string, requested []string) string {
-	const maxLen = 40
-	typed := []rune(strings.Join(requested, ","))
+// describeGroup gives a single -m value, such as "triage", for the bar, cut
+// to 20 runes. A list of names gives "": the bar's count then says enough.
+func describeGroup(requested []string) string {
+	const maxLen = 20
+	if len(requested) != 1 {
+		return ""
+	}
+	typed := []rune(requested[0])
 	if len(typed) > maxLen {
 		typed = append(typed[:maxLen-1], '…')
 	}
-	return fmt.Sprintf("%d (%s)", len(planned), string(typed))
+	return string(typed)
 }
 
 // describeOutput names where the records go, for the header.
@@ -136,22 +143,4 @@ func describeOutput(opts Opts, w output.Writer) string {
 		out += ", then S3 upload"
 	}
 	return out
-}
-
-// describeDebugLog says where the debug log is, for the summary.
-func describeDebugLog(opts Opts) string {
-	switch {
-	case opts.TCPAddr != "":
-		return "kangal_debug records over TCP"
-	case opts.OutPath != "":
-		return "kangal_debug records in " + opts.OutPath
-	}
-	name := "collection_meta/kangal-debug.json.gz"
-	if opts.NoCompression {
-		name = "collection_meta/kangal-debug.json"
-	}
-	if opts.NoArchive {
-		return name + " in the output directory"
-	}
-	return name + " in the .tar"
 }

@@ -39,7 +39,7 @@ func init() {
 	flags.Bool("no-archive", false, "keep the output directory; do not make a .tar")
 	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G (binary units)")
 	flags.StringP("tcp", "t", "", "send records to this port on localhost; a receiver must listen")
-	flags.Bool("progress", false, "show the Kangal logo and live progress on stderr (terminal only)")
+	flags.BoolP("progress", "p", false, "show the Kangal logo and live progress on stderr (terminal only)")
 	flags.Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
 	flags.Bool("keep-local", false, "keep the local file after the upload")
 	setHelpGroup(collectCmd, "Collection", "modules", "concurrency", "collection-id")

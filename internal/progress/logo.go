@@ -20,8 +20,8 @@ import (
 var logoPNG []byte
 
 // logoRows is the logo height in terminal rows. It is a little taller than
-// the six header lines, so the logo anchors the header.
-const logoRows = 8
+// the five header lines, so the logo anchors the header.
+const logoRows = 7
 
 // Size of the embedded PNG in pixels.
 const (

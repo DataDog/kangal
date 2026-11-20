@@ -86,6 +86,21 @@ func (p *Plan) ModuleNames() []string {
 	return names
 }
 
+// SourceConsumers returns, for each shared source that the plan uses, the
+// modules that read it, in plan order.
+func (p *Plan) SourceConsumers() map[string][]string {
+	consumers := map[string][]string{}
+	for _, m := range p.modules {
+		if m.sources&sourceFilesystem != 0 {
+			consumers["filesystem"] = append(consumers["filesystem"], m.name)
+		}
+		if m.sources&sourceUnifiedLog != 0 {
+			consumers["unified_log"] = append(consumers["unified_log"], m.name)
+		}
+	}
+	return consumers
+}
+
 // SourceNames returns the shared sources that the plan uses: "filesystem",
 // "unified_log", or both.
 func (p *Plan) SourceNames() []string {

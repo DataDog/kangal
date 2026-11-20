@@ -1066,6 +1066,9 @@ func TestExecuteReportsEventsToObserver(t *testing.T) {
 	if got := plan.SourceNames(); !slices.Equal(got, []string{"filesystem"}) {
 		t.Errorf("SourceNames() = %v, want [filesystem]", got)
 	}
+	if got := plan.SourceConsumers()["filesystem"]; !slices.Equal(got, []string{"consumer"}) {
+		t.Errorf("SourceConsumers()[filesystem] = %v, want [consumer]", got)
+	}
 	observer := &recordingObserver{}
 	plan.SetObserver(observer)
 	_ = executePlan(t.Context(), plan)

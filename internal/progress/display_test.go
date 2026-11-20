@@ -26,7 +26,7 @@ func plainTerminal(width, height int) Terminal {
 func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes.Buffer) {
 	t.Helper()
 	var out bytes.Buffer
-	d := New(&out, term, Header{Version: "abc123", Host: "host1", CollectionID: "run-1", Modules: "3 (test)", Output: "x.tar"},
+	d := New(&out, term, Header{Version: "abc123", Host: "host1", CollectionID: "run-1", Group: "test", Output: "x.tar"},
 		[]string{"filesystem"}, []string{"cron_jobs", "launch_items", "tcc_sudo"}, verbose)
 	clock := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	d.now = func() time.Time { return clock }
@@ -58,7 +58,7 @@ func TestHalfBlockLogoSize(t *testing.T) {
 
 func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 	seq := kittyLogo()
-	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,r=8,C=1,q=2,m=1;") {
+	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,r=7,C=1,q=2,m=1;") {
 		t.Fatalf("kitty logo starts with %q", seq[:40])
 	}
 	chunks := regexp.MustCompile(`\x1b_G(?:[^;]*);([A-Za-z0-9+/=]*)\x1b\\`).FindAllStringSubmatch(seq, -1)
@@ -77,7 +77,7 @@ func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 
 func TestITerm2LogoHasTheImageSize(t *testing.T) {
 	seq := iterm2Logo(logoCols(0))
-	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=14;height=8;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
+	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=12;height=7;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
 		t.Fatalf("iterm2 logo framing = %q…", seq[:60])
 	}
 }
@@ -94,13 +94,14 @@ func TestFrameShowsRowsAndBar(t *testing.T) {
 
 	frame := visible(strings.Join(d.frameLines(), "\n"))
 	for _, want := range []string{
-		"◐ filesystem walk  41,230 entries",
+		"41,230 entries",
+		"◐ filesystem walk",
 		"✓ cron_jobs",
 		"! launch_items",
 		"partial",
 		"✗ tcc_sudo",
 		"failed",
-		"3/3  100%  00:00  1 records",
+		"test  3/3  100%  00:00  1 records",
 	} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame has no %q:\n%s", want, frame)
@@ -167,7 +168,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 	d.ModuleDone("cron_jobs")
 	d.ModulePartial("launch_items")
 	d.ModuleFailed("tcc_sudo")
-	d.Finish(Summary{Results: []string{"output: x.tar"}, DebugLog: "collection_meta/kangal-debug.json.gz in the .tar"})
+	d.Finish(Summary{Results: []string{"uploaded: x.tar (sha1 abc, verified; local file deleted)"}})
 	d.Finish(Summary{Results: []string{"second"}})
 
 	text := visible(out.String())
@@ -176,8 +177,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 		"✓ 1 done   ! 1 partial   ✗ 1 failed",
 		"launch_items: partial (see its collection_status record)",
 		"tcc_sudo: failed (see the final manifest)",
-		"output: x.tar",
-		"debug log: collection_meta/kangal-debug.json.gz in the .tar",
+		"uploaded: x.tar (sha1 abc, verified; local file deleted)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("output has no %q:\n%s", want, text)
@@ -414,14 +414,53 @@ func TestLogoColsKeepThePNGShape(t *testing.T) {
 	}
 }
 
-// The six header lines sit in the middle of the taller logo.
+// The five header lines sit in the middle of the taller logo, and the
+// header has no modules line: the bar and the list give the modules.
 func TestHeaderCentresTextNextToLogo(t *testing.T) {
 	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true}, false)
 	lines := strings.Split(visible(d.renderHeader()), "\n")
-	if !strings.Contains(lines[1], "Kangal abc123") || !strings.Contains(lines[2], "macOS Forensics") || !strings.Contains(lines[6], "output") {
+	if !strings.Contains(lines[1], "Kangal abc123") || !strings.Contains(lines[2], "macOS Forensics") || !strings.Contains(lines[5], "output") {
 		t.Errorf("header lines = %q", lines[:logoRows])
 	}
-	if strings.Contains(lines[0], "Kangal") || strings.Contains(lines[7], "output") {
+	if strings.Contains(lines[0], "Kangal") || strings.Contains(lines[6], "output") || strings.Contains(strings.Join(lines, "\n"), "modules") {
 		t.Errorf("text is not centred: %q", lines[:logoRows])
+	}
+}
+
+// Each shared source lists the modules that read it as a tree; the other
+// modules follow.
+func TestListShowsSourceConsumersAsTree(t *testing.T) {
+	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, []string{"filesystem"}, []string{"git_hooks", "at_jobs", "npm_packages"}, false)
+	d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"git_hooks", "npm_packages"}})
+	lines := d.fullListLines()
+	got := visible(strings.Join(lines, "\n"))
+	for _, want := range []string{"○ filesystem walk", "    ├ ○ git_hooks", "    └ ○ npm_packages", "  ○ at_jobs"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("list has no %q:\n%s", want, got)
+		}
+	}
+	if strings.Index(got, "npm_packages") > strings.Index(got, "at_jobs") {
+		t.Errorf("standalone module before a tree child:\n%s", got)
+	}
+}
+
+// A long list of standalone modules uses two columns in a wide terminal,
+// and one column in a narrow one.
+func TestStandaloneModulesUseTwoColumns(t *testing.T) {
+	modules := make([]string, 12)
+	for i := range modules {
+		modules[i] = "module_" + string(rune('a'+i))
+	}
+	wide := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, nil, modules, false)
+	if got := len(wide.fullListLines()); got != 6 {
+		t.Errorf("wide terminal: %d lines for 12 modules, want 6", got)
+	}
+	first := visible(wide.fullListLines()[0])
+	if !strings.Contains(first, "module_a") || !strings.Contains(first, "module_g") {
+		t.Errorf("first line = %q, want module_a and module_g (filled top to bottom)", first)
+	}
+	narrow := New(&bytes.Buffer{}, plainTerminal(30, 40), Header{}, nil, modules, false)
+	if got := len(narrow.fullListLines()); got != 12 {
+		t.Errorf("narrow terminal: %d lines for 12 modules, want 12", got)
 	}
 }

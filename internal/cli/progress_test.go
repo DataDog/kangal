@@ -99,32 +99,34 @@ func TestProgressMarksPartialModule(t *testing.T) {
 	}
 }
 
-func TestDescribeOutputAndDebugLog(t *testing.T) {
+func TestDescribeOutput(t *testing.T) {
 	tests := []struct {
-		opts       Opts
-		wantOutput string
-		wantDebug  string
+		opts Opts
+		want string
 	}{
-		{opts: Opts{TCPAddr: "127.0.0.1:9000"}, wantOutput: "TCP 127.0.0.1:9000", wantDebug: "kangal_debug records over TCP"},
-		{opts: Opts{OutPath: "r.json.gz", S3Upload: true}, wantOutput: "r.json.gz, then S3 upload", wantDebug: "kangal_debug records in r.json.gz"},
-		{opts: Opts{}, wantOutput: "timestamped directory.tar", wantDebug: "collection_meta/kangal-debug.json.gz in the .tar"},
-		{opts: Opts{NoArchive: true, NoCompression: true}, wantOutput: "timestamped directory", wantDebug: "collection_meta/kangal-debug.json in the output directory"},
+		{opts: Opts{TCPAddr: "127.0.0.1:9000"}, want: "TCP 127.0.0.1:9000"},
+		{opts: Opts{OutPath: "r.json.gz", S3Upload: true}, want: "r.json.gz, then S3 upload"},
+		{opts: Opts{}, want: "timestamped directory.tar"},
+		{opts: Opts{NoArchive: true}, want: "timestamped directory"},
 	}
 	for _, test := range tests {
-		if got := describeOutput(test.opts, nil); got != test.wantOutput {
-			t.Errorf("describeOutput(%+v) = %q, want %q", test.opts, got, test.wantOutput)
-		}
-		if got := describeDebugLog(test.opts); got != test.wantDebug {
-			t.Errorf("describeDebugLog(%+v) = %q, want %q", test.opts, got, test.wantDebug)
+		if got := describeOutput(test.opts, nil); got != test.want {
+			t.Errorf("describeOutput(%+v) = %q, want %q", test.opts, got, test.want)
 		}
 	}
 }
 
-func TestDescribeModulesCutsLongNames(t *testing.T) {
-	got := describeModules(make([]string, 90), []string{strings.Repeat("é", 60)})
-	want := "90 (" + strings.Repeat("é", 39) + "…)"
+func TestDescribeGroupCutsLongNames(t *testing.T) {
+	got := describeGroup([]string{strings.Repeat("é", 40)})
+	want := strings.Repeat("é", 19) + "…"
 	if got != want || !utf8.ValidString(got) {
-		t.Errorf("describeModules(90 modules, 60 é) = %q, want %q", got, want)
+		t.Errorf("describeGroup(40 é) = %q, want %q", got, want)
+	}
+	if got := describeGroup([]string{"triage"}); got != "triage" {
+		t.Errorf("describeGroup(triage) = %q", got)
+	}
+	if got := describeGroup([]string{"triage", "cron_jobs"}); got != "" {
+		t.Errorf("describeGroup(two names) = %q, want empty", got)
 	}
 }
 

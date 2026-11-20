@@ -59,14 +59,13 @@ type Header struct {
 	Version      string
 	Host         string
 	CollectionID string
-	Modules      string // for example "12 (triage)"
+	Group        string // the -m value as typed, for example "triage"; the bar shows it
 	Output       string // for example "20261120-…-kangal.tar"
 }
 
 // Summary gives the end-of-run lines below the final list.
 type Summary struct {
-	Results  []string // output and upload result lines
-	DebugLog string   // where the debug log is
+	Results []string // upload result lines; the header already gives the output path
 }
 
 type row struct {
@@ -96,9 +95,13 @@ type Display struct {
 	frame   int
 	drawn   int               // lines of the last frame, to move the cursor back up
 	size    func() (int, int) // when not nil, gives the terminal width and height on each redraw
-	stop    chan struct{}
-	stopped chan struct{}
-	running bool
+	// children holds, for each source row, the module rows that read the
+	// source, and standalone the module rows that read no shared source.
+	children   map[*row][]*row
+	standalone []*row
+	stop       chan struct{}
+	stopped    chan struct{}
+	running    bool
 }
 
 // New returns a display that writes to out. modules are the planned modules,
@@ -115,7 +118,33 @@ func New(out io.Writer, term Terminal, header Header, sources, modules []string,
 		d.modules = append(d.modules, r)
 		d.byName[name] = r
 	}
+	d.standalone = d.modules
 	return d
+}
+
+// SetConsumers gives, for each shared source, the modules that read it. The
+// list then shows them under their source as a tree. A module that reads
+// two sources shows under the first. Call it before Start.
+func (d *Display) SetConsumers(sources []string, consumers map[string][]string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.children = map[*row][]*row{}
+	placed := map[*row]bool{}
+	for _, name := range sources {
+		source := d.byName["source:"+name]
+		for _, module := range consumers[name] {
+			if r := d.byName[module]; source != nil && r != nil && !placed[r] {
+				d.children[source] = append(d.children[source], r)
+				placed[r] = true
+			}
+		}
+	}
+	d.standalone = nil
+	for _, r := range d.modules {
+		if !placed[r] {
+			d.standalone = append(d.standalone, r)
+		}
+	}
 }
 
 func sourceLabel(name string) string {
@@ -348,21 +377,99 @@ func (d *Display) frameLines() []string {
 	return append(lines, "", d.barLine())
 }
 
+// twoColumnMin is the number of standalone modules from which the list uses
+// two columns, when the terminal is wide enough.
+const twoColumnMin = 9
+
 // listLines returns the source and module rows. When they do not fit in
 // room lines, it keeps the running, partial and failed rows and counts the
 // others.
 func (d *Display) listLines(room int) []string {
+	if lines := d.fullListLines(); len(lines) <= room {
+		return lines
+	}
+	return d.collapsedLines(room)
+}
+
+// fullListLines returns every row: each shared source with the modules that
+// read it as a tree, then the other modules, in two columns for a long list.
+func (d *Display) fullListLines() []string {
+	nameW := 0
+	for _, r := range d.modules {
+		nameW = max(nameW, utf8.RuneCountInString(r.name))
+	}
+	for _, r := range d.sources {
+		nameW = max(nameW, utf8.RuneCountInString(r.name)-4)
+	}
+	var lines []string
+	for _, source := range d.sources {
+		lines = append(lines, d.rowLine(source, "  ", nameW+4))
+		kids := d.children[source]
+		for i, r := range kids {
+			branch := "├"
+			if i == len(kids)-1 {
+				branch = "└"
+			}
+			lines = append(lines, d.rowLine(r, "    "+d.paint(grey, branch)+" ", nameW))
+		}
+	}
+	if len(d.sources) > 0 && len(d.standalone) > 0 {
+		lines = append(lines, "")
+	}
+	if cols := d.twoColumns(); cols != nil {
+		return append(lines, cols...)
+	}
+	for _, r := range d.standalone {
+		lines = append(lines, d.rowLine(r, "  ", nameW+4))
+	}
+	return lines
+}
+
+// twoColumns returns the standalone modules in two columns, filled top to
+// bottom, or nil when the list is short or the terminal is too narrow.
+func (d *Display) twoColumns() []string {
+	rows := d.standalone
+	if len(rows) < twoColumnMin {
+		return nil
+	}
+	nameW := 0
+	for _, r := range rows {
+		nameW = max(nameW, utf8.RuneCountInString(r.name))
+	}
+	const countW, gap = 7, 3
+	cellW := 2 + nameW + 1 + countW
+	if d.term.Width > 0 && 2+2*cellW+gap > d.term.Width-1 {
+		return nil
+	}
+	half := (len(rows) + 1) / 2
+	lines := make([]string, 0, half)
+	for i := 0; i < half; i++ {
+		line := "  " + d.cell(rows[i], nameW, countW)
+		if j := i + half; j < len(rows) {
+			line += strings.Repeat(" ", gap) + d.cell(rows[j], nameW, countW)
+		}
+		lines = append(lines, strings.TrimRight(line, " "))
+	}
+	return lines
+}
+
+// cell is one module in the two-column list: its symbol, name and count.
+// The symbol alone shows partial and failed, to keep the columns narrow.
+func (d *Display) cell(r *row, nameW, countW int) string {
+	count := ""
+	if r.state != statePending {
+		count = formatCount(r.count)
+	}
+	return fmt.Sprintf("%s %-*s %*s", d.symbol(r.state), nameW, r.name, countW, count)
+}
+
+// collapsedLines counts the rows that do not fit: it keeps the running,
+// partial and failed rows that fit, and counts the done and pending ones.
+func (d *Display) collapsedLines(room int) []string {
 	rows := append(append([]*row(nil), d.sources...), d.modules...)
 	width := 0
 	for _, r := range rows {
 		width = max(width, utf8.RuneCountInString(r.name))
-	}
-	if len(rows) <= room {
-		lines := make([]string, 0, len(rows))
-		for _, r := range rows {
-			lines = append(lines, d.rowLine(r, width))
-		}
-		return lines
 	}
 	var lines []string
 	done, pending, more := 0, 0, 0
@@ -374,7 +481,7 @@ func (d *Display) listLines(room int) []string {
 			pending++
 		default:
 			if len(lines) < room-3 {
-				lines = append(lines, d.rowLine(r, width))
+				lines = append(lines, d.rowLine(r, "  ", width))
 			} else {
 				more++
 			}
@@ -395,7 +502,7 @@ func (d *Display) listLines(room int) []string {
 		fmt.Sprintf("  %s %d pending", d.paint(grey, "○"), pending))
 }
 
-func (d *Display) rowLine(r *row, width int) string {
+func (d *Display) rowLine(r *row, prefix string, width int) string {
 	symbol := d.symbol(r.state)
 	count := r.count
 	if r.counter != nil {
@@ -408,7 +515,7 @@ func (d *Display) rowLine(r *row, width int) string {
 	case r.unit == "" && r.state != statePending:
 		detail = formatCount(count)
 	}
-	line := fmt.Sprintf("  %s %-*s  %10s", symbol, width, r.name, detail)
+	line := fmt.Sprintf("%s%s %-*s  %10s", prefix, symbol, width, r.name, detail)
 	switch r.state {
 	case statePartial:
 		line += "  " + d.paint(yellow, "partial")
@@ -447,7 +554,11 @@ func (d *Display) barLine() string {
 		percent = finished * 100 / total
 	}
 	bar := d.paint(d.tan(), strings.Repeat("█", filled)) + d.paint(grey, strings.Repeat("░", barWidth-filled))
-	return fmt.Sprintf("  %s  %d/%d  %d%%  %s  %s records", bar, finished, total, percent,
+	group := ""
+	if d.header.Group != "" {
+		group = d.header.Group + "  "
+	}
+	return fmt.Sprintf("  %s  %s%d/%d  %d%%  %s  %s records", bar, group, finished, total, percent,
 		formatElapsed(d.now().Sub(d.start)), formatCount(d.records))
 }
 
@@ -473,16 +584,13 @@ func (d *Display) summaryLines(s Summary) []string {
 	for _, result := range s.Results {
 		lines = append(lines, "  "+result)
 	}
-	if s.DebugLog != "" {
-		lines = append(lines, "  debug log: "+s.DebugLog)
-	}
 	return lines
 }
 
 // subtitle is the second header line.
 const subtitle = "macOS Forensics"
 
-// renderHeader draws the logo with six lines next to it: the title with the
+// renderHeader draws the logo with five lines next to it: the title with the
 // version, the subtitle, and the run details. The logo is a little taller
 // than the text, and the text is centred next to it.
 func (d *Display) renderHeader() string {
@@ -491,7 +599,6 @@ func (d *Display) renderHeader() string {
 		d.paint(d.tan(), subtitle),
 		"host       " + d.header.Host,
 		"collection " + d.header.CollectionID,
-		"modules    " + d.header.Modules,
 		"output     " + d.header.Output,
 	}
 	// Centre the text next to the taller logo.

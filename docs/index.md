@@ -277,30 +277,34 @@ exits with status 1, and writes no output.
 
 ### Progress display
 
-`--progress` shows the Kangal logo and the live state of the run on stderr.
+`--progress` (`-p`) shows the Kangal logo and the live state of the run on
+stderr.
 It works only when stderr is a terminal; otherwise Kangal ignores it. The
 display does not change the records, stdout or the exit code.
 
+- The header gives the host, the collection ID and the output path.
 - Ghostty, kitty, WezTerm and iTerm2 show the logo image. Other terminals
   show it with coloured block characters. Kangal asks the terminal whether
   it can show images. `sudo` removes the variables that identify iTerm2, so
   keep only those: `sudo --preserve-env=TERM_PROGRAM,LC_TERMINAL,NO_COLOR`.
-- Each shared source has one line with its entry or line count. Each module
-  has one line with the number of records that Kangal wrote. `○` is pending, a
+- Each shared source has one line with its entry or line count. The modules
+  that read it show under it as a tree. Each module has one line with the
+  number of records that Kangal wrote. A long list of the other modules uses
+  two columns. `○` is pending, a
   turning circle is running, `✓` is done, `!` is partial and `✗` is failed.
   A module is partial when its `collection_status` record has
   `partial: true`.
 - In a short terminal, the display first removes the log lines. Then the
   list keeps the running, partial and failed lines that fit, and counts the
   others. In a very short terminal, only the bar shows.
-- The bar gives the finished modules, the elapsed time and the record count.
+- The bar gives the group, such as `triage`, the finished modules, the
+  elapsed time and the record count.
 - While the display runs, log lines do not print on stderr. The debug log
   keeps them. With `-v`, the last six log lines show in grey above the bar.
 - At the end, Kangal shows the full list and a summary. The summary gives
   the done, partial and failed counts and the number of modules that did
-  not finish. It also gives each partial or failed module, the output and
-  upload result lines, and the location of the debug log. A command error
-  prints below the summary.
+  not finish. It also gives each partial or failed module and the upload
+  result lines. A command error prints below the summary.
 - `NO_COLOR` turns colour off. The display then shows the run details
   without the logo.
 
