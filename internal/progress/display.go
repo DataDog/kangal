@@ -93,8 +93,13 @@ type Display struct {
 	start   time.Time
 	now     func() time.Time
 	frame   int
-	drawn   int               // lines of the last frame, to move the cursor back up
-	size    func() (int, int) // when not nil, gives the terminal width and height on each redraw
+	drawn   int // lines of the last frame, to move the cursor back up
+	// drawnWidths holds the cell width of each line of the last frame, and
+	// drawnCols the terminal width then: a narrower terminal wraps the lines
+	// into more rows.
+	drawnWidths []int
+	drawnCols   int
+	size        func() (int, int) // when not nil, gives the terminal width and height on each redraw
 	// children holds, for each source row, the module rows that read the
 	// source, and standalone the module rows that read no shared source.
 	children   map[*row][]*row
@@ -217,6 +222,9 @@ func (d *Display) Finish(summary Summary) {
 	<-d.stopped
 
 	d.mu.Lock()
+	if d.size != nil {
+		d.term.Width, d.term.Height = d.size()
+	}
 	var b strings.Builder
 	b.WriteString(d.clearLocked())
 	// The full list, not collapsed. The list lines fit the width; the
@@ -330,10 +338,14 @@ func (d *Display) renderFrameLocked() string {
 	var b strings.Builder
 	b.WriteString(d.clearLocked())
 	lines := d.frameLines()
+	d.drawnWidths = d.drawnWidths[:0]
 	for _, line := range lines {
-		b.WriteString(d.fit(line) + "\n")
+		line = d.fit(line)
+		b.WriteString(line + "\n")
+		d.drawnWidths = append(d.drawnWidths, lineWidth(line))
 	}
 	d.drawn = len(lines)
+	d.drawnCols = d.term.Width
 	return b.String()
 }
 
@@ -343,9 +355,37 @@ func (d *Display) clearLocked() string {
 	if d.drawn == 0 {
 		return ""
 	}
-	text := fmt.Sprintf("\x1b[%dA\r\x1b[J", d.drawn)
+	rows := d.drawn
+	if cols := d.term.Width; cols > 0 && cols < d.drawnCols && len(d.drawnWidths) == d.drawn {
+		// The terminal wrapped each line that is wider than it now is.
+		rows = 0
+		for _, w := range d.drawnWidths {
+			rows += max(1, (w+cols-1)/cols)
+		}
+	}
+	text := fmt.Sprintf("\x1b[%dA\r\x1b[J", rows)
 	d.drawn = 0
 	return text
+}
+
+// lineWidth returns the terminal cells of line, without its ANSI escape
+// sequences.
+func lineWidth(line string) int {
+	n := 0
+	for i := 0; i < len(line); {
+		if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
+			j := i + 2
+			for j < len(line) && (line[j] < 0x40 || line[j] > 0x7e) {
+				j++
+			}
+			i = j + 1
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		n += cellWidth(r)
+		i += size
+	}
+	return n
 }
 
 // frameLines returns the lines below the header. The frame must fit the
@@ -465,27 +505,35 @@ func (d *Display) blocks() [][]listCell {
 // so the columns have about the same height.
 func (d *Display) twoColumns() []string {
 	blocks := d.blocks()
-	total, labelW := 0, 0
+	const gap = 3
+	total, labelW, countW := 0, 0, 7
 	for _, block := range blocks {
 		total += len(block)
 		for _, c := range block {
 			labelW = max(labelW, utf8.RuneCountInString(c.indent)+utf8.RuneCountInString(c.r.name))
+			countW = max(countW, len(cellCount(c.r)))
 		}
 	}
 	if total < twoColumnMin {
 		return nil
 	}
-	const countW, gap = 7, 3
 	cellW := 2 + labelW + 1 + countW
 	if d.term.Width > 0 && 2+2*cellW+gap > d.term.Width-1 {
 		return nil
 	}
-	// Fill the left column to half of the lines, in order. The first block
-	// that does not fit starts the right column.
-	half := (total + 1) / 2
+	// Split at the block boundary that gives the lowest columns; on a tie,
+	// the left column is the taller one. The blocks keep their order: the
+	// left column, then the right.
+	split, best, rows := 1, total, 0
+	for i, block := range blocks[:len(blocks)-1] {
+		rows += len(block)
+		if height := max(rows, total-rows); height <= best {
+			split, best = i+1, height
+		}
+	}
 	var left, right []listCell
-	for _, block := range blocks {
-		if len(left) == 0 || len(right) == 0 && len(left)+len(block) <= half {
+	for i, block := range blocks {
+		if i < split {
 			left = append(left, block...)
 		} else {
 			right = append(right, block...)
@@ -513,19 +561,24 @@ func (d *Display) twoColumns() []string {
 // count is short, such as 12.9M.
 func (d *Display) cell(c listCell, labelW, countW int) string {
 	r := c.r
-	count := ""
-	switch {
-	case r.state == statePending:
-	case r.counter != nil:
-		count = formatShort(r.counter())
-	case r.unit != "":
-		count = formatShort(r.count)
-	default:
-		count = formatCount(r.count)
-	}
+	count := cellCount(r)
 	label := d.paint(grey, c.indent) + d.symbol(r.state) + " " + r.name
 	pad := labelW - utf8.RuneCountInString(c.indent) - utf8.RuneCountInString(r.name)
 	return label + strings.Repeat(" ", pad) + " " + fmt.Sprintf("%*s", countW, count)
+}
+
+// cellCount is the count in the two-column list: short for a source, whole
+// for a module, and none while the row is pending.
+func cellCount(r *row) string {
+	switch {
+	case r.state == statePending:
+		return ""
+	case r.counter != nil:
+		return formatShort(r.counter())
+	case r.unit != "":
+		return formatShort(r.count)
+	}
+	return formatCount(r.count)
 }
 
 // formatShort gives a count in at most 6 characters: 41,230 is "41.2k" and
@@ -698,7 +751,14 @@ func (d *Display) renderHeader() string {
 	var b strings.Builder
 	switch d.term.Image {
 	case ImageKitty:
-		b.WriteString(kittyLogo())
+		// The terminal keeps the shape of the image when it knows its cell
+		// size. Without the cell size, cols is a guess: give it as the
+		// width, so the image cannot overlap the text.
+		width := 0
+		if d.term.CellAspect <= 0 {
+			width = cols
+		}
+		b.WriteString(kittyLogo(width))
 		for i := 0; i < logoRows; i++ {
 			fmt.Fprintf(&b, "\x1b[%dC %s\n", cols+1, detail(i))
 		}

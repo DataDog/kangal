@@ -108,6 +108,7 @@ func TestDescribeOutput(t *testing.T) {
 		{opts: Opts{OutPath: "r.json.gz", S3Upload: true}, want: "r.json.gz, then S3 upload"},
 		{opts: Opts{}, want: "timestamped directory.tar"},
 		{opts: Opts{NoArchive: true}, want: "timestamped directory"},
+		{opts: Opts{SplitSize: 1 << 30}, want: "timestamped directory.tar.001, .002, …"},
 	}
 	for _, test := range tests {
 		if got := describeOutput(test.opts, nil); got != test.want {

@@ -37,9 +37,14 @@ func logoCols(aspect float64) int {
 }
 
 // kittyLogo draws the PNG with the Kitty graphics protocol in logoRows rows.
-// It gives no width, so the terminal keeps the shape of the image. C=1 keeps
-// the cursor where it was, so the caller can write the details next to it.
-func kittyLogo() string {
+// With cols 0 it gives no width, so the terminal keeps the shape of the
+// image; otherwise the image takes cols columns. C=1 keeps the cursor where
+// it was, so the caller can write the details next to it.
+func kittyLogo(cols int) string {
+	width := ""
+	if cols > 0 {
+		width = fmt.Sprintf("c=%d,", cols)
+	}
 	data := base64.StdEncoding.EncodeToString(logoPNG)
 	var b strings.Builder
 	const chunk = 4096
@@ -50,7 +55,7 @@ func kittyLogo() string {
 			more = 1
 		}
 		if i == 0 {
-			fmt.Fprintf(&b, "\x1b_Ga=T,f=100,r=%d,C=1,q=2,m=%d;%s\x1b\\", logoRows, more, data[i:end])
+			fmt.Fprintf(&b, "\x1b_Ga=T,f=100,%sr=%d,C=1,q=2,m=%d;%s\x1b\\", width, logoRows, more, data[i:end])
 		} else {
 			fmt.Fprintf(&b, "\x1b_Gm=%d;%s\x1b\\", more, data[i:end])
 		}

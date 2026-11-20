@@ -135,7 +135,11 @@ func describeOutput(opts Opts, w output.Writer) string {
 		if p, ok := w.(interface{ Path() string }); ok {
 			out = filepath.Base(p.Path())
 		}
-		if !opts.NoArchive {
+		switch {
+		case opts.NoArchive:
+		case opts.SplitSize > 0:
+			out += ".tar.001, .002, …" // the parts; their number is known only at the end
+		default:
 			out += ".tar"
 		}
 	}

@@ -35,7 +35,7 @@ func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes
 }
 
 func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
-	seq := kittyLogo()
+	seq := kittyLogo(0)
 	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,r=7,C=1,q=2,m=1;") {
 		t.Fatalf("kitty logo starts with %q", seq[:40])
 	}
@@ -518,4 +518,74 @@ func TestHeaderWithoutImageIsTextOnly(t *testing.T) {
 			t.Errorf("header has no %q:\n%s", want, got)
 		}
 	}
+}
+
+// When the terminal narrows, it wraps the lines of the last frame into more
+// rows. The next frame moves up over all of them.
+func TestClearCountsWrappedRowsAfterNarrowing(t *testing.T) {
+	modules := []string{"a_module_with_a_long_name_number_one", "a_module_with_a_long_name_number_two"}
+	d := New(&bytes.Buffer{}, plainTerminal(80, 40), Header{}, nil, modules, false)
+	width := 80
+	d.WatchSize(func() (int, int) { return width, 40 })
+	d.renderFrameLocked()
+	want := 0
+	for _, line := range d.frameLines() {
+		w := visibleWidth(d.fit(line))
+		want += max(1, (w+19)/20)
+	}
+	width = 20
+	second := d.renderFrameLocked()
+	if !strings.HasPrefix(second, fmt.Sprintf("\x1b[%dA", want)) {
+		t.Errorf("frame after narrowing starts %q, want a move up of %d rows", second[:8], want)
+	}
+}
+
+// Without the cell size, the Kitty image gets the width that the header
+// reserves, so the text cannot overlap it.
+func TestKittyLogoWidthWhenCellSizeUnknown(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, Image: ImageKitty}, false)
+	if want := fmt.Sprintf("c=%d,", logoCols(0)); !strings.Contains(d.renderHeader(), want) {
+		t.Errorf("Kitty header has no %q", want)
+	}
+	known, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, Image: ImageKitty, CellAspect: 2.2}, false)
+	if strings.Contains(known.renderHeader(), "c=") {
+		t.Error("Kitty header gives a width although the cell size is known")
+	}
+}
+
+// A long record count shows whole in the list at every width.
+func TestListShowsLongCountsWhole(t *testing.T) {
+	modules := make([]string, 12)
+	for i := range modules {
+		modules[i] = "module_" + string(rune('a'+i))
+	}
+	for width := 40; width <= 120; width++ {
+		d := New(&bytes.Buffer{}, plainTerminal(width, 40), Header{}, nil, modules, false)
+		d.ModuleStarted("module_l")
+		d.byName["module_l"].count = 12_345_678
+		for _, line := range d.fullListLines() {
+			if got := visible(d.fit(line)); strings.Contains(got, "module_l") && !strings.Contains(got, "12,345,678") {
+				t.Errorf("width %d: %q, want the count 12,345,678", width, got)
+			}
+		}
+	}
+}
+
+// The column split chooses the block boundary that gives the lowest
+// columns: blocks of 2, 4, 1, 1, 1 and 1 lines give 6 and 4 lines.
+func TestTwoColumnsBalanceBlocks(t *testing.T) {
+	d := New(&bytes.Buffer{}, plainTerminal(120, 40), Header{}, []string{"filesystem", "unified_log"},
+		[]string{"a", "b", "c", "d", "e", "f", "g", "h"}, false)
+	d.SetConsumers([]string{"filesystem", "unified_log"}, map[string][]string{"filesystem": {"a"}, "unified_log": {"b", "c", "d"}})
+	if got := len(d.fullListLines()); got != 6 {
+		t.Errorf("%d lines, want 6:\n%s", got, visible(strings.Join(d.fullListLines(), "\n")))
+	}
+}
+
+func visibleWidth(s string) int {
+	n := 0
+	for _, r := range visible(s) {
+		n += cellWidth(r)
+	}
+	return n
 }
