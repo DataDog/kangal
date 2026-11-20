@@ -25,7 +25,6 @@ import (
 const defaultModuleConcurrency = 8
 
 func init() {
-	rootCmd.AddCommand(collectCmd)
 	// Flags relevant only to 'collect'. Flags are listed in help in the
 	// order they are defined here, inside their help group.
 	flags := collectCmd.Flags()

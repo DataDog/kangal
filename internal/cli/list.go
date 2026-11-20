@@ -15,10 +15,6 @@ import (
 
 const listGroupLineWidth = 120
 
-func init() {
-	rootCmd.AddCommand(listCmd)
-}
-
 var listCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List the modules and groups",

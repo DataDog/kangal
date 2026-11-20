@@ -119,3 +119,16 @@ func TestHelpLinesFitEightyColumns(t *testing.T) {
 		})
 	}
 }
+
+// Root help lists the commands in order of use, with cobra's help last.
+func TestRootHelpListsCommandsInOrderOfUse(t *testing.T) {
+	text := helpText(t, "kangal")
+	pos := 0
+	for _, name := range []string{"collect", "show", "list", "version", "help"} {
+		i := strings.Index(text[pos:], "\n  "+name+" ")
+		if i < 0 {
+			t.Fatalf("root help has no %q after position %d:\n%s", name, pos, text)
+		}
+		pos += i + 1
+	}
+}

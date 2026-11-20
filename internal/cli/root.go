@@ -205,6 +205,10 @@ func newLogger(console io.Writer, verbose bool, sink io.Writer) zerolog.Logger {
 }
 
 func init() {
+	// Root help lists the commands in this order (order of use); cobra adds
+	// its help command last.
+	cobra.EnableCommandSorting = false
+	rootCmd.AddCommand(collectCmd, showCmd, listCmd, versionCmd)
 	// collect always writes debug logs to its output; -v also prints them.
 	rootCmd.PersistentFlags().BoolP("verbose", "v", false, "also print debug logs on stderr")
 	wrapUsageTemplate(rootCmd)

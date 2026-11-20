@@ -19,10 +19,6 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-func init() {
-	rootCmd.AddCommand(showCmd)
-}
-
 var showCmd = &cobra.Command{
 	Use:     "show <module> [flags]",
 	Short:   "Run one module and print its records in readable form",
