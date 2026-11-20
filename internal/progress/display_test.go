@@ -57,7 +57,7 @@ func TestHalfBlockLogoSize(t *testing.T) {
 
 func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 	seq := kittyLogo()
-	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,c=24,r=12,C=1,q=2,m=1;") {
+	if !strings.HasPrefix(seq, "\x1b_Ga=T,f=100,c=10,r=6,C=1,q=2,m=1;") {
 		t.Fatalf("kitty logo starts with %q", seq[:40])
 	}
 	chunks := regexp.MustCompile(`\x1b_G(?:[^;]*);([A-Za-z0-9+/=]*)\x1b\\`).FindAllStringSubmatch(seq, -1)
@@ -76,7 +76,7 @@ func TestKittyLogoEncodesThePNGInChunks(t *testing.T) {
 
 func TestITerm2LogoHasTheImageSize(t *testing.T) {
 	seq := iterm2Logo()
-	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=24;height=12;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
+	if !strings.HasPrefix(seq, "\x1b]1337;File=inline=1;width=10;height=6;preserveAspectRatio=1;") || !strings.HasSuffix(seq, "\a") {
 		t.Fatalf("iterm2 logo framing = %q…", seq[:60])
 	}
 }
@@ -171,7 +171,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 
 	text := visible(out.String())
 	for _, want := range []string{
-		"Kangal abc123", "host       host1", "collection run-1",
+		"Kangal abc123", "macOS Forensics", "host       host1", "collection run-1",
 		"✓ 1 done   ! 1 partial   ✗ 1 failed",
 		"launch_items: partial (see its collection_status record)",
 		"tcc_sudo: failed (see the final manifest)",

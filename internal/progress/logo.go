@@ -18,10 +18,12 @@ import (
 //go:embed logo.png
 var logoPNG []byte
 
-// Logo size in terminal cells.
+// Logo size in terminal cells: six rows, the height of the header text.
+// A cell is about twice as tall as wide, so 10 x 6 cells keep the shape of
+// the 160 x 184 pixel PNG.
 const (
-	logoCols = 24
-	logoRows = 12
+	logoCols = 10
+	logoRows = 6
 )
 
 // kittyLogo draws the PNG with the Kitty graphics protocol in logoCols x
