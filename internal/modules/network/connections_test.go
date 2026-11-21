@@ -361,7 +361,7 @@ func TestNetworkConnectionsProcessPathErrorIsSoft(t *testing.T) {
 	requireAbsent(t, socket.Data, "process_executable_path")
 	status := requireKindRecord(t, recs, "collection_status")
 	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[processPathSource] == "" {
+	if !ok || sourceErrors[lsofTool] == "" {
 		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
 	}
 }
@@ -384,7 +384,7 @@ func TestNetworkConnectionsProcessPathPartialErrorPreservesPaths(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[processPathSource] == "" {
+	if !ok || sourceErrors[lsofTool] == "" {
 		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
 	}
 	if status.Data["process_paths_cached_count"] != 1 {
@@ -409,16 +409,19 @@ func TestNetworkConnectionsProcessPathMalformedFragmentsAreSurfaced(t *testing.T
 		t.Fatalf("process_executable_path = %v, want /usr/local/bin/server", socket.Data["process_executable_path"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	issues := statusIssues(status, "process_path_parse")
-	if len(issues) != 4 {
-		t.Fatalf("process_path_parse issues = %#v, want four issues", status.Data["source_issues"])
+	// The records keep the raw fields, so no evidence is missing (R4).
+	if status.Data["partial"] != false {
+		t.Fatalf("partial = %v, want false: the raw fields are kept", status.Data["partial"])
 	}
-	if status.Data["partial"] != true {
-		t.Fatalf("partial = %v, want true", status.Data["partial"])
+	if status.Data["malformed_process_paths_emitted"] != 4 {
+		t.Fatalf("malformed_process_paths_emitted = %v, want 4", status.Data["malformed_process_paths_emitted"])
 	}
-	errRecs := recordsByKind(recs, "collection_error")
+	if len(recordsByKind(recs, "collection_error")) != 0 {
+		t.Fatal("a malformed fragment is not a failed source: want no collection_error")
+	}
+	errRecs := recordsByKind(recs, "malformed_process_path")
 	if len(errRecs) != 4 {
-		t.Fatalf("collection_error records = %d, want one per fragment", len(errRecs))
+		t.Fatalf("malformed_process_path records = %d, want one per fragment", len(errRecs))
 	}
 	want := []string{
 		"process_id_raw is not an integer",
@@ -427,11 +430,8 @@ func TestNetworkConnectionsProcessPathMalformedFragmentsAreSurfaced(t *testing.T
 		"path field for non-text file descriptor",
 	}
 	for i, reason := range want {
-		if issues[i]["error"] != reason || issues[i]["path"] != processPathSource {
-			t.Fatalf("issue %d = %#v, want %q", i, issues[i], reason)
-		}
-		if errRecs[i].Data["parse_error"] != reason || errRecs[i].Data["raw_fields"] == nil {
-			t.Fatalf("collection_error %d = %#v, want %q with raw_fields", i, errRecs[i].Data, reason)
+		if errRecs[i].Data["parse_error"] != reason || errRecs[i].Data["raw_fields"] == nil || errRecs[i].Data["source"] != processPathSource {
+			t.Fatalf("malformed_process_path %d = %#v, want %q with raw_fields", i, errRecs[i].Data, reason)
 		}
 	}
 }
@@ -477,7 +477,7 @@ func TestNetworkConnectionsPartialError(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[lsofConnectionsSource] == "" {
+	if !ok || sourceErrors[lsofTool] == "" {
 		t.Fatalf("source_errors = %#v, want lsof error", status.Data["source_errors"])
 	}
 }
@@ -519,7 +519,7 @@ func TestNetworkConnectionsSourceErrorCancellationPreservesSourceError(t *testin
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, lsofConnectionsSource, sourceErr.Error())
+	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
 func TestNetworkConnectionsSourceExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -548,7 +548,7 @@ func TestNetworkConnectionsSourceExecutionCancellationPreservesSourceError(t *te
 		t.Fatalf("records = %d, want only the status record after source execution cancellation", len(recs))
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, lsofConnectionsSource, sourceErr.Error())
+	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
 func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -578,7 +578,7 @@ func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(
 		t.Fatalf("records = %d, want only the status record after process path execution cancellation", len(recs))
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, processPathSource, sourceErr.Error())
+	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
 func TestNetworkConnectionsSourceError(t *testing.T) {

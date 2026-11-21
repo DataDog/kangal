@@ -79,11 +79,15 @@ var _ registry.Module = module{}
 // returns zero entries (for example, the log store was not accessible) is
 // still documented evidence.
 type streamStats struct {
-	linesRead         int
-	entries           int
-	parseErrors       int
-	timestampUnparsed int
-	trailers          int
+	linesRead int
+	entries   int
+	// malformed counts the malformed lines that the raw record keeps in
+	// full. malformedTruncated counts the malformed lines that the raw
+	// record keeps only as a prefix.
+	malformed          int
+	malformedTruncated int
+	timestampUnparsed  int
+	trailers           int
 }
 
 func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
@@ -100,10 +104,15 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 
 	handle, err := run.UnifiedLog(moduleName)
 	if err != nil {
-		st.SourceError("unified_log", "acquire: "+err.Error())
 		addStreamStats(st, stats)
 		st.Set("note", "No log entries were collected because the shared Unified Log stream was not available. source_errors gives the cause.")
-		if emitErr := emitAcquireError(st, collectedAt, err); emitErr != nil {
+		if ctx.Err() != nil {
+			// The writer rejects new records after ctx stopped the run. Then
+			// only source_errors keeps the failure.
+			st.SourceError("unified_log", "acquire: "+err.Error())
+			return st.Finish(ctx, err)
+		}
+		if emitErr := st.SourceFailure("unified_log", logStore, "acquire", err); emitErr != nil {
 			return st.Finish(ctx, emitErr)
 		}
 		return st.Finish(ctx, err)
@@ -123,7 +132,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 		st.Set("note", "No log entries were collected. The local log store may not be accessible. Run as root or give the binary Full Disk Access.")
 	}
 
-	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("parse_errors", stats.parseErrors).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
+	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("malformed", stats.malformed).Int("malformed_truncated", stats.malformedTruncated).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
 
 	var sourceErr *collection.UnifiedLogSourceError
 	var sinkErr *collection.SinkError
@@ -145,7 +154,8 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 func addStreamStats(st *collection.Status, stats *streamStats) {
 	st.Add("lines_read_count", stats.linesRead)
 	st.Add("entries_emitted", stats.entries)
-	st.Add("parse_errors", stats.parseErrors)
+	st.Add("malformed_emitted", stats.malformed)
+	st.Add("malformed_truncated_skipped", stats.malformedTruncated)
 	st.Add("timestamp_unparsed_count", stats.timestampUnparsed)
 	st.Add("trailers_emitted", stats.trailers)
 }
@@ -162,28 +172,6 @@ func addReportedCountCheck(st *collection.Status, summary collection.UnifiedLogS
 		Kind:  "count_mismatch",
 		Path:  logStore,
 		Error: fmt.Sprintf("parsed %d entries but log reported %d", stats.entries, summary.SourceReportedCount),
-	})
-}
-
-// emitAcquireError writes the collection_error record for a shared stream
-// that the module could not get (OUT-7).
-func emitAcquireError(st *collection.Status, collectedAt time.Time, err error) error {
-	return st.Emit(types.Record{
-		Module:        moduleName,
-		Category:      category,
-		Hostname:      cachedHostname(),
-		Collected:     collectedAt,
-		EventTime:     collectedAt,
-		EventTimeDesc: "collection_time (source error)",
-		SourcePath:    logStore,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      "unified_log",
-			"path":        logStore,
-			"error":       err.Error(),
-		},
 	})
 }
 
@@ -231,8 +219,12 @@ func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats
 	})
 }
 
+// emitRawLine writes one line that did not decode. When the record keeps
+// all the bytes of the line, the line counts in malformed_emitted and no
+// evidence is missing (R4). When the record keeps only a prefix, the line
+// counts in malformed_truncated_skipped, and the record has
+// evidence_partial true.
 func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *collection.Status, parseError string, rawInfo collection.UnifiedLogRawEvidence) error {
-	stats.parseErrors++
 	log.Debug().Int("bytes", len(line)).Msg("unifiedlogs: NDJSON line parse failed; emitting raw record")
 	// raw_line is best-effort printable text; raw_line_b64 is a lossless record
 	// of the retained bytes, since JSON serialization replaces any invalid UTF-8
@@ -249,8 +241,9 @@ func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *col
 		data["raw_line_cap"] = len(line)
 		data["raw_original_length"] = rawInfo.OriginalLength
 		data["raw_original_sha1"] = rawInfo.OriginalSHA1
+		data["evidence_partial"] = true
 	}
-	return st.Emit(types.Record{
+	err := st.Emit(types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -262,6 +255,15 @@ func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *col
 		ToolVersion:   types.Version,
 		Data:          data,
 	})
+	if err != nil {
+		return err
+	}
+	if rawInfo.Truncated {
+		stats.malformedTruncated++
+	} else {
+		stats.malformed++
+	}
+	return nil
 }
 
 // isStreamTrailer reports whether a decoded object is log's end-of-stream

@@ -8,7 +8,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -27,6 +26,8 @@ import (
 const connectionsModuleName = "network_connections"
 
 const (
+	// lsofTool is the source_errors key of both lsof commands.
+	lsofTool              = "lsof"
 	lsofConnectionsSource = "/usr/sbin/lsof -nP -w -iTCP -iUDP -F0pcLuftanPT -T fqs"
 	processPathSource     = "/usr/sbin/lsof -nP -w -a -p <pid-list> -d txt -F0pfn"
 	connectionsTimeout    = 20 * time.Second
@@ -95,6 +96,8 @@ type connectionsStats struct {
 	sockets      int
 	malformed    int
 	processPaths int
+	// malformedPaths counts the malformed_process_path records.
+	malformedPaths int
 }
 
 func (m connectionsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
@@ -106,6 +109,7 @@ func (m connectionsModule) Stream(ctx context.Context, _ *collection.Run, fn fun
 	finish := func(err error) error {
 		st.Add("sockets_emitted", stats.sockets)
 		st.Add("malformed_emitted", stats.malformed)
+		st.Add("malformed_process_paths_emitted", stats.malformedPaths)
 		st.Add("process_paths_cached_count", stats.processPaths)
 		return st.Finish(ctx, err)
 	}
@@ -118,16 +122,16 @@ func (m connectionsModule) Stream(ctx context.Context, _ *collection.Run, fn fun
 		return finish(err)
 	}
 	result, err := m.runLsof(ctx)
-	failed := recordCommand(ctx, st, lsofConnectionsSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, lsofTool, lsofConnectionsSource, result, err)
+	if emitErr != nil {
+		return finish(emitErr)
+	}
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 		return finish(err)
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", lsofConnectionsSource).Msg("network_connections: source collection failed")
-		if emitErr := st.Emit(collectionErrorRecord(connectionsModuleName, lsofConnectionsSource, collectedAt, hostname, err)); emitErr != nil {
-			return finish(emitErr)
-		}
-		return finish(checkInterrupted(ctx, connectionsModuleName))
+		return finish(nil)
 	}
 	if failed {
 		log.Debug().
@@ -158,13 +162,16 @@ func (m connectionsModule) collectProcessPaths(ctx context.Context, st *collecti
 		return nil, nil
 	}
 	result, err := m.runProcessPaths(ctx, pids)
-	failed := recordCommand(ctx, st, processPathSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, lsofTool, processPathSource, result, err)
+	if emitErr != nil {
+		return nil, emitErr
+	}
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 		return nil, err
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", processPathSource).Msg("network_connections: process path enrichment failed")
-		return nil, st.Emit(collectionErrorRecord(connectionsModuleName, processPathSource, at, hostname, err))
+		return nil, nil
 	}
 	if failed {
 		log.Debug().Err(err).Str("source", processPathSource).Msg("network_connections: process path enrichment errored but produced output; parsing anyway")
@@ -176,26 +183,34 @@ func (m connectionsModule) collectProcessPaths(ctx context.Context, st *collecti
 			Str("parse_error", issue.reason).
 			Any("raw_fields", issue.rawFields).
 			Msg("network_connections: malformed process path enrichment; preserved raw fields")
-		if err := emitProcessPathParseIssue(st, issue, at, hostname); err != nil {
+		if err := emitMalformedProcessPath(st, issue, at, hostname); err != nil {
 			return nil, err
 		}
+		stats.malformedPaths++
 	}
 	stats.processPaths = len(paths)
 	return paths, nil
 }
 
-// emitProcessPathParseIssue writes one process path fragment that did not
-// parse. A collection_error record keeps the raw lsof fields, and the status
-// record has an issue of kind process_path_parse.
-func emitProcessPathParseIssue(st *collection.Status, issue processPathParseIssue, at time.Time, hostname string) error {
-	rec := collectionErrorRecord(connectionsModuleName, processPathSource, at, hostname, errors.New(issue.reason))
-	rec.Data["parse_error"] = issue.reason
-	rec.Data["raw_fields"] = issue.rawFields
-	if err := st.Emit(rec); err != nil {
-		return err
-	}
-	st.Issue(collection.Issue{Kind: "process_path_parse", Path: processPathSource, Error: issue.reason})
-	return nil
+// emitMalformedProcessPath writes one process path fragment that did not
+// parse. The malformed_process_path record keeps the raw lsof fields, so no
+// evidence is missing and the fragment does not set partial (R4).
+func emitMalformedProcessPath(st *collection.Status, issue processPathParseIssue, at time.Time, hostname string) error {
+	return st.Emit(newRecord(recordSpec{
+		module:      connectionsModuleName,
+		tool:        "kangal",
+		collectedAt: at,
+		eventTime:   at,
+		eventDesc:   "collection_time (live system state)",
+		sourcePath:  processPathSource,
+		hostname:    hostname,
+		data: map[string]any{
+			"record_kind": "malformed_process_path",
+			"source":      processPathSource,
+			"parse_error": issue.reason,
+			"raw_fields":  issue.rawFields,
+		},
+	}))
 }
 
 func (m connectionsModule) emitLsof(ctx context.Context, sockets []lsofSocket, processPaths map[int]processPathInfo, at time.Time, hostname string, stats *connectionsStats, st *collection.Status) error {

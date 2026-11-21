@@ -226,8 +226,8 @@ func TestStreamHappyPath(t *testing.T) {
 	if got := status.Data["lines_read_count"]; got != 2 {
 		t.Errorf("status lines_read_count = %v, want 2", got)
 	}
-	if got := status.Data["parse_errors"]; got != 0 {
-		t.Errorf("status parse_errors = %v, want 0", got)
+	if got := status.Data["malformed_emitted"]; got != 0 {
+		t.Errorf("status malformed_emitted = %v, want 0", got)
 	}
 
 	// First entry: all fields preserved, event time parsed, big ints intact.
@@ -271,8 +271,15 @@ this is not json
 	if len(entries) != 3 {
 		t.Fatalf("expected 3 entry records (2 good + 1 raw), got %d", len(entries))
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	// The raw record keeps the full line, so no evidence is missing (R4).
+	if got := status.Data["malformed_emitted"]; got != 1 {
+		t.Errorf("status malformed_emitted = %v, want 1", got)
+	}
+	if got := status.Data["malformed_truncated_skipped"]; got != 0 {
+		t.Errorf("status malformed_truncated_skipped = %v, want 0", got)
+	}
+	if got := status.Data["partial"]; got != false {
+		t.Errorf("status partial = %v, want false: the raw line is kept", got)
 	}
 
 	var raw *types.Record
@@ -355,8 +362,21 @@ func TestStreamTruncatedMalformedLinePreservesBoundedEvidence(t *testing.T) {
 	if got := data["raw_original_sha1"]; got != originalSHA1 {
 		t.Errorf("raw_original_sha1 = %v, want %q", got, originalSHA1)
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	if got := data["evidence_partial"]; got != true {
+		t.Errorf("evidence_partial = %v, want true: only a prefix is kept", got)
+	}
+	// Only a prefix of the line is kept, so evidence is missing (R4).
+	if got := status.Data["malformed_truncated_skipped"]; got != 1 {
+		t.Errorf("status malformed_truncated_skipped = %v, want 1", got)
+	}
+	if got := status.Data["malformed_emitted"]; got != 0 {
+		t.Errorf("status malformed_emitted = %v, want 0", got)
+	}
+	if got := status.Data["evidence_partial_emitted"]; got != 1 {
+		t.Errorf("status evidence_partial_emitted = %v, want 1", got)
+	}
+	if got := status.Data["partial"]; got != true {
+		t.Errorf("status partial = %v, want true", got)
 	}
 }
 
@@ -375,8 +395,8 @@ func TestStreamRejectsPartialNDJSONLine(t *testing.T) {
 	if got := status.Data["entries_emitted"]; got != 0 {
 		t.Errorf("status entries_emitted = %v, want 0 parsed entries", got)
 	}
-	if got := status.Data["parse_errors"]; got != 2 {
-		t.Errorf("status parse_errors = %v, want 2", got)
+	if got := status.Data["malformed_emitted"]; got != 2 {
+		t.Errorf("status malformed_emitted = %v, want 2", got)
 	}
 	if len(entries) != 2 {
 		t.Fatalf("entry records = %d, want 2 raw parse-error records", len(entries))
@@ -411,8 +431,8 @@ func TestStreamRawFallbackPreservesWhitespace(t *testing.T) {
 	if got := status.Data["lines_read_count"]; got != 1 {
 		t.Errorf("status lines_read_count = %v, want 1", got)
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	if got := status.Data["malformed_emitted"]; got != 1 {
+		t.Errorf("status malformed_emitted = %v, want 1", got)
 	}
 	if len(entries) != 1 {
 		t.Fatalf("entry records = %d, want 1 raw parse-error record", len(entries))
@@ -620,7 +640,7 @@ this is not json
 		"query_end":                end.UTC().Format(time.RFC3339Nano),
 		"lines_read_count":         3,
 		"entries_emitted":          1,
-		"parse_errors":             1,
+		"malformed_emitted":        1,
 		"trailers_emitted":         1,
 		"source_lines_read":        4,
 		"source_entries":           1,
@@ -773,8 +793,14 @@ func TestStreamSharedHandleAccessErrorEmitsStatusAndReturnsError(t *testing.T) {
 	if got := entries[0].Data["record_kind"]; got != collection.ErrorRecordKind {
 		t.Errorf("record_kind = %v, want %q", got, collection.ErrorRecordKind)
 	}
-	if got := entries[0].Data["error"]; got != err.Error() {
-		t.Errorf("collection_error error = %v, want %q", got, err.Error())
+	if got := entries[0].Data["error"]; got != "acquire: "+err.Error() {
+		t.Errorf("collection_error error = %v, want %q", got, "acquire: "+err.Error())
+	}
+	if got := entries[0].Data["source"]; got != "unified_log" {
+		t.Errorf("collection_error source = %v, want unified_log", got)
+	}
+	if got := entries[0].Data["path"]; got != logStore {
+		t.Errorf("collection_error path = %v, want %s", got, logStore)
 	}
 	assertSourceError(t, status, "unified_log", "acquire: "+err.Error())
 	if status.Data["termination"] != collection.TerminationFailed {

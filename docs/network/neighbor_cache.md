@@ -44,7 +44,7 @@ One default-route result with raw output and parsed route fields, even when no p
 
 ### `collection_error`
 
-A primary or context source failed without usable stdout. The record gives the source and error.
+A primary or context command failed and printed no output. The record has `source` (the command name: `arp`, `ndp` or `route`), `path` (the command string) and `error`. When a command fails but prints output, Kangal parses the output and writes no `collection_error` record.
 
 ### `collection_status`
 
@@ -58,6 +58,7 @@ The last record of the run uses the standard fields of the [status record](../st
 - `context_enrichers_count`: reachability and route sources with usable context.
 - `unmatched_context_emitted`: unmatched reachability records written.
 - `default_routes_emitted`: default-route records written.
+- `default_route_unparsed_count`: route outputs without a gateway. The `default_route` record keeps the raw output and a `parse_error`, so this count does not set `partial`.
 - `hostname_enrichment_enabled`: always true.
 - `hostname_enrichment_candidates_count`: unique lookup targets.
 - `hostname_enrichment_attempted_count`: unique targets for which Kangal tried a lookup.
@@ -75,7 +76,7 @@ The last record of the run uses the standard fields of the [status record](../st
 - `hostname_enrichment_duration_ms`: elapsed lookup-pass time in milliseconds.
 - `hostname_enrichment_budget_exhausted`: true when the full-pass deadline stopped the work.
 
-When the run is cancelled, Kangal first writes the buffered primary and error records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command strings. Command stderr becomes a `source_issues` entry of kind `stderr`. Route output without a gateway becomes an entry of kind `missing_gateway`.
+When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`.
 
 ## Data formatting
 
@@ -636,13 +637,19 @@ Source route keys converted to lowercase with spaces and hyphens replaced by und
 
 **Source:** Command failure or unmatched context
 
-Source command on data and error records.
+Source command string on data records. The command name on error records.
 
 ### `data.error`
 
-**Source:** Command failure or unmatched context
+**Source:** Command failure
 
-Source failure on a `collection_error` record.
+The stage and the command error on a `collection_error` record, for example `run: arp: exit status 1`.
+
+### `data.path`
+
+**Source:** Command failure
+
+The command string on a `collection_error` record.
 
 ### `data.raw`
 

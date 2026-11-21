@@ -11,6 +11,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,11 +56,13 @@ import (
 const wirelessModuleName = "wireless_devices"
 
 const (
+	// systemProfilerTool is the source_errors key of system_profiler (R3).
+	systemProfilerTool    = "system_profiler"
 	bluetoothDataType     = "SPBluetoothDataType"
 	systemProfilerTimeout = 30 * time.Second
 	datadogLogSizeLimit   = 1_000_000
 	collectionIDSizeCheck = "00000000-0000-0000-0000-000000000000"
-	rawErrorChunkSize     = 512_000
+	rawChunkSize          = 512_000
 	ssidKeyPrefix         = "wifi.network.ssid."
 )
 
@@ -91,6 +94,10 @@ var bluetoothSystemProfilerRunner = func(ctx context.Context, dataType string, t
 	return out, nil
 }
 
+// errSystemProfilerNoOutput is the error for a system_profiler run that
+// exits with success but prints no output.
+var errSystemProfilerNoOutput = errors.New("system_profiler printed no output")
+
 type wirelessModule struct{}
 
 func (wirelessModule) Name() string     { return wirelessModuleName }
@@ -114,7 +121,7 @@ type wirelessStats struct {
 	btLiveDetails   int
 	btPaired        int
 	malformed       int
-	absent          int
+	unparsed        int
 }
 
 func (m wirelessModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
@@ -161,7 +168,8 @@ func (m wirelessModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 	st.Add("bt_live_details_emitted", stats.btLiveDetails)
 	st.Add("bt_paired_emitted", stats.btPaired)
 	st.Add("malformed_emitted", stats.malformed)
-	st.Add("artifacts_excluded", stats.absent)
+	st.Add("unparsed_sources_emitted", stats.unparsed)
+	st.Add("artifacts_excluded", 0) // Excluded adds each absent file.
 	return st.Finish(ctx, runErr)
 }
 
@@ -171,11 +179,11 @@ func (m wirelessModule) collectWiFi(ctx context.Context, collectedAt time.Time, 
 	log.Debug().Str("source", wifiKnownNetworksPath).Msg("wireless_devices: reading WiFi known networks")
 	out, err := os.ReadFile(wifiKnownNetworksPath)
 	if err != nil {
-		return m.sourceError(wifiKnownNetworksPath, err, collectedAt, stats, st)
+		return m.sourceFailure(wifiKnownNetworksPath, err, st)
 	}
 	var root map[string]any
 	if _, err := plist.Unmarshal(out, &root); err != nil {
-		return m.sourceErrorRaw(wifiKnownNetworksPath, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
+		return m.unparsedSource(wifiKnownNetworksPath, err, out, collectedAt, collectedAt, "collection_time (unparsed source)", stats, st)
 	}
 	log.Debug().
 		Str("source", wifiKnownNetworksPath).
@@ -318,12 +326,27 @@ func (m wirelessModule) collectBluetooth(ctx context.Context, collectedAt time.T
 	if err != nil && !commandFailed(ctx, err) {
 		return nil // ctx stopped the command; the status record has termination cancelled
 	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		// No usable output: the whole source failed (R2).
+		if err == nil {
+			err = errSystemProfilerNoOutput
+		}
+		log.Debug().Err(err).Str("source", src).Msg("wireless_devices: system_profiler gave no output")
+		if ctx.Err() != nil {
+			// The writer rejects new records after ctx stopped the run.
+			st.SourceError(systemProfilerTool, "run: "+err.Error())
+			return nil
+		}
+		return st.SourceFailure(systemProfilerTool, src, "run", err)
+	}
 	if err != nil {
-		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
+		// The command failed but printed output. Parse the output (R2).
+		log.Debug().Err(err).Str("source", src).Int("output_bytes", len(out)).Msg("wireless_devices: system_profiler failed but printed output; parsing anyway")
+		st.SourceError(systemProfilerTool, "run: "+err.Error())
 	}
 	var rootMap map[string]any
 	if err := json.Unmarshal(out, &rootMap); err != nil {
-		return m.sourceErrorRaw(src, err, out, collectedAt, collectedAt, "collection_error at collection time", stats, st)
+		return m.unparsedSource(src, err, out, collectedAt, collectedAt, "collection_time (unparsed source)", stats, st)
 	}
 	rawElements, present := rootMap[bluetoothDataType]
 	if !present {
@@ -456,15 +479,15 @@ func (m wirelessModule) collectAirportPrefs(ctx context.Context, collectedAt tim
 	fi, out, err := readArtifact(airportPrefsPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			stats.absent++ // absent on machines that never used the legacy store
-			return nil
+			// The file is absent by design on many hosts.
+			return st.Excluded("artifacts_excluded", airportPrefsPath, "file does not exist")
 		}
-		return m.sourceError(airportPrefsPath, err, collectedAt, stats, st)
+		return m.sourceFailure(airportPrefsPath, err, st)
 	}
 	eventTime := fi.ModTime().UTC()
 	var root map[string]any
 	if _, derr := plist.Unmarshal(out, &root); derr != nil {
-		return m.sourceErrorRaw(airportPrefsPath, derr, out, collectedAt, eventTime, "airport preferences plist mtime (decode failed)", stats, st)
+		return m.unparsedSource(airportPrefsPath, derr, out, collectedAt, eventTime, "airport preferences plist mtime (decode failed)", stats, st)
 	}
 	log.Debug().
 		Str("source", airportPrefsPath).
@@ -530,15 +553,15 @@ func (m wirelessModule) collectBluetoothHistory(ctx context.Context, collectedAt
 	fi, out, err := readArtifact(bluetoothPlistPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			stats.absent++
-			return nil
+			// The file is absent by design on many hosts.
+			return st.Excluded("artifacts_excluded", bluetoothPlistPath, "file does not exist")
 		}
-		return m.sourceError(bluetoothPlistPath, err, collectedAt, stats, st)
+		return m.sourceFailure(bluetoothPlistPath, err, st)
 	}
 	eventTime := fi.ModTime().UTC()
 	var root map[string]any
 	if _, derr := plist.Unmarshal(out, &root); derr != nil {
-		return m.sourceErrorRaw(bluetoothPlistPath, derr, out, collectedAt, eventTime, "bluetooth plist mtime (decode failed)", stats, st)
+		return m.unparsedSource(bluetoothPlistPath, derr, out, collectedAt, eventTime, "bluetooth plist mtime (decode failed)", stats, st)
 	}
 	log.Debug().
 		Str("source", bluetoothPlistPath).
@@ -643,51 +666,56 @@ func (wirelessModule) malformed(source, context string, raw any, collectedAt, ev
 	return nil
 }
 
-func (wirelessModule) sourceError(source string, cause error, at time.Time, stats *wirelessStats, st *collection.Status) error {
-	return wirelessModule{}.sourceErrorRaw(source, cause, nil, at, at, "collection_error at collection time", stats, st)
+// sourceFailure records a source file that Kangal could not read (R1).
+func (wirelessModule) sourceFailure(path string, cause error, st *collection.Status) error {
+	log.Debug().Err(cause).Str("source", path).Msg("wireless_devices: source collection failed")
+	return st.SourceFailure(path, path, "read", cause)
 }
 
-func (wirelessModule) sourceErrorRaw(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
-	st.SourceError(source, cause.Error())
-	log.Debug().Err(cause).Str("source", source).Msg("wireless_devices: source collection failed")
-
-	data := map[string]any{"record_kind": "collection_error", "source": source, "error": cause.Error()}
-	if raw == nil {
-		rec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
-		return emitRecordWithinDatadogLimit(source, rec, st)
-	}
+// unparsedSource writes the raw bytes of a source that Kangal read but could
+// not decode. The unparsed_source record keeps all the bytes. When the
+// record is too large, unparsed_source_chunk records keep the bytes. No
+// evidence is missing, so the source does not set partial (R4).
+func (wirelessModule) unparsedSource(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
+	log.Debug().Err(cause).Str("source", source).Int("bytes", len(raw)).Msg("wireless_devices: source did not decode; emitted raw bytes")
 
 	hash := rawSHA1(raw)
-	data["raw_length"] = len(raw)
-	data["raw_sha1"] = hash
-	data["raw_encoding"] = "base64"
-	data["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
+	data := map[string]any{
+		"record_kind":  "unparsed_source",
+		"source":       source,
+		"parse_error":  cause.Error(),
+		"raw_length":   len(raw),
+		"raw_sha1":     hash,
+		"raw_encoding": "base64",
+		"raw_b64":      base64.StdEncoding.EncodeToString(raw),
+	}
 	rec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
 	fits, err := recordFitsDatadogLimit(rec)
 	if err != nil {
 		return err
 	}
 	if fits {
-		return st.Emit(rec)
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		stats.unparsed++
+		return nil
 	}
 
 	delete(data, "raw_b64")
-	chunkCount := (len(raw) + rawErrorChunkSize - 1) / rawErrorChunkSize
+	chunkCount := (len(raw) + rawChunkSize - 1) / rawChunkSize
 	data["raw_chunk_count"] = chunkCount
 	parentRec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
 	if err := emitRecordWithinDatadogLimit(source, parentRec, st); err != nil {
 		return err
 	}
+	stats.unparsed++
 	for i := 0; i < chunkCount; i++ {
-		start := i * rawErrorChunkSize
-		end := start + rawErrorChunkSize
-		if end > len(raw) {
-			end = len(raw)
-		}
+		start := i * rawChunkSize
+		end := min(start+rawChunkSize, len(raw))
 		chunkData := map[string]any{
-			"record_kind":      "collection_error_raw_chunk",
+			"record_kind":      "unparsed_source_chunk",
 			"source":           source,
-			"error":            cause.Error(),
 			"raw_encoding":     "base64",
 			"raw_length":       len(raw),
 			"raw_sha1":         hash,
@@ -715,7 +743,7 @@ func emitRecordWithinDatadogLimit(source string, rec types.Record, st *collectio
 		return err
 	}
 	if !fits {
-		return fmt.Errorf("%s: collection error record for %s exceeds %d bytes", wirelessModuleName, source, datadogLogSizeLimit)
+		return fmt.Errorf("%s: unparsed source record for %s exceeds %d bytes", wirelessModuleName, source, datadogLogSizeLimit)
 	}
 	return st.Emit(rec)
 }

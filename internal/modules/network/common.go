@@ -107,36 +107,26 @@ func commandFailed(ctx context.Context, err error) bool {
 }
 
 // recordCommand writes the result of one command to the status. Command
-// stderr becomes an issue of kind stderr. A failure goes to
-// source_errors[source]. recordCommand reports whether the command failed.
-func recordCommand(ctx context.Context, st *collection.Status, source string, result commandResult, err error) bool {
+// stderr becomes an issue of kind stderr with the command line as its path.
+// tool is the source_errors key (the command name). A command that failed
+// and printed no output is a failed source: recordCommand writes
+// source_errors[tool] and a collection_error record. A command that failed
+// but printed output gets only source_errors[tool], and the caller parses the
+// output. failed tells if the command failed. err is the error of Emit.
+func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine string, result commandResult, cmdErr error) (failed bool, err error) {
 	if result.stderr != "" {
-		st.Issue(collection.Issue{Kind: "stderr", Path: source, Error: result.stderr})
+		st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: result.stderr})
 	}
-	if !commandFailed(ctx, err) {
-		return false
+	if !commandFailed(ctx, cmdErr) {
+		return false, nil
 	}
-	st.SourceError(source, err.Error())
-	return true
-}
-
-// collectionErrorRecord builds the collection_error record of one failed
-// source (OUT-7).
-func collectionErrorRecord(module, source string, at time.Time, hostname string, cause error) types.Record {
-	return newRecord(recordSpec{
-		module:      module,
-		tool:        "kangal",
-		collectedAt: at,
-		eventTime:   at,
-		eventDesc:   "collection_time (source error)",
-		sourcePath:  source,
-		hostname:    hostname,
-		data: map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      source,
-			"error":       cause.Error(),
-		},
-	})
+	// After ctx stopped the run, the writer rejects new records. Then only
+	// source_errors keeps the failure.
+	if len(bytes.TrimSpace(result.stdout)) == 0 && ctx.Err() == nil {
+		return true, st.SourceFailure(tool, commandLine, "run", cmdErr)
+	}
+	st.SourceError(tool, "run: "+cmdErr.Error())
+	return true, nil
 }
 
 type recordSpec struct {

@@ -33,9 +33,14 @@ const (
 	// resolver hang on addresses with no PTR (VPN/utun neighbours), and is the
 	// forensically-correct primary read. Hostnames are derived in a separate,
 	// bounded pass and never replace these raw addresses.
-	arpSource                 = "arp -a -n"
-	arpReachabilitySource     = "arp -a -n -l"
-	ndpSource                 = "ndp -a -n"
+	arpSource             = "arp -a -n"
+	arpReachabilitySource = "arp -a -n -l"
+	ndpSource             = "ndp -a -n"
+	// arpTool, ndpTool and routeTool are the source_errors keys of the
+	// commands (R3).
+	arpTool                   = "arp"
+	ndpTool                   = "ndp"
+	routeTool                 = "route"
 	ndpReachabilitySource     = "ndp -a -n -l"
 	defaultRouteSource        = "route -n get default"
 	neighborTimeout           = 15 * time.Second
@@ -233,7 +238,7 @@ type neighborStats struct {
 	unmatchedContext        int
 	defaultRoutes           int
 	unparsedContext         map[string][]string
-	failedSources           []neighborSourceFailure
+	defaultRouteUnparsed    int
 	hostnameCandidates      int
 	hostnameAttempted       int
 	hostnameCompleted       int
@@ -250,25 +255,16 @@ type neighborStats struct {
 	hostnameBudgetExhausted bool
 }
 
-// neighborSourceFailure is one context source that failed with no output.
-// Stream writes a collection_error record for it.
-type neighborSourceFailure struct {
-	source string
-	err    error
-}
-
 // neighborBuffers holds the records that Stream writes after the hostname
-// pass: the collection_error records of the context sources, then the ARP
-// records, then the NDP records. next holds the first record of each list
-// that is not written yet.
+// pass: the ARP records, then the NDP records. next holds the first record
+// of each list that is not written yet.
 type neighborBuffers struct {
-	lists [3][]types.Record
-	next  [3]int
+	lists [2][]types.Record
+	next  [2]int
 }
 
 const (
-	neighborErrorList = iota
-	neighborARPList
+	neighborARPList = iota
 	neighborNDPList
 )
 
@@ -347,9 +343,6 @@ func (m neighborCacheModule) Stream(ctx context.Context, _ *collection.Run, fn f
 		return finish(err)
 	}
 	enrichment, err := m.collectEnrichment(ctx, st, stats)
-	for _, failure := range stats.failedSources {
-		buffers.lists[neighborErrorList] = append(buffers.lists[neighborErrorList], collectionErrorRecord(neighborCacheName, failure.source, collectedAt, hostname, failure.err))
-	}
 	if err != nil {
 		return finish(err)
 	}
@@ -367,9 +360,6 @@ func (m neighborCacheModule) Stream(ctx context.Context, _ *collection.Run, fn f
 	}
 	m.enrichNeighborHostnames(ctx, stats, buffers.lists[neighborARPList], buffers.lists[neighborNDPList])
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
-		return finish(err)
-	}
-	if err := buffers.emit(neighborErrorList, st, stats); err != nil {
 		return finish(err)
 	}
 	if err := buffers.emit(neighborARPList, st, stats); err != nil {
@@ -427,19 +417,20 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, st *collecti
 	var arpReachability, ndpReachability map[neighborKey][]map[string]any
 	var defaultIPv4 defaultRouteInfo
 	var arpStats, ndpStats, routeStats neighborStats
+	var arpErr, ndpErr, routeErr error
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		arpReachability = m.collectARPReachability(ctx, st, &arpStats)
+		arpReachability, arpErr = m.collectARPReachability(ctx, st, &arpStats)
 	}()
 	go func() {
 		defer wg.Done()
-		ndpReachability = m.collectNDPReachability(ctx, st, &ndpStats)
+		ndpReachability, ndpErr = m.collectNDPReachability(ctx, st, &ndpStats)
 	}()
 	go func() {
 		defer wg.Done()
-		defaultIPv4 = m.collectDefaultRoute(ctx, st, &routeStats)
+		defaultIPv4, routeErr = m.collectDefaultRoute(ctx, st, &routeStats)
 	}()
 	wg.Wait()
 	out.arpReachability = arpReachability
@@ -448,6 +439,9 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, st *collecti
 	mergeNeighborStats(stats, &arpStats)
 	mergeNeighborStats(stats, &ndpStats)
 	mergeNeighborStats(stats, &routeStats)
+	if err := errors.Join(arpErr, ndpErr, routeErr); err != nil {
+		return out, err
+	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return out, err
 	}
@@ -458,13 +452,16 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, st *collecti
 
 func (m neighborCacheModule) collectARP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runARP(ctx)
-	failed := recordCommand(ctx, st, arpSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpSource, result, err)
+	if emitErr != nil {
+		return emitErr
+	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return err
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", arpSource).Msg("neighbor_cache: source collection failed")
-		return fn(collectionErrorRecord(neighborCacheName, arpSource, at, hostname, err))
+		return nil
 	}
 	if failed {
 		// Some BSD neighbor tools print a usable table to stdout while exiting
@@ -595,13 +592,16 @@ func bracketValue(s string) string {
 
 func (m neighborCacheModule) collectNDP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runNDP(ctx)
-	failed := recordCommand(ctx, st, ndpSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpSource, result, err)
+	if emitErr != nil {
+		return emitErr
+	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return err
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", ndpSource).Msg("neighbor_cache: source collection failed")
-		return fn(collectionErrorRecord(neighborCacheName, ndpSource, at, hostname, err))
+		return nil
 	}
 	if failed {
 		// `ndp -a` commonly prints its table to stdout while emitting a
@@ -937,16 +937,18 @@ func normalizeResolvedHostnames(names []string) []string {
 
 // --- passive context enrichment ---------------------------------------------
 
-func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) map[neighborKey][]map[string]any {
+func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runARPReachability(ctx)
-	failed := recordCommand(ctx, st, arpReachabilitySource, result, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpReachabilitySource, result, err)
+	if emitErr != nil {
+		return nil, emitErr
+	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
-		stats.failedSources = append(stats.failedSources, neighborSourceFailure{source: arpReachabilitySource, err: err})
 		log.Debug().Err(err).Str("source", arpReachabilitySource).Msg("neighbor_cache: arp reachability enrichment failed")
-		return nil
+		return nil, nil
 	}
 	if failed {
 		log.Debug().Err(err).Str("source", arpReachabilitySource).Msg("neighbor_cache: arp reachability errored but produced output; parsing anyway")
@@ -955,7 +957,7 @@ func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *col
 	entries := make(map[neighborKey][]map[string]any)
 	for rawBytes := range bytes.Lines(result.stdout) {
 		if ctx.Err() != nil {
-			return entries
+			return entries, nil
 		}
 		line := strings.TrimSpace(string(rawBytes))
 		if line == "" || isNeighborHeader(line) {
@@ -1019,19 +1021,21 @@ func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *col
 	if len(entries) > 0 {
 		stats.contextEnrichers++
 	}
-	return entries
+	return entries, nil
 }
 
-func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) map[neighborKey][]map[string]any {
+func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runNDPReachability(ctx)
-	failed := recordCommand(ctx, st, ndpReachabilitySource, result, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpReachabilitySource, result, err)
+	if emitErr != nil {
+		return nil, emitErr
+	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
-		stats.failedSources = append(stats.failedSources, neighborSourceFailure{source: ndpReachabilitySource, err: err})
 		log.Debug().Err(err).Str("source", ndpReachabilitySource).Msg("neighbor_cache: ndp reachability enrichment failed")
-		return nil
+		return nil, nil
 	}
 	if failed {
 		log.Debug().Err(err).Str("source", ndpReachabilitySource).Msg("neighbor_cache: ndp reachability errored but produced output; parsing anyway")
@@ -1040,7 +1044,7 @@ func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *col
 	entries := make(map[neighborKey][]map[string]any)
 	for rawBytes := range bytes.Lines(result.stdout) {
 		if ctx.Err() != nil {
-			return entries
+			return entries, nil
 		}
 		line := strings.TrimSpace(string(rawBytes))
 		if line == "" || isNeighborHeader(line) {
@@ -1095,19 +1099,21 @@ func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *col
 	if len(entries) > 0 {
 		stats.contextEnrichers++
 	}
-	return entries
+	return entries, nil
 }
 
-func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, st *collection.Status, stats *neighborStats) defaultRouteInfo {
+func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, st *collection.Status, stats *neighborStats) (defaultRouteInfo, error) {
 	result, err := m.runRoute(ctx)
-	failed := recordCommand(ctx, st, defaultRouteSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, routeTool, defaultRouteSource, result, err)
+	if emitErr != nil {
+		return defaultRouteInfo{}, emitErr
+	}
 	if ctx.Err() != nil {
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
 	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
-		stats.failedSources = append(stats.failedSources, neighborSourceFailure{source: defaultRouteSource, err: err})
 		log.Debug().Err(err).Str("source", defaultRouteSource).Msg("neighbor_cache: default route enrichment failed")
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
 	if failed {
 		log.Debug().Err(err).Str("source", defaultRouteSource).Msg("neighbor_cache: default route errored but produced output; parsing anyway")
@@ -1133,19 +1139,21 @@ func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, st *collec
 	}
 	if info.gateway == "" {
 		if !failed && routeRaw != "" {
-			st.Issue(collection.Issue{Kind: "missing_gateway", Path: defaultRouteSource, Error: "route output did not include a gateway"})
+			// The default_route record keeps the raw output, so no evidence
+			// is missing (R4).
+			stats.defaultRouteUnparsed++
 			log.Debug().Str("source", defaultRouteSource).Str("output", info.raw).Msg("neighbor_cache: route output missing gateway")
 		}
 		info.available = false
 		if len(info.fields) > 0 || info.raw != "" {
 			stats.contextEnrichers++
-			return info
+			return info, nil
 		}
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
 	info.available = true
 	stats.contextEnrichers++
-	return info
+	return info, nil
 }
 
 func normalizeRouteKey(key string) string {
@@ -1408,7 +1416,7 @@ func mergeNeighborStats(dst, src *neighborStats) {
 	for source, lines := range src.unparsedContext {
 		dst.unparsedContext[source] = append(dst.unparsedContext[source], lines...)
 	}
-	dst.failedSources = append(dst.failedSources, src.failedSources...)
+	dst.defaultRouteUnparsed += src.defaultRouteUnparsed
 }
 
 func annotateNeighbor(data map[string]any, protocol string, parsed net.IP, ip, iface string, enrichment *neighborEnrichment) {
@@ -1576,6 +1584,7 @@ func (neighborCacheModule) addStatus(st *collection.Status, stats *neighborStats
 		"context_enrichers_count":                       stats.contextEnrichers,
 		"unmatched_context_emitted":                     stats.unmatchedContext,
 		"default_routes_emitted":                        stats.defaultRoutes,
+		"default_route_unparsed_count":                  stats.defaultRouteUnparsed,
 		"hostname_enrichment_candidates_count":          stats.hostnameCandidates,
 		"hostname_enrichment_attempted_count":           stats.hostnameAttempted,
 		"hostname_enrichment_completed_count":           stats.hostnameCompleted,

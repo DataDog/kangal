@@ -35,7 +35,7 @@ The source end-of-stream summary from `log show`, with `finished` and `count`. U
 
 ### `collection_error`
 
-The module could not get the shared Unified Log stream. The record gives `source` (`unified_log`), `path`, and `error`.
+The module could not get the shared Unified Log stream. The record gives `source` (`unified_log`), `path` (`/var/db/diagnostics`), and `error` (`acquire: <error>`).
 
 ### `collection_status`
 
@@ -44,7 +44,8 @@ The last record of the run uses the standard fields of the [status record](../st
 - `log_store`: the on-disk unified-log location (`/var/db/diagnostics`).
 - `lines_read_count`: source items, including blank and malformed lines.
 - `entries_emitted`: `log_entry` records written for decoded entries. Malformed lines are not included, though their records also use `log_entry`.
-- `parse_errors`: malformed source items, including oversized lines. Each one has a `log_entry` record with bounded raw evidence. A value above zero sets `partial`.
+- `malformed_emitted`: malformed source lines that Kangal kept in full. Each one has a `log_entry` record with `raw_line`, `raw_line_b64` and `parse_error`. No evidence is missing, so this count does not set `partial`.
+- `malformed_truncated_skipped`: malformed source lines that are larger than the retention limit. Each one has a `log_entry` record that keeps only a prefix, with `raw_line_truncated: true` and `evidence_partial: true`. Evidence is missing, so a value above zero sets `partial`.
 - `timestamp_unparsed_count`: decoded entries without a usable timestamp. The original value stays in `data.timestamp`, so this count does not set `partial`.
 - `trailers_emitted`: `stream_trailer` records written.
 - `note`: a sentence that tells you what to do when the run collected zero entries because the stream or the log store was not available.
@@ -267,6 +268,12 @@ Full oversized source-line length in bytes, including the bytes not kept in the 
 
 SHA-1 of the full oversized source line, not only its captured prefix.
 
+### `data.evidence_partial`
+
+**Source:** Derived — bounded source line
+
+True when the record keeps only a prefix of the source line. Present only together with `raw_line_truncated`.
+
 ### `data.parse_error`
 
 **Source:** Derived
@@ -368,7 +375,8 @@ The matching `collection_status` record for the run:
     "log_store": "/var/db/diagnostics",
     "lines_read_count": 8621,
     "entries_emitted": 8620,
-    "parse_errors": 0,
+    "malformed_emitted": 0,
+    "malformed_truncated_skipped": 0,
     "timestamp_unparsed_count": 0,
     "trailers_emitted": 1,
     "invocation": "/usr/bin/log show --style ndjson --info --debug --end 2026-06-11 09:34:27+0000",

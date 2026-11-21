@@ -564,6 +564,7 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 		ndpOut        []byte
 		ndpErr        error
 		wantErrSource string
+		wantErrPath   string
 		wantOtherKind string
 		wantOther     int
 	}{
@@ -571,7 +572,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 			name:          "arp fails ndp succeeds",
 			arpErr:        errors.New("arp exploded"),
 			ndpOut:        []byte(ndpFixture),
-			wantErrSource: arpSource,
+			wantErrSource: arpTool,
+			wantErrPath:   arpSource,
 			wantOtherKind: "ndp_entry",
 			wantOther:     2,
 		},
@@ -579,7 +581,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 			name:          "ndp fails arp succeeds",
 			arpOut:        []byte(arpFixture),
 			ndpErr:        errors.New("ndp exploded"),
-			wantErrSource: ndpSource,
+			wantErrSource: ndpTool,
+			wantErrPath:   ndpSource,
 			wantOtherKind: "arp_entry",
 			wantOther:     4,
 		},
@@ -592,8 +595,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 				t.Fatalf("collect: %v", err)
 			}
 			errRec := requireKindRecord(t, recs, "collection_error")
-			if errRec.Data["source"] != tc.wantErrSource {
-				t.Fatalf("collection_error source = %v, want %s", errRec.Data["source"], tc.wantErrSource)
+			if errRec.Data["source"] != tc.wantErrSource || errRec.Data["path"] != tc.wantErrPath {
+				t.Fatalf("collection_error source, path = %v, %v; want %s, %s", errRec.Data["source"], errRec.Data["path"], tc.wantErrSource, tc.wantErrPath)
 			}
 			if errRec.Data["error"] == "" {
 				t.Fatal("collection_error error is empty")
@@ -625,14 +628,14 @@ func TestNeighborCachePartialError(t *testing.T) {
 		{
 			name:       "arp partial error",
 			arpErr:     errors.New("arp: partial ioctl failure"),
-			wantSource: arpSource,
+			wantSource: arpTool,
 			wantKind:   "arp_entry",
 			wantCount:  4,
 		},
 		{
 			name:       "ndp partial error",
 			ndpErr:     errors.New("ndp: ioctl(SIOCGNBRINFO_IN6): Invalid argument"),
-			wantSource: ndpSource,
+			wantSource: ndpTool,
 			wantKind:   "ndp_entry",
 			wantCount:  2,
 		},
@@ -694,7 +697,7 @@ func TestNeighborCacheSourceErrorCancellationPreservesSourceError(t *testing.T) 
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, arpSource, sourceErr.Error())
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNeighborCacheSourceExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -733,7 +736,7 @@ func TestNeighborCacheSourceExecutionCancellationPreservesSourceError(t *testing
 		t.Fatalf("records = %d, want only the status record after source execution cancellation", len(recs))
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, arpSource, sourceErr.Error())
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNeighborCacheEnrichmentExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -772,7 +775,7 @@ func TestNeighborCacheEnrichmentExecutionCancellationPreservesSourceError(t *tes
 		t.Fatalf("records = %d, want only the status record after enrichment execution cancellation", len(recs))
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, arpReachabilitySource, sourceErr.Error())
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNormalizeMAC(t *testing.T) {
@@ -1235,15 +1238,17 @@ func TestNeighborCacheContextErrorsAreSurfaced(t *testing.T) {
 	if !ok {
 		t.Fatalf("source_errors type = %T", status.Data["source_errors"])
 	}
-	if sourceErrors[arpReachabilitySource] == "" {
+	if sourceErrors[arpTool] != "run: arp reachability failed" {
 		t.Fatalf("missing arp reachability source error: %#v", sourceErrors)
 	}
 	errRec := requireKindRecord(t, recs, "collection_error")
-	if errRec.Data["source"] != arpReachabilitySource || errRec.Data["error"] != "arp reachability failed" {
+	if errRec.Data["source"] != arpTool || errRec.Data["path"] != arpReachabilitySource || errRec.Data["error"] != "run: arp reachability failed" {
 		t.Fatalf("collection_error = %#v, want the arp reachability failure", errRec.Data)
 	}
-	if issues := statusIssues(status, "missing_gateway"); len(issues) != 1 || issues[0]["path"] != defaultRouteSource {
-		t.Fatalf("missing_gateway issues = %#v, want one for %s", issues, defaultRouteSource)
+	// The default_route record keeps the raw output, so a missing gateway
+	// is a neutral count (R4).
+	if status.Data["default_route_unparsed_count"] != 1 {
+		t.Fatalf("default_route_unparsed_count = %v, want 1", status.Data["default_route_unparsed_count"])
 	}
 	route := requireKindRecord(t, recs, "default_route")
 	if route.SourcePath != defaultRouteSource {
