@@ -32,6 +32,7 @@ import (
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -193,8 +194,6 @@ func tccRecords(records []types.Record, kind string) []types.Record {
 	for _, rec := range records {
 		if k, _ := rec.Data["evidence_kind"].(string); k == kind {
 			out = append(out, rec)
-		} else if rt, _ := rec.Data["record_type"].(string); rt == "collection_status" && kind == "collection_status" {
-			out = append(out, rec)
 		} else if rk, _ := rec.Data["record_kind"].(string); rk == kind {
 			out = append(out, rec)
 		}
@@ -202,17 +201,13 @@ func tccRecords(records []types.Record, kind string) []types.Record {
 	return out
 }
 
-// tccKinds lists each record's kind: its evidence_kind or record_kind, and
-// collection_status for the status record's record_type.
+// tccKinds lists each record's kind: its evidence_kind or record_kind.
 func tccKinds(records []types.Record) []string {
 	kinds := make([]string, 0, len(records))
 	for _, rec := range records {
 		kind, _ := rec.Data["evidence_kind"].(string)
 		if kind == "" {
 			kind, _ = rec.Data["record_kind"].(string)
-		}
-		if kind == "" {
-			kind, _ = rec.Data["record_type"].(string)
 		}
 		kinds = append(kinds, kind)
 	}
@@ -1155,9 +1150,11 @@ func TestSudoReassembly(t *testing.T) {
 			sudoProcessItem(t, "alice : a password is required ; TTY=ttys001 ; PWD=/tmp ; USER=root ;", 62, start),
 		})
 		notices := tccRecords(records, "sudo_notice")
-		if len(notices) != 1 || notices[0].Data["evidence_partial"] != true || notices[0].Data["parse_error"] == nil ||
+		// The notice keeps its raw message, so the parse error alone does
+		// not make the evidence partial (R4).
+		if len(notices) != 1 || notices[0].Data["evidence_partial"] != nil || notices[0].Data["parse_error"] == nil ||
 			notices[0].Data["notice_reason"] != "a password is required" {
-			t.Fatalf("notices = %v, want one partial rejection notice", notices)
+			t.Fatalf("notices = %v, want one rejection notice with its parse error and no evidence_partial", notices)
 		}
 		if stats.sudoEmitted != 0 || stats.sudoUnparseable != 0 || stats.sudoNotices != 1 {
 			t.Errorf("emitted/unparseable/notices = %d/%d/%d, want 0/0/1", stats.sudoEmitted, stats.sudoUnparseable, stats.sudoNotices)
@@ -1562,9 +1559,10 @@ func TestTCCSudoStopsAfterCallbackRejection(t *testing.T) {
 				if calls != 1 || afterRejection != 0 || accepted != 0 {
 					t.Errorf("calls/after rejection/accepted = %d/%d/%d, want 1/0/0", calls, afterRejection, accepted)
 				}
-				// Live: the callback's own error, unwrapped. Cancelled: the cause.
-				if cause == nil && (streamErr != sinkErr || errors.As(streamErr, new(*sudoConsumeError))) {
-					t.Errorf("Stream error = %v, want callback error %v unwrapped", streamErr, sinkErr)
+				// Live: an error that wraps the callback error, with no
+				// internal wrapper. Cancelled: the cause.
+				if cause == nil && (!errors.Is(streamErr, sinkErr) || errors.As(streamErr, new(*sudoConsumeError))) {
+					t.Errorf("Stream error = %v, want callback error %v", streamErr, sinkErr)
 				}
 				if cause != nil && streamErr != cause {
 					t.Errorf("Stream error = %v, want exactly cancellation cause %v", streamErr, cause)
@@ -1714,8 +1712,8 @@ func TestSudoHeldNoticeSurvivesCancellation(t *testing.T) {
 		if _, ok := data["source_lines_read"]; ok {
 			t.Errorf("source_lines_read = %v, want no summary keys after a cancelled Consume", data["source_lines_read"])
 		}
-		if data["query_scope"] != "sudo_commands" || data["cancelled"] != true {
-			t.Errorf("query_scope/cancelled = %v/%v, want both kept", data["query_scope"], data["cancelled"])
+		if data["query_scope"] != "sudo_commands" {
+			t.Errorf("query_scope = %v, want it kept", data["query_scope"])
 		}
 		if data["termination"] != "cancelled" || data["partial"] != true || data["records_emitted"] != 1 {
 			t.Errorf("termination/partial/records_emitted = %v/%v/%v, want cancelled/true/1", data["termination"], data["partial"], data["records_emitted"])
@@ -1752,7 +1750,7 @@ func TestTCCSudoStreamFailsWithoutUnifiedLogHandle(t *testing.T) {
 			t.Errorf("Stream(no Unified Log handle) status %s = %v, want %v", key, got, want)
 		}
 	}
-	if sourceErrors, _ := data["source_errors"].(map[string]any); sourceErrors["unified_log"] == nil || sourceErrors["unified_log"] == "" {
+	if sourceErrors, _ := data["source_errors"].(map[string]string); !strings.HasPrefix(sourceErrors["unified_log"], "acquire: ") {
 		t.Errorf("Stream(no Unified Log handle) source_errors = %v, want the handle acquisition failure under unified_log", data["source_errors"])
 	}
 }
@@ -1777,11 +1775,11 @@ func TestTCCSudoStreamMissingArtifactsComplete(t *testing.T) {
 		}
 	}
 	for key, want := range map[string]any{
-		"termination":       "completed",
-		"partial":           false,
-		"artifacts_skipped": 2,
-		"scope_count":       2,
-		"records_emitted":   2,
+		"termination":        "completed",
+		"partial":            false,
+		"artifacts_excluded": 2,
+		"scope_count":        2,
+		"records_emitted":    2,
 	} {
 		if got := records[2].Data[key]; got != want {
 			t.Errorf("Stream(every database absent) status %s = %v, want %v", key, got, want)
@@ -1863,8 +1861,7 @@ func TestTCCPartialTableRead(t *testing.T) {
 				t.Errorf("read/partial counts = %d/%d, want 0/%d", stats.scopeStateCount(tccScopeRead), stats.scopeStateCount(tccScopePartial), tc.wantPartial)
 			}
 			// A run that completes with a failed scope is partial.
-			stats.termination = tccTerminationCompleted
-			if status := (tccSudoModule{}).statusRecord(time.Now(), collection.Snapshot{}, stats); status.Data["partial"] != true || status.Data["termination"] != "completed" {
+			if status := tccTestStatus(time.Now(), collection.Snapshot{}, stats); status.Data["partial"] != true || status.Data["termination"] != "completed" {
 				t.Errorf("status termination/partial = %v/%v, want completed/true", status.Data["termination"], status.Data["partial"])
 			}
 		})
@@ -2085,45 +2082,39 @@ func TestTCCDynamicColumns(t *testing.T) {
 // collectTCCScope runs collectScope over one user database path with a fresh
 // join index and returns the counters, the emitted records and the error.
 func collectTCCScope(ctx context.Context, path string) (*tccSudoStats, []types.Record, error) {
-	stats := &tccSudoStats{}
 	var records []types.Record
+	fn := func(rec types.Record) error {
+		records = append(records, rec)
+		return nil
+	}
+	stats := newTCCTestStats(fn)
 	err := tccSudoModule{}.collectScope(ctx, tccStartedAt, collection.NewSnapshot("test", tccStartedAt, "test-host"),
-		tccSudoScope{kind: "user", path: path, username: "fixture-user"}, newSudoIndex(), stats,
-		func(rec types.Record) error {
-			records = append(records, rec)
-			return nil
-		})
+		tccSudoScope{kind: "user", path: path, username: "fixture-user"}, newSudoIndex(), stats, fn)
 	return stats, records, err
 }
 
 // verifyTCCScopeEvidence checks the durable evidence of one collectScope run
 // (OUT-7): one scope outcome record and, for a failed source (wantFailed),
-// exactly one collection_error record with the database path and the error
-// text of the source_errors entry, which the status record lists too. A
-// database that is not a failed source has neither.
-func verifyTCCScopeEvidence(t *testing.T, path string, wantFailed bool, stats *tccSudoStats, records []types.Record) {
+// exactly one collection_error record with the database path as its source
+// and path, and an error text. st.SourceFailure writes the same text to
+// source_errors. A database that is not a failed source has neither.
+func verifyTCCScopeEvidence(t *testing.T, path string, wantFailed bool, _ *tccSudoStats, records []types.Record) {
 	t.Helper()
 	if outcomes := tccRecords(records, "tcc_scope_outcome"); len(outcomes) != 1 {
 		t.Fatalf("collectScope(%q) scope outcome records = %d, want 1", path, len(outcomes))
 	}
 	errRecords := tccRecords(records, "collection_error")
-	sourceErr, listed := stats.sourceErrors[path]
-	status := tccSudoModule{}.statusRecord(tccStartedAt, collection.NewSnapshot("test", tccStartedAt, "test-host"), stats)
-	statusErrs, _ := status.Data["source_errors"].(map[string]any)
 	if !wantFailed {
-		if len(errRecords) != 0 || listed || len(statusErrs) != 0 {
-			t.Errorf("collectScope(%q) collection_error records, source_errors = %d, %v, want none", path, len(errRecords), stats.sourceErrors)
+		if len(errRecords) != 0 {
+			t.Errorf("collectScope(%q) collection_error records = %d, want none", path, len(errRecords))
 		}
 		return
 	}
 	if len(errRecords) != 1 {
 		t.Fatalf("collectScope(%q) collection_error records = %d, want 1", path, len(errRecords))
 	}
-	if data := errRecords[0].Data; data["source"] != "tcc_database" || data["path"] != path || data["error"] != sourceErr || sourceErr == "" {
-		t.Errorf("collectScope(%q) collection_error = %v, want source tcc_database, path, and error %q", path, data, sourceErr)
-	}
-	if statusErrs[path] != sourceErr {
-		t.Errorf("collectScope(%q) status source_errors = %v, want %q for the path", path, statusErrs, sourceErr)
+	if data := errRecords[0].Data; data["source"] != path || data["path"] != path || data["error"] == "" || len(data) != 4 {
+		t.Errorf("collectScope(%q) collection_error = %v, want the path as source and path, and an error text", path, data)
 	}
 }
 
@@ -2426,7 +2417,7 @@ func TestTCCLifecycle(t *testing.T) {
 			{"tcc_grant", systemPath, "TCC access row last_modified (last row change, not grant creation)"},
 			{"tcc_table_row", systemPath, "TCC expired row last_modified (last row change, not grant creation)"},
 			{"tcc_scope_outcome", systemPath, "collection_time (scope outcome)"},
-			{"collection_error", userPath, "collection_time (collection error)"},
+			{"collection_error", userPath, collection.ErrorEventTimeDesc},
 			{"collection_status", systemTCCPath, "collection_time (status record)"},
 		} {
 			verifyTCCRecord(t, tc.kind, tccRecords(records, tc.kind)[0], tc.sourcePath, tc.eventTimeDesc)
@@ -2491,8 +2482,8 @@ func TestTCCLifecycle(t *testing.T) {
 				if tc.cancel {
 					want = stopErr
 				}
-				if streamErr != want {
-					t.Fatalf("Stream error = %v, want exactly %v", streamErr, want)
+				if !errors.Is(streamErr, want) || (tc.cancel && streamErr != want) {
+					t.Fatalf("Stream error = %v, want %v", streamErr, want)
 				}
 				if errors.As(streamErr, new(*sudoConsumeError)) {
 					t.Errorf("Stream error = %v, want no internal wrapper", streamErr)
@@ -2524,7 +2515,7 @@ func TestTCCLifecycle(t *testing.T) {
 		if len(statuses) != 1 {
 			t.Fatalf("best-effort status records = %d, want 1", len(statuses))
 		}
-		if errs, _ := statuses[0].Data["source_errors"].(map[string]any); errs != nil {
+		if errs, _ := statuses[0].Data["source_errors"].(map[string]string); errs != nil {
 			if _, recorded := errs["unified_log"]; recorded {
 				t.Error("cancellation must not be recorded as a unified_log source error")
 			}
@@ -2613,7 +2604,7 @@ func TestTCCLifecycle(t *testing.T) {
 				t.Cleanup(cancel)
 				records, _, streamErr := streamTCCSudo(t, ctx, newHandle(nil), func(rec types.Record) error {
 					finalScope := rec.Data["evidence_kind"] == "tcc_scope_outcome" && rec.Data["scope"] == "user"
-					terminalStatus := rec.Data["record_type"] == "collection_status"
+					terminalStatus := rec.Data["record_kind"] == "collection_status"
 					if (boundary == "final scope" && finalScope) || (boundary == "terminal status" && terminalStatus) {
 						cancel()
 					}
@@ -2658,8 +2649,8 @@ func TestTCCLifecycle(t *testing.T) {
 		if len(statuses) != 1 {
 			t.Fatalf("status records = %d, want 1", len(statuses))
 		}
-		if statuses[0].Data["scopes_interrupted_count"] != 1 {
-			t.Errorf("scopes_interrupted_count = %v, want 1 (the in-flight scope must be accounted)", statuses[0].Data["scopes_interrupted_count"])
+		if statuses[0].Data["scopes_interrupted_skipped"] != 1 {
+			t.Errorf("scopes_interrupted_skipped = %v, want 1 (the in-flight scope must be accounted)", statuses[0].Data["scopes_interrupted_skipped"])
 		}
 		if statuses[0].Data["grants_emitted"] != 1 {
 			t.Errorf("grants_emitted = %v, want 1 (the emitted row must survive in accounting)", statuses[0].Data["grants_emitted"])
@@ -2686,7 +2677,7 @@ func TestTCCLifecycle(t *testing.T) {
 		if slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, errTCCRowsInterrupted.Error()) }) {
 			t.Errorf("interrupted outcome errors = %v, want the stop signal kept out of the table errors", errs)
 		}
-		if statuses[0].Data["cancelled"] != true {
+		if statuses[0].Data["termination"] != "cancelled" {
 			t.Error("status must record the cancellation")
 		}
 	})
@@ -2711,7 +2702,7 @@ func TestTCCLifecycle(t *testing.T) {
 		if _, ok := statuses[0].Data["start_error"]; ok || statuses[0].Data["source_lines_read"] == nil {
 			t.Errorf("status = %v, want the summary keys without a phase key", statuses[0].Data)
 		}
-		sourceErrors, ok := statuses[0].Data["source_errors"].(map[string]any)
+		sourceErrors, ok := statuses[0].Data["source_errors"].(map[string]string)
 		if !ok || sourceErrors["unified_log"] != "start: "+sourceErr.Error() {
 			t.Errorf("status source errors = %v, want the unified_log terminal failure recorded", statuses[0].Data["source_errors"])
 		}
@@ -2750,8 +2741,14 @@ func TestTCCLifecycle(t *testing.T) {
 		if _, ok := partial[0].Data["raw_line_truncated"]; ok {
 			t.Error("partial record raw_line_truncated present for a complete line, want absent")
 		}
+		// The record keeps the complete raw line, so it is not partial
+		// evidence (R4).
+		if _, ok := partial[0].Data["evidence_partial"]; ok {
+			t.Error("malformed record with the complete raw line has evidence_partial, want absent")
+		}
 		statuses := tccRecords(records, "collection_status")
-		if len(statuses) != 1 || statuses[0].Data["sudo_line_errors"] != 1 {
+		if len(statuses) != 1 || statuses[0].Data["sudo_malformed_emitted"] != 1 ||
+			statuses[0].Data["sudo_malformed_truncated_skipped"] != 0 || statuses[0].Data["partial"] != false {
 			t.Errorf("status malformed counter = %v", statuses)
 		}
 	})
@@ -3017,8 +3014,9 @@ func TestTCCSourceCount(t *testing.T) {
 			summary.RoutedLines, summary.RoutedEntries, summary.RoutedMalformed, summary.RoutedTrailers = 21, 22, 23, 24
 			summary.UnroutableMalformed, summary.QueueCapacity, summary.BackpressureEvents = 31, 41, 51
 			summary.BackpressureDuration = 61 * time.Millisecond
-			stats := &tccSudoStats{logQuerySet: true, logSummarySet: true, logQuery: tc.query, logSummary: summary, termination: tccTerminationCompleted}
-			data := tccSudoModule{}.statusRecord(time.Now().UTC(), collection.Snapshot{}, stats).Data
+			stats := &tccSudoStats{logQuerySet: true, logSummarySet: true, logQuery: tc.query, logSummary: summary}
+			stats.logQuery.End = tccStartedAt
+			data := tccTestStatus(time.Now().UTC(), collection.Snapshot{}, stats).Data
 			for key, want := range map[string]any{
 				"source_lines_read": 11, "source_entries": 12, "source_malformed": 13, "source_trailers": 14,
 				"routed_lines": 21, "routed_entries": 22, "routed_malformed": 23, "routed_trailers": 24,
@@ -3069,13 +3067,13 @@ func TestSudoTrailerEmitsNoRecord(t *testing.T) {
 		t.Fatalf("Stream(trailer) record kinds = %v, want %v", got, want)
 	}
 	for key, want := range map[string]any{
-		"sudo_routed_count":     1,
-		"sudo_commands_emitted": 0,
-		"sudo_line_errors":      0,
-		"sudo_parse_errors":     0,
-		"sudo_gap_errors":       0,
-		"routed_trailers":       1,
-		"partial":               false,
+		"sudo_routed_count":      1,
+		"sudo_commands_emitted":  0,
+		"sudo_malformed_emitted": 0,
+		"sudo_unparsed_count":    0,
+		"sudo_gap_errors":        0,
+		"routed_trailers":        1,
+		"partial":                false,
 	} {
 		if got := records[1].Data[key]; got != want {
 			t.Errorf("Stream(trailer) status %s = %v, want %v", key, got, want)
@@ -3382,7 +3380,7 @@ func TestTCCStreamRecordsDiscoveryIssues(t *testing.T) {
 		{
 			name:         "unreadable users directory",
 			issues:       []dsclDiscoveryIssue{{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "open /Users: permission denied"}},
-			wantFailures: []map[string]any{{"record_kind": "collection_error", "source": "users_directory", "error": "open /Users: permission denied", "path": "/Users"}},
+			wantFailures: []map[string]any{{"record_kind": "collection_error", "source": "/Users", "error": "open /Users: permission denied", "path": "/Users"}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3395,6 +3393,9 @@ func TestTCCStreamRecordsDiscoveryIssues(t *testing.T) {
 			records, _, streamErr := streamTCCSudo(t, t.Context(), emptyTCCLogHandle(), func(types.Record) error { return nil })
 			if streamErr != nil {
 				t.Fatalf("Stream error = %v", streamErr)
+			}
+			if err := statustest.Validate(records); err != nil {
+				t.Errorf("Validate: %v", err)
 			}
 			statuses := tccRecords(records, "collection_status")
 			if len(statuses) != 1 {
@@ -3411,7 +3412,7 @@ func TestTCCStreamRecordsDiscoveryIssues(t *testing.T) {
 				}
 			}
 			failures := tccRecords(records, "collection_error")
-			sourceErrors, _ := status["source_errors"].(map[string]any)
+			sourceErrors, _ := status["source_errors"].(map[string]string)
 			if len(failures) != len(tc.wantFailures) || len(sourceErrors) != len(tc.wantFailures) {
 				t.Fatalf("collection_error records/source_errors = %v/%v, want %v", failures, sourceErrors, tc.wantFailures)
 			}
@@ -3421,8 +3422,8 @@ func TestTCCStreamRecordsDiscoveryIssues(t *testing.T) {
 				}
 			}
 			wantPartial := len(tc.wantFailures) > 0
-			if status["accounts_skipped"] != tc.wantSkipped || status["partial"] != wantPartial || status["termination"] != "completed" {
-				t.Errorf("accounts_skipped/partial/termination = %v/%v/%v, want %d/%v/completed", status["accounts_skipped"], status["partial"], status["termination"], tc.wantSkipped, wantPartial)
+			if status["accounts_excluded"] != tc.wantSkipped || status["partial"] != wantPartial || status["termination"] != "completed" {
+				t.Errorf("accounts_skipped/partial/termination = %v/%v/%v, want %d/%v/completed", status["accounts_excluded"], status["partial"], status["termination"], tc.wantSkipped, wantPartial)
 			}
 			// A relative home never becomes a scope.
 			for _, outcome := range tccRecords(records, "tcc_scope_outcome") {
@@ -3692,11 +3693,11 @@ func TestTCCHomeDiscovery(t *testing.T) {
 			if !slices.Equal(issues, wantIssues) {
 				t.Errorf("source_issues = %q, want %q", issues, wantIssues)
 			}
-			sourceErrors, _ := status["source_errors"].(map[string]any)
-			dsclErr, _ := sourceErrors["dscl"].(string)
-			if status["accounts_skipped"] != tc.wantAccounts || status["homes_skipped"] != tc.wantHomesSkipped || status["partial"] != tc.wantPartial || dsclErr != tc.wantDsclError {
+			sourceErrors, _ := status["source_errors"].(map[string]string)
+			dsclErr := sourceErrors["dscl"]
+			if status["accounts_excluded"] != tc.wantAccounts || status["homes_excluded"] != tc.wantHomesSkipped || status["partial"] != tc.wantPartial || dsclErr != tc.wantDsclError {
 				t.Errorf("accounts_skipped/homes_skipped/partial/source_errors[dscl] = %v/%v/%v/%q, want %d/%d/%v/%q",
-					status["accounts_skipped"], status["homes_skipped"], status["partial"], dsclErr, tc.wantAccounts, tc.wantHomesSkipped, tc.wantPartial, tc.wantDsclError)
+					status["accounts_excluded"], status["homes_excluded"], status["partial"], dsclErr, tc.wantAccounts, tc.wantHomesSkipped, tc.wantPartial, tc.wantDsclError)
 			}
 		})
 	}
@@ -3852,7 +3853,7 @@ func TestTCCFilesystemHomeOwnershipUnavailable(t *testing.T) {
 	// After the dscl failure the home is no issue (its Lstat cause stays on
 	// the scope); the directory service is the failed source.
 	discovery := classifyTCCDiscovery(scopes, issues)
-	if len(discovery.issues) != 0 || len(discovery.failures) != 1 || discovery.failures[0].source != "dscl" || discovery.failures[0].err != "exit status 1" {
+	if len(discovery.issues) != 0 || len(discovery.failures) != 1 || discovery.failures[0].key != "dscl" || discovery.failures[0].err != "exit status 1" {
 		t.Errorf("discovery = %+v, want no issue and one dscl failure", discovery)
 	}
 }
@@ -4051,8 +4052,12 @@ func TestTCCStatusDiscoveryIssuesBounded(t *testing.T) {
 		for i := range discovered {
 			discovered[i] = tccSourceIssue{kind: "home_without_account", path: fmt.Sprintf("/Users/u%d", i), err: "no directory-service account publishes this home"}
 		}
-		discovered[len(discovered)-1].partial = tc.lastLossy
-		status := (tccSudoModule{}).statusRecord(time.Now(), collection.Snapshot{}, &tccSudoStats{termination: tccTerminationCompleted, sourceIssues: discovered})
+		if tc.lastLossy {
+			// A symlinked home loses its database, so the issue sets partial.
+			discovered[len(discovered)-1].kind = "home_symlink"
+			discovered[len(discovered)-1].partial = true
+		}
+		status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: discovered})
 		listed, _ := status.Data["source_issues"].([]map[string]any)
 		flag, flagged := status.Data["source_issues_truncated"]
 		if len(listed) != tc.listed || flagged != tc.truncated || (flagged && flag != true) {
@@ -4129,7 +4134,7 @@ func consumeSudoGapItems(t *testing.T, query collection.UnifiedLogQuery, items [
 	if consumeErr != nil {
 		t.Fatalf("consumeSudoLog() error = %v", consumeErr)
 	}
-	run.status = (tccSudoModule{}).statusRecord(now, snapshot, run.stats).Data
+	run.status = tccTestStatus(now, snapshot, run.stats).Data
 	return run
 }
 
@@ -4238,8 +4243,8 @@ func TestSudoGapControlMarksHeldNotice(t *testing.T) {
 				if n := len(tccRecords(got.records, "sudo_log_line")); n != wantMalformed {
 					t.Errorf("sudo_log_line records = %d, want %d", n, wantMalformed)
 				}
-				if got.status["sudo_routed_count"] != wantRouted || got.status["sudo_line_errors"] != wantMalformed || got.status["sudo_gap_errors"] != 1-wantMalformed {
-					t.Errorf("sudo_routed_count/sudo_line_errors/sudo_gap_errors = %v/%v/%v, want %d/%d/%d", got.status["sudo_routed_count"], got.status["sudo_line_errors"], got.status["sudo_gap_errors"], wantRouted, wantMalformed, 1-wantMalformed)
+				if got.status["sudo_routed_count"] != wantRouted || got.status["sudo_malformed_emitted"] != wantMalformed || got.status["sudo_gap_errors"] != 1-wantMalformed {
+					t.Errorf("sudo_routed_count/sudo_malformed_emitted/sudo_gap_errors = %v/%v/%v, want %d/%d/%d", got.status["sudo_routed_count"], got.status["sudo_malformed_emitted"], got.status["sudo_gap_errors"], wantRouted, wantMalformed, 1-wantMalformed)
 				}
 				if nextNotice {
 					// The notice that followed the control is complete.
@@ -4302,8 +4307,8 @@ func TestSudoGapControlPendingState(t *testing.T) {
 		if len(got.records) != 0 {
 			t.Fatalf("records = %d, want none for a lone control", len(got.records))
 		}
-		if got.status["sudo_routed_count"] != 0 || got.status["sudo_line_errors"] != 0 || got.status["sudo_gap_errors"] != 1 {
-			t.Errorf("sudo_routed_count/sudo_line_errors/sudo_gap_errors = %v/%v/%v, want 0/0/1", got.status["sudo_routed_count"], got.status["sudo_line_errors"], got.status["sudo_gap_errors"])
+		if got.status["sudo_routed_count"] != 0 || got.status["sudo_malformed_emitted"] != 0 || got.status["sudo_gap_errors"] != 1 {
+			t.Errorf("sudo_routed_count/sudo_malformed_emitted/sudo_gap_errors = %v/%v/%v, want 0/0/1", got.status["sudo_routed_count"], got.status["sudo_malformed_emitted"], got.status["sudo_gap_errors"])
 		}
 		// Through Stream, the lone control still makes a completed run partial.
 		withTCCSeams(t, filepath.Join(tccTempDir(t), "TCC.db"), nil)
@@ -4528,8 +4533,8 @@ func TestSudoIncompleteCompletionNotJoinedByPath(t *testing.T) {
 		now := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
 		idx := newSudoIndex()
 		var records []types.Record
-		consumeErr := (tccSudoModule{}).consumeSudoLog(ctx, handle, now, collection.NewSnapshot("fixture", now, "fixture"), idx, &tccSudoStats{},
-			func(rec types.Record) error { records = append(records, rec); return nil })
+		consumeErr := (tccSudoModule{}).consumeSudoLog(ctx, handle, now, collection.NewSnapshot("fixture", now, "fixture"), idx, newTCCTestStats(tccAppendTo(&records)),
+			tccAppendTo(&records))
 		if consumeErr == nil || consumeErr.isCallback || consumeErr.err != context.Canceled {
 			t.Fatalf("consumeSudoLog() error = %v, want the non-callback cancellation cause", consumeErr)
 		}

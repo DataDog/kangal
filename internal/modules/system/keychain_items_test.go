@@ -20,6 +20,8 @@ import (
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -87,7 +89,7 @@ func TestKeychainItemsVerticalSliceAllModernClasses(t *testing.T) {
 	if got := status.Data["items_emitted"]; got != 5 {
 		t.Errorf("items_emitted = %#v, want 5", got)
 	}
-	if got := status.Data["class_queries_succeeded"]; got != 5 {
+	if got := status.Data["class_queries_succeeded_count"]; got != 5 {
 		t.Errorf("class_queries_succeeded = %#v, want 5", got)
 	}
 	for _, record := range itemRecords {
@@ -165,18 +167,30 @@ func TestKeychainItemsEmptyDeniedAndUnsupportedAreDurable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	if got := len(recordsOfKind(records, keychainRecordPartial)); got != 1 {
-		t.Errorf("partial records = %d, want 1", got)
+	if got := len(recordsOfKind(records, collection.ExcludedRecordKind)); got != 1 {
+		t.Errorf("excluded_entry records = %d, want 1", got)
 	}
-	if got := len(recordsOfKind(records, keychainRecordError)); got != 4 {
-		t.Errorf("error records = %d, want 4", got)
+	queryErrors := recordsOfKind(records, keychainRecordClassQuery)
+	if len(queryErrors) != 4 {
+		t.Errorf("class_query records = %d, want 4", len(queryErrors))
+	}
+	for _, record := range queryErrors {
+		if record.Data["evidence_partial"] != true || record.Data["query_error"] != "interaction not allowed" {
+			t.Errorf("class_query record = %#v, want evidence_partial and query_error", record.Data)
+		}
+	}
+	if got := len(recordsOfKind(records, collection.ErrorRecordKind)); got != 0 {
+		t.Errorf("collection_error records = %d, want 0: a class query is one item of the store", got)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["class_queries_empty"] != 1 || status.Data["class_queries_failed"] != 4 || status.Data["unsupported_stores"] != 1 {
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+	if status.Data["class_queries_empty_count"] != 1 || status.Data["class_query_errors"] != 4 || status.Data["unsupported_stores_excluded"] != 1 {
 		t.Errorf("status counters = %#v", status.Data)
 	}
-	if status.Data["api_visible_metadata_complete"] != false {
-		t.Errorf("completeness must be false when queries fail")
+	if status.Data["partial"] != true {
+		t.Errorf("partial must be true when queries fail")
 	}
 	if status.Data["acl_metadata_supported"] != false || !strings.Contains(status.Data["acl_metadata_reason"].(string), "interactive") {
 		t.Errorf("ACL limitation is not explicit: %#v", status.Data)
@@ -202,8 +216,8 @@ func TestKeychainItemsPreCancellationSkipsDiscoveryAndEmitsOnlyStatus(t *testing
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["api_visible_metadata_complete"] != false {
-		t.Fatalf("canceled status claimed completeness: %#v", status.Data)
+	if status.Data["partial"] != true {
+		t.Fatalf("canceled status is not partial: %#v", status.Data)
 	}
 }
 
@@ -231,7 +245,7 @@ func TestKeychainItemsCancellationDuringCleanupSuppressesStagedRecords(t *testin
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["items_emitted"] != 0 || status.Data["context_error"] != context.Canceled.Error() || status.Data["api_visible_metadata_complete"] != false {
+	if status.Data["items_emitted"] != 0 || status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -250,14 +264,14 @@ func TestKeychainItemsCancellationDuringPrepareSuppressesSourceError(t *testing.
 	}
 
 	records, err := streamKeychainRecords(ctx, module)
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, prepareErr) {
-		t.Fatalf("Stream error = %v, want context.Canceled and preparation error", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
 	}
 	if len(records) != 1 || records[0].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["error_records_emitted"] != 0 || status.Data["context_error"] != context.Canceled.Error() || status.Data["api_visible_metadata_complete"] != false {
+	if _, ok := status.Data["source_errors"]; ok || status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -289,7 +303,7 @@ func TestKeychainItemsCancellationDuringOutputStopsOrdinaryRecords(t *testing.T)
 	if len(records) != 2 || records[0].Data["record_kind"] != keychainRecordItem || records[1].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want one item followed by status", records)
 	}
-	if records[1].Data["items_emitted"] != 1 || records[1].Data["api_visible_metadata_complete"] != false {
+	if records[1].Data["items_emitted"] != 1 || records[1].Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", records[1].Data)
 	}
 }
@@ -316,7 +330,7 @@ func TestKeychainItemsCancellationAfterQuerySkipsConversion(t *testing.T) {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["conversion_issues"] != 0 || status.Data["items_emitted"] != 0 || status.Data["class_queries_attempted"] != 1 {
+	if status.Data["conversion_errors"] != 0 || status.Data["items_emitted"] != 0 || status.Data["class_queries_attempted_count"] != 1 {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -345,7 +359,7 @@ func TestKeychainItemsCancellationPreservesEarlierStoreFailure(t *testing.T) {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["stores_failed"] != 1 || status.Data["class_queries_failed"] != 1 || status.Data["error_records_emitted"] != 0 {
+	if status.Data["store_errors"] != 1 || status.Data["class_query_errors"] != 1 || status.Data["source_issue_count"] != 1 {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -444,8 +458,15 @@ func TestKeychainUnsupportedCFTypeMarkerEmitsPartial(t *testing.T) {
 	if got := len(recordsOfKind(records, keychainRecordPartial)); got != 1 {
 		t.Fatalf("partial records = %d, want 1", got)
 	}
+	items := recordsOfKind(records, keychainRecordItem)
+	if len(items) != 1 || items[0].Data["evidence_partial"] != true {
+		t.Fatalf("item records = %#v, want one item with evidence_partial true", items)
+	}
 	status := keychainStatus(t, records)
-	if status.Data["conversion_issues"] != 1 || status.Data["api_visible_metadata_complete"] != false {
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+	if status.Data["conversion_errors"] != 1 || status.Data["partial"] != true || status.Data["evidence_partial_emitted"] != 1 {
 		t.Fatalf("status did not preserve conversion incompleteness: %#v", status.Data)
 	}
 }
@@ -461,6 +482,12 @@ func TestKeychainItemsStatusIsFinalStreamedRecord(t *testing.T) {
 	}
 	if len(records) != 2 || records[1].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want discovery error followed by status", records)
+	}
+	if records[0].Data["record_kind"] != keychainRecordDiscovery || records[0].Data["evidence_partial"] != true {
+		t.Fatalf("discovery record = %#v, want a discovery_issue with evidence_partial true", records[0].Data)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 
@@ -544,12 +571,16 @@ func TestKeychainSourceFinalizeFailureIsDurableAndIncomplete(t *testing.T) {
 		t.Fatalf("Stream error = %v, want cleanup error", err)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["api_visible_metadata_complete"] != false || status.Data["stores_failed"] != 1 {
+	if status.Data["partial"] != true || status.Data["store_errors"] != 1 {
 		t.Fatalf("cleanup failure status = %#v", status.Data)
 	}
-	errorsFound := recordsOfKind(records, keychainRecordError)
-	if len(errorsFound) != 1 || errorsFound[0].Data["stage"] != "source_integrity_finalize" {
+	errorsFound := recordsOfKind(records, collection.ErrorRecordKind)
+	if len(errorsFound) != 1 || errorsFound[0].Data["source"] != store.Path ||
+		errorsFound[0].Data["error"] != "source_integrity_finalize: synthetic cleanup failure" {
 		t.Fatalf("cleanup error records = %#v", errorsFound)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 

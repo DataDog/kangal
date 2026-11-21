@@ -262,8 +262,8 @@ func TestTCCStagingFailureClassification(t *testing.T) {
 		t.Cleanup(func() { tccStageComponent = orig })
 		var records []types.Record
 		err := tccSudoModule{}.collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{},
-			tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), &tccSudoStats{},
-			func(rec types.Record) error { records = append(records, rec); return nil })
+			tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), newTCCTestStats(tccAppendTo(&records)),
+			tccAppendTo(&records))
 		if err != nil {
 			t.Fatalf("collectScope error = %v", err)
 		}
@@ -411,9 +411,9 @@ func TestTCCSourceFailureFromSummary(t *testing.T) {
 		wantTermination string
 	}{
 		{"provider failure", emptySudoHandle(collection.UnifiedLogSummary{StartError: "exec: log show: permission denied"}),
-			nil, "start: exec: log show: permission denied", tccTerminationCompleted},
+			nil, "start: exec: log show: permission denied", collection.TerminationCompleted},
 		{"handle error", &fakeUnifiedLogHandle{query: emptySudoHandle(collection.UnifiedLogSummary{}).query, err: handleErr},
-			handleErr, nil, tccTerminationFailed},
+			handleErr, "consume: unified log handle already consumed", collection.TerminationFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withTCCSeams(t, createTCCFixture(t, tccTempDir(t)), nil)
@@ -426,7 +426,7 @@ func TestTCCSourceFailureFromSummary(t *testing.T) {
 				t.Fatalf("collection_status records = %d, want 1", len(statuses))
 			}
 			status := statuses[0].Data
-			if sourceErrors, _ := status["source_errors"].(map[string]any); sourceErrors["unified_log"] != tc.wantSourceError {
+			if sourceErrors, _ := status["source_errors"].(map[string]string); sourceErrors["unified_log"] != tc.wantSourceError {
 				t.Errorf("status source_errors = %v, want unified_log %v", status["source_errors"], tc.wantSourceError)
 			}
 			if status["partial"] != true || status["termination"] != tc.wantTermination || status["start_error"] != nil {
@@ -583,8 +583,8 @@ func TestTCCStagingOpenTimeChanges(t *testing.T) {
 		t.Cleanup(func() { tccStageComponent = orig })
 		var records []types.Record
 		if err := (tccSudoModule{}).collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{},
-			tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), &tccSudoStats{},
-			func(rec types.Record) error { records = append(records, rec); return nil }); err != nil {
+			tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), newTCCTestStats(tccAppendTo(&records)),
+			tccAppendTo(&records)); err != nil {
 			t.Fatalf("collectScope error = %v", err)
 		}
 		outcomes := tccRecords(records, "tcc_scope_outcome")
@@ -659,7 +659,7 @@ func TestTCCScopesDeduplicated(t *testing.T) {
 	if !slices.Equal(discovery.issues, want) {
 		t.Errorf("source issues = %+v, want %+v", discovery.issues, want)
 	}
-	if stats := (&tccSudoStats{termination: tccTerminationCompleted, sourceIssues: discovery.issues}); stats.partial() {
+	if status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: discovery.issues}); status.Data["partial"] == true {
 		t.Error("shared_home issues set partial, want them to keep complete evidence")
 	}
 }
@@ -1169,8 +1169,8 @@ func TestSudoUnverifiedImageNotJoined(t *testing.T) {
 			t.Errorf("grant %v sudo_join = %v, want none", grant.Data["columns"].(map[string]any)["client"], grant.Data["sudo_join"])
 		}
 	}
-	if status := records[len(records)-1].Data; status["sudo_unverified_image_skipped"] != 1 || status["partial"] != false {
-		t.Errorf("sudo_unverified_image_skipped/partial = %v/%v, want 1/false", status["sudo_unverified_image_skipped"], status["partial"])
+	if status := records[len(records)-1].Data; status["sudo_unverified_image_excluded"] != 1 || status["partial"] != false {
+		t.Errorf("sudo_unverified_image_skipped/partial = %v/%v, want 1/false", status["sudo_unverified_image_excluded"], status["partial"])
 	}
 }
 
@@ -1304,8 +1304,8 @@ func TestSudoIncompleteNoticeNotJoinedByPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			idx := newSudoIndex()
 			var records []types.Record
-			c := newSudoLogConsumer(time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC), collection.Snapshot{}, idx, &tccSudoStats{},
-				func(rec types.Record) error { records = append(records, rec); return nil })
+			c := newSudoLogConsumer(time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC), collection.Snapshot{}, idx, newTCCTestStats(tccAppendTo(&records)),
+				tccAppendTo(&records))
 			p := tc.pending
 			p.digest = sha256.New()
 			line := sudoLine{fields: map[string]any{"process": "sudo", "processImagePath": sudoImagePath, "eventMessage": msg}, raw: map[string]any{},
@@ -1534,13 +1534,9 @@ func TestTCCStageOpenRefusesAncestorSymlink(t *testing.T) {
 	}
 }
 
-// Each status issue entry bounds path and error, and the status record stays
-// under the encoded-size guard.
+// Each status issue entry keeps its full path and error, and the status
+// record stays under the output limit: Finish drops issues from the sample.
 func TestTCCStatusIssueEntriesBounded(t *testing.T) {
-	digest := func(s string) string {
-		sum := sha256.Sum256([]byte(s))
-		return hex.EncodeToString(sum[:])
-	}
 	t.Run("oversized entry", func(t *testing.T) {
 		values := map[string]string{
 			"path":  "/" + strings.Repeat("h", 1<<20),
@@ -1550,28 +1546,19 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 			{kind: "unusable_uid", path: values["path"], err: values["error"], partial: true},
 			{kind: "home_without_account", path: "/Users/short", err: "no directory-service account publishes this home"},
 		}}
-		status := (tccSudoModule{}).statusRecord(time.Now(), collection.Snapshot{}, stats)
+		status := tccTestStatus(time.Now(), collection.Snapshot{}, stats)
 		line, err := status.JSONLine()
 		if err != nil || len(line) > tccSudoMaxRecordEncodedBytes {
 			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccSudoMaxRecordEncodedBytes)
 		}
-		issues, _ := status.Data["source_issues"].([]map[string]any)
-		if len(issues) != 2 {
-			t.Fatalf("source_issues = %d entries, want 2", len(issues))
+		// The first issue does not fit, so Finish drops the sample from its
+		// tail. The count stays complete.
+		if issues, _ := status.Data["source_issues"].([]map[string]any); len(issues) != 0 {
+			t.Errorf("source_issues = %d entries, want 0", len(issues))
 		}
-		for key, value := range values {
-			if preview, _ := issues[0][key].(string); preview != value[:sudoFieldPreviewBytes] {
-				t.Errorf("%s preview = %d bytes, want the first %d", key, len(preview), sudoFieldPreviewBytes)
-			}
-			if issues[0][key+"_truncated"] != true || issues[0][key+"_length"] != len(value) || issues[0][key+"_sha256"] != digest(value) {
-				t.Errorf("%s: truncated = %v, length = %v, sha256 = %v, want true, %d, %s", key,
-					issues[0][key+"_truncated"], issues[0][key+"_length"], issues[0][key+"_sha256"], len(value), digest(value))
-			}
-		}
-		for key := range issues[1] {
-			if strings.HasSuffix(key, "_truncated") || strings.HasSuffix(key, "_length") || strings.HasSuffix(key, "_sha256") {
-				t.Errorf("short entry carries %q, want no bound keys", key)
-			}
+		if status.Data["source_issue_count"] != 2 || status.Data["source_issues_truncated"] != true || status.Data["partial"] != true {
+			t.Errorf("source_issue_count/truncated/partial = %v/%v/%v, want 2/true/true",
+				status.Data["source_issue_count"], status.Data["source_issues_truncated"], status.Data["partial"])
 		}
 	})
 	t.Run("full list of large entries", func(t *testing.T) {
@@ -1580,7 +1567,7 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 		for i := range issues {
 			issues[i] = tccSourceIssue{kind: "unusable_uid", path: "/" + large, err: large, partial: true}
 		}
-		status := (tccSudoModule{}).statusRecord(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: issues})
+		status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: issues})
 		line, err := status.JSONLine()
 		if err != nil || len(line) > tccSudoMaxRecordEncodedBytes {
 			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccSudoMaxRecordEncodedBytes)
@@ -1608,7 +1595,7 @@ func TestTCCScopeOutcomeLongPath(t *testing.T) {
 	var records []types.Record
 	err := tccSudoModule{}.collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{},
 		tccSudoScope{kind: "user", path: path, username: "fixture-user"},
-		newSudoIndex(), &tccSudoStats{}, func(rec types.Record) error { records = append(records, rec); return nil })
+		newSudoIndex(), newTCCTestStats(tccAppendTo(&records)), tccAppendTo(&records))
 	if err != nil {
 		t.Fatalf("collectScope error = %v", err)
 	}
@@ -1638,8 +1625,8 @@ func TestTCCScopeWalkCancelled(t *testing.T) {
 	cancel(stopErr)
 	var records []types.Record
 	err := tccSudoModule{}.collectScope(ctx, time.Now().UTC(), collection.Snapshot{},
-		tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), &tccSudoStats{},
-		func(rec types.Record) error { records = append(records, rec); return nil })
+		tccSudoScope{kind: "system", path: dbPath}, newSudoIndex(), newTCCTestStats(tccAppendTo(&records)),
+		tccAppendTo(&records))
 	if !errors.Is(err, stopErr) {
 		t.Errorf("collectScope error = %v, want the cancellation cause", err)
 	}
@@ -1969,8 +1956,7 @@ func TestSudoIndexBounded(t *testing.T) {
 		t.Errorf("sudo_command records = %d, want %d (the notice past the cap is still emitted)", got, tccSudoMaxIndexKeys+1)
 	}
 	// A key dropped at the cap loses join evidence: the run is partial.
-	stats.termination = tccTerminationCompleted
-	if status := (tccSudoModule{}).statusRecord(start, collection.Snapshot{}, stats); status.Data["partial"] != true {
+	if status := tccTestStatus(start, collection.Snapshot{}, stats); status.Data["partial"] != true {
 		t.Errorf("status partial = %v, want true after a key was dropped at the cap", status.Data["partial"])
 	}
 
@@ -2025,14 +2011,13 @@ func TestSudoIndexBounded(t *testing.T) {
 	}
 
 	// A key too long to match any grant loses nothing: the run stays complete.
-	fresh.termination = tccTerminationCompleted
-	status := tccSudoModule{}.statusRecord(start, collection.Snapshot{}, fresh)
-	if status.Data["sudo_index_long_keys_skipped"] != 2 || status.Data["sudo_index_entries_skipped"] != 0 || status.Data["partial"] != false {
+	status := tccTestStatus(start, collection.Snapshot{}, fresh)
+	if status.Data["sudo_index_long_keys_excluded"] != 2 || status.Data["sudo_index_entries_skipped"] != 0 || status.Data["partial"] != false {
 		t.Errorf("status long keys/entries skipped/partial = %v/%v/%v, want 2/0/false",
-			status.Data["sudo_index_long_keys_skipped"], status.Data["sudo_index_entries_skipped"], status.Data["partial"])
+			status.Data["sudo_index_long_keys_excluded"], status.Data["sudo_index_entries_skipped"], status.Data["partial"])
 	}
-	clean := tccSudoModule{}.statusRecord(start, collection.Snapshot{}, &tccSudoStats{})
-	for _, key := range []string{"sudo_index_entries_skipped", "sudo_index_long_keys_skipped"} {
+	clean := tccTestStatus(start, collection.Snapshot{}, &tccSudoStats{})
+	for _, key := range []string{"sudo_index_entries_skipped", "sudo_index_long_keys_excluded"} {
 		if v, ok := clean.Data[key]; !ok || v != 0 {
 			t.Errorf("status %s = %v/%v, want present and 0 when nothing was skipped", key, v, ok)
 		}
@@ -2109,14 +2094,16 @@ func TestSudoIndexRetainsCompactValue(t *testing.T) {
 	}
 }
 
-// The status record stays under the guard whatever its failed sources hold,
-// and a status the guard had to cut is still partial.
-func TestTCCStatusRecordBounded(t *testing.T) {
+// The status record keeps every failed source and its full text, and it is
+// partial. Finish keeps the record under the output limit by dropping
+// issues only; the output writer splits a record that is still too large.
+func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 	missing := func(t *testing.T) string { return filepath.Join(tccTempDir(t), "missing.db") }
 	for _, tc := range []struct {
-		name      string
-		setup     func(t *testing.T) collection.UnifiedLogSummary
-		wantState string // the last scope outcome's state, when checked
+		name        string
+		setup       func(t *testing.T) collection.UnifiedLogSummary
+		wantState   string // the last scope outcome's state, when checked
+		wantPartial bool
 	}{
 		{
 			// A directory-service home that fails the walk is a source issue
@@ -2126,7 +2113,8 @@ func TestTCCStatusRecordBounded(t *testing.T) {
 				withTCCSeams(t, "/"+strings.Repeat("h", 1<<20), nil)
 				return collection.UnifiedLogSummary{}
 			},
-			wantState: tccScopeBlocked,
+			wantState:   tccScopeBlocked,
+			wantPartial: true,
 		},
 		{
 			name: "every table fails, one under a long name",
@@ -2138,10 +2126,12 @@ func TestTCCStatusRecordBounded(t *testing.T) {
 				), nil)
 				return collection.UnifiedLogSummary{}
 			},
-			wantState: tccScopeMalformed,
+			wantState:   tccScopeMalformed,
+			wantPartial: true,
 		},
 		{
-			name: "provider stderr the guard cuts",
+			// The status keeps all of the stderr, so no evidence is lost.
+			name: "provider stderr over the record limit",
 			setup: func(t *testing.T) collection.UnifiedLogSummary {
 				withTCCSeams(t, missing(t), nil)
 				return collection.UnifiedLogSummary{Stderr: strings.Repeat("e", 1<<20)}
@@ -2158,50 +2148,41 @@ func TestTCCStatusRecordBounded(t *testing.T) {
 				t.Fatalf("scope_state = %v, want %q", outcomes[len(outcomes)-1].Data["scope_state"], tc.wantState)
 			}
 			status := records[len(records)-1]
-			line, err := status.JSONLine()
-			if err != nil || len(line) > tccSudoMaxRecordEncodedBytes {
-				t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccSudoMaxRecordEncodedBytes)
+			if stderr := summary.Stderr; stderr != "" && status.Data["stderr"] != stderr {
+				t.Errorf("status stderr = %d bytes, want all %d", len(fmt.Sprint(status.Data["stderr"])), len(stderr))
 			}
-			if status.Data["partial"] != true {
-				t.Errorf("status partial = %v, want true", status.Data["partial"])
+			if status.Data["partial"] != tc.wantPartial {
+				t.Errorf("status partial = %v, want %v", status.Data["partial"], tc.wantPartial)
 			}
 		})
 	}
-	// source_errors maps each source to its text only; a cut text and the
-	// omitted entries are named in size_capped_fields.
+	// source_errors maps each source to its full text. No entry is left out.
 	long := strings.Repeat("e", 1<<20)
-	longSum := sha256.Sum256([]byte(long))
 	for _, tc := range []struct {
 		name      string
 		databases int
 		text      string
-		wantCaps  map[string]any
 	}{
-		{"failed sources at the issue limit", tccMaxDiscoveryIssues - 1, "read: failed", nil},
-		{"more failed sources than the issue limit", tccMaxDiscoveryIssues, "read: failed",
-			map[string]any{"source_errors": map[string]any{"entries_omitted": 1}}},
-		{"error text over the preview", 0, long,
-			map[string]any{"source_errors.unified_log": map[string]any{"length": 1 << 20, "sha256": hex.EncodeToString(longSum[:])}}},
+		{"failed sources at the issue limit", tccMaxDiscoveryIssues - 1, "read: failed"},
+		{"more failed sources than the issue limit", tccMaxDiscoveryIssues, "read: failed"},
+		{"error text over the preview", 0, long},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// A Unified Log failure is recorded only in the status record, so it
-			// is listed before the databases.
-			stats := &tccSudoStats{termination: tccTerminationCompleted, sourceErrors: map[string]string{"unified_log": tc.text}}
+			stats := &tccSudoStats{sourceErrors: map[string]string{"unified_log": tc.text}}
 			for i := range tc.databases {
 				stats.sourceErrors[fmt.Sprintf("/db/%03d/TCC.db", i)] = "lstat: permission denied"
 			}
-			status := (tccSudoModule{}).statusRecord(time.Now(), collection.Snapshot{}, stats)
-			listed, _ := status.Data["source_errors"].(map[string]any)
-			wantText, _ := sudoPreview(tc.text)
-			if len(listed) != min(tc.databases+1, tccMaxDiscoveryIssues) || listed["unified_log"] != wantText {
-				t.Errorf("source_errors = %d entries (unified_log %d bytes), want %d with the unified_log text",
-					len(listed), len(fmt.Sprint(listed["unified_log"])), min(tc.databases+1, tccMaxDiscoveryIssues))
+			status := tccTestStatus(time.Now(), collection.Snapshot{}, stats)
+			listed, _ := status.Data["source_errors"].(map[string]string)
+			if len(listed) != tc.databases+1 || listed["unified_log"] != tc.text {
+				t.Errorf("source_errors = %d entries (unified_log %d bytes), want %d with the full unified_log text",
+					len(listed), len(listed["unified_log"]), tc.databases+1)
 			}
-			if capped, _ := status.Data["size_capped_fields"].(map[string]any); !reflect.DeepEqual(capped, tc.wantCaps) {
-				t.Errorf("size_capped_fields = %v, want %v", capped, tc.wantCaps)
+			if capped, ok := status.Data["size_capped_fields"]; ok {
+				t.Errorf("size_capped_fields = %v, want absent", capped)
 			}
-			if truncated, ok := status.Data["source_errors_truncated"]; ok {
-				t.Errorf("source_errors_truncated = %v, want absent", truncated)
+			if status.Data["partial"] != true {
+				t.Errorf("status partial = %v, want true", status.Data["partial"])
 			}
 		})
 	}

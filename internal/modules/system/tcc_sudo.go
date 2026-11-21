@@ -831,65 +831,40 @@ func tccReadFailure(phase string, err error) string {
 // tccSudoStats carries the counters and retained source metadata emitted on
 // the terminal status record.
 type tccSudoStats struct {
-	scopesTotal       int
-	outcomes          []tccScopeOutcome
-	sudoRouted        int // routed source lines; gap controls are not counted
-	sudoEmitted       int
-	sudoMalformed     int
-	sudoUnparseable   int
-	sudoGaps          int // gap controls: undecodable lines the provider withheld
-	sudoNotices       int
-	sudoExits         int
-	sudoContinuations int
-	sudoOrphans       int
-	sudoReassembled   int
-	sudoPendingBound  int
-	joinsByPath       int
-	joinsByResolved   int
-	joinsByUser       int
-	sudoIndexSkipped  int // join keys dropped at the per-map cap
-	sudoIndexTooLong  int // join keys over the platform name limit, which never match
-	sudoUnverified    int // parsed executions from another process image, kept out of the join index
-	accountsSkipped   int
-	homesSkipped      int
-	logQuery          collection.UnifiedLogQuery
-	logQuerySet       bool
-	logSummary        collection.UnifiedLogSummary
-	logSummarySet     bool
-	cancelReason      string
-	sourceIssues      []tccSourceIssue
-	sourceErrors      map[string]string // source name -> error text (OUT-7)
-	recordsEmitted    int               // records the callback accepted before the status record
-	evidencePartial   bool              // an accepted record carried evidence_partial: true
-	termination       string            // "completed", "cancelled" or "failed"
-}
-
-// Exit-path outcomes of one run.
-const (
-	tccTerminationCompleted = "completed"
-	tccTerminationCancelled = "cancelled"
-	tccTerminationFailed    = "failed"
-)
-
-// partial reports whether the run surfaced any failure or incomplete
-// evidence (OUT-4): a scope not fully read (an absent scope has nothing to
-// read), a failed source, an early end, a record marked evidence_partial,
-// undecodable, withheld or unparsed sudo lines, truncated provider stderr,
-// a join key dropped at the index cap, or a discovery issue whose home was
-// not collected. A truncated issue list alone does not set it, nor does a
-// join key too long to match any grant.
-func (s *tccSudoStats) partial() bool {
-	for _, o := range s.outcomes {
-		if o.state != tccScopeRead && o.state != tccScopeAbsent {
-			return true
-		}
-	}
-	lostDiscovery := slices.ContainsFunc(s.sourceIssues, func(issue tccSourceIssue) bool { return issue.partial })
-	stderrTruncated := s.logSummarySet && s.logSummary.StderrTruncated
-	return len(s.sourceErrors) > 0 || s.cancelReason != "" ||
-		s.termination != tccTerminationCompleted || s.evidencePartial ||
-		s.sudoMalformed > 0 || s.sudoUnparseable > 0 || s.sudoGaps > 0 ||
-		s.sudoIndexSkipped > 0 || stderrTruncated || lostDiscovery
+	scopesTotal   int
+	outcomes      []tccScopeOutcome
+	sudoRouted    int // routed source lines; gap controls are not counted
+	sudoEmitted   int
+	sudoMalformed int // malformed lines with the complete raw line
+	// sudoMalformedTruncated counts malformed lines that keep only a
+	// prefix of the raw line.
+	sudoMalformedTruncated int
+	sudoUnparseable        int // parse errors; the record keeps the raw message
+	sudoGaps               int // gap controls: undecodable lines the provider withheld
+	sudoNotices            int
+	sudoExits              int
+	sudoContinuations      int
+	sudoOrphans            int
+	sudoReassembled        int
+	sudoPendingBound       int
+	joinsByPath            int
+	joinsByResolved        int
+	joinsByUser            int
+	sudoIndexSkipped       int // join keys dropped at the per-map cap
+	sudoIndexTooLong       int // join keys over the platform name limit, which never match
+	sudoUnverified         int // parsed executions from another process image, kept out of the join index
+	accountsExcluded       int
+	homesExcluded          int
+	logQuery               collection.UnifiedLogQuery
+	logQuerySet            bool
+	logSummary             collection.UnifiedLogSummary
+	logSummarySet          bool
+	sourceIssues           []tccSourceIssue
+	sourceErrors           map[string]string // source name -> error text of a source without a collection_error record
+	recordsEmitted         int               // records the sink accepted; it keeps evidence IDs unique
+	// st is the module status. Stream sets it. A failed source goes
+	// through st.SourceFailure.
+	st *collection.Status
 }
 
 // noteSourceError records one failed source in the status record's
@@ -931,27 +906,33 @@ func (s *tccSudoStats) scopeStateCount(state string) int {
 func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
 	snapshot := run.Snapshot()
 	collectedAt := snapshot.StartedAt().UTC()
-	stats := &tccSudoStats{}
-	// Count every record the sink accepts, and note incomplete evidence, so
-	// the status record reports records_emitted and partial. A rejection is
-	// typed so finalize can tell it from any other error (ACQ-8).
+	// The data records use the snapshot start as their collected time, so
+	// the status uses the same time.
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      tccSudoModuleName,
+		Category:    tccSudoCategory,
+		Hostname:    snapshot.Hostname(),
+		CollectedAt: collectedAt,
+		SourcePath:  systemTCCPath,
+	}, sink)
+	stats := &tccSudoStats{st: st}
+	// The Status counts every record the sink accepts, and it counts the
+	// records with evidence_partial: true. A rejection is typed so that
+	// per-item fail-open handling cannot swallow it (ACQ-8).
 	fn := func(rec types.Record) error {
-		if err := sink(rec); err != nil {
+		if err := st.Emit(rec); err != nil {
 			return &tccCallbackError{err: err}
 		}
 		stats.recordsEmitted++
-		if partial, _ := rec.Data["evidence_partial"].(bool); partial {
-			stats.evidencePartial = true
-		}
 		return nil
 	}
+	finalize := func(err error) error { return m.finalize(ctx, st, stats, err) }
 	log.Debug().Msg("tcc_sudo: the collection started")
 
 	handle, err := run.UnifiedLog(m.Name())
 	if err != nil {
-		stats.noteSourceError("unified_log", err.Error())
-		return m.finalize(ctx, collectedAt, snapshot, stats, fn,
-			fmt.Errorf("tcc_sudo: acquire shared Unified Log stream: %w", err))
+		stats.noteSourceError("unified_log", "acquire: "+err.Error())
+		return finalize(fmt.Errorf("acquire: %w", err))
 	}
 
 	idx := newSudoIndex()
@@ -965,71 +946,71 @@ func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink fun
 
 	if consumeErr != nil && consumeErr.isCallback {
 		// Any callback rejection ends streaming, including after cancellation.
-		return m.finalize(ctx, collectedAt, snapshot, stats, fn, consumeErr)
+		return finalize(consumeErr)
 	}
 	if consumeErr != nil && !tccIsCancellation(ctx, consumeErr.err) {
 		if !stats.logSummarySet {
 			// Consume itself returned the error, so it is this module's own
 			// handle error (a released or reused handle), returned (OUT-7).
-			return m.finalize(ctx, collectedAt, snapshot, stats, fn,
-				fmt.Errorf("tcc_sudo: consume shared Unified Log stream: %w", consumeErr.err))
+			stats.noteSourceError("unified_log", "consume: "+consumeErr.Error())
+			return finalize(fmt.Errorf("consume: %w", consumeErr.err))
 		}
-		// A provider failure (the summary's failed phase, as
-		// "<phase>: <error>") is a failed source, recorded only in the status
-		// record (OUT-7): the shared worker owns the typed infrastructure
-		// error and the grant collection is independent of the log source.
-		// Cancellation itself is never a source failure.
-		stats.noteSourceError("unified_log", consumeErr.Error())
+		// A provider failure (the summary's failed phase) is a failed source,
+		// recorded only in the status record (OUT-7): AddUnifiedLogSummary
+		// writes it to source_errors["unified_log"] as "<phase>: <error>".
+		// The shared worker owns the typed infrastructure error and the
+		// grant collection is independent of the log source. Cancellation
+		// itself is never a source failure.
 		log.Debug().Err(consumeErr).Msg("tcc_sudo: the sudo log source failed, but the TCC collection continues")
 	}
 	if ctx.Err() != nil {
-		return m.finalize(ctx, collectedAt, snapshot, stats, fn, nil)
+		return finalize(nil)
 	}
 
 	scopes, rawIssues := m.buildScopes(ctx)
 	if ctx.Err() != nil {
 		// A home walk stopped by the cancellation is not a discovery issue.
-		return m.finalize(ctx, collectedAt, snapshot, stats, fn, nil)
+		return finalize(nil)
 	}
 	discovery := classifyTCCDiscovery(scopes, rawIssues)
 	stats.scopesTotal = len(scopes)
 	stats.sourceIssues = discovery.issues
-	stats.accountsSkipped = discovery.accountsSkipped
-	stats.homesSkipped = discovery.homesSkipped
+	stats.accountsExcluded = discovery.accountsExcluded
+	stats.homesExcluded = discovery.homesExcluded
 	log.Debug().Int("candidate_scopes", len(scopes)).Int("source_issues", len(discovery.issues)).
-		Int("accounts_skipped", discovery.accountsSkipped).Int("homes_skipped", discovery.homesSkipped).
+		Int("accounts_excluded", discovery.accountsExcluded).Int("homes_excluded", discovery.homesExcluded).
 		Msg("tcc_sudo: the TCC database scope list is ready")
 	for _, failure := range discovery.failures {
 		// A discovery source that failed is a collection_error record;
 		// collection continues with the homes the other source found.
 		if ctx.Err() != nil {
-			return m.finalize(ctx, collectedAt, snapshot, stats, fn, nil)
+			return finalize(nil)
 		}
-		if err := m.emitCollectionError(collectedAt, snapshot, failure, "", stats, fn); err != nil {
-			return m.finalize(ctx, collectedAt, snapshot, stats, fn, err)
+		if err := m.emitCollectionError(failure, stats); err != nil {
+			return finalize(err)
 		}
 	}
 
 	for _, scope := range scopes {
 		if ctx.Err() != nil {
-			return m.finalize(ctx, collectedAt, snapshot, stats, fn, nil)
+			return finalize(nil)
 		}
 		// collectScope returns only a callback rejection or the
 		// cancellation cause; finalize tells them apart.
 		if err := m.collectScope(ctx, collectedAt, snapshot, scope, idx, stats, fn); err != nil {
-			return m.finalize(ctx, collectedAt, snapshot, stats, fn, err)
+			return finalize(err)
 		}
 	}
 
 	log.Debug().
 		Int("scope_count", stats.scopesTotal).
 		Int("scopes_read_count", stats.scopeStateCount(tccScopeRead)).
-		Int("artifacts_skipped", stats.scopeStateCount(tccScopeAbsent)).
+		Int("artifacts_excluded", stats.scopeStateCount(tccScopeAbsent)).
 		Int("scopes_blocked_count", stats.scopeStateCount(tccScopeBlocked)).
 		Int("grants_emitted", stats.grantTotal()).
 		Int("sudo_emitted", stats.sudoEmitted).
 		Msg("tcc_sudo: the collection finished")
-	return m.finalize(ctx, collectedAt, snapshot, stats, fn, nil)
+	return finalize(nil)
 }
 
 // outcomeTotal sums one per-scope count across scope outcomes.
@@ -1051,45 +1032,22 @@ func (s *tccSudoStats) grantTotal() int {
 }
 
 // tccCallbackError marks a sink rejection so per-item fail-open handling
-// cannot swallow it (ACQ-8). Only finalize unwraps it.
+// cannot swallow it (ACQ-8). It wraps the *collection.SinkError of the
+// Status, so Finish knows it.
 type tccCallbackError struct{ err error }
 
 func (e *tccCallbackError) Error() string { return e.err.Error() }
 func (e *tccCallbackError) Unwrap() error { return e.err }
 
-// finalize owns every exit path (OUT-4). After a sink rejection it never
-// calls fn again and returns the callback's own error, or the cancellation
-// cause once the context is done. Otherwise it emits the one status record
-// and returns the cause after cancellation, or err.
-func (m tccSudoModule) finalize(ctx context.Context, collectedAt time.Time, snapshot collection.Snapshot, stats *tccSudoStats, fn func(types.Record) error, err error) error {
-	var callbackErr *tccCallbackError
-	if errors.As(err, &callbackErr) {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return callbackErr.err
-	}
-	switch {
-	case ctx.Err() != nil:
-		cause := tccStripPath(context.Cause(ctx))
-		log.Debug().Err(cause).Msg("tcc_sudo: the collection was interrupted")
-		stats.cancelReason = cause.Error()
-		stats.termination = tccTerminationCancelled
-	case err != nil:
-		stats.termination = tccTerminationFailed
-	default:
-		stats.termination = tccTerminationCompleted
-	}
-	if emitErr := fn(m.statusRecord(collectedAt, snapshot, stats)); emitErr != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx) // the production sink rejects after cancellation
-		}
-		return fmt.Errorf("tcc_sudo: emit collection status: %w", emitErr)
-	}
+// finalize owns every exit path (OUT-4). It writes the module fields to st
+// and lets Finish write the one status record. After a sink rejection,
+// Finish does not call the sink again.
+func (tccSudoModule) finalize(ctx context.Context, st *collection.Status, stats *tccSudoStats, err error) error {
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		log.Debug().Err(tccStripPath(context.Cause(ctx))).Msg("tcc_sudo: the collection was interrupted")
 	}
-	return err
+	addTCCStatus(st, stats)
+	return st.Finish(ctx, err)
 }
 
 // tccIsCancellation reports whether err is the collection context's own
@@ -1098,31 +1056,25 @@ func tccIsCancellation(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
 }
 
-// tccSourceFailure is one whole source that failed (OUT-7): its
-// collection_error source name, the source_errors key, the error text, and
-// the path when there is one.
+// tccSourceFailure is one whole source that failed (OUT-7): the
+// source_errors key, the error text ("<phase>: <error>"), and the path when
+// there is one.
 type tccSourceFailure struct {
-	source string // "tcc_database", "dscl" or "users_directory"
-	key    string // source_errors key: the source name, or the database path
-	err    string
-	path   string
+	key  string // source_errors key: "dscl", "/Users", or the database path
+	err  string
+	path string
 }
 
-// emitCollectionError records one failed source in source_errors and emits
-// its collection_error record.
-func (tccSudoModule) emitCollectionError(collectedAt time.Time, snapshot collection.Snapshot, failure tccSourceFailure, username string, stats *tccSudoStats, fn func(types.Record) error) error {
-	stats.noteSourceError(failure.key, failure.err)
+// emitCollectionError records one failed source with st.SourceFailure (R1).
+// It writes source_errors[key] and emits the collection_error record. A sink
+// rejection is typed like the rejections of fn.
+func (tccSudoModule) emitCollectionError(failure tccSourceFailure, stats *tccSudoStats) error {
 	log.Debug().Msg("tcc_sudo: a source failed, so the module emits a collection_error record")
-	data := map[string]any{"record_kind": "collection_error", "source": failure.source, "error": failure.err}
-	envelopePath := failure.source
-	if failure.path != "" {
-		data["path"] = failure.path
-		envelopePath = tccEnvelopePath(failure.path)
+	if err := stats.st.SourceFailure(failure.key, failure.path, "", errors.New(failure.err)); err != nil {
+		return &tccCallbackError{err: err}
 	}
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", collectedAt, collectedAt,
-		"collection_time (collection error)", envelopePath, snapshot.Hostname(), username, data)
-	capRecordSize(&rec)
-	return fn(rec)
+	stats.recordsEmitted++
+	return nil
 }
 
 // sudoConsumeError distinguishes callback aborts (stop the stream) from the
@@ -1493,14 +1445,20 @@ func (c *sudoLogConsumer) corroboratesExit(key, command string) bool {
 	return ok && sum == sha256.Sum256([]byte(command))
 }
 
-// emitMalformed emits a source line the provider could not decode.
+// emitMalformed emits a source line the provider could not decode. The
+// record keeps the raw line, so it is not partial evidence (R4). Only a line
+// that the provider cut to a prefix is partial.
 func (c *sudoLogConsumer) emitMalformed(item collection.UnifiedLogItem) error {
-	c.stats.sudoMalformed++
-	log.Debug().Str("source", "unified_log").Msg("tcc_sudo: a sudo log line is malformed, so the module emits a partial record")
+	log.Debug().Str("source", "unified_log").Msg("tcc_sudo: a sudo log line is malformed, so the module emits its raw line")
 	data := map[string]any{
-		"evidence_kind":    "sudo_log_line",
-		"evidence_partial": true,
-		"parse_error":      item.ParseError(),
+		"evidence_kind": "sudo_log_line",
+		"parse_error":   item.ParseError(),
+	}
+	if item.RawEvidence().Truncated {
+		c.stats.sudoMalformedTruncated++
+		data["evidence_partial"] = true
+	} else {
+		c.stats.sudoMalformed++
 	}
 	maps.Copy(data, sudoRawEvidence(item))
 	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", c.collectedAt, c.collectedAt,
@@ -1620,10 +1578,14 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 
 	eventDesc := "unified log entry timestamp (sudo command execution)"
 	if parseErr != "" {
-		// Present but unparseable: emit the partial record with the parse
-		// error and the complete message; never drop it.
-		log.Debug().Str("source", "unified_log").Str("parse_error", parseErr).Msg("tcc_sudo: the module cannot parse a sudo notice, so it emits a partial record")
-		data["evidence_partial"] = true
+		// Present but unparseable: emit the record with the parse error and
+		// the complete message; never drop it. The record keeps the raw
+		// message, so the parse error alone does not make the evidence
+		// partial (R4). A cut raw line does.
+		log.Debug().Str("source", "unified_log").Str("parse_error", parseErr).Msg("tcc_sudo: the module cannot parse a sudo notice, so it emits the raw message with the parse error")
+		if truncated, _ := line.raw["raw_line_truncated"].(bool); truncated {
+			data["evidence_partial"] = true
+		}
 		data["parse_error"] = parseErr
 		if p != nil && p.fragments > 1 {
 			data["reassembled_message"] = message
@@ -2547,24 +2509,24 @@ type tccSourceIssue struct {
 // tccDiscovery is the status evidence of home discovery (ACQ-6): issues,
 // failed sources, and the accounts that are not homes.
 type tccDiscovery struct {
-	issues          []tccSourceIssue
-	failures        []tccSourceFailure
-	accountsSkipped int
-	homesSkipped    int
+	issues           []tccSourceIssue
+	failures         []tccSourceFailure
+	accountsExcluded int
+	homesExcluded    int
 }
 
 // classifyTCCDiscovery turns the discovery issues buildScopes returned into
 // status evidence (ACQ-6, OUT-4, OUT-7). The classes are the ones
 // summarizeHomeDiscovery gives; the status keys are tcc_sudo's own:
 //   - a dscl failure, timeout or undecodable output is a failed dscl source,
-//     and an unreadable users directory a failed users_directory source;
+//     and an unreadable users directory a failed "/Users" source;
 //   - an account with no home, a /var/empty home in either spelling, a
 //     relative home, or a home that does not exist (home_absent from
 //     discovery, nonexistent_home from the no-follow walk) is counted in
-//     accounts_skipped;
+//     accounts_excluded;
 //   - /Users/Shared (users_shared), and a users-directory entry that is
 //     neither a directory nor a symlink (users_entry_not_directory), is
-//     counted in homes_skipped;
+//     counted in homes_excluded;
 //   - a home found only on the filesystem, still collected, is a
 //     home_without_account issue that does not set partial;
 //   - a shared database is one shared_home issue per home, listing every
@@ -2598,12 +2560,12 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 				dsclErr = cmp.Or(issue.ParseError, issue.Reason)
 			}
 		case "users_dir_unreadable":
-			d.failures = append(d.failures, tccSourceFailure{source: "users_directory", key: "users_directory",
+			d.failures = append(d.failures, tccSourceFailure{key: cmp.Or(issue.Home, "/Users"),
 				err: cmp.Or(issue.ParseError, "the users directory is unreadable"), path: issue.Home})
 		case "missing_home", "var_empty_home", "relative_home", "home_absent", "nonexistent_home":
-			d.accountsSkipped++
+			d.accountsExcluded++
 		case "users_shared", "users_entry_not_directory":
-			d.homesSkipped++
+			d.homesExcluded++
 		case "shared_home":
 			home := homeKey(issue.Home)
 			if _, ok := shared[home]; !ok {
@@ -2620,7 +2582,7 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 		case "unusable_uid":
 			switch {
 			case !filepath.IsAbs(issue.Home):
-				d.accountsSkipped++
+				d.accountsExcluded++
 			case scanned[homeKey(filepath.Join(issue.Home, userTCCPath))]:
 			case refused[homeKey(issue.Home)]:
 				// Reported once, by the refusal buildScopes recorded.
@@ -2640,7 +2602,7 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 		}
 	}
 	if dsclErr != "" {
-		d.failures = append([]tccSourceFailure{{source: "dscl", key: "dscl", err: dsclErr, path: "/usr/bin/dscl"}}, d.failures...)
+		d.failures = append([]tccSourceFailure{{key: "dscl", err: dsclErr, path: "/usr/bin/dscl"}}, d.failures...)
 	}
 	for _, home := range sharedHomes {
 		d.issues = append(d.issues, tccSourceIssue{kind: "shared_home", path: home,
@@ -2976,9 +2938,9 @@ func (m tccSudoModule) finishScope(
 		Msg("tcc_sudo: the TCC database scope check finished")
 	if outcome.sourceErr != "" {
 		// A database that could not be read is a failed source (OUT-7).
-		return m.emitCollectionError(collectedAt, snapshot, tccSourceFailure{
-			source: "tcc_database", key: outcome.scope.path, err: outcome.sourceErr, path: outcome.scope.path,
-		}, outcome.scope.username, stats, fn)
+		return m.emitCollectionError(tccSourceFailure{
+			key: outcome.scope.path, err: outcome.sourceErr, path: outcome.scope.path,
+		}, stats)
 	}
 	return nil
 }
@@ -3577,49 +3539,57 @@ func tccGrantTime(columns map[string]any, collectedAt time.Time, table string) (
 	return collectedAt, "collection_time (last_modified is not integer Unix seconds in the encodable range, raw value kept in last_modified_raw)", true
 }
 
-// statusRecord emits the single terminal collection_status record (OUT-4):
-// every counter, the Unified Log query and provider summary keys, the failed
-// sources, the bounded source issue list, and partial.
-func (m tccSudoModule) statusRecord(collectedAt time.Time, snapshot collection.Snapshot, stats *tccSudoStats) types.Record {
-	data := map[string]any{
-		"record_type":                      "collection_status",
-		"scope_count":                      stats.scopesTotal,
-		"scopes_read_count":                stats.scopeStateCount(tccScopeRead),
-		"scopes_partial_count":             stats.scopeStateCount(tccScopePartial),
-		"artifacts_skipped":                stats.scopeStateCount(tccScopeAbsent),
-		"scopes_blocked_count":             stats.scopeStateCount(tccScopeBlocked),
-		"scopes_malformed_count":           stats.scopeStateCount(tccScopeMalformed),
-		"scopes_symlink_refused_count":     stats.scopeStateCount(tccSymlinkRefused),
-		"scopes_non_regular_refused_count": stats.scopeStateCount(tccNonregularRefused),
-		"scopes_integrity_refused_count":   stats.scopeStateCount(tccIntegrityRefused),
-		"scopes_interrupted_count":         stats.scopeStateCount(tccScopeInterrupted),
-		"grants_emitted":                   stats.grantTotal(),
-		"table_rows_emitted":               stats.outcomeTotal(func(o tccScopeOutcome) int { return o.tableRows }),
-		"rows_skipped":                     stats.outcomeTotal(func(o tccScopeOutcome) int { return o.rowsSkipped }),
-		"sudo_routed_count":                stats.sudoRouted,
-		"sudo_commands_emitted":            stats.sudoEmitted,
-		"sudo_line_errors":                 stats.sudoMalformed,
-		"sudo_parse_errors":                stats.sudoUnparseable,
-		"sudo_gap_errors":                  stats.sudoGaps,
-		"sudo_notices_emitted":             stats.sudoNotices,
-		"sudo_exits_emitted":               stats.sudoExits,
-		"sudo_attached_count":              stats.sudoContinuations,
-		"sudo_orphaned_count":              stats.sudoOrphans,
-		"sudo_reassembled_count":           stats.sudoReassembled,
-		"sudo_pending_bound_count":         stats.sudoPendingBound,
-		"joins_by_path_count":              stats.joinsByPath,
-		"joins_by_resolved_count":          stats.joinsByResolved,
-		"joins_by_user_count":              stats.joinsByUser,
-		"sudo_index_entries_skipped":       stats.sudoIndexSkipped,
-		"sudo_index_long_keys_skipped":     stats.sudoIndexTooLong,
-		"sudo_unverified_image_skipped":    stats.sudoUnverified,
-		"accounts_skipped":                 stats.accountsSkipped,
-		"homes_skipped":                    stats.homesSkipped,
-		"termination":                      stats.termination,
-		"records_emitted":                  stats.recordsEmitted,
+// addTCCStatus writes the module counters, the Unified Log query and
+// provider summary, the failed sources without a collection_error record and
+// the source issues to st (OUT-4). A scope state that loses evidence is an
+// _errors or _skipped counter, so it sets partial. Emit counts the records
+// with evidence_partial: true. Finish keeps the record under the output
+// limit.
+func addTCCStatus(st *collection.Status, stats *tccSudoStats) {
+	for counter, n := range map[string]int{
+		"scope_count":                        stats.scopesTotal,
+		"scopes_read_count":                  stats.scopeStateCount(tccScopeRead),
+		"scopes_partial_errors":              stats.scopeStateCount(tccScopePartial),
+		"artifacts_excluded":                 stats.scopeStateCount(tccScopeAbsent),
+		"scopes_blocked_errors":              stats.scopeStateCount(tccScopeBlocked),
+		"scopes_malformed_errors":            stats.scopeStateCount(tccScopeMalformed),
+		"scopes_symlink_refused_skipped":     stats.scopeStateCount(tccSymlinkRefused),
+		"scopes_non_regular_refused_skipped": stats.scopeStateCount(tccNonregularRefused),
+		"scopes_integrity_refused_skipped":   stats.scopeStateCount(tccIntegrityRefused),
+		"scopes_interrupted_skipped":         stats.scopeStateCount(tccScopeInterrupted),
+		"grants_emitted":                     stats.grantTotal(),
+		"table_rows_emitted":                 stats.outcomeTotal(func(o tccScopeOutcome) int { return o.tableRows }),
+		"rows_skipped":                       stats.outcomeTotal(func(o tccScopeOutcome) int { return o.rowsSkipped }),
+		"sudo_routed_count":                  stats.sudoRouted,
+		"sudo_commands_emitted":              stats.sudoEmitted,
+		"sudo_malformed_emitted":             stats.sudoMalformed,
+		"sudo_malformed_truncated_skipped":   stats.sudoMalformedTruncated,
+		"sudo_unparsed_count":                stats.sudoUnparseable,
+		"sudo_gap_errors":                    stats.sudoGaps,
+		"sudo_notices_emitted":               stats.sudoNotices,
+		"sudo_exits_emitted":                 stats.sudoExits,
+		"sudo_attached_count":                stats.sudoContinuations,
+		"sudo_orphaned_count":                stats.sudoOrphans,
+		"sudo_reassembled_count":             stats.sudoReassembled,
+		"sudo_pending_bound_count":           stats.sudoPendingBound,
+		"joins_by_path_count":                stats.joinsByPath,
+		"joins_by_resolved_count":            stats.joinsByResolved,
+		"joins_by_user_count":                stats.joinsByUser,
+		"sudo_index_entries_skipped":         stats.sudoIndexSkipped,
+		"sudo_index_long_keys_excluded":      stats.sudoIndexTooLong,
+		"sudo_unverified_image_excluded":     stats.sudoUnverified,
+		"accounts_excluded":                  stats.accountsExcluded,
+		"homes_excluded":                     stats.homesExcluded,
+	} {
+		st.Add(counter, n)
 	}
-	if stats.logQuerySet {
-		// OUT-4 Unified Log query keys. A combined query serves several
+	switch {
+	case stats.logSummarySet:
+		// OUT-4 Unified Log keys, only when Consume returned the terminal
+		// summary. A failed phase goes to source_errors (OUT-7).
+		st.AddUnifiedLogSummary(stats.logQuery, stats.logSummary)
+	case stats.logQuerySet:
+		// The query keys without a summary. A combined query serves several
 		// interests; query_scope lists them in interest order, joined by ",".
 		query := stats.logQuery
 		scopes := make([]string, 0, len(query.Scopes))
@@ -3629,159 +3599,30 @@ func (m tccSudoModule) statusRecord(collectedAt time.Time, snapshot collection.S
 		if len(scopes) == 0 && query.Scope != 0 {
 			scopes = append(scopes, query.Scope.String())
 		}
-		data["query_scope"] = strings.Join(scopes, ",")
-		data["query_end"] = query.End.UTC().Format(time.RFC3339Nano)
-		data["invocation"] = query.Invocation
+		st.Set("query_scope", strings.Join(scopes, ","))
+		st.Set("query_end", query.End.UTC().Format(time.RFC3339Nano))
+		st.Set("invocation", query.Invocation)
 	}
-	if stats.logSummarySet {
-		// OUT-4 provider summary keys, only when Consume returned the
-		// terminal summary. A failed phase is in source_errors (OUT-7).
-		summary := stats.logSummary
-		data["source_lines_read"] = summary.SourceLines
-		data["source_entries"] = summary.SourceEntries
-		data["source_malformed"] = summary.SourceMalformed
-		data["source_trailers"] = summary.SourceTrailers
-		data["routed_lines"] = summary.RoutedLines
-		data["routed_entries"] = summary.RoutedEntries
-		data["routed_malformed"] = summary.RoutedMalformed
-		data["routed_trailers"] = summary.RoutedTrailers
-		data["unroutable_malformed"] = summary.UnroutableMalformed
-		data["queue_capacity"] = summary.QueueCapacity
-		data["backpressure_events"] = summary.BackpressureEvents
-		data["backpressure_duration_ms"] = summary.BackpressureDuration.Milliseconds()
-		if summary.SourceCountSet {
-			data["source_reported_count"] = summary.SourceReportedCount
+	// These sources have no collection_error record: a Unified Log failure
+	// is recorded only here. Source names come before paths. A failed
+	// database or discovery source is already in st through SourceFailure.
+	isPath := func(source string) int {
+		if strings.HasPrefix(source, "/") {
+			return 1
 		}
-		if summary.Stderr != "" {
-			data["stderr"] = summary.Stderr
-		}
-		if summary.StderrTruncated {
-			data["stderr_truncated"] = true
-		}
-	}
-	if stats.cancelReason != "" {
-		data["cancelled"] = true
-		data["cancellation_reason"] = stats.cancelReason
-	}
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", collectedAt, collectedAt,
-		"collection_time (status record)", systemTCCPath, snapshot.Hostname(), "", data)
-	// The failed sources and then the issue list share the bytes left under
-	// the record limit after the rest of the status record. Each is bounded
-	// by count and by that budget, listed in order until an entry does not
-	// fit, and flagged when cut, so it never reads as complete.
-	budget := tccStatusIssuesBudget(&rec)
-	if len(stats.sourceErrors) > 0 {
-		// Source names come before database paths: a Unified Log failure is
-		// recorded only here, while a failed database also has its
-		// collection_error record and scope outcome. source_errors maps a
-		// source to its text (OUT-4): a key and its text keep the 4 KiB
-		// preview (a database is keyed by its bounded path), a cut text has
-		// its length and digest under size_capped_fields, and the omitted
-		// entries are counted there.
-		isPath := func(source string) int {
-			if strings.HasPrefix(source, "/") {
-				return 1
-			}
-			return 0
-		}
-		sources := slices.SortedFunc(maps.Keys(stats.sourceErrors), func(a, b string) int {
-			return cmp.Or(cmp.Compare(isPath(a), isPath(b)), strings.Compare(a, b))
-		})
-		listed := sources[:min(len(sources), tccMaxDiscoveryIssues)]
-		omitted := len(sources) - len(listed)
-		errs, capped := map[string]any{}, map[string]any{}
-		for i, source := range listed {
-			key, _ := sudoPreview(source)
-			if _, taken := errs[key]; taken {
-				// Two database paths share their preview: the later one is
-				// listed only on its own records.
-				omitted++
-				continue
-			}
-			text := stats.sourceErrors[source]
-			preview, cut := sudoPreview(text)
-			entry := map[string]any{key: preview}
-			if cut {
-				sum := sha256.Sum256([]byte(text))
-				entry["source_errors."+key] = map[string]any{"length": len(text), "sha256": hex.EncodeToString(sum[:])}
-			}
-			encoded, err := json.Marshal(entry)
-			if err != nil || len(encoded)+1 > budget {
-				omitted += len(listed) - i
-				break
-			}
-			budget -= len(encoded) + 1
-			errs[key] = preview
-			if cut {
-				capped["source_errors."+key] = entry["source_errors."+key]
-			}
-		}
-		rec.Data["source_errors"] = errs
-		if omitted > 0 {
-			capped["source_errors"] = map[string]any{"entries_omitted": omitted}
-		}
-		if len(capped) > 0 {
-			rec.Data["size_capped_fields"] = capped
-		}
-	}
-	if len(stats.sourceIssues) > 0 {
-		// A full list does not set partial; an omitted issue that lost
-		// evidence still does, through partial().
-		listed := stats.sourceIssues
-		omitted := false
-		if len(listed) > tccMaxDiscoveryIssues {
-			listed = listed[:tccMaxDiscoveryIssues]
-			omitted = true
-		}
-		issues := make([]map[string]any, 0, len(listed))
-		for _, issue := range listed {
-			// Directory-service and filesystem text is unbounded: each value
-			// keeps the 4 KiB preview, with its length and digest when cut.
-			entry := map[string]any{"kind": issue.kind}
-			putBoundedJoinValue(entry, "path", issue.path)
-			putBoundedJoinValue(entry, "error", issue.err)
-			encoded, err := json.Marshal(entry)
-			if err != nil || len(encoded)+1 > budget {
-				omitted = true
-				break
-			}
-			budget -= len(encoded) + 1
-			issues = append(issues, entry)
-		}
-		rec.Data["source_issues"] = issues
-		if omitted {
-			rec.Data["source_issues_truncated"] = true
-		}
-	}
-	rec.Data["partial"] = stats.partial()
-	capRecordSize(&rec)
-	if rec.Data["evidence_partial"] == true {
-		// The guard capped a value, so the status record is incomplete
-		// evidence too; partial is its one completeness key (FIELD).
-		delete(rec.Data, "evidence_partial")
-		rec.Data["partial"] = true
-	}
-	return rec
-}
-
-// tccStatusIssuesMargin is reserved for the status record's own
-// source_errors and source_issues keys (the brackets, the key names,
-// source_issues_truncated, the omitted source_errors count, and partial)
-// when both are budgeted; it is 1 KiB, far above those ~170 bytes and well
-// inside the gap between tccSudoMaxRecordEncodedBytes and the 1 MiB
-// streamed-record limit.
-const tccStatusIssuesMargin = 1 << 10
-
-// tccStatusIssuesBudget returns the bytes the status record's failed sources
-// and issue list may take together: the record limit minus the record's
-// encoded size without them and minus tccStatusIssuesMargin. A record that
-// cannot be sized gets no budget.
-func tccStatusIssuesBudget(rec *types.Record) int {
-	b, err := rec.JSONLine()
-	if err != nil {
 		return 0
 	}
-	return max(tccSudoMaxRecordEncodedBytes-len(b)-tccStatusIssuesMargin, 0)
+	sources := slices.SortedFunc(maps.Keys(stats.sourceErrors), func(a, b string) int {
+		return cmp.Or(cmp.Compare(isPath(a), isPath(b)), strings.Compare(a, b))
+	})
+	for _, source := range sources {
+		st.SourceError(source, stats.sourceErrors[source])
+	}
+	// shared_home and home_without_account lose no evidence, so they do not
+	// set partial. The other kinds do: a home's database was not collected.
+	for _, issue := range stats.sourceIssues {
+		st.Issue(collection.Issue{Kind: issue.kind, Path: issue.path, Error: issue.err})
+	}
 }
 
 // --- label maps ---------------------------------------------------------------

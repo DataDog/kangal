@@ -37,10 +37,11 @@ const (
 	keychainItemsModuleName = "keychain_items"
 	keychainItemsCategory   = "system"
 
-	keychainRecordItem    = "keychain_item"
-	keychainRecordPartial = "collection_partial"
-	keychainRecordError   = "collection_error"
-	keychainRecordStatus  = "collection_status"
+	keychainRecordItem       = "keychain_item"
+	keychainRecordPartial    = "collection_partial"
+	keychainRecordClassQuery = "class_query"
+	keychainRecordDiscovery  = "discovery_issue"
+	keychainRecordStatus     = "collection_status"
 
 	errSecItemNotFound       = -25300
 	keychainDiscoveryTimeout = 5 * time.Second
@@ -113,6 +114,12 @@ type keychainDiscoveryIssue struct {
 	UID      uint64
 	Message  string
 	Metadata map[string]any
+	// Source is the source_errors key of a whole source that failed (a
+	// directory or a command). It is empty for a single item that failed.
+	Source string
+	// OutputKept is true when the failed command printed output that the
+	// module parsed. The source then has no collection_error record.
+	OutputKept bool
 }
 
 type keychainDiscoveryCoverage struct {
@@ -154,16 +161,19 @@ func (m keychainItemsModule) Stream(
 	_ *collection.Run,
 	emit func(types.Record) error,
 ) error {
-	// collectRecords may build a final status after an earlier emit failure.
-	// Cache that failure so the downstream callback is never invoked again.
-	var callbackErr error
-	return m.collectRecords(ctx, func(record types.Record) error {
-		if callbackErr != nil {
-			return callbackErr
-		}
-		callbackErr = emit(record)
-		return callbackErr
-	})
+	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      keychainItemsModuleName,
+		Category:    keychainItemsCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, emit)
+	stats := &keychainCollectionStats{}
+	// The Status sends every record. After a callback error, it does not
+	// call the callback again.
+	err := m.collectRecords(ctx, st, collectedAt, stats)
+	addKeychainStatus(st, stats)
+	return st.Finish(ctx, err)
 }
 
 type keychainCollectionStats struct {
@@ -183,8 +193,6 @@ type keychainCollectionStats struct {
 	ClassQueriesFailed    int
 	ItemsEmitted          int
 	ConversionIssues      int
-	PartialRecordsEmitted int
-	ErrorRecordsEmitted   int
 	ContextError          string
 	ClassOutcomes         []map[string]any
 }
@@ -193,30 +201,26 @@ func (s *keychainCollectionStats) countEmitted(record types.Record) {
 	switch record.Data["record_kind"] {
 	case keychainRecordItem:
 		s.ItemsEmitted++
-	case keychainRecordPartial:
-		s.PartialRecordsEmitted++
-	case keychainRecordError:
-		s.ErrorRecordsEmitted++
 	}
 }
 
-func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types.Record) error) error {
-	collectedAt := time.Now().UTC()
-	stats := &keychainCollectionStats{}
+// collectRecords sends the keychain records through st and fills stats.
+// It does not write the status record: Stream does that with Finish.
+func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.Status, collectedAt time.Time, stats *keychainCollectionStats) error {
 	emitRecord := func(record types.Record) error {
-		if err := emit(record); err != nil {
+		if err := st.Emit(record); err != nil {
 			return err
 		}
 		stats.countEmitted(record)
 		return nil
 	}
-	emitCanceledStatus := func() error {
+	stopIfCancelled := func() error {
 		err := ctx.Err()
 		if err == nil {
 			return nil
 		}
 		stats.ContextError = err.Error()
-		return errors.Join(err, emit(m.statusRecord(collectedAt, stats)))
+		return err
 	}
 	discover := m.discover
 	if discover == nil {
@@ -231,7 +235,7 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 		prepare = openKeychainStore
 	}
 
-	if err := emitCanceledStatus(); err != nil {
+	if err := stopIfCancelled(); err != nil {
 		return err
 	}
 
@@ -244,20 +248,15 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 	stats.StoresDiscovered = len(stores)
 	log.Debug().Int("stores", len(stores)).Int("issues", len(issues)).Msg("keychain_items: discovery complete")
 
-	if err := emitCanceledStatus(); err != nil {
+	if err := stopIfCancelled(); err != nil {
 		return err
 	}
 
 	for _, issue := range issues {
-		if err := emitCanceledStatus(); err != nil {
+		if err := stopIfCancelled(); err != nil {
 			return err
 		}
-		if issue.Kind == "unsupported" {
-			stats.UnsupportedStores++
-		} else {
-			stats.DiscoveryErrors++
-		}
-		if err := emitRecord(m.discoveryIssueRecord(issue, collectedAt)); err != nil {
+		if err := m.emitDiscoveryIssue(st, issue, collectedAt, stats); err != nil {
 			return err
 		}
 	}
@@ -270,7 +269,7 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 					stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(unprocessedStore, class, 0, 0, "not_attempted_context_canceled", stats.ContextError))
 				}
 			}
-			return errors.Join(ctxErr, emit(m.statusRecord(collectedAt, stats)))
+			return ctxErr
 		}
 
 		queryPath, cleanup, integrityIssues, prepareErr := prepare(store)
@@ -281,7 +280,7 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 					stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(unprocessedStore, class, 0, 0, "not_attempted_context_canceled", stats.ContextError))
 				}
 			}
-			return errors.Join(ctxErr, prepareErr, emit(m.statusRecord(collectedAt, stats)))
+			return errors.Join(ctxErr, prepareErr)
 		}
 		if prepareErr != nil {
 			stats.StoresFailed++
@@ -289,7 +288,10 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 				stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(store, class, 0, 0, "not_attempted_source_open_failed", prepareErr.Error()))
 			}
 			log.Debug().Err(prepareErr).Str("path", store.Path).Strs("integrity_issues", integrityIssues).Msg("keychain_items: verified source open failed")
-			if err := emitRecord(m.sourceOpenErrorRecord(store, integrityIssues, prepareErr, collectedAt)); err != nil {
+			for _, integrityIssue := range integrityIssues {
+				st.Issue(collection.Issue{Kind: "source_integrity", Path: store.Path, Error: integrityIssue, Account: store.Username})
+			}
+			if err := st.SourceFailure(store.Path, store.Path, "source_open", prepareErr); err != nil {
 				return err
 			}
 			continue
@@ -334,11 +336,11 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 					}
 					retErr = errors.Join(retErr, cleanupErr)
 					if !joinContextError() {
-						retErr = errors.Join(retErr, emitRecord(m.cleanupErrorRecord(store, cleanupErr, collectedAt)))
+						retErr = errors.Join(retErr, st.SourceFailure(store.Path, store.Path, "source_integrity_finalize", cleanupErr))
 					}
 				}
 			}()
-			return m.collectStore(ctx, func(record types.Record) error {
+			return m.collectStore(ctx, st, func(record types.Record) error {
 				storeRecords = append(storeRecords, record)
 				return nil
 			}, query, queryPath, store, collectedAt, stats)
@@ -355,22 +357,17 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, emit func(types
 					stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(unprocessedStore, class, 0, 0, "not_attempted_collection_stopped", storeErr.Error()))
 				}
 			}
-			if statusErr := emit(m.statusRecord(collectedAt, stats)); statusErr != nil {
-				return errors.Join(storeErr, statusErr)
-			}
 			return storeErr
 		}
 	}
 
 	log.Debug().Int("stores_queried", stats.StoresQueried).Int("items_emitted", stats.ItemsEmitted).Int("class_query_failures", stats.ClassQueriesFailed).Msg("keychain_items: collection complete")
-	if err := emitCanceledStatus(); err != nil {
-		return err
-	}
-	return emit(m.statusRecord(collectedAt, stats))
+	return stopIfCancelled()
 }
 
 func (m keychainItemsModule) collectStore(
 	ctx context.Context,
+	st *collection.Status,
 	emit func(types.Record) error,
 	query func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error),
 	queryPath string,
@@ -415,6 +412,7 @@ func (m keychainItemsModule) collectStore(
 			stats.ClassQueriesFailed++
 			stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(store, class, result.Status, 0, "error", err.Error()))
 			log.Debug().Err(err).Str("path", store.Path).Str("username", store.Username).Str("item_class", class.Name).Int32("os_status", result.Status).Msg("keychain_items: class query failed")
+			st.Issue(collection.Issue{Kind: "class_query", Path: store.Path, Error: class.Name + ": " + err.Error(), Account: store.Username})
 			if emitErr := emit(m.queryErrorRecord(store, class, result.Status, err, collectedAt)); emitErr != nil {
 				return emitErr
 			}
@@ -432,6 +430,7 @@ func (m keychainItemsModule) collectStore(
 			stats.ClassQueriesFailed++
 			statusErr := fmt.Errorf("Security.framework status %d", result.Status)
 			stats.ClassOutcomes = append(stats.ClassOutcomes, classOutcome(store, class, result.Status, 0, "error", statusErr.Error()))
+			st.Issue(collection.Issue{Kind: "class_query", Path: store.Path, Error: class.Name + ": " + statusErr.Error(), Account: store.Username})
 			if emitErr := emit(m.queryErrorRecord(store, class, result.Status, statusErr, collectedAt)); emitErr != nil {
 				return emitErr
 			}
@@ -457,6 +456,9 @@ func (m keychainItemsModule) collectStore(
 				return ctxErr
 			}
 			stats.ConversionIssues += len(conversionIssues)
+			for _, conversionIssue := range conversionIssues {
+				st.Issue(collection.Issue{Kind: "attribute_conversion", Path: store.Path, Error: conversionIssue.AttributePath + ": " + conversionIssue.Message, Account: store.Username})
+			}
 			if err := emit(record); err != nil {
 				return err
 			}
@@ -601,7 +603,7 @@ func discoverFileKeychains(ctx context.Context) ([]keychainStore, []keychainDisc
 			configured, err := configuredSearchList(ctx, owner)
 			if err != nil {
 				coverage.SearchListsFailed++
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: err.Error()})
+				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: "Security.framework"})
 			} else {
 				coverage.SearchListsSucceeded++
 				for _, helperIssue := range configured.Issues {
@@ -619,7 +621,7 @@ func discoverFileKeychains(ctx context.Context) ([]keychainStore, []keychainDisc
 		entries, err := os.ReadDir(root)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "filesystem_discovery", Path: root, Username: owner.Username, UID: owner.UID, Message: err.Error()})
+				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "filesystem_discovery", Path: root, Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: root})
 			}
 			continue
 		}
@@ -677,7 +679,7 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 	complete := err == nil
 	var issues []keychainDiscoveryIssue
 	if err != nil {
-		issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/usr/bin/dscl", Message: err.Error()})
+		issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/usr/bin/dscl", Message: err.Error(), Source: "dscl", OutputKept: len(out) > 0})
 	}
 	users := map[string]keychainUser{}
 	if len(out) > 0 {
@@ -692,7 +694,7 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 	entries, readErr := os.ReadDir("/Users")
 	if readErr != nil {
 		complete = false
-		issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/Users", Message: readErr.Error()})
+		issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/Users", Message: readErr.Error(), Source: "/Users"})
 	} else {
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "Shared" {
@@ -756,7 +758,7 @@ func parseDSCLKeychainUsers(data []byte) ([]keychainUser, []keychainDiscoveryIss
 	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&rows); err != nil {
 		return nil, []keychainDiscoveryIssue{{
 			Kind: "error", Stage: "user_discovery", Path: "/usr/bin/dscl",
-			Message: "decode structured dscl user output: " + err.Error(),
+			Message: "decode structured dscl user output: " + err.Error(), Source: "dscl",
 		}}, false
 	}
 	users := make([]keychainUser, 0, len(rows))
@@ -1151,6 +1153,12 @@ func (m keychainItemsModule) itemRecord(store keychainStore, class keychainItemC
 	if endpoint := internetPasswordEndpoint(class.Name, raw); endpoint != nil {
 		data["endpoint"] = endpoint
 	}
+	if len(issues) > 0 {
+		// A conversion issue means that the record keeps only a structural
+		// form of one or more values. A collection_partial record names
+		// each value.
+		data["evidence_partial"] = true
+	}
 
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, eventTime, eventTimeDesc, store.Path, cachedHostname(), store.Username, data), issues
 }
@@ -1330,29 +1338,15 @@ func baseKeychainRecord(kind string, store keychainStore, class keychainItemClas
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", store.Path, cachedHostname(), store.Username, data)
 }
 
+// queryErrorRecord is the record for one class query that failed. The store
+// can still give items of the other classes, so the record is an item record
+// with evidence_partial: true (R2).
 func (m keychainItemsModule) queryErrorRecord(store keychainStore, class keychainItemClass, status int32, queryErr error, collectedAt time.Time) types.Record {
-	record := baseKeychainRecord(keychainRecordError, store, class, collectedAt)
-	record.Data["stage"] = "sec_item_copy_matching"
+	record := baseKeychainRecord(keychainRecordClassQuery, store, class, collectedAt)
 	record.Data["os_status"] = status
-	record.Data["error"] = queryErr.Error()
+	record.Data["query_error"] = queryErr.Error()
 	record.Data["authentication_ui"] = "fail"
-	return record
-}
-
-func (m keychainItemsModule) sourceOpenErrorRecord(store keychainStore, integrityIssues []string, sourceErr error, collectedAt time.Time) types.Record {
-	record := baseKeychainRecord(keychainRecordError, store, keychainItemClass{Name: "all"}, collectedAt)
-	record.Data["stage"] = "source_open"
-	record.Data["error"] = sourceErr.Error()
-	record.Data["integrity_issues"] = integrityIssues
-	record.Data["source_discovery_provenance"] = store.Provenance
-	return record
-}
-
-func (m keychainItemsModule) cleanupErrorRecord(store keychainStore, cleanupErr error, collectedAt time.Time) types.Record {
-	record := baseKeychainRecord(keychainRecordError, store, keychainItemClass{Name: "all"}, collectedAt)
-	record.Data["stage"] = "source_integrity_finalize"
-	record.Data["error"] = cleanupErr.Error()
-	record.Data["source_integrity_verified"] = false
+	record.Data["evidence_partial"] = true
 	return record
 }
 
@@ -1366,72 +1360,99 @@ func (m keychainItemsModule) conversionIssueRecord(store keychainStore, class ke
 	return record
 }
 
-func (m keychainItemsModule) discoveryIssueRecord(issue keychainDiscoveryIssue, collectedAt time.Time) types.Record {
-	kind := keychainRecordError
-	if issue.Kind == "unsupported" {
-		kind = keychainRecordPartial
-	}
+// emitDiscoveryIssue sends one discovery issue. An unsupported store is
+// excluded by design (R6). A whole source that failed gets a
+// collection_error record (R1). A command that failed but printed usable
+// output gets only a source_errors entry. A single item that failed gets a
+// discovery_issue record with evidence_partial: true and a status issue
+// (R2).
+func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue keychainDiscoveryIssue, collectedAt time.Time, stats *keychainCollectionStats) error {
 	stage := issue.Stage
 	if stage == "" {
 		stage = "store_discovery"
 	}
-	data := map[string]any{"record_kind": kind, "stage": stage, "source_user_uid": issue.UID, "message": issue.Message, "source_store_metadata": issue.Metadata}
+	if issue.Kind == "unsupported" {
+		stats.UnsupportedStores++
+		return st.Excluded("unsupported_stores_excluded", issue.Path, issue.Message)
+	}
+	stats.DiscoveryErrors++
+	if issue.Source != "" {
+		if issue.Username != "" {
+			stage += " for user " + issue.Username
+		}
+		if issue.OutputKept {
+			st.SourceError(issue.Source, stage+": "+issue.Message)
+			return nil
+		}
+		path := ""
+		if filepath.IsAbs(issue.Path) {
+			path = issue.Path
+		}
+		return st.SourceFailure(issue.Source, path, stage, errors.New(issue.Message))
+	}
+	st.Issue(collection.Issue{Kind: stage, Path: issue.Path, Error: issue.Message, Account: issue.Username})
+	return st.Emit(m.discoveryIssueRecord(issue, stage, collectedAt))
+}
+
+func (m keychainItemsModule) discoveryIssueRecord(issue keychainDiscoveryIssue, stage string, collectedAt time.Time) types.Record {
+	data := map[string]any{
+		"record_kind":           keychainRecordDiscovery,
+		"stage":                 stage,
+		"discovery_error":       issue.Message,
+		"source_user_uid":       issue.UID,
+		"source_store_metadata": issue.Metadata,
+		"evidence_partial":      true,
+	}
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", issue.Path, cachedHostname(), issue.Username, data)
 }
 
-func (m keychainItemsModule) statusRecord(collectedAt time.Time, stats *keychainCollectionStats) types.Record {
+// addKeychainStatus writes the keychain fields and counters to the module
+// status. A failed store, class query, search list or discovery step and a
+// conversion issue each set partial through their _errors counter. An
+// unsupported store is excluded by design and does not set partial.
+func addKeychainStatus(st *collection.Status, stats *keychainCollectionStats) {
 	classNames := make([]string, 0, len(keychainItemClasses))
 	for _, class := range keychainItemClasses {
 		classNames = append(classNames, class.Name)
 	}
-	expectedQueries := stats.StoresQueried * len(keychainItemClasses)
-	complete := stats.UserDiscoveryComplete &&
-		stats.SearchListsFailed == 0 &&
-		stats.DiscoveryErrors == 0 &&
-		stats.UnsupportedStores == 0 &&
-		stats.ContextError == "" &&
-		stats.StoresDiscovered > 0 &&
-		stats.StoresQueried == stats.StoresDiscovered &&
-		stats.StoresFailed == 0 &&
-		stats.ClassQueriesAttempted == expectedQueries &&
-		len(stats.ClassOutcomes) == stats.StoresDiscovered*len(keychainItemClasses) &&
-		stats.ClassQueriesFailed == 0 &&
-		stats.ConversionIssues == 0
-	data := map[string]any{
-		"record_kind":                         keychainRecordStatus,
+	classOutcomes := stats.ClassOutcomes
+	if classOutcomes == nil {
+		classOutcomes = []map[string]any{}
+	}
+	for key, value := range map[string]any{
 		"strategy":                            "Security.framework SecItemCopyMatching",
 		"classes_requested":                   classNames,
 		"user_discovery_complete":             stats.UserDiscoveryComplete,
-		"configured_search_lists_attempted":   stats.SearchListsAttempted,
-		"configured_search_lists_succeeded":   stats.SearchListsSucceeded,
-		"configured_search_lists_failed":      stats.SearchListsFailed,
-		"discovery_errors":                    stats.DiscoveryErrors,
-		"stores_discovered":                   stats.StoresDiscovered,
-		"stores_queried":                      stats.StoresQueried,
-		"stores_failed":                       stats.StoresFailed,
-		"symlinks_discovered":                 stats.SymlinksDiscovered,
-		"unsupported_stores":                  stats.UnsupportedStores,
-		"class_queries_attempted":             stats.ClassQueriesAttempted,
-		"class_queries_succeeded":             stats.ClassQueriesSucceeded,
-		"class_queries_empty":                 stats.ClassQueriesEmpty,
-		"class_queries_failed":                stats.ClassQueriesFailed,
-		"items_emitted":                       stats.ItemsEmitted,
-		"conversion_issues":                   stats.ConversionIssues,
-		"partial_records_emitted":             stats.PartialRecordsEmitted,
-		"error_records_emitted":               stats.ErrorRecordsEmitted,
-		"context_error":                       stats.ContextError,
-		"class_outcomes":                      stats.ClassOutcomes,
+		"class_outcomes":                      classOutcomes,
 		"secret_values_requested":             false,
 		"references_requested":                false,
 		"persistent_references_requested":     false,
 		"authentication_ui":                   "fail",
 		"match_limit":                         "all",
 		"search_list":                         "one explicit file-based keychain per query",
-		"api_visible_metadata_complete":       complete,
 		"data_protection_keychains_supported": false,
 		"data_protection_keychains_reason":    "keychain-2.db stores are outside the proven file-based SecKeychainOpen collection path",
 		"acl_metadata_supported":              false,
 		"acl_metadata_reason":                 "excluded because the safe ACL proof-of-concept triggered interactive authorization",
+	} {
+		st.Set(key, value)
 	}
-	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", "", cachedHostname(), "", data)
+	for counter, n := range map[string]int{
+		"search_lists_attempted_count":  stats.SearchListsAttempted,
+		"search_lists_succeeded_count":  stats.SearchListsSucceeded,
+		"search_list_errors":            stats.SearchListsFailed,
+		"discovery_errors":              stats.DiscoveryErrors,
+		"stores_discovered_count":       stats.StoresDiscovered,
+		"stores_queried_count":          stats.StoresQueried,
+		"store_errors":                  stats.StoresFailed,
+		"symlinks_discovered_count":     stats.SymlinksDiscovered,
+		"class_queries_attempted_count": stats.ClassQueriesAttempted,
+		"class_queries_succeeded_count": stats.ClassQueriesSucceeded,
+		"class_queries_empty_count":     stats.ClassQueriesEmpty,
+		"class_query_errors":            stats.ClassQueriesFailed,
+		"items_emitted":                 stats.ItemsEmitted,
+		"conversion_errors":             stats.ConversionIssues,
+	} {
+		st.Add(counter, n)
+	}
 }

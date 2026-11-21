@@ -7,7 +7,7 @@ new: true
 **Evidence type**: Security.framework item attributes + filesystem metadata<br>
 **Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
 **Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -25,17 +25,48 @@ Kangal requests attributes for five item classes through Security.framework.[^2]
 
 One API-visible item attribute dictionary from one store and class. Binary attributes contain summaries, not raw bytes.
 
-### `collection_error`
+### `class_query`
 
-A discovery, source, query, or finalisation error. Use `stage`, the diagnostic, and the status counters to identify missing evidence.
+One class query that failed for one store. The record has `item_class`, `os_status`, `query_error`, `authentication_ui` and `evidence_partial: true`. The other classes of the store can still give items.
+
+### `discovery_issue`
+
+One discovery item that failed, for example a keychain candidate that failed validation, a home entry that is not a directory, or a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `source_store_metadata` and `evidence_partial: true`.
 
 ### `collection_partial`
 
-An unsupported store or an attribute-conversion issue. A parent item can exist while some source values are unavailable.
+One attribute-conversion issue. The parent `keychain_item` record has `evidence_partial: true`. The record has `stage`, `item_index`, `attribute_path`, `source_type` and `message`.
+
+### `excluded_entry`
+
+One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. It does not set `partial`.
+
+### `collection_error`
+
+One whole source that failed. The record has the standard shape: `source`, `error` and an optional `path`. The `error` text starts with the stage. The source is one of these:
+
+- the store path, when Kangal cannot open the store (`source_open`) or cannot complete the integrity check after the queries (`source_integrity_finalize`)
+- `dscl`, when the user discovery command fails or its output does not decode
+- `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
+- `Security.framework`, when the configured search list of a user is not available
+
+A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
 ### `collection_status`
 
-Final counters and class outcomes. Kangal attempts this record on cancellation and source-finalisation failure when output stays usable.
+The module writes one standard status record as its last record. See [Status record](../status-record.md) for the standard fields.
+
+This module adds:
+
+- the fixed query settings: `strategy`, `classes_requested`, `secret_values_requested`, `references_requested`, `persistent_references_requested`, `authentication_ui`, `match_limit` and `search_list`
+- the scope limits: `data_protection_keychains_supported`, `data_protection_keychains_reason`, `acl_metadata_supported` and `acl_metadata_reason`
+- the discovery result: `user_discovery_complete`, `search_lists_attempted_count`, `search_lists_succeeded_count`, `search_list_errors`, `discovery_errors`, `stores_discovered_count`, `symlinks_discovered_count` and `unsupported_stores_excluded`
+- the query result: `stores_queried_count`, `store_errors`, `class_queries_attempted_count`, `class_queries_succeeded_count`, `class_queries_empty_count`, `class_query_errors`, `conversion_errors` and `class_outcomes`
+- the record count: `items_emitted`
+
+Each failed class query, failed discovery item, attribute-conversion issue and store integrity issue is also a `source_issues` entry. The kinds are `class_query`, the discovery stage (for example `store_validation`), `attribute_conversion` and `source_integrity`.
+
+The Field reference below describes each field.
 
 ## Data formatting
 
@@ -43,7 +74,7 @@ Final counters and class outcomes. Kangal attempts this record on cancellation a
   Reserved source keys and non-string keys use wrappers. Conversion failures can leave values unavailable. See the wrapper reference below.
 - **Dates:** Core Foundation dates become an object with `value` and UTC `formatted` values. `event_time` prefers `mdat`, then `cdat`, then collection time.
 - **Binary attributes:** emitted as `{"type":"data","length":N,"sha1":"…","raw_value_emitted":false}`. Password data, key material, certificate DER, and arbitrary binary bytes are never emitted.
-- **Unknown values:** arrays and dictionaries are traversed recursively. Unsupported Core Foundation values and non-string dictionary keys are represented structurally and accompanied by a `collection_partial` record.
+- **Unknown values:** arrays and dictionaries are traversed recursively. Unsupported Core Foundation values and non-string dictionary keys are represented structurally and accompanied by a `collection_partial` record. The item record then has `evidence_partial: true`.
 - **Four-character values:** legacy file-based keychains can return short strings such as `htps`, `genp`, and `priv`. Kangal preserves them exactly. `endpoint.url` expands only a small known protocol set.
 
 ### Source snapshots and authentication
@@ -52,13 +83,13 @@ Each discovered file-based keychain is opened read-only with symlink and identit
 
 Kangal checks source identity, timestamps, size, and SHA-1 before and after the query. It attempts final checks and snapshot removal before record release.
 After a finalisation error, Kangal can release buffered records with `source_integrity_verified: false`.
-It then emits an error and status and stops later stores.
+It then emits a `collection_error` record and the status, and stops later stores.
 
 Cancellation or a callback error can interrupt this sequence. False can mean a cleanup failure or an integrity failure. The original keychain is never unlocked or modified.
 
 Authentication UI is disabled with `kSecUseAuthenticationUIFail`. Kangal retains this deprecated file-keychain control because an out-of-contract `LAContext`-only forced-secret probe displayed password UI and exceeded a 10-second timeout. The native guard also rejects secret and reference requests before it opens a keychain.
 
-Apple specifies that the fail mode returns `errSecInteractionNotAllowed` when authentication would be required.[^4] Such failures become `collection_error` records; Kangal never prompts. ACL metadata is excluded because its safety proof-of-concept triggered interactive authorization. Data-protection/iCloud `keychain-2.db` stores are also outside this file-based collection path and are surfaced as unsupported partial evidence.
+Apple specifies that the fail mode returns `errSecInteractionNotAllowed` when authentication would be required.[^4] Such failures become `class_query` records with `evidence_partial: true`; Kangal never prompts. ACL metadata is excluded because its safety proof-of-concept triggered interactive authorization. Data-protection/iCloud `keychain-2.db` stores are also outside this file-based collection path. Kangal writes an `excluded_entry` record for each one.
 
 ## Field reference
 
@@ -92,7 +123,7 @@ This does not prove secret access or secret usability.
 
 **collection_status conditions**
 
-A callback failure can prevent its release. Zero items alone does not prove there are no items. `api_visible_metadata_complete`, errors, and class outcomes show gaps in collection. Completeness covers API-visible metadata within this module's scope, not secrets, ACLs, or excluded stores.
+A callback failure can prevent its release. Zero items alone does not prove there are no items. `partial`, the `_errors` and `_skipped` counters, and class outcomes show gaps in collection. A status that is not partial covers API-visible metadata within this module's scope. It does not cover secrets, ACLs, or data-protection stores.
 
 ### `data.item_class`
 
@@ -339,51 +370,55 @@ True if any selected alias is a symlink. Only on item records.
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovery sources, such as `configured_search_list` and `filesystem_scan`. On items and source-open errors.
+Discovery sources, such as `configured_search_list` and `filesystem_scan`. Only on item records.
 
 ### `data.source_integrity_verified`
 
 **Source:** Security.framework attributes or source-store observation
 
-Result of finalisation before buffered record release. False can mean integrity or cleanup failure. Kangal includes this field on released buffered records and finalisation errors.
+Result of finalisation before buffered record release. False can mean integrity or cleanup failure. Kangal includes this field on released `keychain_item` and `class_query` records.
 
 ### `data.stage`
 
 **Source:** Security.framework attributes or source-store observation
 
-Diagnostic phase: `user_discovery`, `configured_search_list`, `filesystem_discovery`, `store_validation`, `store_discovery`, `source_open`, `source_integrity_finalize`, `sec_item_copy_matching`, or `attribute_conversion`.
+Diagnostic phase on `discovery_issue` and `collection_partial` records: `user_discovery`, `configured_search_list`, `filesystem_discovery`, `store_validation`, `store_discovery`, or `attribute_conversion`.
 
-### `data.error`
+### `data.discovery_error`
 
 **Source:** Security.framework attributes or source-store observation
 
-Error detail on query/source/finalisation errors.
+Error text on `discovery_issue` records.
+
+### `data.query_error`
+
+**Source:** Security.framework attributes or source-store observation
+
+Error text on `class_query` records.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+`true` on a record that keeps only part of its evidence: a `keychain_item` record with an attribute-conversion issue, a `class_query` record and a `discovery_issue` record. Each such record sets `partial` on the status.
 
 ### `data.message`
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovery diagnostic or attribute-conversion detail.
+Attribute-conversion detail on `collection_partial` records.
 
 ### `data.os_status`
 
 **Source:** Security.framework attributes or source-store observation
 
-Security.framework status on query errors.
+Security.framework status on `class_query` records.
 
 ### `data.authentication_ui`
 
 **Source:** Security.framework attributes or source-store observation
 
-Fixed `fail` on query errors and status.
-
-Fixed `fail`.
-
-### `data.integrity_issues`
-
-**Source:** Security.framework attributes or source-store observation
-
-Source-open mismatches. Always on source-open errors, including null when no specific issue is available.
+Fixed `fail` on `class_query` records and status.
 
 ### `data.attribute_path`
 
@@ -412,7 +447,7 @@ The tables use full paths unless they state a container prefix. Kangal includes 
 
 Known source attribute keys and their meanings follow. Kangal also keeps other source keys after conversion.[^6]
 
-All paths below are directly inside `data` on `collection_status`. Kangal always includes these fields, including empty strings or null arrays where stated.
+All paths below are directly inside `data` on `collection_status`. Kangal always includes these fields.
 
 Each `data.class_outcomes[]` object contains:
 
@@ -428,7 +463,7 @@ Each `data.class_outcomes[]` object contains:
 | `partially_processed_context_canceled` | Cancellation interrupted item processing, possibly before the first item |
 
 A query can finish before cancellation prevents buffered record release. Thus, class outcomes and query counts can include items not released in `items_emitted`.
-Completeness does not extend to secrets, ACLs, or data-protection/iCloud stores.
+A status that is not partial does not cover secrets, ACLs, or data-protection/iCloud stores.
 
 ### `hostname`
 
@@ -454,83 +489,83 @@ The five requested class names.
 
 Structured directory discovery and fallback coverage result.
 
-### `data.configured_search_lists_attempted`
+### `data.search_lists_attempted_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Per-user search-list requests attempted.
 
-### `data.configured_search_lists_succeeded`
+### `data.search_lists_succeeded_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Successful search-list requests.
 
-### `data.configured_search_lists_failed`
+### `data.search_list_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Failed search-list requests.
+Failed search-list requests. A value above 0 sets `partial`.
 
 ### `data.discovery_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Non-unsupported discovery issues processed.
+Discovery issues that are not unsupported stores: `discovery_issue` records and failed discovery sources. A value above 0 sets `partial`.
 
-### `data.stores_discovered`
+### `data.stores_discovered_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Distinct discovered file stores.
 
-### `data.stores_queried`
+### `data.stores_queried_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Stores successfully prepared for class queries.
 
-### `data.stores_failed`
+### `data.store_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Stores with a source, query, or finalisation failure.
+Stores with a source, class query, or finalisation failure. A value above 0 sets `partial`.
 
-### `data.symlinks_discovered`
+### `data.symlinks_discovered_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Queried stores with at least one symlink alias.
 
-### `data.unsupported_stores`
+### `data.unsupported_stores_excluded`
 
 **Source:** Security.framework attributes or source-store observation
 
-Unsupported discovery issues processed.
+Unsupported stores that Kangal found and did not query by design. Each one has an `excluded_entry` record. It does not set `partial`.
 
-### `data.class_queries_attempted`
+### `data.class_queries_attempted_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Class queries started.
 
-### `data.class_queries_succeeded`
+### `data.class_queries_succeeded_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Queries completed successfully, including empty results.
 
-### `data.class_queries_empty`
+### `data.class_queries_empty_count`
 
 **Source:** Security.framework attributes or source-store observation
 
 Successful queries with no items.
 
-### `data.class_queries_failed`
+### `data.class_query_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Class query errors.
+Class query errors. A value above 0 sets `partial`.
 
 ### `data.items_emitted`
 
@@ -538,35 +573,17 @@ Class query errors.
 
 Item records accepted by the output callback.
 
-### `data.conversion_issues`
+### `data.conversion_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Conversion issues found during query processing.
-
-### `data.partial_records_emitted`
-
-**Source:** Security.framework attributes or source-store observation
-
-Partial records accepted by the output callback.
-
-### `data.error_records_emitted`
-
-**Source:** Security.framework attributes or source-store observation
-
-Error records accepted by the output callback.
-
-### `data.context_error`
-
-**Source:** Security.framework attributes or source-store observation
-
-Context error, or empty after collection completes.
+Conversion issues found during query processing. A value above 0 sets `partial`.
 
 ### `data.class_outcomes`
 
 **Source:** Security.framework attributes or source-store observation
 
-Per-store/class processing results. Null when none exist.
+Per-store/class processing results. An empty array when none exist.
 
 ### `data.secret_values_requested`
 
@@ -597,12 +614,6 @@ Fixed `all`.
 **Source:** Security.framework attributes or source-store observation
 
 Fixed `one explicit file-based keychain per query`.
-
-### `data.api_visible_metadata_complete`
-
-**Source:** Security.framework attributes or source-store observation
-
-Overall in-scope result. False for discovery, unsupported-store, source, query, conversion, or cancellation gaps, or no stores.
 
 ### `data.data_protection_keychains_supported`
 
