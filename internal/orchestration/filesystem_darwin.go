@@ -337,7 +337,16 @@ func (s *filesystemSource) Prepare(ctx context.Context) error {
 	s.prepared = true
 	s.mu.Unlock()
 
-	if err := errors.Join(context.Cause(ctx), context.Cause(s.ctx)); err != nil {
+	// A Prepare that fails only because the caller or the collection context
+	// is cancelled is not a source failure (R12). Return the cancellation,
+	// not a PrepareError.
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, errFilesystemLastRelease) {
+		return cause
+	}
+	if err := context.Cause(s.ctx); err != nil {
 		summary := collection.FilesystemSummary{
 			QueueCapacity: cap(s.consumers[0].queue),
 			PrepareError:  err.Error(),

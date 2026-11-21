@@ -103,6 +103,9 @@ const (
 	resourcePreparing resourceStatus = iota
 	resourceReady
 	resourceFailed
+	// resourceCancelled is a source whose Prepare or Run stopped only because
+	// the collection was cancelled. It is not a failure.
+	resourceCancelled
 )
 
 type sourceState struct {

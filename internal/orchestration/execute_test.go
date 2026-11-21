@@ -825,6 +825,96 @@ func TestCancellationWhileSourcePreparingUnblocksEverything(t *testing.T) {
 	}
 }
 
+// A Prepare that fails only because the collection is cancelled is not a
+// source failure (R12): the source and its consumers are not reported as
+// failed, and Execute still returns the cancellation.
+func TestCancelledPrepareDoesNotFailSourceConsumers(t *testing.T) {
+	prepareStarted := make(chan struct{})
+	source := &testLiveSource{
+		prepare: func(ctx context.Context) error {
+			close(prepareStarted)
+			<-ctx.Done()
+			return context.Cause(ctx)
+		},
+	}
+	providers := resourceProviders{filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+		return source, nil, nil
+	}}
+	stats := NewStats(nil)
+	plan, err := build([]registry.Module{testModule{name: "dependent", plan: filesystemPlan()}}, 1, providers, stats)
+	if err != nil {
+		t.Fatalf("build() error = %v, want nil", err)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { result <- executePlan(ctx, plan) }()
+	waitSignal(t, prepareStarted, "source preparation")
+	cancel()
+	err = waitResult(t, result)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute() error = %v, want context.Canceled", err)
+	}
+	for _, unwanted := range []string{"source failed filesystem", "module failed dependent"} {
+		if observer.has(unwanted) {
+			t.Errorf("observer events have %q after a cancelled prepare: %v", unwanted, observer.snapshot())
+		}
+	}
+	if failed := stats.Failed(); len(failed) != 0 {
+		t.Errorf("stats failed modules = %v after a cancelled prepare, want none", failed)
+	}
+}
+
+// A source Run that stops only because the collection is cancelled is not a
+// source failure (R12): the source and its consumers are not reported as
+// failed, and Execute still returns the cancellation.
+func TestCancelledSourceRunDoesNotFailSourceConsumers(t *testing.T) {
+	runStarted := make(chan struct{})
+	source := &testLiveSource{
+		run: func(ctx context.Context) error {
+			close(runStarted)
+			<-ctx.Done()
+			return context.Cause(ctx)
+		},
+	}
+	providers := resourceProviders{filesystem: func(context.Context, filesystemRequest) (liveSource, collection.RunOption, error) {
+		return source, nil, nil
+	}}
+	consumer := testModule{
+		name: "dependent",
+		plan: filesystemPlan(),
+		stream: func(ctx context.Context, _ *collection.Run, _ func(types.Record) error) error {
+			<-ctx.Done()
+			return nil
+		},
+	}
+	stats := NewStats(nil)
+	plan, err := build([]registry.Module{consumer}, 1, providers, stats)
+	if err != nil {
+		t.Fatalf("build() error = %v, want nil", err)
+	}
+	observer := &recordingObserver{}
+	plan.SetObserver(observer)
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() { result <- executePlan(ctx, plan) }()
+	waitSignal(t, runStarted, "source run")
+	cancel()
+	err = waitResult(t, result)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute() error = %v, want context.Canceled", err)
+	}
+	for _, unwanted := range []string{"source failed filesystem", "module failed dependent"} {
+		if observer.has(unwanted) {
+			t.Errorf("observer events have %q after a cancelled source run: %v", unwanted, observer.snapshot())
+		}
+	}
+	if failed := stats.Failed(); len(failed) != 0 {
+		t.Errorf("stats failed modules = %v after a cancelled source run, want none", failed)
+	}
+}
+
 func TestCleanupErrorsAreJoinedInDeterministicOrder(t *testing.T) {
 	errSHA1 := errors.New("sha1 close")
 	errCodeSign := errors.New("codesign close")

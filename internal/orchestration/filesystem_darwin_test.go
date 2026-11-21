@@ -1114,8 +1114,51 @@ func TestFilesystemPrepareDoesNotDiscoverOrWalk(t *testing.T) {
 	}
 }
 
-func TestFilesystemPrepareFailureReturnsTypedErrorAndSummary(t *testing.T) {
-	source, handles, err := newFilesystemSource(
+// TestFilesystemPrepareCancellationIsNotSourceFailure covers R12: a Prepare
+// that fails only because the caller or collection context is cancelled
+// returns the cancellation. It is not a prepare-phase source error and it
+// sends no terminal summary with a PrepareError.
+func TestFilesystemPrepareCancellationIsNotSourceFailure(t *testing.T) {
+	newSource := func(t *testing.T, ctx context.Context) *filesystemSource {
+		t.Helper()
+		source, _, err := newFilesystemSource(
+			ctx,
+			filesystemTestRequest("ide_automation"),
+			func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
+			filesystemTestWalkDir,
+			2,
+			2,
+		)
+		if err != nil {
+			t.Fatalf("newFilesystemSource() error = %v", err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		return source
+	}
+	prepareCause := errors.New("prepare canceled")
+
+	t.Run("caller context cancelled", func(t *testing.T) {
+		source := newSource(t, t.Context())
+		prepareCtx, cancel := context.WithCancelCause(t.Context())
+		cancel(prepareCause)
+		err := source.Prepare(prepareCtx)
+		assertFilesystemPrepareCancelled(t, source, err, prepareCause)
+	})
+
+	t.Run("collection context cancelled", func(t *testing.T) {
+		collectionCtx, cancel := context.WithCancelCause(t.Context())
+		source := newSource(t, collectionCtx)
+		cancel(prepareCause)
+		err := source.Prepare(t.Context())
+		assertFilesystemPrepareCancelled(t, source, err, prepareCause)
+	})
+}
+
+// TestFilesystemPrepareOnReleasedSourceIsSourceFailure is the regression guard
+// for a real prepare failure: the collection is live, but every consumer was
+// released before Prepare.
+func TestFilesystemPrepareOnReleasedSourceIsSourceFailure(t *testing.T) {
+	source, _, err := newFilesystemSource(
 		t.Context(),
 		filesystemTestRequest("ide_automation"),
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
@@ -1127,23 +1170,32 @@ func TestFilesystemPrepareFailureReturnsTypedErrorAndSummary(t *testing.T) {
 		t.Fatalf("newFilesystemSource() error = %v", err)
 	}
 	t.Cleanup(func() { _ = source.Close() })
-
-	prepareCtx, cancel := context.WithCancelCause(t.Context())
-	prepareCause := errors.New("prepare canceled")
-	cancel(prepareCause)
-	err = source.Prepare(prepareCtx)
+	source.Release("ide_automation")
+	err = source.Prepare(t.Context())
 	var sourceErr *collection.FilesystemSourceError
-	if !errors.As(err, &sourceErr) || sourceErr.Phase != collection.FilesystemErrorPrepare || !errors.Is(err, prepareCause) {
-		t.Fatalf("Prepare() error = %T %v, want typed prepare error wrapping cause", err, err)
+	if !errors.As(err, &sourceErr) || sourceErr.Phase != collection.FilesystemErrorPrepare || !errors.Is(err, errFilesystemLastRelease) {
+		t.Fatalf("Prepare() error = %T %v, want typed prepare error wrapping the last-release cause", err, err)
 	}
+}
 
-	result := consumeFilesystem(t, handles["ide_automation"])
-	got := receiveFilesystemResult(t, result)
-	if got.err != nil {
-		t.Fatalf("Consume() error = %v", got.err)
+func assertFilesystemPrepareCancelled(t *testing.T, source *filesystemSource, err, cause error) {
+	t.Helper()
+	var sourceErr *collection.FilesystemSourceError
+	if errors.As(err, &sourceErr) {
+		t.Fatalf("Prepare() error = %v, want the cancellation, not a source error", err)
 	}
-	if got.summary.PrepareError == "" || got.summary.QueueCapacity != 2 {
-		t.Errorf("prepare summary = %+v", got.summary)
+	if !errors.Is(err, cause) {
+		t.Fatalf("Prepare() error = %v, want cause %v", err, cause)
+	}
+	for _, consumer := range source.consumers {
+		select {
+		case delivery := <-consumer.queue:
+			if delivery.terminal && delivery.summary.PrepareError != "" {
+				t.Fatalf("consumer %s terminal summary PrepareError = %q after cancellation, want none",
+					consumer.moduleName, delivery.summary.PrepareError)
+			}
+		default:
+		}
 	}
 }
 

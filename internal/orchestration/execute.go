@@ -146,6 +146,15 @@ func (p *Plan) Execute(
 	handlePrepareResult := func(result prepareResult) {
 		preparingSources--
 		state := resources.source(result.mask)
+		if collection.CancelledFailure(ctx, result.err) {
+			// A Prepare that fails only because the collection is cancelled
+			// is not a source failure (R12): do not report the source or its
+			// consumers as failed. The cancellation branch of the loop below
+			// records the run's cancellation.
+			state.status = resourceCancelled
+			log.Debug().Err(result.err).Str("resource", state.name).Msg("shared resource preparation cancelled")
+			return
+		}
 		if result.err != nil {
 			state.status = resourceFailed
 			if p.observer != nil {
@@ -188,6 +197,15 @@ func (p *Plan) Execute(
 			if p.observer != nil {
 				p.observer.SourceDone(state.name)
 			}
+			return
+		}
+		if collection.CancelledFailure(ctx, result.err) {
+			// A worker that stops only because the collection is cancelled is
+			// not a source failure (R12): do not report the source or its
+			// consumers as failed. The cancellation branch of the loop records
+			// the run's cancellation.
+			state.status = resourceCancelled
+			log.Debug().Err(result.err).Str("resource", state.name).Msg("shared resource worker cancelled")
 			return
 		}
 		if p.observer != nil {

@@ -562,36 +562,18 @@ func TestUnifiedLogSourceEarlyReleaseDoesNotStopRemainingConsumer(t *testing.T) 
 
 func TestUnifiedLogSourceReportsStartReadAndWaitPhases(t *testing.T) {
 	t.Run("prepare", func(t *testing.T) {
+		// A real prepare failure: the collection is live, but every consumer
+		// was released before Prepare. A cancelled Prepare is covered by
+		// TestUnifiedLogPrepareCancellationIsNotSourceFailure.
 		runner := &unifiedLogRunnerCapture{}
-		request := unifiedLogRequest{
-			interests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll},
-			end:       time.Unix(1, 0),
-			consumers: []sourceConsumer{{
-				moduleName:          "unifiedlogs",
-				unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll},
-			}},
-		}
-		source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = source.Close() })
-
-		prepareCtx, cancel := context.WithCancel(t.Context())
-		cancel()
-		err = source.Prepare(prepareCtx)
+		source.Release("unifiedlogs")
+		err = source.Prepare(t.Context())
 		assertUnifiedLogSourceError(t, err, collection.UnifiedLogErrorPrepare, context.Canceled)
-
-		summary, consumeErr := handles["unifiedlogs"].Consume(t.Context(), func(collection.UnifiedLogItem) error {
-			t.Fatal("Prepare failure delivered an item")
-			return nil
-		})
-		if consumeErr != nil {
-			t.Fatalf("Consume() error = %v, want nil", consumeErr)
-		}
-		if summary.PrepareError == "" {
-			t.Fatalf("terminal summary = %+v, want PrepareError", summary)
-		}
 		if runner.calls != 0 {
 			t.Fatalf("runner calls = %d, want 0", runner.calls)
 		}
@@ -827,6 +809,252 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 			t.Fatalf("Run() after collection cancellation = %v, want context.Canceled", err)
 		}
 	})
+}
+
+// TestUnifiedLogPrepareCancellationIsNotSourceFailure covers R12: a Prepare
+// that fails only because the caller or collection context is cancelled
+// returns the cancellation. It is not a prepare-phase source error and it
+// sends no terminal summary with a PrepareError.
+func TestUnifiedLogPrepareCancellationIsNotSourceFailure(t *testing.T) {
+	prepareCause := errors.New("prepare canceled")
+
+	t.Run("caller context cancelled", func(t *testing.T) {
+		runner := &unifiedLogRunnerCapture{}
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		prepareCtx, cancel := context.WithCancelCause(t.Context())
+		cancel(prepareCause)
+		err = source.Prepare(prepareCtx)
+		assertUnifiedLogPrepareCancelled(t, source, err, prepareCause)
+		if runner.calls != 0 {
+			t.Fatalf("runner calls = %d, want 0", runner.calls)
+		}
+	})
+
+	t.Run("collection context cancelled", func(t *testing.T) {
+		runner := &unifiedLogRunnerCapture{}
+		collectionCtx, cancel := context.WithCancelCause(t.Context())
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		cancel(prepareCause)
+		err = source.Prepare(t.Context())
+		assertUnifiedLogPrepareCancelled(t, source, err, prepareCause)
+		if runner.calls != 0 {
+			t.Fatalf("runner calls = %d, want 0", runner.calls)
+		}
+	})
+}
+
+func assertUnifiedLogPrepareCancelled(t *testing.T, source *unifiedLogSource, err, cause error) {
+	t.Helper()
+	var sourceErr *collection.UnifiedLogSourceError
+	if errors.As(err, &sourceErr) {
+		t.Fatalf("Prepare() error = %v, want the cancellation, not a source error", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("Prepare() error = %v, want cause %v", err, cause)
+	}
+	for _, consumer := range source.consumers {
+		select {
+		case delivery := <-consumer.queue:
+			if delivery.terminal && delivery.summary.PrepareError != "" {
+				t.Fatalf("consumer %s terminal summary PrepareError = %q after cancellation, want none",
+					consumer.moduleName, delivery.summary.PrepareError)
+			}
+		default:
+		}
+	}
+}
+
+// TestUnifiedLogSourceCollectionCancelIsNotSourceFailure covers R12: when the
+// collection context is cancelled, the stopped log process and the cancelled
+// read are not source failures. An independent failure stays a source error.
+func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
+	// killedOnCancelRunner fakes a log process that the cancellation stops:
+	// stdout closes with the cancel cause and wait returns the exec-style
+	// error of a killed process.
+	killedOnCancelRunner := func(started chan<- struct{}) unifiedLogRunner {
+		return func(ctx context.Context, _ []string, _ []string) (*unifiedLogProcess, error) {
+			stdout, writer := io.Pipe()
+			close(started)
+			go func() {
+				<-ctx.Done()
+				_ = writer.CloseWithError(context.Cause(ctx))
+			}()
+			return &unifiedLogProcess{
+				stdout: stdout,
+				wait: func() error {
+					<-ctx.Done()
+					return errors.New("signal: killed")
+				},
+				stderr: func() (string, bool) { return "", false },
+			}, nil
+		}
+	}
+
+	t.Run("collection cancel while the process runs", func(t *testing.T) {
+		started := make(chan struct{})
+		collectionCtx, cancelCollection := context.WithCancel(t.Context())
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), killedOnCancelRunner(started), 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		if err := source.Prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runResult := make(chan error, 1)
+		go func() { runResult <- source.Run(t.Context()) }()
+		waitUnifiedLogSignal(t, started, "Unified Log process start")
+		cancelCollection()
+		runErr := receiveUnifiedLogError(t, runResult)
+		var sourceErr *collection.UnifiedLogSourceError
+		if errors.As(runErr, &sourceErr) {
+			t.Fatalf("Run() after collection cancel = %v, want the cancellation, not a source error", runErr)
+		}
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("Run() after collection cancel = %v, want context.Canceled", runErr)
+		}
+		assertNoUnifiedLogTerminalFailure(t, source)
+	})
+
+	t.Run("collection cancel before the process starts", func(t *testing.T) {
+		runnerEntered := make(chan struct{})
+		runner := func(ctx context.Context, _ []string, _ []string) (*unifiedLogProcess, error) {
+			close(runnerEntered)
+			<-ctx.Done()
+			return nil, context.Cause(ctx)
+		}
+		collectionCtx, cancelCollection := context.WithCancel(t.Context())
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		if err := source.Prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runResult := make(chan error, 1)
+		go func() { runResult <- source.Run(t.Context()) }()
+		waitUnifiedLogSignal(t, runnerEntered, "Unified Log runner entry")
+		cancelCollection()
+		runErr := receiveUnifiedLogError(t, runResult)
+		var sourceErr *collection.UnifiedLogSourceError
+		if errors.As(runErr, &sourceErr) {
+			t.Fatalf("Run() after collection cancel during start = %v, want the cancellation, not a source error", runErr)
+		}
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("Run() after collection cancel during start = %v, want context.Canceled", runErr)
+		}
+		assertNoUnifiedLogTerminalFailure(t, source)
+	})
+
+	t.Run("independent wait error while the collection is live", func(t *testing.T) {
+		errWait := errors.New("independent wait failure")
+		runner := func(context.Context, []string, []string) (*unifiedLogProcess, error) {
+			return &unifiedLogProcess{
+				stdout: io.NopCloser(strings.NewReader("")),
+				wait:   func() error { return errWait },
+				stderr: func() (string, bool) { return "", false },
+			}, nil
+		}
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		if err := source.Prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runErr := source.Run(t.Context())
+		assertUnifiedLogSourceError(t, runErr, collection.UnifiedLogErrorWait, errWait)
+		summary := receiveUnifiedLogTerminalSummary(t, source)
+		if !strings.Contains(summary.WaitError, errWait.Error()) {
+			t.Fatalf("terminal summary WaitError = %q, want %q", summary.WaitError, errWait)
+		}
+	})
+
+	t.Run("independent wait error after collection cancel", func(t *testing.T) {
+		errWait := errors.New("independent wait failure")
+		started := make(chan struct{})
+		runner := func(ctx context.Context, _ []string, _ []string) (*unifiedLogProcess, error) {
+			close(started)
+			return &unifiedLogProcess{
+				stdout: io.NopCloser(strings.NewReader("")),
+				wait: func() error {
+					<-ctx.Done()
+					return errWait
+				},
+				stderr: func() (string, bool) { return "", false },
+			}, nil
+		}
+		collectionCtx, cancelCollection := context.WithCancel(t.Context())
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		if err := source.Prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		runResult := make(chan error, 1)
+		go func() { runResult <- source.Run(t.Context()) }()
+		waitUnifiedLogSignal(t, started, "Unified Log process start")
+		cancelCollection()
+		runErr := receiveUnifiedLogError(t, runResult)
+		assertUnifiedLogSourceError(t, runErr, collection.UnifiedLogErrorWait, errWait)
+		summary := receiveUnifiedLogTerminalSummary(t, source)
+		if !strings.Contains(summary.WaitError, errWait.Error()) {
+			t.Fatalf("terminal summary WaitError = %q, want %q", summary.WaitError, errWait)
+		}
+	})
+}
+
+// assertNoUnifiedLogTerminalFailure fails when Run sent a terminal summary
+// with a source failure to a consumer queue.
+func assertNoUnifiedLogTerminalFailure(t *testing.T, source *unifiedLogSource) {
+	t.Helper()
+	for _, consumer := range source.consumers {
+		for {
+			select {
+			case delivery := <-consumer.queue:
+				if !delivery.terminal {
+					continue
+				}
+				s := delivery.summary
+				if s.StartError != "" || s.ReadError != "" || s.WaitError != "" {
+					t.Fatalf("consumer %s terminal summary has a source failure after collection cancel: start=%q read=%q wait=%q",
+						consumer.moduleName, s.StartError, s.ReadError, s.WaitError)
+				}
+				continue
+			default:
+			}
+			break
+		}
+	}
+}
+
+// receiveUnifiedLogTerminalSummary returns the terminal summary that Run sent
+// to the first consumer queue.
+func receiveUnifiedLogTerminalSummary(t *testing.T, source *unifiedLogSource) collection.UnifiedLogSummary {
+	t.Helper()
+	for {
+		select {
+		case delivery := <-source.consumers[0].queue:
+			if delivery.terminal {
+				return delivery.summary
+			}
+		default:
+			t.Fatal("no terminal Unified Log summary in the consumer queue")
+			return collection.UnifiedLogSummary{}
+		}
+	}
 }
 
 func TestUnifiedLogReleaseWaitClassification(t *testing.T) {
