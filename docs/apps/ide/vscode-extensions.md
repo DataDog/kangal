@@ -26,7 +26,7 @@ Kangal reads manifests, matching index entries and directory metadata from fixed
 The module emits one extension record for each extension directory. The record has no `record_kind`.
 When Kangal cannot read or parse the manifest, the record has `manifest_error` and the directory fields only. See [`data.manifest_error`](#datamanifest_error).
 An unreadable extensions root gives a `collection_error` record.
-If the index cannot be read or decoded, a `collection_error` record shows it, and extension records have no index enrichment.
+If Kangal cannot read or decode the index, a `collection_error` record shows it, and extension records have no index enrichment.
 An empty result with `partial: false` does not prove that no extensions exist.
 The module can read extension directories and manifests through symbolic links.
 

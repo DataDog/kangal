@@ -271,7 +271,7 @@ Expected symlink non-traversal does not create this record.
 
 **collection_status conditions**
 
-A cancelled run still writes the status record. An output failure stops collection without a status record. Without that record, full coverage is not known. Previously emitted records
+A cancelled run still writes the status record. An output failure stops collection without a status record. Without that record, an analyst cannot know if coverage is full. Previously emitted records
 contain evidence. An entry metadata problem can produce two records. The `filesystem_entry`
 preserves the partial metadata that was available. The related
 `coverage_error` preserves the failure. These records describe different facts

@@ -55,7 +55,7 @@ The last record of the run. It uses the [standard status record](../status-recor
 - `plist_errors`: `file` records with `plist_error` and `evidence_partial`. Each one is also a `plist` issue in `source_issues`.
 - `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
 
-A symbolic link is not followed by design. Its `file` record has `plist_error`, and the status has a `symlink_not_followed` issue. That issue does not set `partial`.
+Kangal does not follow a symbolic link, by design. Its `file` record has `plist_error`, and the status has a `symlink_not_followed` issue. That issue does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
 In the field reference, "Always" means on every `file` and `entry` record.
@@ -160,13 +160,13 @@ Stat, integrity, size, read, decode, or array-type diagnostic. Only on failure.
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, in base64. Only on `file` records with a decode error. Then no evidence is missing.
+All bytes of a plist that does not decode, in base64. Only `file` records with a decode error have this field. Then no evidence is missing.
 
 ### `data.evidence_partial`
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence: a failed `Lstat`, a non-regular file, a plist above the size limit, a failed read, or a relaunch value that is not an array. Not on a decode error with `plist_raw_base64`, and not on a symbolic link. Only on `file` records.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 

@@ -19,7 +19,7 @@ The `at` service stores commands for scheduled execution. Job files can exist ev
 
 Kangal reads job and output spools, access-control files, the `atq` queue, and `atrun` state. It compares queue entries with files and keeps command failures and unmatched jobs. It does not follow links for content reads.
 
-A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record with `read_error` and `evidence_partial: true`. An absent source is counted in `artifacts_excluded`. Two directory paths that resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`, are read one time. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
+A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record with `read_error` and `evidence_partial: true`. The module counts an absent source in `artifacts_excluded`. Two directory paths can resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`. Kangal reads that directory one time. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
 
 ## Record kinds
 
@@ -39,7 +39,7 @@ One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` co
 
 ### `collection_error`
 
-One record for each source that failed. It has the [standard `collection_error` fields](../status-record.md): `source` (the path, `launchctl` or `atq`), `error` (`<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`) and `path` (only for a file or a directory). The sources are the access-control files, the job and output spool directories, the files in them that Kangal cannot `lstat`, the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+One record for each source that failed. It has the [standard `collection_error` fields](../status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
 
 These are not source failures:
 
@@ -110,13 +110,13 @@ Record role: `file`, `job`, `atrun_daemon`, `collection_error`, or `collection_s
 
 **Source:** Job, control, or output spool artifact and collection result
 
-File path. Not included on command-only jobs or `atrun_daemon`.
+File path. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.canonical_source_path`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Path used for deduplication. For a symlink, this is the link path, not its target. Not included on command-only jobs or `atrun_daemon`.
+Path used for deduplication. For a symlink, this is the link path, not its target. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.job_filename`
 
@@ -128,7 +128,7 @@ Job file basename. Included only on file-backed jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Metadata on file-backed records. Not included on command-only jobs or `atrun_daemon`.
+Metadata on file-backed records. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.file.path`
 
@@ -248,7 +248,7 @@ Read failure, link refusal, or integrity failure. Content fields are not include
 
 **Source:** Collection result
 
-`true` when the record misses evidence: the content read failed, the record keeps only a prefix of the output spool content or of the command output, `at -c` failed for a job with no spool file content, or the atrun plist was not read. Not included otherwise. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
+`true` when the record misses evidence. The content read failed, or the record keeps only a prefix of the output spool content or of the command output. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -386,37 +386,37 @@ Whether the decoded filename has canonical form. Included when filename fields a
 
 **Source:** Job shell-wrapper body
 
-User ID text from the job body, not the numeric file-owner ID. Not included when empty or unreadable.
+User ID text from the job body, not the numeric file-owner ID. This field is absent when it is empty or unreadable.
 
 ### `data.gid`
 
 **Source:** Job shell-wrapper body
 
-Group ID text from the job body, not the numeric file-owner ID. Not included when empty or unreadable.
+Group ID text from the job body, not the numeric file-owner ID. This field is absent when it is empty or unreadable.
 
 ### `data.mail_to`
 
 **Source:** Job shell-wrapper body
 
-Mail target from the job body. Not included when empty or unreadable.
+Mail target from the job body. This field is absent when it is empty or unreadable.
 
 ### `data.umask`
 
 **Source:** Job shell-wrapper body
 
-Job-body umask. Not included when empty or unreadable.
+Job-body umask. This field is absent when it is empty or unreadable.
 
 ### `data.shell`
 
 **Source:** Job shell-wrapper body
 
-Job-body shell. Not included when empty or unreadable.
+Job-body shell. This field is absent when it is empty or unreadable.
 
 ### `data.command`
 
 **Source:** Job shell-wrapper body
 
-Parsed job command. Not included when empty or unreadable.
+Parsed job command. This field is absent when it is empty or unreadable.
 
 ### `data.body_parse_error`
 
@@ -434,13 +434,13 @@ Included with body `mail_to`. Requests mail even without command output.
 
 **Source:** Job shell-wrapper body
 
-Body environment variable names and values. Not included when empty.
+Body environment variable names and values. This field is absent when it is empty.
 
 ### `data.commands`
 
 **Source:** Job shell-wrapper body
 
-Body export statements and command lines. Not included when empty.
+Body export statements and command lines. This field is absent when it is empty.
 
 ### `data.match_fingerprint`
 
@@ -632,25 +632,25 @@ Included when `check_status` is set.
 
 **Source:** launchd command output or daemon/override plist
 
-Result of the daemon-state check. Not included when empty.
+Result of the daemon-state check. This field is absent when it is empty.
 
 ### `data.at_daemon.state`
 
 **Source:** launchd command output or daemon/override plist
 
-State reported by launchd. Not included when empty.
+State reported by launchd. This field is absent when it is empty.
 
 ### `data.at_daemon.source`
 
 **Source:** launchd command output or daemon/override plist
 
-Command or plist used for the daemon-state result. Not included when empty.
+Command or plist used for the daemon-state result. This field is absent when it is empty.
 
 ### `data.at_daemon.error`
 
 **Source:** launchd command output or daemon/override plist
 
-Daemon-state collection error. Not included when empty.
+Daemon-state collection error. This field is absent when it is empty.
 
 ### `data.at_daemon.pid`
 
@@ -686,13 +686,13 @@ Combined disabled state. Not included when unknown.
 
 **Source:** launchd command output or daemon/override plist
 
-Fallback override plist path. Not included when empty.
+Fallback override plist path. This field is absent when it is empty.
 
 ### `data.at_daemon.override_plist_error`
 
 **Source:** launchd command output or daemon/override plist
 
-Fallback override plist read error. Not included when empty.
+Fallback override plist read error. This field is absent when it is empty.
 
 ### `data.at_daemon.plist_read_evidence`
 
@@ -701,8 +701,8 @@ Fallback override plist read error. Not included when empty.
 Present when the fallback read or parse fails. `path` identifies the file.
 `parse_error` gives the error, and `evidence_partial` is `true`.
 When the read fails or keeps only a prefix, the `atrun_daemon` record and
-each `job` record set `data.evidence_partial` to `true`, and the status
-`source_errors` has an entry under the plist path. When the plist does not
+each `job` record set `data.evidence_partial` to `true`. The status
+`source_errors` also has an entry under the plist path. When the plist does not
 decode but the container keeps all its bytes, the status counts it in
 `atrun_plist_unparsed_count`.
 

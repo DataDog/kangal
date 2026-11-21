@@ -29,16 +29,16 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One startup candidate or referenced file. A file that Kangal could not stat or read, a queued reference past the limit of 512 targets, and a directory below the depth limit of 16 levels also have a file record, with `read_error` or `skip_reason` and `evidence_partial: true`.
+One startup candidate or referenced file. Some paths have a file record although Kangal did not read them. These are a file that Kangal could not stat or read, and a queued reference past the limit of 512 targets. A directory below the depth limit of 16 levels also has one. Each of these records has `read_error` or `skip_reason`, and `evidence_partial: true`.
 
 ### `collection_error`
 
 A whole source that Kangal could not read. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. There are two types:
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
-- A path source failed: a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
+- A path source failed. The source is a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
 
-The record of a home that is not searchable also has the home account as `username`, `home_user`, and `unchecked_files`: the candidate paths that Kangal did not check, also the paths under `ZDOTDIR`.
+The record of a home that is not searchable also has the home account as `username` and `home_user`. Its `unchecked_files` field lists the candidate paths that Kangal did not check, including the paths under `ZDOTDIR`.
 
 Each failure also has an entry in the status `source_errors`.
 
@@ -50,7 +50,14 @@ A startup directory that is a symbolic link to a file or to no file. A shell doe
 
 The last record of each run uses the standard fields of the [status record](../status-record.md).
 
-This module adds: the scanned sets `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`; the home discovery counters `accounts_excluded` and `homes_excluded`; and the counters `homes_scanned_count`, `system_roots_scanned_count`, `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted`, `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `depth_limit_skipped`, `files_excluded`, `read_errors`, `readlink_errors`, `home_read_errors`, `symlinks_count`, `symlink_dirs_followed_count`, `non_regular_files_count`, `truncated_files_skipped` and `error_records_emitted`. The [field reference](#field-reference) describes each field.
+This module adds these fields. The [field reference](#field-reference) describes each field.
+
+- Scanned sets: `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`.
+- Home discovery counters: `accounts_excluded` and `homes_excluded`.
+- Scan counters: `homes_scanned_count`, `system_roots_scanned_count`, `dirs_scanned_count`, `subdirs_recursed_count`, `symlinks_count`, `symlink_dirs_followed_count` and `non_regular_files_count`.
+- Emission counters: `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted` and `error_records_emitted`.
+- Exclusion and skip counters: `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_excluded`, `symlink_dirs_excluded`, `depth_limit_skipped`, `files_excluded` and `truncated_files_skipped`.
+- Error counters: `read_errors`, `readlink_errors` and `home_read_errors`.
 
 The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
 
@@ -227,7 +234,7 @@ One-hop lexical target path. Set before queue, depth, existence, and read checks
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Paths from source directives and environment assignments. A path does not prove target existence or capture. Not included when empty.
+Paths from source directives and environment assignments. A path does not prove target existence or capture. This field is absent when it is empty.
 
 ### `data.references_skipped`
 
@@ -283,19 +290,19 @@ Reason content is unavailable. Included on failure. A stat failure, a read failu
 
 **Source:** Collection result
 
-Why Kangal did not collect a path: the limit of 512 queued targets was reached for a queued reference (the text names the file that holds the reference), or a directory is below the depth limit of 16 levels (Kangal does not read it). The record also has `evidence_partial: true`.
+Why Kangal did not collect a path. For a queued reference, the queue reached the limit of 512 targets, and the text names the file that holds the reference. For a directory, the directory is below the depth limit of 16 levels, and Kangal does not read it. The record also has `evidence_partial: true`.
 
 ### `data.unchecked_files`
 
 **Source:** Collection result
 
-Only on the `collection_error` record of a home that is not searchable. The candidate startup paths of the home that Kangal did not check, also the paths under `ZDOTDIR`. List of strings.
+Only the `collection_error` record of a home that is not searchable has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
 
 ### `data.evidence_partial`
 
 **Source:** Collection result
 
-`true` on a file record whose evidence is incomplete: a stat or read failure, a link with an unknown target, content that stops at 640 KiB, a skipped reference, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a file record whose evidence is incomplete. The cause is a stat or read failure, a link with an unknown target, or content that stops at 640 KiB. A skipped reference or a directory below the depth limit also sets it. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.reason`
 

@@ -89,7 +89,7 @@ The `source_errors` key of a plist is its path, and the text starts with `read: 
 - **Plists:** decoded with `howett.net/plist`; every field preserved verbatim (`network_fields` / `bss_fields` / `prefs` / `plist` / `device_fields`); `<data>` values base64-encoded, `<date>` normalised to RFC3339Nano UTC.
 - **Network signature:** `IPv4NetworkSignature` parsed into `router_ip` + `router_hardware_address`.
 - **system_profiler (Bluetooth):** `-json` decoded into `map[string]any`; every field preserved in `bluetooth_live_detail.system_profiler_fields`.
-- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64` when the encoded record fits within 1 MB. Larger raw payloads are split into `unparsed_source_chunk` records with `raw_chunk_index`, `raw_chunk_count`, and `raw_chunk_offset`.
+- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64` when the encoded record fits within 1 MB. Kangal splits larger raw payloads into `unparsed_source_chunk` records with `raw_chunk_index`, `raw_chunk_count`, and `raw_chunk_offset`.
 
 ## Field reference
 
@@ -375,7 +375,7 @@ base64.
 
 **Source:** Derived
 
-Total number of raw-evidence chunks. Also included on the parent `unparsed_source` record when full bytes do not fit.
+Total number of raw-evidence chunks. The parent `unparsed_source` record also has this field when the full bytes do not fit.
 
 ### `data.raw_chunk_index`
 

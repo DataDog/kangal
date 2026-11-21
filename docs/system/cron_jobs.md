@@ -47,7 +47,7 @@ The full output of one `crontab -l` run. Kangal emits one record for each run th
 
 ### `collection_error`
 
-One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run that failed with no output. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
+One cron source that Kangal could not read. The source is a directory, a configured path, a listed file, or the account lookup. It can also be a `crontab -l` run that failed with no output. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
 
 ### `collection_status`
 
@@ -106,13 +106,13 @@ Source file or user path. Command-only jobs do not include file paths or metadat
 
 **Source:** Account lookup
 
-Only on the `collection_error` record of a failed account lookup. The user ID of the account that runs Kangal.
+Only the `collection_error` record of a failed account lookup has this field. The user ID of the account that runs Kangal.
 
 ### `data.fallback_name`
 
 **Source:** Account lookup
 
-Only on the `collection_error` record of a failed account lookup. The name `uid:<n>` that labels the records of the account.
+Only the `collection_error` record of a failed account lookup has this field. The name `uid:<n>` that labels the records of the account.
 
 ### `data.canonical_source_path`
 
@@ -232,7 +232,7 @@ Read error while Kangal parsed the content. The job records from that content ca
 
 **Source:** Derived
 
-`true` on a file or access-control record with `read_error`, and on a command-only job record from incomplete `crontab -l` output or from the output of a failed run. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a file or access-control record with `read_error`. It is also `true` on a command-only job record from incomplete `crontab -l` output or from the output of a failed run. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.active_job_count`
 
@@ -388,19 +388,19 @@ Standard-input payload after the percent separator, when applicable. The full so
 
 **Source:** Cron source file or parsed command output
 
-Recognised cron command options `-n` and `-q`. Other dash-prefixed tokens stay in the command. Not included when empty.
+Recognised cron command options `-n` and `-q`. Other dash-prefixed tokens stay in the command. This field is absent when it is empty.
 
 ### `data.leading_comments`
 
 **Source:** Cron source file or parsed command output
 
-Nearest preceding source comment block. Not included when empty.
+Nearest preceding source comment block. This field is absent when it is empty.
 
 ### `data.command_leading_comments`
 
 **Source:** `crontab -l` output or command result
 
-Comments from command output for a command-only job. Not included when empty.
+Comments from command output for a command-only job. This field is absent when it is empty.
 
 ### `data.match_fingerprint`
 
@@ -424,7 +424,7 @@ Command used for the user-tab comparison, when available: `crontab -u <user> -l`
 
 **Source:** `crontab -l` output or command result
 
-Failure of the `crontab -l` run. A job record from a user tab file, a `crontab_output` record of a failed run and a command-only job record from that output include this field. File records do not include this field. The text contains the exec error and the stderr text of the command. The `command_stderr_*` fields of the `crontab_output` record keep the exact stderr bytes. A "no crontab" result writes no `collection_error` record. A run that timed out contains `timed out after 5s`.
+Failure of the `crontab -l` run. A job record from a user tab file includes this field. A `crontab_output` record of a failed run and a command-only job record from that output also include it. File records do not include this field. The text contains the exec error and the stderr text of the command. The `command_stderr_*` fields of the `crontab_output` record keep the exact stderr bytes. A "no crontab" result writes no `collection_error` record. A run that timed out contains `timed out after 5s`.
 
 ### `data.command_output_raw`
 
@@ -478,7 +478,7 @@ Length of the full stderr in bytes. It occurs with `command_stderr_base64`.
 
 **Source:** Cron source file or parsed command output
 
-Environment assignments above a matched or command-only job. Not included when empty.
+Environment assignments above a matched or command-only job. This field is absent when it is empty.
 
 ### `data.runtime_check_scope`
 
@@ -514,25 +514,25 @@ Included when `check_status` is set.
 
 **Source:** launchd daemon-state output
 
-Result of the daemon-state check. Not included when empty.
+Result of the daemon-state check. This field is absent when it is empty.
 
 ### `data.cron_daemon.state`
 
 **Source:** launchd daemon-state output
 
-State reported by launchd. Not included when empty.
+State reported by launchd. This field is absent when it is empty.
 
 ### `data.cron_daemon.source`
 
 **Source:** launchd daemon-state output
 
-Command or plist used for the daemon-state result. Not included when empty.
+Command or plist used for the daemon-state result. This field is absent when it is empty.
 
 ### `data.cron_daemon.error`
 
 **Source:** launchd daemon-state output
 
-Daemon-state collection error. Not included when empty.
+Daemon-state collection error. This field is absent when it is empty.
 
 ### `data.cron_daemon.pid`
 

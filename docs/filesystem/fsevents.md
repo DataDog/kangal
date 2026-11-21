@@ -43,11 +43,11 @@ A gzip, page, or event parse failure, with the available raw evidence. `parser_p
 
 ### `unsupported_page`
 
-An unsupported page signature or a declared page size above the parser limit. No events are decoded from that page. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
+An unsupported page signature or a declared page size above the parser limit. The parser decodes no events from that page. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
 
 ### `excluded_entry`
 
-A candidate store path that the module does not collect by design: the path does not exist, or it is an alias of a store that the module already collected (same device and inode). `path` is the path and `reason` tells why. It does not set `partial`.
+A candidate store path that the module does not collect by design. The path does not exist, or it is an alias of a store that the module already collected. An alias has the same device and inode. `path` is the path and `reason` tells why. It does not set `partial`.
 
 ### `collection_error`
 
@@ -83,7 +83,7 @@ Each failed source gets an entry in `source_errors`, under `mount_enumeration` o
 
 **Source:** Derived — source filesystem metadata or collection clock
 
-For `gzip_member`, `fsevent`, `journal_page`, and parser-diagnostic records, this is the source journal modification time. For store records, it is the store or entry modification time. A `source_error` store record without a modification time uses collection time. For `excluded_entry`, `collection_error`, and `collection_status` records, it is collection time. It is never presented as the FSEvent occurrence time.
+For `gzip_member`, `fsevent`, `journal_page`, and parser-diagnostic records, this is the source journal modification time. For store records, it is the store or entry modification time. A `source_error` store record without a modification time uses collection time. For `excluded_entry`, `collection_error`, and `collection_status` records, it is collection time. Kangal never gives it as the FSEvent occurrence time.
 
 ### `event_time_desc`
 
@@ -449,7 +449,7 @@ Number of full events in this page. Do not add this to page counts to estimate f
 
 Number of malformed or truncated records in this page.
 
-One source defect can be counted twice if both reads encounter it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
+The status can count one source defect twice if both reads find it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
 
 ### `data.record_offset`
 
@@ -618,7 +618,7 @@ Present on parser diagnostics. `anchor_discovery` identifies the first read, whi
 
 **Source:** Derived — collection or parser operation
 
-Machine-readable parser failure boundary on `malformed_record` and `unsupported_page` records. On `collection_error` records, the stage is the start of `error`, before the first `: `. Collection stages are `getfsstat` (mount enumeration), `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `no_log_stat`, `unrecognized_entry_stat`, `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, `uuid_changed_during_read`, `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`. Parser stages are `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
+Machine-readable parser failure boundary on `malformed_record` and `unsupported_page` records. On `collection_error` records, the stage is the start of `error`, before the first `: `. The mount and store collection stages are `getfsstat` (mount enumeration), `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `no_log_stat`, and `unrecognized_entry_stat`. The UUID file collection stages are `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, and `uuid_changed_during_read`. The journal collection stages are `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`. Parser stages are `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
 
 ### `data.error`
 
@@ -642,7 +642,7 @@ Present on the `fseventsd_uuid` record when the module read the whole UUID file,
 
 **Source:** Derived — collection result
 
-`true` on a record whose evidence is missing or incomplete: a `volume_store` record of a failed store, UUID file, or journal; a store summary whose directory listing failed; or a parser record whose raw bytes are cut at the preview limit. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is missing or incomplete. One example is a `volume_store` record of a failed store, UUID file, or journal. Other examples are a store summary with a failed directory listing, and a parser record whose raw bytes stop at the preview limit. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -658,7 +658,7 @@ Number of bytes captured by the diagnostic or UUID read.
 
 For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offset`. UUID evidence refers to bytes read from the companion file.
 
-UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage and is not accepted as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
+UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
 
 For `gzip_header` and `gzip_stream`, the evidence is compressed input consumed from the start of the journal. A header failure can stop before the whole journal is read. These values then describe only the consumed prefix, not the file size or a whole-file hash. A zero length means no bytes were captured; it does not prove the source was empty.
 
@@ -704,7 +704,7 @@ These fields are on the `collection_status` record. They describe this module's 
 
 **Source:** Derived — local-mount enumeration failures
 
-Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect the `collection_error` record with `source: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If no events were collected, this counter also causes the zero-event `note`.
+Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect the `collection_error` record with `source: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If Kangal collected no events, this counter also causes the zero-event `note`.
 
 ### `data.store_candidates_count`
 
@@ -850,7 +850,7 @@ Number of `fsevent` records from the event-collection pass.
 
 Number of `malformed_record` records from both passes that keep all of their raw bytes. It does not set `partial`.
 
-One source defect can be counted twice if both reads encounter it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
+The status can count one source defect twice if both reads find it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
 
 ### `data.global_order_guaranteed`
 

@@ -43,7 +43,7 @@ The last record of the run uses the standard fields of the [status record](../st
 
 - `log_store`: the on-disk unified-log location (`/var/db/diagnostics`).
 - `lines_read_count`: source items, including blank and malformed lines.
-- `entries_emitted`: `log_entry` records written for decoded entries. Malformed lines are not included, though their records also use `log_entry`.
+- `entries_emitted`: `log_entry` records written for decoded entries. This count does not include malformed lines, although their records also use `log_entry`.
 - `malformed_emitted`: malformed source lines that Kangal kept in full. Each one has a `log_entry` record with `raw_line`, `raw_line_b64` and `parse_error`. No evidence is missing, so this count does not set `partial`.
 - `malformed_truncated_skipped`: malformed source lines that are larger than the retention limit. Each one has a `log_entry` record that keeps only a prefix, with `raw_line_truncated: true` and `evidence_partial: true`. Evidence is missing, so a value above zero sets `partial`.
 - `timestamp_unparsed_count`: decoded entries without a usable timestamp. The original value stays in `data.timestamp`, so this count does not set `partial`.
@@ -58,8 +58,10 @@ The status record also has the shared Unified Log key set:
 - `source_lines_read`, `source_entries`, `source_malformed`, `source_trailers`: source items, decoded entries, malformed items, and trailer objects from the one command. For this full-log route, each source counter usually equals its routed counter.
 - `routed_lines`, `routed_entries`, `routed_malformed`, `routed_trailers`: the same counts for the items offered to this module.
 - `unroutable_malformed`: malformed broad-query items that cannot go to a focused route. Usually zero for this full route.
-- `source_reported_count`: the `count` that `log show` reported in its trailer. Not included when the trailer has no integer count.
-- `queue_capacity`, `backpressure_events`, `backpressure_duration_ms`: the fixed item capacity of this module queue, the number of times the provider waited for capacity, and the wait time in milliseconds.
+- `source_reported_count`: the `count` that `log show` reported in its trailer. This field is absent when the trailer has no integer count.
+- `queue_capacity`: the fixed item capacity of this module queue.
+- `backpressure_events`: the number of times the provider waited for capacity.
+- `backpressure_duration_ms`: the time that the provider waited for capacity, in milliseconds.
 - `stderr`, `stderr_truncated`: the captured command stderr, and true when stderr is larger than the capture limit. A permission error can show here.
 
 A failed stream phase goes to `source_errors["unified_log"]` as `<phase>: <error>` (`acquire`, `prepare`, `start`, `read`, `wait`, or `consume`). When the parsed entry count differs from `source_reported_count`, `source_issues` has an entry of kind `count_mismatch`; entries can be lost or counted twice. A trailer count that is not an integer becomes an entry of kind `reported_count_unparsed` with the raw value and type.
@@ -85,7 +87,7 @@ The instant the log entry was recorded, parsed from the entry's `timestamp` fiel
 
 **Source:** Derived
 
-Label for `event_time`: `"log entry timestamp"` for parsed entries, a `"collection time (…)"` variant when the timestamp is missing/unparseable, `"log show stream trailer (collection time)"` for the trailer, `"collection_time (source error)"` for a `collection_error` record, or `"collection_time (status record)"` for the status record.
+Label for `event_time`. Parsed entries use `"log entry timestamp"`. An entry with a missing or unparseable timestamp uses a `"collection time (…)"` variant. The trailer uses `"log show stream trailer (collection time)"`. A `collection_error` record uses `"collection_time (source error)"`, and the status record uses `"collection_time (status record)"`.
 
 ### `data.record_kind`
 

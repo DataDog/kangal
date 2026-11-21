@@ -27,7 +27,7 @@ One entry under a rule or client directory. `source_type` is `rule_file` or `cli
 
 ### `collection_error`
 
-One directory that Kangal could not read: a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record page](../status-record.md): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
+One directory that Kangal could not read. The cause is a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record page](../status-record.md): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
 
 ### `excluded_entry`
 
@@ -39,7 +39,7 @@ The last record of each run uses the standard fields of the [status record](../s
 
 This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `depth_limit_skipped`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
 
-The module adds these issue kinds to `source_issues`: `read` (an entry that Kangal could not stat or read), `file_truncated` (a file larger than the 4 MiB read cap) and `max_depth` (a directory below the depth limit). Each one sets `partial`.
+The module adds three issue kinds to `source_issues`. `read` is an entry that Kangal could not stat or read. `file_truncated` is a file larger than the 4 MiB read cap. `max_depth` is a directory below the depth limit. Each one sets `partial`.
 
 ## Data formatting
 
@@ -61,7 +61,7 @@ Forensic considerations:
 
 **Source:** Derived — file birth time (creation), falling back to modification time.
 
-When the rule/marker file was created on disk, used to place the persistence artifact on the timeline. For the status, `collection_error` and `excluded_entry` records this is the collection time. If entry metadata is unavailable, the partial record also uses collection time.
+The creation time of the rule/marker file on disk. Use it to put the persistence artifact on the timeline. For the status, `collection_error` and `excluded_entry` records this is the collection time. If entry metadata is unavailable, the partial record also uses collection time.
 
 ### `event_time_desc`
 
@@ -79,7 +79,12 @@ Human-readable description of `event_time` (`file creation time`, `file modifica
 
 **Source:** Derived.
 
-`file` for rule/marker records, `collection_error` for a directory that Kangal could not read, `excluded_entry` for a configured directory that is a symbolic link, `collection_status` for the status record.
+The record type. It has one of these values:
+
+- `file`: a rule or marker record.
+- `collection_error`: a directory that Kangal could not read.
+- `excluded_entry`: a configured directory that is a symbolic link.
+- `collection_status`: the status record.
 
 **file conditions**
 
@@ -187,19 +192,19 @@ Kangal includes this field only when signals exist. List of integrity signals, e
 
 **Source:** Derived.
 
-Reason content was not read (symbolic link, non-regular file, or I/O error). The record is still emitted with available metadata so the path is never lost. An I/O error or a failed stat also sets `evidence_partial: true` and adds a `read` issue. A symbolic link or a non-regular file has metadata only by design, so its record has no `evidence_partial`.
+Reason Kangal did not read the content (symbolic link, non-regular file, or I/O error). Kangal still emits the record with the available metadata, so it never loses the path. An I/O error or a failed stat also sets `evidence_partial: true` and adds a `read` issue. A symbolic link or a non-regular file has metadata only by design, so its record has no `evidence_partial`.
 
 ### `data.skip_reason`
 
 **Source:** Derived.
 
-Only on the file record of a directory below the depth limit of 16 levels: why Kangal did not read the directory. The record also has `evidence_partial: true`.
+Why Kangal did not read a directory below the depth limit of 16 levels. Only the file record of such a directory has this field. The record also has `evidence_partial: true`.
 
 ### `data.evidence_partial`
 
 **Source:** Derived.
 
-`true` on a record whose evidence is incomplete: an entry that Kangal could not stat or read, a file larger than the read cap, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is incomplete. This is an entry that Kangal could not stat or read, a file larger than the read cap, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.rules_dirs`
 
@@ -289,7 +294,7 @@ The directory that Kangal could not read. The same path is a key in the status `
 
 **Source:** Directory enumeration (`collection_error` record).
 
-Failure description. It starts with the stage: `lstat` (the directory disappeared during the walk, or a configured path is not a directory) or `read_dir` (the directory exists but cannot be read).
+Failure description. It starts with the stage. `lstat` means that the directory disappeared during the walk, or that a configured path is not a directory. `read_dir` means that the directory exists but Kangal cannot read it.
 
 ### `data.reason`
 

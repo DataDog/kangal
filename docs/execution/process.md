@@ -84,9 +84,9 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
 
 `ps` is setuid root on macOS and normally lists every process. `lsof` is not
 setuid: an unprivileged Kangal run usually sees descriptors only for the
-caller's processes. Kangal does not elevate privileges. lsof warnings and
-failures are kept in `collection_status` (`source_issues` and `source_errors`)
-so partial descriptor coverage is not mistaken for a complete host view.
+caller's processes. Kangal does not elevate privileges. Kangal keeps lsof warnings and
+failures in `collection_status` (`source_issues` and `source_errors`).
+Thus an analyst does not mistake partial descriptor coverage for a complete host view.
 
 Only TCP and UDP descriptors are excluded because the
 `network_connections` module[^3] owns those endpoint records. Unix sockets,
@@ -100,11 +100,11 @@ time printed by `ps lstart` and Go's local-time parser use the same zone.
 Darwin renders the `nobody` UID (`UINT32_MAX-1`) as signed `-2` in both tools;
 the module preserves and compares that value as valid identity evidence.
 
-When a tool fails after writing usable stdout, complete records are salvaged.
-An unterminated tail is omitted and surfaced as a `parser_diagnostic` of class
+When a tool fails after writing usable stdout, the module keeps the complete records.
+It omits an unterminated tail and reports the tail as a `parser_diagnostic` of class
 `ps_truncated_tail`, `ps_args_truncated_tail`, or `lsof_truncated_tail`, with
-`evidence_partial: true`. The CR/LF framing following
-lsof's final NUL-delimited field is accepted as framing, not truncation.
+`evidence_partial: true`. The module accepts the CR/LF framing after
+the final NUL-delimited field of lsof as framing, not truncation.
 
 The structured and command-line `ps` snapshots are also concurrent. The args
 snapshot includes effective UID and `lstart`; a command line is attached to a
@@ -166,15 +166,16 @@ and concatenating `file_descriptors` reconstructs the parent's complete array;
 `descriptor_start_index` and the count fields provide independent continuity
 checks. Process and lsof context are not repeated on chunks.
 
-The complete parent and every planned chunk are size-checked before the parent
-is emitted. If the descriptor-less parent or one individual descriptor still
-cannot fit below 920 KiB, the module emits a bounded
-`unrepresentable_record` diagnostic of class `record_unrepresentable`, returns an error, and reports
-`termination: failed`; it never truncates or silently drops the descriptor.
+The module checks the size of the complete parent and every planned chunk before it
+emits the parent. The descriptor-less parent or one individual descriptor can still
+be too large for 920 KiB. Then the module emits a bounded
+`unrepresentable_record` diagnostic of class `record_unrepresentable`.
+It also returns an error and reports `termination: failed`.
+It never truncates or silently drops the descriptor.
 This preflight prevents a representability failure from emitting a partial
-set. As with any stream, an external callback failure after emission begins
-can still interrupt delivery; callback failure stops immediately and no status
-record is attempted through the failed callback.
+set. As with any stream, an external callback failure after emission starts
+can still interrupt delivery. A callback failure stops the run immediately.
+The module does not try to send a status record through the failed callback.
 
 ## Field reference
 
@@ -622,10 +623,10 @@ Stable diagnostic category used to group the failure
 
 **Source:** Derived
 
-Sanitized explanation without raw argv, paths, or endpoints
+Sanitised explanation without raw argv, paths, or endpoints
 
 `parser_diagnostic` and `unrepresentable_record` use `source`, `class`, and a
-sanitized `message`. Raw host evidence is never interpolated into the message.
+sanitised `message`. The module never puts raw host evidence into the message.
 Where required, bounded data fields retain the raw token or excerpt.
 
 `unrepresentable_record` includes `failed_record_kind`, `limit_bytes`, the
@@ -725,8 +726,8 @@ Unemitted descriptors equal eligible minus emitted descriptors; a completed run 
 `processes_not_in_ps_snapshot_count` counts unique lsof PIDs absent from a complete
 structured ps snapshot. `processes_ps_snapshot_truncated_count` counts unique lsof
 PIDs beyond salvaged structured ps output instead. `orphaned_cwd_count` counts lsof
-source-block observations with a parseable PID and cwd evidence whose PID is
-absent from structured ps; the cwd itself remains on the corresponding
+source-block observations with a parseable PID and cwd evidence, where structured ps
+does not have the PID. The cwd stays on the related
 `descriptor_owner`.
 
 `source_errors["ps"]`, `source_errors["lsof"]`, and the `stderr` issues
@@ -891,7 +892,7 @@ Source parse failures whose raw value is cut or not kept. Each diagnostic has `e
 
 **Source:** Kangal record construction
 
-Source parse failures whose raw value stays in a record: in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`), in a complete diagnostic `raw` excerpt, or joins that lose no value. Each one has a `parser_diagnostic` record. It does not set `partial`.
+Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in a complete diagnostic `raw` excerpt. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. It does not set `partial`.
 
 ### `data.emission_errors`
 
@@ -909,7 +910,7 @@ True because the production ps and lsof invocations run concurrently
 
 **Source:** lsof stderr
 
-The full stderr of the lsof run, with no cap. Kangal removes the leading and trailing white space. The key is only present when lsof printed stderr. Each line is also a `source_issues` entry of kind `stderr`, but the shared issue sample has a limit, so use this key for the complete text.
+The full stderr of the lsof run, with no cap. Kangal removes the leading and trailing white space. The key is only present when lsof printed stderr. Each line is also a `source_issues` entry of kind `stderr`. But the shared issue sample has a limit, so use this key for the complete text.
 
 ### `data.ps_stderr`
 

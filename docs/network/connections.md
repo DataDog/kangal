@@ -46,7 +46,7 @@ The `source_errors` key of both commands is `lsof`. The text starts with `run: `
 
 ## Data formatting
 
-- **Process sets:** `lsof` `p`, `c`, `u`, and `L` fields populate process ID, process name, UID, and login name; the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths` when available. Each malformed enrichment fragment becomes a `malformed_process_path` record with its raw fields.
+- **Process sets:** `lsof` `p`, `c`, `u`, and `L` fields populate process ID, process name, UID, and login name. When data is available, the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths`. Each malformed enrichment fragment becomes a `malformed_process_path` record with its raw fields.
 - **File sets:** `f`, `a`, `t`, `P`, `n`, and `T*` fields populate file descriptor, descriptor access mode, address family, transport protocol, endpoint, and TCP/TPI metadata.
 - **Raw preservation:** every selected `lsof` field is preserved in `data.raw_fields`, including unknown `T*` keys.
 - **Malformed records:** if a process or socket file set is present but incomplete, the module still emits it with `parse_error` and `raw_fields`.

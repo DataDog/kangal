@@ -73,7 +73,7 @@ This module adds:
 
 The Field reference describes each counter. A scope that is neither `read` nor `absent` adds to an `_errors` or `_skipped` counter, so it sets `partial`.
 
-Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, every scope was read or absent, and the log source was read. If `partial` is `true`, check the `scopes_*` counters, `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
+Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists, and it read the log source. If `partial` is `true`, check the `scopes_*` counters, `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
 
 The keys of `source_errors` are:
 
@@ -164,7 +164,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
 | Listed source issues | 256 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
-| Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | A key past the cap is not stored. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_excluded`, with no `partial`. |
+| Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | The module does not store a key past the cap. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_excluded`, with no `partial`. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
@@ -393,7 +393,7 @@ TCC rows: `true` when a cell was truncated, a column name was replaced, or the s
 
 Scope outcome: Only when the size guard acted.
 
-Sudo records: `true` when the size guard cut a value, or the provider cut the raw line. Also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
+Sudo records: `true` when the size guard cut a value, or the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
 
 ### `data.size_capped_fields`
 
@@ -800,7 +800,7 @@ Number of `tcc_table_row` rows emitted. A scope outcome gives its scope count. S
 
 **Source:** Derived
 
-Rows past the 4096-row limit for one database. A scope outcome gives its scope count. Status gives the total. These rows are not read, and the scope is `partial`. On the status record, a value above 0 sets `partial`.
+Rows past the 4096-row limit for one database. A scope outcome gives its scope count. Status gives the total. The module does not read these rows, and the scope is `partial`. On the status record, a value above 0 sets `partial`.
 
 ### `data.tables_read_count`
 

@@ -54,7 +54,7 @@ The last record of the run. The [status record](../../status-record.md) page giv
 ## Data formatting
 
 - **Passthrough fields**: Every field in a transcript entry is copied into `data` under its original (camelCase) name. The field set varies by entry `type` and by Claude Code version; the collector imposes no schema.
-- **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry ever does use one, **the source value wins** and kangal's value moves to a `kangal_`-prefixed key (repeating the prefix if needed); the run counts the collision in `envelope_key_collisions_count`.
+- **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry uses one, **the source value wins**. Kangal then moves its own value to a `kangal_`-prefixed key, and repeats the prefix if necessary. The run counts the collision in `envelope_key_collisions_count`.
 - **Large integers** are decoded with `json.Number`, so token counts and identifiers are never rounded by floating-point coercion.
 - **Nested structures** — `message.content` blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`), `toolUseResult` (which may be an object, a list, or a string) — are preserved with their full structure.
 - **Non-UTF-8 tool-output files** additionally carry `content_b64` plus a `content_encoding_note`, because JSON encoding would otherwise replace invalid bytes with the replacement character.
@@ -70,7 +70,7 @@ The last record of the run. The [status record](../../status-record.md) page giv
 
 **Source and collection conditions**
 
-- **Version instability**: Anthropic states the format changes between releases.[^2] Verbatim capture means kangal will not *lose* new fields, but downstream queries keyed to specific fields can break. Unrecognized files and directories are emitted as `not_collected_entry` and `excluded_entry` records rather than skipped, so a layout change surfaces as visible evidence.
+- **Version instability**: Anthropic states the format changes between releases.[^2] Kangal captures entries verbatim, so it does not *lose* new fields. But downstream queries that use specific fields can break. Kangal does not skip unrecognised files and directories. It emits them as `not_collected_entry` and `excluded_entry` records, so a layout change shows as visible evidence.
 - **Do not naively walk `parentUuid` chains**: `file-history-snapshot` entries carry a `messageId` that can collide with a real entry's `uuid`, corrupting chain traversal.[^7] The collector preserves entries exactly as written and performs no chain repair.
 - **Do not sum per-entry `usage`**: an assistant turn with several content blocks is written as multiple lines that each repeat the same usage object, so naive summation overcounts tokens.
 - **Session continuation**: a resumed session can open a new file whose leading entries carry the *previous* session's `sessionId`, so the filename stem and in-file `sessionId` are not guaranteed to agree.
@@ -78,7 +78,7 @@ The last record of the run. The [status record](../../status-record.md) page giv
 
 
 
-The directory walk stops at eight levels. A directory beyond this limit produces a `not_collected_entry` record and an issue, and counts in `subagent_dirs_skipped`. Source files and directories use descriptor-relative, no-follow opens; symlinks are reported without reading targets.
+The directory walk stops at eight levels. A directory beyond this limit produces a `not_collected_entry` record and an issue, and counts in `subagent_dirs_skipped`. Kangal opens source files and directories descriptor-relative and without following links. It reports symlinks without reading their targets.
 
 ## Field reference
 
@@ -237,10 +237,10 @@ Only for nested subagent paths, for example `workflows/wf_7`.
 
 **Source:** Filesystem metadata
 
-Entries, metadata, tool-result and `not_collected_entry` records. Members are listed below.
+Entries, metadata, tool-result and `not_collected_entry` records. The list below gives the members.
 
 These members describe the opened file. For a `not_collected_entry` record, they describe the available path metadata instead.
-If metadata cannot be read, `data.file` contains only `path` and `hostname`.
+If Kangal cannot read the metadata, `data.file` contains only `path` and `hostname`.
 
 ### `data.source_file_modified`
 
@@ -328,15 +328,15 @@ Accompanies `content_b64`; explains that it holds the source bytes.
 
 | `data.reason` | Meaning | Standard record | Status counter |
 |---|---|---|---|
-| `symlink` | Link content was not collected. | `excluded_entry` | `homes_excluded` or `artifacts_excluded` |
-| `non_regular_file` | A file that is not regular was not collected. | `excluded_entry` | `artifacts_excluded` |
-| `unreadable` | The source could not be read. | `collection_error` | `source_read_errors` |
+| `symlink` | Kangal did not collect the link content. | `excluded_entry` | `homes_excluded` or `artifacts_excluded` |
+| `non_regular_file` | Kangal did not collect a file that is not regular. | `excluded_entry` | `artifacts_excluded` |
+| `unreadable` | Kangal could not read the source. | `collection_error` | `source_read_errors` |
 | `unrecognized_entry` | The entry is outside the recognised layout. | `excluded_entry` | `homes_excluded` or `artifacts_excluded` |
-| `directory_unreadable` | A directory could not be opened or listed. | `collection_error` | `source_read_errors` and `directory_errors` |
-| `directory_identity_mismatch` | Directory identity differed between enumeration and open; the directory was not traversed. | `collection_error` | `source_read_errors` |
-| `max_subagent_depth_exceeded` | A directory more than eight levels below `subagents/` was not traversed. | an issue in `source_issues` | `subagent_dirs_skipped` |
-| `non_user_account` | A `/Users` entry such as `Shared` or `Guest` was excluded. | `excluded_entry` | `homes_excluded` |
-| `home_unresolved` | The invoking user's home could not be determined. | `collection_error` | `source_read_errors` |
+| `directory_unreadable` | Kangal could not open or list a directory. | `collection_error` | `source_read_errors` and `directory_errors` |
+| `directory_identity_mismatch` | Directory identity changed between enumeration and open. Kangal did not walk the directory. | `collection_error` | `source_read_errors` |
+| `max_subagent_depth_exceeded` | Kangal did not walk a directory more than eight levels below `subagents/`. | an issue in `source_issues` | `subagent_dirs_skipped` |
+| `non_user_account` | Kangal excluded a `/Users` entry such as `Shared` or `Guest`. | `excluded_entry` | `homes_excluded` |
+| `home_unresolved` | Kangal could not find the home of the invoking user. | `collection_error` | `source_read_errors` |
 
 ### `data.source`
 

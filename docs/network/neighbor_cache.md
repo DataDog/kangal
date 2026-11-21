@@ -54,7 +54,7 @@ The last record of the run uses the standard fields of the [status record](../st
 - `arp_emitted`, `ndp_emitted`: primary ARP and NDP records written, including malformed rows.
 - `arp_parsed_count`, `ndp_parsed_count`: primary ARP and NDP rows without a parse error.
 - `unparsed_lines_count`: primary or context rows with parse errors. Kangal keeps each raw row, so this count does not set `partial`.
-- `unparsed_context_lines`: source command keys with arrays of the raw context rows that did not parse. Not included when empty.
+- `unparsed_context_lines`: source command keys with arrays of the raw context rows that did not parse. This field is absent when it is empty.
 - `context_enrichers_count`: reachability and route sources with usable context.
 - `unmatched_context_emitted`: unmatched reachability records written.
 - `default_routes_emitted`: default-route records written.

@@ -37,11 +37,11 @@ one exact base64 segment of an oversized command's captured source bytes.
 
 ### `excluded_entry`
 
-one record for each path that the module does not read by design: a symbolic link, a source that does not have the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
+One record for each path that the module does not read by design. The path is a symbolic link, a source without the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
 
 ### `collection_error`
 
-one record for each failed source. `source` is the source key in `source_errors` and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that cannot be read has its path as `source` and `path`, and also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When no home is found, the run ends with `termination: failed`.
+one record for each failed source. `source` is the source key in `source_errors` and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that Kangal cannot read has its path as `source` and `path`, and also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When the run finds no home, it ends with `termination: failed`.
 
 ### `collection_status`
 
@@ -60,7 +60,7 @@ This module adds:
 - [`non_regular_excluded`](#datanon_regular_excluded)
 - [`homes_excluded`](#datahomes_excluded)
 
-`source_errors` has an entry under `home_discovery` for a failed home discovery, and an entry under the path of each home or session directory that cannot be read. A history file that cannot be read is one item: its anchor has `evidence_partial: true`, and `source_issues` has an entry with the path.
+`source_errors` has an entry under `home_discovery` when home discovery fails. It also has an entry under the path of each home or session directory that Kangal cannot read. A history file that Kangal cannot read is one item: its anchor has `evidence_partial: true`, and `source_issues` has an entry with the path.
 
 ## Data formatting
 
@@ -102,7 +102,7 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 **Source:** Directory Services account name
 
-Account associated with the home being inspected. On the `excluded_entry` record of a home that does not exist, it is the one account that has the home. It is empty when multiple accounts share one home, because selecting one would be false attribution, on the other `excluded_entry` records, and on the `collection_error` and `collection_status` records.
+Account that has the home that Kangal inspects. On the `excluded_entry` record of a home that does not exist, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
 
 ### `data.account_names`
 
@@ -156,7 +156,7 @@ One of `history_file`, `command`, `command_raw_chunk`, `excluded_entry`, `collec
 
 **Source:** Derived — fixed source classification
 
-`history` identifies `~/.bash_history` or `~/.zsh_history`; `session_history` identifies finalized `*.history`; `session_history_active` identifies live `*.historynew`; `session_directory` and `home_directory` identify diagnostic anchors. The `collection_status` record has no `source_type`.
+`history` identifies `~/.bash_history` or `~/.zsh_history`; `session_history` identifies finalised `*.history`; `session_history_active` identifies live `*.historynew`; `session_directory` and `home_directory` identify diagnostic anchors. The `collection_status` record has no `source_type`.
 
 ### `data.shell`
 
@@ -264,7 +264,7 @@ SHA-1 of the captured source bytes. Omitted when no bytes could be trusted as a 
 
 **Source:** Derived — parsed entries
 
-Number of parsed entries associated with this anchor. Present when source bytes were captured, including zero for a clean empty file. If cancellation interrupts streaming after the anchor, fewer `command` records may be delivered; use the `commands_emitted` count of the `collection_status` record to measure delivered output.
+Number of parsed entries associated with this anchor. Present when Kangal captured source bytes, including zero for a clean empty file. If cancellation interrupts streaming after the anchor, Kangal can deliver fewer `command` records. Use the `commands_emitted` count of the `collection_status` record to measure delivered output.
 
 ### `data.timestamped_count`
 
@@ -564,7 +564,7 @@ Number of `command_raw_chunk` records delivered before termination. `commands_em
 
 **Source:** Derived — acquisition failures
 
-Count of sources with open, stat, directory-read, or file-read errors. A value above 0 sets `partial`. Symlink and non-regular policy decisions have separate counters. A home directory that does not exist is counted in [`homes_excluded`](#datahomes_excluded).
+Count of sources with open, stat, directory-read, or file-read errors. A value above 0 sets `partial`. Symlink and non-regular policy decisions have separate counters. The module counts a home directory that does not exist in [`homes_excluded`](#datahomes_excluded).
 
 ### `data.integrity_errors`
 
@@ -588,7 +588,7 @@ Count of non-regular sources surfaced as metadata but not read. Each one also ha
 
 **Source:** Derived — discovered account homes
 
-Count of account homes, or their parent directories, that do not exist. Directory Services can list a home path that was never created. Each one has an `excluded_entry` record. It does not set `partial`.
+Count of account homes, or their parent directories, that do not exist. Directory Services can list a home path that does not exist on disk. Each one has an `excluded_entry` record. It does not set `partial`.
 
 ### `data`
 
@@ -649,7 +649,7 @@ This anonymized `history_file` record came from a live non-privileged macOS coll
 }
 ```
 
-A run of the same shape ends with this status record. The envelope is left out. The Directory Services home paths that do not exist are in `homes_excluded`, each with an `excluded_entry` record. Each home that the account cannot read has a `collection_error` record and an entry in `source_errors`. The example shows one such home.
+A run of the same shape ends with this status record. The example does not show the envelope. The Directory Services home paths that do not exist are in `homes_excluded`, each with an `excluded_entry` record. Each home that the account cannot read has a `collection_error` record and an entry in `source_errors`. The example shows one such home.
 
 ```json
 {
