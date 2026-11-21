@@ -57,7 +57,7 @@ One plugin label whose bundle lookup failed. `plugin` is the label, `path` is th
 
 ### `collection_error`
 
-One failed whole source, in the standard [`collection_error` shape](../status-record.md#collection_error-records): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage: `stat`, `check` (a symlink or a path that is not a directory) or `read directory` for a directory, `read` for auth.db, and `read rights` for the security CLI. A cancellation does not give this record.
+One failed whole source, in the standard [`collection_error` shape](../status-record.md#collection_error-records): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
 
 ### `collection_status`
 
@@ -69,6 +69,7 @@ This module adds:
 - `dirs_scanned_count`, `dirs_excluded`, `plugins_count`, `entries_emitted`, `symlinks_count`, `signing_errors`, `entry_read_errors`.
 - `mechanisms_count`, `orphans_emitted`, `rows_skipped`, `dangling_rows_count`, `partial_rows_emitted`, `non_bundle_provider_refs_count`, `correlation_lookup_errors`, `right_read_errors`, `unresolved_mechanisms_count`.
 - `source_errors` keys: a plugin directory path, `/var/db/auth.db` (the auth.db read failed) and `security` (the security CLI fallback failed). Each key has a `collection_error` record.
+- When the auth.db row iteration stops after some rows, `source_errors["/var/db/auth.db"]` is `iterate: <error>`. The rows read before the error stay, and `partial` is true. This entry has no `collection_error` record.
 - Issue kinds: `entry_read`, `right_read`, `row_scan`, `bundle_lookup` and `partial_row`. Each issue has a `plugin`, `unreadable_right`, `unreadable_mapping_row`, `plugin_lookup` or `partial_mapping_row` record with the full evidence.
 
 ## Data formatting
@@ -796,7 +797,7 @@ On `collection_error`: the failed source. This is the directory path, `security`
 
 **Source:** Collector
 
-`true` on a record whose evidence is not complete: an unreadable `plugin` entry, a `plugin` bundle whose signing check failed, a `partial_mapping_row` with values that cannot be decoded, and every `unreadable_mapping_row`, `unreadable_right` and `plugin_lookup` record. Otherwise Kangal does not include this field.
+`true` on a record whose evidence is not complete. An unreadable `plugin` entry and a `plugin` bundle whose signing check failed have it. A `partial_mapping_row` with values that cannot be decoded has it. Every `unreadable_mapping_row`, `unreadable_right` and `plugin_lookup` record has it. Otherwise Kangal does not include this field.
 
 ### `data.scan_error`
 

@@ -42,8 +42,10 @@ This module adds:
 - `invocation`: the command string.
 - `profiles_emitted`, `malformed_scopes_emitted`, `malformed_entries_emitted`, `outputs_unparsed_count`, `payload_entries_skipped`, `payload_types_unparsed_count`, `payload_items_skipped`: always included.
 - `profiles_reported_count`: only when the output has a count comment.
+- `profiles_stderr`: the full stderr of the command, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `profiles_stderr_base64`. Kangal adds this key only when the stderr is not empty.
 - `source_errors["profiles"]`: the command failed.
 - Issue kind `count_mismatch`: the reported count differs from the parsed count.
+- Issue kind `stderr`: one line of stderr from a command that succeeded. This issue does not set `partial`.
 
 ### `malformed_scope`
 
@@ -62,7 +64,7 @@ A source array member is not a profile dictionary. Its index identifies the entr
 
 Forensic considerations:
 
-- The source artifact is the `profiles` CLI output, not files on disk. macOS does not expose profile storage files in a publicly documented, stable location — the `profiles` tool is the supported interface and its output is the authoritative source.
+- The source artifact is the `profiles` CLI output, not files on disk. macOS does not document a stable location for profile storage files. The `profiles` tool is the supported interface, and its output is the authoritative source.
 - `ProfileInstallDate` is used as `event_time` when present and parseable. Where this field is missing or unparseable, the record uses collection time as `event_time` and sets `install_date_known: false`.
 - `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively so the record remains JSON serializable. If an assembled record would exceed the 920 KiB encoded-size guard, `payload_items` is omitted and the record carries `payload_items_omitted: true`, `payload_items_bytes` and `evidence_partial: true`.
 - `notable_payload_types` is a pre-filtered subset of `payload_types` highlighting payloads directly relevant to persistence, MDM control, and privilege escalation investigations. It is a convenience field; `payload_types` always contains the complete list of payloads that expose a `PayloadType` string.
@@ -210,7 +212,7 @@ True when the original encoded record is more than 920 KiB. Otherwise Kangal doe
 
 **Source:** Kangal derivation
 
-`true` on a `configuration_profile` record when Kangal removed `payload_items` because of the size limit, or when a payload entry is not in `payload_items` (a `ProfileItems` value that is not an array, or a payload member that is not a dictionary). Otherwise Kangal does not include this field.
+`true` on a `configuration_profile` record when Kangal removed `payload_items` because of the size limit. It is also `true` when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise Kangal does not include this field.
 
 ### `data.payload_items_skipped`
 

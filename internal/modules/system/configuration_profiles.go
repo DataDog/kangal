@@ -76,8 +76,8 @@ const configProfilesPath = "/usr/bin/profiles"
 
 // profilesRunner is the function used to invoke the profiles CLI. It is a
 // package-level var so unit tests can substitute a fake implementation without
-// spawning a real subprocess.
-var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, error) {
+// spawning a real subprocess. It returns stdout and stderr in full.
+var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, configProfilesPath, "show", "-all", "-output", "stdout-xml")
@@ -87,11 +87,11 @@ var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, e
 	if err != nil {
 		stderrText := strings.TrimSpace(stderr.String())
 		if stderrText != "" {
-			return out, fmt.Errorf("configuration_profiles: %w; stderr: %s", err, stderrText)
+			return out, stderr.Bytes(), fmt.Errorf("configuration_profiles: %w; stderr: %s", err, stderrText)
 		}
-		return out, fmt.Errorf("configuration_profiles: %w", err)
+		return out, stderr.Bytes(), fmt.Errorf("configuration_profiles: %w", err)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
 type configProfilesModule struct{}
@@ -147,7 +147,15 @@ func (m configProfilesModule) collect(ctx context.Context, st *collection.Status
 		return err
 	}
 
-	out, runErr := profilesRunner(ctx, configProfilesTimeout)
+	out, stderr, runErr := profilesRunner(ctx, configProfilesTimeout)
+	// R17: keep the stderr in full on success and failure.
+	if len(stderr) > 0 {
+		if utf8.Valid(stderr) {
+			st.Set("profiles_stderr", string(stderr))
+		} else {
+			st.Set("profiles_stderr_base64", base64.StdEncoding.EncodeToString(stderr))
+		}
+	}
 	// A cancellation stops the command. It is not a failed source.
 	if err := ctx.Err(); err != nil {
 		return err
@@ -156,6 +164,12 @@ func (m configProfilesModule) collect(ctx context.Context, st *collection.Status
 		log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command failed")
 	} else {
 		log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command succeeded")
+		// A5: stderr of a command that succeeded loses no evidence.
+		for _, line := range strings.Split(string(stderr), "\n") {
+			if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+				st.Issue(collection.Issue{Kind: "stderr", Path: configProfilesPath, Error: line})
+			}
+		}
 	}
 	stats.profilesReported = reportedConfigProfilesCount(out)
 

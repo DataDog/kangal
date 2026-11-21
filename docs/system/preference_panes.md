@@ -35,7 +35,16 @@ One source-scope result, including an empty, missing, or unreadable root.
 
 ### `collection_error`
 
-One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. For a root, the error text starts with the stage that failed: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`. The [status record](../status-record.md) page describes this record. The matching `source_status` record keeps the observation.
+One failed source: a root that Kangal could not open or read completely, or a failed home discovery source. `data.source` names the source (the root path or `home_discovery`). `data.path` gives the path, and `data.error` gives the error text.
+
+The error text starts with the stage that failed:
+
+- For a root: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`.
+- For home discovery: `run` or `decode` for `dscl` (path `directory_service`), and `read directory` for `/Users`.
+
+An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
+
+The [status record](../status-record.md) page describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
@@ -53,7 +62,7 @@ This module adds:
 | `bundles_emitted` | `bundle` records written. |
 | `evidence_partial_emitted` | `bundle` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
 | `source_read_errors` | Root open, integrity, read or close failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
-| `home_discovery_errors` | Account or home discovery issues. Each issue is also in `source_issues` with kind `home_discovery`, and its error text is in `source_errors["home_discovery"]`. |
+| `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.

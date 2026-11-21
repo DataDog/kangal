@@ -333,7 +333,7 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
-		return []preferencePaneRoot{{Path: root, Scope: "user", Username: "fixture-user"}, {Path: link, Scope: "user"}, {Path: filepath.Join(outside, "absent"), Scope: "user"}}, []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture discovery failure"}}
+		return []preferencePaneRoot{{Path: root, Scope: "user", Username: "fixture-user"}, {Path: link, Scope: "user"}, {Path: filepath.Join(outside, "absent"), Scope: "user"}}, []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture discovery failure", Stage: "run"}, {Path: "/Users/fixture", Error: "user-home symlink not followed"}}
 	}}
 	records, sha, err := prefTestRecords(t, m, &prefTestSign{})
 	if err != nil {
@@ -359,8 +359,8 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Errorf("no source_status for %q carried entry_type = symlink with symlink_target = %q", link, root)
 	}
 	status := prefTestStatus(t, records)
-	if status["roots_count"] != 3 || status["roots_excluded"] != 1 || status["source_read_errors"] != 1 || status["home_discovery_errors"] != 1 || status["evidence_partial_emitted"] != 3 || status["partial"] != true {
-		t.Errorf("collection_status: roots_count = %v, roots_excluded = %v, source_read_errors = %v, home_discovery_errors = %v, evidence_partial_emitted = %v, partial = %v; want 3/1/1/1/3/true", status["roots_count"], status["roots_excluded"], status["source_read_errors"], status["home_discovery_errors"], status["evidence_partial_emitted"], status["partial"])
+	if status["roots_count"] != 3 || status["roots_excluded"] != 1 || status["source_read_errors"] != 1 || status["home_discovery_errors"] != 2 || status["evidence_partial_emitted"] != 3 || status["partial"] != true {
+		t.Errorf("collection_status: roots_count = %v, roots_excluded = %v, source_read_errors = %v, home_discovery_errors = %v, evidence_partial_emitted = %v, partial = %v; want 3/1/1/2/3/true", status["roots_count"], status["roots_excluded"], status["source_read_errors"], status["home_discovery_errors"], status["evidence_partial_emitted"], status["partial"])
 	}
 	if errs, _ := status["source_errors"].(map[string]string); errs[link] == "" {
 		t.Errorf("collection_status.source_errors = %v, want an entry for %q", status["source_errors"], link)
@@ -374,7 +374,29 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 	if !failures[link] || !failures["directory_service"] || len(failures) != 2 {
 		t.Errorf("collection_error sources = %v, want %q and directory_service", failures, link)
 	}
-	if errs, _ := status["source_errors"].(map[string]string); errs["home_discovery"] != "fixture discovery failure" || !strings.HasPrefix(errs[link], "open: ") {
+	sample, _ := status["source_issues"].([]map[string]any)
+	perAccount := 0
+	for _, issue := range sample {
+		if issue["kind"] == "home_discovery" {
+			perAccount++
+			if issue["path"] != "/Users/fixture" {
+				t.Errorf("home_discovery issue = %v, want the per-account issue only", issue)
+			}
+		}
+	}
+	if perAccount != 1 {
+		t.Errorf("home_discovery issues = %d, want 1 (the per-account issue)", perAccount)
+	}
+	homeSourceStatus := 0
+	for _, r := range records {
+		if r.Data["record_kind"] == "source_status" && r.Data["scope"] == "home_discovery" {
+			homeSourceStatus++
+		}
+	}
+	if homeSourceStatus != 2 {
+		t.Errorf("home_discovery source_status records = %d, want 2", homeSourceStatus)
+	}
+	if errs, _ := status["source_errors"].(map[string]string); errs["home_discovery"] != "run: fixture discovery failure" || !strings.HasPrefix(errs[link], "open: ") {
 		t.Errorf("collection_status.source_errors = %v, want home_discovery and an open stage for %q", status["source_errors"], link)
 	}
 	if err := statustest.Validate(records); err != nil {

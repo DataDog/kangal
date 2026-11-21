@@ -42,11 +42,21 @@ One policy row with a scan error or unusable bundle identifier. Its data contain
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../status-record.md#collection_error-records). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`). `data.error` starts with the stage: `showloaded` for `kmutil`, `read directory` for a scan directory, and `stat`, `open`, `kext_policy` or `kext_policy_mdm` for the KextPolicy database. Each failed KextPolicy table gives one record. A cancellation does not give this record.
+One failed source, in the standard [`collection_error` shape](../status-record.md#collection_error-records). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
+
+`data.error` starts with the stage:
+
+- `showloaded` for `kmutil`.
+- `read directory` for a scan directory.
+- `stat`, `open`, `kext_policy` or `kext_policy_mdm` for the KextPolicy database.
+
+Each failed KextPolicy table gives one record. A cancellation does not give this record.
+
+The `kmutil` record also keeps the full combined output (stdout and stderr) of the failed run. The output is in `data.kmutil_output` when it is valid UTF-8. Otherwise, the bytes are in `data.kmutil_output_base64`.
 
 ### `excluded_entry`
 
-One bundle path that Kangal does not collect because it resolves to a bundle that Kangal already collected (for example, a symlink to a bundle in another scan directory). `data.path` is the bundle path, and `data.reason` gives the bundle that Kangal collected. This record does not set `partial`.
+One bundle path that Kangal does not collect, because it resolves to a bundle that Kangal already collected. An example is a symlink to a bundle in another scan directory. `data.path` is the bundle path, and `data.reason` gives the bundle that Kangal collected. This record does not set `partial`.
 
 ### `collection_status`
 

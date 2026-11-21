@@ -31,7 +31,7 @@ One class query that failed for one store. The record has `item_class`, `os_stat
 
 ### `discovery_issue`
 
-One discovery item that failed, for example a keychain candidate that failed validation, a home entry that is not a directory, or a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `source_store_metadata` and `evidence_partial: true`.
+One discovery item that failed. Examples are a keychain candidate that failed validation, a home entry that is not a directory, and a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `source_store_metadata` and `evidence_partial: true`.
 
 ### `collection_partial`
 
@@ -39,7 +39,13 @@ One attribute-conversion issue. The parent `keychain_item` record has `evidence_
 
 ### `excluded_entry`
 
-One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. `reason` is the discovery message. The record has the account that owns the store as `username`. It also has `discovery_stage` (the discovery step that found the store, for example `filesystem_discovery`), `source_user_uid` (the UID of that account), and `source_store_metadata` (the file metadata of the store, or null). It does not set `partial`.
+One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. `reason` is the discovery message. The record has the account that owns the store as `username`. It also has these fields:
+
+- `discovery_stage`: the discovery step that found the store, for example `filesystem_discovery`.
+- `source_user_uid`: the UID of that account.
+- `source_store_metadata`: the file metadata of the store, or null.
+
+This record It does not set `partial`.
 
 ### `collection_error`
 
@@ -50,9 +56,9 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
 - `Security.framework`, when the configured search list of a user is not available
 
-A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`, and also has `source_user_uid`, `source_store_metadata`, `source_store_aliases` and `source_discovery_provenance`, with the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
+A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `source_store_metadata`, `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
 
-A failed discovery source of one user (a `~/Library/Keychains` directory or a `Security.framework` search list) has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `source_store_metadata`.
+A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `source_store_metadata`.
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
@@ -87,7 +93,7 @@ Each discovered file-based keychain is opened read-only with symlink and identit
 
 Kangal checks source identity, timestamps, size, and SHA-1 before and after the query. It attempts final checks and snapshot removal before record release.
 After a finalisation error, Kangal can release buffered records with `source_integrity_verified: false`.
-It then emits a `collection_error` record and the status, and stops later stores.
+It then emits a `collection_error` record and continues with the next store.
 
 Cancellation or a callback error can interrupt this sequence. False can mean a cleanup failure or an integrity failure. The original keychain is never unlocked or modified.
 
@@ -320,7 +326,7 @@ Non-string-key wrapper: converted key. Reserved-source-key wrapper: original key
 
 **Source:** Security.framework attributes or source-store observation
 
-Directory-service UID associated with the store. Kangal includes this field on items, diagnostics, `excluded_entry` records, the `collection_error` record of a failed store, and the `collection_error` record of a failed discovery source of one user.
+Directory-service UID associated with the store. Kangal includes this field on items, diagnostics and `excluded_entry` records. It is also on the `collection_error` record of a failed store or of a failed discovery source of one user.
 
 ### `data.source_store_metadata`
 

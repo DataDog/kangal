@@ -95,14 +95,20 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		return err
 	}
 	st.Add("roots_count", len(roots))
+	// A whole-source failure (dscl, /Users) is a failed source. An issue
+	// with one account or home is a status issue only.
 	for _, issue := range issues {
 		st.Add("home_discovery_errors", 1)
-		st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
+		if issue.Stage == "" {
+			st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
+		}
 		if err := record(documentPluginRoot{}, issue.Path, "source_status", map[string]any{"status": "partial", "source_path": issue.Path, "error": issue.Error, "scope": "home_discovery"}, time.Now().UTC(), "collection time"); err != nil {
 			return err
 		}
-		if err := st.SourceFailure("home_discovery", issue.Path, "", errors.New(issue.Error)); err != nil {
-			return err
+		if issue.Stage != "" {
+			if err := st.SourceFailure("home_discovery", issue.Path, issue.Stage, errors.New(issue.Error)); err != nil {
+				return err
+			}
 		}
 	}
 	for _, root := range roots {

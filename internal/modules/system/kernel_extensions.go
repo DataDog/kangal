@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	_ "modernc.org/sqlite"
@@ -114,16 +116,17 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 	// Only invoke kmutil when there are directories to scan; avoids a
 	// subprocess call when kextScanDirs is empty.
 	var loaded map[string]kextLoadEntry
+	var kmutilOut []byte
 	var kmutilErr error
 	if len(dirs) > 0 {
-		loaded, kmutilErr = buildKmutilMap(ctx)
+		loaded, kmutilOut, kmutilErr = buildKmutilMap(ctx)
 	}
 	if kmutilErr != nil {
 		// A cancellation stops kmutil. It is not a failed source.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := st.SourceFailure("kmutil", kmutilPath, "showloaded", kmutilErr); err != nil {
+		if err := st.SourceFailureWith("kmutil", kmutilPath, "showloaded", kmutilErr, kmutilOutputFields(kmutilOut)); err != nil {
 			return err
 		}
 	}
@@ -523,12 +526,13 @@ func queryKextPolicy(ctx context.Context, db *sql.DB, table string) (map[string]
 // entry map. It uses a two-pass approach: the first pass collects all entries
 // and builds an index->bundle-id map; the second pass resolves the
 // <Linked Against> index list for each entry into bundle IDs.
-// Returns (nil, err) when kmutil fails so callers can propagate load_status="unknown".
-func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, error) {
+// When kmutil fails, it returns (nil, output, err): callers propagate
+// load_status="unknown" and keep the combined output.
+func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, []byte, error) {
 	out, err := kmutilRunner(ctx)
 	if err != nil {
 		log.Debug().Err(err).Msg("kernel_extensions: kmutil showloaded failed; load_status will be \"unknown\" for ALL kexts in this collection")
-		return nil, err
+		return nil, out, err
 	}
 
 	type rawLine struct {
@@ -567,7 +571,16 @@ func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, error) {
 		result[r.bundleID] = r.entry
 	}
 	log.Debug().Int("loaded_kexts", len(result)).Msg("kernel_extensions: parsed kmutil showloaded output")
-	return result, nil
+	return result, out, nil
+}
+
+// kmutilOutputFields keeps the full combined output of a failed kmutil run:
+// kmutil_output when it is valid UTF-8, else kmutil_output_base64.
+func kmutilOutputFields(out []byte) map[string]any {
+	if utf8.Valid(out) {
+		return map[string]any{"kmutil_output": string(out)}
+	}
+	return map[string]any{"kmutil_output_base64": base64.StdEncoding.EncodeToString(out)}
 }
 
 // parseKmutilLine parses one line from `kmutil showloaded`.

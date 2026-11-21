@@ -19,6 +19,7 @@ import (
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -143,8 +144,8 @@ func buildProfilesOutput(t *testing.T, deviceProfiles ...profileFixture) []byte 
 func stubProfilesRunner(t *testing.T, out []byte, err error) {
 	t.Helper()
 	orig := profilesRunner
-	profilesRunner = func(_ context.Context, _ time.Duration) ([]byte, error) {
-		return out, err
+	profilesRunner = func(_ context.Context, _ time.Duration) ([]byte, []byte, error) {
+		return out, nil, err
 	}
 	t.Cleanup(func() { profilesRunner = orig })
 }
@@ -1272,5 +1273,59 @@ func verifyConfigProfileRecordStructure(t *testing.T, rec types.Record) {
 	}
 	if rec.Data == nil {
 		t.Error("Data should not be nil")
+	}
+}
+
+// stubProfilesRunnerStderr is stubProfilesRunner with stderr output.
+func stubProfilesRunnerStderr(t *testing.T, out, stderr []byte, err error) {
+	t.Helper()
+	orig := profilesRunner
+	profilesRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
+		return out, stderr, err
+	}
+	t.Cleanup(func() { profilesRunner = orig })
+}
+
+// TestConfigProfilesCollect_StderrOnSuccessIsKept checks that the stderr of
+// a profiles run that succeeded is kept in full in profiles_stderr and gives
+// a stderr issue, which does not set partial.
+func TestConfigProfilesCollect_StderrOnSuccessIsKept(t *testing.T) {
+	out := buildProfilesOutput(t, profileFixture{Identifier: "com.example.stderr", UUID: "UUID-STDERR"})
+	stderr := "  profiles: note one\nprofiles: note two\n"
+	stubProfilesRunnerStderr(t, out, []byte(stderr), nil)
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	requireConfigProfileRecords(t, recs, 1)
+	status := requireStatusRecord(t, recs)
+	if status.Data["profiles_stderr"] != stderr {
+		t.Errorf("profiles_stderr = %#v, want the full stderr %q", status.Data["profiles_stderr"], stderr)
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 2 || issues[0]["kind"] != "stderr" || issues[0]["path"] != configProfilesPath || issues[0]["error"] != "  profiles: note one" {
+		t.Errorf("source_issues = %#v, want two stderr issues", status.Data["source_issues"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: stderr of a run that succeeded loses no evidence", status.Data["partial"])
+	}
+}
+
+// TestConfigProfilesCollect_StderrOnFailureIsKept checks that the stderr of
+// a failed profiles run is kept in full, as base64 when it is not UTF-8.
+func TestConfigProfilesCollect_StderrOnFailureIsKept(t *testing.T) {
+	stubProfilesRunnerStderr(t, nil, []byte{0xff, 0xfe, 'x'}, errors.New("exit status 1"))
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	status := requireStatusRecord(t, recs)
+	if status.Data["profiles_stderr_base64"] != "//54" {
+		t.Errorf("profiles_stderr_base64 = %#v, want //54", status.Data["profiles_stderr_base64"])
 	}
 }

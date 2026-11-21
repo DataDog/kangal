@@ -57,9 +57,9 @@ func TestConfigProfilesCancelDuringCommand(t *testing.T) {
 	cause := errors.New("stop collection")
 	ctx, cancel := context.WithCancelCause(t.Context())
 	orig := profilesRunner
-	profilesRunner = func(context.Context, time.Duration) ([]byte, error) {
+	profilesRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
 		cancel(cause)
-		return nil, errors.New("signal: killed")
+		return nil, nil, errors.New("signal: killed")
 	}
 	t.Cleanup(func() { profilesRunner = orig })
 

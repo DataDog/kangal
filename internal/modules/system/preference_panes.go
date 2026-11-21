@@ -103,14 +103,20 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 	}
 	st.Add("roots_count", len(roots))
 	discovery := preferencePaneRoot{Scope: "home_discovery"}
+	// A whole-source failure (dscl, /Users) is a failed source. An issue
+	// with one account or home is a status issue only.
 	for _, issue := range discoveryIssues {
 		st.Add("home_discovery_errors", 1)
-		st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
+		if issue.Stage == "" {
+			st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
+		}
 		if err := record(discovery, issue.Path, "source_status", map[string]any{"status": "partial", "error": issue.Error}, snapshot.StartedAt(), "collection start time"); err != nil {
 			return err
 		}
-		if err := st.SourceFailure("home_discovery", issue.Path, "", errors.New(issue.Error)); err != nil {
-			return err
+		if issue.Stage != "" {
+			if err := st.SourceFailure("home_discovery", issue.Path, issue.Stage, errors.New(issue.Error)); err != nil {
+				return err
+			}
 		}
 	}
 	for _, root := range roots {

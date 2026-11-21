@@ -409,7 +409,11 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 	for _, root := range roots {
 		writeDocumentPluginFixture(t, root.path, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
 	}
-	issues := []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture dscl error"}, {Path: "/Users", Error: "fixture home-directory error"}, {Path: "/Users/fixture", Error: "fixture account boundary"}}
+	issues := []pluginDiscoveryIssue{
+		{Path: "directory_service", Error: "fixture dscl error", Stage: "run"},
+		{Path: "/Users", Error: "fixture home-directory error", Stage: "read directory"},
+		{Path: "/Users/fixture", Error: "fixture account boundary"},
+	}
 	m := newSpotlightImportersModule()
 	m.fixtureRoots, m.fixtureIssues = roots, issues
 	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
@@ -426,24 +430,48 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 		}
 		seen = append(seen, pluginDiscoveryIssue{Path: record.SourcePath, Error: record.Data["error"].(string)})
 	}
-	if !reflect.DeepEqual(seen, issues) {
-		t.Fatalf("discovery evidence=%v, want %v", seen, issues)
+	want := make([]pluginDiscoveryIssue, 0, len(issues))
+	for _, issue := range issues {
+		want = append(want, pluginDiscoveryIssue{Path: issue.Path, Error: issue.Error})
+	}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("discovery evidence=%v, want %v", seen, want)
 	}
 	status := records[len(records)-1].Data
-	if len(documentPluginBundles(records)) != len(roots) || status["home_discovery_errors"] != len(issues) || status["source_issue_count"] != len(issues) || status["roots_scanned_count"] != len(roots) || status["partial"] != true {
+	// Only the per-account issue is a status issue. The two whole-source
+	// failures are in source_errors with their collection_error records.
+	if len(documentPluginBundles(records)) != len(roots) || status["home_discovery_errors"] != len(issues) || status["source_issue_count"] != 1 || status["roots_scanned_count"] != len(roots) || status["partial"] != true {
 		t.Fatalf("root or failure counts=%v, issues=%v", status, seen)
 	}
-	failures := 0
+	sample, _ := status["source_issues"].([]map[string]any)
+	if len(sample) != 1 || sample[0]["kind"] != "home_discovery" || sample[0]["path"] != "/Users/fixture" {
+		t.Fatalf("source_issues=%v, want the per-account issue only", status["source_issues"])
+	}
+	var failureTexts []string
 	for _, record := range records {
 		if record.Data["record_kind"] == collection.ErrorRecordKind && record.Data["source"] == "home_discovery" {
-			failures++
+			failureTexts = append(failureTexts, record.Data["error"].(string))
 		}
 	}
-	if failures != len(issues) {
-		t.Fatalf("collection_error records=%d, want %d", failures, len(issues))
+	if !reflect.DeepEqual(failureTexts, []string{"run: fixture dscl error", "read directory: fixture home-directory error"}) {
+		t.Fatalf("collection_error texts=%q, want the two whole-source failures with their stages", failureTexts)
 	}
 	if err := statustest.Validate(records); err != nil {
 		t.Fatalf("Validate: %v", err)
+	}
+}
+
+// TestPluginHomeDiscoveryStages checks the stage of each whole-source
+// failure and that a per-account issue has no stage.
+func TestPluginHomeDiscoveryStages(t *testing.T) {
+	_, issues := parseAccountHomes([]byte("not a plist"))
+	if len(issues) != 1 || issues[0].Stage != "decode" || issues[0].Path != "directory_service" {
+		t.Fatalf("decode issues=%v, want one decode stage", issues)
+	}
+	raw := []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array><dict><key>dsAttrTypeStandard:UniqueID</key><array><string>abc</string></array></dict></array></plist>`)
+	_, issues = parseAccountHomes(raw)
+	if len(issues) != 1 || issues[0].Stage != "" {
+		t.Fatalf("per-account issues=%v, want one issue with no stage", issues)
 	}
 }
 

@@ -34,7 +34,11 @@ A database that Kangal read but cannot decode. The record keeps all the database
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../status-record.md#collection_error-records): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage: `stat` (the database cannot be stat'd or is not a regular file), `read` (the database cannot be read) or `read directory` (a directory under the root cannot be listed).
+One failed source, in the standard [`collection_error` shape](../status-record.md#collection_error-records): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage:
+
+- `stat`: Kangal cannot stat the database, or the database is not a regular file.
+- `read`: Kangal cannot read the database.
+- `read directory`: Kangal cannot list a directory under the root.
 
 ### `collection_status`
 
@@ -54,7 +58,7 @@ This module adds:
 - **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. Maps and slices are walked in full.
 - **Signing:** `binary.signing` exposes `signed`, `authorities`, `identifier`, `team_id`, and `source`. `binary.notarization` exposes `assessment_status`, `assessment_target`, `source`, `error`, and `notarized` only for a determinate assessment.
 - **Categories:** the raw Apple category strings are kept in `categories`; `extension_types` holds the friendly suffixes (e.g. `network_extension`) with the `com.apple.system_extension.` prefix stripped.
-- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Following kangal's sparse-record convention, a derived field is emitted only when the state determines it — `enabled` is omitted (not set to `false`) for a state with no enabled/disabled disposition (e.g. a terminated extension), and `pending` appears only when true.
+- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Kangal writes a derived field only when the state determines it (the sparse-record convention). For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`. Kangal writes `pending` only when it is true.
 
 ## Field reference
 

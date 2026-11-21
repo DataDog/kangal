@@ -567,17 +567,60 @@ func TestKeychainSourceFinalizeFailureIsDurableAndIncomplete(t *testing.T) {
 		},
 	}
 	records, err := streamKeychainRecords(t.Context(), module)
-	if !errors.Is(err, cleanupErr) {
-		t.Fatalf("Stream error = %v, want cleanup error", err)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil: the collection_error record keeps the cleanup failure", err)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["partial"] != true || status.Data["store_errors"] != 1 {
+	if status.Data["partial"] != true || status.Data["store_errors"] != 1 || status.Data["termination"] != collection.TerminationCompleted {
 		t.Fatalf("cleanup failure status = %#v", status.Data)
 	}
 	errorsFound := recordsOfKind(records, collection.ErrorRecordKind)
 	if len(errorsFound) != 1 || errorsFound[0].Data["source"] != store.Path ||
 		errorsFound[0].Data["error"] != "source_integrity_finalize: synthetic cleanup failure" {
 		t.Fatalf("cleanup error records = %#v", errorsFound)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+}
+
+func TestKeychainSourceFinalizeFailureDoesNotStopLaterStores(t *testing.T) {
+	cleanupErr := errors.New("synthetic cleanup failure")
+	first := keychainStore{Path: "/first.keychain-db", ResolvedPath: "/first.keychain-db", Username: "analyst", UID: 502}
+	second := keychainStore{Path: "/second.keychain-db", ResolvedPath: "/second.keychain-db", Username: "analyst", UID: 502}
+	queried := map[string]int{}
+	module := keychainItemsModule{
+		discover: func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+			return []keychainStore{first, second}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 1, SearchListsSucceeded: 1}
+		},
+		prepare: func(store keychainStore) (string, func() error, []string, error) {
+			if store.Path == first.Path {
+				return first.Path, func() error { return cleanupErr }, nil, nil
+			}
+			return store.Path, func() error { return nil }, nil, nil
+		},
+		query: func(_ context.Context, queryPath string, class keychainItemClass, _ keychainQueryPolicy) (keychainQueryResult, error) {
+			queried[queryPath]++
+			if queryPath == second.Path && class.Name == "generic_password" {
+				return keychainQueryResult{Items: []map[string]any{{"class": "genp", "acct": "analyst"}}}, nil
+			}
+			return keychainQueryResult{Status: errSecItemNotFound}, nil
+		},
+	}
+	records, err := streamKeychainRecords(t.Context(), module)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil", err)
+	}
+	if queried[second.Path] == 0 {
+		t.Fatalf("second store was not queried after the first store cleanup failure: %v", queried)
+	}
+	items := recordsOfKind(records, keychainRecordItem)
+	if len(items) != 1 || items[0].Data["source_integrity_verified"] != true {
+		t.Fatalf("second store items = %#v", items)
+	}
+	status := keychainStatus(t, records)
+	if status.Data["partial"] != true || status.Data["store_errors"] != 1 || status.Data["termination"] != collection.TerminationCompleted {
+		t.Fatalf("status = %#v", status.Data)
 	}
 	if err := statustest.Validate(records); err != nil {
 		t.Errorf("Validate: %v", err)

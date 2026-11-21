@@ -354,7 +354,7 @@ func TestBuildKmutilMap(t *testing.T) {
 		"   1    0 0xffffff8000202000 0x10c030   0x10c030   com.apple.kpi.bsd (21.0.0) " + uuidBSD + " <>\n" +
 		"   2    3 0x0000000000000000 0x00001000 0x00002000 com.example.Foo (2.0.1) " + uuidFoo + " <1>\n"
 	injectKmutil(t, output)
-	got, err := buildKmutilMap(t.Context())
+	got, _, err := buildKmutilMap(t.Context())
 	if err != nil {
 		t.Fatalf("buildKmutilMap() unexpected error: %v", err)
 	}
@@ -412,7 +412,7 @@ func TestBuildKmutilMap(t *testing.T) {
 func TestBuildKmutilMapRunnerError(t *testing.T) {
 	injectKmutilFail(t, errors.New("kmutil not available"))
 
-	got, err := buildKmutilMap(t.Context())
+	got, _, err := buildKmutilMap(t.Context())
 	if got != nil {
 		t.Errorf("buildKmutilMap() with runner error = %v, want nil", got)
 	}
@@ -431,7 +431,7 @@ func TestBuildKmutilMapUnresolvableLinkedIndex(t *testing.T) {
 	output := "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n" +
 		"   5    0 0xffffff8000202000 0x10c030   0x10c030   com.example.kext (1.0.0) " + uuid + " <99>\n"
 	injectKmutil(t, output)
-	got, err := buildKmutilMap(t.Context())
+	got, _, err := buildKmutilMap(t.Context())
 	if err != nil {
 		t.Fatalf("buildKmutilMap() unexpected error: %v", err)
 	}
@@ -1670,6 +1670,42 @@ func TestKernelExtensionsKmutilFailureLoadStatusUnknown(t *testing.T) {
 	}
 	if status.Data["partial"] != true {
 		t.Errorf("partial = %v, want true when kmutil fails", status.Data["partial"])
+	}
+}
+
+// TestKernelExtensionsKmutilFailureKeepsOutput verifies that the
+// collection_error record of a failed kmutil run keeps the combined output in
+// full: as text when it is valid UTF-8, else as base64.
+func TestKernelExtensionsKmutilFailureKeepsOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output []byte
+		key    string
+		want   string
+	}{
+		{name: "utf8", output: []byte("No variant specified, falling back to release\nError: permission denied\n"), key: "kmutil_output", want: "No variant specified, falling back to release\nError: permission denied\n"},
+		{name: "binary", output: []byte{0xff, 0xfe, 'x'}, key: "kmutil_output_base64", want: "//54"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			silenceExternalCmds(t)
+			old := kmutilRunner
+			kmutilRunner = func(context.Context) ([]byte, error) { return tc.output, errors.New("exit status 1") }
+			t.Cleanup(func() { kmutilRunner = old })
+			setKextScanDirs(t, []string{dir})
+
+			all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			errRecs := recordsOfKind(all, collection.ErrorRecordKind)
+			if len(errRecs) != 1 || errRecs[0].Data["source"] != "kmutil" {
+				t.Fatalf("collection_error records = %v, want one for kmutil", errRecs)
+			}
+			if got := errRecs[0].Data[tc.key]; got != tc.want {
+				t.Errorf("%s = %#v, want %q", tc.key, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -28,9 +28,13 @@ type pluginHome struct {
 	Username string
 }
 
+// pluginDiscoveryIssue is one home discovery issue. Stage is set only for a
+// whole-source failure: "run" or "decode" for dscl, "read directory" for
+// /Users. An issue with no Stage concerns one account or one home.
 type pluginDiscoveryIssue struct {
 	Path  string
 	Error string
+	Stage string
 }
 
 // discoverPluginHomes combines account records with visible local homes.
@@ -59,7 +63,7 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 	commandErr := command.Run()
 	cancel()
 	if commandErr != nil {
-		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: fmt.Sprintf("discover account homes: %v", commandErr)})
+		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: fmt.Sprintf("discover account homes: %v", commandErr), Stage: "run"})
 	} else {
 		accounts, parseIssues := parseAccountHomes(output.Bytes())
 		issues = append(issues, parseIssues...)
@@ -77,7 +81,7 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 	}
 	dir, err := openPluginPath(ctx, "/Users", true)
 	if err != nil {
-		issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error()})
+		issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error(), Stage: "read directory"})
 	} else {
 		identity, identityErr := pluginDescriptorIdentity(dir)
 		if identityErr != nil {
@@ -107,7 +111,7 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) {
-					issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: readErr.Error()})
+					issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: readErr.Error(), Stage: "read directory"})
 				}
 				break
 			}
@@ -137,7 +141,7 @@ var pluginAccountQuery = []string{"-plist", ".", "-readall", "/Users", "NFSHomeD
 func parseAccountHomes(raw []byte) ([]pluginHome, []pluginDiscoveryIssue) {
 	var accounts []map[string]any
 	if _, err := plist.Unmarshal(raw, &accounts); err != nil {
-		return nil, []pluginDiscoveryIssue{{Path: "directory_service", Error: fmt.Sprintf("decode account-home plist: %v", err)}}
+		return nil, []pluginDiscoveryIssue{{Path: "directory_service", Error: fmt.Sprintf("decode account-home plist: %v", err), Stage: "decode"}}
 	}
 	var homes []pluginHome
 	var issues []pluginDiscoveryIssue

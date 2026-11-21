@@ -39,20 +39,20 @@ import (
 func stubConnectedDevices(t *testing.T, spOut map[string][]byte, spErr error, ioregOut []byte, ioregErr error) connectedDevicesModule {
 	t.Helper()
 	return connectedDevicesModule{
-		systemProfilerRunner: func(_ context.Context, dataType string, _ time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(_ context.Context, dataType string, _ time.Duration) ([]byte, []byte, error) {
 			if out, ok := spOut[dataType]; ok {
-				return out, nil
+				return out, nil, nil
 			}
 			if spErr != nil {
-				return nil, spErr
+				return nil, nil, spErr
 			}
-			return nil, errors.New("no fixture for " + dataType)
+			return nil, nil, errors.New("no fixture for " + dataType)
 		},
-		ioregRunner: func(_ context.Context, _ time.Duration) ([]byte, error) {
+		ioregRunner: func(_ context.Context, _ time.Duration) ([]byte, []byte, error) {
 			if ioregErr != nil {
-				return nil, ioregErr
+				return nil, nil, ioregErr
 			}
-			return ioregOut, nil
+			return ioregOut, nil, nil
 		},
 		displayHistoryPaths: func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) { return nil, nil, nil, 0 },
 	}
@@ -1927,17 +1927,6 @@ func TestConnectedDevicesRawErrorPreview(t *testing.T) {
 	assertRawPreview(t, r.Data, "raw", []byte(strings.Repeat("x", maxInlineErrorRawBytes+1)))
 }
 
-func TestConnectedDevicesCommandStderrPreviewIsCapped(t *testing.T) {
-	stderr := newCappedBuffer(4)
-	if _, err := stderr.Write([]byte("abcdef")); err != nil {
-		t.Fatalf("write capped stderr: %v", err)
-	}
-	got := commandStderrPreview(stderr)
-	if got != "abcd [truncated after 4 bytes]" {
-		t.Fatalf("commandStderrPreview = %q", got)
-	}
-}
-
 func TestCappedReaderAllowsExactLimitAndErrorsPastLimit(t *testing.T) {
 	exact := &cappedReadSeeker{rs: strings.NewReader("abcd"), max: 4}
 	got, err := io.ReadAll(exact)
@@ -1972,9 +1961,9 @@ func TestConnectedDevicesPlanDeclaresSharedUnifiedLog(t *testing.T) {
 func TestConnectedDevicesRequiresSharedUnifiedLogBeforeSourceAcquisition(t *testing.T) {
 	acquired := false
 	m := connectedDevicesModule{
-		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, []byte, error) {
 			acquired = true
-			return nil, errors.New("must not run")
+			return nil, nil, errors.New("must not run")
 		},
 	}
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{
@@ -2047,17 +2036,17 @@ func TestConnectedDevicesConsumesUnifiedLogAfterLiveSources(t *testing.T) {
 	var displayHistoryResolved bool
 	var ioregCalled bool
 	m := connectedDevicesModule{
-		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, []byte, error) {
 			profilerCalls++
-			return nil, errors.New("fixture source unavailable")
+			return nil, nil, errors.New("fixture source unavailable")
 		},
 		displayHistoryPaths: func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) {
 			displayHistoryResolved = true
 			return nil, nil, nil, 0
 		},
-		ioregRunner: func(context.Context, time.Duration) ([]byte, error) {
+		ioregRunner: func(context.Context, time.Duration) ([]byte, []byte, error) {
 			ioregCalled = true
-			return nil, errors.New("fixture source unavailable")
+			return nil, nil, errors.New("fixture source unavailable")
 		},
 	}
 	handle := emptyUnifiedLogHandle()
@@ -2733,9 +2722,9 @@ func TestConnectedDevicesCancelledCommandIsNotSourceFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	m := stubConnectedDevices(t, nil, nil, nil, errors.New("skip"))
-	m.systemProfilerRunner = func(context.Context, string, time.Duration) ([]byte, error) {
+	m.systemProfilerRunner = func(context.Context, string, time.Duration) ([]byte, []byte, error) {
 		cancel()
-		return nil, errors.Join(errors.New("system_profiler SPDisplaysDataType: signal: killed"), context.Canceled)
+		return nil, nil, errors.Join(errors.New("system_profiler SPDisplaysDataType: signal: killed"), context.Canceled)
 	}
 
 	recs, err := collectConnectedDevices(t, ctx, m)
@@ -3232,4 +3221,67 @@ func cdSourceEvidence(recs []types.Record, source string) (types.Record, bool) {
 		}
 	}
 	return types.Record{Data: map[string]any{}}, false
+}
+
+// TestConnectedDevicesCommandStderrIsKeptInFull checks R17: the stderr of
+// system_profiler and ioreg is kept in full in the status, on success and on
+// failure. The stderr of a run that succeeded also gives stderr issues.
+func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
+	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
+	m.systemProfilerRunner = func(_ context.Context, dataType string, _ time.Duration) ([]byte, []byte, error) {
+		if out, ok := cdFixtures[dataType]; ok && dataType == spDisplaysType {
+			return out, []byte("profiler note\n"), nil
+		}
+		return nil, nil, errors.New("skip")
+	}
+	bigStderr := strings.Repeat("e", maxInlineErrorRawBytes+100)
+	m.ioregRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
+		return nil, []byte(bigStderr), errors.New("ioreg: exit status 1")
+	}
+	recs, err := collectConnectedDevices(t, t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := cdStatus(t, recs)
+	sp, _ := status.Data["system_profiler_stderr"].(map[string]string)
+	if sp[spDisplaysType] != "profiler note\n" {
+		t.Errorf("system_profiler_stderr = %#v, want the displays stderr", status.Data["system_profiler_stderr"])
+	}
+	if status.Data["ioreg_stderr"] != bigStderr {
+		got, _ := status.Data["ioreg_stderr"].(string)
+		t.Errorf("ioreg_stderr length = %d, want %d (no cut)", len(got), len(bigStderr))
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	found := false
+	for _, issue := range issues {
+		if issue["kind"] == "stderr" && issue["path"] == "system_profiler -json "+spDisplaysType && issue["error"] == "profiler note" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("source_issues = %#v, want a stderr issue for system_profiler", issues)
+	}
+}
+
+// TestConnectedDevicesDefaultRunnersKeepFullStderr checks that the default
+// runners do not cut stderr.
+func TestConnectedDevicesDefaultRunnersKeepFullStderr(t *testing.T) {
+	size := maxInlineErrorRawBytes + 100
+	script := filepath.Join(t.TempDir(), "fake")
+	body := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' e >&2\nexit 1\n", size)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldSP, oldIoreg := connectedDevicesSystemProfilerPath, connectedDevicesIoregPath
+	connectedDevicesSystemProfilerPath, connectedDevicesIoregPath = script, script
+	t.Cleanup(func() { connectedDevicesSystemProfilerPath, connectedDevicesIoregPath = oldSP, oldIoreg })
+
+	_, spStderr, err := defaultSystemProfilerRunner(t.Context(), spDisplaysType, 10*time.Second)
+	if err == nil || len(spStderr) != size {
+		t.Errorf("system_profiler stderr length = %d, err = %v; want %d and an error", len(spStderr), err, size)
+	}
+	_, ioregStderr, err := defaultIoregRunner(t.Context(), 10*time.Second)
+	if err == nil || len(ioregStderr) != size {
+		t.Errorf("ioreg stderr length = %d, err = %v; want %d and an error", len(ioregStderr), err, size)
+	}
 }

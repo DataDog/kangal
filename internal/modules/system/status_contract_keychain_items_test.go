@@ -124,8 +124,8 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 		return store.ResolvedPath, func() error { return errors.New("source changed after query") }, nil, nil
 	}
 	records, err := streamKeychainRecords(t.Context(), m)
-	if err == nil {
-		t.Fatal("Stream: want the cleanup error")
+	if err != nil {
+		t.Fatalf("Stream: %v, want nil: the collection_error records keep the failures", err)
 	}
 	if err := statustest.Validate(records); err != nil {
 		t.Fatalf("Validate: %v", err)

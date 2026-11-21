@@ -644,7 +644,7 @@ TCC grants only: Legacy column. `not_allowed` (0), `allowed` (1), `unmapped (com
 
 **Source:** `columns.auth_reason`
 
-TCC grants only: `none`, `error`, `user_consent`, `user_set`, `system_set`, `service_policy`, `mdm_policy`, `service_override_policy`, `missing_usage_string`, `prompt_timeout`, `preflight_unknown`, `entitled`, `app_type_policy` or `prompt_cancel` (0 to 13), or `unmapped (auth_reason <n>)` for another integer. `unmapped (non-integer auth_reason)` when the cell is not an integer. `unavailable (no auth_reason column in this schema)` when the cell is absent or NULL.
+TCC grants only. The values 0 to 13 map to `none`, `error`, `user_consent`, `user_set`, `system_set`, `service_policy`, `mdm_policy`, `service_override_policy`, `missing_usage_string`, `prompt_timeout`, `preflight_unknown`, `entitled`, `app_type_policy` and `prompt_cancel`. Another integer gives `unmapped (auth_reason <n>)`. `unmapped (non-integer auth_reason)` when the cell is not an integer. `unavailable (no auth_reason column in this schema)` when the cell is absent or NULL.
 
 The `auth_value` labels come from the Fleet mapping. The `auth_reason` labels come from Apple's `es_tcc_authorization_reason_t`. Apple publishes that enum for EndpointSecurity events. Its match to `TCC.db` integers is community-correlated.[^2][^3]
 
@@ -820,7 +820,7 @@ Accounts with a UID from 1 to 499 use `directory_services`, like other named acc
 - `unusable_uid`: an account with a home and a UID that does not parse.
 - `unlisted_home`: a `/Users` folder that directory services does not list.
 
-The module walks to each directory-service home before it opens a database, and it does not follow links. It does not follow a home that is a symbolic link. It asks `os/user` for a name to find the directory owner of an unlisted or unusable-UID home, and for the `owner_user` and `owner_group` of each database file. It deduplicates databases by cleaned path text in the `/private` form, so `/var/root` and `/private/var/root` are one scope. Case variants of one folder can still appear as two scopes.
+The module walks to each directory-service home before it opens a database, and it does not follow links. It does not follow a home that is a symbolic link. It asks `os/user` for a name to find the directory owner of an unlisted or unusable-UID home. It also asks `os/user` for the `owner_user` and `owner_group` of each database file. It deduplicates databases by cleaned path text in the `/private` form, so `/var/root` and `/private/var/root` are one scope. Case variants of one folder can still appear as two scopes.
 
 In the filesystem fallback, the module uses the home of the current user, `/var/root`, and every folder in `/Users` except `Shared`. It includes names that start with a dot. The current user’s fallback home keeps its account-database name and UID, and uses `directory_services`. Other unnamed fallback homes use `unlisted_home`. When `dscl` fails, the module records no `home_without_account` issue. An empty decoded `dscl` result is not a failure.
 

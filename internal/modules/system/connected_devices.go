@@ -184,33 +184,42 @@ func (r *cappedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return pos, nil
 }
 
-func defaultSystemProfilerRunner(ctx context.Context, dataType string, timeout time.Duration) ([]byte, error) {
+// Command paths. Package variables so tests can run a fake command; never a
+// runtime knob.
+var (
+	connectedDevicesSystemProfilerPath = "/usr/sbin/system_profiler"
+	connectedDevicesIoregPath          = "/usr/sbin/ioreg"
+)
+
+func defaultSystemProfilerRunner(ctx context.Context, dataType string, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/system_profiler", "-json", dataType)
+	cmd := exec.CommandContext(ctx, connectedDevicesSystemProfilerPath, "-json", dataType)
 	cmd.WaitDelay = 5 * time.Second
-	stderr := newCappedBuffer(maxInlineErrorRawBytes)
-	cmd.Stderr = stderr
+	// R17: keep the stderr in full. The status keeps it.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return out, commandRunError(ctx, "system_profiler "+dataType, err, stderr)
+		return out, stderr.Bytes(), commandRunError(ctx, "system_profiler "+dataType, err)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
-func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, error) {
+func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l")
+	cmd := exec.CommandContext(ctx, connectedDevicesIoregPath, "-a", "-r", "-c", "IOUSBHostDevice", "-l")
 	cmd.WaitDelay = 5 * time.Second
-	stderr := newCappedBuffer(maxInlineErrorRawBytes)
-	cmd.Stderr = stderr
+	// R17: keep the stderr in full. The status keeps it.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("opening ioreg stdout: %w", err)
+		return nil, nil, fmt.Errorf("opening ioreg stdout: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, commandRunError(ctx, "ioreg", err, stderr)
+		return nil, stderr.Bytes(), commandRunError(ctx, "ioreg", err)
 	}
 	out, readErr := io.ReadAll(io.LimitReader(stdout, maxIoregOutputBytes+1))
 	if len(out) > maxIoregOutputBytes {
@@ -222,52 +231,91 @@ func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, err
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		if waitErr != nil {
-			return out, errors.Join(readErr, commandRunError(ctx, "ioreg", waitErr, stderr))
+			return out, stderr.Bytes(), errors.Join(readErr, commandRunError(ctx, "ioreg", waitErr))
 		}
-		return out, readErr
+		return out, stderr.Bytes(), readErr
 	}
 	if waitErr != nil {
-		return out, commandRunError(ctx, "ioreg", waitErr, stderr)
+		return out, stderr.Bytes(), commandRunError(ctx, "ioreg", waitErr)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
-func commandRunError(ctx context.Context, label string, err error, stderr *cappedBuffer) error {
+// commandRunError labels a command error. The stderr is not in the text:
+// the status keeps it in full (system_profiler_stderr, ioreg_stderr).
+func commandRunError(ctx context.Context, label string, err error) error {
 	base := fmt.Errorf("%s: %w", label, err)
-	if s := commandStderrPreview(stderr); s != "" {
-		base = fmt.Errorf("%w; stderr: %s", base, s)
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(base, ctxErr) {
 		return errors.Join(base, ctxErr)
 	}
 	return base
 }
 
-func commandStderrPreview(stderr *cappedBuffer) string {
-	s := strings.TrimSpace(stderr.String())
-	if s == "" {
-		return ""
+// recordCommandStderr keeps the stderr of one command run for the status
+// (R17). The stderr of a run that succeeded also gives one stderr issue per
+// line (A5); such an issue does not set partial.
+func (stats *connectedDevicesStats) recordCommandStderr(tool, dataType, path string, stderr []byte, runErr error) {
+	if len(stderr) == 0 {
+		return
 	}
-	if stderr.truncated {
-		return fmt.Sprintf("%s [truncated after %d bytes]", s, stderr.max)
+	if tool == "ioreg" {
+		stats.ioregStderr = stderr
+	} else {
+		if stats.systemProfilerStderr == nil {
+			stats.systemProfilerStderr = map[string][]byte{}
+		}
+		stats.systemProfilerStderr[dataType] = stderr
 	}
-	return s
+	if runErr != nil {
+		return
+	}
+	for _, line := range strings.Split(string(stderr), "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+			stats.st.Issue(collection.Issue{Kind: "stderr", Path: path, Error: line})
+		}
+	}
+}
+
+// addCommandStderr writes the kept stderr to the status: as text when it is
+// valid UTF-8, else as base64 under the _base64 key.
+func addCommandStderr(st *collection.Status, stats *connectedDevicesStats) {
+	if len(stats.ioregStderr) > 0 {
+		if utf8.Valid(stats.ioregStderr) {
+			st.Set("ioreg_stderr", string(stats.ioregStderr))
+		} else {
+			st.Set("ioreg_stderr_base64", base64.StdEncoding.EncodeToString(stats.ioregStderr))
+		}
+	}
+	text, encoded := map[string]string{}, map[string]string{}
+	for dataType, stderr := range stats.systemProfilerStderr {
+		if utf8.Valid(stderr) {
+			text[dataType] = string(stderr)
+		} else {
+			encoded[dataType] = base64.StdEncoding.EncodeToString(stderr)
+		}
+	}
+	if len(text) > 0 {
+		st.Set("system_profiler_stderr", text)
+	}
+	if len(encoded) > 0 {
+		st.Set("system_profiler_stderr_base64", encoded)
+	}
 }
 
 type connectedDevicesModule struct {
-	systemProfilerRunner func(context.Context, string, time.Duration) ([]byte, error)
-	ioregRunner          func(context.Context, time.Duration) ([]byte, error)
+	systemProfilerRunner func(context.Context, string, time.Duration) ([]byte, []byte, error) // stdout, stderr, error
+	ioregRunner          func(context.Context, time.Duration) ([]byte, []byte, error)         // stdout, stderr, error
 	displayHistoryPaths  func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int)
 }
 
-func (m connectedDevicesModule) runSystemProfiler(ctx context.Context, dataType string, timeout time.Duration) ([]byte, error) {
+func (m connectedDevicesModule) runSystemProfiler(ctx context.Context, dataType string, timeout time.Duration) ([]byte, []byte, error) {
 	if m.systemProfilerRunner != nil {
 		return m.systemProfilerRunner(ctx, dataType, timeout)
 	}
 	return defaultSystemProfilerRunner(ctx, dataType, timeout)
 }
 
-func (m connectedDevicesModule) runIoreg(ctx context.Context, timeout time.Duration) ([]byte, error) {
+func (m connectedDevicesModule) runIoreg(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	if m.ioregRunner != nil {
 		return m.ioregRunner(ctx, timeout)
 	}
@@ -320,6 +368,8 @@ type connectedDevicesStats struct {
 	homeIssues                 []dsclDiscoveryIssue // display-history home discovery issues (ACQ-6)
 	homeDiscoveryRan           bool                 // home discovery ran, so its counters are written
 	displayHistoryHomesSkipped int                  // homes not plausibly local, not read (OUT-4 scope exclusion)
+	systemProfilerStderr       map[string][]byte    // full stderr per system_profiler data type (R17)
+	ioregStderr                []byte               // full ioreg stderr (R17)
 	// st is the module status. Stream sets it. A failed source goes
 	// through st.SourceFailure, and an item error adds a status issue.
 	st *collection.Status
@@ -397,7 +447,8 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 // run that failed but printed output that decodes gets only a source_errors
 // entry (R2), and the module parses the output.
 func (m connectedDevicesModule) systemProfilerArray(ctx context.Context, dataType string, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (items []any, ok bool, err error) {
-	out, runErr := m.runSystemProfiler(ctx, dataType, systemProfilerTimeout)
+	out, stderr, runErr := m.runSystemProfiler(ctx, dataType, systemProfilerTimeout)
+	stats.recordCommandStderr("system_profiler", dataType, "system_profiler -json "+dataType, stderr, runErr)
 	items, decodeErr := spArray(out, dataType)
 	if decodeErr != nil {
 		return nil, false, m.commandFailure(ctx, "system_profiler", dataType, runErr, decodeErr, out, at, stats, fn)
@@ -1419,7 +1470,8 @@ func (m connectedDevicesModule) collectThunderbolt(ctx context.Context, at time.
 }
 
 func (m connectedDevicesModule) collectUSB(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	out, runErr := m.runIoreg(ctx, ioregTimeout)
+	out, stderr, runErr := m.runIoreg(ctx, ioregTimeout)
+	stats.recordCommandStderr("ioreg", "", connectedDevicesIoregPath, stderr, runErr)
 	var entries []map[string]any
 	if decodeErr := plist.NewDecoder(bytes.NewReader(out)).Decode(&entries); decodeErr != nil {
 		return m.commandFailure(ctx, "ioreg", "", runErr, decodeErr, out, at, stats, fn)
@@ -2445,6 +2497,7 @@ func (connectedDevicesModule) itemErrorWithData(source string, cause error, at t
 // addConnectedDevicesStatus writes the module counters, the home discovery
 // outcome, the shared Unified Log summary and the failed sources to st.
 func addConnectedDevicesStatus(st *collection.Status, stats *connectedDevicesStats) {
+	addCommandStderr(st, stats)
 	for counter, n := range map[string]int{
 		"displays_emitted":            stats.displays,
 		"display_adapters_emitted":    stats.adapters,

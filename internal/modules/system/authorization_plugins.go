@@ -95,6 +95,7 @@ var authPluginsDirs = []authPluginsDir{
 // Test seams (package variables restored with t.Cleanup), never runtime knobs.
 var (
 	authDBPath      = "/var/db/auth.db"
+	authDBDriver    = "sqlite" // database/sql driver that reads the auth.db snapshot
 	authPolicyPath  = "/System/Library/Security/authorization.plist"
 	authPluginsEUID = os.Geteuid
 	authBundleLstat = os.Lstat // alias resolution seam; never a runtime path override
@@ -328,6 +329,11 @@ func (w *authPluginsWalk) loadMechanismRefs(ctx context.Context) {
 		if read.note != "" {
 			w.correlationNote = read.note
 		}
+		// The rows read before an iteration error stay. The later rows are
+		// lost, so the error goes to source_errors and the status is partial.
+		if read.iterErr != nil && !collection.CancelledFailure(ctx, read.iterErr) {
+			w.st.SourceError(authDBPath, "iterate: "+read.iterErr.Error())
+		}
 		if err == nil {
 			w.setRefs(read.refs, read.checked, read.coverage)
 			return
@@ -415,6 +421,9 @@ type authDBRead struct {
 	danglingRows int
 	readErrors   []map[string]any
 	partialRows  []map[string]any
+	// iterErr is the error that stopped the row iteration after some rows
+	// were read. The rows read stay; the caller records the error.
+	iterErr error
 }
 
 // refsFromDB reads the complete mechanism mapping from a temporary copy of
@@ -433,7 +442,7 @@ func refsFromDB(ctx context.Context) (authDBRead, error) {
 	defer cleanup()
 	log.Debug().Str("db", authDBPath).Str("tmp_path", tmpPath).Msg("authorization_plugins: staged auth.db snapshot")
 
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", tmpPath))
+	db, err := sql.Open(authDBDriver, fmt.Sprintf("file:%s?mode=ro", tmpPath))
 	if err != nil {
 		return read, fmt.Errorf("opening auth.db: %w", err)
 	}
@@ -525,6 +534,7 @@ func refsFromDB(ctx context.Context) (authDBRead, error) {
 		log.Debug().Err(iterErr).Str("db", tmpPath).Str("src_path", authDBPath).Int("preserved_rows", len(read.refs)).Msg("authorization_plugins: auth.db iteration failed; preserving rows read so far")
 		read.note = joinAuthNote(read.note, fmt.Sprintf("auth.db iteration failed after %d rows (%v); later rows not read", len(read.refs), iterErr))
 		read.coverage = coveragePartial
+		read.iterErr = iterErr
 	}
 	if read.skippedRows > 0 {
 		read.note = joinAuthNote(read.note, fmt.Sprintf("auth.db row scan skipped %d corrupt row(s); other rows preserved", read.skippedRows))

@@ -336,7 +336,8 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 					if stats.StoresFailed == failedBefore {
 						stats.StoresFailed++
 					}
-					retErr = errors.Join(retErr, cleanupErr)
+					// The collection_error record keeps the cleanup failure. Only a
+					// sink error or the context error stops the later stores.
 					if !joinContextError() {
 						fields := keychainStoreFields(store)
 						fields["source_integrity_verified"] = false
