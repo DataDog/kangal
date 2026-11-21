@@ -7,7 +7,9 @@ package system
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -75,5 +77,46 @@ func tccAppendTo(records *[]types.Record) func(types.Record) error {
 	return func(rec types.Record) error {
 		*records = append(*records, rec)
 		return nil
+	}
+}
+
+// TestTCCSudoUserDatabaseFailureKeepsTheAccount checks R10 and R14: the
+// collection_error record of a user database that failed keeps the account
+// of the database as its username.
+func TestTCCSudoUserDatabaseFailureKeepsTheAccount(t *testing.T) {
+	dbPath := filepath.Join(tccTempDir(t), "TCC.db")
+	if err := os.WriteFile(dbPath, []byte("this is not a sqlite database at all"), 0o644); err != nil {
+		t.Fatalf("write user database: %v", err)
+	}
+	var records []types.Record
+	scope := tccSudoScope{kind: "user", path: dbPath, uid: 501, uidKnown: true, username: "alice", usernameKind: "directory_services"}
+	if err := (tccSudoModule{}).collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{}, scope, newSudoIndex(),
+		newTCCTestStats(tccAppendTo(&records)), tccAppendTo(&records)); err != nil {
+		t.Fatalf("collectScope: %v", err)
+	}
+	errs := tccRecords(records, collection.ErrorRecordKind)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %d, want 1", len(errs))
+	}
+	if errs[0].Username != "alice" || errs[0].Data["source"] != dbPath {
+		t.Errorf("collection_error username = %q, source = %v, want alice and %s", errs[0].Username, errs[0].Data["source"], dbPath)
+	}
+}
+
+// TestTCCSudoKeepsTheCustomCancelCause checks R12: a run stopped with a
+// custom cancel cause keeps the cause in source_errors["context"].
+func TestTCCSudoKeepsTheCustomCancelCause(t *testing.T) {
+	run := emptyTCCSudoRun(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(errors.New("operator stop"))
+	var records []types.Record
+	_ = tccSudoModule{}.Stream(ctx, run, tccAppendTo(&records))
+	if len(records) == 0 {
+		t.Fatal("no records")
+	}
+	status := records[len(records)-1]
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if status.Data["termination"] != collection.TerminationCancelled || sourceErrors["context"] != "operator stop" {
+		t.Errorf("termination = %v, source_errors = %#v, want cancelled and the cause", status.Data["termination"], sourceErrors)
 	}
 }

@@ -57,7 +57,7 @@ The result for one scope. Once per scope, after its rows.
 
 ### `collection_error`
 
-A source that failed as a whole: a database, `dscl` or the `/Users` listing. The Unified Log is not one of these sources. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`.
+A source that failed as a whole: a database, `dscl` or the `/Users` listing. The Unified Log is not one of these sources. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`. For a user database, `username` is the scope account name.
 
 ### `collection_status`
 
@@ -81,6 +81,7 @@ The keys of `source_errors` are:
 - `dscl`: the `dscl` failure text.
 - `/Users`: the `/Users` listing failure text.
 - A database path: the failure text of that scope.
+- `context`: the cancel cause, when the run was cancelled with a cause that is not the plain cancellation or deadline error.
 
 Named sources come before database paths. Each entry keeps its full text.
 
@@ -218,7 +219,7 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 **Source:** Directory services, or the sudo message
 
-Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The acting user for sudo records and their `evidence_chunk` records. Empty for the status record, for `collection_error` records, and for `sudo_log_line` and its `evidence_chunk` records. Cut to 4096 bytes.
+Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The acting user for sudo records and their `evidence_chunk` records. The scope account name on the `collection_error` record of a user database. Empty for the status record, for the other `collection_error` records, and for `sudo_log_line` and its `evidence_chunk` records. Cut to 4096 bytes.
 
 ### `source_path`
 

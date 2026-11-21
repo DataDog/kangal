@@ -39,7 +39,7 @@ One attribute-conversion issue. The parent `keychain_item` record has `evidence_
 
 ### `excluded_entry`
 
-One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. It does not set `partial`.
+One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. `reason` is the discovery message. The record also has `discovery_stage` (the discovery step that found the store, for example `filesystem_discovery`), `source_username` and `source_user_uid` (the account that owns the store), and `source_store_metadata` (the file metadata of the store, or null). It does not set `partial`.
 
 ### `collection_error`
 
@@ -49,6 +49,10 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - `dscl`, when the user discovery command fails or its output does not decode
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
 - `Security.framework`, when the configured search list of a user is not available
+
+A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`, and also has `source_user_uid`, `source_store_metadata`, `source_store_aliases` and `source_discovery_provenance`, with the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
+
+A failed discovery source of one user (a `~/Library/Keychains` directory or a `Security.framework` search list) has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `source_store_metadata`.
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
@@ -316,19 +320,19 @@ Non-string-key wrapper: converted key. Reserved-source-key wrapper: original key
 
 **Source:** Security.framework attributes or source-store observation
 
-Directory-service UID associated with the store. Kangal includes this field on items and diagnostics.
+Directory-service UID associated with the store. Kangal includes this field on items, diagnostics, `excluded_entry` records, the `collection_error` record of a failed store, and the `collection_error` record of a failed discovery source of one user.
 
 ### `data.source_store_metadata`
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovered filesystem metadata on items and diagnostics. Can be null when discovery has no metadata.
+Discovered filesystem metadata on items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. Can be null when discovery has no metadata.
 
 ### `data.source_store_aliases`
 
 **Source:** Security.framework attributes or source-store observation
 
-Store aliases on items and store-based diagnostics. Not on discovery diagnostics or status.
+Store aliases on items, store-based diagnostics and the `collection_error` record of a failed store. Not on discovery diagnostics or status.
 
 ### `data.source_store_aliases[].path`
 
@@ -370,13 +374,13 @@ True if any selected alias is a symlink. Only on item records.
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovery sources, such as `configured_search_list` and `filesystem_scan`. Only on item records.
+Discovery sources, such as `configured_search_list` and `filesystem_scan`. On item records and on the `collection_error` record of a failed store.
 
 ### `data.source_integrity_verified`
 
 **Source:** Security.framework attributes or source-store observation
 
-Result of finalisation before buffered record release. False can mean integrity or cleanup failure. Kangal includes this field on released `keychain_item` and `class_query` records.
+Result of finalisation before buffered record release. False can mean integrity or cleanup failure. Kangal includes this field on released `keychain_item` and `class_query` records, and as `false` on a `source_integrity_finalize` `collection_error` record.
 
 ### `data.stage`
 

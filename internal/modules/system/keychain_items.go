@@ -291,7 +291,9 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 			for _, integrityIssue := range integrityIssues {
 				st.Issue(collection.Issue{Kind: "source_integrity", Path: store.Path, Error: integrityIssue, Account: store.Username})
 			}
-			if err := st.SourceFailure(store.Path, store.Path, "source_open", prepareErr); err != nil {
+			fields := keychainStoreFields(store)
+			fields["integrity_issues"] = integrityIssues
+			if err := st.Fail(collection.Failure{Source: store.Path, Path: store.Path, Stage: "source_open", Err: prepareErr, Username: store.Username, Fields: fields}); err != nil {
 				return err
 			}
 			continue
@@ -336,7 +338,9 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 					}
 					retErr = errors.Join(retErr, cleanupErr)
 					if !joinContextError() {
-						retErr = errors.Join(retErr, st.SourceFailure(store.Path, store.Path, "source_integrity_finalize", cleanupErr))
+						fields := keychainStoreFields(store)
+						fields["source_integrity_verified"] = false
+						retErr = errors.Join(retErr, st.Fail(collection.Failure{Source: store.Path, Path: store.Path, Stage: "source_integrity_finalize", Err: cleanupErr, Username: store.Username, Fields: fields}))
 					}
 				}
 			}()
@@ -1333,6 +1337,18 @@ func keychainPort(value any) uint64 {
 	return 0
 }
 
+// keychainStoreFields returns the store values that the collection_error
+// record of a failed store keeps (R10): the account UID, the store metadata,
+// the aliases and the discovery provenance.
+func keychainStoreFields(store keychainStore) map[string]any {
+	return map[string]any{
+		"source_user_uid":             store.UID,
+		"source_store_metadata":       store.Metadata,
+		"source_store_aliases":        store.Aliases,
+		"source_discovery_provenance": store.Provenance,
+	}
+}
+
 func baseKeychainRecord(kind string, store keychainStore, class keychainItemClass, collectedAt time.Time) types.Record {
 	data := map[string]any{"record_kind": kind, "item_class": class.Name, "source_user_uid": store.UID, "source_store_metadata": store.Metadata, "source_store_aliases": store.Aliases}
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", store.Path, cachedHostname(), store.Username, data)
@@ -1361,8 +1377,9 @@ func (m keychainItemsModule) conversionIssueRecord(store keychainStore, class ke
 }
 
 // emitDiscoveryIssue sends one discovery issue. An unsupported store is
-// excluded by design (R6). A whole source that failed gets a
-// collection_error record (R1). A command that failed but printed usable
+// excluded by design (R6); its excluded_entry record keeps the stage, the
+// account and the store metadata. A whole source that failed gets a
+// collection_error record (R1) with the account and its UID (R10). A command that failed but printed usable
 // output gets only a source_errors entry. A single item that failed gets a
 // discovery_issue record with evidence_partial: true and a status issue
 // (R2).
@@ -1373,7 +1390,12 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 	}
 	if issue.Kind == "unsupported" {
 		stats.UnsupportedStores++
-		return st.Excluded("unsupported_stores_excluded", issue.Path, issue.Message)
+		return st.ExcludedWith("unsupported_stores_excluded", issue.Path, issue.Message, map[string]any{
+			"discovery_stage":       stage,
+			"source_username":       issue.Username,
+			"source_user_uid":       issue.UID,
+			"source_store_metadata": issue.Metadata,
+		})
 	}
 	stats.DiscoveryErrors++
 	if issue.Source != "" {
@@ -1388,7 +1410,17 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 		if filepath.IsAbs(issue.Path) {
 			path = issue.Path
 		}
-		return st.SourceFailure(issue.Source, path, stage, errors.New(issue.Message))
+		var fields map[string]any
+		if issue.Username != "" {
+			fields = map[string]any{"source_user_uid": issue.UID}
+		}
+		if issue.Metadata != nil {
+			if fields == nil {
+				fields = map[string]any{}
+			}
+			fields["source_store_metadata"] = issue.Metadata
+		}
+		return st.Fail(collection.Failure{Source: issue.Source, Path: path, Stage: stage, Err: errors.New(issue.Message), Username: issue.Username, Fields: fields})
 	}
 	st.Issue(collection.Issue{Kind: stage, Path: issue.Path, Error: issue.Message, Account: issue.Username})
 	return st.Emit(m.discoveryIssueRecord(issue, stage, collectedAt))

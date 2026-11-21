@@ -1057,20 +1057,21 @@ func tccIsCancellation(ctx context.Context, err error) bool {
 }
 
 // tccSourceFailure is one whole source that failed (OUT-7): the
-// source_errors key, the error text ("<phase>: <error>"), and the path when
-// there is one.
+// source_errors key, the error text ("<phase>: <error>"), the path when
+// there is one, and the account of a user database.
 type tccSourceFailure struct {
-	key  string // source_errors key: "dscl", "/Users", or the database path
-	err  string
-	path string
+	key      string // source_errors key: "dscl", "/Users", or the database path
+	err      string
+	path     string
+	username string // the user database's account; empty for the other sources
 }
 
-// emitCollectionError records one failed source with st.SourceFailure (R1).
+// emitCollectionError records one failed source with st.Fail (R1, R10).
 // It writes source_errors[key] and emits the collection_error record. A sink
 // rejection is typed like the rejections of fn.
 func (tccSudoModule) emitCollectionError(failure tccSourceFailure, stats *tccSudoStats) error {
 	log.Debug().Msg("tcc_sudo: a source failed, so the module emits a collection_error record")
-	if err := stats.st.SourceFailure(failure.key, failure.path, "", errors.New(failure.err)); err != nil {
+	if err := stats.st.Fail(collection.Failure{Source: failure.key, Path: failure.path, Err: errors.New(failure.err), Username: failure.username}); err != nil {
 		return &tccCallbackError{err: err}
 	}
 	stats.recordsEmitted++
@@ -2940,7 +2941,7 @@ func (m tccSudoModule) finishScope(
 	if outcome.sourceErr != "" {
 		// A database that could not be read is a failed source (OUT-7).
 		return m.emitCollectionError(tccSourceFailure{
-			key: outcome.scope.path, err: outcome.sourceErr, path: outcome.scope.path,
+			key: outcome.scope.path, err: outcome.sourceErr, path: outcome.scope.path, username: outcome.scope.username,
 		}, stats)
 	}
 	return nil
