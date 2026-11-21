@@ -6,6 +6,7 @@
 package chrome
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,5 +38,28 @@ func TestChromeHistoryStatusSourceFailure(t *testing.T) {
 	}
 	if status["artifacts_excluded"] != 1 || status["profiles_count"] != 2 || status["visits_emitted"] != 0 {
 		t.Errorf("status counters = %v", status)
+	}
+}
+
+func TestChromeHistorySidecarCopyFailureIsRecorded(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	history := filepath.Join(profile, "History")
+	writeFile(t, history, "not a database")
+	target := filepath.Join(home, "elsewhere")
+	writeFile(t, target, "journal")
+	if err := os.Symlink(target, history+"-journal"); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	status := collectStatus(t, module{})
+	issues, _ := status["source_issues"].([]map[string]any)
+	var found bool
+	for _, issue := range issues {
+		found = found || (issue["kind"] == "sidecar_copy" && issue["path"] == history+"-journal")
+	}
+	if status["sidecar_copy_errors"] != 1 || status["partial"] != true || !found {
+		t.Errorf("status = %v, want sidecar_copy_errors 1, partial and a sidecar_copy issue", status)
 	}
 }

@@ -8,6 +8,7 @@ package safari
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,9 +48,12 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 	r := newSafariRun(run, notificationsModuleName, iter.Hostname, fn)
 	r.st.Add("push_notifications_emitted", 0)
 	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
 	r.st.Add("preferences_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
 	r.st.Add("row_scan_errors", 0)
+	r.st.Add(browser.SidecarCopyErrorsCounter, 0)
+	r.st.Add("table_errors", 0)
 	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_notifications: built home list")
 
@@ -65,9 +69,9 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 }
 
 // streamPushNotificationsPlist processes the PushNotifications.plist file. A
-// stat or decode failure is a failed source. After a decode failure, the
-// module still emits a metadata record for the file. Only sink errors are
-// returned.
+// stat, open or read failure is a failed source, and the module still emits
+// a metadata record for the file. When the bytes do not decode, the metadata
+// record keeps them (R16). Only sink errors are returned.
 func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "PushNotifications.plist")
 	fi, ok, err := r.statArtifact(plistPath)
@@ -76,15 +80,23 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	}
 
 	builder := newRecordBuilder(notificationsModuleName)
-	metadata := func() error {
-		return r.emitCounted("metadata_emitted", builder.buildMetadataRecord(plistPath, r.hostname, username, fi))
-	}
-	root, err := decodePlist(plistPath)
-	if err != nil {
-		if err := r.sourceFailed(plistPath, plistStage(err), err); err != nil {
-			return err
+	metadata := func(raw []byte, parseErr error) error {
+		rec := builder.buildMetadataRecord(plistPath, r.hostname, username, fi)
+		if raw != nil {
+			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
 		}
-		return metadata()
+		return r.emitCounted("metadata_emitted", rec)
+	}
+	root, raw, err := decodePlist(plistPath)
+	if err != nil {
+		var unparsed *browser.UnparsedError
+		if !errors.As(err, &unparsed) {
+			if err := r.sourceFailed(plistPath, plistStage(err), err); err != nil {
+				return err
+			}
+			return metadata(nil, nil)
+		}
+		return r.plistFailure(plistPath, err, metadata)
 	}
 
 	emit := r.counted("push_notifications_emitted")
@@ -95,7 +107,7 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 		return streamPlistArray(rv, plistPath, r.hostname, username, fi, emit)
 	default:
 		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want an array or a dictionary", root))
-		return metadata()
+		return metadata(raw, nil)
 	}
 }
 
@@ -147,11 +159,12 @@ func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, usernam
 		return err
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(dbPath, "kangal_safari_notifications")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(dbPath, "kangal_safari_notifications")
 	if err != nil {
 		return r.sourceFailed(dbPath, "stage", err)
 	}
 	defer cleanup()
+	browser.RecordSidecarCopyErrors(r.st, sidecarErrs)
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", dbPath).Msg("safari_notifications: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)
@@ -172,16 +185,26 @@ func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, usernam
 }
 
 // streamNotificationPreferences emits the notification preference rows of
-// every table that has a key, a value and a domain column.
+// every table that has a key, a value and a domain column. A table that
+// fails adds to table_errors and to source_errors[dbPath] as
+// "table <name>: <err>", and the module continues with the next table. Only
+// the table list error, a context error and a sink error are returned.
 func streamNotificationPreferences(ctx context.Context, r *safariRun, db *sql.DB, dbPath, username string) error {
 	tableNames, err := getTableNames(ctx, db)
 	if err != nil {
 		return err
 	}
 	for _, tbl := range tableNames {
-		if err := streamNotificationTable(ctx, r, db, tbl, dbPath, username); err != nil {
-			return err
+		err := streamNotificationTable(ctx, r, db, tbl, dbPath, username)
+		if err == nil {
+			continue
 		}
+		if stop := stopErr(ctx, err); stop != nil {
+			return stop
+		}
+		log.Debug().Err(err).Str("src_path", dbPath).Str("table", tbl).Msg("safari_notifications: table failed")
+		r.st.Add("table_errors", 1)
+		r.st.SourceError(dbPath, "table "+tbl+": "+err.Error())
 	}
 	return nil
 }

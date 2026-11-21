@@ -46,6 +46,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	r.st.Add("visits_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
 	r.st.Add("row_scan_errors", 0)
+	r.st.Add(browser.SidecarCopyErrorsCounter, 0)
 	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_history: built home list")
 
@@ -69,11 +70,12 @@ func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username strin
 		return err
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_safari_history")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_safari_history")
 	if err != nil {
 		return r.sourceFailed(srcPath, "stage", err)
 	}
 	defer cleanup()
+	browser.RecordSidecarCopyErrors(r.st, sidecarErrs)
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("safari_history: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)

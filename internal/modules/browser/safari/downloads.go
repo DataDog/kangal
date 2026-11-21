@@ -7,6 +7,7 @@ package safari
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -89,6 +91,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	r := newSafariRun(run, downloadsModuleName, iter.Hostname, fn)
 	r.st.Add("downloads_emitted", 0)
 	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
 	r.st.Add("artifacts_excluded", 0)
 	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_downloads: built home list")
@@ -100,9 +103,10 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	return r.st.Finish(ctx, streamErr)
 }
 
-// streamPlistFile processes a single Downloads.plist file. A stat or decode
-// failure is a failed source. After a decode failure, the module still emits
-// a metadata record for the file. Only sink errors are returned.
+// streamPlistFile processes a single Downloads.plist file. A stat, open or
+// read failure is a failed source, and the module still emits a metadata
+// record for the file. When the bytes do not decode, the metadata record
+// keeps them (R16). Only sink errors are returned.
 func streamPlistFile(r *safariRun, path, username string) error {
 	fi, ok, err := r.statArtifact(path)
 	if !ok {
@@ -110,15 +114,23 @@ func streamPlistFile(r *safariRun, path, username string) error {
 	}
 
 	builder := newRecordBuilder(downloadsModuleName)
-	metadata := func() error {
-		return r.emitCounted("metadata_emitted", builder.buildMetadataRecord(path, r.hostname, username, fi))
-	}
-	root, err := decodePlist(path)
-	if err != nil {
-		if err := r.sourceFailed(path, plistStage(err), err); err != nil {
-			return err
+	metadata := func(raw []byte, parseErr error) error {
+		rec := builder.buildMetadataRecord(path, r.hostname, username, fi)
+		if raw != nil {
+			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
 		}
-		return metadata()
+		return r.emitCounted("metadata_emitted", rec)
+	}
+	root, raw, err := decodePlist(path)
+	if err != nil {
+		var unparsed *browser.UnparsedError
+		if !errors.As(err, &unparsed) {
+			if err := r.sourceFailed(path, plistStage(err), err); err != nil {
+				return err
+			}
+			return metadata(nil, nil)
+		}
+		return r.plistFailure(path, err, metadata)
 	}
 	log.Debug().Str("plist", path).Msg("safari_downloads: decoded plist successfully")
 
@@ -130,7 +142,7 @@ func streamPlistFile(r *safariRun, path, username string) error {
 		return streamDictItems(r, rv, path, username, fi, emit)
 	default:
 		r.unsupportedSchema(path, fmt.Sprintf("the plist root is %T, want an array or a dictionary", root))
-		return metadata()
+		return metadata(raw, nil)
 	}
 }
 

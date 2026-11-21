@@ -1569,6 +1569,13 @@ func TestNotificationsPlatformUnsupportedSSTableDiagnostic(t *testing.T) {
 	if got, want := recs[0].Data["status"], "unsupported_artifact"; got != want {
 		t.Errorf("rec.Data[\"status\"] = %v, want %v", got, want)
 	}
+	if recs[0].Data["evidence_partial"] != true {
+		t.Errorf("rec.Data[\"evidence_partial\"] = %v, want true", recs[0].Data["evidence_partial"])
+	}
+	status := collectStatus(t, notificationsModule{})
+	if status["evidence_partial_emitted"] != 1 || status["partial"] != true {
+		t.Errorf("status = %v, want evidence_partial_emitted 1 and partial", status)
+	}
 }
 
 func TestNotificationsPlatformUnsupportedSSTableSymlinkDiagnostic(t *testing.T) {

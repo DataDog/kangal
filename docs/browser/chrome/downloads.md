@@ -7,7 +7,7 @@ new: true
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Application Support/Google/Chrome/<profile>/History`, `Google/Chrome Canary/<profile>/History`, `Google/Chrome Beta/<profile>/History`, and `Chromium/<profile>/History` under the same Application Support directory<br>
 **Source code**: `internal/modules/browser/chrome/downloads.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -70,9 +70,9 @@ One slice row with unavailable association keys, under the same conditions as
 
 ### `collection_error`
 
-One record for each whole source that failed: a browser root or a profile
-directory that Kangal could not open or read, or a History database that
-Kangal could not acquire, open or read. The record has the shape of the shared
+One record for each whole source that failed. A failed source is a browser
+root or a profile directory that Kangal could not open or read. It can also be
+a History database that Kangal could not acquire, open or read. The record has the shape of the shared
 [`collection_error` record](../../status-record.md#collection_error-records).
 `data.source`, `data.path` and `source_path` are the path of the failed
 source, and `data.error` is `<stage>: <error text>`. The stage is
@@ -84,12 +84,12 @@ the source is a symlink that Kangal did not follow, at any stage.
 
 ### `source_evidence`
 
-The evidence of a failed stage, for example the acquisition data of a History
+The evidence of a failed stage. Examples are the acquisition data of a History
 copy, the table of a failed query or the refused symlink component of a path.
 It follows the `collection_error` record of a whole source that failed. It
 also comes for a part of a History database that failed while other parts
-were read: a missing table or column, a failed count or query, or an integrity
-check that found damage. These parts have a `source_errors` entry or a
+were read. Such a part is a missing table or column, a failed count or query,
+or an integrity check that found damage. These parts have a `source_errors` entry or a
 `source_issues` entry, but no `collection_error` record.
 
 ### `symlink_not_followed`
@@ -120,8 +120,8 @@ This module adds:
   They come after a failed primary scan and can repeat earlier attachments.
 - `unassociated_emitted`: written `unassociated_chain` and `unassociated_slice`
   records.
-- `download_errors`: `download` records with an item error: an ID that is not
-  an integer (`association_error`), a failed duplicate-ID count
+- `download_errors`: `download` records with an item error. The error is an
+  ID that is not an integer (`association_error`), a failed duplicate-ID count
   (`association_summary_error`) or a failed companion query
   (`companion_errors`). Each one is also an issue of kind `association`,
   `association_summary` or `companion_query`. A value above 0 sets `partial`.

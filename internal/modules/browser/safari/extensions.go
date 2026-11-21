@@ -17,6 +17,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -44,6 +45,8 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 	r := newSafariRun(run, extensionsModuleName, iter.Hostname, fn)
 	r.st.Add("extensions_emitted", 0)
 	r.st.Add("directory_entries_emitted", 0)
+	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
 	r.st.Add("artifacts_excluded", 0)
 	r.st.Add("entry_stat_errors", 0)
 	r.st.Add("homes_count", len(iter.Homes))
@@ -60,23 +63,32 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 	return r.st.Finish(ctx, streamErr)
 }
 
-// streamExtensionsPlist processes the Extensions.plist file. A stat or
-// decode failure is a failed source. Only sink errors are returned.
+// streamExtensionsPlist processes the Extensions.plist file. A stat, open or
+// read failure is a failed source. When the bytes do not decode, or the root
+// is not a dictionary, a metadata record keeps them (R16). Only sink errors
+// are returned.
 func streamExtensionsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "Extensions", "Extensions.plist")
-	if _, ok, err := r.statArtifact(plistPath); !ok {
+	fi, ok, err := r.statArtifact(plistPath)
+	if !ok {
 		return err
 	}
-	root, err := decodePlist(plistPath)
+	root, raw, err := decodePlist(plistPath)
 	if err != nil {
-		return r.sourceFailed(plistPath, plistStage(err), err)
+		return r.plistFailure(plistPath, err, func(raw []byte, parseErr error) error {
+			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
+			return r.emitCounted("metadata_emitted", rec)
+		})
 	}
 	log.Debug().Str("plist", plistPath).Msg("safari_extensions: decoded plist successfully")
 
 	dict, ok := root.(map[string]any)
 	if !ok {
 		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want a dictionary", root))
-		return nil
+		rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+		browser.AddUnparsedBytes(rec.Data, "plist", raw, nil)
+		return r.emitCounted("metadata_emitted", rec)
 	}
 
 	proc := newPlistProcessor(extensionsModuleName, plistPath, r.hostname, username)

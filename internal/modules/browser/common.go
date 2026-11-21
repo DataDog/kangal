@@ -8,10 +8,14 @@ package browser
 
 import (
 	"context"
+	"crypto/sha1"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -19,20 +23,54 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 // --- File Operations ---
 
-// CopyFile copies a file from src to dst with fsync for forensic integrity.
+// OpenRegularNoFollow opens path for reading without following a final
+// symbolic link (R18). O_NONBLOCK stops the open from waiting on a FIFO. The
+// open file must be a regular file and must be the file that Lstat saw before
+// the open.
+func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode %s)", fi.Mode())}
+	}
+	if !os.SameFile(before, fi) {
+		_ = f.Close()
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: errors.New("the file changed between lstat and open")}
+	}
+	return f, fi, nil
+}
+
+// CopyFile copies the regular file src to the new file dst and syncs dst.
+// It does not follow a symbolic link at src, and it does not overwrite an
+// existing dst (R18).
 func CopyFile(src, dst string) error {
-	in, err := os.Open(src)
+	in, _, err := OpenRegularNoFollow(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -43,40 +81,92 @@ func CopyFile(src, dst string) error {
 	return out.Sync()
 }
 
-// CopyDBWithSidecars creates a temporary copy of a SQLite DB and its WAL/SHM/journal sidecars if present.
-// The prefix is used in the temp file name (e.g., "kangal_chrome_history").
-// Returns the temp path and a cleanup function to remove temp files.
-func CopyDBWithSidecars(srcPath, prefix string) (string, func(), error) {
-	tmpFile, err := os.CreateTemp("", prefix+"_*.db")
-	if err != nil {
-		return "", func() {}, err
-	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
+// SidecarCopyError is one SQLite sidecar file (-wal, -shm or -journal)
+// that Kangal could not copy. Without it, SQLite can miss rows.
+type SidecarCopyError struct {
+	Path string
+	Err  error
+}
 
-	cleanup := func() {
-		_ = os.Remove(tmpPath)
-		_ = os.Remove(tmpPath + "-wal")
-		_ = os.Remove(tmpPath + "-shm")
-		_ = os.Remove(tmpPath + "-journal")
+func (e SidecarCopyError) Error() string { return e.Path + ": " + e.Err.Error() }
+
+// CopyDBWithSidecars copies a SQLite database and its -wal, -shm and
+// -journal sidecars into a new temporary directory. The prefix names the
+// directory (for example "kangal_chrome_history"). It returns the path of
+// the copy, a cleanup function that removes the directory, and one
+// SidecarCopyError for each sidecar that exists but did not copy. An absent
+// sidecar is not an error.
+func CopyDBWithSidecars(srcPath, prefix string) (string, func(), []SidecarCopyError, error) {
+	tmpDir, err := os.MkdirTemp("", prefix+"_*")
+	if err != nil {
+		return "", func() {}, nil, err
 	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	tmpPath := filepath.Join(tmpDir, "copy.db")
 
 	if err := CopyFile(srcPath, tmpPath); err != nil {
 		cleanup()
-		return "", func() {}, err
+		return "", func() {}, nil, err
 	}
 
+	var sidecarErrs []SidecarCopyError
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sidecarSrc := srcPath + suffix
-		if _, err := os.Stat(sidecarSrc); err == nil {
-			if err := CopyFile(sidecarSrc, tmpPath+suffix); err != nil {
-				log.Debug().Err(err).Str("file", sidecarSrc).Msg("browser: failed copying sidecar")
-			} else {
-				log.Debug().Str("file", sidecarSrc).Msg("browser: copied sidecar")
+		if _, err := os.Lstat(sidecarSrc); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
 			}
+			continue
 		}
+		if err := CopyFile(sidecarSrc, tmpPath+suffix); err != nil {
+			log.Debug().Err(err).Str("file", sidecarSrc).Msg("browser: failed copying sidecar")
+			_ = os.Remove(tmpPath + suffix)
+			sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
+			continue
+		}
+		log.Debug().Str("file", sidecarSrc).Msg("browser: copied sidecar")
 	}
-	return tmpPath, cleanup, nil
+	return tmpPath, cleanup, sidecarErrs, nil
+}
+
+// SidecarCopyErrorsCounter counts the SQLite sidecar files that did not
+// copy. Each one also becomes an issue of kind sidecar_copy.
+const SidecarCopyErrorsCounter = "sidecar_copy_errors"
+
+// RecordSidecarCopyErrors adds each sidecar that did not copy to the
+// sidecar_copy_errors counter and to the issues (kind sidecar_copy). Both
+// set partial, because SQLite can miss rows without the sidecar.
+func RecordSidecarCopyErrors(st *collection.Status, errs []SidecarCopyError) {
+	for _, e := range errs {
+		st.Add(SidecarCopyErrorsCounter, 1)
+		st.Issue(collection.Issue{Kind: "sidecar_copy", Path: e.Path, Error: e.Err.Error()})
+	}
+}
+
+// --- Raw Bytes ---
+
+// UnparsedError reports bytes that Kangal read but could not decode. Raw
+// keeps all the bytes, so that the caller can keep them on the item record
+// (R16).
+type UnparsedError struct {
+	Raw []byte
+	Err error
+}
+
+func (e *UnparsedError) Error() string { return e.Err.Error() }
+func (e *UnparsedError) Unwrap() error { return e.Err }
+
+// AddUnparsedBytes keeps raw on data as <field>_base64, <field>_sha1 and
+// <field>_original_length, and keeps the decode error as parse_error (R16).
+// The output writer splits a record that is too large into chunks.
+func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr error) {
+	sum := sha1.Sum(raw)
+	data[field+"_base64"] = base64.StdEncoding.EncodeToString(raw)
+	data[field+"_sha1"] = hex.EncodeToString(sum[:])
+	data[field+"_original_length"] = len(raw)
+	if parseErr != nil {
+		data["parse_error"] = parseErr.Error()
+	}
 }
 
 // --- SQLite Utilities ---

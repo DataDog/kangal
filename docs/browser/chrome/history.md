@@ -10,7 +10,7 @@
 - `~/Library/Application Support/Chromium/[Profile]/History` (Chromium)<br>
 
 **Source code**: `internal/modules/browser/chrome/history.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -43,9 +43,9 @@ One record contains a visit joined to its URL row and `data.chrome_profile`. A v
 
 ### `collection_error`
 
-One record for each source that failed: a Chrome directory or a `Preferences`
-file that discovery could not read, or a History database that Kangal could not
-stat, copy, open or query.
+One record for each source that failed. A failed source is a Chrome directory
+or a `Preferences` file that discovery could not read. It can also be a History
+database that Kangal could not stat, copy, open or query.
 
 ### `excluded_entry`
 
@@ -97,9 +97,9 @@ record has `partial: true`.
 
 Discovery uses standard Chrome-family roots and requires `Preferences`. An unreadable
 root becomes a `collection_error` record, and a linked profile directory
-becomes an `excluded_entry` record. Custom paths are outside this search. Database and sidecar copies are sequential, not an atomic snapshot.
-A sidecar copy failure can leave a readable main copy. A sidecar copy failure
-is in the debug log only.
+becomes an `excluded_entry` record. Custom paths are outside this search.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available. This reference uses source
 and tests. No current live provenance record is available for this example.
@@ -596,6 +596,8 @@ This module adds:
 - `artifacts_excluded`: profiles without a History database.
 - `row_scan_errors`: joined rows that SQLite could not scan. A value above 0
   sets `partial`.
+- `sidecar_copy_errors`: database sidecar files that exist but did not copy.
+  Each file also gives a `sidecar_copy` issue. A value above 0 sets `partial`.
 - `source_issues` of kind `unsupported_schema`: a database without usable
   `urls` and `visits` tables.
 ## Example output
@@ -686,6 +688,7 @@ values. One source failed, so `partial` is `true`.
     "profiles_count": 3,
     "profiles_excluded": 0,
     "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
     "visits_emitted": 25110,
     "partial": true,
     "record_kind": "collection_status",

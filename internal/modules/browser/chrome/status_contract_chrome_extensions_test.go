@@ -6,6 +6,9 @@
 package chrome
 
 import (
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,5 +113,72 @@ func TestChromeExtensionsSymlinkedProfileIsExcluded(t *testing.T) {
 	status := collectStatus(t, extensionsModule{})
 	if status["profiles_excluded"] != 1 || status["profiles_count"] != 1 || status["partial"] != false {
 		t.Errorf("status = %v, want profiles_excluded 1, profiles_count 1 and not partial", status)
+	}
+}
+
+// checkKeptBytes checks that data keeps raw as <field>_base64, <field>_sha1
+// and <field>_original_length, with a parse_error (R16).
+func checkKeptBytes(t *testing.T, data map[string]any, field, raw string) {
+	t.Helper()
+	sum := sha1.Sum([]byte(raw))
+	if data[field+"_base64"] != base64.StdEncoding.EncodeToString([]byte(raw)) || data[field+"_sha1"] != hex.EncodeToString(sum[:]) ||
+		data[field+"_original_length"] != len(raw) || data["parse_error"] == nil {
+		t.Errorf("record = %v, want the %s bytes and a parse_error", data, field)
+	}
+}
+
+func TestChromeExtensionsManifestDecodeFailureKeepsBytes(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	manifest := filepath.Join(profile, "Extensions", validExtID, "1.0_0", "manifest.json")
+	writeFile(t, manifest, "{broken manifest")
+	useChromeHomes(t, home)
+
+	records, err := collectDataRecords(t, t.Context(), extensionsModule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item map[string]any
+	for _, rec := range records {
+		if rec.SourcePath == manifest {
+			item = rec.Data
+		}
+	}
+	if item == nil {
+		t.Fatalf("records = %v, want a record for %s", records, manifest)
+	}
+	checkKeptBytes(t, item, "manifest", "{broken manifest")
+	if item["evidence_partial"] == true || item["extension_id"] != validExtID {
+		t.Errorf("record = %v, want extension_id and no evidence_partial", item)
+	}
+	status := collectStatus(t, extensionsModule{})
+	if status["manifest_unparsed_count"] != 1 || status["manifest_errors"] != 0 || status["partial"] != false {
+		t.Errorf("status = %v, want manifest_unparsed_count 1, manifest_errors 0 and not partial", status)
+	}
+}
+
+func TestChromeExtensionsPreferencesDecodeFailureKeepsBytes(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	prefs := filepath.Join(profile, "Preferences")
+	if err := os.WriteFile(prefs, []byte("{broken prefs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profile, "Extensions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	records, err := collectDataRecords(t, t.Context(), extensionsModule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].SourcePath != prefs || records[0].Data["record_kind"] != "preferences_file" {
+		t.Fatalf("records = %v, want one preferences_file record for %s", records, prefs)
+	}
+	checkKeptBytes(t, records[0].Data, "preferences", "{broken prefs")
+	status := collectStatus(t, extensionsModule{})
+	if status["preferences_unparsed_count"] != 1 || status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("status = %v, want preferences_unparsed_count 1, not partial and no source_errors", status)
 	}
 }

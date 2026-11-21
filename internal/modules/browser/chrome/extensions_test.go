@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -156,6 +157,10 @@ func TestReadExtManifest(t *testing.T) {
 		if !strings.Contains(err.Error(), "failed to parse manifest.json") {
 			t.Errorf("error = %q, want to contain %q", err.Error(), "failed to parse manifest.json")
 		}
+		var unparsed *browser.UnparsedError
+		if !errors.As(err, &unparsed) || string(unparsed.Raw) != "{broken" {
+			t.Errorf("error = %#v, want an UnparsedError that keeps the bytes", err)
+		}
 	})
 }
 
@@ -206,8 +211,9 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if raw != nil {
 			t.Errorf("readPreferences returned non-nil for malformed JSON")
 		}
-		if err == nil {
-			t.Error("readPreferences returned no error for malformed JSON")
+		var unparsed *browser.UnparsedError
+		if !errors.As(err, &unparsed) || string(unparsed.Raw) != "{broken" {
+			t.Errorf("readPreferences error = %#v, want an UnparsedError that keeps the bytes", err)
 		}
 		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %v, want empty", got)

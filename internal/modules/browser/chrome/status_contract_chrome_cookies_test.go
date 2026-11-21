@@ -6,6 +6,7 @@
 package chrome
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,5 +39,28 @@ func TestChromeCookiesStatusSourceFailure(t *testing.T) {
 	// Extension Cookies and Safe Browsing Cookies are absent.
 	if status["artifacts_excluded"] != 2 || status["profiles_excluded"] != 0 || status["profiles_count"] != 1 || status["cookies_emitted"] != 0 {
 		t.Errorf("status counters = %v", status)
+	}
+}
+
+func TestChromeCookiesSidecarCopyFailureIsRecorded(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	cookies := filepath.Join(profile, "Cookies")
+	writeFile(t, cookies, "not a database")
+	target := filepath.Join(home, "elsewhere")
+	writeFile(t, target, "wal")
+	if err := os.Symlink(target, cookies+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	status := collectStatus(t, cookiesModule{})
+	issues, _ := status["source_issues"].([]map[string]any)
+	var found bool
+	for _, issue := range issues {
+		found = found || (issue["kind"] == "sidecar_copy" && issue["path"] == cookies+"-wal")
+	}
+	if status["sidecar_copy_errors"] != 1 || status["partial"] != true || !found {
+		t.Errorf("status = %v, want sidecar_copy_errors 1, partial and a sidecar_copy issue", status)
 	}
 }

@@ -7,7 +7,7 @@ new: true
 **Evidence type**: Plist (Downloads.plist)<br>
 **Default paths**: `~/Library/Safari/Downloads.plist`<br>
 **Source code**: `internal/modules/browser/safari/downloads.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -31,7 +31,7 @@ One source item or flattened aggregate. The record has no `record_kind`.
 
 ### File metadata record
 
-Metadata only after an open or decode failure, or for a root that is not an array or a dictionary.
+File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
 ### `collection_error`
 
@@ -40,7 +40,7 @@ One record for each failed source. The run continues with the next source. Field
 - `record_kind`: `collection_error`.
 - `source`: the source path. The status record uses the same key in `source_errors`.
 - `path`: the source path.
-- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `decode`.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `read`.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
@@ -52,6 +52,7 @@ The module ends with one standard status record. See [Status record](../../statu
 - `artifacts_excluded`: the number of `Downloads.plist` files that do not exist.
 - `downloads_emitted`: the number of download entry records.
 - `metadata_emitted`: the number of file metadata records.
+- `plist_unparsed_count`: the number of `Downloads.plist` files that did not decode. The metadata record keeps their bytes, so this count does not set `partial`.
 
 A root that is not an array or a dictionary, and a container key whose value is not an array, give an `unsupported_schema` issue.
 
@@ -59,7 +60,9 @@ A root that is not an array or a dictionary, and a container key whose value is 
 
 Top-level arrays produce one record per item. For dictionaries, Kangal checks `DownloadHistory`, `History`, then `Root`. The first present key stops the search. An array produces one record per item. A dictionary without these keys produces one flattened aggregate record. When the value of the first present key is not an array, Kangal also produces one flattened aggregate record and an `unsupported_schema` issue.
 
-An open or decode failure after a successful `Stat` produces a `collection_error` record and a file metadata record. An unsupported scalar root produces file metadata and an `unsupported_schema` issue. A failed `Stat` produces a `collection_error` record, except for an absent file. Empty output with `partial: false` does not prove that no downloads exist. Source reads use `Stat` and `Open`, which can follow symbolic links.
+An open or read failure after a successful `Stat` produces a `collection_error` record and a file metadata record. A decode failure produces a file metadata record that keeps the file bytes. An unsupported scalar root produces file metadata and an `unsupported_schema` issue. A failed `Stat` produces a `collection_error` record, except for an absent file. Empty output with `partial: false` does not prove that no downloads exist.
+
+Kangal opens `Downloads.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -186,6 +189,30 @@ File size from `Stat`; metadata-only records.
 **Source:** Kangal record construction
 
 File modification time in UTC RFC3339Nano; metadata-only records.
+
+### `data.plist_base64`
+
+**Source:** `Downloads.plist` file bytes
+
+All the file bytes, base64-encoded. Kangal adds this field to the metadata record after a decode failure, or for a root of another type.
+
+### `data.plist_sha1`
+
+**Source:** Derived from the file bytes
+
+SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_base64`.
+
+### `data.plist_original_length`
+
+**Source:** Derived from the file bytes
+
+The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
+
+### `data.parse_error`
+
+**Source:** Plist decoder
+
+The decode error text. It is on the metadata record after a decode failure only.
 
 ### `data.DownloadEntryURL`
 
@@ -349,33 +376,36 @@ Bookmark and resume fields contain synthetic bytes, not macOS bookmark or resume
 }
 ```
 
-**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+**Status example provenance:** Built from a test fixture run, with the host name and paths replaced. It is not a collection result from a live host.
 
-A `collection_error` record for a `Downloads.plist` that Kangal cannot decode:
+A file metadata record for a `Downloads.plist` that Kangal cannot decode:
 
 ```json
 {
   "module": "safari_downloads",
   "category": "browser",
-  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "collection_id": "",
   "hostname": "john-mac",
-  "username": "",
-  "collected": "2026-11-20T17:15:05.69311Z",
-  "event_time": "2026-11-20T17:15:05.69311Z",
-  "event_time_desc": "collection_time (source error)",
+  "username": "john.doe",
+  "collected": "2026-11-21T10:20:59.826919Z",
+  "event_time": "2026-11-21T10:20:57.641227186Z",
+  "event_time_desc": "artifact file mtime",
   "source_path": "/Users/john.doe/Library/Safari/Downloads.plist",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "error": "decode: plist: error parsing text property list: missing = in dictionary at line 0 character 5",
+    "mod_time": "2026-11-21T10:20:57.641227186Z",
+    "parse_error": "plist: error parsing text property list: missing = in dictionary at line 0 character 5",
     "path": "/Users/john.doe/Library/Safari/Downloads.plist",
-    "record_kind": "collection_error",
-    "source": "/Users/john.doe/Library/Safari/Downloads.plist"
+    "plist_base64": "bm90IGEgcGxpc3Q=",
+    "plist_original_length": 11,
+    "plist_sha1": "b25a2c2cc5eb58190e86879dda7f07f7f519c6d6",
+    "size_bytes": 11
   }
 }
 ```
 
-The status record of the same run. `records_emitted` counts the `collection_error` record and the file metadata record:
+The status record of the same run. The record keeps the file bytes, so `partial` is `false`:
 
 ```json
 {
@@ -384,23 +414,21 @@ The status record of the same run. `records_emitted` counts the `collection_erro
   "collection_id": "00000000-0000-4000-8000-000000000001",
   "hostname": "john-mac",
   "username": "",
-  "collected": "2026-11-20T17:15:05.69311Z",
-  "event_time": "2026-11-20T17:15:05.69311Z",
+  "collected": "2026-11-21T10:20:59.826774Z",
+  "event_time": "2026-11-21T10:20:59.826774Z",
   "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 0,
-    "evidence_partial_emitted": 0,
     "downloads_emitted": 0,
+    "evidence_partial_emitted": 0,
     "homes_count": 1,
     "metadata_emitted": 1,
-    "partial": true,
+    "partial": false,
+    "plist_unparsed_count": 1,
     "record_kind": "collection_status",
-    "records_emitted": 2,
-    "source_errors": {
-      "/Users/john.doe/Library/Safari/Downloads.plist": "decode: plist: error parsing text property list: missing = in dictionary at line 0 character 5"
-    },
+    "records_emitted": 1,
     "source_issue_count": 0,
     "termination": "completed"
   }

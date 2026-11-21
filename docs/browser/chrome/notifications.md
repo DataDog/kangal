@@ -21,7 +21,7 @@ alpha: true
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
 
 **Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -51,11 +51,11 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 
 ### `parser_diagnostic`
 
-This kind reports items that Kangal read but could not fully parse, and keeps their raw values: a `Preferences` file that does not parse as JSON, wrong-type `Preferences` subtrees and entries, and malformed WAL entries. For a `Preferences` file above the size limit or with a failed read, it keeps the captured prefix after the `collection_error` record of the file. For a WAL log whose parse stopped after it gave records, a record with `status = "platform_log_parse_aborted"` keeps the count and the file data.
+This kind reports items that Kangal read but could not fully parse, and keeps their raw values. Such items are a `Preferences` file that does not parse as JSON, wrong-type `Preferences` subtrees and entries, and malformed WAL entries. For a `Preferences` file above the size limit or with a failed read, it keeps the captured prefix after the `collection_error` record of the file. For a WAL log whose parse stopped after it gave records, a record with `status = "platform_log_parse_aborted"` keeps the count and the file data.
 
 ### `collection_error`
 
-One record for each whole source that failed: a Chrome variant directory, a profile directory, a `Preferences` file, a `Platform Notifications` directory, a WAL log or an `.ldb` SSTable that Kangal could not safely open, read or parse. Refer to [`collection_error` records](#collection_error-records) in the field reference.
+One record for each whole source that Kangal could not safely open, read or parse. A source is a Chrome variant directory, a profile directory or a `Preferences` file. It can also be a `Platform Notifications` directory, a WAL log or an `.ldb` SSTable. Refer to [`collection_error` records](#collection_error-records) in the field reference.
 
 ### `excluded_entry`
 
@@ -75,7 +75,7 @@ The WAL parser can keep other parsed prefix strings as `data.record_kind` values
 
 ### `unsupported_sstable`
 
-Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
+Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file. The record has `evidence_partial: true`, because the notification data in the SSTable is missing. The status record counts it in `evidence_partial_emitted` and has `partial: true`.
 
 ### `collection_status`
 
@@ -100,7 +100,7 @@ This module adds:
 
 The collector opens each Chrome profile directory relative to the verified Chrome variant directory, and opens `Preferences` plus `Platform Notifications` relative to that pinned profile directory. WAL children are opened relative to the verified `Platform Notifications` directory with `O_NOFOLLOW`. This avoids following final path components and avoids reopening profile-relative artifacts through mutable absolute paths.
 
-The collector also extracts Chrome profile metadata (display name, Google account email, GAIA ID) from the same `Preferences` file and attaches it to every profile-scoped record as `data.chrome_profile`. `collection_error` and `excluded_entry` records also have `data.chrome_profile`, with the metadata that Kangal knew when the source failed. A `collection_error` record of a Chrome variant directory has `data.chrome_variant` instead.
+The collector also reads Chrome profile metadata (display name, Google account email, GAIA ID) from the same `Preferences` file. It adds this metadata to every profile-scoped record as `data.chrome_profile`. `collection_error` and `excluded_entry` records also have `data.chrome_profile`, with the metadata that Kangal knew when the source failed. A `collection_error` record of a Chrome variant directory has `data.chrome_variant` instead.
 
 ### Timestamp storage
 
@@ -115,7 +115,7 @@ Small binary fields use `value`, `hex`, `base64`, and `length` while the record 
 It includes exact `base64`, full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`.
 You can reconstruct the bytes from the base64 text. Budget-exhausted fields include `format_reason = "record_exact_output_budget_exhausted"` and `exact_output_budget_bytes`. This applies to resource blobs, `data_payload`, unknown protobuf raw bytes, parser-error raw bytes, and diagnostic `raw`, `raw_fragment`, `raw_current`, and `raw_value` fields. Oversized protobuf text fields use the same exact base64 representation with `encoding = "utf-8"` instead of emitting an unbounded string.
 
-Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file exceeded the read limit or failed mid-read, the collector emits only the captured prefix with `length` set to the full known file size, `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"`, and `capture_reason`.
+Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file was above the read limit or failed mid-read, the collector emits only the captured prefix. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
 
 **Empty results**
 
@@ -129,13 +129,13 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 **parser_diagnostic collection conditions**
 
 This kind reports items that Kangal read but could not fully parse.
-For Preferences, it reports a file that does not parse as JSON (`json_parse_failed`, with all raw bytes), and the captured prefix of a file above the size limit (`size_limit_exceeded`) or with a failed read (`read_failed`). The last two also have a `collection_error` record.
+For Preferences, it reports a file that does not parse as JSON (`json_parse_failed`, with all raw bytes). It also reports the captured prefix of a file above the size limit (`size_limit_exceeded`) or with a failed read (`read_failed`). The last two also have a `collection_error` record.
 It also reports notification subtrees with an incorrect JSON type. Recoverable raw values and status fields identify the evidence limits.
 WAL diagnostics can use `ldb_op = "malformed"`, as well as `write` or `delete`.
 
 **collection_error collection conditions**
 
-A whole source that failed. A WAL log that gave records before its parse error has a `source_errors` entry and a `parser_diagnostic` record with `status = "platform_log_parse_aborted"`, `records_emitted_before_error`, the file data and `evidence_partial = true`, but no `collection_error` record: its records stay. Non-directory, non-symlink entries of a Chrome variant directory are skipped without a record.
+A whole source that failed. A WAL log that gave records before its parse error has a `source_errors` entry but no `collection_error` record, and its records stay. It also has a `parser_diagnostic` record with `status = "platform_log_parse_aborted"`. That record has `records_emitted_before_error`, the file data and `evidence_partial = true`. Non-directory, non-symlink entries of a Chrome variant directory are skipped without a record.
 
 **excluded_entry collection conditions**
 
@@ -164,6 +164,7 @@ They use the WAL file's modification time. Kangal can also attach matching Prefe
 **unsupported_sstable collection conditions**
 
 Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
+Each record has `evidence_partial: true`, so the status record has `partial: true`.
 These records show that compacted notification data exists outside the parsed WAL window.
 A final-component symlink or other non-regular `.ldb` path produces a `collection_error` record instead of target metadata.
 
@@ -344,7 +345,19 @@ First Google account GAIA identifier from Preferences. Missing when blank or una
 
 Status code of a diagnostic record. The conditions for each path apply.
 
-Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They preserve parser status for cases such as malformed `Preferences` (`raw_preferences` is emitted when JSON bytes were read but parsing failed, and as a capped prefix for size/read failures when bytes were recoverable), `size_limit_exceeded` with `max_size_bytes`, wrong-type Preferences subtrees (`unexpected_json_type` with `json_path`, `expected`, `raw_type`, and `raw`), malformed permission settings (`setting_parse_status`, `setting_raw_type`, `setting_raw`), unparseable platform-notification keys, short or malformed WriteBatch payloads, CRC-mismatched physical WAL records (`crc_mismatch` with raw WAL record bytes), trailing partial WAL headers (`trailing_partial_header`), empty-key deletions, a WAL log whose parse stopped after it gave records (`platform_log_parse_aborted` with `records_emitted_before_error`, `size_bytes` or `stat_error`, `mod_time` and `evidence_partial = true`), and unsupported regular `.ldb` SSTables. Common fields include `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `ldb_op`, `ldb_seq`, `batch_offset`, `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current`, and `integrity_issues` depending on what was recoverable.
+Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They keep the parser status for these cases:
+
+- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. It holds a capped prefix after a size or read failure, when Kangal read some bytes.
+- `size_limit_exceeded`, with `max_size_bytes`.
+- Wrong-type Preferences subtrees: `unexpected_json_type` with `json_path`, `expected`, `raw_type` and `raw`.
+- Malformed permission settings: `setting_parse_status`, `setting_raw_type` and `setting_raw`.
+- Unparseable platform-notification keys, and short or malformed WriteBatch payloads.
+- CRC-mismatched physical WAL records: `crc_mismatch`, with the raw WAL record bytes.
+- Trailing partial WAL headers (`trailing_partial_header`) and empty-key deletions.
+- A WAL log whose parse stopped after it gave records. The record has `platform_log_parse_aborted`, `records_emitted_before_error`, `size_bytes` or `stat_error`, `mod_time` and `evidence_partial = true`.
+- Unsupported regular `.ldb` SSTables, with `evidence_partial = true`.
+
+The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `ldb_op`, `ldb_seq` and `batch_offset`. Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
 
 ### `collection_error` records
 
@@ -521,7 +534,7 @@ When permission or interaction data exists in `Preferences` for the same origin 
 
 Absent when no `Preferences` data matches the notification's origin.
 
-When the merged Preferences entry contains unexpected or malformed values, parse-diagnostic sub-fields are emitted alongside the decoded fields, following the same conventions as the top-level Preference parse-status fields documented under [Preference parse status fields](#preference-parse-status-fields):
+The merged Preferences entry can contain unexpected or malformed values. Kangal then emits parse-diagnostic sub-fields next to the decoded fields. They use the conventions of the [Preference parse status fields](#preference-parse-status-fields):
 
 - `setting_parse_status`, `setting_raw_type`, `setting_raw` — present when the `setting` value is not a recognized integer type
 - `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, unsupported, or at risk of precision loss
@@ -543,7 +556,7 @@ Array of daily interaction objects, sorted ascending by date. Each object contai
 
 If Chrome stores a non-integer day key, the collector preserves that bucket with `parse_status = "invalid_day_key"` and `date_raw` instead of dropping the counts.
 
-If Chrome stores a daily bucket that is not an object, the collector emits `parse_status = "unexpected_counts_type"`, `raw_counts`, and `raw_counts_type`; decoded `display_count` and `click_count` are zero in that bucket. If the bucket is an object but an individual count value is non-numeric, the collector emits `parse_status = "unexpected_count_value"`, preserves the full `raw_counts` object, and zeroes only the invalid decoded count. When multiple parse problems affect the same bucket, `parse_statuses` lists all statuses while `parse_status` keeps the first status for compatibility.
+If Chrome stores a daily bucket that is not an object, the collector emits `parse_status = "unexpected_counts_type"`, `raw_counts` and `raw_counts_type`. The decoded `display_count` and `click_count` are then zero in that bucket. A count value in an object bucket can be non-numeric. The collector then emits `parse_status = "unexpected_count_value"` and keeps the full `raw_counts` object. It sets only the invalid decoded count to zero. When multiple parse problems affect the same bucket, `parse_statuses` lists all statuses while `parse_status` keeps the first status for compatibility.
 
 Absent when no interaction data exists for the origin.
 
@@ -1456,7 +1469,7 @@ Conditional unknown fields; scope identifies the source message.
 When present, the collector emits additional protobuf fields including:
 
 - `notification_id_from_proto`, `persistent_notification_id`, `origin_from_proto`, `service_worker_registration_id`
-- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects with a `value` field (always present) and a `formatted` RFC3339Nano UTC field (present only when `value > 0`; absent when the value is zero or negative). `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
+- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
 - `num_clicks`, `num_action_button_clicks`, `time_until_first_click_millis`, `time_until_last_click_millis`, `time_until_close_millis`, `closed_reason`, `has_triggered`, `is_shown_by_browser`
 - `replaced_existing_notification`: boolean (proto field 6 of `NotificationDatabaseDataProto`); `true` when Chrome overwrote an earlier notification carrying the same tag. Relevant for detecting notification-tag persistence patterns where successive writes shadow a prior record.
 - `image_url`, `badge_url`, `direction`, `silent`, `renotify`, `require_interaction`
@@ -1465,7 +1478,7 @@ When present, the collector emits additional protobuf fields including:
 - `vibration_pattern` as an integer array or null. A valid empty packed value can produce null.
 - `serialized_metadata` as a key/value map plus `serialized_metadata_entries` preserving every raw metadata entry; `serialized_metadata_duplicate_keys` is emitted when repeated keys are collapsed in the map
 
-Unknown or future protobuf fields are preserved in `unknown_proto_fields` with scope, field number, wire type, raw length, and raw bytes. Malformed protobuf tails are preserved in `proto_parse_errors`. Very large or highly repetitive protobufs are bounded with explicit truncation markers such as `proto_fields_truncated`, `notification_data_fields_truncated`, `actions_truncated`, `vibration_pattern_truncated`, `unknown_proto_fields_truncated`, and `proto_parse_errors_truncated`. If outer `creation_time` or embedded `timestamp` is present but non-positive, the collector still emits the raw `*.value`, adds `creation_time_parse_status = "non_positive"` or `timestamp_parse_status = "non_positive"`, and falls back to the next available timestamp source for the record event time.
+Unknown or future protobuf fields are preserved in `unknown_proto_fields` with scope, field number, wire type, raw length, and raw bytes. Malformed protobuf tails are preserved in `proto_parse_errors`. Very large or highly repetitive protobufs are bounded with explicit truncation markers such as `proto_fields_truncated`, `notification_data_fields_truncated`, `actions_truncated`, `vibration_pattern_truncated`, `unknown_proto_fields_truncated`, and `proto_parse_errors_truncated`. The outer `creation_time` or the embedded `timestamp` can be present but non-positive. The collector then still emits the raw `*.value` and adds `creation_time_parse_status = "non_positive"` or `timestamp_parse_status = "non_positive"`. The record event time then comes from the next available timestamp source.
 
 ### `data.unknown_proto_fields[].scope`
 
@@ -1792,6 +1805,12 @@ Kangal does not parse SSTables; compacted records can be absent from WAL output.
 **Source:** SSTable diagnostic
 
 SSTable source modification time in UTC RFC3339Nano. Included on `unsupported_sstable` records.
+
+### `data.evidence_partial`
+
+**Source:** Kangal diagnostic
+
+Always `true` when present. The record does not have all the evidence of its source. Included on `unsupported_sstable` records and on `parser_diagnostic` records with `status = "platform_log_parse_aborted"`. The status record counts these records in `evidence_partial_emitted`.
 
 ### `data.path`
 

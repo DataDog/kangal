@@ -8,6 +8,7 @@ package safari
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -20,20 +21,31 @@ import (
 
 // --- Plist Utilities (Safari-specific) ---
 
-// decodePlist reads a plist file and decodes it into a generic Go value.
-func decodePlist(path string) (any, error) {
-	f, err := os.Open(path)
+// decodePlist reads a plist file and decodes it into a generic Go value. It
+// opens the file without following a symbolic link and checks that it is a
+// regular file (R18). It also returns the bytes it read. A decode failure is
+// a *browser.UnparsedError that keeps the bytes (R16).
+func decodePlist(path string) (any, []byte, error) {
+	f, _, err := browser.OpenRegularNoFollow(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
-	var v any
-	dec := plist.NewDecoder(f)
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, raw, err
 	}
-	return v, nil
+	var v any
+	if _, err := plist.Unmarshal(raw, &v); err != nil {
+		return nil, raw, &browser.UnparsedError{Raw: raw, Err: err}
+	}
+	return v, raw, nil
 }
+
+// unparsedPlistCounter counts the plist files that did not decode. The
+// record of the file keeps all the bytes, so the count does not set partial
+// (R4).
+const unparsedPlistCounter = "plist_unparsed_count"
 
 // flattenAny flattens arbitrarily nested plist structures into dot-notated keys.
 func flattenAny(prefix string, v any, out map[string]any) {

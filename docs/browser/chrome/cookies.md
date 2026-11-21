@@ -14,7 +14,7 @@ alpha: true
 
 Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
 **Source code**: `internal/modules/browser/chrome/cookies.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -42,7 +42,7 @@ Chrome enforces uniqueness on the following combination of columns:[^1][^5]
 (host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port)
 ```
 
-This means two cookies with identical `name` and `host_key` can coexist if they differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
+Thus two cookies with identical `name` and `host_key` can coexist. They can differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
 
 ## Record kinds
 
@@ -53,9 +53,9 @@ row has no `record_kind` field.
 
 ### `collection_error`
 
-One record for each source that failed: a Chrome directory or a `Preferences`
-file that discovery could not read, or a cookie database that Kangal could not
-stat, copy, open or query.
+One record for each source that failed. A failed source is a Chrome directory
+or a `Preferences` file that discovery could not read. It can also be a cookie
+database that Kangal could not stat, copy, open or query.
 
 ### `excluded_entry`
 
@@ -102,10 +102,10 @@ cookie database: a profile outside the search paths is not read.
 Profile discovery requires a `Preferences` file in a standard browser directory.
 An unreadable browser root becomes a `collection_error` record. A linked
 profile directory becomes an `excluded_entry` record. Custom
-profile paths are outside this search. Database and sidecar copies are sequential,
-not an atomic snapshot. A sidecar copy can fail while the main database stays
-readable. These records alone do not show a person visited a host or that a
-cookie gives access to a session.
+profile paths are outside this search. These records alone do not show a person
+visited a host or that a cookie gives access to a session.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available for this page. The field
 reference below uses the module source. No current live provenance record is available for these examples.
@@ -260,7 +260,7 @@ The domain to which the cookie is scoped. May be prefixed with a dot (e.g., `.ex
 
 **Source:** Cookies - `cookies.top_frame_site_key`
 
-The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie and will only be sent when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
+The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie. Chrome sends it only when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
 
 ### `data.name`
 
@@ -285,9 +285,9 @@ Plaintext cookie value. Empty for cookies whose value has been encrypted by Chro
 
 **Source:** Cookies - `cookies.encrypted_value`
 
-AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: `hex` and `base64` are truncated to the first 5 characters followed by `*****`; `length` reflects the full original size.
+AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: Kangal cuts `hex` and `base64` to the first 5 characters, followed by `*****`. `length` shows the full original size.
 
-> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob format is: a 3-byte ASCII version prefix (`v10` or `v11`), followed by a 12-byte random nonce, the ciphertext, and a 16-byte GCM authentication tag. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
+> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob starts with a 3-byte ASCII version prefix (`v10` or `v11`). A 12-byte random nonce, the ciphertext and a 16-byte GCM authentication tag follow it. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
 
 ### `data.path`
 
@@ -357,7 +357,7 @@ Integer encoding the `SameSite` attribute. Exported as a structured enum object.
 
 | Value | `decoded` | Description |
 |-------|-----------|-------------|
-| -1 | `unspecified` | No `SameSite` attribute set. Treated as `Lax` by Chrome 80+, with one exception: for the first 2 minutes after creation the cookie is also sent on unsafe top-level cross-site requests (the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`).[^2] |
+| -1 | `unspecified` | No `SameSite` attribute set. Chrome 80+ treats it as `Lax`, with one exception. For the first 2 minutes after creation, Chrome also sends the cookie on unsafe top-level cross-site requests.[^2] This is the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`. |
 | 0 | `none` | Sent on all requests including cross-site. Requires `Secure` attribute (enforced by `NONLEGACY` access semantics).[^2] |
 | 1 | `lax` | Sent on same-site requests and safe top-level cross-site navigations (GET). Not sent on cross-site subrequests. |
 | 2 | `strict` | Only sent on same-site requests. Never sent cross-site, even on top-level navigations. |
@@ -406,7 +406,7 @@ Integer encoding how the cookie was last set or updated. Exported as a structure
 
 **Source:** Cookies - `cookies.has_cross_site_ancestor`
 
-Integer boolean (1/0). Indicates whether the cookie was set in a context where there was a cross-site ancestor frame in the frame tree at the time the cookie was created.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
+Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor frame when the cookie was set.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
 
 ### `event_time`
 
@@ -576,6 +576,8 @@ This module adds:
 - `artifacts_excluded`: cookie databases that are absent from a profile.
 - `row_scan_errors`: cookie rows that SQLite could not scan. A value above 0
   sets `partial`.
+- `sidecar_copy_errors`: database sidecar files that exist but did not copy.
+  Each file also gives a `sidecar_copy` issue. A value above 0 sets `partial`.
 - `source_issues` of kind `unsupported_schema`: a database without a usable
   `cookies` table.
 ## Example output
@@ -681,6 +683,7 @@ values. One source failed, so `partial` is `true`.
     "profiles_count": 3,
     "profiles_excluded": 0,
     "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
     "partial": true,
     "record_kind": "collection_status",
     "records_emitted": 1843,

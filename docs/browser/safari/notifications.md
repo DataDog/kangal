@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Plist + SQLite<br>
 **Default paths**: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db`<br>
 **Source code**: `internal/modules/browser/safari/notifications.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -36,7 +36,7 @@ One matching database row selected by the schema heuristic.
 
 ### File metadata record
 
-Metadata only after a plist open or decode failure, or for a root that is not an array or a dictionary.
+File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
 ### `collection_error`
 
@@ -45,7 +45,7 @@ One record for each failed source. The run continues with the next source. Field
 - `record_kind`: `collection_error`.
 - `source`: the source path. The status record uses the same key in `source_errors`.
 - `path`: the source path.
-- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `decode`, `stage`, `query`.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `read`, `stage`, `query`.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
@@ -58,7 +58,10 @@ The module ends with one standard status record. See [Status record](../../statu
 - `push_notifications_emitted`: the number of plist records.
 - `metadata_emitted`: the number of file metadata records.
 - `preferences_emitted`: the number of preference records.
+- `plist_unparsed_count`: the number of `PushNotifications.plist` files that did not decode. The metadata record keeps their bytes, so this count does not set `partial`.
 - `row_scan_errors`: the number of database rows that Kangal could not scan. Each row also gives a `row_scan` issue.
+- `table_errors`: the number of database tables whose column list or rows Kangal could not read. Each table also adds text to `source_errors`.
+- `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
 
 A plist root that is not an array or a dictionary gives an `unsupported_schema` issue.
 
@@ -66,7 +69,7 @@ A plist root that is not an array or a dictionary gives an `unsupported_schema` 
 
 A plist dictionary produces one flattened aggregate record. Arrays under `PushNotifications`, `Notifications` and `Sites` also produce per-item records. Thus the same source values can occur in multiple records. A top-level array produces per-item records. An unsupported scalar root produces file metadata and an `unsupported_schema` issue.
 
-An open or decode failure after `Stat` produces a `collection_error` record and file metadata. A failed `Stat` produces a `collection_error` record, except for an absent file.
+An open or read failure after `Stat` produces a `collection_error` record and file metadata. A decode failure produces file metadata that keeps the file bytes. A failed `Stat` produces a `collection_error` record, except for an absent file.
 
 For each database table, the parser selects the first available column in each list:
 
@@ -74,9 +77,15 @@ For each database table, the parser selects the first available column in each l
 - Value: `value`, `setting`, `permission`.
 - Domain: `domain`, `host`, `origin`, `website`.
 
-All three columns are required. The parser keeps rows only when the key contains `notification` or `push`, without case sensitivity. It does not collect other columns or unmatched tables. A staging, open, table list, column list or query failure produces a `collection_error` record. Records from earlier tables of the same database stay in the output. A row scan failure gives a `row_scan` issue.
+All three columns are required. The parser keeps rows only when the key contains `notification` or `push`, without case sensitivity. It does not collect other columns or unmatched tables. A staging, open or table list failure produces a `collection_error` record.
 
-Empty output with `partial: false` does not prove that no permissions exist. Source reads can follow symbolic links. Database staging copies the database and attempts `-wal`, `-shm` and `-journal` sidecars separately. This is not an atomic snapshot.
+A column list or row query failure stops only that table. It adds to `table_errors`, and `source_errors` gets the text `table <name>: <error>` under the database path. The parser then continues with the next table. A row scan failure gives a `row_scan` issue.
+
+Empty output with `partial: false` does not prove that no permissions exist.
+
+Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -204,6 +213,30 @@ File size from `Stat`; metadata-only records.
 
 File modification time in UTC RFC3339Nano; metadata-only records.
 
+### `data.plist_base64`
+
+**Source:** `PushNotifications.plist` file bytes
+
+All the file bytes, base64-encoded. Kangal adds this field to the metadata record after a decode failure, or for a root of another type.
+
+### `data.plist_sha1`
+
+**Source:** Derived from the file bytes
+
+SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_base64`.
+
+### `data.plist_original_length`
+
+**Source:** Derived from the file bytes
+
+The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
+
+### `data.parse_error`
+
+**Source:** Plist decoder
+
+The decode error text. It is on the metadata record after a decode failure only.
+
 ### `data.table`
 
 **Source:** Kangal record construction
@@ -277,12 +310,15 @@ A status record for a home without `PushNotifications.plist` and without `PerSit
     "homes_count": 1,
     "metadata_emitted": 0,
     "partial": false,
+    "plist_unparsed_count": 0,
     "preferences_emitted": 0,
     "push_notifications_emitted": 0,
     "record_kind": "collection_status",
     "records_emitted": 0,
     "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
     "source_issue_count": 0,
+    "table_errors": 0,
     "termination": "completed"
   }
 }

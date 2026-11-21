@@ -53,6 +53,7 @@ func (m cookiesModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	st.Add("artifacts_excluded", 0)
 	st.Add(profilesExcludedCounter, 0)
 	st.Add("row_scan_errors", 0)
+	st.Add(browser.SidecarCopyErrorsCounter, 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_cookies: built home list")
@@ -98,12 +99,13 @@ func streamProfileCookies(ctx context.Context, st *collection.Status, srcPath st
 		return fail("stat", err)
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_cookies")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_cookies")
 	if err != nil {
 		log.Debug().Err(err).Str("db", srcPath).Msg("chrome_cookies: failed to stage temp db")
 		return fail("stage", err)
 	}
 	defer cleanup()
+	browser.RecordSidecarCopyErrors(st, sidecarErrs)
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("chrome_cookies: staged temp db")
 
 	// Open read-write so SQLite automatically replays any hot rollback journal

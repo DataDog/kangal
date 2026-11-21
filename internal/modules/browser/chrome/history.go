@@ -51,6 +51,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	st.Add("artifacts_excluded", 0)
 	st.Add(profilesExcludedCounter, 0)
 	st.Add("row_scan_errors", 0)
+	st.Add(browser.SidecarCopyErrorsCounter, 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_history: built home list")
@@ -94,12 +95,13 @@ func streamProfileHistory(ctx context.Context, st *collection.Status, srcPath st
 		return fail("stat", err)
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_history")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_history")
 	if err != nil {
 		log.Debug().Err(err).Str("db", srcPath).Msg("chrome_history: failed to stage temp db")
 		return fail("stage", err)
 	}
 	defer cleanup()
+	browser.RecordSidecarCopyErrors(st, sidecarErrs)
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("chrome_history: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)

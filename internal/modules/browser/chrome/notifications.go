@@ -1554,6 +1554,7 @@ func emitPlatformLogAbort(info profileInfo, path string, cause error, fields map
 // streamUnsupportedSSTables intentionally does not parse LevelDB SSTable
 // contents. It emits one surfaced record per .ldb artifact, or a diagnostic
 // when the path cannot be attributed to a regular file without following it.
+// Each unsupported_sstable record has evidence_partial true.
 func streamUnsupportedSSTables(
 	ctx context.Context,
 	dir *os.File,
@@ -1604,6 +1605,9 @@ func streamUnsupportedSSTables(
 			"reason":      "LevelDB SSTable parsing is not implemented; compacted notification records may be absent from WAL output",
 			"size_bytes":  fi.Size(),
 			"mod_time":    eventTime.Format(time.RFC3339Nano),
+			// Kangal does not parse the SSTable, so its records are
+			// missing. The status counts this record and sets partial.
+			"evidence_partial": true,
 		}
 		rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, eventTime, "artifact file mtime", data)
 		if err := ctx.Err(); err != nil {

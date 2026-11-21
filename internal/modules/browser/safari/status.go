@@ -14,6 +14,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -76,14 +77,32 @@ func (r *safariRun) sourceFailed(path, stage string, err error) error {
 	return r.st.SourceFailure(path, path, stage, err)
 }
 
-// plistStage returns the stage of a decodePlist error: open for a file
-// error, else decode.
+// plistStage returns the stage of a decodePlist error: decode for bytes
+// that did not decode, read for a read error, else open.
 func plistStage(err error) string {
+	var unparsed *browser.UnparsedError
+	if errors.As(err, &unparsed) {
+		return "decode"
+	}
 	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) {
+	if errors.As(err, &pathErr) && pathErr.Op != "read" {
 		return "open"
 	}
-	return "decode"
+	return "read"
+}
+
+// plistFailure handles a decodePlist error for path. When the bytes did not
+// decode, keep adds them to the record of the file (R16), and the file
+// counts in plist_unparsed_count (R4). Any other error is a failed source.
+// It returns only a sink error.
+func (r *safariRun) plistFailure(path string, err error, keep func(raw []byte, parseErr error) error) error {
+	var unparsed *browser.UnparsedError
+	if errors.As(err, &unparsed) {
+		log.Debug().Err(err).Str("path", path).Msg(r.module + ": plist did not decode; keeping the bytes")
+		r.st.Add(unparsedPlistCounter, 1)
+		return keep(unparsed.Raw, unparsed.Err)
+	}
+	return r.sourceFailed(path, plistStage(err), err)
 }
 
 // unsupportedSchema adds an unsupported_schema issue for path.

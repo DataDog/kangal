@@ -7,7 +7,7 @@ new: true
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Safari/History.db`<br>
 **Source code**: `internal/modules/browser/safari/history.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -49,12 +49,15 @@ The module ends with one standard status record. See [Status record](../../statu
 - `artifacts_excluded`: the number of `History.db` files that do not exist.
 - `visits_emitted`: the number of joined visit records.
 - `row_scan_errors`: the number of rows that Kangal could not scan. Each row also gives a `row_scan` issue.
+- `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
 
 A `History.db` without the `history_items` or `history_visits` table gives an `unsupported_schema` issue and no visit records.
 
 ## Data formatting
 
 Each inner-joined row produces one record. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. A stat failure other than an absent file, and a staging, open or query failure, give a `collection_error` record and a `source_errors` entry. A scan failure gives a `row_scan` issue. Empty output with `partial: false` does not prove missing browsing history.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 Every discovered visit column becomes `data.hv_<column>`; every item column becomes `data.hi_<column>`.[^parser] Columns missing from the schema have no output key. SQL NULL stays null except for a declared `BLOB`.
 
@@ -437,6 +440,7 @@ A status record after one joined visit:
     "record_kind": "collection_status",
     "records_emitted": 1,
     "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
     "source_issue_count": 0,
     "termination": "completed",
     "visits_emitted": 1
