@@ -312,27 +312,46 @@ func CancelledFailure(ctx context.Context, err error) bool {
 	return false
 }
 
-// Excluded records one path that the module does not collect by design
-// (R6). It adds 1 to counter and emits an excluded_entry record through
-// Emit with the status envelope and the event_time_desc
-// ExcludedEventTimeDesc. An excluded path does not set partial. Excluded
-// panics when counter does not end in _excluded. It returns the error of
-// Emit.
-func (s *Status) Excluded(counter, path, reason string) error {
-	return s.ExcludedWith(counter, path, reason, nil)
+// Exclusion is one path that the module does not collect by design (R6).
+// Counter is the counter that counts it; it must end in _excluded. Path is
+// the record path and source path. Reason tells why the path is excluded.
+// Username is optional; it is the excluded_entry envelope username. Fields
+// are optional descriptive keys of the excluded_entry record. Fields must
+// not have a reserved key (see Failure).
+type Exclusion struct {
+	Counter, Path, Reason, Username string
+	Fields                          map[string]any
 }
 
-// ExcludedWith is Excluded with more descriptive keys in the excluded_entry
-// record. fields can be nil. ExcludedWith panics when fields has a reserved
-// key (see Failure). It does not change fields.
-func (s *Status) ExcludedWith(counter, path, reason string, fields map[string]any) error {
-	if !strings.HasSuffix(counter, "_excluded") || counter == "_excluded" {
-		panic(fmt.Sprintf("collection status: counter %q does not end in _excluded", counter))
+// Exclude records one path that the module does not collect by design
+// (R6). It adds 1 to e.Counter and emits an excluded_entry record through
+// Emit with the status envelope, the event_time_desc ExcludedEventTimeDesc,
+// e.Username as its username when not empty, and e.Fields as more keys. An
+// excluded path does not set partial. Exclude panics when e.Counter does not
+// end in _excluded or when e.Fields has a reserved key. It does not change
+// e.Fields. It returns the error of Emit.
+func (s *Status) Exclude(e Exclusion) error {
+	if !strings.HasSuffix(e.Counter, "_excluded") || e.Counter == "_excluded" {
+		panic(fmt.Sprintf("collection status: counter %q does not end in _excluded", e.Counter))
 	}
-	checkExtraFields("ExcludedWith", fields)
-	s.Add(counter, 1)
-	data := withExtraFields(fields, map[string]any{"record_kind": ExcludedRecordKind, "path": path, "reason": reason})
-	return s.Emit(s.envelopeRecord(path, ExcludedEventTimeDesc, data))
+	checkExtraFields("Exclude", e.Fields)
+	s.Add(e.Counter, 1)
+	data := withExtraFields(e.Fields, map[string]any{"record_kind": ExcludedRecordKind, "path": e.Path, "reason": e.Reason})
+	rec := s.envelopeRecord(e.Path, ExcludedEventTimeDesc, data)
+	if e.Username != "" {
+		rec.Username = e.Username
+	}
+	return s.Emit(rec)
+}
+
+// Excluded is Exclude with no username and no fields.
+func (s *Status) Excluded(counter, path, reason string) error {
+	return s.Exclude(Exclusion{Counter: counter, Path: path, Reason: reason})
+}
+
+// ExcludedWith is Exclude with fields and no username. fields can be nil.
+func (s *Status) ExcludedWith(counter, path, reason string, fields map[string]any) error {
+	return s.Exclude(Exclusion{Counter: counter, Path: path, Reason: reason, Fields: fields})
 }
 
 // checkExtraFields panics when fields has a reserved key. The check runs

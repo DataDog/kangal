@@ -2259,6 +2259,37 @@ func TestProcess_CancelledStatusCapturesSources(t *testing.T) {
 	}
 }
 
+// TestProcess_CancelledToolsAreNotSourceFailures checks that a tool that
+// failed because the run was cancelled is not a source failure (R12): the
+// status has no ps or lsof source_errors entry.
+func TestProcess_CancelledToolsAreNotSourceFailures(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cancelled := func(name string) processRunner {
+		return func(context.Context) (processCommandResult, error) {
+			return processCommandResult{}, fmt.Errorf("%s: %w", name, context.Canceled)
+		}
+	}
+	m := processModule{psStructuredRunner: cancelled("ps"), psArgsRunner: cancelled("ps"), lsofRunner: cancelled("lsof")}
+	var status *types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(record types.Record) error {
+		if record.Data["record_kind"] == processKindCollectionStatus {
+			statusRecord := record
+			status = &statusRecord
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
+	}
+	if status == nil {
+		t.Fatal("want collection_status on cancellation")
+	}
+	if errs := processSourceErrors(status.Data); errs["ps"] != "" || errs["lsof"] != "" {
+		t.Errorf("source_errors = %v, want no ps or lsof entry for a cancelled run", errs)
+	}
+}
+
 // TestProcess_LocalePinned validates the deterministic-locale pin at the
 // runProcessCommand seam: with a non-C locale in the environment, ps must
 // still emit C-format lstart tokens (English weekday and month). This uses

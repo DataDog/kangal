@@ -210,7 +210,7 @@ Host name for the collection.
 
 **Source:** Kangal envelope
 
-User name from the home directory path that contains the profile. This does not identify an actor; module status uses an empty string.
+User name from the home directory path that contains the profile, also on `excluded_entry` records. This does not identify an actor; module status uses an empty string.
 
 ### `collected`
 
@@ -374,6 +374,7 @@ One record for each symlinked profile directory. The record does not set `partia
 
 | Field | Content |
 |-------|---------|
+| `username` | Account from the home directory path that contains the profile |
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symlinked profile directory |
 | `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |

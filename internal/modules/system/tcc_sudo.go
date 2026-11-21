@@ -1051,9 +1051,10 @@ func (tccSudoModule) finalize(ctx context.Context, st *collection.Status, stats 
 }
 
 // tccIsCancellation reports whether err is the collection context's own
-// cancellation rather than a failure of the source.
+// cancellation rather than a failure of the source
+// (collection.CancelledFailure, R12).
 func tccIsCancellation(ctx context.Context, err error) bool {
-	return ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
+	return collection.CancelledFailure(ctx, err)
 }
 
 // tccSourceFailure is one whole source that failed (OUT-7): the

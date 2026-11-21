@@ -116,8 +116,16 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 		return err
 	}
 	st.Add("loaded_reports_emitted", 1)
-	if reportFailed {
-		text := strings.Join(reportErrors, "; ")
+	// An error that the cancellation caused is not a source failure (R12):
+	// the report record keeps it, and Finish records the cancel cause.
+	failures := make([]string, 0, len(reportErrors))
+	for _, text := range reportErrors {
+		if !collection.CancelledFailure(ctx, errors.New(text)) {
+			failures = append(failures, text)
+		}
+	}
+	if reportFailed && (len(failures) > 0 || len(reportErrors) == 0) {
+		text := strings.Join(failures, "; ")
 		if text == "" {
 			text = "the loaded module report is partial"
 		}

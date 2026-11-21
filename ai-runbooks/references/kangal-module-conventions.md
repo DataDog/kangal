@@ -202,15 +202,18 @@ section is the author rule for the same schema.
 - A whole source that fails goes through
   `st.Fail(collection.Failure{Source, Path, Stage, Err, Username, Fields})`
   (OUT-7). A path excluded by design goes through
-  `st.Excluded(counter, path, reason)`. These are the only ways to write
-  those two record kinds. `Failure.Username` (optional) sets the
-  `collection_error` envelope `Username`. `Failure.Fields` and the extra
-  argument of `st.ExcludedWith` are other descriptive keys for the record
-  (for example the raw output of a failed command). They panic on a
-  reserved key: `record_kind`, `source`, `error`, `path`, `reason`,
-  `stage`, `kind` or `evidence_partial`. `st.SourceFailure(source, path,
-  stage, err)` and `st.SourceFailureWith(..., fields)` are thin wrappers of
-  `st.Fail` with no username.
+  `st.Exclude(collection.Exclusion{Counter, Path, Reason, Username, Fields})`.
+  These are the only ways to write those two record kinds.
+  `Failure.Username` and `Exclusion.Username` (optional) set the record
+  envelope `Username`. `Failure.Fields` and `Exclusion.Fields` are other
+  descriptive keys for the record (for example the raw output of a failed
+  command). Do not put the account in a data field: use `Username`. They
+  panic on a reserved key: `record_kind`, `source`, `error`, `path`,
+  `reason`, `stage`, `kind` or `evidence_partial`. `st.SourceFailure(source,
+  path, stage, err)` and `st.SourceFailureWith(..., fields)` are thin
+  wrappers of `st.Fail` with no username. `st.Excluded(counter, path,
+  reason)` and `st.ExcludedWith(..., fields)` are thin wrappers of
+  `st.Exclude` with no username.
 - Every exit path ends in `return st.Finish(ctx, err)`. Only `Finish`
   writes the status record (OUT-3, CHK-7).
 - `Status` is safe for concurrent use. Goroutines share the one `st`.

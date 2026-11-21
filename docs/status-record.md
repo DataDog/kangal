@@ -285,7 +285,8 @@ modules write the same fields:
 | `data.reason` | Why the module did not collect the path. |
 
 A module can add other fields that describe the path. The module page lists
-them.
+them. When the path belongs to one account, the record envelope `username`
+can have that account.
 
 The module also counts each of these records in a counter that ends in
 `_excluded`. `event_time` and `collected` are the time that the module

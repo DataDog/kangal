@@ -400,9 +400,9 @@ func (m connectedDevicesModule) systemProfilerArray(ctx context.Context, dataTyp
 	out, runErr := m.runSystemProfiler(ctx, dataType, systemProfilerTimeout)
 	items, decodeErr := spArray(out, dataType)
 	if decodeErr != nil {
-		return nil, false, m.commandFailure("system_profiler", dataType, runErr, decodeErr, out, at, stats, fn)
+		return nil, false, m.commandFailure(ctx, "system_profiler", dataType, runErr, decodeErr, out, at, stats, fn)
 	}
-	if runErr != nil {
+	if runErr != nil && !collection.CancelledFailure(ctx, runErr) {
 		stats.st.SourceError("system_profiler", dataType+" run: "+runErr.Error())
 	}
 	return items, true, nil
@@ -411,8 +411,13 @@ func (m connectedDevicesModule) systemProfilerArray(ctx context.Context, dataTyp
 // commandFailure records one command source without usable output (R1,
 // R2). runErr is the error of the command and decodeErr the error of its
 // output. The error text names the command error when there is one. The raw
-// output goes to a source_evidence record.
-func (m connectedDevicesModule) commandFailure(tool, dataType string, runErr, decodeErr error, out []byte, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+// output goes to a source_evidence record. A run that the cancellation
+// stopped is not a source failure (R12): commandFailure records nothing, and
+// Finish records the cancel cause.
+func (m connectedDevicesModule) commandFailure(ctx context.Context, tool, dataType string, runErr, decodeErr error, out []byte, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+	if collection.CancelledFailure(ctx, runErr) {
+		return nil
+	}
 	stage, cause := "run", runErr
 	if runErr == nil {
 		stage, cause = "decode", decodeErr
@@ -1417,9 +1422,9 @@ func (m connectedDevicesModule) collectUSB(ctx context.Context, at time.Time, st
 	out, runErr := m.runIoreg(ctx, ioregTimeout)
 	var entries []map[string]any
 	if decodeErr := plist.NewDecoder(bytes.NewReader(out)).Decode(&entries); decodeErr != nil {
-		return m.commandFailure("ioreg", "", runErr, decodeErr, out, at, stats, fn)
+		return m.commandFailure(ctx, "ioreg", "", runErr, decodeErr, out, at, stats, fn)
 	}
-	if runErr != nil {
+	if runErr != nil && !collection.CancelledFailure(ctx, runErr) {
 		// The command failed but printed output that decodes (R2).
 		stats.st.SourceError("ioreg", "run: "+runErr.Error())
 	}

@@ -2032,6 +2032,46 @@ func TestAtCErrorRecordedAndCollectionSucceeds(t *testing.T) {
 	}
 }
 
+// TestAtCCancelledIsNotIssue checks that an at -c run that the cancellation
+// stopped is not a failure (R12): the status has no issue and no
+// at_c_command_errors count for it.
+func TestAtCCancelledIsNotIssue(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		cancel()
+		return "", "at -c " + jobID, errors.New("signal: killed")
+	}
+
+	recs, err := collectSystemTestModule(ctx, m, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
+	}
+	var status *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == "collection_status" {
+			status = &recs[i]
+		}
+	}
+	if status == nil {
+		t.Fatal("missing status record")
+	}
+	if status.Data["source_issue_count"] != 0 || status.Data["at_c_command_errors"] != 0 {
+		t.Errorf("source_issue_count = %v, at_c_command_errors = %v, want 0 and 0 for a cancelled at -c",
+			status.Data["source_issue_count"], status.Data["at_c_command_errors"])
+	}
+}
+
 func TestAtCDefaultAttemptsCommandOnlyAtqJob(t *testing.T) {
 	dir := t.TempDir()
 

@@ -129,7 +129,7 @@ func (m atJobsModule) stream(ctx context.Context, st *collection.Status, collect
 		return err
 	}
 
-	if err := emitAtqOutcome(st, &atqRes); err != nil {
+	if err := emitAtqOutcome(ctx, st, &atqRes); err != nil {
 		return err
 	}
 	rec := buildAtDaemonRecord(daemonStatus, collectedAt, m.effectiveAtrunPlistPath(), m.atqDisabled, &atqRes)
@@ -180,7 +180,9 @@ func emitAtDaemonFailures(st *collection.Status, daemon *atDaemonStatus) error {
 // and a cut atq output as an issue. A failed atq with no usable output also
 // gets a collection_error record. A failed atq that printed job lines gets
 // only the source_errors entry, because the module parses those lines (R2).
-func emitAtqOutcome(st *collection.Status, atqRes *atqResult) error {
+// An atq run that the cancellation stopped is not a source failure (R12):
+// Finish records the cancel cause.
+func emitAtqOutcome(ctx context.Context, st *collection.Status, atqRes *atqResult) error {
 	if atqRes == nil || !atqRes.Attempted {
 		return nil
 	}
@@ -188,7 +190,7 @@ func emitAtqOutcome(st *collection.Status, atqRes *atqResult) error {
 		st.Issue(collection.Issue{Kind: "output_truncated", Path: cmp.Or(atqRes.Invocation, "atq"),
 			Error: fmt.Sprintf("atq output is larger than %d bytes; the atrun_daemon record keeps the first %d bytes", atCommandStdoutCap, atCommandStdoutCap)})
 	}
-	if atqRes.Err == "" {
+	if atqRes.Err == "" || collection.CancelledFailure(ctx, errors.New(atqRes.Err)) {
 		return nil
 	}
 	if strings.TrimSpace(atqRes.Raw) != "" {
@@ -1799,6 +1801,15 @@ func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, 
 	}
 	if err != nil {
 		rec.Data["at_c_command_error"] = err.Error()
+		if collection.CancelledFailure(ctx, err) {
+			// A run that the cancellation stopped is not a failure of the
+			// source (R12): no issue and no count. The record keeps the
+			// error text.
+			if !spoolRead {
+				rec.Data["evidence_partial"] = true
+			}
+			return
+		}
 		if spoolRead {
 			st.Issue(collection.Issue{Kind: atCEnrichmentIssueKind, Path: path, Error: err.Error()})
 			return

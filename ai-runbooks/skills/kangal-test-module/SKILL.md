@@ -249,7 +249,7 @@ completed`. `Validate` also checks each `collection_error` record
 `excluded_entry` record (`record_kind`, `path` and `reason`), and that
 `evidence_partial_emitted` equals the number of records with
 `evidence_partial: true`. Other descriptive keys are allowed in these two
-records, from `st.SourceFailureWith` or `st.ExcludedWith`. The keys
+records, from `Failure.Fields` or `Exclusion.Fields`. The keys
 `stage`, `kind` and `evidence_partial`, and the standard keys of the other
 record kind, are not. `SinkFailure(…, 1)` fails the first callback call, which is the
 status record of an empty run, and requires no later call. The registry test

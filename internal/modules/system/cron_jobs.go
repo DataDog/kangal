@@ -870,8 +870,10 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 			run, runErr := runCrontabCommand(ctx, username)
 			out, invocation := run.Stdout, run.Invocation
 			if runErr != nil {
-				if ctx.Err() != nil {
-					return 0, ctx.Err()
+				// A run that the cancellation stopped is not a source
+				// failure (R12): Finish records the cancel cause.
+				if collection.CancelledFailure(ctx, runErr) {
+					return 0, context.Cause(ctx)
 				}
 				// Log only the exec error: the full text quotes stderr, which
 				// belongs in the records (ACQ-9).

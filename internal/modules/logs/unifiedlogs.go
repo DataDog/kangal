@@ -106,6 +106,11 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	if err != nil {
 		addStreamStats(st, stats)
 		st.Set("note", "No log entries were collected because the shared Unified Log stream was not available. source_errors gives the cause.")
+		if collection.CancelledFailure(ctx, err) {
+			// A cancellation is not a source failure (R12). Finish records
+			// the cancel cause.
+			return st.Finish(ctx, err)
+		}
 		if ctx.Err() != nil {
 			// The writer rejects new records after ctx stopped the run. Then
 			// only source_errors keeps the failure.

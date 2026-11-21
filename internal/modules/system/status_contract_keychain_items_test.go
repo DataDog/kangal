@@ -176,8 +176,11 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 			t.Fatalf("excluded_entry records = %d, want 1", len(got))
 		}
 		data := got[0].Data
-		if data["source_username"] != "analyst" || data["source_user_uid"] != uint64(502) || data["discovery_stage"] != "filesystem_discovery" {
-			t.Errorf("excluded_entry data = %#v", data)
+		if got[0].Username != "analyst" {
+			t.Errorf("excluded_entry Username = %q, want analyst", got[0].Username)
+		}
+		if _, ok := data["source_username"]; ok || data["source_user_uid"] != uint64(502) || data["discovery_stage"] != "filesystem_discovery" {
+			t.Errorf("excluded_entry data = %#v, want source_user_uid and discovery_stage and no source_username", data)
 		}
 		if !reflect.DeepEqual(data["source_store_metadata"], metadata) {
 			t.Errorf("source_store_metadata = %#v", data["source_store_metadata"])

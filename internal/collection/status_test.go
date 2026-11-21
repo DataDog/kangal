@@ -1318,6 +1318,86 @@ func TestStatusExcludedWithPanicsOnReservedKey(t *testing.T) {
 	}
 }
 
+// Exclude is the one excluded_entry call. It sets the envelope Username and
+// keeps Fields as descriptive keys.
+func TestStatusExcludeSetsUsernameAndFields(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	fields := map[string]any{"store": "login"}
+	err := st.Exclude(collection.Exclusion{
+		Counter: "stores_excluded", Path: "/Users/alice/Library/Keychains/x", Reason: "unsupported store",
+		Username: "alice", Fields: fields,
+	})
+	if err != nil {
+		t.Fatalf("Exclude = %v", err)
+	}
+	if err := st.Exclude(collection.Exclusion{Counter: "stores_excluded", Path: "/p", Reason: "r"}); err != nil {
+		t.Fatalf("Exclude = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"record_kind": collection.ExcludedRecordKind, "path": "/Users/alice/Library/Keychains/x",
+		"reason": "unsupported store", "store": "login",
+	}
+	if got := sink.records[0].Data; !reflect.DeepEqual(got, want) {
+		t.Errorf("data = %#v, want %#v", got, want)
+	}
+	if sink.records[0].Username != "alice" || sink.records[0].SourcePath != "/Users/alice/Library/Keychains/x" {
+		t.Errorf("Username = %q, SourcePath = %q, want alice and the path", sink.records[0].Username, sink.records[0].SourcePath)
+	}
+	if sink.records[0].EventTimeDesc != collection.ExcludedEventTimeDesc {
+		t.Errorf("EventTimeDesc = %q, want %q", sink.records[0].EventTimeDesc, collection.ExcludedEventTimeDesc)
+	}
+	if sink.records[1].Username != "" {
+		t.Errorf("Username = %q, want empty without Exclusion.Username", sink.records[1].Username)
+	}
+	if len(fields) != 1 {
+		t.Errorf("fields = %#v, want the caller key only", fields)
+	}
+	data := sink.status(t).Data
+	if data["stores_excluded"] != 2 || data["partial"] != false {
+		t.Errorf("stores_excluded = %v, partial = %v, want 2 and false", data["stores_excluded"], data["partial"])
+	}
+}
+
+func TestStatusExcludedWithEqualsExclude(t *testing.T) {
+	a, b := &recordSink{}, &recordSink{}
+	fields := map[string]any{"resolved_path": "/private/var/at/jobs"}
+	if err := collection.NewStatus(statusTestEnvelope(), a.fn).ExcludedWith("job_dirs_excluded", "/var/at/jobs", "dup", fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.NewStatus(statusTestEnvelope(), b.fn).Exclude(collection.Exclusion{Counter: "job_dirs_excluded", Path: "/var/at/jobs", Reason: "dup", Fields: fields}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.records, b.records) {
+		t.Errorf("ExcludedWith = %#v, Exclude = %#v", a.records, b.records)
+	}
+}
+
+func TestStatusExcludePanics(t *testing.T) {
+	cases := map[string]collection.Exclusion{
+		"counter":  {Counter: "roots", Path: "/p", Reason: "r"},
+		"reserved": {Counter: "roots_excluded", Path: "/p", Reason: "r", Fields: map[string]any{"record_kind": "x"}},
+	}
+	for name, e := range cases {
+		t.Run(name, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Exclude(%#v) did not panic", e)
+				}
+				if sink.calls != 0 {
+					t.Errorf("callback calls = %d, want 0 after the panic", sink.calls)
+				}
+			}()
+			_ = st.Exclude(e)
+		})
+	}
+}
+
 func TestStatusEmitCountsEvidencePartialRecords(t *testing.T) {
 	sink := &recordSink{}
 	st := collection.NewStatus(statusTestEnvelope(), sink.fn)

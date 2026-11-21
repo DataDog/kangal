@@ -480,7 +480,8 @@ func collect(
 
 	if err := ctx.Err(); err != nil {
 		// No record after cancellation: the tool failures go to
-		// source_errors only.
+		// source_errors only. A failure that the cancellation caused is
+		// not a source failure (R12): Finish records the cancel cause.
 		for _, failure := range []struct {
 			source, stage string
 			err           error
@@ -489,7 +490,7 @@ func collect(
 			{processSourcePS, processStagePSArgs, bRes.err},
 			{processSourceLSOF, processStageLSOF, lRes.err},
 		} {
-			if failure.err != nil {
+			if failure.err != nil && !collection.CancelledFailure(ctx, failure.err) {
 				state.st.SourceError(failure.source, failure.stage+": "+sanitizeErr(failure.err))
 			}
 		}

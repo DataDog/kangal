@@ -1126,17 +1126,16 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 }
 
 // excludeShellHistoryHome records a home that does not exist as an
-// excluded_entry. The record keeps the accounts of the home: username when
-// one account has the home, and account_names.
+// excluded_entry. The record keeps the accounts of the home: the envelope
+// username when one account has the home, and account_names.
 func excludeShellHistoryHome(home shellHistoryHome, reason string, state *shellHistoryRunState) error {
 	fields := map[string]any{}
-	if username := home.recordUsername(); username != "" {
-		fields["username"] = username
-	}
 	if len(home.accountNames) > 0 {
 		fields["account_names"] = slices.Clone(home.accountNames)
 	}
-	return state.st.ExcludedWith("homes_excluded", home.path, reason, fields)
+	return state.st.Exclude(collection.Exclusion{
+		Counter: "homes_excluded", Path: home.path, Reason: reason, Username: home.recordUsername(), Fields: fields,
+	})
 }
 
 func newShellHistoryHomeRecord(home shellHistoryHome, sourcePath string, eventTime time.Time, eventDescription string, data map[string]any, state *shellHistoryRunState) types.Record {

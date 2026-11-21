@@ -2726,6 +2726,34 @@ func TestConnectedDevicesCancellation(t *testing.T) {
 	}
 }
 
+// TestConnectedDevicesCancelledCommandIsNotSourceFailure checks that a
+// command that the cancellation stopped is not a source failure (R12): no
+// system_profiler source_errors entry and no collection_error record.
+func TestConnectedDevicesCancelledCommandIsNotSourceFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := stubConnectedDevices(t, nil, nil, nil, errors.New("skip"))
+	m.systemProfilerRunner = func(context.Context, string, time.Duration) ([]byte, error) {
+		cancel()
+		return nil, errors.Join(errors.New("system_profiler SPDisplaysDataType: signal: killed"), context.Canceled)
+	}
+
+	recs, err := collectConnectedDevices(t, ctx, m)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got := cdRecordsByKind(recs, collection.ErrorRecordKind); len(got) != 0 {
+		t.Errorf("collection_error records = %v, want none for a cancelled command", got)
+	}
+	status := cdStatus(t, recs)
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["system_profiler"] != "" {
+		t.Errorf("source_errors = %v, want no system_profiler entry", errs)
+	}
+	if status.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("termination = %v, want cancelled", status.Data["termination"])
+	}
+}
+
 // TestConnectedDevicesAudioGroupFields: child audio devices carry the parent
 // group context so no group-level field is lost.
 func TestConnectedDevicesAudioGroupFields(t *testing.T) {

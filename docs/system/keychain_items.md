@@ -39,7 +39,7 @@ One attribute-conversion issue. The parent `keychain_item` record has `evidence_
 
 ### `excluded_entry`
 
-One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. `reason` is the discovery message. The record also has `discovery_stage` (the discovery step that found the store, for example `filesystem_discovery`), `source_username` and `source_user_uid` (the account that owns the store), and `source_store_metadata` (the file metadata of the store, or null). It does not set `partial`.
+One unsupported store that Kangal does not query by design: a data-protection or iCloud `keychain-2.db` store, or a symlinked keychain directory entry. The record has the standard `path` and `reason` fields. `reason` is the discovery message. The record has the account that owns the store as `username`. It also has `discovery_stage` (the discovery step that found the store, for example `filesystem_discovery`), `source_user_uid` (the UID of that account), and `source_store_metadata` (the file metadata of the store, or null). It does not set `partial`.
 
 ### `collection_error`
 

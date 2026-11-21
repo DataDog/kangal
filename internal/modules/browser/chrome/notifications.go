@@ -273,7 +273,11 @@ outer:
 					fields["chrome_variant_mode"] = loc.info.Mode().String()
 					fields["chrome_variant_mod_time"] = loc.info.ModTime().UTC().Format(time.RFC3339Nano)
 				}
-				if err := st.ExcludedWith(profilesExcludedCounter, filepath.Join(loc.path, loc.entryName), symlinkedProfileReason, fields); err != nil {
+				excluded := collection.Exclusion{
+					Counter: profilesExcludedCounter, Path: filepath.Join(loc.path, loc.entryName), Reason: symlinkedProfileReason,
+					Username: info.username, Fields: fields,
+				}
+				if err := st.Exclude(excluded); err != nil {
 					streamErr = fmt.Errorf("user %s excluded profile %s: %w", info.username, loc.entryName, err)
 					closeProfileLocations(locations[locIdx+1:])
 					break outer

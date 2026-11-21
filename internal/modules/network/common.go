@@ -10,7 +10,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -93,17 +92,12 @@ func newNetworkStatus(module, sourcePath string, at time.Time, fn func(types.Rec
 	}, fn)
 }
 
-// commandFailed reports whether err is a source failure. An error that only
-// tells that ctx stopped the command is not a source failure: the status
-// record then has termination cancelled.
+// commandFailed reports whether err is a source failure. A failure that the
+// cancellation caused (collection.CancelledFailure) is not a source failure
+// (R12): the status record then has termination cancelled, and Finish
+// records the cancel cause.
 func commandFailed(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if ctx.Err() == nil {
-		return true
-	}
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	return err != nil && !collection.CancelledFailure(ctx, err)
 }
 
 // recordCommand writes the result of one command to the status. Command

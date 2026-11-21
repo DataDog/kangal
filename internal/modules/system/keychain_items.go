@@ -1377,8 +1377,8 @@ func (m keychainItemsModule) conversionIssueRecord(store keychainStore, class ke
 }
 
 // emitDiscoveryIssue sends one discovery issue. An unsupported store is
-// excluded by design (R6); its excluded_entry record keeps the stage, the
-// account and the store metadata. A whole source that failed gets a
+// excluded by design (R6); its excluded_entry record has the account as its
+// username and keeps the stage, the account UID and the store metadata. A whole source that failed gets a
 // collection_error record (R1) with the account and its UID (R10). A command that failed but printed usable
 // output gets only a source_errors entry. A single item that failed gets a
 // discovery_issue record with evidence_partial: true and a status issue
@@ -1390,11 +1390,13 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 	}
 	if issue.Kind == "unsupported" {
 		stats.UnsupportedStores++
-		return st.ExcludedWith("unsupported_stores_excluded", issue.Path, issue.Message, map[string]any{
-			"discovery_stage":       stage,
-			"source_username":       issue.Username,
-			"source_user_uid":       issue.UID,
-			"source_store_metadata": issue.Metadata,
+		return st.Exclude(collection.Exclusion{
+			Counter: "unsupported_stores_excluded", Path: issue.Path, Reason: issue.Message, Username: issue.Username,
+			Fields: map[string]any{
+				"discovery_stage":       stage,
+				"source_user_uid":       issue.UID,
+				"source_store_metadata": issue.Metadata,
+			},
 		})
 	}
 	stats.DiscoveryErrors++

@@ -688,8 +688,11 @@ func TestShellHistoryMissingHomeIsExcluded(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].Data["path"] != homePath {
 		t.Fatalf("excluded_entry records = %#v, want one for %q", excluded, homePath)
 	}
-	if excluded[0].Data["username"] != "svc" {
-		t.Errorf("excluded_entry username = %#v, want svc", excluded[0].Data["username"])
+	if excluded[0].Username != "svc" {
+		t.Errorf("excluded_entry Username = %q, want svc", excluded[0].Username)
+	}
+	if _, ok := excluded[0].Data["username"]; ok {
+		t.Errorf("excluded_entry data.username = %#v, want no key", excluded[0].Data["username"])
 	}
 	if names, ok := excluded[0].Data["account_names"].([]string); !ok || !slices.Equal(names, []string{"svc"}) {
 		t.Errorf("excluded_entry account_names = %#v, want [svc]", excluded[0].Data["account_names"])
@@ -713,8 +716,8 @@ func TestShellHistoryMissingHomeParentKeepsSharedAccounts(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].Data["path"] != homePath {
 		t.Fatalf("excluded_entry records = %#v, want one for %q", excluded, homePath)
 	}
-	if _, ok := excluded[0].Data["username"]; ok {
-		t.Errorf("excluded_entry username = %#v, want no key for a shared home", excluded[0].Data["username"])
+	if _, ok := excluded[0].Data["username"]; ok || excluded[0].Username != "" {
+		t.Errorf("excluded_entry Username = %q, data.username = %#v, want neither for a shared home", excluded[0].Username, excluded[0].Data["username"])
 	}
 	if names, ok := excluded[0].Data["account_names"].([]string); !ok || !slices.Equal(names, []string{"admin", "svc"}) {
 		t.Errorf("excluded_entry account_names = %#v, want [admin svc]", excluded[0].Data["account_names"])

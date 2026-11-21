@@ -1239,6 +1239,10 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 			data["sha1"] = result.Digest
 		}
 	}
+	if collection.CancelledFailure(ctx, err) {
+		// A checksum that the cancellation stopped is not a failure (R12).
+		return data, reasons
+	}
 	if err != nil {
 		data["checksum_error"] = err.Error()
 		w.stats.checksumErrors++

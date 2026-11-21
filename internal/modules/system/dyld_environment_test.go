@@ -276,6 +276,59 @@ func TestDyldEnvironmentNotarizationAssessesContainingBundle(t *testing.T) {
 	}
 }
 
+// dyldCancellingSHA1Handle cancels the run in Digest, like a checksum that
+// the cancellation stops.
+type dyldCancellingSHA1Handle struct {
+	dyldRecordingSHA1Handle
+	cancel context.CancelFunc
+}
+
+func (h *dyldCancellingSHA1Handle) Digest(ctx context.Context, _ collection.FileReference) (collection.SHA1Result, error) {
+	h.cancel()
+	return collection.SHA1Result{}, context.Cause(ctx)
+}
+
+// TestDyldEnvironmentCancelledChecksumIsNotIssue checks that a checksum
+// that the cancellation stopped is not a failure (R12): no checksum_errors
+// count and no issue.
+func TestDyldEnvironmentCancelledChecksumIsNotIssue(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	dylibPath := writeDyldDylib(t, root, "cancel.dylib", []byte("cancel evidence"))
+	plistPath := filepath.Join(root, "com.example.cancel.plist")
+	writeDyldPlist(t, plistPath, map[string]any{
+		"Label":                "com.example.cancel",
+		"EnvironmentVariables": map[string]any{"DYLD_INSERT_LIBRARIES": dylibPath},
+	})
+	overrides.launchdPlists = []string{plistPath}
+	stubDyldSigning(&overrides, signedInfo{Signed: true}, notarizationInfo{Notarized: true})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reference := collection.FileReference{Path: "/sentinel/reference", Identity: collection.FileIdentity{Device: 1, Inode: 2, Size: 3}}
+	handle := &dyldCancellingSHA1Handle{dyldRecordingSHA1Handle: dyldRecordingSHA1Handle{reference: reference}, cancel: cancel}
+
+	var recs []types.Record
+	err := (dyldEnvironmentModule{overrides: overrides}).Stream(ctx, newDyldTestCollectionRun(t, handle), func(record types.Record) error {
+		recs = append(recs, record)
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
+	}
+	var status *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == collection.StatusRecordKind {
+			status = &recs[i]
+		}
+	}
+	if status == nil {
+		t.Fatal("missing status record")
+	}
+	if status.Data["checksum_errors"] != 0 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("checksum_errors = %v, source_issue_count = %v, want 0 and 0 for a cancelled checksum",
+			status.Data["checksum_errors"], status.Data["source_issue_count"])
+	}
+}
+
 func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 	tests := []struct {
 		name       string

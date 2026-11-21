@@ -218,8 +218,9 @@ func TestChromeNotificationsPlatformLogAbortKeepsCount(t *testing.T) {
 }
 
 // TestChromeNotificationsSymlinkedProfileKeepsVariantValues checks that the
-// excluded_entry record of a symlinked profile keeps the Chrome variant
-// directory, its mode and mtime, and the chrome_profile.
+// excluded_entry record of a symlinked profile keeps the account as its
+// username, the Chrome variant directory, its mode and mtime, and the
+// chrome_profile.
 func TestChromeNotificationsSymlinkedProfileKeepsVariantValues(t *testing.T) {
 	home := t.TempDir()
 	target := writeChromeProfile(t, home, "Default", map[string]any{})
@@ -249,6 +250,9 @@ func TestChromeNotificationsSymlinkedProfileKeepsVariantValues(t *testing.T) {
 		}
 		if cp, _ := rec.Data["chrome_profile"].(map[string]any); cp["directory"] != "Profile 1" || cp["browser"] != "Chrome" {
 			t.Errorf("chrome_profile = %v", rec.Data["chrome_profile"])
+		}
+		if want := filepath.Base(home); rec.Username != want {
+			t.Errorf("Username = %q, want the account %q", rec.Username, want)
 		}
 	}
 	if !found {
