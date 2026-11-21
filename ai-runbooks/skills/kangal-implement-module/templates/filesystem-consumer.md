@@ -38,7 +38,10 @@ func (m exampleModule) Stream(
 			}
 			// Open, read and parse the candidate here (ACQ-2), adding its
 			// fields to data; record a failure inline, as <stage>_error with
-			// evidence_partial, and count it with st.Add (OUT-7).
+			// evidence_partial, and count it with st.Add and st.Issue (OUT-7).
+			// A decode failure with the raw bytes kept in full has no
+			// evidence_partial and counts in unparsed_count. A candidate out
+			// of scope by design goes through st.Excluded.
 			// username stays "" unless the specification names its source;
 			// consumer roots come from the provider, not ACQ-6.
 			username := ""

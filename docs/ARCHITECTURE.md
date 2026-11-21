@@ -352,7 +352,9 @@ Directory-service and current-user homes outside these paths pass through withou
 this check. Connected Devices applies a separate local-path allowlist.
 
 A `dscl` command or decode failure and a `/Users` listing failure are whole-source
-errors. Collection continues with the available homes. An empty decoded `dscl`
+errors. For each one, the module writes a `collection_error` record and a
+`source_errors` entry in its status record ([status record](status-record.md)).
+Collection continues with the available homes. An empty decoded `dscl`
 result is not a source failure.
 
 The modules with discovery status use these common issue kinds:

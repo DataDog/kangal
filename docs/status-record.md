@@ -23,8 +23,10 @@ record when it completes, when it fails, and when the run stops.
     module found no evidence.
 
 The status record has the same envelope as the other records of the module.
-`event_time` and `collected` are both the collection time of the module.
-`event_time_desc` is always `collection_time (status record)`.
+`event_time` and `collected` are both the time that the module started its
+run. `event_time_desc` is always `collection_time (status record)`. The
+`collection_error` and `excluded_entry` records of the module have the same
+time.
 
 ## Standard fields
 
@@ -51,6 +53,8 @@ one or more of these conditions is true:
 - `termination` is not `completed`.
 - `source_errors` has an entry.
 - A counter that ends in `_errors` or `_skipped` is more than 0.
+- A record of the module has `evidence_partial: true`
+  (`evidence_partial_emitted` is more than 0).
 - `source_issues` has an issue whose kind loses evidence. The kinds
   `symlink_not_followed`, `shared_home`, `home_without_account`, `stderr`
   and `reported_count_unparsed` keep the evidence, so they do not set
@@ -66,7 +70,16 @@ scope.
 ### `data.records_emitted`
 
 The number of records that the module wrote before the status record.
-`evidence_chunk` records are included.
+`evidence_chunk`, `collection_error` and `excluded_entry` records are
+included.
+
+### `data.evidence_partial_emitted`
+
+The number of records that the module wrote with `evidence_partial: true`.
+Kangal counts these records itself, so the value is always correct. The
+field is on every status record, and it is `0` when no record has
+incomplete evidence. A value above 0 sets `partial`. See
+[Records with incomplete evidence](#records-with-incomplete-evidence).
 
 ### Counters
 
@@ -81,6 +94,13 @@ suffixes. The suffix tells you if the counter can set `partial`.
 | `_excluded` | The number of items that are absent or out of scope by design, for example an artifact that is not on the host. No evidence is missing. | No |
 | `_count` | A neutral count. It does not show missing evidence. | No |
 
+An item that Kangal could not decode, but whose raw bytes are in a record,
+is not missing evidence. A module counts it in a neutral counter, for
+example `unparsed_count`, or in `malformed_emitted` when it writes a record
+for a malformed item. When Kangal cut the raw bytes or did not keep them,
+the module counts the item in an `_errors` or `_skipped` counter, which sets
+`partial`.
+
 A measurement ends in its unit instead, for example `_ms` or `_bytes`. The
 [shared key sets](#shared-key-sets) are the only integer fields without one
 of these suffixes.
@@ -90,13 +110,25 @@ of these suffixes.
 A map from the name of a failed source to its error text. A source is an
 input that the module reads items from, for example a directory, a
 database, a command or a shared provider. When one source fails more than
-one time, Kangal joins the texts with `; `.
+one time, Kangal joins the texts with `; `. The map has an entry for each
+failed source. Kangal does not limit the number of entries.
+
+The key tells you which source failed:
+
+| Source | Key | Example |
+|---|---|---|
+| A file or a directory | Its path | `"/Library/LaunchDaemons"` |
+| A command | The tool name | `"dscl"`, `"profiles"`, `"lsof"`, `"kmutil"` |
+| A shared provider | The provider name | `"filesystem"`, `"unified_log"` |
+| Home discovery as one step | `home_discovery` | `"home_discovery"` |
+
+The text starts with the stage that failed, for example
+`"open: …"`, `"run: …"` or, for a shared provider, `"walk: …"` or
+`"read: …"`.
 
 When the module fails (`termination: failed`), the map also holds the error
-text. The key is the stage that failed, or the module name when no stage is
-known. For a shared provider, the key is the provider name and the text
-starts with the phase, for example `"filesystem": "walk: …"` or
-`"unified_log": "read: …"`.
+text of the module. The key is the last source that failed, or the module
+name when no source failed.
 
 The field is present only when a source failed.
 
@@ -184,21 +216,64 @@ When `log` reports a count that is not an integer, Kangal adds an issue of
 kind `reported_count_unparsed`. A failed phase is in
 `source_errors["unified_log"]`, for example `"read: …"`.
 
+## Records with incomplete evidence
+
+A data record for one item can have `evidence_partial: true`. Then the
+record does not hold the complete evidence of that item, for example
+because Kangal could not read the file or cut a value. The record also has
+an error field that names the stage, for example `read_error`, and the
+module counts the item in an `_errors` or `_skipped` counter and in
+`source_issues`. `evidence_partial` is present only when it is `true`.
+
+Kangal counts these records in `evidence_partial_emitted`, which sets
+`partial`. A record whose raw bytes are complete does not have
+`evidence_partial`, also when Kangal could not decode the bytes.
+
 ## `collection_error` records
 
-A module writes one `collection_error` record for each failed source, before
-its status record. The record has these fields:
+A module writes one `collection_error` record for each source that failed
+as a whole, before its status record. Examples of a whole source are a
+directory that Kangal cannot list, a command that gave no usable output,
+and a file that is the only source of the module. All modules write the
+same fields:
 
 | Field | Meaning |
 |---|---|
 | `data.record_kind` | Always `collection_error`. |
-| `data.source` | The name of the failed source. |
-| `data.error` | The error text. |
+| `data.source` | The name of the failed source. It is the same key as in `source_errors`. |
+| `data.error` | The stage and the error text, as `<stage>: <error>`, for example `"open: permission denied"`. |
 | `data.path` | The path of the source, when there is one. |
 
-The status record also gives the same source in `source_errors`. A failed
-shared provider is the exception: the module records it only in its status
-record.
+`event_time` and `collected` are the time that the module started its run.
+`event_time_desc` is always `collection_time (source error)`.
+
+The status record gives the same text in `source_errors` under the same
+key. These failures do not get a `collection_error` record:
+
+- A single item that fails, for example one file of many. The item keeps its
+  own record with an error field and `evidence_partial: true`.
+- A command that failed but gave usable output. Kangal reads the output,
+  and the failure is only in `source_errors`.
+- A failed shared provider. The module records it only in its status
+  record.
+
+## `excluded_entry` records
+
+A module writes one `excluded_entry` record for each path that it found but
+does not collect by design. For example, a path is out of the scope of the
+module. No evidence is missing, so these records do not set `partial`. All
+modules write the same fields:
+
+| Field | Meaning |
+|---|---|
+| `data.record_kind` | Always `excluded_entry`. |
+| `data.path` | The path that the module did not collect. |
+| `data.reason` | Why the module did not collect the path. |
+
+The module also counts each of these records in a counter that ends in
+`_excluded`. `event_time` and `collected` are the time that the module
+started its run. `event_time_desc` is always
+`collection_time (excluded entry)`.
 
 ## Find partial modules
 
@@ -209,7 +284,16 @@ errors and its issue count:
 gzip -dc records.json.gz | jq -c '
   select(.data.record_kind == "collection_status" and .data.partial)
   | {module, termination: .data.termination,
-     errors: .data.source_errors, issues: .data.source_issue_count}'
+     errors: .data.source_errors, issues: .data.source_issue_count,
+     incomplete_records: .data.evidence_partial_emitted}'
+```
+
+This example lists each failed source:
+
+```bash
+gzip -dc records.json.gz | jq -c '
+  select(.data.record_kind == "collection_error")
+  | {module, source: .data.source, path: .data.path, error: .data.error}'
 ```
 
 ## Partial reasons in the progress display
@@ -217,14 +301,14 @@ gzip -dc records.json.gz | jq -c '
 `collect --progress` marks a module with `!` when its status record has
 `partial: true`. The display finds the reasons only from the standard
 fields: `termination`, `source_errors`, the issues that lose evidence, the
-issues not in the list, the `_errors` and `_skipped` counters above 0, and
-`stderr_truncated`.
+issues not in the list, the `_errors` and `_skipped` counters above 0,
+`evidence_partial_emitted` above 0, and `stderr_truncated`.
 
 The display puts each reason into one of three causes:
 
 | Cause | How Kangal finds it | Fix |
 |---|---|---|
-| Privacy | The error text has `operation not permitted`. The macOS privacy controls stopped the read. | Give Full Disk Access to the terminal or to Kangal. |
+| Privacy | The error text has `operation not permitted`. The macOS privacy controls stopped the read. | Give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent). |
 | Root | The error text has `permission denied`. The file permissions stopped the read. | Run Kangal as root. |
 | Other | All other reasons. | Read the status record. |
 

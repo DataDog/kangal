@@ -58,10 +58,11 @@ Test entry, trailer, malformed, oversized-line, source-phase failure, callback
 and cancellation behaviour through this handle. For a `sudo_commands` consumer,
 also test a gap control on a broad query (the last test below). Make sure that
 it emits no record and counts the gap in `gaps_skipped`, which sets `partial`.
-Also test that a malformed line counts in `parse_errors`, which sets `partial`. Assert source-global and routed counters separately.
+Also test that a malformed line counts in `malformed_emitted`, which does not set `partial`. Assert source-global and routed counters separately.
 
-A malformed item is still emitted with `parse_error`, `evidence_partial` and the
-`raw_line*` keys of `addExampleRawLine` ([OUT-6](../../../references/kangal-module-conventions.md#out-6-raw-evidence),
+A malformed item is still emitted with `parse_error` and the
+`raw_line*` keys of `addExampleRawLine`. It has no `evidence_partial`, because
+the record keeps the complete line ([OUT-6](../../../references/kangal-module-conventions.md#out-6-raw-evidence),
 [OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). An oversized line is chunked (pitfall A9),
 and a well-formed one also marks its dropped `entry` with `entry_truncated` and
 `entry_encoded_length` ([BOUNDS](../../../references/kangal-module-conventions.md#bounds-limits)).
@@ -92,7 +93,6 @@ func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
 	exampleVerifyRecord(t, line, recs[0], "", "collection_time (malformed log line)")
 	for key, want := range map[string]any{
 		"parse_error":              "unexpected end of JSON input",
-		"evidence_partial":         true, // required with a <stage>_error (OUT-7)
 		"raw_line_base64":          "eyJldmVudE1lc3NhZ2UiOg==",
 		"raw_line_sha1":            "61b7a54e9c472d579a01877263e9f6605be8fad0",
 		"raw_line_original_length": 16,
@@ -102,11 +102,15 @@ func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
 			t.Errorf("Stream(malformed %q) %s = %v, want %v", line, key, got, want)
 		}
 	}
-	if got := recs[1].Data["parse_errors"]; got != 1 {
-		t.Errorf("Stream(malformed %q) status parse_errors = %v, want 1", line, got)
+	for key, want := range map[string]any{"malformed_emitted": 1, "evidence_partial_emitted": 0, "partial": false} {
+		if got := recs[1].Data[key]; got != want {
+			t.Errorf("Stream(malformed %q) status %s = %v, want %v", line, key, got, want)
+		}
 	}
-	if _, truncated := recs[0].Data["raw_line_truncated"]; truncated {
-		t.Errorf("Stream(malformed %q) raw_line_truncated present, want absent", line)
+	for _, key := range []string{"raw_line_truncated", "evidence_partial"} { // OUT-7: the complete line is kept
+		if _, ok := recs[0].Data[key]; ok {
+			t.Errorf("Stream(malformed %q) %s present, want absent", line, key)
+		}
 	}
 }
 
@@ -123,7 +127,7 @@ func TestExampleStreamChunksOversizedUnifiedLogLine(t *testing.T) {
 		want   map[string]any // parent keys beyond the chunking ones
 	}{
 		{"malformed", collection.UnifiedLogItemMalformed, nil, malformed, "unexpected end of JSON input",
-			map[string]any{"parse_error": "unexpected end of JSON input", "evidence_partial": true}}, // OUT-7
+			map[string]any{"parse_error": "unexpected end of JSON input"}}, // OUT-7: the chunks keep the complete line
 		{"well-formed", collection.UnifiedLogItemEntry, map[string]any{"eventMessage": long}, wellFormed, "",
 			// BOUNDS: the JSON encoding of fields is the same bytes as the line.
 			map[string]any{"entry_truncated": true, "entry_encoded_length": len(wellFormed)}},
@@ -162,11 +166,11 @@ func TestExampleStreamChunksOversizedUnifiedLogLine(t *testing.T) {
 					t.Errorf("Stream(%d-byte line) parent %s = %v, want %v", len(raw), key, got, want)
 				}
 			}
-			absent := []string{"entry", "raw_line", "raw_line_base64"} // OUT-6: chunked, no printable twin
+			// OUT-6: chunked, no printable twin. The chunks keep the complete
+			// line, so no evidence_partial (OUT-4, OUT-7).
+			absent := []string{"entry", "raw_line", "raw_line_base64", "evidence_partial"}
 			if tt.pe != "" {
 				absent = append(absent, "entry_truncated")
-			} else {
-				absent = append(absent, "evidence_partial") // the chunks keep the complete line (OUT-4)
 			}
 			for _, key := range absent {
 				if _, ok := parent[key]; ok {

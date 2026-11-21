@@ -197,18 +197,20 @@ makes one `st` with `newExampleStatus`, sends every record through
 `fn` or builds the status record.
 
 ```go
-// newExampleStatus makes the one status of a run (OUT-4). It adds every
+// newExampleStatus makes the one status of a run (OUT-4). CollectedAt
+// stays zero, so the status time is the time Stream starts. It adds every
 // counter of the module at 0, so a clean run shows its zeros.
 func newExampleStatus(envelope exampleEnvelope, fn func(types.Record) error) *collection.Status {
 	st := collection.NewStatus(collection.StatusEnvelope{
-		Module:      exampleName,
-		Category:    exampleCategory,
-		Hostname:    envelope.hostname,
-		CollectedAt: envelope.collectedAt,
+		Module:   exampleName,
+		Category: exampleCategory,
+		Hostname: envelope.hostname,
 	}, fn)
 	for _, counter := range []string{
 		"artifacts_excluded", // absent artifacts; not partial
-		"parse_errors",       // items emitted with a parse_error; partial
+		"unparsed_count",     // items not decoded, raw bytes kept in full; not partial
+		"parse_errors",       // items not decoded, raw bytes cut or not kept; partial
+		"read_errors",        // items emitted with a read_error; partial
 		"chunks_emitted",     // OUT-6 evidence_chunk records, also in records_emitted (pitfall A9)
 	} {
 		st.Add(counter, 0)
@@ -218,18 +220,28 @@ func newExampleStatus(envelope exampleEnvelope, fn func(types.Record) error) *co
 ```
 
 The helper writes `record_kind`, `termination`, `partial`,
-`records_emitted`, `source_errors`, `source_issues`, `source_issue_count`
-and `source_issues_truncated`. `partial` is derived only: never set it.
-Record each outcome with the call that matches it:
+`records_emitted`, `evidence_partial_emitted`, `source_errors`,
+`source_issues`, `source_issue_count` and `source_issues_truncated`.
+`partial` is derived only: never set it. `st.Emit` counts every record with
+`evidence_partial: true` in `evidence_partial_emitted`; never add that
+counter. Record each outcome with the call that matches it:
 
 | Outcome | Call |
 |---|---|
-| A record (data, `collection_error`, `evidence_chunk`) | `if err := st.Emit(rec); err != nil { return err }` |
-| A counter (FIELD suffix) | `st.Add("parse_errors", 1)` |
-| A failed source (OUT-7) | Emit its `collection_error` record, then `st.SourceError(source, err.Error())` |
+| A record (data, `evidence_chunk`) | `if err := st.Emit(rec); err != nil { return err }` |
+| A counter (FIELD suffix) | `st.Add("read_errors", 1)` |
+| A whole source that fails (OUT-7) | `if err := st.SourceFailure(source, path, "open", err); err != nil { return err }` |
+| A command that fails but gave usable output | `st.SourceError("<tool>", "run: "+err.Error())`, then parse the output |
+| One item that fails | Its record with `<stage>_error` and `evidence_partial: true`, `st.Add("<stage>_errors", 1)` and `st.Issue(…)` |
+| An item not decoded, raw bytes kept in full | Its record with `parse_error` and the raw bytes, no `evidence_partial`; `st.Add("unparsed_count", 1)` |
+| A path excluded by design | `if err := st.Excluded("<x>_excluded", path, reason); err != nil { return err }` |
 | An issue about one item | `st.Issue(collection.Issue{Kind: kind, Path: path, Error: text})` |
 | A note to the analyst | `st.Set("note", "<a full sentence>")` |
 | A shared provider summary | `st.AddFilesystemSummary(summary)` or `st.AddUnifiedLogSummary(query, summary)` |
+
+`source` is the path for a file or a directory, and the tool name for a
+command (OUT-4). Never build a `collection_error` or `excluded_entry`
+record yourself (CHK-8).
 
 Errors a helper or `Consume` returns to `Stream` are wrapped with `%w` and
 context (`fmt.Errorf("read %s: %w", path, err)`). Two are returned as they
@@ -394,8 +406,9 @@ Tests reach fixture roots and a fake `dscl` runner through an
 
 Record each ACQ-6 outcome in the step 3 status:
 `st.Add("accounts_excluded", n)` and `st.Add("homes_excluded", n)`, a `dscl`
-or `/Users` failure as a failed source (OUT-7: its `collection_error`
-through `st.Emit`, then `st.SourceError("dscl", text)`), and every other
+or `/Users` failure as a failed source (OUT-7:
+`st.SourceFailure("dscl", "", "run", err)` or
+`st.SourceFailure("/Users", "/Users", "list", err)`), and every other
 discovery issue through `st.Issue` with its `Account`. A `shared_home` or
 `home_without_account` issue keeps the evidence, so it does not set
 `partial`. A module in the `system` package calls `addHomeDiscovery(st,
@@ -418,11 +431,12 @@ _ "github.com/DataDog/kangal/internal/modules/<category>/<package>"
 ### 9. Data Source-Specific Patterns
 
 Each decoder below returns an error to its caller, which emits the item with
-`parse_error`, `evidence_partial: true`
-([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
-and the raw bytes kept per
+`parse_error` and the raw bytes kept per
 [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)
-and OUT-6. On success the record keeps the decoded value under one
+and OUT-6. With the raw bytes kept in full, the record has no
+`evidence_partial` and counts in `unparsed_count`; with the bytes cut, it
+has `evidence_partial: true` and counts in `parse_errors`
+([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). On success the record keeps the decoded value under one
 Kangal-named key plus the BOUNDS file keys (`<field>_sha1`,
 `<field>_original_length`) for a plist or JSON file, or the ACQ-3 keys for each
 staged SQLite file, and the A9 size check from step 4 applies. Each source

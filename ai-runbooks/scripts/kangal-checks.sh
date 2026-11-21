@@ -110,6 +110,7 @@ kangal_fix_checks() (
   check CHK-5-new-limit   '^\S+: \s*(?:const\s+|var\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_][\w.]*)?\s*=\s*[0-9][0-9_]*(?:\s*(?:<<|\*)\s*[0-9][0-9_]*)*(?:\s*\*\s*time\.[A-Z]\w*)?\s*(?://.*)?$' || exit 2
   check CHK-6-kind-key    '"(record_type|evidence_kind|entry_type)"\s*(:|\]\s*=)' || exit 2
   check CHK-7-status-record '"collection_status"|"record_kind"\s*(?::|\]\s*=)\s*"status"' || exit 2
+  check CHK-8-helper-record '"(collection_error|excluded_entry|evidence_partial_emitted)"|\bcollection\.(ErrorRecordKind|ExcludedRecordKind|EvidencePartialCounter)\b' || exit 2
 )
 
 kangal_review_targets() (

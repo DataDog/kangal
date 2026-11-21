@@ -57,8 +57,9 @@ Confirm the new module appears with correct name, category, and description.
 
 ### Single Module Collection
 
-Kangal runs as root with Full Disk Access. The validation run is root from a
-terminal that has Full Disk Access (`sudo` alone does not bypass TCC).
+Kangal runs as root, and the app that starts Kangal (the terminal app, or
+the EDR agent) has Full Disk Access. The validation run is root from a
+terminal app that has Full Disk Access (`sudo` alone does not bypass TCC).
 
 Every privileged run and every output path follows
 [Live Evidence and Privileged Runs](../kangal-build-module/SKILL.md#live-evidence-and-privileged-runs):
@@ -156,9 +157,12 @@ Verify from the output records, not from logs (logs are optional diagnostics,
 - [ ] The count of records other than `collection_status` matches the status `records_emitted` counter (which includes `evidence_chunk` records; `chunks_emitted` is a subset)
 - [ ] No permission-denied errors in the root + Full Disk Access run
 - [ ] Each module has exactly one `collection_status` record, and it is the module's last record
-- [ ] The status has the standard keys ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)): `termination`, `partial`, `records_emitted` and `source_issue_count` always; `source_errors`, `source_issues` and `source_issues_truncated` only when set; no banned key such as `status`, `warning` or `evidence_partial`
+- [ ] The status has the standard keys ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)): `termination`, `partial`, `records_emitted`, `evidence_partial_emitted` and `source_issue_count` always; `source_errors`, `source_issues` and `source_issues_truncated` only when set; no banned key such as `status`, `warning` or `evidence_partial`
 - [ ] Every other integer key of the status ends in `_emitted`, `_errors`, `_skipped`, `_excluded` or `_count` (or a unit such as `_ms`), except the OUT-4 shared key sets
-- [ ] When `partial` is `true`, a standard field gives the reason: a `termination` other than `completed`, a `source_errors` entry, an issue, or an `_errors` or `_skipped` counter above 0
+- [ ] When `partial` is `true`, a standard field gives the reason: a `termination` other than `completed`, a `source_errors` entry, an issue, an `_errors` or `_skipped` counter above 0, or `evidence_partial_emitted` above 0
+- [ ] `evidence_partial_emitted` equals the number of the module's records with `evidence_partial: true`
+- [ ] Each `collection_error` record has only `record_kind`, `source`, `error` (`<stage>: <error>`) and an optional `path`, its `event_time_desc` is `collection_time (source error)`, and its `source` is a key of the status `source_errors`
+- [ ] Each `excluded_entry` record has only `record_kind`, `path` and `reason`, and an `_excluded` counter counts it
 
 Run these `jq` checks on the output (`/usr/bin/jq` ships with macOS 15 and
 later):
@@ -188,6 +192,21 @@ later):
   | select(IN("status", "record_type", "source_type", "warning", "error", "errors",
               "evidence_partial", "canceled", "cancelled", "context_error"))
   | "\($m): banned key \(.)"'
+
+# The shape of collection_error and excluded_entry records: prints nothing when correct.
+/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -r '
+  select(.data.record_kind == "collection_error" or .data.record_kind == "excluded_entry")
+  | .module as $m | .data.record_kind as $k | .data | keys[]
+  | select(if $k == "collection_error" then (IN("record_kind", "source", "error", "path") | not)
+           else (IN("record_kind", "path", "reason") | not) end)
+  | "\($m): \($k) has key \(.)"'
+
+# evidence_partial_emitted matches the records: prints nothing when correct.
+/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -s -r '
+  map(select(.module != "kangal_debug")) | group_by(.module)[]
+  | ([.[] | select(.data.evidence_partial == true)] | length) as $n
+  | (.[] | select(.data.record_kind == "collection_status") | .data.evidence_partial_emitted) as $c
+  | select($c != $n) | "\(.[0].module): evidence_partial_emitted \($c), records \($n)"'
 ```
 
 The `Validate` check in `internal/collection/statustest` has the full list of
@@ -195,7 +214,7 @@ banned keys.
 
 Record the record count per `record_kind` in "Data records observed". Record
 the `collection_status` `termination`, `partial`, and counters, and each
-`collection_error`, partial, or `evidence_chunk` record kind, in
+`collection_error`, `excluded_entry`, partial, or `evidence_chunk` record kind, in
 "Status/error records observed". The Step 3d script prints these summaries.
 
 ### 3b. Validate JSON Structure

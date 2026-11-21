@@ -299,7 +299,8 @@ colour and the logo.
   command error prints below the summary.
 - For each partial module, the summary lists the causes, with up to 3 paths
   for each cause and a fix hint. For example, the hint tells you to give
-  Full Disk Access or to run as root. See
+  Full Disk Access to the app that starts Kangal (the terminal app, or the
+  EDR agent), or to run as root. See
   [Partial reasons in the progress display](status-record.md#partial-reasons-in-the-progress-display).
 
 ### Debug log
@@ -342,7 +343,11 @@ See [large output records](ARCHITECTURE.md#large-output-records) for chunk field
 
 ## Permissions
 
-Some modules (e.g., Safari databases, TCC‑protected locations) may require Full Disk Access. 
+Some modules (for example Safari databases and TCC-protected locations)
+need Full Disk Access. Give Full Disk Access to the app that starts Kangal
+(the terminal app, or the EDR agent). `sudo` alone does not give Full Disk
+Access. When macOS stops a read, the module writes the failure to its
+`collection_status` record. See [Status record](status-record.md).
 
 ## Learn more
 

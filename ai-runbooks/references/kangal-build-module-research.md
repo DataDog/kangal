@@ -275,13 +275,16 @@ FIELD vocabulary in `kangal-module-conventions.md`.
 |-------------------------|----------------|------------|-----------------|--------|
 
 - Record kinds (OUT-3): <every `record_kind`, including `collection_status`,
-  `collection_error` (OUT-7) and `evidence_chunk` (OUT-6) when used>
+  `collection_error` (OUT-7, with each source and its `source_errors` key),
+  `excluded_entry` (OUT-4, with each reason) and `evidence_chunk` (OUT-6)
+  when used>
 - Status-record fields and counters (OUT-4): <the standard fields that
   `collection.Status` writes (`termination`, `partial`, `records_emitted`,
-  `source_issue_count` always; `source_errors` (OUT-7), `source_issues` and
-  `source_issues_truncated` when the module can emit them); the
-  `kangal-implement-module` template's counters (`artifacts_excluded`,
-  `parse_errors`, `chunks_emitted`) unless the module removes them; for a
+  `evidence_partial_emitted`, `source_issue_count` always; `source_errors`
+  (OUT-7), `source_issues` and `source_issues_truncated` when the module can
+  emit them); the `kangal-implement-module` template's counters
+  (`artifacts_excluded`, `unparsed_count`, `parse_errors`, `read_errors`,
+  `chunks_emitted`) unless the module removes them; for a
   per-user module the ACQ-6 counters (`accounts_excluded`,
   `homes_excluded`); for a shared-source consumer, OUT-4's walker or Unified
   Log key set; plus its own, each with a FIELD counter suffix>

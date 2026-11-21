@@ -87,13 +87,13 @@ vocabulary so the same meaning always has the same name:
 | `_encoded_length` | Length in bytes of the JSON encoding of a decoded structure omitted for size (BOUNDS) | `entry_encoded_length` |
 | `_truncated` | `true` when the value was cut; present only when it was | `content_truncated` |
 | `_error` | A failure while acquiring or decoding this item, as text (OUT-2's out-of-range `<name>_error` is a value error, not a `<stage>_error`) | `read_error`, `parse_error` |
-| `_count` | A neutral number of items: it never shows missing evidence | `grant_count` |
+| `_count` | A neutral number of items: it never shows missing evidence, for example items not decoded whose raw bytes a record keeps in full (`<x>_unparsed_count`, OUT-7) | `grant_count`, `unparsed_count` |
 | `_emitted` / `_errors` / `_skipped` / `_excluded` | Status counters: records written; things that failed; evidence left out by a limit or a condition; items absent or out of scope by design (OUT-4) | `records_emitted` |
 | `source_errors` | The one non-counter `_errors` key: a map from source name to error text, in the status record | `source_errors` |
 | `_label` | A human-readable decoding of the raw code kept in `<name>` | `auth_value_label` |
 | `_chunk_index` / `_chunk_count` | Position and total of an OUT-6 chunk | `content_chunk_index` |
 | `_values` | Per-leaf details for stand-in values inside a source container, keyed by JSON Pointer (see below) | `manifest_values` |
-| `evidence_partial` | `true` when this record's evidence is incomplete, and required on every record that carries a `<stage>_error` (OUT-7); present only when it is `true` (the status record uses `partial`). With OUT-6's `evidence_chunked` and `evidence_id`, the only `evidence_` keys | `evidence_partial` |
+| `evidence_partial` | `true` when this record's evidence is incomplete: a `<stage>_error` that loses evidence, or a value cut by a limit (OUT-5, OUT-7). A record whose raw bytes are kept in full does not set it, also with a `parse_error`. Present only when it is `true`. `st.Emit` counts these records in the status `evidence_partial_emitted`, which sets `partial`; a module never counts them. With OUT-6's `evidence_chunked` and `evidence_id`, the only `evidence_` keys on a data record | `evidence_partial` |
 
 Rules:
 
@@ -138,6 +138,8 @@ Rules:
   `Collected`, `EventTime`, `EventTimeDesc`, `SourcePath`, `Tool: "kangal"`,
   `ToolVersion` and `Data`.
 - `Collected` is one run-level `collectedAt`, not `time.Now()` per record.
+  The status, `collection_error` and `excluded_entry` records take the
+  status time instead (OUT-4); the helper sets it.
 - `Hostname` comes from `run.Snapshot().Hostname()`.
 - Leave `CollectionID` to the writer; it overwrites the field.
 
@@ -150,8 +152,11 @@ Rules:
 - Without one, set `EventTime` to `collectedAt` and start `EventTimeDesc` with
   the token `collection_time`, followed by the reason in parentheses:
   `collection_time (file modification time unavailable)`. Status records use
-  `collection_time (status record)` (`collection.StatusEventTimeDesc`), and
-  their `EventTime` equals `Collected`. The OUT-4 helper sets both.
+  `collection_time (status record)` (`collection.StatusEventTimeDesc`),
+  `collection_error` records `collection_time (source error)`
+  (`collection.ErrorEventTimeDesc`) and `excluded_entry` records
+  `collection_time (excluded entry)` (`collection.ExcludedEventTimeDesc`).
+  Their `EventTime` equals `Collected`. The OUT-4 helper sets both.
 - A source timestamp counts only when it converts to a year within 0–9999,
   which is the range `encoding/json` can encode (pitfall A9). Otherwise treat
   it as unavailable: keep `<name>_raw`, omit `<name>_time`, and set
@@ -171,7 +176,12 @@ Rules:
   it (OUT-4). Never build a status record by hand, and never use
   `record_kind: "status"` (CHK-7).
 - Source-level failures use `record_kind: "collection_error"`
-  (`collection.ErrorRecordKind`, OUT-7).
+  (`collection.ErrorRecordKind`). Only `st.SourceFailure` writes it (OUT-7).
+- A path the module does not collect by design uses
+  `record_kind: "excluded_entry"` (`collection.ExcludedRecordKind`). Only
+  `st.Excluded` writes it (OUT-4).
+- Never build a `collection_error` or an `excluded_entry` record by hand
+  (CHK-8).
 - `source_type` may add a second axis on a data record, never on a status
   record. `kind` is reserved for issue kinds.
 - Do not use `record_type`, `evidence_kind`, `entry_type` or `type` as the
@@ -186,8 +196,13 @@ section is the author rule for the same schema.
 - Every module builds its status with `collection.NewStatus`
   (`internal/collection/status.go`). Do not write a stats type, an emit
   helper or a finalize helper of your own.
-- Every record of the run goes through `st.Emit`, `evidence_chunk` and
-  `collection_error` records included. No code calls `fn` directly.
+- Every record of the run goes through `st.Emit`, `evidence_chunk`,
+  `collection_error` and `excluded_entry` records included. No code calls
+  `fn` directly.
+- A whole source that fails goes through
+  `st.SourceFailure(source, path, stage, err)` (OUT-7). A path excluded by
+  design goes through `st.Excluded(counter, path, reason)`. These are the
+  only ways to write those two record kinds.
 - Every exit path ends in `return st.Finish(ctx, err)`. Only `Finish`
   writes the status record (OUT-3, CHK-7).
 - `Status` is safe for concurrent use. Goroutines share the one `st`.
@@ -204,6 +219,12 @@ section is the author rule for the same schema.
 - On CLI interrupt the status may not reach output; a provider may skip its
   summary on cancellation, but the module still attempts its own.
 
+**Status time.** Leave `StatusEnvelope.CollectedAt` zero: `NewStatus` then
+uses the time `Stream` starts. The status, `collection_error` and
+`excluded_entry` records all use that time. Set `CollectedAt` only when the
+module's data records share that exact time, for example the snapshot start
+of a module whose data records all use it.
+
 **Fields the helper writes.**
 - `record_kind: "collection_status"`.
 - `termination`: `"completed"`, `"cancelled"` or `"failed"`. `failed` means
@@ -214,14 +235,28 @@ section is the author rule for the same schema.
 - `partial`: derived only; a module never sets it. It is `true` when
   `termination` is not `completed`, when `source_errors` has an entry, when an
   issue loses evidence, when a `*_errors` or `*_skipped` counter is above 0,
-  when the walker reports more issues than `symlinks_not_followed`, or when
-  `stderr_truncated` is set. `partial` always means "some evidence is
-  missing".
+  when `evidence_partial_emitted` is above 0, when the walker reports more
+  issues than `symlinks_not_followed`, or when `stderr_truncated` is set.
+  `partial` always means "some evidence is missing".
 - `records_emitted`: every record emitted before the status record,
-  `evidence_chunk` records included.
+  `evidence_chunk`, `collection_error` and `excluded_entry` records included.
+- `evidence_partial_emitted`: on every status record, `0` when there is
+  none. `st.Emit` counts each record whose `evidence_partial` is `true`.
+  `st.Add` panics on this name: a module never counts it.
 - `source_errors`: a map from source name to error text, present only when a
-  source failed. `st.SourceError(source, text)` adds an entry; a second text
-  for the same source is joined with `"; "`.
+  source failed. `st.SourceFailure` and `st.SourceError(source, text)` add an
+  entry; a second text for the same source is joined with `"; "`. The map
+  has no cap. The key is:
+
+  | Source | Key |
+  |---|---|
+  | A file or a directory | Its path |
+  | A command | The tool name: `lsof`, `ps`, `dscl`, `profiles`, `atq`, `kmutil`, `xcode-select` |
+  | A shared provider | `filesystem` or `unified_log` |
+  | Home discovery done as one step | `home_discovery` |
+
+  The text is `<stage>: <error>`, where `<stage>` names the step that
+  failed (`open`, `read`, `run`, `prepare`, `walk`).
 - `source_issues`: a list of `{kind, path, error}`, plus `account` for an
   ACQ-6 issue, through `st.Issue`. The list keeps the first
   `collection.MaxStatusIssues` (256) entries.
@@ -247,9 +282,19 @@ section is the author rule for the same schema.
   | `_count` | A neutral count | No |
 
 - Use these names for the common counts: `artifacts_excluded` (an absent
-  artifact), `accounts_excluded` and `homes_excluded` (ACQ-6), `parse_errors`,
-  `chunks_emitted`. A routed item that the specification excludes from the
-  module's scope goes in an `_excluded` counter.
+  artifact), `accounts_excluded` and `homes_excluded` (ACQ-6),
+  `unparsed_count` (an item not decoded whose raw bytes a record keeps in
+  full; not partial), `parse_errors` (an item not decoded whose raw bytes are
+  cut or not kept; partial), `read_errors`, `chunks_emitted`. A routed item
+  that the specification excludes from the module's scope goes in an
+  `_excluded` counter.
+- An absent artifact is a counter only: `st.Add("artifacts_excluded", 1)`.
+- A path that exists but that the module does not collect by design (out of
+  scope, or a kind the specification leaves out) goes through
+  `st.Excluded("<x>_excluded", path, reason)`. It emits one
+  `excluded_entry` record `{record_kind, path, reason}` and adds 1 to the
+  counter. `reason` is a short sentence. An excluded path does not set
+  `partial`. Never use `collection_error` or `st.SourceError` for it.
 - `st.Set(key, v)` writes a descriptive key. It panics on a helper key
   (`record_kind`, `termination`, `partial`, `records_emitted` and every
   `source_` key) and on an integer value.
@@ -261,6 +306,10 @@ section is the author rule for the same schema.
 the complete evidence and do not set `partial`:
 - an out-of-range or NaN/±Inf value whose raw form is kept (OUT-2, and the
   FIELD stand-in rule);
+- an item that Kangal could not decode, whose raw bytes a record keeps in
+  full (an `_unparsed_count` or `malformed_emitted` count, OUT-7);
+- a path excluded by design (an `excluded_entry` record and an `_excluded`
+  count);
 - a decoded structure omitted for size while the file or line bytes are
   chunked (BOUNDS);
 - a full issue list (`source_issues_truncated`): an issue that loses
@@ -302,7 +351,9 @@ suffix. Write them only through the helper:
 - a note to the analyst: `note`, a full sentence (OUT-7);
 - a count mismatch: an issue, which sets `partial`;
 - stderr of a command that succeeded: an issue of kind `stderr`;
-- a failed source or phase: `st.SourceError`.
+- a failed source: `st.SourceFailure` (OUT-7);
+- a command that failed but gave usable output: `st.SourceError` only;
+- a failed provider phase: the summary helper below.
 
 **Tests.** `internal/collection/statustest` checks the record
 ([TEST-3](#test-3-what-tests-must-prove)).
@@ -343,13 +394,34 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   directory listing, a database, a command, a store). A stat, open or read
   failure on one artifact file is an item failure, not a source failure.
 - An item that partly fails is still emitted, with an inline `<stage>_error`
-  field (`read_error`, `parse_error`, `stat_error`) and
-  `evidence_partial: true` (required on every record that carries a
-  `<stage>_error`).
-- A whole source that fails produces a `collection_error` record with
-  `source`, `error`, and `path` when there is one, through `st.Emit`. Also
-  call `st.SourceError(source, err.Error())`. Both are required, also in a
-  module that only logged the failure before.
+  field (`read_error`, `parse_error`, `stat_error`). It also has
+  `evidence_partial: true` when its evidence is incomplete, that is, in
+  every case except a decode failure whose raw bytes the record keeps in
+  full (see "Raw kept is not partial" below).
+- A whole source that fails calls
+  `st.SourceFailure(source, path, stage, err)`. A whole source is a
+  directory, a command with no usable output, a provider the module opens
+  itself, or a file that is the only source of the module. `SourceFailure`
+  writes `source_errors[source] = "<stage>: <err>"` (OUT-4 keys) and emits
+  one `collection_error` record through `st.Emit`:
+  `{record_kind: "collection_error", source, error[, path]}`, where `error`
+  is `"<stage>: <err>"` and `event_time_desc` is
+  `collection_time (source error)`. The record has no `stage` key and no
+  other key. Return its error at once when it is not nil (ACQ-8). This is
+  required, also in a module that only logged the failure before.
+- A single item that fails keeps its item record, with its `<stage>_error`
+  and `evidence_partial: true`, an `_errors` counter (`st.Add`) and an issue
+  (`st.Issue`). It gets no `collection_error` record.
+- A command that fails but printed usable output records
+  `st.SourceError(<tool>, "<stage>: <err>")` only, with no
+  `collection_error` record. The module parses its output.
+- Raw kept is not partial. An item that fails to decode, but whose raw bytes
+  a record keeps in full, sets no `evidence_partial`. Count it in a neutral
+  counter: `<x>_unparsed_count`, or `malformed_emitted` when the module
+  writes a malformed-item record. Only when the raw value is cut or not kept
+  does the record set `evidence_partial: true` and the item count in an
+  `_errors` or `_skipped` counter (for example
+  `malformed_truncated_skipped` when only a prefix of a line is kept).
 - An error list moves to `st.Issue` only when each entry also has an item
   record or a `collection_error` record. Emit that record first, so no raw
   value is lost.
@@ -436,7 +508,9 @@ Rules:
     are kept in full per OUT-6 with the `parse_error`: inline as
     `<field>_base64`, chunked only when the record would exceed the encoded
     record size. The raw diagnostic excerpt applies only to diagnostics such
-    as stderr (OUT-5).
+    as stderr (OUT-5). With the bytes kept in full, the record sets no
+    `evidence_partial`, and the module counts it in an `_unparsed_count`
+    counter (OUT-7).
   - An artifact over the parse limit is not decoded: keep its first
     parse-limit bytes chunked (OUT-6), set `<field>_truncated: true`,
     `<field>_original_length` from `Fstat`, and `<field>_sha1` over the whole
@@ -565,8 +639,11 @@ each issue carries that account's `RecordName` in its `account` field (not
   module implements this itself. In the `system` package,
   `addHomeDiscovery` and `emitHomeDiscoveryFailures`
   (`system/home_discovery_status.go`) write the outcome to the status.
-- A `dscl` failure, timeout or truncated output is a failed source (OUT-7: a
-  `collection_error` record and a `source_errors` entry, `partial: true`).
+- A `dscl` failure, timeout or truncated output is a failed source (OUT-7:
+  `st.SourceFailure("dscl", "", stage, err)`, which writes the
+  `collection_error` record and `source_errors["dscl"]`, `partial: true`). A
+  `/Users` listing failure is a failed source with the key `/Users`. A module
+  whose home discovery is one step uses the key `home_discovery`.
   Its stdout is discovery output, not an artifact: the BOUNDS
   artifact-retention rules do not keep its bytes, and the `collection_error`
   carries the error text. Continue with the `/Users` homes, each with
@@ -722,7 +799,14 @@ This is the single logging policy; `go-logging-reviewer` enforces it.
     `statustest.SinkFailure(t, m, run, 1)` on an empty fixture. The
     registry test runs `statustest.Cancelled` and
     `statustest.RejectAfterCancel` on every module, and requires the
-    `Completed` call;
+    `Completed` call. `statustest.Validate` also checks the shape of each
+    `collection_error` and `excluded_entry` record, that each
+    `collection_error` source is a `source_errors` key, and that
+    `evidence_partial_emitted` equals the number of records with
+    `evidence_partial: true`;
+  - each failed source: its `collection_error` record and its
+    `source_errors` entry; each excluded path: its `excluded_entry` record
+    and its `_excluded` counter;
   - the edges of every limit the module declares;
   - each acquisition rule the module uses, for example ACQ-4 trailing JSON
     data and ACQ-6 merged and account-less homes;
@@ -795,3 +879,4 @@ regex candidates, not an exhaustive check; reviewers still enforce the rule
 | CHK-5 | A new `const`, `var` or `=` line assigning a decimal numeric or duration literal (`<<` and `*` forms included): confirm it is not a limit, or that it is its BOUNDS row's value; a kind with no row, or a value other than its row's, needs a specification exception or a user decision ID. Not detected: `:=`, selector targets, multi-name declarations, hex, float, converted (`int64(8 << 20)`), parenthesised and inline literals, and `time.Second * 5` order | BOUNDS, pitfall B7 |
 | CHK-6 | A non-standard record discriminator key (`record_type`, `evidence_kind`, `entry_type`; `type` is not detected because typed-value maps and source keys use it) | OUT-3 |
 | CHK-7 | A hand-built status record: a `"collection_status"` literal, or `record_kind` set to `"status"`. Use `collection.StatusRecordKind` only to read records; `collection.Status.Finish` writes the record | OUT-3, OUT-4 |
+| CHK-8 | A hand-built helper record or counter: a `"collection_error"`, `"excluded_entry"` or `"evidence_partial_emitted"` literal, or `collection.ErrorRecordKind`, `collection.ExcludedRecordKind` or `collection.EvidencePartialCounter` in module code. `st.SourceFailure`, `st.Excluded` and `st.Emit` write them | OUT-3, OUT-4, OUT-7 |

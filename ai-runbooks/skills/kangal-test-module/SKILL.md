@@ -28,8 +28,9 @@ function names are exempt from its three-word preference). The templates below u
 and the `exampleName`/`exampleCategory` constants from the `kangal-implement-module`
 scaffold; replace them with the module's own. Status expectations match the
 shared `collection.Status` helper and that skill's `newExampleStatus`
-(`termination`, `partial`, `records_emitted` and `source_issue_count` (always
-present), `chunks_emitted`, `artifacts_excluded`, `parse_errors`, the ACQ-6
+(`termination`, `partial`, `records_emitted`, `evidence_partial_emitted` and
+`source_issue_count` (always present), `chunks_emitted`, `artifacts_excluded`,
+`unparsed_count`, `parse_errors`, `read_errors`, the ACQ-6
 `accounts_excluded` and `homes_excluded`, `source_errors`, `source_issues`,
 `source_issues_truncated`), and envelope checks match its record constructor
 built from `newExampleEnvelope(run)`. Check the status record with
@@ -91,7 +92,9 @@ Every variant uses these helpers. Imports: `testing`, `time`,
 `github.com/DataDog/kangal/internal/types`.
 
 ```go
-// exampleStartedAt is the run snapshot time. Every record's Collected equals it (OUT-1).
+// exampleStartedAt is the run snapshot time. Every data record's Collected
+// equals it (OUT-1). The status, collection_error and excluded_entry records
+// use the status time, the time Stream starts (OUT-4); statustest checks them.
 var exampleStartedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 // newExampleRun builds the run from the module's exact m.Plan() (TEST-2,
@@ -178,10 +181,14 @@ func exampleCollect(t *testing.T, m exampleModule, run *collection.Run) (data, s
 	return data, status
 }
 
-// exampleIsDataRecord excludes status, collection_error and evidence_chunk records (OUT-3, OUT-6, OUT-7).
+// exampleIsDataRecord excludes status, collection_error, excluded_entry and
+// evidence_chunk records (OUT-3, OUT-6, OUT-7).
 func exampleIsDataRecord(rec types.Record) bool {
-	kind := rec.Data["record_kind"]
-	return kind != collection.StatusRecordKind && kind != collection.ErrorRecordKind && kind != "evidence_chunk"
+	switch rec.Data["record_kind"] {
+	case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind, "evidence_chunk":
+		return false
+	}
+	return true
 }
 ```
 
@@ -236,7 +243,12 @@ func TestExampleStatusContract(t *testing.T) {
 ```
 
 `Completed` runs `statustest.Validate` and requires `termination:
-completed`. `SinkFailure(…, 1)` fails the first callback call, which is the
+completed`. `Validate` also checks each `collection_error` record (only
+`record_kind`, `source`, `error` and an optional `path`; `event_time_desc`
+`collection_time (source error)`; `source` is a `source_errors` key), each
+`excluded_entry` record (only `record_kind`, `path` and `reason`), and that
+`evidence_partial_emitted` equals the number of records with
+`evidence_partial: true`. `SinkFailure(…, 1)` fails the first callback call, which is the
 status record of an empty run, and requires no later call. The registry test
 also runs `statustest.Cancelled` and `statustest.RejectAfterCancel` on every
 module, with no handles. A consumer passes its fake with no candidates or
@@ -366,8 +378,10 @@ func TestExampleStreamMissingArtifactCompletes(t *testing.T) {
 		"partial":            false,
 		"records_emitted":    0,
 		"source_issue_count": 0,
-		"artifacts_excluded": 1, // one per absent artifact (0 for a consumer); not partial
-		"parse_errors":       0,
+		"artifacts_excluded":       1, // one per absent artifact (0 for a consumer); not partial
+		"unparsed_count":           0,
+		"parse_errors":             0,
+		"evidence_partial_emitted": 0,
 	} {
 		if got := status[0].Data[key]; got != want {
 			t.Errorf("Stream(missing artifact) status %s = %v, want %v", key, got, want)
@@ -617,13 +631,15 @@ func TestExampleStreamKeepsEntriesAfterCorruptEntry(t *testing.T) {
 		t.Fatalf("Stream(corrupt middle entry) data, status records = %d, %d, want 3, 1", len(data), len(status))
 	}
 	for i, want := range []bool{false, true, false} {
-		for _, key := range []string{"parse_error", "evidence_partial"} { // OUT-7
-			if _, got := data[i].Data[key]; got != want {
-				t.Errorf("Stream(corrupt middle entry) record %d %s present = %t, want %t", i, key, got, want)
-			}
+		if _, got := data[i].Data["parse_error"]; got != want {
+			t.Errorf("Stream(corrupt middle entry) record %d parse_error present = %t, want %t", i, got, want)
+		}
+		// OUT-7: the raw bytes of the corrupt entry are kept in full, so no record has evidence_partial.
+		if _, got := data[i].Data["evidence_partial"]; got {
+			t.Errorf("Stream(corrupt middle entry) record %d evidence_partial present, want absent", i)
 		}
 	}
-	for key, want := range map[string]any{"parse_errors": 1, "partial": true} {
+	for key, want := range map[string]any{"unparsed_count": 1, "parse_errors": 0, "partial": false} {
 		if got := status[0].Data[key]; got != want {
 			t.Errorf("Stream(corrupt middle entry) status %s = %v, want %v", key, got, want)
 		}
@@ -698,8 +714,8 @@ record and status evidence:
     `/Users` (`.localized`) in `homes_excluded`;
   - a symlinked `/Users` entry, and a directory-service home that is a symlink
     or not a directory, as `source_issues` entries;
-  - each failing mode: a `collection_error` with the error text and no stdout
-    bytes, a
+  - each failing mode: a `collection_error` with `source: "dscl"`, the
+    error text as `<stage>: <error>` and no stdout bytes, a
     `source_errors["dscl"]` entry, and the `/Users` homes collected with
     `Username: ""` and no `home_without_account` issue;
   - `partial` set or not as OUT-4 lists for each case.

@@ -242,10 +242,14 @@ source keys are kept verbatim; a nested source key needs no entry of its own.
 Remove a documented field the module cannot emit.
 
 The standard status fields (`termination`, `partial`, `records_emitted`,
-`source_errors`, `source_issues`, `source_issue_count`,
-`source_issues_truncated`) and the shared walker and Unified Log key sets
-belong to the shared page `docs/status-record.md`. Do not document them on
-the module page. The `### collection_status` section of Record kinds has
+`evidence_partial_emitted`, `source_errors`, `source_issues`,
+`source_issue_count`, `source_issues_truncated`), the shared walker and
+Unified Log key sets, and the fields of the `collection_error` and
+`excluded_entry` records belong to the shared page `docs/status-record.md`.
+Do not document them on the module page. For `collection_error` and
+`excluded_entry`, the module page gives one sentence and a link to the
+shared page, then the sources (with their `source_errors` keys) or the
+reasons that the module can write. The `### collection_status` section of Record kinds has
 one sentence and a link to that page, then "This module adds:" and the
 module's own status fields. The link depth follows the page's directory:
 `../status-record.md` for `docs/<category>/<page>.md`, and
@@ -253,6 +257,10 @@ module's own status fields. The link depth follows the page's directory:
 each added field in Field reference, for example `data.artifacts_excluded`.
 Give the meaning of its suffix only when the module uses it in a special
 way.
+
+When a page tells the reader to give Full Disk Access, name the app that
+gets it: "the app that starts Kangal (the terminal app, or the EDR agent)".
+Do not write "give Full Disk Access to Kangal".
 
 The notes are current only when "Evidence validity" is `current` and
 `kangal_fix_diff "<Implementation identity>" --name-only` (after
@@ -414,7 +422,7 @@ nav:
 - [ ] Description has Evidence context and What Kangal collects, with at most three short paragraphs each
 - [ ] Caveats match the specification's residual risks and the Live-Test Notes gaps
 - [ ] Every Kangal-defined "Emitted keys" path and every error-path key the code can emit is documented with its source and meaning; each source container with its key, its known source keys and the verbatim statement; no field the module cannot emit (or the stale-notes residual risk is stated)
-- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, partial, `evidence_chunk`, and any other); the `collection_status` section links the shared status page with the correct relative depth and lists only the fields that the module adds; Field reference explains how those fields identify failed collection and empty results
+- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, `excluded_entry`, partial, `evidence_chunk`, and any other); the `collection_error` and `excluded_entry` sections link the shared status page and list only the module's sources or reasons; the `collection_status` section links the shared status page with the correct relative depth and lists only the fields that the module adds; Field reference explains how those fields identify failed collection and empty results
 - [ ] Enum/bitfield `_label` and out-of-range timestamp `_error` keys are documented when emitted
 - [ ] Example output uses real (anonymized) data from a root + Full Disk Access live test, a partial run's real records with its residual risk stated, or the approved fallback (labelled fixture, `alpha: true`, with the real status/error record identified in the Live-Test Notes), and states its provenance, with the "Example provenance" line written
 - [ ] Field names and `event_time_desc` follow FIELD and OUT-2 in `ai-runbooks/references/kangal-module-conventions.md`

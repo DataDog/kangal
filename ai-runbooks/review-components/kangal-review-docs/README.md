@@ -177,8 +177,13 @@ For module docs, verify the page matches the code behavior:
   meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
-  partial and `evidence_chunk` records included), and its binary, timestamp,
-  enum and raw values, are documented
+  `excluded_entry`, partial and `evidence_chunk` records included), and its
+  binary, timestamp, enum and raw values, are documented. The
+  `collection_error` and `excluded_entry` sections link the shared status
+  page and give only the module's sources (with their `source_errors` keys)
+  or reasons, not the standard fields
+- a record that the page calls incomplete has `evidence_partial: true`, and
+  an item whose raw bytes are kept in full is not called partial
 - example output is valid JSON, anonymized, and structurally consistent with the
   module's records
 - caveats and "Further research needed" notes match known parser limitations

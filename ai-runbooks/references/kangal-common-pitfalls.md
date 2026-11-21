@@ -116,12 +116,16 @@ in this runtime review reference.
   path where the callback remains usable does not end in `st.Finish`, an exit
   path emits more than one status, the module builds the status map itself
   (a `"collection_status"` literal or `record_kind: "status"`, CHK-7), a
-  record bypasses `st.Emit`, or counters live only in a log line.
+  record bypasses `st.Emit`, or counters live only in a log line. The same
+  smell covers a hand-built `collection_error` or `excluded_entry` record and
+  a module that counts `evidence_partial_emitted` itself (CHK-8).
 - **Why:** "ran and found nothing" is indistinguishable from "never ran."
   A hand-built status also drifts from the standard fields that analysts and
   `--progress` read.
 - **Fix:** build the status with `collection.NewStatus`, send every record
   through `st.Emit`, and end every exit path in `return st.Finish(ctx, err)`.
+  Write a failed source with `st.SourceFailure` and an excluded path with
+  `st.Excluded`; `st.Emit` counts the `evidence_partial` records.
   Name counters per OUT-4 (`*_emitted`, `*_errors`, `*_skipped`,
   `*_excluded`, `*_count`). Cancellation and callback-rejection behaviour is
   not A1: a defect there is an

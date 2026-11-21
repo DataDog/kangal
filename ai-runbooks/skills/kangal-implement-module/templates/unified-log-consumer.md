@@ -35,10 +35,14 @@ func (m exampleModule) Stream(
 		eventTime, eventTimeDesc := envelope.collectedAt, "collection_time (<reason>)" // OUT-2, OUT-8
 		if pe := item.ParseError(); pe != "" {
 			data["parse_error"] = pe
-			data["evidence_partial"] = true // OUT-7
 			addExampleRawLine(data, item)
 			eventTimeDesc = "collection_time (malformed log line)"
-			st.Add("parse_errors", 1) // sets partial
+			if item.RawEvidence().Truncated {
+				data["evidence_partial"] = true          // OUT-5: only a prefix of the line is kept
+				st.Add("malformed_truncated_skipped", 1) // sets partial
+			} else {
+				st.Add("malformed_emitted", 1) // OUT-7: the raw line is kept in full; not partial
+			}
 		} else {
 			data["entry"] = item.Fields() // caller-owned copy
 		}
@@ -149,8 +153,10 @@ A module that declares `UnifiedLogInterestSudoCommands` receives
 `UnifiedLogItemGap` controls on a broad query only
 ([Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
 On a combined query, or a query with one focused interest, the module receives
-the malformed line itself. Emit its record. Its `parse_errors` count then
-sets `partial`.
+the malformed line itself. Emit its record. Its `malformed_emitted` count does
+not set `partial`, because the record keeps the complete line. Only a line
+cut to a prefix counts in `malformed_truncated_skipped`, which sets
+`partial`. Add both counters at 0 in `newExampleStatus` for this variant.
 
 Switch on `item.Kind()` at the top of the callback. Emit no record for a gap.
 Count it in a `_skipped` counter: part of a held notice can be lost, so the
