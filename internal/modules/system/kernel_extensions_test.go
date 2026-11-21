@@ -18,6 +18,7 @@ import (
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -457,7 +458,7 @@ func TestKernelExtensionsCollectBasic(t *testing.T) {
 
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -496,7 +497,7 @@ func TestKernelExtensionsDataFields(t *testing.T) {
 
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("kextModule.Stream() failed: %v", err)
 	}
@@ -592,7 +593,7 @@ func TestKernelExtensionsNotLoaded(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -629,7 +630,7 @@ func TestKernelExtensionsTagClassification(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -663,7 +664,7 @@ func TestKernelExtensionsMissingPlist(t *testing.T) {
 	makeKextBundle(t, dir, "com.example.NoPlist", nil)
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("collect should not fail on missing Info.plist: %v", err)
 	}
@@ -702,7 +703,7 @@ func TestKernelExtensionsSkipsNonKextEntries(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -720,7 +721,7 @@ func TestKernelExtensionsEmptyDirectory(t *testing.T) {
 	silenceExternalCmds(t)
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("should not error on empty directory: %v", err)
 	}
@@ -737,7 +738,7 @@ func TestKernelExtensionsMissingDirectory(t *testing.T) {
 	silenceExternalCmds(t)
 	setKextScanDirs(t, []string{"/nonexistent/path/to/kext/dir"})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("should not error on missing directory: %v", err)
 	}
@@ -761,12 +762,16 @@ func TestKernelExtensionsDeduplicate(t *testing.T) {
 	// See TestKernelExtensionsDeduplicateSymlink for symlink-based deduplication.
 	setKextScanDirs(t, []string{dir, dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 deduplicated record, got %d", len(recs))
+	excluded := recordsOfKind(recs, collection.ExcludedRecordKind)
+	if len(recs)-len(excluded) != 1 {
+		t.Fatalf("expected 1 deduplicated record, got %d", len(recs)-len(excluded))
+	}
+	if len(excluded) != 1 || excluded[0].Data["path"] != filepath.Join(dir, "com.example.Dup.kext") {
+		t.Fatalf("excluded_entry records = %v, want one for the duplicate path", excluded)
 	}
 }
 
@@ -789,12 +794,16 @@ func TestKernelExtensionsDeduplicateSymlink(t *testing.T) {
 	}
 	setKextScanDirs(t, []string{dir1, dir2})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 record after symlink dedup via canonicalPath, got %d", len(recs))
+	excluded := recordsOfKind(recs, collection.ExcludedRecordKind)
+	if len(recs)-len(excluded) != 1 {
+		t.Fatalf("expected 1 record after symlink dedup via canonicalPath, got %d", len(recs)-len(excluded))
+	}
+	if len(excluded) != 1 || excluded[0].Data["path"] != dst {
+		t.Fatalf("excluded_entry records = %v, want one for %s", excluded, dst)
 	}
 }
 
@@ -812,7 +821,7 @@ func TestKernelExtensionsSymlinkUsesCanonicalAssessmentTarget(t *testing.T) {
 	}
 	setKextScanDirs(t, []string{scanDir})
 
-	records, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	records, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("collect symlinked kext: %v", err)
 	}
@@ -922,7 +931,7 @@ func TestKernelExtensionsCollectEmitsRecord(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("kextModule.Stream(): %v", err)
 	}
@@ -951,8 +960,9 @@ func TestKernelExtensionsStreamCallsCallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream failed: %v", err)
 	}
-	if count != 2 {
-		t.Errorf("stream callback called %d times, want 2", count)
+	// Two kext records and the status record.
+	if count != 3 {
+		t.Errorf("stream callback called %d times, want 3", count)
 	}
 }
 
@@ -1114,7 +1124,7 @@ func TestKernelExtensionsPlistSHA1(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1151,7 +1161,7 @@ func TestKernelExtensionsPlistSHA1CorruptPlist(t *testing.T) {
 	}
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1197,7 +1207,7 @@ func TestKernelExtensionsNotarizationNotarized(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1227,7 +1237,7 @@ func TestKernelExtensionsNotarizationNotNotarized(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1254,7 +1264,7 @@ func TestKernelExtensionsNotarizationError(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1348,15 +1358,11 @@ func insertRows(t *testing.T, db *sql.DB, tbl string, rows []kextPolicyRow) {
 	}
 }
 
-// streamOne is a test helper that runs Stream and returns the single record
-// collected, fataling if the count is not exactly 1.
+// streamOne is a test helper that runs Stream and returns the single kext
+// record collected, fataling if the count is not exactly 1.
 func streamOne(t *testing.T) types.Record {
 	t.Helper()
-	var recs []types.Record
-	err := kextModule{}.Stream(t.Context(), newSystemTestRun(kextModule{}, kernelExtensionsTestHandles), func(r types.Record) error {
-		recs = append(recs, r)
-		return nil
-	})
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
@@ -1607,7 +1613,7 @@ func TestKernelExtensionsStagedExtensionsCollected(t *testing.T) {
 		"com.example.staged", "StagedKext", "1.0", "StagedKext",
 	))
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("kextModule.Stream() failed: %v", err)
 	}
@@ -1633,7 +1639,7 @@ func TestKernelExtensionsKmutilFailureLoadStatusUnknown(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1649,6 +1655,21 @@ func TestKernelExtensionsKmutilFailureLoadStatusUnknown(t *testing.T) {
 	}
 	if data["kmutil"] != nil {
 		t.Errorf("kmutil should be nil when kmutil fails, got %v", data["kmutil"])
+	}
+	all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	errRecs := recordsOfKind(all, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["source"] != "kmutil" {
+		t.Fatalf("collection_error records = %v, want one for kmutil", errRecs)
+	}
+	status := all[len(all)-1]
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["kmutil"] == "" {
+		t.Errorf("source_errors = %#v, want a kmutil entry", status.Data["source_errors"])
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true when kmutil fails", status.Data["partial"])
 	}
 }
 
@@ -1705,7 +1726,7 @@ func TestKernelExtensionsAnomalousKextPolicyRows(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{kextDir})
 
-	recs, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	recs, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
 	}
@@ -1739,4 +1760,24 @@ func TestKernelExtensionsStagedExtensionsInDefaultDirs(t *testing.T) {
 	if !slices.Contains(kextScanDirs, "/Library/StagedExtensions") {
 		t.Errorf("/Library/StagedExtensions not in default scan dirs: %v", kextScanDirs)
 	}
+}
+
+// collectKextTestRecords runs Stream with the test handles. It checks the
+// status record and returns the records without the status and
+// collection_error records.
+func collectKextTestRecords(ctx context.Context, t *testing.T) ([]types.Record, error) {
+	t.Helper()
+	recs, err := collectSystemTestModule(ctx, kextModule{}, kernelExtensionsTestHandles)
+	if verr := statustest.Validate(recs); verr != nil {
+		t.Errorf("kernel_extensions status record: %v", verr)
+	}
+	var out []types.Record
+	for _, rec := range recs {
+		switch rec.Data["record_kind"] {
+		case collection.StatusRecordKind, collection.ErrorRecordKind:
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, err
 }

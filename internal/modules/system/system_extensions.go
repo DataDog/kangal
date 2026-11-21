@@ -51,7 +51,8 @@ const (
 var systemExtensionsRoots = []string{systemExtensionsRootDefault}
 
 // record_kind values distinguish extensions recorded in the database from staged
-// bundles found on disk that the database does not account for.
+// bundles found on disk that the database does not account for. A
+// database_file record keeps the raw bytes of a database that does not decode.
 const (
 	systemExtensionKindExtension    = "system_extension"
 	systemExtensionKindStagedOrphan = "staged_bundle_orphan"
@@ -80,11 +81,32 @@ func init() { registry.Register(systemExtensionsModule{}) }
 var _ registry.Module = systemExtensionsModule{}
 
 // sysExtStats accumulates per-run counters for the collection-status record.
+// st is the status of the run.
 type sysExtStats struct {
-	extensionsInDB int
-	recordsEmitted int
-	orphansFound   int
-	errors         int
+	st                *collection.Status
+	extensionsInDB    int
+	extensions        int
+	orphans           int
+	buildErrors       int
+	databasesUnparsed int
+	statErrors        int
+}
+
+// addTo writes the counters to the status.
+func (s *sysExtStats) addTo(st *collection.Status) {
+	st.Add("extensions_in_db_count", s.extensionsInDB)
+	st.Add("extensions_emitted", s.extensions)
+	st.Add("orphans_emitted", s.orphans)
+	st.Add("build_errors", s.buildErrors)
+	st.Add("databases_unparsed_count", s.databasesUnparsed)
+	st.Add("stat_errors", s.statErrors)
+}
+
+// sourceFailure records one failed whole source (the database or a
+// directory) with st.SourceFailure and counts it in build_errors.
+func (s *sysExtStats) sourceFailure(path, stage string, err error) error {
+	s.buildErrors++
+	return s.st.SourceFailure(path, path, stage, err)
 }
 
 type systemExtensionsEnrichment struct {
@@ -94,7 +116,21 @@ type systemExtensionsEnrichment struct {
 	bundle       collection.BundleHandle
 }
 
+// Stream emits the system extension records. The last record is the
+// collection_status record.
 func (m systemExtensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:   systemExtensionsModuleName,
+		Category: systemExtensionsCategory,
+		Hostname: cachedHostname(),
+	}, fn)
+	stats := &sysExtStats{st: st}
+	err := m.collect(ctx, run, stats)
+	stats.addTo(st)
+	return st.Finish(ctx, err)
+}
+
+func (m systemExtensionsModule) collect(ctx context.Context, run *collection.Run, stats *sysExtStats) error {
 	if err := ctx.Err(); err != nil {
 		log.Debug().Err(err).Msg("system_extensions: context already cancelled at Stream entry")
 		return err
@@ -119,18 +155,17 @@ func (m systemExtensionsModule) Stream(ctx context.Context, run *collection.Run,
 	roots := systemExtensionsRoots
 	log.Debug().Int("roots", len(roots)).Msg("system_extensions: resolved scan roots")
 
-	var stats sysExtStats
 	for _, root := range roots {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if err := m.streamRoot(ctx, root, enrichment, &stats, fn); err != nil {
+		if err := m.streamRoot(ctx, root, enrichment, stats, stats.st.Emit); err != nil {
 			return err
 		}
 	}
 
 	log.Debug().Int("roots_processed", len(roots)).Msg("system_extensions: collection complete")
-	return m.emitStatusRecord(stats, fn)
+	return nil
 }
 
 func (m systemExtensionsModule) streamRoot(ctx context.Context, root string, enrichment systemExtensionsEnrichment, stats *sysExtStats, fn func(types.Record) error) error {
@@ -141,13 +176,14 @@ func (m systemExtensionsModule) streamRoot(ctx context.Context, root string, enr
 	if err != nil {
 		// A missing database is expected on hosts with no system extensions, so it
 		// is skipped quietly. Any other access error (e.g. permission denied, which
-		// is common because the tree is root-owned) is surfaced as a record so a
-		// blind spot is never mistaken for an absence of extensions.
+		// is common because the tree is root-owned) is a failed source with a
+		// collection_error record, so a blind spot is never mistaken for an
+		// absence of extensions.
 		// noDBMeta is a minimal placeholder used as the dbMeta anchor for orphan
 		// records when db.plist is absent or unreadable. ModTime is set to
-		// collection time (consistent with buildSystemExtensionsAccessErrorRecord)
-		// so EventTime is never the zero value (year 0001), which would hide records
-		// from time-windowed queries. Hostname is set so records are attributable.
+		// collection time so EventTime is never the zero value (year 0001), which
+		// would hide records from time-windowed queries. Hostname is set so
+		// records are attributable.
 		noDBMeta := fileMetadata{Path: dbPath, Hostname: cachedHostname(), ModTime: time.Now().UTC()}
 		if errors.Is(err, fs.ErrNotExist) {
 			// db.plist absent is normal on hosts with no extensions, but staged bundles
@@ -156,23 +192,21 @@ func (m systemExtensionsModule) streamRoot(ctx context.Context, root string, enr
 			log.Debug().Str("path", dbPath).Err(err).Msg("system_extensions: database absent; scanning for orphan staged bundles")
 			return m.streamOrphanBundles(ctx, root, noDBMeta, make(map[string]struct{}), enrichment, stats, fn)
 		}
-		log.Debug().Str("path", dbPath).Err(err).Msg("system_extensions: cannot access database; emitting error record")
-		stats.errors++
-		if emitErr := fn(buildSystemExtensionsAccessErrorRecord(root, dbPath, err)); emitErr != nil {
+		log.Debug().Str("path", dbPath).Err(err).Msg("system_extensions: cannot access database; emitting collection_error record")
+		if emitErr := stats.sourceFailure(dbPath, "stat", err); emitErr != nil {
 			return emitErr
 		}
 		return m.streamOrphanBundles(ctx, root, noDBMeta, make(map[string]struct{}), enrichment, stats, fn)
 	}
 
 	// db.plist must be a regular file: a symlink or special file (FIFO, device)
-	// would cause os.ReadFile to follow the redirect or block. Surface
-	// non-regular paths as errors consistent with sibling modules (at_jobs.go,
-	// login_hooks.go), so they are never silently treated as absent.
+	// would cause os.ReadFile to follow the redirect or block. A non-regular
+	// path is a failed source, so it is never silently treated as absent.
 	if !fi.Mode().IsRegular() {
-		log.Debug().Str("path", dbPath).Msg("system_extensions: db.plist is not a regular file; emitting error record")
-		stats.errors++
+		log.Debug().Str("path", dbPath).Msg("system_extensions: db.plist is not a regular file; emitting collection_error record")
 		noDBMeta := fileMetadata{Path: dbPath, Hostname: cachedHostname(), ModTime: time.Now().UTC()}
-		if emitErr := fn(buildSystemExtensionsAccessErrorRecord(root, dbPath, fmt.Errorf("db.plist is not a regular file (mode %s)", fi.Mode()))); emitErr != nil {
+		accessErr := fmt.Errorf("db.plist is not a regular file (mode %s)", fi.Mode())
+		if emitErr := stats.sourceFailure(dbPath, "stat", accessErr); emitErr != nil {
 			return emitErr
 		}
 		return m.streamOrphanBundles(ctx, root, noDBMeta, make(map[string]struct{}), enrichment, stats, fn)
@@ -183,10 +217,20 @@ func (m systemExtensionsModule) streamRoot(ctx context.Context, root string, enr
 
 	parsed, raw, parseErr := parseSystemExtensionsDB(dbPath)
 	if parseErr != nil {
-		log.Debug().Str("db", dbPath).Msg("system_extensions: failed to parse database; emitting error record")
-		stats.errors++
-		if emitErr := fn(buildSystemExtensionsParseErrorRecord(root, dbPath, meta, eventTime, eventDesc, parseErr, raw)); emitErr != nil {
-			return emitErr
+		if raw == nil {
+			// The read failed, so no bytes of the database are kept.
+			log.Debug().Str("db", dbPath).Msg("system_extensions: cannot read database; emitting collection_error record")
+			if emitErr := stats.sourceFailure(dbPath, "read", parseErr); emitErr != nil {
+				return emitErr
+			}
+		} else {
+			// The database does not decode. The database_file record keeps its
+			// raw bytes, so no evidence is lost (a neutral count, not partial).
+			log.Debug().Str("db", dbPath).Msg("system_extensions: cannot decode database; emitting database_file record with the raw bytes")
+			stats.databasesUnparsed++
+			if emitErr := fn(buildSystemExtensionsParseErrorRecord(root, dbPath, meta, eventTime, eventDesc, parseErr, raw)); emitErr != nil {
+				return emitErr
+			}
 		}
 		// db.plist exists but is unparseable (corruption or tampering). Still scan
 		// for orphan staged bundles — an attacker who corrupts db.plist to hide a
@@ -224,7 +268,7 @@ func (m systemExtensionsModule) streamRoot(ctx context.Context, root string, enr
 		emitted++
 	}
 
-	stats.recordsEmitted += emitted
+	stats.extensions += emitted
 
 	log.Debug().Str("db", dbPath).Int("extensions_in_db", len(parsed.Extensions)).Int("records_emitted", emitted).Msg("system_extensions: collected database extensions")
 
@@ -245,14 +289,13 @@ func (m systemExtensionsModule) streamOrphanBundles(ctx context.Context, root st
 
 	// A directory that exists but cannot be enumerated (commonly: running without
 	// root on the root-owned tree) is a collection blind spot, not an absence of
-	// bundles. Surface each one as a record so the gap is visible rather than
-	// silently indistinguishable from "no bundles present".
+	// bundles. Each one is a failed source with a collection_error record, so
+	// the gap is visible and not the same as "no bundles present".
 	for _, ud := range unreadable {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		stats.errors++
-		if err := fn(buildStagedScanErrorRecord(dbMeta, root, ud)); err != nil {
+		if err := stats.sourceFailure(ud.Path, "read directory", ud.Err); err != nil {
 			return err
 		}
 	}
@@ -281,7 +324,10 @@ func (m systemExtensionsModule) streamOrphanBundles(ctx context.Context, root st
 				return buildErr
 			}
 			rec.Data["stat_error"] = err.Error()
-			stats.orphansFound++
+			rec.Data["evidence_partial"] = true
+			stats.statErrors++
+			stats.st.Issue(collection.Issue{Kind: "stat", Path: bundle.Path, Error: err.Error()})
+			stats.orphans++
 			if emitErr := fn(rec); emitErr != nil {
 				return emitErr
 			}
@@ -294,42 +340,12 @@ func (m systemExtensionsModule) streamOrphanBundles(ctx context.Context, root st
 		if buildErr != nil {
 			return buildErr
 		}
-		stats.orphansFound++
+		stats.orphans++
 		if err := fn(rec); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// emitStatusRecord emits a collection-status record at the end of a Stream run.
-// It gives analysts a reliable signal that the module ran — even when the result
-// set is empty — and records summary counters (extensions seen in the database,
-// records emitted, orphan staged bundles found, collection errors). This mirrors
-// the hooksStats / emitStatusRecord pattern in login_hooks.go.
-//
-// The status record is anchored at collection time so every run produces at
-// least one observable record.
-func (m systemExtensionsModule) emitStatusRecord(stats sysExtStats, fn func(types.Record) error) error {
-	now := time.Now().UTC()
-	return fn(types.Record{
-		Module:        systemExtensionsModuleName,
-		Category:      systemExtensionsCategory,
-		Hostname:      cachedHostname(),
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time (status record)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind":      systemExtensionKindFile,
-			"source_type":      "collection_status",
-			"extensions_in_db": stats.extensionsInDB,
-			"records_emitted":  stats.recordsEmitted,
-			"orphans_found":    stats.orphansFound,
-			"errors":           stats.errors,
-		},
-	})
 }
 
 // =============================================================================
@@ -638,30 +654,6 @@ func buildOrphanStagedRecord(
 		ToolVersion:   types.Version,
 		Data:          data,
 	}, nil
-}
-
-func buildSystemExtensionsAccessErrorRecord(root, dbPath string, accessErr error) types.Record {
-	// Lstat itself failed, so no file timestamp is available. Anchor the record at
-	// collection time (rather than the zero value, which sorts to year 0001 and
-	// hides the blind spot from time-windowed timeline queries).
-	now := time.Now().UTC()
-	return types.Record{
-		Module:        systemExtensionsModuleName,
-		Category:      systemExtensionsCategory,
-		Hostname:      cachedHostname(),
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time (db.plist could not be stat'd)",
-		SourcePath:    dbPath,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind":  systemExtensionKindFile,
-			"source_root":  root,
-			"path":         dbPath,
-			"access_error": accessErr.Error(),
-		},
-	}
 }
 
 func buildSystemExtensionsParseErrorRecord(root, dbPath string, meta fileMetadata, eventTime time.Time, eventDesc string, parseErr error, raw []byte) types.Record {
@@ -1019,34 +1011,6 @@ func underStaging(root, path string) bool {
 		}
 	}
 	return false
-}
-
-// buildStagedScanErrorRecord surfaces a directory under the extensions root that
-// could not be enumerated, so the gap is visible in collection output.
-func buildStagedScanErrorRecord(dbMeta fileMetadata, root string, se unreadableDir) types.Record {
-	// Anchor at the database file's timestamp (the same proxy used for every other
-	// record from this root) so the blind-spot record is visible in time-windowed
-	// queries rather than sorting to the zero-value epoch.
-	eventTime, eventDesc := dbMeta.eventTime()
-	return types.Record{
-		Module:        systemExtensionsModuleName,
-		Category:      systemExtensionsCategory,
-		Hostname:      dbMeta.Hostname,
-		Collected:     time.Now().UTC(),
-		EventTime:     eventTime,
-		EventTimeDesc: eventDesc,
-		SourcePath:    se.Path,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind":     systemExtensionKindFile,
-			"source_root":     root,
-			"path":            se.Path,
-			"scan_error":      se.Err.Error(),
-			"anomalous":       true,
-			"anomaly_reasons": []string{"staged_bundle_dir_unreadable"},
-		},
-	}
 }
 
 // normalizePlistValue recursively converts a decoded plist value into a

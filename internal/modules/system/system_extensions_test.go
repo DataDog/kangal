@@ -660,8 +660,8 @@ func TestSystemExtensionsMissingDatabase(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record (status) for missing db.plist, got %d", len(recs))
 	}
-	if recs[0].Data["source_type"] != "collection_status" {
-		t.Errorf("expected collection_status record, got record_kind=%#v source_type=%#v", recs[0].Data["record_kind"], recs[0].Data["source_type"])
+	if recs[0].Data["record_kind"] != collection.StatusRecordKind {
+		t.Errorf("expected collection_status record, got record_kind=%#v", recs[0].Data["record_kind"])
 	}
 }
 
@@ -672,15 +672,25 @@ func TestSystemExtensionsMalformedDatabase(t *testing.T) {
 	}
 
 	recs := collectExtensions(t, root)
-	// Expect a parse-error record plus the collection-status record.
+	// Expect a database_file record with the raw bytes and the
+	// collection-status record. The raw bytes are kept, so the database is
+	// not a failed source and the status is not partial.
 	if len(recs) != 2 {
-		t.Fatalf("expected 2 records (parse_error + status), got %d", len(recs))
+		t.Fatalf("expected 2 records (database_file + status), got %d", len(recs))
 	}
-	// Find the parse-error record (not the status record).
+	status := recs[1]
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want none when the raw bytes are kept", status.Data["source_errors"])
+	}
+	if status.Data["databases_unparsed_count"] != 1 || status.Data["build_errors"] != 0 || status.Data["partial"] != false {
+		t.Errorf("databases_unparsed_count/build_errors/partial = %v/%v/%v, want 1/0/false",
+			status.Data["databases_unparsed_count"], status.Data["build_errors"], status.Data["partial"])
+	}
+	// Find the parse-error record.
 	var rec types.Record
 	var found bool
 	for _, r := range recs {
-		if r.Data["source_type"] != "collection_status" {
+		if r.Data["record_kind"] == systemExtensionKindFile {
 			rec = r
 			found = true
 		}
@@ -715,7 +725,7 @@ func TestSystemExtensionsNonDictEntrySurfaced(t *testing.T) {
 	// Find the extension record (not the status record).
 	var extRec types.Record
 	for _, r := range recs {
-		if r.Data["source_type"] != "collection_status" {
+		if r.Data["record_kind"] != collection.StatusRecordKind {
 			extRec = r
 		}
 	}
@@ -744,7 +754,7 @@ func TestSystemExtensionsEmitsDatabaseRecords(t *testing.T) {
 	}
 	var status types.Record
 	for _, rec := range recs {
-		if rec.Data["source_type"] == "collection_status" {
+		if rec.Data["record_kind"] == collection.StatusRecordKind {
 			status = rec
 			break
 		}
@@ -752,11 +762,11 @@ func TestSystemExtensionsEmitsDatabaseRecords(t *testing.T) {
 	if status.Data == nil {
 		t.Fatal("expected collection_status record")
 	}
-	if status.Data["extensions_in_db"] != 1 {
-		t.Errorf("status.extensions_in_db = %#v, want 1", status.Data["extensions_in_db"])
+	if status.Data["extensions_in_db_count"] != 1 {
+		t.Errorf("status.extensions_in_db_count = %#v, want 1", status.Data["extensions_in_db_count"])
 	}
-	if status.Data["records_emitted"] != 1 {
-		t.Errorf("status.records_emitted = %#v, want 1", status.Data["records_emitted"])
+	if status.Data["extensions_emitted"] != 1 {
+		t.Errorf("status.extensions_emitted = %#v, want 1", status.Data["extensions_emitted"])
 	}
 }
 
@@ -778,7 +788,7 @@ func TestSystemExtensionsStatusRecord(t *testing.T) {
 	var statusRec types.Record
 	var found bool
 	for _, r := range recs {
-		if r.Data["source_type"] == "collection_status" {
+		if r.Data["record_kind"] == collection.StatusRecordKind {
 			statusRec = r
 			found = true
 		}
@@ -788,10 +798,11 @@ func TestSystemExtensionsStatusRecord(t *testing.T) {
 	}
 
 	checks := map[string]int{
-		"extensions_in_db": 2,
-		"records_emitted":  2,
-		"orphans_found":    1,
-		"errors":           0,
+		"extensions_in_db_count": 2,
+		"extensions_emitted":     2,
+		"orphans_emitted":        1,
+		"build_errors":           0,
+		"records_emitted":        3,
 	}
 	for k, want := range checks {
 		// counters are emitted as int, but Go maps use int for literal values; the
@@ -884,8 +895,8 @@ func TestSystemExtensionsOrphanEmitsRecord(t *testing.T) {
 }
 
 // TestSystemExtensionsUnreadableDir verifies that a staging subdirectory that
-// cannot be enumerated is surfaced as a database_file record (not silently
-// skipped) with a non-zero event_time for timeline correlation.
+// cannot be enumerated is a failed source with a collection_error record (not
+// silently skipped).
 func TestSystemExtensionsUnreadableDir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: chmod 0000 does not block directory reads")
@@ -903,20 +914,19 @@ func TestSystemExtensionsUnreadableDir(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
 
 	recs := collectExtensions(t, root)
-	var found bool
-	for _, r := range recs {
-		if r.Data["record_kind"] == systemExtensionKindFile && r.Data["scan_error"] != nil {
-			found = true
-			if !containsReason(r.Data["anomaly_reasons"], "staged_bundle_dir_unreadable") {
-				t.Errorf("anomaly_reasons = %#v, want staged_bundle_dir_unreadable", r.Data["anomaly_reasons"])
-			}
-			if r.EventTime.IsZero() {
-				t.Errorf("scan-error record EventTime is zero; want non-zero for timeline correlation")
-			}
-		}
+	errRecs := recordsOfKind(recs, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["source"] != blocked || errRecs[0].Data["path"] != blocked {
+		t.Fatalf("collection_error records = %v, want one for %s", errRecs, blocked)
 	}
-	if !found {
-		t.Errorf("expected a database_file scan_error record for the unreadable dir; got %d records", len(recs))
+	if msg, _ := errRecs[0].Data["error"].(string); !strings.HasPrefix(msg, "read directory: ") {
+		t.Errorf("error = %q, want the read directory stage", msg)
+	}
+	status := recs[len(recs)-1]
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs[blocked] == "" {
+		t.Errorf("source_errors = %#v, want an entry for %s", status.Data["source_errors"], blocked)
+	}
+	if status.Data["build_errors"] != 1 || status.Data["partial"] != true {
+		t.Errorf("build_errors/partial = %v/%v, want 1/true", status.Data["build_errors"], status.Data["partial"])
 	}
 }
 
@@ -949,8 +959,8 @@ func TestSystemExtensionsContextCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Stream() with cancelled context: err = %v, want context.Canceled", err)
 	}
-	if len(recs) > 0 {
-		t.Errorf("Stream() with cancelled context: got %d records, want 0", len(recs))
+	if len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("Stream() with cancelled context: got %d records, want only a cancelled status record", len(recs))
 	}
 }
 
@@ -1156,23 +1166,19 @@ func TestSystemExtensionsDBNotRegularFile(t *testing.T) {
 
 	recs := collectExtensions(t, root)
 
-	// Must produce at least an access-error record plus the status record.
+	// Must produce a collection_error record plus the status record.
 	// No extension record should be produced; the symlink must not be followed.
-	var hasAccessError bool
 	for _, r := range recs {
-		if r.Data["record_kind"] == systemExtensionKindFile && r.Data["access_error"] != nil {
-			hasAccessError = true
-			errMsg, _ := r.Data["access_error"].(string)
-			if errMsg == "" {
-				t.Errorf("access_error message is empty")
-			}
-		}
 		if r.Data["record_kind"] == systemExtensionKindExtension {
 			t.Errorf("no extension records expected when db.plist is a symlink, got: %#v", r.Data)
 		}
 	}
-	if !hasAccessError {
-		t.Errorf("expected an access-error record when db.plist is a symlink; got %d records: %#v", len(recs), recs)
+	errRecs := recordsOfKind(recs, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["path"] != dbPath {
+		t.Fatalf("collection_error records = %v, want one for %s", errRecs, dbPath)
+	}
+	if msg, _ := errRecs[0].Data["error"].(string); !strings.Contains(msg, "not a regular file") {
+		t.Errorf("error = %q, want the not-a-regular-file text", msg)
 	}
 }
 
