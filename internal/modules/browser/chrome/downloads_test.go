@@ -1109,6 +1109,58 @@ func TestChromeDownloadsReadDirPrefixSurvivesError(t *testing.T) {
 		t.Fatalf("prefix lost: downloads=%d failures=%d status=%v", downloads, failures, status)
 	}
 }
+
+// A profile directory that becomes a symlink after enumeration fails at
+// acquisition. The collection_error record keeps the refused component, the
+// account and the chrome_profile (R10).
+func TestChromeDownloadsAcquisitionFailureKeepsRefusedComponent(t *testing.T) {
+	m, _ := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
+	profile := filepath.Join(m.homes[0], "Library", "Application Support", "Google", "Chrome", "Default")
+	m.readProfiles = func(dir *os.File) ([]os.DirEntry, error) {
+		entries, err := dir.ReadDir(-1)
+		if err != nil {
+			return entries, err
+		}
+		if err := os.Rename(profile, profile+"-target"); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(profile+"-target", profile); err != nil {
+			return nil, err
+		}
+		return entries, nil
+	}
+	records, err := collectTestRecords(t, t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range records {
+		if r.Data["record_kind"] != "collection_error" {
+			continue
+		}
+		if !strings.HasPrefix(r.Data["error"].(string), "acquisition: ") {
+			t.Fatalf("unexpected collection_error %v", r.Data)
+		}
+		found = true
+		link, ok := r.Data["refused_component"].(map[string]any)
+		if !ok || link["path"] != profile || link["target"] != profile+"-target" || link["target_followed"] != false {
+			t.Fatalf("refused component lost: %v", r.Data)
+		}
+		if id := link["identity"].(collection.FileIdentity); id.Mode&unix.S_IFMT != unix.S_IFLNK || id.Inode == 0 {
+			t.Fatalf("missing link identity: %v", id)
+		}
+		if r.Username != filepath.Base(m.homes[0]) {
+			t.Fatalf("username = %q", r.Username)
+		}
+		if cp, _ := r.Data["chrome_profile"].(map[string]any); cp["directory"] != "Default" || cp["browser"] != "Chrome" {
+			t.Fatalf("chrome_profile = %v", r.Data["chrome_profile"])
+		}
+	}
+	if !found {
+		t.Fatal("no acquisition collection_error record")
+	}
+}
+
 func TestChromeDownloadsAncestorSymlinkEvidence(t *testing.T) {
 	m, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
 	library := filepath.Join(m.homes[0], "Library")

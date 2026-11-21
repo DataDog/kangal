@@ -78,7 +78,9 @@ Kangal could not acquire, open or read. The record has the shape of the shared
 source, and `data.error` is `<stage>: <error text>`. The stage is
 `browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
 `sqlite_integrity`. The status record has a `source_errors` entry under the
-same path.
+same path. `username` is the account of the home. The record also has
+`data.chrome_profile`, and `data.refused_component` when a path component of
+the source is a symlink that Kangal did not follow, at any stage.
 
 ### `source_evidence`
 
@@ -613,9 +615,9 @@ Missing association key required to join the table; unassociated rows are visibl
 
 ### `data.refused_component`
 
-**Source:** Refused source-path component, on `source_evidence`
+**Source:** Refused source-path component, on `collection_error` and `source_evidence`
 
-Full source link `path`, `target`, `identity`, and `target_followed=false`; no target read
+Full source link `path`, `target`, `identity`, and `target_followed=false`; no target read. It comes for every failed stage whose error is a refused symlink component
 
 ### `data.refused_component.identity`
 

@@ -76,13 +76,19 @@ func (s *downloadsState) logFailure(path, stage string, err error) {
 	log.Debug().Str("module", downloadsModuleName).Str("path", path).Str("stage", stage).Err(err).Msg("chrome_downloads: source evidence is partial")
 }
 
-// sourceFailure records one whole source that failed (R1): a browser root,
-// a profile directory or a History database that Kangal could not acquire
-// or open. A source_evidence record keeps the evidence after the
+// sourceFailure records one whole source that failed (R1, R10): a browser
+// root, a profile directory or a History database that Kangal could not
+// acquire or open. The collection_error record has the account, the
+// chrome_profile and, for a refused symlink path component of any stage,
+// refused_component. A source_evidence record keeps the evidence after the
 // collection_error record. It returns only a sink error.
 func (s *downloadsState) sourceFailure(info profileInfo, path, stage string, err error, evidence map[string]any) error {
 	s.logFailure(path, stage, err)
-	if e := s.st.SourceFailure(path, path, stage, err); e != nil {
+	fields := map[string]any{"chrome_profile": map[string]any{"directory": info.profileName, "browser": info.browserName}}
+	if refused := refusedComponent(err); refused != nil {
+		fields["refused_component"] = refused
+	}
+	if e := s.st.Fail(collection.Failure{Source: path, Path: path, Stage: stage, Err: err, Username: info.username, Fields: fields}); e != nil {
 		return e
 	}
 	return s.evidenceRecord(info, path, stage, err, evidence)
@@ -112,6 +118,12 @@ func (s *downloadsState) schemaIssue(info profileInfo, path string, err error, e
 // acquisition data or the table. It does nothing when evidence is nil. It
 // returns only a sink error.
 func (s *downloadsState) evidenceRecord(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	if refused := refusedComponent(err); refused != nil {
+		if evidence == nil {
+			evidence = map[string]any{}
+		}
+		evidence["refused_component"] = refused
+	}
 	if evidence == nil {
 		return nil
 	}
@@ -137,14 +149,14 @@ func acquisitionEvidence(acquired map[string]any) map[string]any {
 	return map[string]any{"acquisition": acquired}
 }
 
-// refusedComponentEvidence returns the evidence of a source_evidence record
-// for a path component that is a symlink, or nil for another error.
-func refusedComponentEvidence(err error) map[string]any {
+// refusedComponent returns the evidence of a path component that is a
+// symlink, which Kangal did not follow, or nil for another error.
+func refusedComponent(err error) map[string]any {
 	var link *collection.FileSymlinkError
 	if !errors.As(err, &link) {
 		return nil
 	}
-	return map[string]any{"refused_component": map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}}
+	return map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}
 }
 
 // excludedProfileSymlink records one symlinked profile directory, which
@@ -207,7 +219,7 @@ func (s *downloadsState) collect(m downloadsModule) error {
 				continue
 			}
 			if err != nil {
-				if err = s.sourceFailure(info, root, "browser_discovery", err, refusedComponentEvidence(err)); err != nil {
+				if err = s.sourceFailure(info, root, "browser_discovery", err, nil); err != nil {
 					return err
 				}
 				continue
