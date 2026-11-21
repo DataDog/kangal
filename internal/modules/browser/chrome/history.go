@@ -156,25 +156,21 @@ func buildDynamicQuery(ctx context.Context, db *sql.DB) (string, []string, map[s
 		return "", nil, nil, errUnsupportedHistorySchema
 	}
 
+	// Column names come from the database, so each one is quoted. This keeps
+	// a column with an unusual name instead of rejecting the table.
 	var selectParts []string
 	var columnNames []string
 	columnTypes := make(map[string]string)
 
 	for _, col := range visitsCols {
-		if !browser.IsSafeSQLIdentifier(col.Name) {
-			return "", nil, nil, fmt.Errorf("visits table contains invalid column name %q", col.Name)
-		}
-		selectParts = append(selectParts, fmt.Sprintf("v.%s", col.Name))
+		selectParts = append(selectParts, "v."+browser.QuoteIdentifier(col.Name))
 		prefixedName := "v_" + col.Name
 		columnNames = append(columnNames, prefixedName)
 		columnTypes[prefixedName] = col.DBType
 	}
 
 	for _, col := range urlsCols {
-		if !browser.IsSafeSQLIdentifier(col.Name) {
-			return "", nil, nil, fmt.Errorf("urls table contains invalid column name %q", col.Name)
-		}
-		selectParts = append(selectParts, fmt.Sprintf("u.%s", col.Name))
+		selectParts = append(selectParts, "u."+browser.QuoteIdentifier(col.Name))
 		prefixedName := "u_" + col.Name
 		columnNames = append(columnNames, prefixedName)
 		columnTypes[prefixedName] = col.DBType

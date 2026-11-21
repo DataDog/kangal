@@ -185,7 +185,7 @@ A NULL BLOB has null `hex` and `base64` members and length zero. The cookie
 BLOB object has no `value` member. Empty strings stay empty; a nonempty string
 of five or fewer code points receives the `*****` suffix.
 
-The query requires `creation_utc` and valid unquoted SQL column identifiers. Schema changes can cause a query to fail.
+The query requires `creation_utc`. Kangal quotes each column name, so it keeps a column with an unusual name. Schema changes can cause a query to fail.
 
 ### `data.cookie_db`
 

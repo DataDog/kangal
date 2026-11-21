@@ -83,7 +83,7 @@ A column list or row query failure stops only that table. It adds to `table_erro
 
 Empty output with `partial: false` does not prove that no permissions exist.
 
-Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure. Kangal does not read a symbolic link, a FIFO or another file type.
+Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link, a FIFO or another file type gives an `open` failure, and Kangal does not read it.
 
 Kangal reads at most 8 MiB of `PushNotifications.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
@@ -233,7 +233,6 @@ SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_
 
 The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
 
-
 ### `data.plist_file_size`
 
 **Source:** `PushNotifications.plist` file metadata
@@ -257,6 +256,7 @@ The reason that Kangal did not read the rest of the file. It is on the same reco
 **Source:** Derived
 
 Always `true`. It is on the same records as `plist_truncated`. The status record counts these records in `evidence_partial_emitted`.
+
 ### `data.parse_error`
 
 **Source:** Plist decoder

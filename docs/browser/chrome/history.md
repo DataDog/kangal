@@ -482,7 +482,6 @@ Eight uppercase hexadecimal digits with `0x` prefix
 
 ### `data.v_transition.core_type`
 
-
 **Source:** Low eight bits
 
 Decoded label for the low eight bits, or `unknown(N)` for an unknown core type.
@@ -508,7 +507,6 @@ Chrome encodes how a user navigated to a URL in the lower 8 bits of the `transit
 | 10 | `keyword_generated` | URL generated from a keyword search with replacement |
 
 ### `data.v_transition.qualifiers`
-
 
 **Source:** Recognised high bits
 

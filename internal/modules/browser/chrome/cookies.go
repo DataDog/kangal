@@ -244,15 +244,16 @@ func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath
 
 	colNames := make([]string, len(cols))
 	colDBTypes := make([]string, len(cols))
+	selectParts := make([]string, len(cols))
 	for i, c := range cols {
-		if !browser.IsSafeSQLIdentifier(c.Name) {
-			return 0, 0, fmt.Errorf("cookies table contains invalid column name %q", c.Name)
-		}
 		colNames[i] = c.Name
 		colDBTypes[i] = c.DBType
+		// A column name comes from the database, so quote it. This keeps a
+		// column with an unusual name instead of rejecting the table.
+		selectParts[i] = browser.QuoteIdentifier(c.Name)
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM cookies ORDER BY creation_utc DESC", browser.JoinSelectParts(colNames))
+	query := fmt.Sprintf("SELECT %s FROM cookies ORDER BY creation_utc DESC", browser.JoinSelectParts(selectParts))
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to query cookies table: %w", err)

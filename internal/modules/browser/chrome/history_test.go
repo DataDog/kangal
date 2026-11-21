@@ -56,3 +56,66 @@ func TestRecordModule(t *testing.T) {
 		t.Errorf("module = %q, want registered name %q", got, want)
 	}
 }
+
+// oddColumn is a column name with a space and a double quote. Kangal must
+// quote it and keep its values.
+const oddColumn = `odd "col" name`
+
+// TestStreamHistoryRowsKeepsUnusualColumnNames checks that a column name
+// that is not a plain identifier is quoted and kept, and that the table
+// is not rejected.
+func TestStreamHistoryRowsKeepsUnusualColumnNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "History")
+	writeSQLiteFixture(t, path,
+		`CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, "odd ""col"" name" TEXT)`,
+		`CREATE TABLE visits(id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, "odd ""col"" name" TEXT)`,
+		`INSERT INTO urls VALUES(1, 'https://example.com', 'url-odd')`,
+		`INSERT INTO visits VALUES(1, 1, 13217451500000000, 'visit-odd')`)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open history database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var records []types.Record
+	_, _, err = streamHistoryRows(t.Context(), db, profileInfo{username: "alice", profileName: "Default"}, path, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream history: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+	data := records[0].Data
+	if data["u_"+oddColumn] != "url-odd" || data["v_"+oddColumn] != "visit-odd" {
+		t.Errorf("record = %v, want the values of the unusual columns", data)
+	}
+}
+
+// TestStreamCookieRowsKeepsUnusualColumnNames checks that a cookies column
+// name that is not a plain identifier is quoted and kept.
+func TestStreamCookieRowsKeepsUnusualColumnNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Cookies")
+	writeSQLiteFixture(t, path,
+		`CREATE TABLE cookies(creation_utc INTEGER, host_key TEXT, name TEXT, "odd ""col"" name" TEXT)`,
+		`INSERT INTO cookies VALUES(13217451500000000, '.example.com', 'sid', 'cookie-odd')`)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open cookies database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	var records []types.Record
+	_, _, err = streamCookieRows(t.Context(), db, profileInfo{username: "alice", profileName: "Default"}, path, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream cookies: %v", err)
+	}
+	if len(records) != 1 || records[0].Data[oddColumn] != "cookie-odd" {
+		t.Fatalf("records = %v, want one record with the unusual column value", records)
+	}
+}

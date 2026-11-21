@@ -16,6 +16,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -81,7 +83,8 @@ func TestChromeExtensionsSymlinkedFilesAreNotRead(t *testing.T) {
 			item = rec.Data
 		}
 	}
-	if item == nil || !strings.Contains(item["manifest_error"].(string), "symbolic link") || item["evidence_partial"] != true {
+	manifestErr, _ := item["manifest_error"].(string)
+	if item == nil || !strings.Contains(manifestErr, "symbolic link") || item["evidence_partial"] != true {
 		t.Errorf("manifest record = %v, want manifest_error for the symbolic link and evidence_partial", item)
 	}
 }
@@ -102,14 +105,39 @@ func TestChromeExtensionsFIFOManifestDoesNotBlock(t *testing.T) {
 	}
 	useChromeHomes(t, home)
 
-	done := make(chan []types.Record, 1)
+	// The goroutine must not call t.Fatal, so it sends the records and the
+	// error back, and the test goroutine checks them.
+	type result struct {
+		recs []types.Record
+		err  error
+	}
+	run := newTestCollectionRun(t, extensionsModule{})
+	done := make(chan result, 1)
 	go func() {
-		recs, _ := collectDataRecords(t, t.Context(), extensionsModule{})
-		done <- recs
+		var recs []types.Record
+		err := extensionsModule{}.Stream(t.Context(), run, func(rec types.Record) error {
+			recs = append(recs, rec)
+			return nil
+		})
+		done <- result{recs: recs, err: err}
 	}()
 	select {
-	case recs := <-done:
-		if len(recs) != 1 || !strings.Contains(recs[0].Data["manifest_error"].(string), "not a regular file") {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("Stream = %v", res.err)
+		}
+		if verr := statustest.Validate(res.recs); verr != nil {
+			t.Errorf("status record: %v", verr)
+		}
+		recs := res.recs
+		if n := len(recs); n > 0 && recs[n-1].Data["record_kind"] == collection.StatusRecordKind {
+			recs = recs[:n-1]
+		}
+		var manifestErr string
+		if len(recs) == 1 {
+			manifestErr, _ = recs[0].Data["manifest_error"].(string)
+		}
+		if len(recs) != 1 || !strings.Contains(manifestErr, "not a regular file") {
 			t.Errorf("records = %v, want one record with a manifest_error for the FIFO", recs)
 		}
 	case <-time.After(10 * time.Second):
