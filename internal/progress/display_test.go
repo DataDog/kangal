@@ -201,16 +201,33 @@ func TestImageFromAnswer(t *testing.T) {
 		name, answer string
 		want         ImageProtocol
 	}{
-		{"kitty", "\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.39.1)\x1b\\" + da1, ImageKitty},
-		{"ghostty", "\x1b_Gi=31;OK\x1b\\\x1bP>|ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"kitty", "\x1bP>|kitty(0.39.1)\x1b\\" + da1, ImageKitty},
+		{"ghostty", "\x1bP>|ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"Ghostty in capitals", "\x1bP>|Ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"WezTerm", "\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\" + da1, ImageKitty},
 		{"iTerm2", "\x1bP>|iTerm2 3.5.14\x1b\\" + da1, ImageITerm2},
-		{"Terminal.app", da1, ImageNone},
+		{"unknown name", "\x1bP>|XTerm(390)\x1b\\" + da1, ImageNone},
+		{"Terminal.app: DA1 only", da1, ImageNone},
+		// Kangal sends no Kitty graphics query, so a Kitty answer alone
+		// does not decide.
+		{"Kitty answer only", "\x1b_Gi=31;OK\x1b\\" + da1, ImageNone},
 		{"no answer", "", ImageNone},
 	}
 	for _, test := range tests {
 		if got := imageFromAnswer([]byte(test.answer)); got != test.want {
 			t.Errorf("%s: imageFromAnswer() = %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+// Terminal.app does not know APC sequences and prints their payload. Thus
+// the query must not contain a Kitty graphics query.
+func TestImageQueryHasNoAPC(t *testing.T) {
+	if strings.Contains(imageQuery, "\x1b_") {
+		t.Errorf("imageQuery %q contains an APC sequence", imageQuery)
+	}
+	if imageQuery != "\x1b[>q\x1b[c" {
+		t.Errorf("imageQuery = %q, want XTVERSION and DA1 only", imageQuery)
 	}
 }
 

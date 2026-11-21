@@ -45,12 +45,14 @@ func imageFromEnv(getenv func(string) string) ImageProtocol {
 	return ImageNone
 }
 
-// imageQuery asks the terminal three things. They are a Kitty graphics query
-// for a 1 x 1 image, the terminal name and version (XTVERSION), and the
-// primary device attributes. Almost all terminals answer the last one, so the
-// reader knows when to stop. Otherwise the read stops after answerTimeout. A
-// terminal that does not know a query does not answer it.
-const imageQuery = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>q\x1b[c"
+// imageQuery asks the terminal for two answers. XTVERSION (CSI > q) gives
+// the terminal name and version. The primary device attributes (CSI c) tell
+// the reader when to stop, because almost all terminals answer them. If no
+// device attributes come, the read stops after answerTimeout. A terminal
+// ignores a CSI query that it does not know. The query has no Kitty graphics
+// query: that is an APC sequence, and Terminal.app prints the payload of an
+// APC sequence.
+const imageQuery = "\x1b[>q\x1b[c"
 
 // answerTimeout bounds the wait for the terminal's answer to imageQuery.
 // The reader waits for the device attributes answer, which most terminals
@@ -98,14 +100,22 @@ func daComplete(answer []byte) bool {
 	return false
 }
 
-// imageFromAnswer reads the terminal's answer to imageQuery. A Kitty "OK"
-// gives Kitty graphics; an XTVERSION answer that names iTerm2 gives iTerm2
-// inline images.
+// xtversionPrefix starts the XTVERSION answer: DCS > | name ST.
+const xtversionPrefix = "\x1bP>|"
+
+// imageFromAnswer reads the terminal name from the XTVERSION answer in
+// answer. kitty, Ghostty and WezTerm give Kitty graphics. iTerm2 gives iTerm2
+// inline images. A different name, or no XTVERSION answer, gives no image.
 func imageFromAnswer(answer []byte) ImageProtocol {
+	i := bytes.Index(answer, []byte(xtversionPrefix))
+	if i < 0 {
+		return ImageNone
+	}
+	name := strings.ToLower(string(answer[i+len(xtversionPrefix):]))
 	switch {
-	case bytes.Contains(answer, []byte("\x1b_Gi=31;OK")):
+	case strings.HasPrefix(name, "kitty"), strings.HasPrefix(name, "ghostty"), strings.HasPrefix(name, "wezterm"):
 		return ImageKitty
-	case bytes.Contains(answer, []byte("\x1bP>|iTerm2")):
+	case strings.HasPrefix(name, "iterm2"):
 		return ImageITerm2
 	}
 	return ImageNone
