@@ -1146,7 +1146,7 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 		recs := collectDyldEnvironment(t, overrides)
 		var dsclErrors int
 		for _, r := range recs {
-			if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "exit status 1" {
+			if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "exec: exit status 1" {
 				dsclErrors++
 			}
 		}
@@ -1162,7 +1162,7 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 			t.Errorf("carrier = %v, Username = %q, want the home and no user name", carrier, variables[0].Username)
 		}
 		status := dyldStatusRecord(t, recs)
-		if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "exit status 1"}) {
+		if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "exec: exit status 1"}) {
 			t.Errorf("status partial/source_errors = %v/%v, want true and the dscl error", status.Data["partial"], status.Data["source_errors"])
 		}
 	})
@@ -1259,8 +1259,10 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 		if !errors.Is(err, cause) || len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationCancelled {
 			t.Fatalf("Stream = %+v, %v; want only the cancelled status record and the cause", recs, err)
 		}
-		if got := recs[0].Data["source_errors"]; got != nil {
-			t.Errorf("source_errors = %v, want none: a cancelled dscl is not a source failure", got)
+		// R12: a cancelled dscl is not a source failure. Finish keeps the
+		// custom cause under source_errors["context"].
+		if got := recs[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": cause.Error()}) {
+			t.Errorf("source_errors = %v, want only the cancel cause: a cancelled dscl is not a source failure", got)
 		}
 	})
 }

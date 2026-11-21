@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -310,8 +311,51 @@ func TestStatusFinishCancelled(t *testing.T) {
 	if data["termination"] != collection.TerminationCancelled || data["partial"] != true {
 		t.Errorf("termination = %v, partial = %v", data["termination"], data["partial"])
 	}
-	if _, ok := data["source_errors"]; ok {
-		t.Errorf("source_errors = %v, want none for a cancellation", data["source_errors"])
+	// R12: a custom cause is kept once under source_errors["context"].
+	if got := data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": "operator stop"}) {
+		t.Errorf("source_errors = %#v, want the cause under context", got)
+	}
+}
+
+// R12: a plain context.Canceled or DeadlineExceeded cause tells the analyst
+// nothing more than termination, so Finish writes no source_errors entry. A
+// cause that wraps one of them has more text, so Finish keeps it.
+func TestStatusFinishCancelCause(t *testing.T) {
+	interrupt := errors.New("signal: interrupt")
+	deadline, stop := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer stop()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want any
+	}{
+		{name: "plain cancel", ctx: cancelledContext(nil)},
+		{name: "plain canceled cause", ctx: cancelledContext(context.Canceled)},
+		{name: "plain deadline", ctx: deadline},
+		{name: "plain deadline cause", ctx: cancelledContext(context.DeadlineExceeded)},
+		{name: "wrapped canceled", ctx: cancelledContext(fmt.Errorf("operator stop: %w", context.Canceled)),
+			want: map[string]string{"context": "operator stop: context canceled"}},
+		{name: "custom cause passed as err", ctx: cancelledContext(interrupt), err: fmt.Errorf("walk: %w", interrupt),
+			want: map[string]string{"context": "signal: interrupt"}},
+		{name: "custom cause and other error", ctx: cancelledContext(errors.New("stop")), err: errors.New("decode failed"),
+			want: map[string]string{"example": "decode failed", "context": "stop"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			_ = st.Finish(tc.ctx, tc.err)
+			got, present := sink.status(t).Data["source_errors"]
+			if tc.want == nil {
+				if present {
+					t.Errorf("source_errors = %#v, want none", got)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("source_errors = %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1060,6 +1104,129 @@ func TestStatusSourceFailureWithAddsFields(t *testing.T) {
 	}
 	if got := sink.status(t).Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"profiles": "run: exit status 3"}) {
 		t.Errorf("source_errors = %#v", got)
+	}
+}
+
+// R10: Fail is the one failure call. It sets the collection_error envelope
+// Username and keeps Fields as descriptive keys.
+func TestStatusFailSetsUsernameAndFields(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	fields := map[string]any{"uid": "501"}
+	err := st.Fail(collection.Failure{
+		Source: "/Users/alice/Library/x", Path: "/Users/alice/Library/x", Stage: "open",
+		Err: errors.New("permission denied"), Username: "alice", Fields: fields,
+	})
+	if err != nil {
+		t.Fatalf("Fail = %v", err)
+	}
+	if err := st.Fail(collection.Failure{Source: "dscl", Stage: "run", Err: errors.New("exit status 1")}); err != nil {
+		t.Fatalf("Fail = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"record_kind": collection.ErrorRecordKind, "source": "/Users/alice/Library/x", "path": "/Users/alice/Library/x",
+		"error": "open: permission denied", "uid": "501",
+	}
+	if got := sink.records[0].Data; !reflect.DeepEqual(got, want) {
+		t.Errorf("data = %#v, want %#v", got, want)
+	}
+	if sink.records[0].Username != "alice" || sink.records[0].SourcePath != "/Users/alice/Library/x" {
+		t.Errorf("Username = %q, SourcePath = %q, want alice and the path", sink.records[0].Username, sink.records[0].SourcePath)
+	}
+	if sink.records[1].Username != "" {
+		t.Errorf("Username = %q, want empty without Failure.Username", sink.records[1].Username)
+	}
+	if len(fields) != 1 {
+		t.Errorf("fields = %#v, want the caller key only", fields)
+	}
+	wantErrors := map[string]string{"/Users/alice/Library/x": "open: permission denied", "dscl": "run: exit status 1"}
+	if got := sink.status(t).Data["source_errors"]; !reflect.DeepEqual(got, wantErrors) {
+		t.Errorf("source_errors = %#v, want %#v", got, wantErrors)
+	}
+}
+
+func TestStatusFailEmptyErrorText(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	if err := st.Fail(collection.Failure{Source: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sink.records[0].Data["error"]; got != "the source failed without error text" {
+		t.Errorf("error = %v, want the empty-error text", got)
+	}
+}
+
+func TestStatusSourceFailureWithEqualsFail(t *testing.T) {
+	a, b := &recordSink{}, &recordSink{}
+	fields := map[string]any{"raw_output": "x"}
+	if err := collection.NewStatus(statusTestEnvelope(), a.fn).SourceFailureWith("/p", "/p", "open", errors.New("x"), fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.NewStatus(statusTestEnvelope(), b.fn).Fail(collection.Failure{Source: "/p", Path: "/p", Stage: "open", Err: errors.New("x"), Fields: fields}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.records, b.records) {
+		t.Errorf("SourceFailureWith = %#v, Fail = %#v", a.records, b.records)
+	}
+}
+
+func TestStatusFailPanicsOnReservedKey(t *testing.T) {
+	for _, key := range statusExtraReservedKeys {
+		t.Run(key, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Fail with key %q did not panic", key)
+				}
+				if sink.calls != 0 {
+					t.Errorf("callback calls = %d, want 0 after the panic", sink.calls)
+				}
+			}()
+			_ = st.Fail(collection.Failure{Source: "/p", Err: errors.New("x"), Fields: map[string]any{key: "v"}})
+		})
+	}
+}
+
+func TestCancelledFailure(t *testing.T) {
+	// A real exit error from a process that a signal stopped.
+	signalled := exec.Command("/bin/sh", "-c", "kill -9 $$")
+	signalErr := signalled.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(signalErr, &exitErr) {
+		t.Fatalf("signalled Run = %v, want *exec.ExitError", signalErr)
+	}
+	exitStatus := exec.Command("/bin/sh", "-c", "exit 3").Run()
+
+	done := cancelledContext(errors.New("operator stop"))
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{name: "live ctx, canceled", ctx: context.Background(), err: context.Canceled},
+		{name: "live ctx, deadline (own timeout)", ctx: context.Background(), err: fmt.Errorf("run: %w", context.DeadlineExceeded)},
+		{name: "live ctx, signal", ctx: context.Background(), err: signalErr},
+		{name: "done ctx, no error", ctx: done},
+		{name: "done ctx, canceled", ctx: done, err: fmt.Errorf("run: %w", context.Canceled), want: true},
+		{name: "done ctx, deadline", ctx: done, err: context.DeadlineExceeded, want: true},
+		{name: "done ctx, cause", ctx: done, err: fmt.Errorf("walk: %w", context.Cause(done)), want: true},
+		{name: "done ctx, signal exit error", ctx: done, err: signalErr, want: true},
+		{name: "done ctx, signal: killed text", ctx: done, err: errors.New("signal: killed"), want: true},
+		{name: "done ctx, canceled text", ctx: done, err: errors.New("run: context canceled"), want: true},
+		{name: "done ctx, cause text", ctx: done, err: errors.New("walk: operator stop"), want: true},
+		{name: "done ctx, exit status", ctx: done, err: exitStatus},
+		{name: "done ctx, permission denied", ctx: done, err: errors.New("open /Users: permission denied")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := collection.CancelledFailure(tc.ctx, tc.err); got != tc.want {
+				t.Errorf("CancelledFailure = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

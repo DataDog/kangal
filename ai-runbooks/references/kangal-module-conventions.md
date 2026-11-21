@@ -200,13 +200,17 @@ section is the author rule for the same schema.
   `collection_error` and `excluded_entry` records included. No code calls
   `fn` directly.
 - A whole source that fails goes through
-  `st.SourceFailure(source, path, stage, err)` (OUT-7). A path excluded by
-  design goes through `st.Excluded(counter, path, reason)`. These are the
-  only ways to write those two record kinds. `st.SourceFailureWith` and
-  `st.ExcludedWith` take one more argument, a map of other descriptive keys
-  for the record (for example the raw output of a failed command). They
-  panic on a reserved key: `record_kind`, `source`, `error`, `path`,
-  `reason`, `stage`, `kind` or `evidence_partial`.
+  `st.Fail(collection.Failure{Source, Path, Stage, Err, Username, Fields})`
+  (OUT-7). A path excluded by design goes through
+  `st.Excluded(counter, path, reason)`. These are the only ways to write
+  those two record kinds. `Failure.Username` (optional) sets the
+  `collection_error` envelope `Username`. `Failure.Fields` and the extra
+  argument of `st.ExcludedWith` are other descriptive keys for the record
+  (for example the raw output of a failed command). They panic on a
+  reserved key: `record_kind`, `source`, `error`, `path`, `reason`,
+  `stage`, `kind` or `evidence_partial`. `st.SourceFailure(source, path,
+  stage, err)` and `st.SourceFailureWith(..., fields)` are thin wrappers of
+  `st.Fail` with no username.
 - Every exit path ends in `return st.Finish(ctx, err)`. Only `Finish`
   writes the status record (OUT-3, CHK-7).
 - `Status` is safe for concurrent use. Goroutines share the one `st`.
@@ -220,6 +224,15 @@ section is the author rule for the same schema.
   records once the context is done. `Finish` treats that rejection as the
   cancellation and returns `context.Cause(ctx)` (`context.DeadlineExceeded`
   maps to `termination: "cancelled"`).
+- Cancellation is not a source failure (R12). When
+  `collection.CancelledFailure(ctx, err)` is true (ctx is done and err is
+  `context.Canceled`, `context.DeadlineExceeded`, `context.Cause(ctx)` or a
+  command stopped by a signal, also by its text), the module writes no
+  `source_errors` entry and no `collection_error` record for it. `Finish`
+  writes the cancel cause once to `source_errors["context"]` when
+  `context.Cause(ctx)` is a custom cause, that is, not exactly
+  `context.Canceled` or `context.DeadlineExceeded`. A module's own command
+  timeout while ctx is live is a source failure.
 - On CLI interrupt the status may not reach output; a provider may skip its
   summary on cancellation, but the module still attempts its own.
 
@@ -404,7 +417,9 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   every case except a decode failure whose raw bytes the record keeps in
   full (see "Raw kept is not partial" below).
 - A whole source that fails calls
-  `st.SourceFailure(source, path, stage, err)`. A whole source is a
+  `st.Fail(collection.Failure{Source, Path, Stage, Err, Username, Fields})`
+  (or its wrappers `st.SourceFailure` / `st.SourceFailureWith`). A whole
+  source is a
   directory, a command with no usable output, a provider the module opens
   itself, or a file that is the only source of the module. `SourceFailure`
   writes `source_errors[source] = "<stage>: <err>"` (OUT-4 keys) and emits
@@ -412,8 +427,13 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `{record_kind: "collection_error", source, error[, path]}`, where `error`
   is `"<stage>: <err>"` and `event_time_desc` is
   `collection_time (source error)`. The record has no `stage` key. Other
-  descriptive keys come only from `st.SourceFailureWith`. Return its error at once when it is not nil (ACQ-8). This is
-  required, also in a module that only logged the failure before.
+  descriptive keys come only from `Failure.Fields`, and the envelope
+  `Username` only from `Failure.Username`. Return its error at once when it
+  is not nil (ACQ-8). This is required, also in a module that only logged
+  the failure before.
+- A failure that the cancellation caused is not a source failure (R12):
+  skip it when `collection.CancelledFailure(ctx, err)` is true. `Finish`
+  keeps a custom cancel cause in `source_errors["context"]`.
 - A single item that fails keeps its item record, with its `<stage>_error`
   and `evidence_partial: true`, an `_errors` counter (`st.Add`) and an issue
   (`st.Issue`). It gets no `collection_error` record.

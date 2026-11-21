@@ -154,13 +154,19 @@ func TestEmitHomeDiscoveryFailuresCancelledEmitsNothing(t *testing.T) {
 	if !errors.Is(err, cause) || calls != 0 {
 		t.Errorf("err = %v, calls = %d, want the cause and no call", err, calls)
 	}
-	// The failure text is not lost: it is in source_errors of the status.
+	// R12: the dscl failure that the cancellation caused is no source
+	// failure. Another failure keeps its text in source_errors, and Finish
+	// keeps the custom cause.
 	var recs []types.Record
 	st = newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
-	_ = emitHomeDiscoveryFailures(ctx, st, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}})
+	_ = emitHomeDiscoveryFailures(ctx, st, []dsclDiscoveryIssue{
+		{Reason: "dscl_exec_failed", ParseError: "signal: killed"},
+		{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "permission denied"},
+	})
 	_ = st.Finish(ctx, nil)
-	if len(recs) != 1 || !reflect.DeepEqual(recs[0].Data["source_errors"], map[string]string{"dscl": "exec: signal: killed"}) {
-		t.Errorf("records = %v, want only the status with the dscl text in source_errors", recs)
+	want := map[string]string{"/Users": "list: permission denied", "context": "stop"}
+	if len(recs) != 1 || !reflect.DeepEqual(recs[0].Data["source_errors"], want) {
+		t.Errorf("records = %v, want only the status with source_errors %v", recs, want)
 	}
 }
 

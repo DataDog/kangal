@@ -41,16 +41,23 @@ func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 // emitHomeDiscoveryFailures records each failed discovery source with
 // st.SourceFailure (R1, OUT-7): a source_errors entry and a collection_error
 // record. The source is "dscl" or the users directory path, and the error
-// text is "<stage>: <error>". The record has the status envelope. When ctx
-// is done it emits nothing
-// and returns context.Cause(ctx): a cancellation is never a source failure.
-// The error text still goes to source_errors, so no failure text is lost.
+// text is "<stage>: <error>". The record has the status envelope.
+//
+// When ctx is done, it emits no record and returns context.Cause(ctx). A
+// failure that the cancellation caused (collection.CancelledFailure) is not
+// a source failure (R12): it writes nothing, and Finish records the cancel
+// cause. The text of another failure still goes to source_errors, so no
+// failure text is lost.
 func emitHomeDiscoveryFailures(ctx context.Context, st *collection.Status, issues []dsclDiscoveryIssue) error {
 	failures := homeDiscoveryFailures(issues)
 	sources := slices.Sorted(maps.Keys(failures))
 	if ctx.Err() != nil {
 		for _, source := range sources {
-			st.SourceError(source, failures[source].failureText())
+			issue := failures[source]
+			if collection.CancelledFailure(ctx, errors.New(issue.failureError())) {
+				continue
+			}
+			st.SourceError(source, issue.failureText())
 		}
 		return context.Cause(ctx)
 	}
@@ -95,11 +102,16 @@ func (issue dsclDiscoveryIssue) failurePath() string {
 // failureText is the source_errors text of a failed discovery source:
 // "<stage>: <error>", as st.SourceFailure writes it.
 func (issue dsclDiscoveryIssue) failureText() string {
-	text := issue.ParseError
-	if text == "" {
-		text = "the source failed without error text" // the text that st.SourceFailure writes
+	return issue.failureStage() + ": " + issue.failureError()
+}
+
+// failureError is the error text of a failed discovery source, or the text
+// that st.SourceFailure writes for an empty error.
+func (issue dsclDiscoveryIssue) failureError() string {
+	if issue.ParseError == "" {
+		return "the source failed without error text"
 	}
-	return issue.failureStage() + ": " + text
+	return issue.ParseError
 }
 
 // homeDiscoveryFailures returns each failed discovery source, keyed "dscl"

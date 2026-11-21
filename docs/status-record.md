@@ -131,6 +131,13 @@ When the module fails (`termination: failed`), the map also holds the error
 text of the module. The key is the last source that failed, or the module
 name when no source failed.
 
+A source that fails because the run stopped is not a failed source. It
+gets no entry and no `collection_error` record. When the run stopped with a
+specific cause, the map has the cause text under the key `context`, for
+example `"context": "signal: interrupt"`. A plain Ctrl-C cancellation or
+deadline gives no `context` entry: `termination: cancelled` tells you
+that.
+
 The field is present only when a source failed.
 
 ### `data.source_issues`
@@ -246,7 +253,9 @@ same fields:
 | `data.path` | The path of the source, when there is one. |
 
 A module can add other fields that describe the failure, for example the
-raw output of a failed command. The module page lists them.
+raw output of a failed command. The module page lists them. When the
+failed source belongs to one user, for example a file in a home directory,
+the record `username` is that user. Else `username` is `""`.
 `event_time` and `collected` are the time that the module started its run.
 `event_time_desc` is always `collection_time (source error)`.
 
@@ -259,6 +268,8 @@ key. These failures do not get a `collection_error` record:
   and the failure is only in `source_errors`.
 - A failed shared provider. The module records it only in its status
   record.
+- A source that failed because the run stopped. See
+  [`data.source_errors`](#datasource_errors).
 
 ## `excluded_entry` records
 

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -983,7 +984,8 @@ func TestShellStartupFilesUnlistedHomeCollected(t *testing.T) {
 	}
 }
 
-// A cancelled run returns its cause, never a dscl failure.
+// A cancelled run returns its cause, never a dscl failure (R12). Finish
+// keeps the custom cause under source_errors["context"].
 func TestShellStartupFilesCancelledDiscovery(t *testing.T) {
 	setHomeDiscoveryFixture(t, nil, nil, nil)
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -996,21 +998,31 @@ func TestShellStartupFilesCancelledDiscovery(t *testing.T) {
 	if !errors.Is(err, cause) || len(recs) != 1 {
 		t.Fatalf("collect = %+v, %v; want only the status record and the cause", recs, err)
 	}
-	if recs[0].Data["termination"] != collection.TerminationCancelled || recs[0].Data["source_errors"] != nil {
-		t.Errorf("status = %v, want cancelled and no source_errors", recs[0].Data)
+	wantErrors := map[string]string{"context": cause.Error()}
+	if recs[0].Data["termination"] != collection.TerminationCancelled || !reflect.DeepEqual(recs[0].Data["source_errors"], wantErrors) {
+		t.Errorf("status = %v, want cancelled and source_errors %v", recs[0].Data, wantErrors)
 	}
 }
 
 // A dscl failure is a failed source: one collection_error record, a
 // source_errors entry and partial, and the run continues with the homes.
+// A fake dscl exits 1 with a live context, so the failure is a real source
+// failure and not a cancellation.
 func TestShellStartupFilesDsclFailure(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".zshrc")
 	writeShellFile(t, path, []byte("export FIXTURE=1\n"))
-	targets := shellStartupTargetsFor([]userHome{{Home: home, UID: 502}}, []dsclDiscoveryIssue{
-		{Reason: "dscl_deadline_exceeded", ParseError: "context deadline exceeded"},
-		{Home: "/Users/Shared", Reason: "users_shared"},
-	})
+	oldCommand := homeDiscoveryCommand
+	t.Cleanup(func() { homeDiscoveryCommand = oldCommand })
+	homeDiscoveryCommand = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
+	}
+	_, dsclIssues := dsclUsersDetailed(t.Context())
+	if len(dsclIssues) != 1 || dsclIssues[0].Reason != "dscl_exec_failed" {
+		t.Fatalf("dscl issues = %+v, want one dscl_exec_failed", dsclIssues)
+	}
+	targets := shellStartupTargetsFor([]userHome{{Home: home, UID: 502}}, append(dsclIssues,
+		dsclDiscoveryIssue{Home: "/Users/Shared", Reason: "users_shared"}))
 	targets.SystemRoots = []string{t.TempDir()}
 	mod := shellStartupModule{targetsResolver: func(context.Context) shellStartupTargets { return targets }}
 	recs, err := collectSystemTestModule(t.Context(), mod, nil)
@@ -1021,14 +1033,14 @@ func TestShellStartupFilesDsclFailure(t *testing.T) {
 	findShellRecord(t, files, path)
 	var dsclErrors int
 	for _, r := range files {
-		if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "context deadline exceeded" {
+		if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "exec: exit status 1" {
 			dsclErrors++
 		}
 	}
 	if dsclErrors != 1 {
 		t.Errorf("dscl collection_error records = %d, want 1", dsclErrors)
 	}
-	if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "context deadline exceeded"}) {
+	if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "exec: exit status 1"}) {
 		t.Errorf("status partial/source_errors = %v/%v, want true and the dscl error", status.Data["partial"], status.Data["source_errors"])
 	}
 	if status.Data["homes_excluded"] != 1 || status.Data["accounts_excluded"] != 0 {

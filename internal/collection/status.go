@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os/exec"
 	"reflect"
 	"slices"
 	"sort"
@@ -107,8 +108,8 @@ var (
 		"enrichment": true,
 	}
 
-	// extraFieldReservedKeys are the keys that the fields of
-	// SourceFailureWith and ExcludedWith must not have.
+	// extraFieldReservedKeys are the keys that the fields of Fail and
+	// ExcludedWith must not have.
 	extraFieldReservedKeys = map[string]bool{
 		"record_kind":      true,
 		"source":           true,
@@ -229,35 +230,86 @@ func (s *Status) Emit(rec types.Record) error {
 	return nil
 }
 
-// SourceFailure records one whole source that failed (R1). It writes
-// "<stage>: <err>" to source_errors[source], joined like SourceError, and
-// emits a collection_error record through Emit. The record has the status
-// envelope, the event_time_desc ErrorEventTimeDesc and the path as its
-// source path. path is optional. SourceFailure returns the error of Emit.
-func (s *Status) SourceFailure(source, path, stage string, err error) error {
-	return s.SourceFailureWith(source, path, stage, err, nil)
+// Failure is one whole source that failed (R1, R10). Source is the
+// source_errors key. Path is optional; it is the record path and source
+// path. Stage is optional; it is the first part of the error text. Username
+// is optional; it is the collection_error envelope username. Fields are
+// optional descriptive keys of the collection_error record, for example the
+// raw output of a failed command. Fields must not have a reserved key:
+// record_kind, source, error, path, reason, stage, kind or evidence_partial.
+type Failure struct {
+	Source, Path, Stage string
+	Err                 error
+	Username            string
+	Fields              map[string]any
 }
 
-// SourceFailureWith is SourceFailure with more descriptive keys in the
-// collection_error record, for example the raw output of a failed command.
-// fields can be nil. SourceFailureWith panics when fields has a reserved
-// key: record_kind, source, error, path, reason, stage, kind or
-// evidence_partial. It does not change fields.
-func (s *Status) SourceFailureWith(source, path, stage string, err error, fields map[string]any) error {
-	checkExtraFields("SourceFailureWith", fields)
+// Fail records one whole source that failed (R1, R10). It writes
+// "<stage>: <err>" to source_errors[f.Source], joined like SourceError, and
+// emits a collection_error record through Emit. The record has the status
+// envelope, the event_time_desc ErrorEventTimeDesc, f.Path as its source
+// path, f.Username as its username when not empty, and f.Fields as more
+// keys. Fail panics when f.Fields has a reserved key. It does not change
+// f.Fields. It returns the error of Emit.
+func (s *Status) Fail(f Failure) error {
+	checkExtraFields("Fail", f.Fields)
 	text := emptySourceErrorText
-	if err != nil && err.Error() != "" {
-		text = err.Error()
+	if f.Err != nil && f.Err.Error() != "" {
+		text = f.Err.Error()
 	}
-	if stage != "" {
-		text = stage + ": " + text
+	if f.Stage != "" {
+		text = f.Stage + ": " + text
 	}
-	s.SourceError(source, text)
-	data := withExtraFields(fields, map[string]any{"record_kind": ErrorRecordKind, "source": source, "error": text})
-	if path != "" {
-		data["path"] = path
+	s.SourceError(f.Source, text)
+	data := withExtraFields(f.Fields, map[string]any{"record_kind": ErrorRecordKind, "source": f.Source, "error": text})
+	if f.Path != "" {
+		data["path"] = f.Path
 	}
-	return s.Emit(s.envelopeRecord(path, ErrorEventTimeDesc, data))
+	rec := s.envelopeRecord(f.Path, ErrorEventTimeDesc, data)
+	if f.Username != "" {
+		rec.Username = f.Username
+	}
+	return s.Emit(rec)
+}
+
+// SourceFailure is Fail with no username and no fields.
+func (s *Status) SourceFailure(source, path, stage string, err error) error {
+	return s.Fail(Failure{Source: source, Path: path, Stage: stage, Err: err})
+}
+
+// SourceFailureWith is Fail with fields and no username. fields can be nil.
+func (s *Status) SourceFailureWith(source, path, stage string, err error, fields map[string]any) error {
+	return s.Fail(Failure{Source: source, Path: path, Stage: stage, Err: err, Fields: fields})
+}
+
+// CancelledFailure reports whether err is a failure that the done ctx
+// caused (R12): ctx is done, and err is context.Canceled,
+// context.DeadlineExceeded, context.Cause(ctx), or a command that a signal
+// stopped ("signal: killed"). An error with one of these texts also counts. Such a failure is not a source failure: the
+// module does not record it with Fail or SourceError. Finish records the
+// cancel cause. CancelledFailure is false while ctx is live, also for a
+// DeadlineExceeded of the module's own timeout: that timeout is a source
+// failure. It is false for a nil err.
+func CancelledFailure(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() == nil {
+		return false
+	}
+	if isContextError(ctx, err) {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ProcessState != nil && !exitErr.Exited() {
+		return true
+	}
+	// An error that lost its type (for example a text kept from an
+	// earlier step) is matched by its text.
+	text := err.Error()
+	for _, marker := range []string{"signal: killed", context.Canceled.Error(), context.DeadlineExceeded.Error(), context.Cause(ctx).Error()} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // Excluded records one path that the module does not collect by design
@@ -272,7 +324,7 @@ func (s *Status) Excluded(counter, path, reason string) error {
 
 // ExcludedWith is Excluded with more descriptive keys in the excluded_entry
 // record. fields can be nil. ExcludedWith panics when fields has a reserved
-// key (see SourceFailureWith). It does not change fields.
+// key (see Failure). It does not change fields.
 func (s *Status) ExcludedWith(counter, path, reason string, fields map[string]any) error {
 	if !strings.HasSuffix(counter, "_excluded") || counter == "_excluded" {
 		panic(fmt.Sprintf("collection status: counter %q does not end in _excluded", counter))
@@ -495,7 +547,9 @@ func (s *Status) AddUnifiedLogSummary(q UnifiedLogQuery, sum UnifiedLogSummary) 
 //     context.Cause(ctx) when ctx is done, else the sink error.
 //  2. termination is cancelled when ctx is done, else failed when err is not
 //     nil, else completed. The text of a non-context err goes to
-//     source_errors.
+//     source_errors. When ctx is done with a custom cause (not exactly
+//     context.Canceled or context.DeadlineExceeded), the cause text goes
+//     to source_errors["context"] (R12).
 //  3. On a callback error, Finish returns context.Cause(ctx) when ctx is
 //     done, else the wrapped callback error.
 //  4. After the status record, Finish returns context.Cause(ctx) when ctx is
@@ -533,6 +587,9 @@ func (s *Status) Finish(ctx context.Context, err error) error {
 	if err != nil && !isContextError(ctx, err) {
 		s.recordRunErrorLocked(err.Error())
 	}
+	if cause := context.Cause(ctx); customCause(cause) {
+		s.sourceErrorLocked("context", cause.Error())
+	}
 	rec := s.recordLocked(termination)
 	s.mu.Unlock()
 
@@ -558,6 +615,14 @@ func (s *Status) recordRunErrorLocked(text string) {
 		}
 	}
 	s.sourceErrorLocked(cmp.Or(s.lastStage, s.env.Module), text)
+}
+
+// customCause reports whether cause is a cancel cause with more text than
+// termination: not nil and not exactly context.Canceled or
+// context.DeadlineExceeded (R12).
+func customCause(cause error) bool {
+	//nolint:errorlint // R12 keeps every cause that is not exactly the plain sentinel.
+	return cause != nil && cause != context.Canceled && cause != context.DeadlineExceeded
 }
 
 func isContextError(ctx context.Context, err error) bool {

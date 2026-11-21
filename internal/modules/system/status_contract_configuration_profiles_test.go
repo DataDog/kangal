@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -79,7 +80,8 @@ func TestConfigProfilesCancelDuringCommand(t *testing.T) {
 	if st.Data["termination"] != collection.TerminationCancelled {
 		t.Errorf("termination = %v, want cancelled", st.Data["termination"])
 	}
-	if _, ok := st.Data["source_errors"]; ok {
-		t.Errorf("source_errors = %#v, want none for a cancellation", st.Data["source_errors"])
+	// R12: no source failure; Finish keeps the custom cause.
+	if got := st.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": cause.Error()}) {
+		t.Errorf("source_errors = %#v, want only the cancel cause", got)
 	}
 }

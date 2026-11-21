@@ -1739,15 +1739,15 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 		{
 			name:             "dscl failure alone",
 			issues:           []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "exit status 1"}},
-			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"}},
-			wantSourceErrors: map[string]string{"dscl": "exit status 1"},
+			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"}},
+			wantSourceErrors: map[string]string{"dscl": "exec: exit status 1"},
 			wantPartial:      true,
 		},
 		{
 			name:             "users directory failure alone",
 			usersDirErr:      errors.New("permission denied"),
-			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"}},
-			wantSourceErrors: map[string]string{"/Users": "permission denied"},
+			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"}},
+			wantSourceErrors: map[string]string{"/Users": "list: permission denied"},
 			wantPartial:      true,
 		},
 		{
