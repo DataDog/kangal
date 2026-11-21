@@ -1331,3 +1331,96 @@ func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
 		t.Errorf("status partial = %#v, want true", status.Data["partial"])
 	}
 }
+
+// fakeModeFileInfo is an os.FileInfo with a different mode.
+type fakeModeFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (f fakeModeFileInfo) Mode() os.FileMode { return f.mode }
+
+// setBTMStoreFstat replaces the Fstat step of readBTMStore for one test.
+func setBTMStoreFstat(t *testing.T, fn func(*os.File) (os.FileInfo, error)) {
+	t.Helper()
+	old := btmStoreFstat
+	btmStoreFstat = fn
+	t.Cleanup(func() { btmStoreFstat = old })
+}
+
+// writeBTMStoreFixture writes data to a store file and returns its path and
+// its Lstat baseline.
+func writeBTMStoreFixture(t *testing.T, name string, data []byte) (string, os.FileInfo) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, fi
+}
+
+// A store that grows after the Fstat check is still found above the limit:
+// the read takes one byte more than the limit, so the tail is never lost
+// without an oversize error.
+func TestReadBTMStoreGrowthAfterFstatIsOversize(t *testing.T) {
+	path, lstat := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00 small"))
+	setBTMStoreFstat(t, func(f *os.File) (os.FileInfo, error) {
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		grow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer grow.Close()
+		if _, err := grow.Write(bytes.Repeat([]byte("A"), maxPlistFileBytes)); err != nil {
+			return nil, err
+		}
+		return fi, nil
+	})
+	raw, err := readBTMStore(path, lstat)
+	var oversize *btmStoreOversizeError
+	if !errors.As(err, &oversize) {
+		t.Fatalf("readBTMStore() = %d bytes, %v, want *btmStoreOversizeError", len(raw), err)
+	}
+	if len(oversize.Prefix) != maxPlistFileBytes {
+		t.Errorf("prefix length = %d, want %d", len(oversize.Prefix), maxPlistFileBytes)
+	}
+	if oversize.OriginalSize <= maxPlistFileBytes {
+		t.Errorf("OriginalSize = %d, want above %d", oversize.OriginalSize, maxPlistFileBytes)
+	}
+}
+
+// A stale Lstat baseline of another file gives opened_file_mismatch.
+func TestReadBTMStoreOpenedFileMismatch(t *testing.T) {
+	path, _ := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	_, other := writeBTMStoreFixture(t, "other.btm", []byte("bplist00"))
+	_, err := readBTMStore(path, other)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+	}
+}
+
+// A descriptor that Fstat reports as not regular gives non_regular_file, and
+// the content is not read.
+func TestReadBTMStoreNonRegularAfterOpen(t *testing.T) {
+	path, lstat := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	setBTMStoreFstat(t, func(f *os.File) (os.FileInfo, error) {
+		fi, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		return fakeModeFileInfo{FileInfo: fi, mode: os.ModeNamedPipe | 0o600}, nil
+	})
+	raw, err := readBTMStore(path, lstat)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "non_regular_file" || raw != nil {
+		t.Fatalf("readBTMStore() = %q, %v, want no content and non_regular_file", raw, err)
+	}
+}

@@ -1536,6 +1536,31 @@ func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 			t.Errorf("partial = %v, source_issues = %v, want true and one shell_startup_partial issue", status.Data["partial"], issues)
 		}
 	})
+	// A path-keyed source error names the path once in the issue text.
+	t.Run("nested shell source error names the path once", func(t *testing.T) {
+		var status types.Record
+		const path = "/Users/alice/.zshrc"
+		w := &dyldEnvironmentWalk{
+			stats: &dyldEnvironmentStats{shellStartupStatus: map[string]any{
+				"partial":       true,
+				"source_errors": map[string]string{path: "read: permission denied"},
+			}},
+			st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error { status = r; return nil }),
+		}
+		w.addShellStartupPartial()
+		w.addStatus()
+		if err := w.st.Finish(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		issues := dyldIssues(status)
+		if len(issues) != 1 {
+			t.Fatalf("source_issues = %v, want one", issues)
+		}
+		text, _ := issues[0]["error"].(string)
+		if strings.Count(text, path) != 1 {
+			t.Errorf("issue error = %q, want the path %s once", text, path)
+		}
+	})
 }
 
 // A launchd plist or app bundle in a home names the home's directory-service

@@ -57,11 +57,11 @@ This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `cro
 
 ## Data formatting
 
-- **File records:** carry `content_raw` (full file body) and a content `sha1`. The file body preserves comments, env assignments, blank lines, and any unrecognised content verbatim — analysts grep `content_raw` rather than per-line records to find such evidence.
+- **File records:** carry `content_raw` (full file body) and a content `sha1`. The file body keeps comments, env assignments, blank lines, and any unrecognised content verbatim. To find such evidence, search `content_raw`, not the per-line records.
 - **Job records:** structured fields are populated from the parsed line. `raw_line` always preserves the untrimmed source line for forensic ground truth.
 - **Schedules:** standard 5-field schedules are stored as both the joined `schedule` string and split fields (`minute`, `hour`, `day_of_month`, `month`, `day_of_week`). Special schedules (`@daily`, `@reboot`, `@every_second`, `@<seconds>`) are stored in `special_schedule`, with the numeric form additionally surfaced via `numeric_seconds`.
 - **Command options vs command:** leading `-n`/`-q`/`--` tokens are extracted into `command_options`; the remainder is the literal `command`. Unknown dash-prefixed tokens are preserved in `command`.
-- **Percent payloads:** the first unescaped `%` in the command splits into `command_before_percent` and `stdin_payload_after_percent`; an escaped `\%` is preserved as part of the command and does not trigger the split.
+- **Percent payloads:** the first unescaped `%` in the command splits into `command_before_percent` and `stdin_payload_after_percent`. An escaped `\%` stays in the command and does not split it.
 - **File metadata:** common fields (`path`, `mode`, `size`, `mod_time`, `birth_time`, `uid`, `gid`, `owner_user`, `owner_group`, `hostname`, optional `sha1`, `symlink_target`) are nested under `data.file`.
 - **Access control content:** `cron.allow`/`cron.deny` records include `content_raw`, `sha1`, and parsed users.
 - **Command streams:** Kangal keeps the full `crontab -l` stdout and stderr, with no size limit. Each stream has `_base64`, `_sha1` and `_original_length` keys. The `_raw` key holds the text when it is valid UTF-8. The stdout keys start with `command_output`. The stderr keys start with `command_stderr`.
@@ -558,7 +558,7 @@ macOS links `/var/at/tabs` and `/usr/lib/cron/tabs` to `/private/var/at/tabs`. K
 
 **Source:** Derived — Go error text
 
-Error text of the failed source, after the stage. Only `collection_error` records include this field. The stages are `lstat` and `read_dir` for a path, the command for a `crontab -l` run (for example `crontab -l: exit status 1: …`), and `lookup` for the account lookup. The account lookup text also holds the user ID of the account that runs Kangal and the fallback name `uid:<n>`. That name labels the records of the account. A normal user runs `crontab -l` without `-u`, so Kangal does not pass this name to the command.
+Error text of the failed source, after the stage. Only `collection_error` records include this field. The stages are `lstat` and `read_dir` for a path, and `lookup` for the account lookup. For a `crontab -l` run, the stage is the command, for example `crontab -l: exit status 1: …`. The account lookup text also holds the user ID of the account that runs Kangal and the fallback name `uid:<n>`. That name labels the records of the account. A normal user runs `crontab -l` without `-u`, so Kangal does not pass this name to the command.
 
 ### `data.files_emitted`
 

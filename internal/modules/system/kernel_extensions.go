@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -85,6 +86,8 @@ type kextCounts struct {
 	kextsEmitted    int
 	policyAnomalies int
 	statErrors      int
+	// loadedWithoutBundle counts the loaded_kext records.
+	loadedWithoutBundle int
 }
 
 // addTo writes the counters. collect writes the _excluded counters, so addTo
@@ -92,6 +95,7 @@ type kextCounts struct {
 func (c *kextCounts) addTo(st *collection.Status) {
 	st.Add("kexts_emitted", c.kextsEmitted)
 	st.Add("policy_anomalies_emitted", c.policyAnomalies)
+	st.Add("loaded_without_bundle_emitted", c.loadedWithoutBundle)
 	st.Add("duplicates_excluded", 0)
 	st.Add("directories_excluded", 0)
 	st.Add("policy_databases_excluded", 0)
@@ -129,6 +133,11 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 		if err := st.SourceFailureWith("kmutil", kmutilPath, "showloaded", kmutilErr, kmutilOutputFields(kmutilOut)); err != nil {
 			return err
 		}
+	} else if len(dirs) > 0 {
+		// R17: keep the full output of a successful run on the status.
+		for key, value := range kmutilOutputFields(kmutilOut) {
+			st.Set(key, value)
+		}
 	}
 	userPolicy, mdmPolicy, policyFailures, policyAbsent := buildKextPolicy(ctx)
 	if err := ctx.Err(); err != nil {
@@ -145,7 +154,14 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 	log.Debug().Int("dir_count", len(dirs)).Int("loaded_kexts", len(loaded)).Int("user_policy_entries", len(userPolicy)).Int("mdm_policy_entries", len(mdmPolicy)).Msg("kernel_extensions: resolved sources")
 
 	seen := make(map[string]struct{})
+	// matched holds the bundle IDs of loaded kexts that have a bundle record.
+	matched := make(map[string]struct{})
 	emit := func(rec types.Record) error {
+		if rec.Data["load_status"] == "loaded" {
+			if id, ok := rec.Data["bundle_id"].(string); ok {
+				matched[id] = struct{}{}
+			}
+		}
 		if _, statFailed := rec.Data["stat_error"]; statFailed {
 			counts.statErrors++
 			st.Issue(collection.Issue{Kind: "stat", Path: rec.SourcePath, Error: fmt.Sprint(rec.Data["stat_error"])})
@@ -227,6 +243,10 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 		}
 	}
 
+	if err := emitLoadedWithoutBundle(st, loaded, matched, counts); err != nil {
+		return err
+	}
+
 	// Emit synthetic records for anomalous KextPolicy rows stored under sentinel
 	// keys (e.g. "<scan_error>", "<empty_bundle_id>:TEAMID"). These rows can
 	// indicate DB tampering or corruption and must not be silently dropped.
@@ -266,6 +286,53 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 	}
 
 	log.Debug().Int("kexts_emitted", counts.kextsEmitted).Msg("kernel_extensions: finished collection")
+	return nil
+}
+
+// loadedKextRecordKind is the record kind of a loaded kext that has no
+// bundle in the scan directories.
+const loadedKextRecordKind = "loaded_kext"
+
+// emitLoadedWithoutBundle emits one loaded_kext record for each kext that
+// kmutil reports as loaded and that has no bundle record. Such a kext is
+// loaded, but Kangal found no bundle for it in the scan directories. The
+// records are in kmutil index order.
+func emitLoadedWithoutBundle(st *collection.Status, loaded map[string]kextLoadEntry, matched map[string]struct{}, counts *kextCounts) error {
+	ids := make([]string, 0, len(loaded))
+	for id := range loaded {
+		if _, ok := matched[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := loaded[ids[i]], loaded[ids[j]]
+		if a.Index != b.Index {
+			return a.Index < b.Index
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		rec := types.Record{
+			Module:        kextModuleName,
+			Category:      kextCategory,
+			Collected:     time.Now().UTC(),
+			Tool:          "kangal",
+			ToolVersion:   types.Version,
+			EventTimeDesc: "loaded kext without bundle",
+			SourcePath:    kmutilPath,
+			Data: map[string]any{
+				"record_kind":    loadedKextRecordKind,
+				"bundle_id":      id,
+				"load_status":    "loaded",
+				"bundle_on_disk": false,
+				"kmutil":         loaded[id].toMap(),
+			},
+		}
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		counts.loadedWithoutBundle++
+	}
 	return nil
 }
 
@@ -574,7 +641,7 @@ func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, []byte, erro
 	return result, out, nil
 }
 
-// kmutilOutputFields keeps the full combined output of a failed kmutil run:
+// kmutilOutputFields keeps the full combined output of a kmutil run:
 // kmutil_output when it is valid UTF-8, else kmutil_output_base64.
 func kmutilOutputFields(out []byte) map[string]any {
 	if utf8.Valid(out) {

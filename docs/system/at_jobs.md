@@ -73,7 +73,7 @@ This module adds:
 ## Data formatting
 
 - **Filename decoding (Apple):** `sscanf("%c%5lx%8lx")` → queue + 5 hex job id + 8 hex schedule, e.g. `a0001a019bdcd2`.
-- **Body parsing (phased):** preamble (`#!`, `# atrun`, `# mail`, `umask`, Apple `export VAR=value` with physical-line continuations); generated `cd … || { … }` wrapper (including multiline cwd); post-wrapper `OLDPWD` boilerplate; then user command lines.
+- **Body parsing (phased):** Kangal parses the body in four phases. The first phase is the preamble: `#!`, `# atrun`, `# mail`, `umask`, and Apple `export VAR=value` lines with physical-line continuations. The second phase is the generated `cd … || { … }` wrapper, also with a multiline working directory. The third phase is the `OLDPWD` boilerplate after the wrapper. The last phase is the user command lines.
 - **Execution state:** derived from mode bits and decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
 - **Reconciliation:** `seen_in_file` / `seen_in_atq` with fingerprint `queue|job_id` or POSIX `job_id|decimal` when queue is absent.
 - **Command enrichment:** `atq -v` once per run and `at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).

@@ -725,7 +725,7 @@ Why Kangal kept only a prefix of the store. It gives the store size and the read
 
 **Source:** Filesystem metadata
 
-Size of the store in bytes, from `Lstat` or `Fstat`, whichever is larger. Same condition as `skip_reason`.
+Size of the store in bytes: the largest of the `Lstat` size, the `Fstat` size and the bytes read. A store that grows during the read can be larger. Same condition as `skip_reason`.
 
 ### `data.raw_btm_prefix_sha1`
 

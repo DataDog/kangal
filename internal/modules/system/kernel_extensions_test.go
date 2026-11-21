@@ -593,9 +593,19 @@ func TestKernelExtensionsNotLoaded(t *testing.T) {
 	))
 	setKextScanDirs(t, []string{dir})
 
-	recs, err := collectKextTestRecords(t.Context(), t)
+	all, err := collectKextTestRecords(t.Context(), t)
 	if err != nil {
 		t.Fatalf("Stream failed: %v", err)
+	}
+	// com.other.Kext is loaded with no bundle on disk: a loaded_kext record.
+	if ghosts := recordsOfKind(all, loadedKextRecordKind); len(ghosts) != 1 || ghosts[0].Data["bundle_id"] != "com.other.Kext" {
+		t.Errorf("loaded_kext records = %v, want one for com.other.Kext", ghosts)
+	}
+	var recs []types.Record
+	for _, rec := range all {
+		if rec.Data["record_kind"] == nil {
+			recs = append(recs, rec)
+		}
 	}
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
@@ -1816,4 +1826,70 @@ func collectKextTestRecords(ctx context.Context, t *testing.T) ([]types.Record, 
 		out = append(out, rec)
 	}
 	return out, err
+}
+
+// TestKernelExtensionsLoadedWithoutBundle verifies that a successful kmutil
+// run keeps its full output on the status record, and that a loaded kext with
+// no bundle in the scan directories gives a loaded_kext record.
+func TestKernelExtensionsLoadedWithoutBundle(t *testing.T) {
+	const (
+		uuidFoo   = "11223344-1122-3344-5566-112233445566"
+		uuidGhost = "AABBCCDD-1122-3344-5566-112233445566"
+	)
+	output := "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n" +
+		"   1    0 0x0000000000000000 0x00001000 0x00001000 com.example.Foo (1.0.0) " + uuidFoo + " <>\n" +
+		"   2    0 0x0000000000000000 0x00002000 0x00002000 com.example.Ghost (6.6.6) " + uuidGhost + " <1>\n"
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	injectKmutil(t, output)
+	makeKextBundle(t, dir, "com.example.Foo", stubInfoPlist("com.example.Foo", "Foo", "1.0.0", "Foo"))
+	setKextScanDirs(t, []string{dir})
+
+	all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	if verr := statustest.Validate(all); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	loaded := recordsOfKind(all, "loaded_kext")
+	if len(loaded) != 1 {
+		t.Fatalf("loaded_kext records = %v, want one for com.example.Ghost", loaded)
+	}
+	data := loaded[0].Data
+	if data["bundle_id"] != "com.example.Ghost" || data["load_status"] != "loaded" || data["bundle_on_disk"] != false {
+		t.Errorf("loaded_kext data = %#v", data)
+	}
+	entry, _ := data["kmutil"].(map[string]any)
+	if entry["uuid"] != uuidGhost || entry["version"] != "6.6.6" {
+		t.Errorf("loaded_kext kmutil = %#v, want the Ghost load entry", data["kmutil"])
+	}
+	status := all[len(all)-1]
+	if status.Data["kmutil_output"] != output {
+		t.Errorf("status kmutil_output = %#v, want the full output", status.Data["kmutil_output"])
+	}
+	if status.Data["loaded_without_bundle_emitted"] != 1 {
+		t.Errorf("loaded_without_bundle_emitted = %#v, want 1", status.Data["loaded_without_bundle_emitted"])
+	}
+}
+
+// TestKernelExtensionsKmutilSuccessKeepsBinaryOutput verifies that a
+// successful kmutil run with output that is not valid UTF-8 keeps the bytes as
+// base64 on the status record.
+func TestKernelExtensionsKmutilSuccessKeepsBinaryOutput(t *testing.T) {
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	old := kmutilRunner
+	kmutilRunner = func(context.Context) ([]byte, error) { return []byte{0xff, 0xfe, 'x'}, nil }
+	t.Cleanup(func() { kmutilRunner = old })
+	setKextScanDirs(t, []string{dir})
+
+	all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	status := all[len(all)-1]
+	if status.Data["kmutil_output_base64"] != "//54" {
+		t.Errorf("status kmutil_output_base64 = %#v, want //54", status.Data["kmutil_output_base64"])
+	}
 }

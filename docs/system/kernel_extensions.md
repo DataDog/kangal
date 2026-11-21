@@ -16,7 +16,7 @@ Kernel extensions add code to the kernel. Installed bundles, reported load state
 
 Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. The collection uses canonical bundle targets; path and assessment checks do not prove benign code.[^source]
 
-The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. Malformed load lines can leave gaps without evidence records. Empty output does not prove that no extensions exist.
+The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. A loaded kext with no bundle in the scan directories gives a `loaded_kext` record. Malformed load lines give no load record, but the status keeps the full `kmutil` output. Empty output does not prove that no extensions exist.
 
 ## Tables used
 
@@ -26,7 +26,7 @@ These are implementation details, not a public Apple schema.[^source]
 
 ## Record kinds
 
-Bundle, placeholder and policy anomaly records have no `record_kind`. The other three kinds have one.
+Bundle, placeholder and policy anomaly records have no `record_kind`. The other four kinds have one.
 
 ### Bundle record
 
@@ -54,6 +54,17 @@ Each failed KextPolicy table gives one record. A cancellation does not give this
 
 The `kmutil` record also keeps the full combined output (stdout and stderr) of the failed run. The output is in `data.kmutil_output` when it is valid UTF-8. Otherwise, the bytes are in `data.kmutil_output_base64`.
 
+### `loaded_kext`
+
+One kext that `kmutil showloaded` reports as loaded, with no bundle record from the scan directories. Kangal found no bundle with this identifier on disk. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. Do not read it as malicious without other evidence.
+
+- `data.bundle_id`: the identifier from the `kmutil` row.
+- `data.load_status`: always `loaded`.
+- `data.bundle_on_disk`: always `false`.
+- `data.kmutil`: the parsed load record. See Load record.
+
+`source_path` is `/usr/bin/kmutil`. `event_time` is `0001-01-01T00:00:00Z`, because macOS exposes no load time. `event_time_desc` is `loaded kext without bundle`. The records are in `kmutil` index order.
+
 ### `excluded_entry`
 
 One bundle path that Kangal does not collect, because it resolves to a bundle that Kangal already collected. An example is a symlink to a bundle in another scan directory. `data.path` is the bundle path, and `data.reason` gives the bundle that Kangal collected. This record does not set `partial`.
@@ -66,6 +77,9 @@ This module adds:
 
 - `kexts_emitted`: bundle and stat-failure placeholder records.
 - `policy_anomalies_emitted`: policy anomaly records.
+- `loaded_without_bundle_emitted`: `loaded_kext` records.
+- `kmutil_output`: the full combined output (stdout and stderr) of a successful `kmutil` run, when it is valid UTF-8.
+- `kmutil_output_base64`: the same output as base64, when it is not valid UTF-8.
 - `duplicates_excluded`: bundle paths that resolve to a bundle already collected. Each one gives an `excluded_entry` record.
 - `directories_excluded`: scan directories that do not exist.
 - `policy_databases_excluded`: 1 when the KextPolicy database does not exist.
@@ -106,13 +120,22 @@ and keeps the file bytes instead. Large records use
 
 **Source:** Bundle-path metadata
 
-Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`.
+Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders, policy anomalies and `loaded_kext` records have `0001-01-01T00:00:00Z`.
 
 ### `event_time_desc`
 
 **Source:** Bundle-path metadata
 
-`kext bundle directory creation time`, `kext bundle directory modification time`, `kext bundle directory stat error`, or `kext policy anomaly`, for that shape. `collection_time (source error)` for `collection_error`, `collection_time (excluded entry)` for `excluded_entry`, and `collection_time (status record)` for the status record.
+| Value | Record |
+|---|---|
+| `kext bundle directory creation time` | Bundle record with a birth time. |
+| `kext bundle directory modification time` | Bundle record without a birth time. |
+| `kext bundle directory stat error` | Stat-failure placeholder. |
+| `kext policy anomaly` | Policy anomaly record. |
+| `loaded kext without bundle` | `loaded_kext` record. |
+| `collection_time (source error)` | `collection_error` record. |
+| `collection_time (excluded entry)` | `excluded_entry` record. |
+| `collection_time (status record)` | Status record. |
 
 ### `data.bundle_id`
 

@@ -861,7 +861,8 @@ func (w *dyldEnvironmentWalk) addShellStartupPartial() {
 	parts := make([]string, 0, len(reasons))
 	for _, r := range reasons {
 		part := r.Source
-		if r.Path != "" {
+		// PartialReasons sets Path to Source for a path key: name it once.
+		if r.Path != "" && r.Path != r.Source {
 			part += " " + r.Path
 		}
 		if r.Text != "" {

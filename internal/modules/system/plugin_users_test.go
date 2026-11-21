@@ -6,12 +6,17 @@
 package system
 
 import (
+	"context"
+	"errors"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"howett.net/plist"
+
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 func TestPluginAccountHomesPreservesUserScopeAndFailures(t *testing.T) {
@@ -82,5 +87,44 @@ func TestPluginAccountQueryRequestsParsedAttributes(t *testing.T) {
 		if !slices.Contains(pluginAccountQuery, attribute) {
 			t.Errorf("dscl query %q does not request %s", pluginAccountQuery, attribute)
 		}
+	}
+}
+
+// A failed identity, verify or close step on the /Users descriptor is a
+// whole-source failure, so its issue has a stage.
+func TestPluginHomesUsersDescriptorFailuresHaveStage(t *testing.T) {
+	failure := errors.New("injected failure")
+	for _, tc := range []struct {
+		stage string
+		set   func(*pluginUsersDirSteps)
+	}{
+		{stage: "identity", set: func(s *pluginUsersDirSteps) {
+			s.identity = func(*os.File) (collection.FileIdentity, error) { return collection.FileIdentity{}, failure }
+		}},
+		{stage: "verify", set: func(s *pluginUsersDirSteps) {
+			s.verify = func(context.Context, string, collection.FileIdentity, bool) error { return failure }
+		}},
+		{stage: "close", set: func(s *pluginUsersDirSteps) {
+			s.close = func(f *os.File) error { _ = f.Close(); return failure }
+		}},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			old := pluginUsersDir
+			t.Cleanup(func() { pluginUsersDir = old })
+			tc.set(&pluginUsersDir)
+			_, issues := discoverPluginHomes(t.Context())
+			var found bool
+			for _, issue := range issues {
+				if issue.Path == "/Users" && strings.Contains(issue.Error, failure.Error()) {
+					found = true
+					if issue.Stage != tc.stage {
+						t.Errorf("issue = %#v, want stage %q", issue, tc.stage)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("issues = %#v, want a /Users issue with the injected failure", issues)
+			}
+		})
 	}
 }

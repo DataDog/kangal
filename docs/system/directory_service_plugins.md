@@ -38,7 +38,7 @@ Raw output from the current odutil diagnostic, with capture and command errors.
 
 ### `collection_error`
 
-One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed: `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil, for example `open: …`. The [status record](../status-record.md) page describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
+One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../status-record.md) page describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
 
 ### `collection_status`
 

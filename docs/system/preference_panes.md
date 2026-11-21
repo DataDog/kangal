@@ -40,7 +40,7 @@ One failed source: a root that Kangal could not open or read completely, or a fa
 The error text starts with the stage that failed:
 
 - For a root: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`.
-- For home discovery: `run` or `decode` for `dscl` (path `directory_service`), and `read directory` for `/Users`.
+- For home discovery: `run` or `decode` for `dscl` (path `directory_service`), and `read directory`, `identity`, `verify` or `close` for `/Users`.
 
 An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
 

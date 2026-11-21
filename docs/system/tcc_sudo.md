@@ -142,8 +142,8 @@ One part of a raw line that is too large for its sudo record. Right after that r
 
 - **Blobs and invalid UTF-8 text**: a cell becomes `{value, hex, base64, length, truncated, sha256}`. The retained forms stop at 4096 bytes. `length` and `sha256` cover the complete bytes. Example: the `csreq` column.[^7]
 - **Long text**: a text cell over 4096 bytes becomes `{value, length, truncated, sha256}`.
-- **Column names**: the module replaces a column name that has more than 4096 bytes, or that is not valid UTF-8, with the key `<prefix>…[<n> bytes, sha256:<hex>]`. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
-- **Column names with ` [<k>]`**: the key shows that a column name in the database is the same as a key that the module made. Examine the schema. This key is not sufficient to show that a person changed the database.
+- **Column names**: the module replaces some column names with the key `<prefix>…[<n> bytes, sha256:<hex>]`. This applies to a name that has more than 4096 bytes or that is not valid UTF-8. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
+- **Column names with ` [<k>]`**: the key shows a column name in the database that is the same as a key from the module. Examine the schema. This key is not sufficient to show that a person changed the database.
 - **Non-finite numbers and out-of-range dates**: a `REAL` that is NaN or infinite becomes the string `"NaN"`, `"+Inf"` or `"-Inf"`. A date outside years 0 to 9999 becomes an RFC 3339 string. `columns_values` describes each such cell with an RFC 6901 pointer into `columns`.
 - **Timestamps**: `last_modified` is Unix seconds. `event_time` is its UTC conversion, and `last_modified_raw` keeps the original value. `last_modified_time` repeats the conversion as a string when the value is an integer. The integer must fall between the first second of year 0 and the last second of year 9999.
 - **Timestamp edge values**: a value of 0 gives `1970-01-01T00:00:00Z`. A missing or null value gives the collection time. A value that is not an integer in that range also gives the collection time, and sets `last_modified_error: "out of range"`.
@@ -866,7 +866,7 @@ Scope outcome: Present only when the database file itself is a symbolic link. Th
 
 **Source:** Derived
 
-Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>`, `<n> rows past the 4096-row limit were not emitted` and `a component changed during staging, so the staged copy may be torn`.
+Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>` and `<n> rows past the 4096-row limit were not emitted`. Another example is `a component changed during staging, so the staged copy may be torn`.
 
 ### `data.record_kind`
 

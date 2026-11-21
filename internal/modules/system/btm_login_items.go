@@ -704,9 +704,8 @@ type btmParseResult struct {
 }
 
 // btmStoreNotReadError reports a store that Kangal does not read by design
-// (R18): a symbolic link, a file that is not regular, a file above the
-// file that changed between Lstat and open. Issue is the integrity_issues
-// value.
+// (R18): a symbolic link, a file that is not regular, or a file that changed
+// between Lstat and open. Issue is the integrity_issues value.
 type btmStoreNotReadError struct {
 	Issue  string
 	Reason string
@@ -715,8 +714,8 @@ type btmStoreNotReadError struct {
 func (e *btmStoreNotReadError) Error() string { return e.Reason }
 
 // btmStoreOversizeError reports a store above the BOUNDS limit. Prefix holds
-// the first maxPlistFileBytes bytes, and OriginalSize is the larger of the
-// Lstat and Fstat sizes.
+// the first maxPlistFileBytes bytes. OriginalSize is the largest of the
+// Lstat size, the Fstat size and the number of bytes read.
 type btmStoreOversizeError struct {
 	Path         string
 	Prefix       []byte
@@ -727,6 +726,9 @@ func (e *btmStoreOversizeError) Error() string {
 	return fmt.Sprintf("store %s is %d bytes, above the read limit of %d bytes; the record keeps the first %d bytes", e.Path, e.OriginalSize, maxPlistFileBytes, len(e.Prefix))
 }
 
+// btmStoreFstat is the Fstat step of readBTMStore. Tests replace it.
+var btmStoreFstat = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+
 // readBTMStore reads the store at path. lstat is the Lstat baseline of the
 // caller. A per-user store is user-writable and Kangal reads it as root, so
 // the read applies R18. The Lstat checks stop a symlink, a FIFO or a device
@@ -734,8 +736,8 @@ func (e *btmStoreOversizeError) Error() string {
 // between Lstat and open. O_CLOEXEC keeps the descriptor out of child
 // processes of other modules. A store that Kangal does not read by design
 // returns *btmStoreNotReadError. A store above the BOUNDS limit returns
-// *btmStoreOversizeError with a prefix of the limit size. Kangal never reads
-// more than the limit. Other errors are read failures.
+// *btmStoreOversizeError with a prefix of the limit size. Kangal reads at
+// most one byte more than the limit, and keeps only the limit. Other errors are read failures.
 func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	switch {
 	case lstat.Mode()&os.ModeSymlink != 0:
@@ -756,7 +758,7 @@ func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 			log.Debug().Err(cerr).Str("path", path).Msg("btm_login_items: close of store failed")
 		}
 	}()
-	fst, err := f.Stat()
+	fst, err := btmStoreFstat(f)
 	if err != nil {
 		return nil, fmt.Errorf("fstat %s: %w", path, err)
 	}
@@ -766,13 +768,16 @@ func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	if !os.SameFile(lstat, fst) {
 		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s changed between lstat and open; content not read", path)}
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxPlistFileBytes))
+	// Read one byte more than the limit: a file that grew after Fstat is
+	// then also found above the limit.
+	raw, err := io.ReadAll(io.LimitReader(f, maxPlistFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	// The Fstat size also finds a file that grew after Lstat.
-	if size := max(lstat.Size(), fst.Size()); size > maxPlistFileBytes {
-		return nil, &btmStoreOversizeError{Path: path, Prefix: raw, OriginalSize: size}
+	size := max(lstat.Size(), fst.Size(), int64(len(raw)))
+	if len(raw) > maxPlistFileBytes || size > maxPlistFileBytes {
+		return nil, &btmStoreOversizeError{Path: path, Prefix: raw[:min(len(raw), maxPlistFileBytes)], OriginalSize: size}
 	}
 	return raw, nil
 }

@@ -44,14 +44,14 @@ The module adds three issue kinds to `source_issues`. `read` is an entry that Ka
 ## Data formatting
 
 - **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (capped at 256 KiB with `truncated: true` when exceeded). `<date>` values are emitted as RFC3339Nano UTC strings.
-- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set — symlinks, non-regular files, or read failures) carry no `content_*` fields. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. When a file exceeds the read cap, `content_truncated: true` is set and the hash/content cover only the captured prefix.
+- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. When a file exceeds the read cap, `content_truncated: true` is set and the hash/content cover only the captured prefix.
 - **Timestamps**: `event_time`, and `file.mod_time` / `file.birth_time`, are RFC3339Nano UTC.
 
 Forensic considerations:
 
 - Rule action commands and arguments may reference attacker-controlled binaries or payloads; treat parsed `plist` content as untrusted and potentially sensitive.
 - Review rule and client records together. These records do not show whether the daemon ran the actions.
-- File `event_time` is the rule/marker creation time (birth time) when available, falling back to modification time — useful for placing the persistence mechanism on the incident timeline.
+- File `event_time` is the rule/marker creation time (birth time) when available, else the modification time. Use it to put the persistence mechanism on the incident timeline.
 - Use the file counts and all errors to check coverage. `dirs_scanned_count > 0` alone does not show an empty configuration.
 - Binary plist rules and non-UTF-8 content are preserved faithfully as base64; oversized files are captured up to a 4 MiB cap with `content_truncated: true`.
 
