@@ -221,10 +221,12 @@ func writeSafariDB(t *testing.T, home, rel string, statements ...string) string 
 
 func TestSafariNotificationsTableErrorDoesNotStopLaterTables(t *testing.T) {
 	home := t.TempDir()
-	// PRAGMA table_info(bad name) fails. The table comes first in
-	// sqlite_master.
+	// PRAGMA table_info fails for a virtual table whose module SQLite does
+	// not know. The table comes first in sqlite_master.
 	path := writeSafariDB(t, home, "Safari/PerSitePreferences.db",
-		`CREATE TABLE "bad name"(preference TEXT, value TEXT, domain TEXT);`,
+		`PRAGMA writable_schema = ON;`,
+		`INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql) VALUES('table', 'bad name', 'bad name', 0, 'CREATE VIRTUAL TABLE "bad name" USING kangal_no_such_module(preference, value, domain)');`,
+		`PRAGMA writable_schema = OFF;`,
 		`CREATE TABLE preference_values(preference TEXT, value TEXT, domain TEXT);`,
 		`INSERT INTO preference_values VALUES('PushNotifications', 'allow', 'example.com');`,
 	)

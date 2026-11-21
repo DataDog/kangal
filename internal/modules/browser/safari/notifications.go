@@ -8,7 +8,6 @@ package safari
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -80,21 +79,20 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	}
 
 	builder := newRecordBuilder(notificationsModuleName)
-	metadata := func(raw []byte, parseErr error) error {
+	metadata := func(add func(data map[string]any)) error {
 		rec := builder.buildMetadataRecord(plistPath, r.hostname, username, fi)
-		if raw != nil {
-			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
+		if add != nil {
+			add(rec.Data)
 		}
 		return r.emitCounted("metadata_emitted", rec)
 	}
 	root, raw, err := decodePlist(plistPath)
 	if err != nil {
-		var unparsed *browser.UnparsedError
-		if !errors.As(err, &unparsed) {
+		if !plistKeepsBytes(err) {
 			if err := r.sourceFailed(plistPath, plistStage(err), err); err != nil {
 				return err
 			}
-			return metadata(nil, nil)
+			return metadata(nil)
 		}
 		return r.plistFailure(plistPath, err, metadata)
 	}
@@ -107,7 +105,7 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 		return streamPlistArray(rv, plistPath, r.hostname, username, fi, emit)
 	default:
 		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want an array or a dictionary", root))
-		return metadata(raw, nil)
+		return metadata(func(data map[string]any) { browser.AddUnparsedBytes(data, "plist", raw, nil) })
 	}
 }
 
@@ -250,7 +248,7 @@ func streamNotificationTable(ctx context.Context, r *safariRun, db *sql.DB, tabl
 // getNotificationTableColumns retrieves the lower-case column names of a table.
 func getNotificationTableColumns(ctx context.Context, db *sql.DB, tableName string) (map[string]struct{}, error) {
 	cols := map[string]struct{}{}
-	rs, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	rs, err := db.QueryContext(ctx, "PRAGMA table_info("+browser.QuoteIdentifier(tableName)+")")
 	if err != nil {
 		return nil, fmt.Errorf("table_info %s: %w", tableName, err)
 	}
@@ -302,10 +300,10 @@ func findRelevantColumns(cols map[string]struct{}) (keyCol, valCol, domCol strin
 // streamNotificationRows queries and streams notification-related rows. A
 // row that cannot be scanned adds to row_scan_errors and an issue.
 func streamNotificationRows(ctx context.Context, r *safariRun, db *sql.DB, tableName, keyCol, valCol, domCol, dbPath, username string) error {
-	query := fmt.Sprintf(
-		"SELECT %s, %s, %s FROM %s WHERE lower(%s) LIKE '%%notification%%' OR lower(%s) LIKE '%%push%%'",
-		domCol, keyCol, valCol, tableName, keyCol, keyCol,
-	)
+	// Every identifier is quoted: the table name comes from the database.
+	dom, key, val := browser.QuoteIdentifier(domCol), browser.QuoteIdentifier(keyCol), browser.QuoteIdentifier(valCol)
+	query := "SELECT " + dom + ", " + key + ", " + val + " FROM " + browser.QuoteIdentifier(tableName) +
+		" WHERE lower(" + key + ") LIKE '%notification%' OR lower(" + key + ") LIKE '%push%'"
 
 	rs, err := db.QueryContext(ctx, query)
 	if err != nil {

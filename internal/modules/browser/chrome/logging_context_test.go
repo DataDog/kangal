@@ -25,7 +25,7 @@ func TestReadProfileMetadataLogsReadErrorContext(t *testing.T) {
 	t.Cleanup(func() { log.Logger = previous; zerolog.SetGlobalLevel(previousLevel) })
 	profile := t.TempDir()
 	path := filepath.Join(profile, "Preferences")
-	_, wantErr := os.ReadFile(path)
+	_, wantErr := os.Lstat(path)
 	readProfileMetadata(profile)
 	var event map[string]any
 	if err := json.Unmarshal(output.Bytes(), &event); err != nil {

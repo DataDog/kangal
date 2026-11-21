@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -314,9 +313,14 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 	if err != nil {
 		prefsPath := filepath.Join(info.profilePath, "Preferences")
 		var unparsed *browser.UnparsedError
-		if errors.As(err, &unparsed) {
+		var truncated *browser.TruncatedError
+		switch {
+		case errors.As(err, &unparsed):
 			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
-		} else {
+		case errors.As(err, &truncated):
+			log.Debug().Str("path", prefsPath).Msg("chrome_extensions: Preferences is larger than the read limit; keeping the bytes read")
+			err = emitTruncatedPreferences(st, info, prefsPath, truncated)
+		default:
 			err = readFailure(prefsPath, err)
 		}
 		if err != nil {
@@ -379,6 +383,20 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 			manifestPath := filepath.Join(extPath, versionEntry.Name(), "manifest.json")
 			manifest, mtime, err := readExtManifest(manifestPath)
 			var unparsed *browser.UnparsedError
+			var truncated *browser.TruncatedError
+			if errors.As(err, &truncated) {
+				// The record keeps the bytes read (R16). The rest of the
+				// file is not read, so the record is evidence_partial (R11).
+				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest is larger than the read limit; keeping the bytes read")
+				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+				browser.AddTruncatedBytes(data, "manifest", truncated)
+				if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
+					return err
+				}
+				emittedIDs[extID] = struct{}{}
+				count++
+				continue
+			}
 			if errors.As(err, &unparsed) {
 				// The record keeps the bytes of the manifest (R16), so it
 				// is not partial (R4).
@@ -504,37 +522,40 @@ func emitExtensionItemError(st *collection.Status, rb recordBuilder, info profil
 	return st.Emit(rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
 }
 
+// maxManifestFileBytes is the largest manifest.json that Kangal reads.
+const maxManifestFileBytes = 8 << 20 // BOUNDS: bytes read from one manifest.json
+
 // readExtManifest reads and parses a manifest.json, returning its contents and file mtime.
-// A decode failure is a *browser.UnparsedError that keeps the bytes (R16).
-// It opens the file once and uses the same descriptor for both Stat and Read to avoid
-// TOCTOU races between the mtime capture and the content read.
+// It opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxManifestFileBytes (R18). A larger file
+// is a *browser.TruncatedError that keeps the bytes read. A decode failure
+// is a *browser.UnparsedError that keeps the bytes (R16). The mtime comes
+// from the open descriptor.
 func readExtManifest(path string) (map[string]any, time.Time, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, time.Time{}, err
+	raw, fi, err := browser.ReadRegularNoFollow(path, maxManifestFileBytes)
+	var mtime time.Time
+	if fi != nil {
+		mtime = fi.ModTime().UTC()
 	}
-	defer f.Close()
-	fi, err := f.Stat()
 	if err != nil {
-		return nil, time.Time{}, err
-	}
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return nil, time.Time{}, err
+		return nil, mtime, err
 	}
 	var manifest map[string]any
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, fi.ModTime().UTC(), &browser.UnparsedError{Raw: raw, Err: fmt.Errorf("failed to parse manifest.json: %w", err)}
+		return nil, mtime, &browser.UnparsedError{Raw: raw, Err: fmt.Errorf("failed to parse manifest.json: %w", err)}
 	}
-	return manifest, fi.ModTime().UTC(), nil
+	return manifest, mtime, nil
 }
 
 // readPreferences reads and parses the profile's Preferences JSON file.
-// It returns nil and the error when the file cannot be read or parsed. A
-// decode failure is a *browser.UnparsedError that keeps the bytes (R16).
+// It opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPrefsFileSize (R18). It returns nil and
+// the error when the file cannot be read or parsed. A larger file is a
+// *browser.TruncatedError, and a decode failure is a *browser.UnparsedError.
+// Both keep the bytes read (R16).
 func readPreferences(profilePath string) (map[string]any, error) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, err := os.ReadFile(prefsPath)
+	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome_extensions: cannot read Preferences")
 		return nil, err
@@ -555,6 +576,22 @@ func emitUnparsedPreferences(st *collection.Status, info profileInfo, prefsPath 
 	st.Add("preferences_unparsed_count", 1)
 	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
 	browser.AddUnparsedBytes(data, "preferences", unparsed.Raw, unparsed.Err)
+	return emitPreferencesFile(st, info, prefsPath, data)
+}
+
+// emitTruncatedPreferences emits one preferences_file record that keeps the
+// first maxPrefsFileSize bytes of a Preferences file that is larger than
+// the read limit (R16, R11). The record has evidence_partial true, so the
+// status is partial. It returns only a sink error.
+func emitTruncatedPreferences(st *collection.Status, info profileInfo, prefsPath string, truncated *browser.TruncatedError) error {
+	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
+	browser.AddTruncatedBytes(data, "preferences", truncated)
+	return emitPreferencesFile(st, info, prefsPath, data)
+}
+
+// emitPreferencesFile emits one preferences_file record with data. It
+// returns only a sink error.
+func emitPreferencesFile(st *collection.Status, info profileInfo, prefsPath string, data map[string]any) error {
 	rec := newRecordBuilder(extensionsModuleName).buildRecord(prefsPath, info.hostname, info.username, info, time.Now().UTC(), "collection time", data)
 	return st.Emit(rec)
 }

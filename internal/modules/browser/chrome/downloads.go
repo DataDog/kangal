@@ -771,7 +771,7 @@ func downloadsHasColumn(cols []browser.ColumnInfo, name string) bool {
 	}
 	return false
 }
-func downloadsQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
+func downloadsQuote(name string) string { return browser.QuoteIdentifier(name) }
 func (s *downloadsState) eachRow(db *sql.DB, table string, cols []browser.ColumnInfo, clause string, args []any, fn func(map[string]any) error) error {
 	names := make([]string, len(cols))
 	for i, c := range cols {

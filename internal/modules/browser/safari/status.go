@@ -78,11 +78,16 @@ func (r *safariRun) sourceFailed(path, stage string, err error) error {
 }
 
 // plistStage returns the stage of a decodePlist error: decode for bytes
-// that did not decode, read for a read error, else open.
+// that did not decode, read for a read error or a file that is larger than
+// the read limit, else open.
 func plistStage(err error) string {
 	var unparsed *browser.UnparsedError
 	if errors.As(err, &unparsed) {
 		return "decode"
+	}
+	var truncated *browser.TruncatedError
+	if errors.As(err, &truncated) {
+		return "read"
 	}
 	var pathErr *fs.PathError
 	if errors.As(err, &pathErr) && pathErr.Op != "read" {
@@ -91,16 +96,33 @@ func plistStage(err error) string {
 	return "read"
 }
 
-// plistFailure handles a decodePlist error for path. When the bytes did not
-// decode, keep adds them to the record of the file (R16), and the file
-// counts in plist_unparsed_count (R4). Any other error is a failed source.
-// It returns only a sink error.
-func (r *safariRun) plistFailure(path string, err error, keep func(raw []byte, parseErr error) error) error {
+// plistKeepsBytes reports whether a decodePlist error keeps the bytes that
+// Kangal read: a decode failure or a file that is larger than the read
+// limit.
+func plistKeepsBytes(err error) bool {
+	var unparsed *browser.UnparsedError
+	var truncated *browser.TruncatedError
+	return errors.As(err, &unparsed) || errors.As(err, &truncated)
+}
+
+// plistFailure handles a decodePlist error for path. keep emits the record
+// of the file, and calls add on its data to keep the bytes read (R16).
+// When the bytes did not decode, the file counts in plist_unparsed_count
+// (R4). When the file is larger than the read limit, the record keeps the
+// bytes read with plist_truncated and evidence_partial (R11), so the status
+// is partial. Any other error is a failed source. It returns only a sink
+// error.
+func (r *safariRun) plistFailure(path string, err error, keep func(add func(data map[string]any)) error) error {
 	var unparsed *browser.UnparsedError
 	if errors.As(err, &unparsed) {
 		log.Debug().Err(err).Str("path", path).Msg(r.module + ": plist did not decode; keeping the bytes")
 		r.st.Add(unparsedPlistCounter, 1)
-		return keep(unparsed.Raw, unparsed.Err)
+		return keep(func(data map[string]any) { browser.AddUnparsedBytes(data, "plist", unparsed.Raw, unparsed.Err) })
+	}
+	var truncated *browser.TruncatedError
+	if errors.As(err, &truncated) {
+		log.Debug().Err(err).Str("path", path).Msg(r.module + ": plist is larger than the read limit; keeping the bytes read")
+		return keep(func(data map[string]any) { browser.AddTruncatedBytes(data, "plist", truncated) })
 	}
 	return r.sourceFailed(path, plistStage(err), err)
 }

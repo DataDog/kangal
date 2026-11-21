@@ -36,7 +36,7 @@ One matching database row selected by the schema heuristic.
 
 ### File metadata record
 
-File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
+File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. A file that is larger than the read limit also gives this record. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
 ### `collection_error`
 
@@ -83,7 +83,9 @@ A column list or row query failure stops only that table. It adds to `table_erro
 
 Empty output with `partial: false` does not prove that no permissions exist.
 
-Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure.
+Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure. Kangal does not read a symbolic link, a FIFO or another file type.
+
+Kangal reads at most 8 MiB of `PushNotifications.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
 Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
@@ -217,7 +219,7 @@ File modification time in UTC RFC3339Nano; metadata-only records.
 
 **Source:** `PushNotifications.plist` file bytes
 
-All the file bytes, base64-encoded. Kangal adds this field to the metadata record after a decode failure, or for a root of another type.
+All the file bytes that Kangal read, base64-encoded. Kangal adds it to the metadata record after a decode failure, for a root of another type, or for a file above the read limit.
 
 ### `data.plist_sha1`
 
@@ -231,6 +233,30 @@ SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_
 
 The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
 
+
+### `data.plist_file_size`
+
+**Source:** `PushNotifications.plist` file metadata
+
+The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only.
+
+### `data.plist_truncated`
+
+**Source:** Derived
+
+Always `true`. The file is larger than the read limit of 8 MiB, and Kangal did not read the rest of the file. It is on the metadata record of a file that is larger than the read limit only. `plist_base64` then has the bytes that Kangal read.
+
+### `data.skip_reason`
+
+**Source:** Derived
+
+The reason that Kangal did not read the rest of the file. It is on the same records as `plist_truncated`.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+Always `true`. It is on the same records as `plist_truncated`. The status record counts these records in `evidence_partial_emitted`.
 ### `data.parse_error`
 
 **Source:** Plist decoder

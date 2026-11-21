@@ -8,7 +8,6 @@ package safari
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -21,17 +20,17 @@ import (
 
 // --- Plist Utilities (Safari-specific) ---
 
+// maxPlistFileBytes is the largest plist file that Kangal reads.
+const maxPlistFileBytes = 8 << 20 // BOUNDS: bytes read from one plist file
+
 // decodePlist reads a plist file and decodes it into a generic Go value. It
-// opens the file without following a symbolic link and checks that it is a
-// regular file (R18). It also returns the bytes it read. A decode failure is
-// a *browser.UnparsedError that keeps the bytes (R16).
+// opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPlistFileBytes (R18). It also returns
+// the bytes it read. A larger file is a *browser.TruncatedError that keeps
+// the bytes read. A decode failure is a *browser.UnparsedError that keeps
+// the bytes (R16).
 func decodePlist(path string) (any, []byte, error) {
-	f, _, err := browser.OpenRegularNoFollow(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(f)
+	raw, _, err := browser.ReadRegularNoFollow(path, maxPlistFileBytes)
 	if err != nil {
 		return nil, raw, err
 	}

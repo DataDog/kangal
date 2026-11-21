@@ -75,9 +75,9 @@ func streamExtensionsPlist(r *safariRun, home, username string) error {
 	}
 	root, raw, err := decodePlist(plistPath)
 	if err != nil {
-		return r.plistFailure(plistPath, err, func(raw []byte, parseErr error) error {
+		return r.plistFailure(plistPath, err, func(add func(data map[string]any)) error {
 			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
-			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
+			add(rec.Data)
 			return r.emitCounted("metadata_emitted", rec)
 		})
 	}

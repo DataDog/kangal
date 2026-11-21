@@ -35,10 +35,24 @@ import (
 // symbolic link (R18). O_NONBLOCK stops the open from waiting on a FIFO. The
 // open file must be a regular file and must be the file that Lstat saw before
 // the open.
+//
+// A symbolic link or another entry that is not a regular file (a FIFO, a
+// device or a socket) is not opened. The error then names the entry type,
+// and for a link it also names the link target.
 func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 	before, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, err
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		target, linkErr := os.Readlink(path)
+		if linkErr != nil {
+			return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("a symbolic link is not followed (readlink: %w)", linkErr)}
+		}
+		return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("a symbolic link to %q is not followed", target)}
+	}
+	if !before.Mode().IsRegular() {
+		return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode %s)", before.Mode())}
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -59,6 +73,64 @@ func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 		return nil, nil, &os.PathError{Op: "open", Path: path, Err: errors.New("the file changed between lstat and open")}
 	}
 	return f, fi, nil
+}
+
+// TruncatedError reports a file that is larger than the read limit. Raw
+// keeps all the bytes that Kangal read, which is the first Limit bytes of
+// the file (R16). Size is the file size, or the number of bytes seen when
+// the file grew while Kangal read it.
+type TruncatedError struct {
+	Path  string
+	Raw   []byte
+	Size  int64
+	Limit int64
+}
+
+func (e *TruncatedError) Error() string {
+	return fmt.Sprintf("%s: the file is larger than the read limit of %d bytes; Kangal kept the first %d bytes", e.Path, e.Limit, len(e.Raw))
+}
+
+// ReadRegularNoFollow reads the regular file at path through
+// OpenRegularNoFollow (R18). It reads at most limit bytes (BOUNDS). When the
+// file is larger, it returns the first limit bytes and a *TruncatedError
+// that keeps them.
+func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
+	f, fi, err := OpenRegularNoFollow(path)
+	if err != nil {
+		return nil, fi, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return raw, fi, err
+	}
+	if int64(len(raw)) > limit {
+		size := max(fi.Size(), int64(len(raw)))
+		raw = raw[:limit]
+		return raw, fi, &TruncatedError{Path: path, Raw: raw, Size: size, Limit: limit}
+	}
+	return raw, fi, nil
+}
+
+// AddTruncatedBytes keeps the bytes of a file that is larger than the read
+// limit on data (R16, R11). It writes <field>_base64, <field>_sha1 and
+// <field>_original_length for the bytes that Kangal read, as
+// AddUnparsedBytes does. It also writes <field>_file_size,
+// <field>_truncated, skip_reason and evidence_partial.
+func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
+	AddUnparsedBytes(data, field, te.Raw, nil)
+	data[field+"_file_size"] = te.Size
+	data[field+"_truncated"] = true
+	data["skip_reason"] = fmt.Sprintf("the file is larger than the read limit of %d bytes", te.Limit)
+	data["evidence_partial"] = true
+}
+
+// QuoteIdentifier quotes name as a SQLite identifier. It puts name in
+// double quotes and doubles each double quote in it. Use it for every
+// table or column name in SQL text, also for names that come from the
+// database.
+func QuoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // CopyFile copies the regular file src to the new file dst and syncs dst.
@@ -179,7 +251,7 @@ type ColumnInfo struct {
 
 // GetTableColumns uses PRAGMA table_info to get all column metadata for a table.
 func GetTableColumns(ctx context.Context, db *sql.DB, tableName string) ([]ColumnInfo, error) {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+QuoteIdentifier(tableName)+")")
 	if err != nil {
 		return nil, err
 	}

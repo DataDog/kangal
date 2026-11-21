@@ -7,7 +7,6 @@ package safari
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,21 +113,20 @@ func streamPlistFile(r *safariRun, path, username string) error {
 	}
 
 	builder := newRecordBuilder(downloadsModuleName)
-	metadata := func(raw []byte, parseErr error) error {
+	metadata := func(add func(data map[string]any)) error {
 		rec := builder.buildMetadataRecord(path, r.hostname, username, fi)
-		if raw != nil {
-			browser.AddUnparsedBytes(rec.Data, "plist", raw, parseErr)
+		if add != nil {
+			add(rec.Data)
 		}
 		return r.emitCounted("metadata_emitted", rec)
 	}
 	root, raw, err := decodePlist(path)
 	if err != nil {
-		var unparsed *browser.UnparsedError
-		if !errors.As(err, &unparsed) {
+		if !plistKeepsBytes(err) {
 			if err := r.sourceFailed(path, plistStage(err), err); err != nil {
 				return err
 			}
-			return metadata(nil, nil)
+			return metadata(nil)
 		}
 		return r.plistFailure(path, err, metadata)
 	}
@@ -142,7 +140,7 @@ func streamPlistFile(r *safariRun, path, username string) error {
 		return streamDictItems(r, rv, path, username, fi, emit)
 	default:
 		r.unsupportedSchema(path, fmt.Sprintf("the plist root is %T, want an array or a dictionary", root))
-		return metadata(raw, nil)
+		return metadata(func(data map[string]any) { browser.AddUnparsedBytes(data, "plist", raw, nil) })
 	}
 }
 

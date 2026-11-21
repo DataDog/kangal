@@ -36,7 +36,7 @@ One entry in the Extensions directory, including other files and directories. Wh
 
 ### File metadata record
 
-One record for an `Extensions.plist` that did not decode, or whose root is not a dictionary. It has `path`, `size_bytes`, `mod_time` and all the file bytes. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
+One record for an `Extensions.plist` that did not decode, that is larger than the read limit, or whose root is not a dictionary. It has `path`, `size_bytes`, `mod_time` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
 
 ### `collection_error`
 
@@ -69,7 +69,9 @@ A dictionary root with an `Installed Extensions` array produces one record per i
 
 A source that Kangal cannot read produces a `collection_error` record, except for an absent file or directory. A root that is not a dictionary gives an `unsupported_schema` issue. Empty output with `partial: false` does not prove that no extensions exist.
 
-Kangal opens `Extensions.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure.
+Kangal opens `Extensions.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link or another file type gives an `open` failure. Kangal does not read a symbolic link, a FIFO or another file type.
+
+Kangal reads at most 8 MiB of `Extensions.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -207,7 +209,7 @@ Path of `Extensions.plist`; file metadata records only.
 
 **Source:** `Extensions.plist` file bytes
 
-All the file bytes, base64-encoded; file metadata records only.
+All the file bytes that Kangal read, base64-encoded; file metadata records only.
 
 ### `data.plist_sha1`
 
@@ -221,6 +223,30 @@ SHA-1 of the file bytes, as lower-case hex; file metadata records only.
 
 The number of file bytes that Kangal read; file metadata records only.
 
+
+### `data.plist_file_size`
+
+**Source:** `Extensions.plist` file metadata
+
+The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only.
+
+### `data.plist_truncated`
+
+**Source:** Derived
+
+Always `true`. The file is larger than the read limit of 8 MiB, and Kangal did not read the rest of the file. It is on the metadata record of a file that is larger than the read limit only. `plist_base64` then has the bytes that Kangal read.
+
+### `data.skip_reason`
+
+**Source:** Derived
+
+The reason that Kangal did not read the rest of the file. It is on the same records as `plist_truncated`.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+Always `true`. It is on the metadata record of a file that is larger than the read limit. It is also on a directory entry record when Kangal cannot read the entry metadata. The status record counts these records in `evidence_partial_emitted`.
 ### `data.parse_error`
 
 **Source:** Plist decoder
