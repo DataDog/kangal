@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -398,6 +399,37 @@ func TestStatusFinishDeadlineExceeded(t *testing.T) {
 	}
 	if got := sink.status(t).Data["termination"]; got != collection.TerminationCancelled {
 		t.Errorf("termination = %v, want cancelled", got)
+	}
+}
+
+// A module's own command timeout while the run ctx is live is a source
+// failure: Finish records it in source_errors (R12).
+func TestStatusFinishLiveCtxOwnTimeoutRecordsSourceError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "own deadline", err: fmt.Errorf("launchctl list: %w", context.DeadlineExceeded)},
+		{name: "own cancel", err: fmt.Errorf("launchctl list: %w", context.Canceled)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			if err := st.Finish(context.Background(), tc.err); !errors.Is(err, tc.err) {
+				t.Fatalf("Finish = %v, want %v", err, tc.err)
+			}
+			rec := sink.status(t)
+			if got := rec.Data["termination"]; got != collection.TerminationFailed {
+				t.Errorf("termination = %v, want failed", got)
+			}
+			want := map[string]string{"example": tc.err.Error()}
+			if got := rec.Data["source_errors"]; !reflect.DeepEqual(got, want) {
+				t.Errorf("source_errors = %#v, want %#v", got, want)
+			}
+			if got := rec.Data["partial"]; got != true {
+				t.Errorf("partial = %v, want true", got)
+			}
+		})
 	}
 }
 
@@ -877,7 +909,7 @@ func TestPartialReasonsGroupsByCause(t *testing.T) {
 	}
 	got := collection.PartialReasons(data)
 	want := collection.Reasons{
-		{Cause: collection.CausePrivacy, Source: "/Library", Text: "open /Library/x: Operation not permitted"},
+		{Cause: collection.CausePrivacy, Source: "/Library", Path: "/Library", Text: "open /Library/x: Operation not permitted"},
 		{Cause: collection.CauseRoot, Source: "walk", Path: "/root", Text: "open /root: permission denied"},
 		{Cause: collection.CauseOther, Source: "profiles", Text: "exit status 1"},
 		{Cause: collection.CauseOther, Source: "stat", Path: "/s", Text: "no such file"},
@@ -1442,5 +1474,86 @@ func TestPartialReasonsEvidencePartialEmitted(t *testing.T) {
 	data["evidence_partial_emitted"] = 0
 	if got := collection.PartialReasons(data); len(got) != 0 {
 		t.Errorf("PartialReasons = %#v, want none for 0", got)
+	}
+}
+
+func TestStatusAddPanicsOnNegative(t *testing.T) {
+	st := collection.NewStatus(statusTestEnvelope(), (&recordSink{}).fn)
+	defer func() {
+		if recover() == nil {
+			t.Errorf("Add(read_errors, -1) did not panic")
+		}
+	}()
+	st.Add("read_errors", -1)
+}
+
+// A command that the cancellation stopped is not a source failure, also
+// when the module wraps its exit error or keeps only its text (R12).
+func TestStatusFinishCancelledWithKilledCommandRecordsNoSourceError(t *testing.T) {
+	signalErr := exec.Command("/bin/sh", "-c", "kill -9 $$").Run()
+	var exitErr *exec.ExitError
+	if !errors.As(signalErr, &exitErr) {
+		t.Fatalf("signalled Run = %v, want *exec.ExitError", signalErr)
+	}
+	for name, runErr := range map[string]error{
+		"wrapped exit error": fmt.Errorf("lsof: %w", signalErr),
+		"text":               errors.New("lsof: signal: killed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			if err := st.Finish(ctx, runErr); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Finish = %v, want context.Canceled", err)
+			}
+			if got, ok := sink.status(t).Data["source_errors"]; ok {
+				t.Errorf("source_errors = %#v, want none for a command that the cancellation stopped", got)
+			}
+		})
+	}
+}
+
+// An empty or short cancel cause text does not match every error.
+func TestCancelledFailureIgnoresEmptyOrShortCauseText(t *testing.T) {
+	for _, cause := range []string{"", " ", "x", "error"} {
+		ctx := cancelledContext(errors.New(cause))
+		if collection.CancelledFailure(ctx, errors.New("open /Users/a: permission denied, error")) {
+			t.Errorf("cause %q: CancelledFailure = true for an unrelated error", cause)
+		}
+	}
+	// errors.Is still finds a short cause.
+	cause := errors.New("x")
+	ctx := cancelledContext(cause)
+	if !collection.CancelledFailure(ctx, fmt.Errorf("walk: %w", cause)) {
+		t.Errorf("CancelledFailure = false for a wrapped cause")
+	}
+}
+
+// A uint64 counter above math.MaxInt64 stays a positive reason.
+func TestPartialReasonsLargeUnsignedCounter(t *testing.T) {
+	got := collection.PartialReasons(map[string]any{"termination": "completed", "read_errors": uint64(math.MaxUint64)})
+	want := collection.Reasons{{Cause: collection.CauseOther, Source: "read_errors", Text: "18446744073709551615"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("PartialReasons = %#v, want %#v", got, want)
+	}
+}
+
+// A source_errors key that is an absolute path is also the reason path, so
+// the --progress summary groups it with the other paths.
+func TestPartialReasonsSourceErrorPathKey(t *testing.T) {
+	got := collection.PartialReasons(map[string]any{
+		"termination": "completed",
+		"source_errors": map[string]string{
+			"/Library/Cron": "read: input/output error",
+			"profiles":      "exit status 1",
+		},
+	})
+	want := collection.Reasons{
+		{Cause: collection.CauseOther, Source: "/Library/Cron", Path: "/Library/Cron", Text: "read: input/output error"},
+		{Cause: collection.CauseOther, Source: "profiles", Text: "exit status 1"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("PartialReasons =\n%#v\nwant\n%#v", got, want)
 	}
 }

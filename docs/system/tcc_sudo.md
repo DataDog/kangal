@@ -207,7 +207,7 @@ Standard Kangal envelope.
 
 **Source:** Derived
 
-Start time of the collection run. Every record of one run has the same value.
+Start time of the collection run. Every record of one run has the same value. The status and `collection_error` records also use this time as `event_time`.
 
 ### `hostname`
 

@@ -999,3 +999,31 @@ func TestPartialSummaryOtherPathsAndSecondRecord(t *testing.T) {
 		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// A source_errors entry for a file or directory source is a path. The
+// summary groups such entries under "other issues" with three sample paths
+// and the number of the others, not in one long "other" line.
+func TestPartialSummaryGroupsSourceErrorPaths(t *testing.T) {
+	data := map[string]any{
+		"termination": "completed",
+		"source_errors": map[string]string{
+			"/a": "read: input/output error",
+			"/b": "read: input/output error",
+			"/c": "read: input/output error",
+			"/d": "read: input/output error",
+			"/e": "read: input/output error",
+		},
+	}
+	got := moduleBlock(t, partialSummary(t, false, "cron_jobs", collection.PartialReasons(data)), "cron_jobs")
+	want := []string{
+		"  ! cron_jobs: partial",
+		"      other issues: 5 paths",
+		"        /a (read: input/output error)",
+		"        /b (read: input/output error)",
+		"        /c (read: input/output error)",
+		"        and 2 more",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

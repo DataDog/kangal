@@ -50,7 +50,7 @@ The last record of the collection. The [status record](../status-record.md) page
 
 **Source:** Derived — `ut_tv`
 
-The time when the program wrote the slot. For `USER_PROCESS` it is the login time. For `DEAD_PROCESS` it is the logout time. For `BOOT_TIME` it is the boot time. It is the collection time when `ut_tv` is zero or not correct, and for a slot that is not full. It is also the collection time on error and status records.
+The time when the program wrote the slot. For `USER_PROCESS` it is the login time. For `DEAD_PROCESS` it is the logout time. For `BOOT_TIME` it is the boot time. It is the collection time when `ut_tv` is zero or not correct, and for a slot that is not full. It is also the collection time on error and status records. The collection time is the collection start time, the same as `collected`.
 
 ### `event_time_desc`
 

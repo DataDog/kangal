@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -285,8 +287,10 @@ func (s *Status) SourceFailureWith(source, path, stage string, err error, fields
 // CancelledFailure reports whether err is a failure that the done ctx
 // caused (R12): ctx is done, and err is context.Canceled,
 // context.DeadlineExceeded, context.Cause(ctx), or a command that a signal
-// stopped ("signal: killed"). An error with one of these texts also counts. Such a failure is not a source failure: the
-// module does not record it with Fail or SourceError. Finish records the
+// stopped ("signal: killed"). An error with one of these texts also counts.
+// A cause text shorter than minCauseMarker is matched only with errors.Is.
+// Such a failure is not a source failure: the module does not record it
+// with Fail or SourceError. Finish records the
 // cancel cause. CancelledFailure is false while ctx is live, also for a
 // DeadlineExceeded of the module's own timeout: that timeout is a source
 // failure. It is false for a nil err.
@@ -303,14 +307,23 @@ func CancelledFailure(ctx context.Context, err error) bool {
 	}
 	// An error that lost its type (for example a text kept from an
 	// earlier step) is matched by its text.
+	markers := []string{"signal: killed", context.Canceled.Error(), context.DeadlineExceeded.Error()}
+	if cause := strings.TrimSpace(context.Cause(ctx).Error()); len(cause) >= minCauseMarker {
+		markers = append(markers, cause)
+	}
 	text := err.Error()
-	for _, marker := range []string{"signal: killed", context.Canceled.Error(), context.DeadlineExceeded.Error(), context.Cause(ctx).Error()} {
+	for _, marker := range markers {
 		if strings.Contains(text, marker) {
 			return true
 		}
 	}
 	return false
 }
+
+// minCauseMarker is the shortest cancel cause text that CancelledFailure
+// matches as a substring. A shorter text, for example "" or "error", can
+// occur in an unrelated error. errors.Is still finds a short cause.
+const minCauseMarker = 8
 
 // Exclusion is one path that the module does not collect by design (R6).
 // Counter is the counter that counts it; it must end in _excluded. Path is
@@ -393,8 +406,12 @@ func (s *Status) envelopeRecord(path, eventTimeDesc string, data map[string]any)
 
 // Add adds n to a counter. It creates the key also when n is 0. The name must
 // end in _emitted, _errors, _skipped, _excluded, _count, _ms or _bytes. Add
-// panics on a name without one of these suffixes and on a helper key.
+// panics on a name without one of these suffixes, on a helper key and on a
+// negative n.
 func (s *Status) Add(counter string, n int) {
+	if n < 0 {
+		panic(fmt.Sprintf("collection status: counter %q gets the negative value %d", counter, n))
+	}
 	if reservedCounters[counter] {
 		panic(fmt.Sprintf("collection status: counter %q is a helper key", counter))
 	}
@@ -565,8 +582,8 @@ func (s *Status) AddUnifiedLogSummary(q UnifiedLogQuery, sum UnifiedLogSummary) 
 //  1. After a sink error, Finish does not call the callback. It returns
 //     context.Cause(ctx) when ctx is done, else the sink error.
 //  2. termination is cancelled when ctx is done, else failed when err is not
-//     nil, else completed. The text of a non-context err goes to
-//     source_errors. When ctx is done with a custom cause (not exactly
+//     nil, else completed. The text of err goes to source_errors, unless
+//     CancelledFailure(ctx, err) is true. When ctx is done with a custom cause (not exactly
 //     context.Canceled or context.DeadlineExceeded), the cause text goes
 //     to source_errors["context"] (R12).
 //  3. On a callback error, Finish returns context.Cause(ctx) when ctx is
@@ -603,7 +620,10 @@ func (s *Status) Finish(ctx context.Context, err error) error {
 	case err != nil:
 		termination = TerminationFailed
 	}
-	if err != nil && !isContextError(ctx, err) {
+	// Only a done run ctx makes err a cancellation. A context error while
+	// ctx is live (for example the module's own command timeout) is a
+	// source failure (R12).
+	if err != nil && !CancelledFailure(ctx, err) {
 		s.recordRunErrorLocked(err.Error())
 	}
 	if cause := context.Cause(ctx); customCause(cause) {
@@ -796,7 +816,11 @@ func PartialReasons(data map[string]any) Reasons {
 	sourceErrors := stringMap(data["source_errors"])
 	for _, source := range slices.Sorted(maps.Keys(sourceErrors)) {
 		text := sourceErrors[source]
-		reasons = append(reasons, Reason{Cause: causeOf(text), Source: source, Text: text})
+		reason := Reason{Cause: causeOf(text), Source: source, Text: text}
+		if filepath.IsAbs(source) {
+			reason.Path = source // a file or directory source (R3)
+		}
+		reasons = append(reasons, reason)
 	}
 
 	issues := issueList(data["source_issues"])
@@ -815,7 +839,7 @@ func PartialReasons(data map[string]any) Reasons {
 			continue
 		}
 		if n, ok := integerValue(data[key]); ok && n > 0 {
-			reasons = append(reasons, Reason{Cause: CauseOther, Source: key, Text: strconv.FormatInt(n, 10)})
+			reasons = append(reasons, Reason{Cause: CauseOther, Source: key, Text: integerText(data[key], n)})
 		}
 	}
 
@@ -903,8 +927,24 @@ func issueList(v any) []Issue {
 	return issues
 }
 
+// integerText gives the decimal text of the integer v. n is
+// integerValue(v). The text of an unsigned value above math.MaxInt64 stays
+// exact.
+func integerText(v any, n int64) string {
+	if num, ok := v.(json.Number); ok {
+		return num.String()
+	}
+	if v != nil {
+		if rv := reflect.ValueOf(v); rv.CanUint() {
+			return strconv.FormatUint(rv.Uint(), 10)
+		}
+	}
+	return strconv.FormatInt(n, 10)
+}
+
 // integerValue reads an integer from Go integer types, a whole float64 or a
-// json.Number.
+// json.Number. An unsigned value above math.MaxInt64 becomes math.MaxInt64,
+// so it stays positive.
 func integerValue(v any) (int64, bool) {
 	switch n := v.(type) {
 	case float64:
@@ -918,8 +958,13 @@ func integerValue(v any) (int64, bool) {
 		}
 		return 0, false
 	case json.Number:
-		i, err := n.Int64()
-		return i, err == nil
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		if _, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+			return math.MaxInt64, true
+		}
+		return 0, false
 	case nil:
 		return 0, false
 	}
@@ -928,7 +973,7 @@ func integerValue(v any) (int64, bool) {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return rv.Int(), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return int64(rv.Uint()), true
+		return int64(min(rv.Uint(), math.MaxInt64)), true
 	default:
 		return 0, false
 	}

@@ -69,6 +69,9 @@ These calls use no other module permit.
 A preparation failure does not start the source worker. Its consumers can emit
 status or partial evidence from terminal summaries. A running source failure
 unblocks its consumers. Final collection statistics include their failures.
+Each consumer status record gives the failed provider stage in `source_errors["filesystem"]`
+or `source_errors["unified_log"]` ([status record](status-record.md)).
+The consumer does not write a `collection_error` record for a provider failure.
 
 See the [planner](https://github.com/DataDog/kangal/blob/main/internal/orchestration/plan.go) and
 [scheduler](https://github.com/DataDog/kangal/blob/main/internal/orchestration/execute.go) for implementation.

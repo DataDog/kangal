@@ -133,9 +133,13 @@ func (s *reasonSummary) add(reasons collection.Reasons) {
 		case collection.CauseRoot:
 			s.root.add(printable(path))
 		default:
-			if r.Path != "" {
+			switch {
+			case r.Path != "" && r.Path == r.Source:
+				// A source_errors entry for a file or directory source.
+				s.other.add(printable(r.Path + " (" + r.Text + ")"))
+			case r.Path != "":
 				s.other.add(printable(r.Path + " (" + r.Source + ": " + r.Text + ")"))
-			} else {
+			default:
 				s.notes = append(s.notes, printable(r.Source+" "+r.Text))
 			}
 		}

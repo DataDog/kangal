@@ -235,7 +235,9 @@ section is the author rule for the same schema.
   writes the cancel cause once to `source_errors["context"]` when
   `context.Cause(ctx)` is a custom cause, that is, not exactly
   `context.Canceled` or `context.DeadlineExceeded`. A module's own command
-  timeout while ctx is live is a source failure.
+  timeout while ctx is live is a source failure. A cancel cause text
+  shorter than 8 characters matches only through `errors.Is`. `Finish` uses
+  the same check for the error that the module returns.
 - On CLI interrupt the status may not reach output; a provider may skip its
   summary on cancellation, but the module still attempts its own.
 
@@ -277,6 +279,9 @@ of a module whose data records all use it.
 
   The text is `<stage>: <error>`, where `<stage>` names the step that
   failed (`open`, `read`, `run`, `prepare`, `walk`).
+  Only `st.AddFilesystemSummary` and `st.AddUnifiedLogSummary` write the
+  `filesystem` and `unified_log` entries. The consumer writes no
+  `collection_error` record for a provider failure (OUT-7).
 - `source_issues`: a list of `{kind, path, error}`, plus `account` for an
   ACQ-6 issue, through `st.Issue`. The list keeps the first
   `collection.MaxStatusIssues` (256) entries.
@@ -450,6 +455,14 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   does the record set `evidence_partial: true` and the item count in an
   `_errors` or `_skipped` counter (for example
   `malformed_truncated_skipped` when only a prefix of a line is kept).
+- Never drop bytes that Kangal read. A decode failure keeps the raw bytes on
+  the item record: `<field>_base64`, `<field>_sha1`,
+  `<field>_original_length` and `parse_error`. Chunk the bytes only when the
+  record would exceed the encoded record size (OUT-6, BOUNDS).
+- Keep the command output and stderr that Kangal captured in full, on
+  success and on failure. Use the descriptive keys `<tool>_output` and
+  `<tool>_stderr`, or `Failure.Fields`. Use base64 when a value is not valid
+  UTF-8. The per-line `stderr` issues do not replace these keys.
 - An error list moves to `st.Issue` only when each entry also has an item
   record or a `collection_error` record. Emit that record first, so no raw
   value is lost.
@@ -591,6 +604,9 @@ Rules:
     is the whole check.
 - Cap the retained bytes at the parse limit (BOUNDS); an over-limit read
   follows the BOUNDS `_sha1` rule.
+- These rules apply to every user-writable file that Kangal reads as root:
+  `O_NOFOLLOW` and `O_NONBLOCK`, an `Fstat` check for a regular file, a match
+  with the `Lstat` baseline, and a read size limit.
 - Record a symlink in `symlink_target`; never follow it implicitly. Only when
   artifact semantics require resolution, keep the original link evidence and
   acquire the resolved non-symlink target, within the artifact's boundary, as a
@@ -648,7 +664,8 @@ Rules:
 - `exec.CommandContext` under a timeout from BOUNDS, with `cmd.WaitDelay` set.
 - A fixed environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C`,
   `LANG=C`, `HOME=/var/empty`) and `cmd.Dir = "/"`.
-- Bounded stdout and stderr (BOUNDS).
+- Bounded stdout and stderr (BOUNDS). Keep the captured output and stderr
+  in full in the records, on success and on failure (OUT-7).
 
 ### ACQ-6 Users and homes
 

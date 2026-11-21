@@ -118,7 +118,8 @@ in this runtime review reference.
   (a `"collection_status"` literal or `record_kind: "status"`, CHK-7), a
   record bypasses `st.Emit`, or counters live only in a log line. The same
   smell covers a hand-built `collection_error` or `excluded_entry` record and
-  a module that counts `evidence_partial_emitted` itself (CHK-8).
+  a module that counts `evidence_partial_emitted` itself (CHK-8). A
+  `collection_error` record for a shared provider failure is A5 or A6.
 - **Why:** "ran and found nothing" is indistinguishable from "never ran."
   A hand-built status also drifts from the standard fields that analysts and
   `--progress` read.
@@ -386,7 +387,8 @@ their mitigations, and the accepted residuals. The bounds policy in
 - **Smell:** `os.Open` or `os.ReadFile` on a user-writable path; a read that
   misses an ACQ-2 safety step (`O_NOFOLLOW`, the ancestor walk when an
   ancestor is user-writable, or the post-open `Fstat` type and baseline
-  check); or
+  check); a user-writable file read as root with no read size limit
+  (BOUNDS); or
   ACQ-3 staging without a no-follow open, an `O_EXCL` copy, or a surfaced
   sidecar-copy failure. Missing `O_CLOEXEC` or `O_NONBLOCK` is B2.
 - **Why:** an attacker can swap a directory or file between enumeration and read,

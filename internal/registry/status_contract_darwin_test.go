@@ -12,7 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,22 +34,72 @@ func statusContractRun() *collection.Run {
 }
 
 // checkStatusContract runs the cancellation checks for one module with no
-// shared-resource handles. The checks report failures with t.Errorf only,
-// so they can run in a separate goroutine. A module that does not return
-// within statusContractTimeout fails the test.
+// shared-resource handles. The checks run in a separate goroutine and report
+// to a contractRecorder, not to t. The test goroutine reports the failures,
+// so a module that does not return within statusContractTimeout fails the
+// test while its goroutine cannot use t.
 func checkStatusContract(t *testing.T, module registry.Module) {
 	t.Helper()
+	rec := &contractRecorder{TB: t}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		statustest.Cancelled(t, module, statusContractRun())
-		statustest.RejectAfterCancel(t, module, statusContractRun())
+		defer func() {
+			if p := recover(); p != nil {
+				rec.add(fmt.Sprintf("panic: %v", p))
+			}
+		}()
+		statustest.Cancelled(rec, module, statusContractRun())
+		statustest.RejectAfterCancel(rec, module, statusContractRun())
 	}()
 	select {
 	case <-done:
 	case <-time.After(statusContractTimeout):
-		t.Fatalf("%s did not return within %v under a cancelled context", module.Name(), statusContractTimeout)
+		t.Errorf("%s did not return within %v under a cancelled context", module.Name(), statusContractTimeout)
 	}
+	for _, msg := range rec.failures() {
+		t.Error(msg)
+	}
+}
+
+// contractRecorder is a testing.TB that records failures. The check
+// goroutine uses it in place of t. Fatal and FailNow stop that goroutine.
+type contractRecorder struct {
+	testing.TB
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *contractRecorder) add(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, msg)
+}
+
+func (r *contractRecorder) failures() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.msgs)
+}
+
+func (r *contractRecorder) Helper()        {}
+func (r *contractRecorder) Log(...any)     {}
+func (r *contractRecorder) Fail()          { r.add("failed") }
+func (r *contractRecorder) FailNow()       { r.Fail(); runtime.Goexit() }
+func (r *contractRecorder) Error(a ...any) { r.add(fmt.Sprint(a...)) }
+func (r *contractRecorder) Errorf(format string, a ...any) {
+	r.add(fmt.Sprintf(format, a...))
+}
+func (r *contractRecorder) Fatal(a ...any) { r.Error(a...); runtime.Goexit() }
+func (r *contractRecorder) Fatalf(format string, a ...any) {
+	r.Errorf(format, a...)
+	runtime.Goexit()
+}
+func (r *contractRecorder) Logf(string, ...any) {}
+func (r *contractRecorder) Failed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.msgs) > 0
 }
 
 // cancelledDataRecords returns the record kinds, other than the status

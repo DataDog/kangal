@@ -95,7 +95,7 @@ func emitExampleLogRecord(
 	item collection.UnifiedLogItem,
 	line int,
 ) error {
-	if line, err := rec.JSONLine(); err == nil && len(line) <= maxExampleRecordBytes {
+	if encoded, err := rec.JSONLine(); err == nil && len(encoded) <= maxExampleRecordBytes {
 		return st.Emit(rec)
 	}
 	addExampleRawLine(rec.Data, item)

@@ -24,9 +24,12 @@ record when it completes, when it fails, and when the run stops.
 
 The status record has the same envelope as the other records of the module.
 `event_time` and `collected` are both the time that the module started its
-run. `event_time_desc` is always `collection_time (status record)`. The
-`collection_error` and `excluded_entry` records of the module have the same
-time.
+run. Some modules give their data records the collection start time, for
+example `utmpx` and `tcc_sudo`. For these modules, the status record also
+has the collection start time. `event_time_desc` is always
+`collection_time (status record)`. The `collection_error` and
+`excluded_entry` records of the module have the same time as the status
+record.
 
 ## Standard fields
 
@@ -256,7 +259,7 @@ A module can add other fields that describe the failure, for example the
 raw output of a failed command. The module page lists them. When the
 failed source belongs to one user, for example a file in a home directory,
 the record `username` is that user. Else `username` is `""`.
-`event_time` and `collected` are the time that the module started its run.
+`event_time` and `collected` are the same time as on the status record.
 `event_time_desc` is always `collection_time (source error)`.
 
 The status record gives the same text in `source_errors` under the same
@@ -289,8 +292,8 @@ them. When the path belongs to one account, the record envelope `username`
 can have that account.
 
 The module also counts each of these records in a counter that ends in
-`_excluded`. `event_time` and `collected` are the time that the module
-started its run. `event_time_desc` is always
+`_excluded`. `event_time` and `collected` are the same time as on the
+status record. `event_time_desc` is always
 `collection_time (excluded entry)`.
 
 ## Find partial modules

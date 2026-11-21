@@ -161,8 +161,9 @@ Verify from the output records, not from logs (logs are optional diagnostics,
 - [ ] Every other integer key of the status ends in `_emitted`, `_errors`, `_skipped`, `_excluded` or `_count` (or a unit such as `_ms`), except the OUT-4 shared key sets
 - [ ] When `partial` is `true`, a standard field gives the reason: a `termination` other than `completed`, a `source_errors` entry, an issue, an `_errors` or `_skipped` counter above 0, or `evidence_partial_emitted` above 0
 - [ ] `evidence_partial_emitted` equals the number of the module's records with `evidence_partial: true`
-- [ ] Each `collection_error` record has only `record_kind`, `source`, `error` (`<stage>: <error>`) and an optional `path`, its `event_time_desc` is `collection_time (source error)`, and its `source` is a key of the status `source_errors`
-- [ ] Each `excluded_entry` record has only `record_kind`, `path` and `reason`, and an `_excluded` counter counts it
+- [ ] Each `collection_error` record has `record_kind`, `source`, `error` (`<stage>: <error>`) and an optional `path`, its `event_time_desc` is `collection_time (source error)`, and its `source` is a key of the status `source_errors`
+- [ ] Each `excluded_entry` record has `record_kind`, `path` and `reason`, and an `_excluded` counter counts it
+- [ ] Both record kinds can have other descriptive keys from `Failure.Fields` or `Exclusion.Fields`. They do not have `stage`, `kind`, `evidence_partial`, or a standard key of the other record kind (`reason` on a `collection_error`; `source` or `error` on an `excluded_entry`)
 
 Run these `jq` checks on the output (`/usr/bin/jq` ships with macOS 15 and
 later):
@@ -194,12 +195,15 @@ later):
   | "\($m): banned key \(.)"'
 
 # The shape of collection_error and excluded_entry records: prints nothing when correct.
+# Other descriptive keys (Failure.Fields, Exclusion.Fields) are allowed.
 /usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -r '
   select(.data.record_kind == "collection_error" or .data.record_kind == "excluded_entry")
-  | .module as $m | .data.record_kind as $k | .data | keys[]
-  | select(if $k == "collection_error" then (IN("record_kind", "source", "error", "path") | not)
-           else (IN("record_kind", "path", "reason") | not) end)
-  | "\($m): \($k) has key \(.)"'
+  | .module as $m | .data.record_kind as $k | .data
+  | (if $k == "collection_error"
+     then {required: ["source", "error"], forbidden: ["stage", "kind", "evidence_partial", "reason"]}
+     else {required: ["path", "reason"], forbidden: ["stage", "kind", "evidence_partial", "source", "error"]} end) as $rule
+  | (($rule.forbidden[] as $f | select(has($f)) | "\($m): \($k) has key \($f)"),
+     ($rule.required[] as $r | select(has($r) | not) | "\($m): \($k) has no key \($r)"))'
 
 # evidence_partial_emitted matches the records: prints nothing when correct.
 /usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -s -r '

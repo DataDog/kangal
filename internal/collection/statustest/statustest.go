@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -320,11 +322,15 @@ func hasCounterSuffix(name string) bool {
 }
 
 // integer reads a Go integer or a json.Number integer. A float64 is not an
-// integer here: modules write counters as Go integers.
+// integer here: modules write counters as Go integers. An unsigned value
+// above math.MaxInt64 becomes math.MaxInt64, so it stays positive.
 func integer(v any) (int64, bool) {
 	if n, ok := v.(json.Number); ok {
-		i, err := n.Int64()
-		return i, err == nil
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		_, err := strconv.ParseUint(n.String(), 10, 64)
+		return math.MaxInt64, err == nil
 	}
 	if v == nil {
 		return 0, false
@@ -334,7 +340,7 @@ func integer(v any) (int64, bool) {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		return rv.Int(), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return int64(rv.Uint()), true
+		return int64(min(rv.Uint(), math.MaxInt64)), true
 	default:
 		return 0, false
 	}

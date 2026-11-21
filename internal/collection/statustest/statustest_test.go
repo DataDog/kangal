@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -549,3 +550,12 @@ func (r *recorder) Skipf(format string, args ...any) {
 	runtime.Goexit()
 }
 func (r *recorder) SkipNow() { r.add("skipped"); runtime.Goexit() }
+
+// A uint64 counter above math.MaxInt64 is not a negative value.
+func TestValidateAcceptsLargeUnsignedCounter(t *testing.T) {
+	recs := []types.Record{dataRecord(), validStatus()}
+	recs[1].Data["items_count"] = uint64(math.MaxUint64)
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
