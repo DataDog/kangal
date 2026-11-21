@@ -57,6 +57,12 @@ One record for each source that failed: a Chrome directory or a `Preferences`
 file that discovery could not read, or a cookie database that Kangal could not
 stat, copy, open or query.
 
+### `excluded_entry`
+
+One record for each symlinked profile directory. Kangal does not follow
+profile symlinks, so the profile is out of scope by design. Refer to
+[`excluded_entry` records](#excluded_entry-records) in the field reference.
+
 ### `collection_status`
 
 The last record of the module. Refer to
@@ -94,7 +100,8 @@ in `row_scan_errors`. When evidence is missing, the status record has
 cookie database: a profile outside the search paths is not read.
 
 Profile discovery requires a `Preferences` file in a standard browser directory.
-Unreadable browser roots and linked profile directories can be skipped. Custom
+An unreadable browser root becomes a `collection_error` record. A linked
+profile directory becomes an `excluded_entry` record. Custom
 profile paths are outside this search. Database and sidecar copies are sequential,
 not an atomic snapshot. A sidecar copy can fail while the main database stays
 readable. These records alone do not show a person visited a host or that a
@@ -531,17 +538,30 @@ Known label or `unknown(N)`
 
 ### `collection_error` records
 
-One record for each source that failed. The record also has `chrome_profile`
-when the failure is in a profile. `source_path` is the path of the failed
+One record for each source that failed. The record has the shape of the
+shared [`collection_error` record](../../status-record.md#collection_error-records).
+`source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
+The record has no `username` and no `chrome_profile`: the path identifies the
+profile.
 
 | Field | Content |
 |-------|---------|
 | `data.record_kind` | `collection_error` |
-| `data.source` | `profile_discovery`, or the database name: `Cookies`, `Extension Cookies` or `Safe Browsing Cookies` |
-| `data.stage` | The step that failed: `stat`, `stage` (temporary copy), `open`, `query` or `read` |
+| `data.source` | Path of the failed source |
 | `data.path` | Path of the failed source |
-| `data.error` | Error text |
+| `data.error` | `<stage>: <error text>`. The stage is the step that failed: `profile_discovery` (a Chrome directory or a `Preferences` file), `stat`, `stage` (temporary copy), `open` or `query` |
+
+### `excluded_entry` records
+
+One record for each symlinked profile directory. The record does not set
+`partial`, and it counts in `profiles_excluded`.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symlinked profile directory |
+| `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
 
 ### `collection_status`
 
@@ -550,6 +570,8 @@ The module writes the standard [status record](../../status-record.md) as its la
 This module adds:
 
 - `profiles_count`: profiles that the module processed.
+- `profiles_excluded`: symlinked profile directories that the module does
+  not follow. Each one has an `excluded_entry` record.
 - `cookies_emitted`: written cookie records.
 - `artifacts_excluded`: cookie databases that are absent from a profile.
 - `row_scan_errors`: cookie rows that SQLite could not scan. A value above 0
@@ -655,7 +677,9 @@ values. One source failed, so `partial` is `true`.
   "data": {
     "artifacts_excluded": 4,
     "cookies_emitted": 1842,
+    "evidence_partial_emitted": 0,
     "profiles_count": 3,
+    "profiles_excluded": 0,
     "row_scan_errors": 0,
     "partial": true,
     "record_kind": "collection_status",

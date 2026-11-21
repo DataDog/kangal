@@ -6,19 +6,19 @@
 package chrome
 
 import (
-	"time"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// sourceErrorEventTimeDesc is the event_time_desc of a collection_error record.
-const sourceErrorEventTimeDesc = "collection_time (source error)"
+// profilesExcludedCounter counts the profile paths that a Chrome module does
+// not collect by design, for example a symlinked profile directory.
+const profilesExcludedCounter = "profiles_excluded"
 
 // newModuleStatus returns the status of one run of a Chrome module. The
-// status record uses the hostname and the collection ID of the run.
+// status record uses the hostname and the collection ID of the run. The
+// status time is the time that Stream starts.
 func newModuleStatus(module string, run *collection.Run, fn func(types.Record) error) *collection.Status {
-	env := collection.StatusEnvelope{Module: module, Category: "browser", CollectedAt: time.Now().UTC()}
+	env := collection.StatusEnvelope{Module: module, Category: "browser"}
 	if run != nil {
 		snapshot := run.Snapshot()
 		env.Hostname = snapshot.Hostname()
@@ -27,25 +27,23 @@ func newModuleStatus(module string, run *collection.Run, fn func(types.Record) e
 	return collection.NewStatus(env, fn)
 }
 
-// sourceFailure records one failed source (OUT-7). It adds the error to
-// source_errors under the path and emits a collection_error record through
-// the status. stage names the step that failed, for example "stage", "open"
-// or "query". It returns only a sink error.
-func sourceFailure(st *collection.Status, module string, info profileInfo, source, path, stage string, err error) error {
-	st.SourceError(path, stage+": "+err.Error())
-	data := map[string]any{
-		"record_kind": collection.ErrorRecordKind,
-		"source":      source,
-		"stage":       stage,
-		"path":        path,
-		"error":       err.Error(),
+// sourceFailure records one whole source that failed (R1). The
+// source_errors key and the record path are the source path (R3). stage
+// names the step that failed, for example "stage", "open" or "query". It
+// returns only a sink error.
+func sourceFailure(st *collection.Status, path, stage string, err error) error {
+	return st.SourceFailure(path, path, stage, err)
+}
+
+// profileFailureReporter returns the report function of
+// forEachProfileReport. An excluded profile path becomes an excluded_entry
+// record. A directory or a Preferences file that profile discovery could not
+// read becomes a collection_error record.
+func profileFailureReporter(st *collection.Status) func(profileInfo, profileFailure) error {
+	return func(_ profileInfo, failure profileFailure) error {
+		if failure.excludedReason != "" {
+			return st.Excluded(profilesExcludedCounter, failure.path, failure.excludedReason)
+		}
+		return sourceFailure(st, failure.path, "profile_discovery", failure.err)
 	}
-	rb := newRecordBuilder(module)
-	var rec types.Record
-	if info.profileName != "" {
-		rec = rb.buildRecord(path, info.hostname, info.username, info, time.Now().UTC(), sourceErrorEventTimeDesc, data)
-	} else {
-		rec = rb.RecordBuilder.BuildRecord(path, info.hostname, info.username, time.Now().UTC(), sourceErrorEventTimeDesc, data)
-	}
-	return st.Emit(rec)
 }

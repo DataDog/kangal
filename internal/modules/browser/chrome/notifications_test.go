@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -194,8 +195,10 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 	t.Helper()
 	for i, rec := range recs {
 		t.Run(fmt.Sprintf("record %d invariants", i), func(t *testing.T) {
-			// collection_status records are module-level (no source/username/chrome_profile).
-			if rec.Data["record_kind"] == "collection_status" {
+			// collection_status, collection_error and excluded_entry records
+			// are module-level (no username or chrome_profile).
+			switch rec.Data["record_kind"] {
+			case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind:
 				return
 			}
 			verifyRecordStructure(t, rec)
@@ -207,9 +210,7 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 				t.Fatalf("data.source = %q, want preferences or platform_notifications", source)
 			}
 			if _, ok := rec.Data["chrome_profile"].(map[string]any); !ok {
-				if variant, ok := rec.Data["chrome_variant"].(string); !ok || variant == "" {
-					t.Fatalf("data.chrome_profile = %v (%T), want map or non-empty data.chrome_variant", rec.Data["chrome_profile"], rec.Data["chrome_profile"])
-				}
+				t.Fatalf("data.chrome_profile = %v (%T), want map", rec.Data["chrome_profile"], rec.Data["chrome_profile"])
 			}
 			recordType, hasRecordType := rec.Data["record_kind"].(string)
 			if source == "platform_notifications" && !hasRecordType {
@@ -225,18 +226,32 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 	}
 }
 
-func platformRecords(recs []types.Record) []types.Record {
-	var out []types.Record
+// findSourceFailure returns the collection_error record of path.
+func findSourceFailure(recs []types.Record, path string) types.Record {
 	for _, rec := range recs {
-		if rec.Data["source"] == "platform_notifications" {
-			out = append(out, rec)
+		if rec.Data["record_kind"] == collection.ErrorRecordKind && rec.Data["source"] == path {
+			return rec
 		}
 	}
-	return out
+	return types.Record{}
 }
 
-func hasRecordStatus(recs []types.Record, source, status string) bool {
-	return findDiagnosticByStatus(recs, source, status).Module != ""
+// requireSourceFailure checks that path has one collection_error record
+// whose error text starts with prefix, and returns the error text.
+func requireSourceFailure(t *testing.T, recs []types.Record, path, prefix string) string {
+	t.Helper()
+	rec := findSourceFailure(recs, path)
+	if rec.Module == "" {
+		t.Fatalf("no collection_error record for %s in %v", path, recs)
+	}
+	text, _ := rec.Data["error"].(string)
+	if !strings.HasPrefix(text, prefix) {
+		t.Fatalf("collection_error error = %q, want prefix %q", text, prefix)
+	}
+	if rec.SourcePath != path || rec.Data["path"] != path {
+		t.Fatalf("collection_error path = %q / %v, want %s", rec.SourcePath, rec.Data["path"], path)
+	}
+	return text
 }
 
 func findDiagnosticByStatus(recs []types.Record, source, status string) types.Record {
@@ -417,29 +432,15 @@ func TestNotificationsChromeVariantSymlinkDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected one diagnostic for symlinked Chrome variant directory, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected one collection_error for symlinked Chrome variant directory, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
+	chromeDir := filepath.Join(googleDir, "Chrome")
+	text := requireSourceFailure(t, recs, chromeDir, "chrome_variant_directory_open: non_regular_file: ")
+	if !strings.Contains(text, "mode L") {
+		t.Fatalf("collection_error error = %q, want the symlink mode", text)
 	}
-	if got, want := rec.Data["phase"], "chrome_variant_directory_open"; got != want {
-		t.Fatalf("phase = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.EventTimeDesc, "chrome variant directory mtime"; got != want {
-		t.Fatalf("EventTimeDesc = %q, want %q", got, want)
-	}
-	if got, want := rec.Data["chrome_variant"], "Chrome"; got != want {
-		t.Fatalf("chrome_variant = %v, want %v", got, want)
-	}
-	if _, ok := rec.Data["chrome_profile"]; ok {
-		t.Fatalf("chrome_profile should be absent for variant directory diagnostic: %+v", rec.Data["chrome_profile"])
-	}
-	if rec.Data["origin"] == origin {
-		t.Fatalf("symlinked Chrome variant target was traversed: %+v", rec.Data)
+	if recs[0].Data["origin"] == origin {
+		t.Fatalf("symlinked Chrome variant target was traversed: %+v", recs[0].Data)
 	}
 }
 
@@ -811,11 +812,14 @@ func TestNotificationsOversizedPreferencesDiagnosticPreservesCapturedPrefix(t *t
 	}()
 
 	recs := collectNotifications(t, home)
-	if len(recs) != 1 {
-		t.Fatalf("collectNotifications oversized Preferences records = %d, want 1: %+v", len(recs), recs)
+	if len(recs) != 2 {
+		t.Fatalf("collectNotifications oversized Preferences records = %d, want 2: %+v", len(recs), recs)
 	}
+	// The size limit makes the file a failed source; the diagnostic record
+	// keeps the captured prefix.
+	requireSourceFailure(t, recs, filepath.Join(profilePath, "Preferences"), "preferences: size_limit_exceeded: ")
 
-	rec := recs[0]
+	rec := recs[1]
 	if got, want := rec.Data["status"], "size_limit_exceeded"; got != want {
 		t.Fatalf("status = %v, want %v", got, want)
 	}
@@ -1204,9 +1208,7 @@ func TestNotificationsPreferencesSymlinkRejected(t *testing.T) {
 			t.Fatalf("symlink target Preferences metadata was trusted: %+v", rec.Data)
 		}
 	}
-	if !hasRecordStatus(recs, "preferences", "non_regular_file") {
-		t.Fatalf("expected Preferences symlink diagnostic status non_regular_file, got %+v", recs)
-	}
+	requireSourceFailure(t, recs, filepath.Join(profilePath, "Preferences"), "preferences_probe: non_regular_file: ")
 }
 
 // --- streaming + error propagation ---
@@ -1251,15 +1253,8 @@ func TestNotificationsFailsOpenOnProfileParseError(t *testing.T) {
 	}
 
 	recs := collectNotificationsWithModule(t, home, mod)
-	diag := findDiagnosticByStatus(recs, "platform_notifications", "platform_log_parse_aborted")
-	if diag.Module == "" {
-		t.Fatalf("expected platform_log_parse_aborted diagnostic, got %+v", recs)
-	}
 	wantLogPath := filepath.Join(firstProfile, "Platform Notifications", "000003.log")
-	if got, want := diag.SourcePath, wantLogPath; got != want {
-		t.Errorf("platform_log_parse_aborted SourcePath = %q, want %q", got, want)
-	}
-	if got, _ := diag.Data["error"].(string); !strings.Contains(got, sentinel.Error()) {
+	if got := requireSourceFailure(t, recs, wantLogPath, "platform_log: platform_log_parse_aborted: "); !strings.Contains(got, sentinel.Error()) {
 		t.Errorf("platform_log_parse_aborted error = %q, want to contain %q", got, sentinel.Error())
 	}
 	if rec := findRecordByOrigin(t, recs, laterOrigin); rec.Data["origin"] != laterOrigin {
@@ -1406,19 +1401,12 @@ func TestNotificationsWALSymlinkRejected(t *testing.T) {
 	}
 
 	recs := collectNotifications(t, home)
-	platform := platformRecords(recs)
-	if len(platform) == 0 {
-		t.Fatalf("expected platform diagnostic for symlinked WAL, got %+v", recs)
-	}
-
-	for _, rec := range platform {
+	for _, rec := range recs {
 		if rec.Data["title"] == "SymlinkTarget" || rec.Data["ldb_op"] == "write" {
 			t.Fatalf("symlink target WAL content was trusted: %+v", rec.Data)
 		}
 	}
-	if !hasRecordStatus(platform, "platform_notifications", "non_regular_file") {
-		t.Fatalf("expected WAL symlink diagnostic status non_regular_file, got %+v", platform)
-	}
+	requireSourceFailure(t, recs, filepath.Join(dir, "000003.log"), "platform_log_open: non_regular_file: ")
 }
 
 func TestNotificationsPlatformLangEmittedWhenPresent(t *testing.T) {
@@ -1601,23 +1589,11 @@ func TestNotificationsPlatformUnsupportedSSTableSymlinkDiagnostic(t *testing.T) 
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 .ldb symlink diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 .ldb symlink collection_error, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["path"], ldbPath; got != want {
-		t.Fatalf("path = %v, want %v", got, want)
-	}
-	if _, ok := rec.Data["size_bytes"]; ok {
-		t.Fatalf("symlink target metadata was trusted: %+v", rec.Data)
-	}
-	if rec.EventTimeDesc != "artifact file mtime" {
-		t.Fatalf("EventTimeDesc = %q, want artifact file mtime", rec.EventTimeDesc)
+	text := requireSourceFailure(t, recs, ldbPath, "sstable_open: non_regular_file: ")
+	if !strings.Contains(text, "mode L") {
+		t.Fatalf("collection_error error = %q, want the symlink mode", text)
 	}
 }
 
@@ -1631,21 +1607,9 @@ func TestNotificationsPlatformDirAccessFailureDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 platform directory diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 platform directory collection_error, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["source"], "platform_notifications"; got != want {
-		t.Errorf("source = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Errorf("record_kind = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Errorf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.SourcePath, platformPath; got != want {
-		t.Errorf("source_path = %q, want %q", got, want)
-	}
+	requireSourceFailure(t, recs, platformPath, "platform_directory_open: non_regular_file: ")
 }
 
 func TestNotificationsPlatformDirSymlinkDiagnostic(t *testing.T) {
@@ -1668,17 +1632,11 @@ func TestNotificationsPlatformDirSymlinkDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 platform directory diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 platform directory collection_error, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if rec.Data["title"] == "SymlinkDirTarget" || rec.Data["ldb_op"] == "write" {
-		t.Fatalf("symlinked platform directory content was trusted: %+v", rec.Data)
+	requireSourceFailure(t, recs, platformPath, "platform_directory_open: non_regular_file: ")
+	if recs[0].Data["title"] == "SymlinkDirTarget" || recs[0].Data["ldb_op"] == "write" {
+		t.Fatalf("symlinked platform directory content was trusted: %+v", recs[0].Data)
 	}
 }
 

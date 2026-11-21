@@ -79,18 +79,26 @@ type profileLocation struct {
 }
 
 // profileFailure is one directory or Preferences file that profile discovery
-// could not read.
+// could not read, or one profile path that it does not collect by design.
 type profileFailure struct {
 	path string
 	err  error
+	// excludedReason is set for a path that is out of scope by design. Then
+	// err is nil.
+	excludedReason string
 }
+
+// symlinkedProfileReason is the excluded_entry reason of a symlinked profile
+// directory.
+const symlinkedProfileReason = "symlinked profile directory; Kangal does not follow profile symlinks"
 
 // findProfiles returns all Chrome-family profile directories for a given home.
 // Profiles are identified by the presence of a Preferences file, which every Chrome
 // profile contains regardless of browsing history. This avoids missing profiles
 // whose History file was deleted. Only context errors are returned. A variant
 // directory or a Preferences file that cannot be read becomes a profileFailure;
-// an absent one does not.
+// an absent one does not. A symlinked profile directory becomes a
+// profileFailure with an excluded reason.
 func findProfiles(ctx context.Context, home string) ([]profileLocation, []profileFailure, error) {
 	appSupportBase := filepath.Join(home, "Library", "Application Support")
 	var profiles []profileLocation
@@ -127,6 +135,7 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 			if entry.Type()&os.ModeSymlink != 0 {
 				// Do not follow profile symlinks.
 				log.Debug().Str("path", chromeDir).Msg("chrome: symlinked profile directory entry skipped; not traversing")
+				failures = append(failures, profileFailure{path: filepath.Join(chromeDir, entry.Name()), excludedReason: symlinkedProfileReason})
 				continue
 			} else if !entry.IsDir() {
 				continue

@@ -255,14 +255,6 @@ func (ui UserIterator) ForEach(ctx context.Context, fn func(home, username, host
 	return nil
 }
 
-// CallbackError wraps an error returned by a module's record callback so that
-// per-artifact fail-open handling can stop collection instead of skipping it.
-type CallbackError struct{ Err error }
-
-func (e CallbackError) Error() string { return e.Err.Error() }
-
-func (e CallbackError) Unwrap() error { return e.Err }
-
 // --- Record Building ---
 
 // RecordBuilder is a helper for creating consistent Record structures.

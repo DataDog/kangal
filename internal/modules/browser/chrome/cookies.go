@@ -51,14 +51,13 @@ func (m cookiesModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	st.Add("profiles_count", 0)
 	st.Add("cookies_emitted", 0)
 	st.Add("artifacts_excluded", 0)
+	st.Add(profilesExcludedCounter, 0)
 	st.Add("row_scan_errors", 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_cookies: built home list")
 
-	report := func(info profileInfo, failure profileFailure) error {
-		return sourceFailure(st, cookiesModuleName, info, "profile_discovery", failure.path, "read", failure.err)
-	}
+	report := profileFailureReporter(st)
 	streamErr := forEachProfileReport(ctx, iter, report, func(info profileInfo) error {
 		st.Add("profiles_count", 1)
 		for _, dbName := range cookieDatabases {
@@ -86,9 +85,8 @@ var errUnsupportedSchema = errors.New("cookies table not found or has no columns
 // streamProfileCookies stages and queries the Cookies SQLite database for the given profile.
 // It returns only a context error or a sink error.
 func streamProfileCookies(ctx context.Context, st *collection.Status, srcPath string, info profileInfo) error {
-	dbName := filepath.Base(srcPath)
 	fail := func(stage string, err error) error {
-		return sourceFailure(st, cookiesModuleName, info, dbName, srcPath, stage, err)
+		return sourceFailure(st, srcPath, stage, err)
 	}
 	log.Debug().Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_cookies: checking cookies db")
 	if _, err := os.Stat(srcPath); err != nil {

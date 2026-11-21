@@ -40,9 +40,11 @@ const extensionsModuleName = "chrome_extensions"
 
 // Stream implements the registry.Module streaming contract by calling fn for each record.
 // If fn returns an error, collection stops. An absent Extensions directory or
-// Preferences file counts in artifacts_excluded. A directory, manifest or
+// Preferences file counts in artifacts_excluded. An Extensions directory or a
 // Preferences file that cannot be read becomes a collection_error record and
-// a source_errors entry, and collection continues (forensic fail-open). The
+// a source_errors entry. An extension directory or a manifest that cannot be
+// read becomes an extension record with an error field and evidence_partial
+// true. Collection continues after each failure (forensic fail-open). The
 // last record is the collection_status record.
 func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("chrome_extensions: starting collection")
@@ -50,13 +52,14 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 	st.Add("profiles_count", 0)
 	st.Add("extensions_emitted", 0)
 	st.Add("artifacts_excluded", 0)
+	st.Add(profilesExcludedCounter, 0)
+	st.Add("extension_directory_errors", 0)
+	st.Add("manifest_errors", 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_extensions: built home list")
 
-	report := func(info profileInfo, failure profileFailure) error {
-		return sourceFailure(st, extensionsModuleName, info, "profile_discovery", failure.path, "read", failure.err)
-	}
+	report := profileFailureReporter(st)
 	err := forEachProfileReport(ctx, iter, report, func(info profileInfo) error {
 		st.Add("profiles_count", 1)
 		// streamExtensions only returns ctx.Err() or a sink error. Both
@@ -292,24 +295,21 @@ func populateFromSettings(
 // It returns only a context error or a sink error.
 func streamExtensions(ctx context.Context, st *collection.Status, extDir string, info profileInfo) error {
 	fn := st.Emit
-	fail := func(source, path, stage string, err error) error {
-		return sourceFailure(st, extensionsModuleName, info, source, path, stage, err)
-	}
-	// readFailure records a failed read. An absent file or directory counts in
-	// artifacts_excluded.
-	readFailure := func(source, path string, err error) error {
+	// readFailure records a failed read of a whole source. An absent file or
+	// directory counts in artifacts_excluded.
+	readFailure := func(path string, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			st.Add("artifacts_excluded", 1)
 			return nil
 		}
-		return fail(source, path, "read", err)
+		return sourceFailure(st, path, "read", err)
 	}
 
 	// M1: read Preferences once; share parsed result across settings extraction and
 	// prefs_manifest comparison to avoid a second parse later.
 	prefs, err := readPreferences(info.profilePath)
 	if err != nil {
-		if err := readFailure("Preferences", filepath.Join(info.profilePath, "Preferences"), err); err != nil {
+		if err := readFailure(filepath.Join(info.profilePath, "Preferences"), err); err != nil {
 			return err
 		}
 	}
@@ -320,7 +320,7 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		// Extensions directory may not exist (new profile, or intentionally deleted).
 		// Still run the phantom pass so Preferences-only entries are emitted.
 		log.Debug().Str("path", extDir).Err(err).Msg("chrome_extensions: cannot read Extensions dir; continuing to Preferences-only pass")
-		if err := readFailure("Extensions", extDir, err); err != nil {
+		if err := readFailure(extDir, err); err != nil {
 			return err
 		}
 		extIDs = nil
@@ -351,10 +351,14 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		versions, err := os.ReadDir(extPath)
 		if err != nil {
 			// H1: an unreadable extension dir is a potential tamper indicator.
+			// The extension is one item: its record keeps the error.
 			log.Debug().Str("path", extPath).Err(err).Msg("chrome_extensions: cannot read extension dir")
-			if err := fail("extension_directory", extPath, "read", err); err != nil {
+			data := map[string]any{"extension_id": extID, "has_on_disk_files": true}
+			if err := emitExtensionItemError(st, rb, info, settings[extID], extPath, "extension_directory", data, err); err != nil {
 				return err
 			}
+			emittedIDs[extID] = struct{}{}
+			count++
 			continue
 		}
 
@@ -369,9 +373,12 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 				// tamper indicator. An absent manifest is one too, because the
 				// version directory exists.
 				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
-				if err := fail("manifest", manifestPath, "read", err); err != nil {
+				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+				if err := emitExtensionItemError(st, rb, info, settings[extID], manifestPath, "manifest", data, err); err != nil {
 					return err
 				}
+				emittedIDs[extID] = struct{}{}
+				count++
 				continue
 			}
 
@@ -446,6 +453,26 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 
 	log.Debug().Int("records_emitted", count).Msg("chrome_extensions: finished processing profile")
 	return nil
+}
+
+// emitExtensionItemError emits the record of one extension item that
+// failed (R2): an extension directory or a manifest that Kangal could not
+// read. The record keeps the Preferences fields of the extension, the
+// "<stage>_error" text and evidence_partial true. The failure also counts
+// in "<stage>_errors" and becomes an issue of kind stage. It returns only a
+// sink error.
+func emitExtensionItemError(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, path, stage string, data map[string]any, err error) error {
+	st.Add(stage+"_errors", 1)
+	st.Issue(collection.Issue{Kind: stage, Path: path, Error: err.Error()})
+	eventTime := time.Time{}
+	eventTimeDesc := "unknown (" + stage + " not readable)"
+	if settings != nil {
+		populateFromSettings(filepath.Join(info.profilePath, "Preferences"), settings, nil, data, &eventTime, &eventTimeDesc)
+	}
+	data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
+	data[stage+"_error"] = err.Error()
+	data["evidence_partial"] = true
+	return st.Emit(rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
 }
 
 // readExtManifest reads and parses a manifest.json, returning its contents and file mtime.

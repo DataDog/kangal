@@ -49,14 +49,13 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	st.Add("profiles_count", 0)
 	st.Add("visits_emitted", 0)
 	st.Add("artifacts_excluded", 0)
+	st.Add(profilesExcludedCounter, 0)
 	st.Add("row_scan_errors", 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_history: built home list")
 
-	report := func(info profileInfo, failure profileFailure) error {
-		return sourceFailure(st, historyModuleName, info, "profile_discovery", failure.path, "read", failure.err)
-	}
+	report := profileFailureReporter(st)
 	streamErr := forEachProfileReport(ctx, iter, report, func(info profileInfo) error {
 		st.Add("profiles_count", 1)
 		srcPath := filepath.Join(info.profilePath, "History")
@@ -83,7 +82,7 @@ var errUnsupportedHistorySchema = errors.New("urls or visits table not found or 
 // It returns only a context error or a sink error.
 func streamProfileHistory(ctx context.Context, st *collection.Status, srcPath string, info profileInfo) error {
 	fail := func(stage string, err error) error {
-		return sourceFailure(st, historyModuleName, info, "History", srcPath, stage, err)
+		return sourceFailure(st, srcPath, stage, err)
 	}
 	log.Debug().Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_history: checking history db")
 	if _, err := os.Stat(srcPath); err != nil {

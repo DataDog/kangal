@@ -43,12 +43,25 @@ Kangal reads version manifests and per-extension settings from Chrome-family pro
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields.
 
+### Item error records
+
+An extension directory that Kangal could not read, or a version manifest that
+is absent, unreadable or invalid, gives an extension record with
+`has_on_disk_files=true`, an error field and `evidence_partial: true`. Refer
+to [`data.manifest_error`](#datamanifest_error) and
+[`data.extension_directory_error`](#dataextension_directory_error).
+
 ### `collection_error`
 
-One record for each source that failed: a Chrome directory or a `Preferences`
-file that Kangal could not read or parse, an `Extensions` or extension
-directory that Kangal could not read, or a version manifest that is absent,
-unreadable or invalid.
+One record for each whole source that failed: a Chrome directory or a
+`Preferences` file that Kangal could not read or parse, or an `Extensions`
+directory that Kangal could not read.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. Kangal does not follow
+profile symlinks, so the profile is out of scope by design. Refer to
+[`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `collection_status`
 
@@ -71,8 +84,9 @@ The collector does not include other settings with the wrong source type.
 Fields from `Preferences` are absent when the file is unreadable, unparseable, or does not contain an entry for the extension ID. An unreadable or unparseable file also gives a `collection_error` record.
 
 The reads are live and non-atomic. The module skips invalid extension IDs and
-non-directory entries. An unreadable directory and an absent, unreadable or
-invalid manifest give a `collection_error` record. No current live-test field inventory is available; the
+non-directory entries. An unreadable `Extensions` directory gives a
+`collection_error` record. An unreadable extension directory and an absent,
+unreadable or invalid manifest give an item error record. No current live-test field inventory is available; the
 reference uses source and tests. No current live provenance record is available for these examples.
 
 **Parsed manifest records collection conditions**
@@ -84,8 +98,9 @@ coverage. The module does not add a `record_kind` field.
 **Preferences-only records collection conditions**
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields. These
-records have no `manifest` or `version_dir`. Missing directories, read failures,
-and invalid manifests can all lead to this shape. It does not prove deletion.
+records have no `manifest` or `version_dir`. A missing extension directory or
+an unreadable `Extensions` directory can lead to this shape. It does not prove
+deletion.
 `source_path` is the expected ID directory, not a recorded version path.
 
 When evidence is missing, the status record has `partial: true`. Empty output
@@ -200,7 +215,8 @@ Nonempty saved Google account ID
 
 **Source:** Derived — filesystem
 
-`true` identifies a record from a parsed manifest. `false` identifies a
+`true` identifies a record from a version directory: a parsed manifest, or an
+item error record. `false` identifies a
 Preferences-only record with no written version for that ID in this run. It does
 not prove deletion. Such records have no `manifest` or `version_dir`, but include
 `has_verified_contents=false` and a classification note without a filesystem check.
@@ -569,6 +585,8 @@ show deletion.
 | `"extension install_time from Preferences"` | `install_time` string parsed successfully |
 | `"manifest.json mtime (may reflect last Chrome update, not install)"` | No parsed install time; manifest mtime used |
 | `"unknown (no on-disk files)"` | Preferences-only record with no parsed `install_time` in `Preferences` |
+| `"unknown (manifest not readable)"` | Item error record for a manifest, with no parsed `install_time` |
+| `"unknown (extension_directory not readable)"` | Item error record for an extension directory, with no parsed `install_time` |
 
 ### `data.last_update_time.value`
 
@@ -582,19 +600,66 @@ Original decimal timestamp string
 
 Converted saved update time
 
+### `data.manifest_error`
+
+**Source:** Filesystem — `manifest.json`
+
+**Conditional:** only on an item error record for a version manifest
+
+The error text of a version manifest that is absent, unreadable or invalid.
+The record has `extension_id`, `version_dir`, the `Preferences` fields of the
+extension when they exist, and `evidence_partial: true`. `source_path` is the
+manifest path. The failure counts in `manifest_errors` and is an issue of
+kind `manifest` in the status record. An absent manifest in a version
+directory is a possible sign of tampering.
+
+### `data.extension_directory_error`
+
+**Source:** Filesystem — `Extensions/[ID]`
+
+**Conditional:** only on an item error record for an extension directory
+
+The error text of an extension directory that Kangal could not read. The
+record has `extension_id`, the `Preferences` fields of the extension when they
+exist, and `evidence_partial: true`. `source_path` is the extension directory.
+The failure counts in `extension_directory_errors` and is an issue of kind
+`extension_directory` in the status record.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+**Conditional:** only on an item error record, always `true`
+
+The record does not have all the evidence of the item. The status record
+counts these records in `evidence_partial_emitted` and has `partial: true`.
+
 ### `collection_error` records
 
-One record for each source that failed. The record also has `chrome_profile`
-when the failure is in a profile. `source_path` is the path of the failed
+One record for each whole source that failed. The record has the shape of the
+shared [`collection_error` record](../../status-record.md#collection_error-records).
+`source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
+The record has no `username` and no `chrome_profile`: the path identifies the
+profile.
 
 | Field | Content |
 |-------|---------|
 | `data.record_kind` | `collection_error` |
-| `data.source` | `profile_discovery`, `Preferences`, `Extensions`, `extension_directory` or `manifest` |
-| `data.stage` | The step that failed: `stat`, `stage` (temporary copy), `open`, `query` or `read` |
+| `data.source` | Path of the failed source |
 | `data.path` | Path of the failed source |
-| `data.error` | Error text |
+| `data.error` | `<stage>: <error text>`. The stage is `profile_discovery` (a Chrome directory or a `Preferences` file that discovery could not read) or `read` (a `Preferences` file or an `Extensions` directory) |
+
+### `excluded_entry` records
+
+One record for each symlinked profile directory. The record does not set
+`partial`, and it counts in `profiles_excluded`.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symlinked profile directory |
+| `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
 
 ### `collection_status`
 
@@ -607,6 +672,14 @@ This module adds:
   Preferences-only.
 - `artifacts_excluded`: absent `Extensions` directories and absent
   `Preferences` files.
+- `profiles_excluded`: symlinked profile directories that the module does
+  not follow. Each one has an `excluded_entry` record.
+- `manifest_errors`: version manifests that are absent, unreadable or
+  invalid. A value above 0 sets `partial`.
+- `extension_directory_errors`: extension directories that Kangal could not
+  read. A value above 0 sets `partial`.
+- `source_issues` of kind `manifest` or `extension_directory`: one for each
+  item error record.
 ## Example output
 
 These illustrative examples use anonymised account and collection values.
@@ -728,7 +801,7 @@ where they explain the format.
 ```
 
 **Status record example.** This is an illustrative example with anonymised
-values. One source failed, so `partial` is `true`.
+values. One version manifest is absent, so `partial` is `true`.
 
 ```json
 {
@@ -743,15 +816,23 @@ values. One source failed, so `partial` is `true`.
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 1,
-    "extensions_emitted": 41,
+    "evidence_partial_emitted": 1,
+    "extension_directory_errors": 0,
+    "extensions_emitted": 42,
+    "manifest_errors": 1,
     "profiles_count": 3,
+    "profiles_excluded": 0,
     "partial": true,
     "record_kind": "collection_status",
     "records_emitted": 42,
-    "source_errors": {
-      "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json": "read: open /Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json: no such file or directory"
-    },
-    "source_issue_count": 0,
+    "source_issue_count": 1,
+    "source_issues": [
+      {
+        "kind": "manifest",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json",
+        "error": "open /Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json: no such file or directory"
+      }
+    ],
     "termination": "completed"
   }
 }

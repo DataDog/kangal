@@ -7,6 +7,7 @@ package chrome
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/collection/statustest"
@@ -27,7 +28,7 @@ func TestChromeHistoryStatusSourceFailure(t *testing.T) {
 	useChromeHomes(t, home)
 
 	failures := errorRecords(t, module{})
-	if len(failures) != 1 || failures[0].SourcePath != broken || failures[0].Data["stage"] != "query" {
+	if len(failures) != 1 || failures[0].SourcePath != broken || failures[0].Data["source"] != broken || !strings.HasPrefix(failures[0].Data["error"].(string), "query: ") {
 		t.Fatalf("collection_error records = %v, want one query failure for %s", failures, broken)
 	}
 	status := collectStatus(t, module{})

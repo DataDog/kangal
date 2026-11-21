@@ -70,8 +70,38 @@ One slice row with unavailable association keys, under the same conditions as
 
 ### `collection_error`
 
-A detected source, schema, query, or integrity failure. `stage`, `error`, and
-`evidence_partial=true` identify the gap.
+One record for each whole source that failed: a browser root or a profile
+directory that Kangal could not open or read, or a History database that
+Kangal could not acquire, open or read. The record has the shape of the shared
+[`collection_error` record](../../status-record.md#collection_error-records).
+`data.source`, `data.path` and `source_path` are the path of the failed
+source, and `data.error` is `<stage>: <error text>`. The stage is
+`browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
+`sqlite_integrity`. The status record has a `source_errors` entry under the
+same path.
+
+### `source_evidence`
+
+The evidence of a failed stage, for example the acquisition data of a History
+copy, the table of a failed query or the refused symlink component of a path.
+It follows the `collection_error` record of a whole source that failed. It
+also comes for a part of a History database that failed while other parts
+were read: a missing table or column, a failed count or query, or an integrity
+check that found damage. These parts have a `source_errors` entry or a
+`source_issues` entry, but no `collection_error` record.
+
+### `symlink_not_followed`
+
+One record for each symlinked profile directory. It keeps the link evidence.
+Kangal does not read the link target. An `excluded_entry` record for the same
+path follows it.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. The profile is out of scope by
+design: the record does not set `partial`, and it counts in
+`profiles_excluded`. It has `data.path` and `data.reason`
+(`symlinked profile directory; Kangal does not follow profile symlinks`).
 
 ### `collection_status`
 
@@ -88,12 +118,21 @@ This module adds:
   They come after a failed primary scan and can repeat earlier attachments.
 - `unassociated_emitted`: written `unassociated_chain` and `unassociated_slice`
   records.
-- `source_read_errors`: source errors and primary rows with an ID that is not
-  an integer. Each source error also has a `collection_error` record and a
-  `source_errors` entry under its path. A value above 0 sets `partial`.
+- `download_errors`: `download` records with an item error: an ID that is not
+  an integer (`association_error`), a failed duplicate-ID count
+  (`association_summary_error`) or a failed companion query
+  (`companion_errors`). Each one is also an issue of kind `association`,
+  `association_summary` or `companion_query`. A value above 0 sets `partial`.
+- `profiles_excluded`: symlinked profile directories that the module does not
+  follow. Each one has an `excluded_entry` record.
+- `source_errors`: one entry under the path of each source with a failure. A
+  whole source that failed also has a `collection_error` record.
+- `source_issues` of kind `unsupported_schema`: a missing companion table, a
+  missing `downloads` table, or a table without its association column.
 - `acquisition_is_atomic`: always `false`. The copies are sequential.
 - `companion_counts_complete`: `false` when discovery, acquisition, SQLite
   open or integrity, schema, or a companion count prevents full source counts.
+  A symlinked profile directory is out of scope and does not change it.
   The counts then describe only the readable sources.
 
 ## Data formatting
@@ -114,9 +153,18 @@ Inline errors and `evidence_partial=true` identify detected gaps.
 
 **collection_error collection conditions**
 
-A detected source, schema, query, or integrity failure. `stage`, `error`, and
-`evidence_partial=true` identify the gap. Context fields depend on the failed step.
-Readable rows can follow an error record.
+A whole source that failed. A `source_evidence` record with the evidence of the
+failed stage can follow it.
+
+**source_evidence collection conditions**
+
+The evidence of a failed stage. `failed_stage` and `error` identify the gap.
+Context fields depend on the failed stage. Readable rows can follow the record.
+
+**symlink_not_followed collection conditions**
+
+A symlinked profile directory. The record has `evidence_partial=true` when
+Kangal could not observe the link.
 
 **collection_status collection conditions**
 
@@ -207,7 +255,7 @@ A valid nonzero modern start time gives the browser download start time. If it i
 
 **Source:** Derived
 
-`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `collection_error`, or `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
+`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `source_evidence`, `symlink_not_followed`, `collection_error`, `excluded_entry`, or `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
 
 ### `data.chrome_profile.directory`
 
@@ -482,23 +530,32 @@ True when target-read failure or an identity change prevents binding the recorde
 
 Target-read, post-stat, or identity-change error; before and after observations are separate
 
-### `data.stage`
+### `data.failed_stage`
 
-**Source:** Collector diagnostic
+**Source:** Collector diagnostic, on `source_evidence`
 
-Failed discovery, acquisition, schema, integrity, or query step
+Failed step: `browser_discovery`, `profile_discovery`, `acquisition`,
+`sqlite_open`, `sqlite_integrity`, `schema`, `companion_count`,
+`downloads_query` or `companion_query`
 
 ### `data.error`
 
-**Source:** Collector diagnostic
+**Source:** Collector diagnostic, on `source_evidence`
 
-Failed discovery, acquisition, schema, integrity, or query step
+Error text of the failed step
+
+### `data.path`
+
+**Source:** Profile-link observation, on `symlink_not_followed`
+
+Path of the symlinked profile directory
 
 ### `data.evidence_partial`
 
 **Source:** Derived
 
-A source or interpretation gap was detected
+A source or interpretation gap was detected. The status record counts these
+records in `evidence_partial_emitted` and has `partial: true`.
 
 The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
 
@@ -542,15 +599,9 @@ True if the initial observation, target read, or identity check fails, or the li
 
 Failed identity or target observation, or recorded replacement; available identities and target text are visible
 
-### `data.download_id`
-
-**Source:** `downloads.id` on an `association_summary` error
-
-Affected primary-row ID; distinct from nested companion `download_id` columns
-
 ### `data.table`
 
-**Source:** Error context
+**Source:** Error context, on `source_evidence`
 
 Table whose schema, query, or count failed
 
@@ -562,7 +613,7 @@ Missing association key required to join the table; unassociated rows are visibl
 
 ### `data.refused_component`
 
-**Source:** Refused source-path component
+**Source:** Refused source-path component, on `source_evidence`
 
 Full source link `path`, `target`, `identity`, and `target_followed=false`; no target read
 
@@ -1096,9 +1147,10 @@ stored state. The example has no transfer slices.
 ```
 
 No current provenance record is available for this status example. It is not
-a same-run companion to the data example above. Its four source errors prevent
-full host-wide companion totals. The counters describe readable sources.
-Host, path and collection labels are anonymised.
+a same-run companion to the data example above. One History database has no
+companion tables, and Kangal could not acquire another one. These failures
+prevent full host-wide companion totals. The counters describe readable
+sources. Host, path and collection labels are anonymised.
 
 ```json
 {
@@ -1115,20 +1167,33 @@ Host, path and collection labels are anonymised.
   "data": {
     "acquisition_is_atomic": false,
     "companion_counts_complete": false,
+    "download_errors": 0,
     "downloads_emitted": 808,
+    "evidence_partial_emitted": 0,
     "orphans_emitted": 0,
     "partial": true,
     "profiles_count": 5,
+    "profiles_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 812,
     "recoveries_emitted": 0,
     "slice_rows_count": 0,
     "source_errors": {
-      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History": "schema: missing or unsupported table downloads_slices; companion_count: missing or unsupported table downloads_url_chains",
-      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 4/History": "acquisition: open History: permission denied; schema: missing or unsupported table downloads_slices"
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 4/History": "acquisition: permission denied"
     },
-    "source_issue_count": 0,
-    "source_read_errors": 4,
+    "source_issue_count": 2,
+    "source_issues": [
+      {
+        "kind": "unsupported_schema",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History",
+        "error": "missing or unsupported table downloads_url_chains"
+      },
+      {
+        "kind": "unsupported_schema",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History",
+        "error": "missing or unsupported table downloads_slices"
+      }
+    ],
     "termination": "completed",
     "unassociated_emitted": 0,
     "url_chain_rows_count": 1028

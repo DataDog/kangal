@@ -7,6 +7,7 @@ package chrome
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/collection/statustest"
@@ -27,7 +28,7 @@ func TestChromeCookiesStatusSourceFailure(t *testing.T) {
 	useChromeHomes(t, home)
 
 	failures := errorRecords(t, cookiesModule{})
-	if len(failures) != 1 || failures[0].SourcePath != broken || failures[0].Data["stage"] != "query" || failures[0].Data["error"] == "" {
+	if len(failures) != 1 || failures[0].SourcePath != broken || failures[0].Data["source"] != broken || !strings.HasPrefix(failures[0].Data["error"].(string), "query: ") {
 		t.Fatalf("collection_error records = %v, want one query failure for %s", failures, broken)
 	}
 	status := collectStatus(t, cookiesModule{})
@@ -35,7 +36,7 @@ func TestChromeCookiesStatusSourceFailure(t *testing.T) {
 		t.Errorf("status = %v, want partial with a source_errors entry for %s", status, broken)
 	}
 	// Extension Cookies and Safe Browsing Cookies are absent.
-	if status["artifacts_excluded"] != 2 || status["profiles_count"] != 1 || status["cookies_emitted"] != 0 {
+	if status["artifacts_excluded"] != 2 || status["profiles_excluded"] != 0 || status["profiles_count"] != 1 || status["cookies_emitted"] != 0 {
 		t.Errorf("status counters = %v", status)
 	}
 }
