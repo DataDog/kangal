@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -654,10 +655,71 @@ func TestShellHistoryDoesNotFollowSymlinksOrReadNonRegularFiles(t *testing.T) {
 	if record, _ := shellHistoryRecordByPath(got.records, bashPath); record.Data["skip_reason"] != "non_regular" {
 		t.Errorf("bash FIFO skip_reason = %v, want non_regular", record.Data["skip_reason"])
 	}
+	if verr := statustest.Validate(got.records); verr != nil {
+		t.Errorf("Validate: %v", verr)
+	}
+	excluded := map[string]string{}
+	for _, record := range shellHistoryRecordsByKind(got.records, collection.ExcludedRecordKind) {
+		excluded[record.Data["path"].(string)] = record.Data["reason"].(string)
+	}
+	for _, path := range []string{zshPath, bashPath, sessionsPath} {
+		if excluded[path] == "" {
+			t.Errorf("excluded_entry for %q missing, got %v", path, excluded)
+		}
+	}
+	status := shellHistoryRecordsByKind(got.records, shellHistoryKindStatus)[0]
+	if status.Data["symlinks_excluded"] != 2 || status.Data["non_regular_excluded"] != 1 || status.Data["partial"] != false {
+		t.Errorf("status = %#v, want symlinks_excluded 2, non_regular_excluded 1 and partial false", status.Data)
+	}
 	for _, command := range shellHistoryRecordsByKind(got.records, shellHistoryKindCommand) {
 		if strings.Contains(command.Data["command"].(string), "secret") {
 			t.Errorf("collected command through untrusted path: %#v", command.Data)
 		}
+	}
+}
+
+func TestShellHistoryMissingHomeIsExcluded(t *testing.T) {
+	homePath := filepath.Join(t.TempDir(), "absent")
+	records := collectShellHistory(t, shellHistoryFixtureModule(shellHistoryHome{accountNames: []string{"svc"}, path: homePath}))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0].Data["path"] != homePath {
+		t.Fatalf("excluded_entry records = %#v, want one for %q", excluded, homePath)
+	}
+	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)[0]
+	if status.Data["homes_excluded"] != 1 || status.Data["partial"] != false || status.Data["read_errors"] != 0 {
+		t.Fatalf("status = %#v, want homes_excluded 1, read_errors 0 and partial false", status.Data)
+	}
+}
+
+func TestShellHistoryUnreadableHistoryFileIsPartialItem(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files without read permission")
+	}
+	home := t.TempDir()
+	path := filepath.Join(home, ".bash_history")
+	writeShellHistoryFixture(t, path, []byte("whoami\n"))
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	records := collectShellHistory(t, shellHistoryFixtureModule(shellHistoryHome{accountNames: []string{"alice"}, path: home}))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	record, ok := shellHistoryRecordByPath(records, path)
+	if !ok || record.Data["evidence_partial"] != true || record.Data["skip_reason"] != "open_error" {
+		t.Fatalf("history_file = %#v, want open_error with evidence_partial", record.Data)
+	}
+	if got := len(shellHistoryRecordsByKind(records, collection.ErrorRecordKind)); got != 0 {
+		t.Errorf("collection_error records = %d, want 0 for one failed item", got)
+	}
+	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)[0]
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if status.Data["partial"] != true || status.Data["read_errors"] != 1 || status.Data["evidence_partial_emitted"] != 1 ||
+		len(issues) != 1 || issues[0]["path"] != path {
+		t.Fatalf("status = %#v, want partial, read_errors 1, evidence_partial_emitted 1 and one issue", status.Data)
 	}
 }
 
@@ -1012,7 +1074,7 @@ func TestFallbackShellHistoryUserHomesIncludesSymlinks(t *testing.T) {
 	}
 }
 
-func TestShellHistoryDiscoveryFailureRemainsVisibleAfterPartialCollection(t *testing.T) {
+func TestShellHistoryDiscoveryFailureWithFallbackCompletesPartial(t *testing.T) {
 	homePath := t.TempDir()
 	writeShellHistoryFixture(t, filepath.Join(homePath, ".bash_history"), []byte("whoami\n"))
 	wantErr := errors.New("account discovery failed")
@@ -1022,22 +1084,49 @@ func TestShellHistoryDiscoveryFailureRemainsVisibleAfterPartialCollection(t *tes
 		},
 	}
 	records, err := collectTestModule(t.Context(), module)
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("Stream error = %v, want discovery failure", err)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil: the fallback found a home", err)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
 	}
 	if commands := shellHistoryRecordsByKind(records, shellHistoryKindCommand); len(commands) != 1 {
-		t.Fatalf("commands = %#v, want partial home evidence", commands)
+		t.Fatalf("commands = %#v, want the fallback home evidence", commands)
 	}
 	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
-	if len(status) != 1 || status[0].Data["termination"] != collection.TerminationFailed || status[0].Data["partial"] != true {
-		t.Fatalf("status = %#v, want a failed partial status", status)
+	if len(status) != 1 || status[0].Data["termination"] != collection.TerminationCompleted || status[0].Data["partial"] != true {
+		t.Fatalf("status = %#v, want a completed partial status", status)
 	}
-	if errs, _ := status[0].Data["source_errors"].(map[string]string); !strings.Contains(errs[shellHistoryStageDiscovery], wantErr.Error()) {
-		t.Fatalf("source_errors = %v, want the discovery error under %s", errs, shellHistoryStageDiscovery)
+	wantText := "discover: " + wantErr.Error()
+	if errs, _ := status[0].Data["source_errors"].(map[string]string); errs[shellHistoryStageDiscovery] != wantText {
+		t.Fatalf("source_errors = %v, want %q under %s", errs, wantText, shellHistoryStageDiscovery)
 	}
-	errorRecords := shellHistoryRecordsByKind(records, shellHistoryKindError)
-	if len(errorRecords) != 1 || errorRecords[0].Data["source"] != shellHistoryStageDiscovery || errorRecords[0].Data["error"] != wantErr.Error() {
+	errorRecords := shellHistoryRecordsByKind(records, collection.ErrorRecordKind)
+	if len(errorRecords) != 1 || errorRecords[0].Data["source"] != shellHistoryStageDiscovery || errorRecords[0].Data["error"] != wantText {
 		t.Fatalf("collection_error records = %#v, want one discovery error record", errorRecords)
+	}
+}
+
+func TestShellHistoryDiscoveryFailureWithoutHomeFails(t *testing.T) {
+	wantErr := errors.New("account discovery failed")
+	module := shellHistoryModule{
+		resolveHomes: func(context.Context) ([]shellHistoryHome, string, error) {
+			return nil, "filesystem_fallback", wantErr
+		},
+	}
+	records, err := collectTestModule(t.Context(), module)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Stream error = %v, want the discovery failure", err)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
+	if len(status) != 1 || status[0].Data["termination"] != collection.TerminationFailed {
+		t.Fatalf("status = %#v, want a failed status", status)
+	}
+	if got := len(shellHistoryRecordsByKind(records, collection.ErrorRecordKind)); got != 1 {
+		t.Fatalf("collection_error records = %d, want 1", got)
 	}
 }
 

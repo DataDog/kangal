@@ -97,7 +97,7 @@ func TestRejectedJournalDates(t *testing.T) {
 				t.Fatal(err)
 			}
 			status, kinds := splitModuleRecords(t, records)
-			if !changed || len(kinds["collection_error"]) != 1 || kinds["collection_error"][0].Data["stage"] != test.stage {
+			if !changed || len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != test.stage {
 				t.Fatalf("changed/errors = %t/%#v, want one %s rejection", changed, kinds["collection_error"], test.stage)
 			}
 			if status.Data["journal_errors"] != 1 {
@@ -238,7 +238,7 @@ func TestOversizedUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, kinds := splitModuleRecords(t, records)
-	if status.Data["store_errors"] != 1 || len(kinds["collection_error"]) != 1 || kinds["collection_error"][0].Data["stage"] != "uuid_read" {
+	if status.Data["store_errors"] != 1 || len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != "uuid_read" {
 		t.Fatalf("status/errors = %#v/%#v, want one uuid_read failure", status.Data, kinds["collection_error"])
 	}
 	found := false

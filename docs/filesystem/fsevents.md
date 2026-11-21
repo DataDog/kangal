@@ -23,7 +23,7 @@ Kangal reads journals from live, mounted local volumes. It emits events, source 
 
 ### `volume_store`
 
-Metadata for a store, a companion entry, or a store-open failure. `entry_kind` identifies the shape.
+Metadata for a store, a companion entry, a store-open failure, or a failed source with known file metadata. `entry_kind` identifies the shape. A record whose evidence is missing or incomplete has `evidence_partial: true`.
 
 ### `gzip_member`
 
@@ -39,15 +39,19 @@ One fully parsed event from a supported DLS layout. Its timestamp is the journal
 
 ### `malformed_record`
 
-A gzip, page, or event parse failure, with the available raw evidence. `parser_pass` identifies the read that found it.
+A gzip, page, or event parse failure, with the available raw evidence. `parser_pass` identifies the read that found it. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
 
 ### `unsupported_page`
 
-An unsupported page signature or a declared page size above the parser limit. No events are decoded from that page.
+An unsupported page signature or a declared page size above the parser limit. No events are decoded from that page. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
+
+### `excluded_entry`
+
+A candidate store path that the module does not collect by design: the path does not exist, or it is an alias of a store that the module already collected (same device and inode). `path` is the path and `reason` tells why. It does not set `partial`.
 
 ### `collection_error`
 
-A discovery, filesystem, or source-integrity failure. `stage` identifies the failed operation.
+One failed source: a failed mount enumeration, store, store entry, or journal. `source` is the key in `source_errors`: `mount_enumeration`, or the path of the store, entry, or journal. `error` is `<stage>: <error text>`. The stage names the failed operation (see [`data.stage`](#datastage)). When file metadata is available, a `volume_store` record with `entry_kind: source_error` keeps it before the `collection_error` record.
 
 ### `collection_status`
 
@@ -58,10 +62,10 @@ This module adds:
 - Discovery: [`store_paths`](#datastore_paths), [`store_candidates_count`](#datastore_candidates_count), [`discovery_errors`](#datadiscovery_errors).
 - Stores: [`stores_found_count`](#datastores_found_count), [`stores_absent_excluded`](#datastores_absent_excluded), [`stores_deduplicated_excluded`](#datastores_deduplicated_excluded), [`store_errors`](#datastore_errors), [`store_entries_count`](#datastore_entries_count), [`store_unknown_entries_count`](#datastore_unknown_entries_count).
 - Journals: [`journals_found_count`](#datajournals_found_count), [`journals_opened_count`](#datajournals_opened_count), [`journal_errors`](#datajournal_errors), [`journal_changes_count`](#datajournal_changes_count).
-- Parsed content: [`gzip_members_emitted`](#datagzip_members_emitted), [`pages_emitted`](#datapages_emitted), [`events_emitted`](#dataevents_emitted), [`malformed_emitted`](#datamalformed_emitted), [`unsupported_pages_emitted`](#dataunsupported_pages_emitted), [`invalid_utf8_paths_count`](#datainvalid_utf8_paths_count), [`unknown_flag_emitted`](#dataunknown_flag_emitted), [`date_anchors_count`](#datadate_anchors_count).
+- Parsed content: [`gzip_members_emitted`](#datagzip_members_emitted), [`pages_emitted`](#datapages_emitted), [`events_emitted`](#dataevents_emitted), [`malformed_emitted`](#datamalformed_emitted), [`malformed_truncated_skipped`](#datamalformed_truncated_skipped), [`unsupported_pages_emitted`](#dataunsupported_pages_emitted), [`unsupported_pages_truncated_skipped`](#dataunsupported_pages_truncated_skipped), [`uuid_unparsed_count`](#datauuid_unparsed_count), [`invalid_utf8_paths_count`](#datainvalid_utf8_paths_count), [`unknown_flag_emitted`](#dataunknown_flag_emitted), [`date_anchors_count`](#datadate_anchors_count).
 - Evidence limits: [`event_time_semantics`](#dataevent_time_semantics), [`actor_attribution`](#dataactor_attribution), [`global_order_guaranteed`](#dataglobal_order_guaranteed), [`note`](#datanote).
 
-A failed store or a failed mount enumeration also gets an entry in `source_errors`, under the store path or `mount_enumeration`.
+Each failed source gets an entry in `source_errors`, under `mount_enumeration` or under the path of the store, store entry, or journal. A deduplicated alias of a store whose directory listing failed partway gets a `source_issues` entry of kind `store_deduplicated_incomplete`. A parser record whose raw bytes are cut gets a `source_issues` entry of kind `malformed_record_raw_truncated` or `unsupported_page_raw_truncated`. A failed symbolic link target read gets a `source_issues` entry of kind `symlink_target`.
 
 ## Data formatting
 
@@ -79,7 +83,7 @@ A failed store or a failed mount enumeration also gets an entry in `source_error
 
 **Source:** Derived — source filesystem metadata or collection clock
 
-For `gzip_member`, `fsevent`, `journal_page`, and parser-diagnostic records, this is the source journal modification time. For store records, it is the store or entry modification time. For status records and errors with no source metadata, it is collection time. It is never presented as the FSEvent occurrence time.
+For `gzip_member`, `fsevent`, `journal_page`, and parser-diagnostic records, this is the source journal modification time. For store records, it is the store or entry modification time. A `source_error` store record without a modification time uses collection time. For `excluded_entry`, `collection_error`, and `collection_status` records, it is collection time. It is never presented as the FSEvent occurrence time.
 
 ### `event_time_desc`
 
@@ -103,7 +107,7 @@ Always empty for module records. A DLS3 trailing field is not used as actor attr
 
 **Source:** Derived — emitted shape
 
-One of `volume_store`, `gzip_member`, `journal_page`, `fsevent`, `malformed_record`, `unsupported_page`, `collection_error`, or `collection_status`.
+One of `volume_store`, `gzip_member`, `journal_page`, `fsevent`, `malformed_record`, `unsupported_page`, `excluded_entry`, `collection_error`, or `collection_status`.
 
 **collection_error conditions**
 
@@ -111,13 +115,13 @@ The affected evidence can be missing even when other stores supply events.
 
 **collection_status conditions**
 
-Its `event_time` is the module start time. Check `partial`, `source_errors`, `discovery_errors`, `store_errors`, `journal_errors`, `malformed_emitted`, and `unsupported_pages_emitted` before you interpret zero events. If `events_emitted` is zero and one of those counters is positive, the status includes `note`. Zero counters do not establish complete historical coverage.
+Its `event_time` is the module start time. Check `partial`, `source_errors`, `discovery_errors`, `store_errors`, `journal_errors`, `malformed_emitted`, `malformed_truncated_skipped`, `unsupported_pages_emitted`, and `unsupported_pages_truncated_skipped` before you interpret zero events. If `events_emitted` is zero and one of those counters is positive, the status includes `note`. Zero counters do not establish complete historical coverage.
 
 ### `data.source_type`
 
 **Source:** Derived — source role
 
-Distinguishes `store`, `store_entry`, `dls_page`, `parser_diagnostic`, and `collection_diagnostic`. It is absent from `gzip_member`, `fsevent`, and `collection_status`. Use `record_kind` for those records.
+Distinguishes `store`, `store_entry`, `dls_page`, and `parser_diagnostic`. It is absent from `gzip_member`, `fsevent`, `excluded_entry`, `collection_error`, and `collection_status`. Use `record_kind` for those records.
 
 **Store and volume provenance**
 
@@ -145,7 +149,7 @@ The field appears on store entries, store summaries, gzip members, events, pages
 
 **Source:** Derived — store entry name
 
-For `volume_store` records, identifies `store_summary`, `store_open_error`, `fseventsd_uuid`, `no_log`, or `unrecognized_entry`.
+For `volume_store` records, identifies `store_summary`, `store_open_error`, `source_error`, `fseventsd_uuid`, `no_log`, or `unrecognized_entry`. A `source_error` record keeps the file metadata of a failed store, UUID file, or journal; its `read_error` is `<stage>: <error text>`, and a `collection_error` record follows it.
 
 ### `data.entries_seen`
 
@@ -475,7 +479,7 @@ Group by stream identity before comparing IDs. Preserve host, collection, top-le
 
 Volume-relative path recorded by `fseventsd`. Invalid UTF-8 uses replacement characters only in this display field; consult `path_raw` for exact bytes.
 
-Path associated with a collection error. This use appears only on `collection_error`; event paths use the DLS source field documented above.
+Path of a failed source on `collection_error`, or of an excluded store path on `excluded_entry`. Event paths use the DLS source field documented above.
 
 ### `data.path_raw`
 
@@ -614,19 +618,31 @@ Present on parser diagnostics. `anchor_discovery` identifies the first read, whi
 
 **Source:** Derived — collection or parser operation
 
-Machine-readable failure boundary. Collection stages are `mount_enumeration`, `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `store_deduplicated_incomplete`, `no_log_stat`, `unrecognized_entry_stat`, `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, `uuid_changed_during_read`, `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`. Parser stages are `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
+Machine-readable parser failure boundary on `malformed_record` and `unsupported_page` records. On `collection_error` records, the stage is the start of `error`, before the first `: `. Collection stages are `getfsstat` (mount enumeration), `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `no_log_stat`, `unrecognized_entry_stat`, `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, `uuid_changed_during_read`, `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`. Parser stages are `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
 
 ### `data.error`
 
 **Source:** Derived — operating-system, gzip, or parser error
 
-Error message for a collection or parser diagnostic.
+Error message for a parser diagnostic. On `collection_error`, it is `<stage>: <error text>`.
 
 ### `data.read_error`
 
 **Source:** Derived — operating-system, gzip, or parser error
 
 Read-error message on a `volume_store` record when entry metadata is available but content is not.
+
+### `data.parse_error`
+
+**Source:** Derived — UUID validation
+
+Present on the `fseventsd_uuid` record when the module read the whole UUID file, but the content is not one canonical UUID. The raw bytes stay in `raw_preview_b64`, so this is not an error. The status counts it in [`uuid_unparsed_count`](#datauuid_unparsed_count).
+
+### `data.evidence_partial`
+
+**Source:** Derived — collection result
+
+`true` on a record whose evidence is missing or incomplete: a `volume_store` record of a failed store, UUID file, or journal; a store summary whose directory listing failed; or a parser record whose raw bytes are cut at the preview limit. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -642,7 +658,7 @@ Number of bytes captured by the diagnostic or UUID read.
 
 For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offset`. UUID evidence refers to bytes read from the companion file.
 
-UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `uuid_read` diagnostic and is not accepted as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
+UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage and is not accepted as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
 
 For `gzip_header` and `gzip_stream`, the evidence is compressed input consumed from the start of the journal. A header failure can stop before the whole journal is read. These values then describe only the consumed prefix, not the file size or a whole-file hash. A zero length means no bytes were captured; it does not prove the source was empty.
 
@@ -688,7 +704,7 @@ These fields are on the `collection_status` record. They describe this module's 
 
 **Source:** Derived — local-mount enumeration failures
 
-Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect `collection_error` records with `stage: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If no events were collected, this counter also causes the zero-event `note`.
+Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect the `collection_error` record with `source: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If no events were collected, this counter also causes the zero-event `note`.
 
 ### `data.store_candidates_count`
 
@@ -712,19 +728,19 @@ Number of stores opened after identity checks. An existing store that cannot be 
 
 **Source:** Derived — store discovery
 
-Number of candidate store paths that do not exist.
+Number of candidate store paths that do not exist. Each one has an `excluded_entry` record.
 
 ### `data.stores_deduplicated_excluded`
 
 **Source:** Derived — store discovery
 
-Number of store aliases left out after device/inode comparison. The first path of the same store supplies its evidence.
+Number of store aliases left out after device/inode comparison. The first path of the same store supplies its evidence. Each alias has an `excluded_entry` record.
 
 ### `data.store_errors`
 
 **Source:** Derived — store and companion failures
 
-Number of store, UUID, or store-entry errors surfaced during collection. A failed store also has an entry in `source_errors` under its path. This includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
+Number of store, UUID, or store-entry errors surfaced during collection. A failed store, UUID file, or store entry also has an entry in `source_errors` under its path. A UUID file with valid read but invalid content is not an error; see [`uuid_unparsed_count`](#datauuid_unparsed_count). This includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
 
 ### `data.store_entries_count`
 
@@ -780,7 +796,15 @@ Number of `journal_page` records from the event-collection pass, including unsup
 
 **Source:** Derived — parser diagnostics
 
-Number of `unsupported_page` records from both passes. These include unknown signatures and declared page sizes above 64 MiB.
+Number of `unsupported_page` records from both passes that keep all of their raw bytes. These include unknown signatures and declared page sizes above 64 MiB. It does not set `partial`.
+
+This field has the same [two-pass count limits](#datamalformed_emitted).
+
+### `data.unsupported_pages_truncated_skipped`
+
+**Source:** Derived — parser diagnostics
+
+Number of `unsupported_page` records from both passes whose raw bytes are cut at the 4 KiB preview limit. Each one has `evidence_partial: true`. A value above 0 sets `partial`.
 
 This field has the same [two-pass count limits](#datamalformed_emitted).
 
@@ -824,7 +848,7 @@ Number of `fsevent` records from the event-collection pass.
 
 **Source:** Derived — parser diagnostics
 
-Number of `malformed_record` records from both passes.
+Number of `malformed_record` records from both passes that keep all of their raw bytes. It does not set `partial`.
 
 One source defect can be counted twice if both reads encounter it. Use `parser_pass` to separate the observations. These counts are not unique source defects or missing-event counts. Read the diagnostics before you assess collection coverage.
 
@@ -833,6 +857,18 @@ One source defect can be counted twice if both reads encounter it. Use `parser_p
 **Source:** Derived — traversal contract
 
 Always `false`. Sort downstream by `volume_uuid` and `event_id_hex` when volume-stream ordering is needed.
+
+### `data.malformed_truncated_skipped`
+
+**Source:** Derived — parser diagnostics
+
+Number of `malformed_record` records from both passes whose raw bytes are cut at the 4 KiB preview limit. Each one has `evidence_partial: true`. A value above 0 sets `partial`. It has the same two-pass count limits as [`malformed_emitted`](#datamalformed_emitted).
+
+### `data.uuid_unparsed_count`
+
+**Source:** Derived — UUID validation
+
+Number of UUID files that the module read in full, but whose content is not one canonical UUID. The raw bytes stay on the `fseventsd_uuid` record. It does not set `partial`.
 
 ### `data.note`
 
@@ -950,7 +986,7 @@ This live `gzip_member` is the second member of the same anonymized journal. Its
 }
 ```
 
-This `collection_error` is from the 2026-10-06 unprivileged run. It shows the expected durable failure shape when the protected Data-volume store is present but inaccessible.
+This `collection_error` shows the failure shape when the protected Data-volume store is present but inaccessible. The values come from the 2026-10-06 unprivileged run. A `volume_store` record with `entry_kind: store_open_error` comes before it and keeps the file metadata.
 
 ```json
 {
@@ -960,31 +996,16 @@ This `collection_error` is from the 2026-10-06 unprivileged run. It shows the ex
   "hostname": "john-mac",
   "username": "",
   "collected": "2026-10-06T15:49:28.105106Z",
-  "event_time": "2026-10-06T15:49:14.606675573Z",
-  "event_time_desc": "source modification time (collection error)",
+  "event_time": "2026-10-06T15:49:28.105106Z",
+  "event_time_desc": "collection_time (source error)",
   "source_path": "/System/Volumes/Data/.fseventsd",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "error": "open directory /System/Volumes/Data/.fseventsd without following symlinks: permission denied",
-    "file": {
-      "birth_time": "2026-01-03T00:45:40.741332999Z",
-      "device": 16777229,
-      "gid": 0,
-      "inode": 18300,
-      "links": 4891,
-      "mod_time": "2026-10-06T15:49:14.606675573Z",
-      "mode": "drwx------",
-      "mode_perm": "0700",
-      "name": ".fseventsd",
-      "path": "/System/Volumes/Data/.fseventsd",
-      "size": 156512,
-      "uid": 0
-    },
+    "error": "store_open: open directory /System/Volumes/Data/.fseventsd without following symlinks: permission denied",
     "path": "/System/Volumes/Data/.fseventsd",
     "record_kind": "collection_error",
-    "source_type": "collection_diagnostic",
-    "stage": "store_open"
+    "source": "/System/Volumes/Data/.fseventsd"
   }
 }
 ```

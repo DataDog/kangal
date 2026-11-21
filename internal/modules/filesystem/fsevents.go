@@ -77,26 +77,27 @@ func init() { registry.Register(fseventsModule{}) }
 var _ registry.Module = fseventsModule{}
 
 type collectionStats struct {
-	discoveryErrors     int
-	storeCandidates     int
-	storesFound         int
-	storesAbsent        int
-	storesDeduplicated  int
-	storeErrors         int
-	storeEntries        int
-	storeUnknownEntries int
-	journalsFound       int
-	journalsOpened      int
-	journalErrors       int
-	journalChanges      int
-	gzipMembers         int
-	pages               int
-	events              int
-	malformed           int
-	unsupported         int
-	invalidUTF8Paths    int
-	unknownFlagRecords  int
-	dateAnchors         int
+	discoveryErrors      int
+	storeCandidates      int
+	storesFound          int
+	storeErrors          int
+	storeEntries         int
+	storeUnknownEntries  int
+	journalsFound        int
+	journalsOpened       int
+	journalErrors        int
+	journalChanges       int
+	gzipMembers          int
+	pages                int
+	events               int
+	malformed            int
+	malformedTruncated   int
+	unsupported          int
+	unsupportedTruncated int
+	uuidUnparsed         int
+	invalidUTF8Paths     int
+	unknownFlagRecords   int
+	dateAnchors          int
 }
 
 type collector struct {
@@ -220,8 +221,8 @@ func (m fseventsModule) collect(ctx context.Context, c *collector) ([]string, er
 	}
 	if resolveErr != nil {
 		c.stats.discoveryErrors++
-		c.st.SourceError("mount_enumeration", resolveErr.Error())
-		if err := c.emitCollectionError("", "mount_enumeration", resolveErr, nil); err != nil {
+		log.Debug().Err(resolveErr).Msg("fsevents: mount enumeration failed")
+		if err := c.st.SourceFailure("mount_enumeration", "", "getfsstat", resolveErr); err != nil {
 			return storePaths, err
 		}
 	}
@@ -315,13 +316,13 @@ func uniqueSortedPaths(paths []string) []string {
 }
 
 // emitLstatEntry stats name relative to dirFD and emits it as a
-// volume_store entry of entryKind, or a collection_error at statStage if the
-// stat itself fails (in which case no store entry is emitted for it).
+// volume_store entry of entryKind. When the stat itself fails, the entry is a
+// failed source at statStage and no store entry is emitted for it.
 func (c *collector) emitLstatEntry(dirFD int, name, path string, store storeInfo, entryKind, statStage string) error {
 	entryMeta, _, statErr := lstatAtMeta(dirFD, name, path)
 	if statErr != nil {
 		c.stats.storeErrors++
-		return c.emitCollectionError(path, statStage, statErr, nil)
+		return c.entryFailure(path, statStage, statErr, nil)
 	}
 	return c.emitStoreEntry(path, store, entryKind, &entryMeta, nil)
 }
@@ -331,9 +332,8 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 	info, err := os.Lstat(storePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			c.stats.storesAbsent++
 			log.Debug().Str("store", storePath).Msg("fsevents: live store is absent")
-			return nil
+			return c.st.Excluded("stores_absent_excluded", storePath, "the store path does not exist")
 		}
 		return c.storeFailure(storePath, "store_lstat", err, nil)
 	}
@@ -346,15 +346,16 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 	}
 	id := fileID{dev: meta.Dev, ino: meta.Ino}
 	if first, duplicate := c.seenStores[id]; duplicate {
-		c.stats.storesDeduplicated++
 		log.Debug().Str("store", storePath).Str("first_store", first.path).Msg("fsevents: deduplicated store by device and inode")
 		if first.incomplete {
-			if err := c.emitCollectionError(storePath, "store_deduplicated_incomplete",
-				fmt.Errorf("deduplicated against %s, whose directory listing failed partway; this alias's own journals were not retried and may be incomplete", first.path), &meta); err != nil {
-				return err
-			}
+			c.st.Issue(collection.Issue{
+				Kind:  "store_deduplicated_incomplete",
+				Path:  storePath,
+				Error: fmt.Sprintf("deduplicated against %s, whose directory listing failed partway; this alias's own journals were not retried and may be incomplete", first.path),
+			})
 		}
-		return nil
+		return c.st.Excluded("stores_deduplicated_excluded", storePath,
+			fmt.Sprintf("the store has the same device and inode as %s, which the module collects", first.path))
 	}
 
 	dir, openedInfo, integrityIssues, err := openPinnedDirectory(storePath, info)
@@ -408,12 +409,13 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 func (c *collector) emitStoreOpenFailure(storePath string, meta fileMeta, integrityIssues []string, openErr error) error {
 	c.stats.storeErrors++
 	data := map[string]any{
-		"record_kind": "volume_store",
-		"source_type": "store",
-		"entry_kind":  "store_open_error",
-		"volume_root": storeVolumeRoot(storePath),
-		"file":        meta.toMap(),
-		"read_error":  openErr.Error(),
+		"record_kind":      "volume_store",
+		"source_type":      "store",
+		"entry_kind":       "store_open_error",
+		"volume_root":      storeVolumeRoot(storePath),
+		"file":             meta.toMap(),
+		"read_error":       openErr.Error(),
+		"evidence_partial": true,
 	}
 	if len(integrityIssues) > 0 {
 		data["integrity_issues"] = integrityIssues
@@ -421,8 +423,7 @@ func (c *collector) emitStoreOpenFailure(storePath string, meta fileMeta, integr
 	if err := c.emitRecord(storePath, meta.ModTime, "FSEvents store modification time", data); err != nil {
 		return err
 	}
-	c.st.SourceError(storePath, "store_open: "+openErr.Error())
-	return c.emitCollectionError(storePath, "store_open", openErr, &meta)
+	return c.st.SourceFailure(storePath, storePath, "store_open", openErr)
 }
 
 // collectEntries emits companions and queues journals using the pinned directory.
@@ -481,6 +482,7 @@ func (c *collector) emitStoreSummary(store storeInfo, entries, journals int, rea
 	}
 	if readErr != nil {
 		data["read_error"] = readErr.Error()
+		data["evidence_partial"] = true
 	}
 	return c.emitRecord(store.Path, store.Meta.ModTime, "FSEvents store modification time", data)
 }
@@ -523,26 +525,27 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 	meta, identity, err := lstatAtMeta(dirFD, name, path)
 	if err != nil {
 		c.stats.storeErrors++
-		return "", c.emitCollectionError(path, "uuid_lstat", err, nil)
+		return "", c.entryFailure(path, "uuid_lstat", err, nil)
 	}
 	if meta.Mode&os.ModeSymlink != 0 || !meta.Mode.IsRegular() {
 		c.stats.storeErrors++
 		if emitErr := c.emitStoreEntry(path, store, "fseventsd_uuid", &meta, map[string]any{
-			"read_error": "UUID source is not a regular non-symlink file",
+			"read_error":       "UUID source is not a regular non-symlink file",
+			"evidence_partial": true,
 		}); emitErr != nil {
 			return "", emitErr
 		}
-		return "", c.emitCollectionError(path, "uuid_type", errors.New("UUID source is not a regular non-symlink file"), &meta)
+		return "", c.entryFailure(path, "uuid_type", errors.New("UUID source is not a regular non-symlink file"), nil)
 	}
 
 	file, openedInfo, issues, err := openRegularAt(dirFD, name, path, identity)
 	if len(issues) > 0 {
 		c.stats.storeErrors++
-		return "", c.emitCollectionError(path, "uuid_integrity", errors.New(strings.Join(issues, ", ")), &meta)
+		return "", c.entryFailure(path, "uuid_integrity", errors.New(strings.Join(issues, ", ")), &meta)
 	}
 	if err != nil {
 		c.stats.storeErrors++
-		return "", c.emitCollectionError(path, "uuid_open", err, &meta)
+		return "", c.entryFailure(path, "uuid_open", err, &meta)
 	}
 	defer closeDebug(file, path)
 	meta = buildFileMeta(path, openedInfo)
@@ -579,18 +582,22 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 	if len(content) > 0 && (readErr != nil || !validUTF8 || !validUUID) {
 		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(content)
 	}
+	// A complete read whose content is not one canonical UUID keeps the raw
+	// bytes in raw_preview_b64. That is a neutral count, not an error (R4).
 	if readErr == nil && !validUUID {
-		readErr = errors.New("UUID source does not contain one canonical UUID")
+		data["parse_error"] = "UUID source does not contain one canonical UUID"
+		c.stats.uuidUnparsed++
 	}
 	if readErr != nil {
 		data["read_error"] = readErr.Error()
+		data["evidence_partial"] = true
 		c.stats.storeErrors++
 	}
 	if err := c.emitStoreEntry(path, store, "fseventsd_uuid", &meta, data); err != nil {
 		return "", err
 	}
 	if readErr != nil {
-		if err := c.emitCollectionError(path, readStage, readErr, &meta); err != nil {
+		if err := c.st.SourceFailure(path, path, readStage, readErr); err != nil {
 			return "", err
 		}
 	}
@@ -605,7 +612,7 @@ func (c *collector) inspectJournal(store *storeInfo, name string) (journalInfo, 
 	maxID, err := strconv.ParseUint(name, 16, 64)
 	if err != nil {
 		c.stats.journalErrors++
-		return journalInfo{}, false, c.emitCollectionError(path, "journal_name", err, nil)
+		return journalInfo{}, false, c.entryFailure(path, "journal_name", err, nil)
 	}
 	// Keep the filename boundary even if metadata is unavailable or unsafe.
 	// The caller retains rejected entries as gaps in the sorted journal list.
@@ -613,11 +620,11 @@ func (c *collector) inspectJournal(store *storeInfo, name string) (journalInfo, 
 	meta, identity, err := lstatAtMeta(int(store.Dir.Fd()), name, path)
 	if err != nil {
 		c.stats.journalErrors++
-		return journal, false, c.emitCollectionError(path, "journal_lstat", err, nil)
+		return journal, false, c.entryFailure(path, "journal_lstat", err, nil)
 	}
 	if meta.Mode&os.ModeSymlink != 0 || !meta.Mode.IsRegular() {
 		c.stats.journalErrors++
-		return journal, false, c.emitCollectionError(path, "journal_type", errors.New("journal is not a regular non-symlink file"), &meta)
+		return journal, false, c.entryFailure(path, "journal_type", errors.New("journal is not a regular non-symlink file"), &meta)
 	}
 	return journalInfo{
 		Path:           path,
@@ -639,11 +646,11 @@ func (c *collector) collectJournal(ctx context.Context, store *storeInfo, journa
 	file, openedInfo, issues, err := openRegularAt(int(store.Dir.Fd()), journal.Name, journal.Path, journal.QueuedIdentity)
 	if len(issues) > 0 {
 		c.stats.journalErrors++
-		return false, c.emitCollectionError(journal.Path, "journal_integrity", errors.New(strings.Join(issues, ", ")), &journal.Meta)
+		return false, c.entryFailure(journal.Path, "journal_integrity", errors.New(strings.Join(issues, ", ")), &journal.Meta)
 	}
 	if err != nil {
 		c.stats.journalErrors++
-		return false, c.emitCollectionError(journal.Path, "journal_open", err, &journal.Meta)
+		return false, c.entryFailure(journal.Path, "journal_open", err, &journal.Meta)
 	}
 	defer closeDebug(file, journal.Path)
 	journal.Meta = buildFileMeta(journal.Path, openedInfo)
@@ -658,14 +665,14 @@ func (c *collector) collectJournal(ctx context.Context, store *storeInfo, journa
 	after, statErr := file.Stat()
 	if statErr != nil {
 		c.stats.journalErrors++
-		return false, c.emitCollectionError(journal.Path, "journal_post_stat", statErr, &journal.Meta)
+		return false, c.entryFailure(journal.Path, "journal_post_stat", statErr, &journal.Meta)
 	}
 	afterMeta := buildFileMeta(journal.Path, after)
 	if afterMeta.Size != journal.Meta.Size || !afterMeta.ModTime.Equal(journal.Meta.ModTime) ||
 		afterMeta.Dev != journal.Meta.Dev || afterMeta.Ino != journal.Meta.Ino {
 		c.stats.journalChanges++
 		c.stats.journalErrors++
-		return false, c.emitCollectionError(journal.Path, "journal_changed_during_read",
+		return false, c.entryFailure(journal.Path, "journal_changed_during_read",
 			errors.New("journal metadata changed while reading fixed initial-size snapshot"), &afterMeta)
 	}
 	log.Debug().
@@ -825,12 +832,22 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 		"source journal modification time (not FSEvent occurrence time)", data)
 }
 
+// recordParseIssue emits one parser diagnostic record. A record that keeps
+// all of its raw bytes is a neutral count (R4): malformed_emitted or
+// unsupported_pages_emitted. A record whose raw bytes are cut at the preview
+// limit has evidence_partial and counts in malformed_truncated_skipped or
+// unsupported_pages_truncated_skipped, with an issue.
 func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string) error {
-	switch issue.RecordKind {
-	case "unsupported_page":
+	rawComplete := !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
+	switch {
+	case issue.RecordKind == "unsupported_page" && rawComplete:
 		c.stats.unsupported++
-	default:
+	case issue.RecordKind == "unsupported_page":
+		c.stats.unsupportedTruncated++
+	case rawComplete:
 		c.stats.malformed++
+	default:
+		c.stats.malformedTruncated++
 	}
 	data := map[string]any{
 		"parser_pass":          pass,
@@ -862,6 +879,14 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 	if issue.RawTruncated {
 		data["raw_preview_truncated"] = true
 	}
+	if !rawComplete {
+		data["evidence_partial"] = true
+		c.st.Issue(collection.Issue{
+			Kind:  issue.RecordKind + "_raw_truncated",
+			Path:  journal.Path,
+			Error: fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength),
+		})
+	}
 	log.Debug().
 		Str("journal", journal.Path).
 		Str("stage", issue.Stage).
@@ -891,6 +916,7 @@ func (c *collector) emitStoreEntry(
 	maps.Copy(data, extra)
 	if meta.SymlinkError != "" {
 		c.stats.storeErrors++
+		c.st.Issue(collection.Issue{Kind: "symlink_target", Path: path, Error: meta.SymlinkError})
 	}
 	if meta.Mode&os.ModeSymlink != 0 {
 		data["integrity_issues"] = []string{"source_is_symlink"}
@@ -899,40 +925,53 @@ func (c *collector) emitStoreEntry(
 	return c.emitRecord(path, meta.ModTime, "FSEvents store entry modification time", data)
 }
 
-// storeFailure counts one failed store, records it under source_errors and
-// emits its collection_error record.
+// storeFailure counts one failed store and records it as a failed source.
 func (c *collector) storeFailure(storePath, stage string, sourceErr error, meta *fileMeta) error {
 	c.stats.storeErrors++
-	c.st.SourceError(storePath, stage+": "+sourceErr.Error())
-	return c.emitCollectionError(storePath, stage, sourceErr, meta)
+	return c.sourceFailure("store", storePath, stage, sourceErr, meta)
 }
 
-// emitCollectionError records a collection-time diagnostic. A nil sourceErr is
-// recorded as an explicit unspecified-error marker rather than dropped, so a
-// caller mistake can never silently discard a failure boundary.
-func (c *collector) emitCollectionError(path, stage string, sourceErr error, meta *fileMeta) error {
-	log.Debug().Err(sourceErr).Str("path", path).Str("stage", stage).Msg("fsevents: collection diagnostic emitted")
-	errorText := "unspecified error"
-	if sourceErr != nil {
-		errorText = sourceErr.Error()
+// entryFailure records one failed store entry or journal as a failed source.
+// The caller counts it.
+func (c *collector) entryFailure(path, stage string, sourceErr error, meta *fileMeta) error {
+	return c.sourceFailure("store_entry", path, stage, sourceErr, meta)
+}
+
+// sourceFailure records one failed file or directory source (R1, R2). When
+// file metadata is available, a volume_store record with entry_kind
+// source_error keeps it first. Then the helper writes source_errors[path] and
+// the collection_error record. A nil sourceErr becomes an explicit marker, so
+// a caller mistake cannot hide a failure.
+func (c *collector) sourceFailure(sourceType, path, stage string, sourceErr error, meta *fileMeta) error {
+	log.Debug().Err(sourceErr).Str("path", path).Str("stage", stage).Msg("fsevents: source failed")
+	if sourceErr == nil {
+		sourceErr = errors.New("unspecified error")
 	}
-	data := map[string]any{
-		"record_kind": "collection_error",
-		"source_type": "collection_diagnostic",
-		"stage":       stage,
-		"path":        path,
-		"error":       errorText,
-	}
-	eventTime := c.collectedAt
-	eventDesc := "FSEvents collection error at collection time"
 	if meta != nil {
-		data["file"] = meta.toMap()
+		storePath := path
+		if sourceType == "store_entry" {
+			storePath = filepath.Dir(path)
+		}
+		data := map[string]any{
+			"record_kind":      "volume_store",
+			"source_type":      sourceType,
+			"entry_kind":       "source_error",
+			"volume_root":      storeVolumeRoot(storePath),
+			"file":             meta.toMap(),
+			"read_error":       stage + ": " + sourceErr.Error(),
+			"evidence_partial": true,
+		}
+		eventTime := c.collectedAt
+		eventDesc := "collection time (source error)"
 		if !meta.ModTime.IsZero() {
 			eventTime = meta.ModTime
-			eventDesc = "source modification time (collection error)"
+			eventDesc = "source modification time (source error)"
+		}
+		if err := c.emitRecord(path, eventTime, eventDesc, data); err != nil {
+			return err
 		}
 	}
-	return c.emitRecord(path, eventTime, eventDesc, data)
+	return c.st.SourceFailure(path, path, stage, sourceErr)
 }
 
 // finish adds the module fields to the status and writes it. It runs on
@@ -953,8 +992,9 @@ func (c *collector) finish(ctx context.Context, storePaths []string, err error) 
 		{"discovery_errors", c.stats.discoveryErrors},
 		{"store_candidates_count", c.stats.storeCandidates},
 		{"stores_found_count", c.stats.storesFound},
-		{"stores_absent_excluded", c.stats.storesAbsent},
-		{"stores_deduplicated_excluded", c.stats.storesDeduplicated},
+		// Excluded counts these; Add 0 keeps the keys present.
+		{"stores_absent_excluded", 0},
+		{"stores_deduplicated_excluded", 0},
 		{"store_errors", c.stats.storeErrors},
 		{"store_entries_count", c.stats.storeEntries},
 		{"store_unknown_entries_count", c.stats.storeUnknownEntries},
@@ -966,7 +1006,10 @@ func (c *collector) finish(ctx context.Context, storePaths []string, err error) 
 		{"pages_emitted", c.stats.pages},
 		{"events_emitted", c.stats.events},
 		{"malformed_emitted", c.stats.malformed},
+		{"malformed_truncated_skipped", c.stats.malformedTruncated},
 		{"unsupported_pages_emitted", c.stats.unsupported},
+		{"unsupported_pages_truncated_skipped", c.stats.unsupportedTruncated},
+		{"uuid_unparsed_count", c.stats.uuidUnparsed},
 		{"invalid_utf8_paths_count", c.stats.invalidUTF8Paths},
 		{"unknown_flag_emitted", c.stats.unknownFlagRecords},
 		{"date_anchors_count", c.stats.dateAnchors},
@@ -974,7 +1017,7 @@ func (c *collector) finish(ctx context.Context, storePaths []string, err error) 
 		st.Add(counter.name, counter.n)
 	}
 	if c.stats.events == 0 &&
-		(c.stats.discoveryErrors > 0 || c.stats.storeErrors > 0 || c.stats.journalErrors > 0 || c.stats.malformed > 0 || c.stats.unsupported > 0) {
+		(c.stats.discoveryErrors > 0 || c.stats.storeErrors > 0 || c.stats.journalErrors > 0 || c.stats.malformed > 0 || c.stats.malformedTruncated > 0 || c.stats.unsupported > 0 || c.stats.unsupportedTruncated > 0) {
 		st.Set("note", "No FSEvent record was collected. Inspect the collection_error records. Run as root with Full Disk Access when required.")
 	}
 	return st.Finish(ctx, err)

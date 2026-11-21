@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -53,7 +54,6 @@ const (
 	shellHistoryKindCommandRawChunk = "command_raw_chunk"
 	shellHistoryKindFile            = "history_file"
 	shellHistoryKindStatus          = collection.StatusRecordKind
-	shellHistoryKindError           = collection.ErrorRecordKind
 
 	shellHistoryShellBash    = "bash"
 	shellHistoryShellZsh     = "zsh"
@@ -215,9 +215,14 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 		return errors.Join(discoveryErr, err)
 	}
 	if discoveryErr != nil {
-		state.st.SourceError(shellHistoryStageDiscovery, discoveryErr.Error())
-		if err := emit(newShellHistoryErrorRecord(state, shellHistoryStageDiscovery, discoveryErr)); err != nil {
-			return errors.Join(discoveryErr, err)
+		// A discovery failure is a source failure. When the fallback found
+		// homes, the run collects them and completes with partial evidence.
+		// Without a home, the run fails.
+		if err := state.st.SourceFailure(shellHistoryStageDiscovery, "", "discover", discoveryErr); err != nil {
+			return err
+		}
+		if len(homes) == 0 {
+			return discoveryErr
 		}
 	}
 	homes = append([]shellHistoryHome(nil), homes...)
@@ -226,13 +231,13 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 
 	for _, home := range homes {
 		if err := ctx.Err(); err != nil {
-			return errors.Join(discoveryErr, err)
+			return err
 		}
 		if err := collectShellHistoryHome(ctx, home, state, emit); err != nil {
-			return errors.Join(discoveryErr, err)
+			return err
 		}
 	}
-	return discoveryErr
+	return nil
 }
 
 func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *shellHistoryRunState, emit func(types.Record) error) error {
@@ -243,6 +248,9 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 	parentPath := filepath.Dir(home.path)
 	name := filepath.Base(home.path)
 	parentDir, err := openShellHistoryDirectoryPath(ctx, parentPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return state.st.Excluded("homes_excluded", home.path, "the parent directory of the home does not exist")
+	}
 	if err != nil {
 		reason := "open_error"
 		var identityErr *shellHistoryDirectoryIdentityError
@@ -256,11 +264,15 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 	defer func() {
 		if closeErr := parentDir.Close(); closeErr != nil {
 			state.stats.integrityIssues++
+			state.st.Issue(collection.Issue{Kind: "close_error", Path: parentPath, Error: closeErr.Error()})
 			log.Debug().Err(closeErr).Str("path", parentPath).Msg("shell_history: home parent directory close failed")
 		}
 	}()
 
 	before, statErr := statShellHistoryAt(parentDir, name)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return state.st.Excluded("homes_excluded", home.path, "the home directory does not exist")
+	}
 	if statErr != nil {
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, nil, "stat_error", statErr, state, emit)
 	}
@@ -306,6 +318,7 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 	defer func() {
 		if closeErr := homeDir.Close(); closeErr != nil {
 			state.stats.integrityIssues++
+			state.st.Issue(collection.Issue{Kind: "close_error", Path: home.path, Error: closeErr.Error()})
 			log.Debug().Err(closeErr).Str("home", home.path).Msg("shell_history: home directory close failed")
 		}
 	}()
@@ -467,6 +480,7 @@ func collectShellHistorySessionDirectory(ctx context.Context, homeDir *os.File, 
 	defer func() {
 		if closeErr := sessionDir.Close(); closeErr != nil {
 			state.stats.integrityIssues++
+			state.st.Issue(collection.Issue{Kind: "close_error", Path: path, Error: closeErr.Error()})
 			log.Debug().Err(closeErr).Str("path", path).Msg("shell_history: session directory close failed")
 		}
 	}()
@@ -754,9 +768,11 @@ func collectShellHistoryFileAt(ctx context.Context, parent *os.File, name, path 
 	}
 	if len(integrityIssues) > 0 {
 		state.stats.integrityIssues++
+		state.st.Issue(collection.Issue{Kind: "integrity", Path: path, Error: strings.Join(integrityIssues, ", ")})
 	}
 	if readResult.err != nil {
 		state.stats.unreadable++
+		state.st.Issue(collection.Issue{Kind: "read_error", Path: path, Error: readResult.err.Error()})
 		log.Debug().Err(readResult.err).Str("path", path).Msg("shell_history: preserving partial history read")
 	}
 
@@ -800,16 +816,15 @@ func parseShellHistoryContext(ctx context.Context, shell string, data []byte, vi
 	}
 }
 
+// emitShellHistorySkipped emits the history_file record of a source whose
+// content was not read. The record keeps the metadata that is available. A
+// symlink or a non-regular file is excluded by design: it also gets an
+// excluded_entry record. Every other reason is a failure: the record gets
+// evidence_partial. A failed home or session directory is a whole source and
+// gets a collection_error record. A failed history file is one item and gets
+// an issue.
 func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path string, metadata *shellHistoryFileMetadata, reason string, sourceErr error, state *shellHistoryRunState, emit func(types.Record) error) error {
 	state.stats.filesEmitted++
-	switch reason {
-	case "symlink":
-		state.stats.symlinksNotRead++
-	case "non_regular":
-		state.stats.nonRegularNotRead++
-	default:
-		state.stats.unreadable++
-	}
 	data := map[string]any{
 		"record_kind":      shellHistoryKindFile,
 		"shell":            shell,
@@ -824,8 +839,34 @@ func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path stri
 	if sourceErr != nil {
 		data["read_error"] = sourceErr.Error()
 	}
+	excludedCounter, excludedReason := "", ""
+	switch reason {
+	case "symlink":
+		state.stats.symlinksNotRead++
+		excludedCounter, excludedReason = "symlinks_excluded", "the source is a symbolic link; the module does not follow symbolic links"
+	case "non_regular":
+		state.stats.nonRegularNotRead++
+		excludedCounter, excludedReason = "non_regular_excluded", "the source does not have the expected file type; the module does not read it"
+	default:
+		state.stats.unreadable++
+		data["evidence_partial"] = true
+	}
 	record := newShellHistoryHomeRecord(home, path, state.collectedAt, "history source metadata captured; content not read", data, state)
-	return emit(record)
+	if err := emit(record); err != nil {
+		return err
+	}
+	if excludedCounter != "" {
+		return state.st.Excluded(excludedCounter, path, excludedReason)
+	}
+	errText := sourceErr
+	if errText == nil {
+		errText = errors.New(reason)
+	}
+	if sourceType == shellHistorySourceHomeDirectory || sourceType == shellHistorySourceSessionDirectory {
+		return state.st.SourceFailure(path, path, reason, errText)
+	}
+	state.st.Issue(collection.Issue{Kind: reason, Path: path, Error: errText.Error()})
+	return nil
 }
 
 type shellHistoryFileStats struct {
@@ -889,6 +930,7 @@ func newShellHistoryFileRecord(home shellHistoryHome, shell, sourceType, path st
 	}
 	if readResult.err != nil {
 		data["read_error"] = readResult.err.Error()
+		data["evidence_partial"] = true
 		if len(readResult.data) > 0 {
 			data["content_partial"] = true
 		}
@@ -1076,19 +1118,10 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 	st.Add("command_chunks_emitted", stats.commandChunksEmitted)
 	st.Add("read_errors", stats.unreadable)
 	st.Add("integrity_errors", stats.integrityIssues)
-	st.Add("symlinks_excluded", stats.symlinksNotRead)
-	st.Add("non_regular_excluded", stats.nonRegularNotRead)
-}
-
-// newShellHistoryErrorRecord is the collection_error record of one failed
-// source.
-func newShellHistoryErrorRecord(state *shellHistoryRunState, source string, err error) types.Record {
-	data := map[string]any{
-		"record_kind": shellHistoryKindError,
-		"source":      source,
-		"error":       err.Error(),
-	}
-	return newShellHistoryRecord("", "", state.collectedAt, "shell history collection error at collection time", data, state)
+	// Excluded counts the excluded paths. Add 0 keeps each key present.
+	st.Add("symlinks_excluded", 0)
+	st.Add("non_regular_excluded", 0)
+	st.Add("homes_excluded", 0)
 }
 
 func newShellHistoryHomeRecord(home shellHistoryHome, sourcePath string, eventTime time.Time, eventDescription string, data map[string]any, state *shellHistoryRunState) types.Record {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -57,6 +58,9 @@ func collectAll(t *testing.T, m processModule) map[string][]types.Record {
 	})
 	if err != nil {
 		t.Fatalf("Stream returned error: %v", err)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Errorf("Validate: %v", verr)
 	}
 	byKind := make(map[string][]types.Record)
 	for _, r := range records {
@@ -571,7 +575,7 @@ func TestProcess_OrphanedCWD(t *testing.T) {
 	if got := owners[0].Data["association_reason"]; got != processAssociationReasonLSOFOnly {
 		t.Errorf("descriptor_owner association_reason = %v, want %q", got, processAssociationReasonLSOFOnly)
 	}
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"] == "orphaned_cwd" {
 			t.Error("orphaned cwd should be preserved on an owner record, not reduced to an error")
 		}
@@ -597,15 +601,8 @@ func TestProcess_LSOFFailureDegraded(t *testing.T) {
 	if len(byKind[processKindProcess]) != 1 {
 		t.Fatal("want 1 process record even when lsof fails")
 	}
-	errs := byKind[processKindCollectionError]
-	found := false
-	for _, e := range errs {
-		if e.Data["class"].(string) == "lsof_invocation_failed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("want an lsof_invocation_failed collection_error")
+	if !hasProcessSourceFailure(byKind[processKindCollectionError], processSourceLSOF, processStageLSOF) {
+		t.Errorf("collection_error records = %v, want an lsof source failure", byKind[processKindCollectionError])
 	}
 	if byKind[processKindCollectionStatus][0].Data["termination"].(string) != "completed" {
 		t.Error("lsof failure alone should not fail the module")
@@ -629,15 +626,16 @@ func TestProcess_PSFatal(t *testing.T) {
 	}
 	var psFailure, failedStatus bool
 	for _, r := range records {
-		if r.Data["record_kind"] == processKindCollectionError && r.Data["class"] == "ps_invocation_failed" {
-			psFailure = true
-		}
 		if r.Data["record_kind"] == processKindCollectionStatus && r.Data["termination"] == "failed" {
 			failedStatus = true
 		}
 	}
+	psFailure = hasProcessSourceFailure(records, processSourcePS, processStagePSStructured)
 	if !psFailure {
-		t.Error("want a ps_invocation_failed collection_error on the fatal ps path")
+		t.Error("want a structured ps collection_error on the fatal ps path")
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Errorf("Validate: %v", verr)
 	}
 	if !failedStatus {
 		t.Error("want a collection_status with termination failed on the fatal ps path")
@@ -755,7 +753,7 @@ func TestProcess_EarlyDiagnosticPreservesToolError(t *testing.T) {
 			var sawDiagnostic, sawStatus bool
 			err := m.Stream(t.Context(), newTestCollectionRun(m), func(record types.Record) error {
 				switch record.Data["record_kind"] {
-				case processKindCollectionError:
+				case processKindDiagnostic:
 					if record.Data["class"] == tt.errorClass {
 						sawDiagnostic = true
 						return sinkErr
@@ -878,16 +876,17 @@ func TestProcess_UnparseableLStart(t *testing.T) {
 	if !strings.Contains(p.EventTimeDesc, "unparseable") {
 		t.Errorf("event_time_desc should note unparseable lstart, got %q", p.EventTimeDesc)
 	}
-	if got := len(byKind[processKindCollectionError]); got < 1 {
-		t.Fatalf("want a ps_unparseable_lstart collection_error, got %d error records", got)
+	if got := len(byKind[processKindDiagnostic]); got < 1 {
+		t.Fatalf("want a ps_unparseable_lstart diagnostic, got %d diagnostic records", got)
 	}
-	if d := byKind[processKindCollectionError][0].EventTimeDesc; d != processEventTimeError {
-		t.Errorf("collection_error event_time_desc = %q, want %q", d, processEventTimeError)
+	if d := byKind[processKindDiagnostic][0].EventTimeDesc; d != processEventTimeError {
+		t.Errorf("diagnostic event_time_desc = %q, want %q", d, processEventTimeError)
 	}
+	// The raw lstart stays in process_start_time_raw: a neutral count (R4).
 	if st := byKind[processKindCollectionStatus]; len(st) != 1 {
 		t.Fatalf("want 1 status record, got %d", len(st))
-	} else if got := st[0].Data["parse_errors"].(int); got != 1 {
-		t.Errorf("parse_errors counter = %d, want 1", got)
+	} else if st[0].Data["parse_unparsed_count"] != 1 || st[0].Data["parse_errors"] != 0 || st[0].Data["partial"] != false {
+		t.Errorf("status = %v, want parse_unparsed_count 1, parse_errors 0 and partial false", st[0].Data)
 	}
 }
 
@@ -925,7 +924,7 @@ func TestProcess_SizeGuard(t *testing.T) {
 	}
 	found := false
 	for _, r := range records2 {
-		if r.Data["record_kind"] == processKindCollectionError && r.Data["class"] == "record_unrepresentable" {
+		if r.Data["record_kind"] == processKindUnrepresentable && r.Data["class"] == "record_unrepresentable" {
 			found = true
 			// The fallback must name its victim: the analyst can identify
 			// which process's record was sacrificed.
@@ -955,7 +954,7 @@ func TestProcess_SizeGuard(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Error("want a record_unrepresentable collection_error for the over-ceiling record")
+		t.Error("want a record_unrepresentable diagnostic for the over-ceiling record")
 	}
 }
 
@@ -1329,7 +1328,7 @@ func TestProcess_DescriptorTooLargeFailsBeforeParent(t *testing.T) {
 		switch record.Data["record_kind"] {
 		case processKindProcess, descriptorChunkKind:
 			t.Errorf("unexpected partial descriptor-set record kind %v", record.Data["record_kind"])
-		case processKindCollectionError:
+		case processKindUnrepresentable:
 			if record.Data["class"] == "record_unrepresentable" {
 				diagnosticRecord := record
 				diagnostic = &diagnosticRecord
@@ -1635,7 +1634,7 @@ func TestProcess_IdentityFields(t *testing.T) {
 
 // TestProcess_PSMalformedLines validates the D3 boundary/malformed contract:
 // a ps structured line with too few fields, or one whose first token is not
-// an integer PID, is skipped with sanitized collection_error evidence and
+// an integer PID, is skipped with sanitized parser_diagnostic evidence and
 // fails the run because the structured snapshot has no usable backbone.
 func TestProcess_PSMalformedLines(t *testing.T) {
 	for _, tc := range []struct {
@@ -1677,11 +1676,14 @@ func TestProcess_PSMalformedLines(t *testing.T) {
 				t.Errorf("want 0 process records for malformed line, got %d", len(byKind[processKindProcess]))
 			}
 			classes := map[string]bool{}
-			for _, record := range byKind[processKindCollectionError] {
+			for _, record := range byKind[processKindDiagnostic] {
 				classes[record.Data["class"].(string)] = true
 			}
-			if !classes[tc.want] || !classes["ps_no_usable_rows"] {
-				t.Errorf("error classes = %v, want %q and ps_no_usable_rows", classes, tc.want)
+			if !classes[tc.want] {
+				t.Errorf("diagnostic classes = %v, want %q", classes, tc.want)
+			}
+			if !hasProcessSourceFailure(byKind[processKindCollectionError], processSourcePS, processStagePSStructured) {
+				t.Errorf("collection_error records = %v, want a structured ps source failure", byKind[processKindCollectionError])
 			}
 			status := byKind[processKindCollectionStatus]
 			if len(status) != 1 || status[0].Data["termination"] != "failed" || status[0].Data["ps_snapshot_truncated"] != true {
@@ -1761,7 +1763,7 @@ func TestProcess_PSArgsUnjoinablePID(t *testing.T) {
 			owners[0].Data["process_id"], owners[0].Data["association_reason"], processAssociationReasonLSOFOnly)
 	}
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "ps_args_unjoinable_pid" {
 			found = true
 			if e.Data["process_id"].(int) != 200 {
@@ -1770,7 +1772,7 @@ func TestProcess_PSArgsUnjoinablePID(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Error("want a ps_args_unjoinable_pid collection_error")
+		t.Error("want a ps_args_unjoinable_pid diagnostic")
 	}
 	statusRecords := byKind[processKindCollectionStatus]
 	if len(statusRecords) != 1 {
@@ -1781,13 +1783,14 @@ func TestProcess_PSArgsUnjoinablePID(t *testing.T) {
 		t.Errorf("process counters = listed %v emitted %v, want 2/2",
 			status["processes_listed_count"], status["processes_emitted"])
 	}
-	if status["parse_errors"] != 1 {
-		t.Errorf("parse_errors = %v, want 1 ps_args_unjoinable_pid diagnostic", status["parse_errors"])
+	if status["parse_unparsed_count"] != 1 || status["parse_errors"] != 0 {
+		t.Errorf("parse_unparsed_count/parse_errors = %v/%v, want 1/0: the unjoinable row stays in a minimal record",
+			status["parse_unparsed_count"], status["parse_errors"])
 	}
 }
 
 // TestProcess_LSOFUnparseablePID validates that an lsof block whose p field
-// is not an integer PID is surfaced as a collection_error and does not
+// is not an integer PID is surfaced as a parser_diagnostic and does not
 // misattribute its descriptors to the previous process block.
 func TestProcess_LSOFUnparseablePID(t *testing.T) {
 	psA := "  100     1     0     0     0     0     0     0 root root Ss Fri Jul 31 10:00:00 2026 18-06:00:00 /sbin/launchd\n"
@@ -1839,13 +1842,13 @@ func TestProcess_LSOFUnparseablePID(t *testing.T) {
 		t.Errorf("owner association_reason = %v, want %q", owner.Data["association_reason"], pidUnavailableReason)
 	}
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "lsof_unparseable_pid" {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("want an lsof_unparseable_pid collection_error")
+		t.Error("want an lsof_unparseable_pid diagnostic")
 	}
 }
 
@@ -1865,13 +1868,13 @@ func TestProcess_PSArgsMalformedPhysicalLine(t *testing.T) {
 		t.Fatalf("want 1 process record, got %d", len(byKind[processKindProcess]))
 	}
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "ps_args_line_too_short" {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("want a ps_args_line_too_short collection_error")
+		t.Error("want a ps_args_line_too_short diagnostic")
 	}
 }
 
@@ -1936,12 +1939,9 @@ func TestProcess_Empty(t *testing.T) {
 	if s["termination"].(string) != "failed" || s["ps_snapshot_truncated"] != true {
 		t.Errorf("termination/truncation = %v/%v, want failed/true", s["termination"], s["ps_snapshot_truncated"])
 	}
-	classes := map[string]bool{}
-	for _, record := range byKind[processKindCollectionError] {
-		classes[record.Data["class"].(string)] = true
-	}
-	if !classes["ps_no_usable_rows"] {
-		t.Errorf("error classes = %v, want ps_no_usable_rows", classes)
+	errs := byKind[processKindCollectionError]
+	if len(errs) != 1 || errs[0].Data["error"] != "ps structured: ps structured output contained no usable rows" {
+		t.Errorf("collection_error records = %v, want one structured ps failure without usable rows", errs)
 	}
 }
 
@@ -2030,7 +2030,7 @@ func TestProcess_ChunkCallbackStopsStream(t *testing.T) {
 }
 
 // TestProcess_PSFailureSinkFailureJoin validates that when the sink fails
-// while the module is emitting the ps_invocation_failed collection_error,
+// while the module is emitting the structured ps collection_error,
 // the returned error preserves BOTH the sink failure and the original ps
 // tool failure.
 func TestProcess_PSFailureSinkFailureJoin(t *testing.T) {
@@ -2270,21 +2270,15 @@ func TestProcess_ArgsFailureSalvage(t *testing.T) {
 	if p := procs[0].Data["command"].(string); p != "/sbin/launchd" {
 		t.Errorf("salvaged command = %q, want /sbin/launchd", p)
 	}
-	found := false
-	for _, e := range byKind[processKindCollectionError] {
-		if e.Data["class"].(string) == "ps_invocation_failed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("want a ps_invocation_failed collection_error on the degraded args path")
+	if got := len(byKind[processKindCollectionError]); got != 0 {
+		t.Errorf("collection_error records = %d, want 0: the failed args ps printed usable output", got)
 	}
 	if len(byKind[processKindCollectionStatus]) != 1 {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
 	st := byKind[processKindCollectionStatus][0].Data
-	if processSourceErrors(st)["ps"] == "" {
-		t.Error("want source_errors[ps] retained in status on the degraded args path")
+	if got := processSourceErrors(st)["ps"]; !strings.HasPrefix(got, processStagePSArgs+": ") {
+		t.Errorf("source_errors[ps] = %q, want the args ps failure retained on the degraded args path", got)
 	}
 	if st["termination"].(string) != "completed" {
 		t.Errorf("termination = %v, want completed (args failure is non-fatal)", st["termination"])
@@ -2307,13 +2301,24 @@ func TestProcess_ArgsTruncatedTail(t *testing.T) {
 	}
 	byKind := collectAll(t, m)
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "ps_args_truncated_tail" {
 			found = true
+			// The partial tail is not kept: the diagnostic is partial
+			// evidence (R4).
+			if e.Data["evidence_partial"] != true {
+				t.Errorf("ps_args_truncated_tail evidence_partial = %v, want true", e.Data["evidence_partial"])
+			}
 		}
 	}
 	if !found {
-		t.Error("want a ps_args_truncated_tail collection_error")
+		t.Error("want a ps_args_truncated_tail diagnostic")
+	}
+	status := byKind[processKindCollectionStatus][0].Data
+	issues, _ := status["source_issues"].([]map[string]any)
+	if status["parse_errors"] != 1 || status["evidence_partial_emitted"] != 1 || status["partial"] != true ||
+		len(issues) != 1 || issues[0]["kind"] != "ps_args_truncated_tail" {
+		t.Errorf("status = %v, want parse_errors 1, evidence_partial_emitted 1, partial and one ps_args_truncated_tail issue", status)
 	}
 	procs := byKind[processKindProcess]
 	if len(procs) != 1 || procs[0].Data["process_id"].(int) != 100 {
@@ -2348,14 +2353,8 @@ func TestProcess_LSOFPartialSalvage(t *testing.T) {
 	if len(fds) != 1 || fds[0]["name"] != "/tmp/a.txt" {
 		t.Errorf("salvaged descriptors = %v, want one /tmp/a.txt descriptor", fds)
 	}
-	found := false
-	for _, e := range byKind[processKindCollectionError] {
-		if e.Data["class"].(string) == "lsof_invocation_failed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("want an lsof_invocation_failed collection_error on the partial-salvage path")
+	if got := len(byKind[processKindCollectionError]); got != 0 {
+		t.Errorf("collection_error records = %d, want 0: the failed lsof printed usable output", got)
 	}
 	if len(byKind[processKindCollectionStatus]) != 1 {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
@@ -2393,7 +2392,7 @@ func TestProcess_LSOFPartialSalvageAcceptsTrailingFraming(t *testing.T) {
 	if got := len(fileDescriptors(t, byKind[processKindProcess][0])); got != 1 {
 		t.Fatalf("want 1 complete salvaged embedded descriptor, got %d", got)
 	}
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "lsof_truncated_tail" {
 			t.Error("complete NUL-plus-newline framing reported as lsof_truncated_tail")
 		}
@@ -2443,13 +2442,13 @@ func TestProcess_LSOFTruncatedTail(t *testing.T) {
 	}
 	byKind := collectAll(t, m)
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "lsof_truncated_tail" {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("want an lsof_truncated_tail collection_error")
+		t.Error("want an lsof_truncated_tail diagnostic")
 	}
 	if got := len(fileDescriptors(t, byKind[processKindProcess][0])); got != 1 {
 		t.Fatalf("want 1 complete salvaged embedded descriptor, got %d", got)
@@ -2559,13 +2558,13 @@ func TestProcess_PSStructuredDegrade(t *testing.T) {
 	}
 	// The cut structured tail line was dropped and surfaced.
 	found := false
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "ps_truncated_tail" {
 			found = true
 		}
 	}
 	if !found {
-		t.Error("want a ps_truncated_tail collection_error")
+		t.Error("want a ps_truncated_tail diagnostic")
 	}
 }
 
@@ -2588,15 +2587,13 @@ func TestProcess_PSStructuredZeroCoresFails(t *testing.T) {
 	}
 	var psFailure, failedStatus bool
 	for _, r := range records {
-		if r.Data["record_kind"] == processKindCollectionError && r.Data["class"] == "ps_invocation_failed" {
-			psFailure = true
-		}
 		if r.Data["record_kind"] == processKindCollectionStatus && r.Data["termination"] == "failed" {
 			failedStatus = true
 		}
 	}
+	psFailure = hasProcessSourceFailure(records, processSourcePS, processStagePSStructured)
 	if !psFailure || !failedStatus {
-		t.Errorf("want ps_invocation_failed error and failed status; got error=%v status=%v", psFailure, failedStatus)
+		t.Errorf("want structured ps collection_error and failed status; got error=%v status=%v", psFailure, failedStatus)
 	}
 }
 
@@ -2706,14 +2703,14 @@ func TestProcess_DuplicateArgsContested(t *testing.T) {
 	}
 	classes := map[string]bool{}
 	rawExcerpt := ""
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		classes[e.Data["class"].(string)] = true
 		if e.Data["class"] == "ps_args_duplicate_pid" {
 			rawExcerpt, _ = e.Data["raw"].(string)
 		}
 	}
 	if !classes["ps_args_duplicate_pid"] {
-		t.Error("want a ps_args_duplicate_pid collection_error")
+		t.Error("want a ps_args_duplicate_pid diagnostic")
 	}
 	if !strings.Contains(rawExcerpt, "/sbin/spoofed") {
 		t.Errorf("duplicate diagnostic raw excerpt = %q, want the rejected row", rawExcerpt)
@@ -2721,8 +2718,9 @@ func TestProcess_DuplicateArgsContested(t *testing.T) {
 	if len(byKind[processKindCollectionStatus]) != 1 {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
-	if pe := byKind[processKindCollectionStatus][0].Data["parse_errors"].(int); pe != 1 {
-		t.Errorf("parse_errors = %d, want 1 duplicate diagnostic", pe)
+	// The rejected row stays whole in the diagnostic raw excerpt (R4).
+	if st := byKind[processKindCollectionStatus][0].Data; st["parse_unparsed_count"] != 1 || st["parse_errors"] != 0 {
+		t.Errorf("parse_unparsed_count/parse_errors = %v/%v, want 1/0", st["parse_unparsed_count"], st["parse_errors"])
 	}
 }
 
@@ -2790,16 +2788,20 @@ func TestProcess_UnparseableIdentityFields(t *testing.T) {
 		lsofRunner:         runnerFrom(""),
 	}
 	byKind := collectAll(t, m)
+	wantRaw := map[int]string{100: "x", 200: "y"}
 	for _, p := range byKind[processKindProcess] {
 		if _, ok := p.Data["parent_process_id"]; ok {
 			t.Error("parent_process_id must be omitted when its conversion failed, not emitted as 0 (valid root ppid)")
+		}
+		if got := p.Data["parent_process_id_raw"]; got != wantRaw[p.Data["process_id"].(int)] {
+			t.Errorf("parent_process_id_raw = %v, want the raw token %q", got, wantRaw[p.Data["process_id"].(int)])
 		}
 		if p.Data["real_uid"].(int) != 0 {
 			t.Errorf("real_uid = %v, want 0 (this column parsed)", p.Data["real_uid"])
 		}
 	}
 	var diag *types.Record
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"] == "ps_unparseable_field" && e.Data["field"] == "parent_process_id" {
 			diagnosticRecord := e
 			diag = &diagnosticRecord
@@ -2817,8 +2819,9 @@ func TestProcess_UnparseableIdentityFields(t *testing.T) {
 	if len(byKind[processKindCollectionStatus]) != 1 {
 		t.Fatalf("want exactly 1 status record, got %d", len(byKind[processKindCollectionStatus]))
 	}
-	if pe := byKind[processKindCollectionStatus][0].Data["parse_errors"].(int); pe != 2 {
-		t.Errorf("parse_errors = %d, want 2 (occurrences, not diagnostic records)", pe)
+	// Each raw token stays in its process record: a neutral count (R4).
+	if st := byKind[processKindCollectionStatus][0].Data; st["parse_unparsed_count"] != 2 || st["parse_errors"] != 0 || st["partial"] != false {
+		t.Errorf("status = %v, want parse_unparsed_count 2 (occurrences, not diagnostic records), parse_errors 0 and partial false", st)
 	}
 }
 
@@ -3003,7 +3006,7 @@ func TestProcess_LSOFUIDUnavailable(t *testing.T) {
 	}
 	assertNoRepeatedPSContext(t, owner)
 	diagCount := 0
-	for _, e := range byKind[processKindCollectionError] {
+	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"] == "lsof_uid_unavailable" {
 			diagCount++
 		}
@@ -3014,6 +3017,18 @@ func TestProcess_LSOFUIDUnavailable(t *testing.T) {
 }
 
 // processSourceErrors returns the source_errors map of a status record.
+func hasProcessSourceFailure(records []types.Record, source, stage string) bool {
+	for _, record := range records {
+		if record.Data["record_kind"] != processKindCollectionError || record.Data["source"] != source {
+			continue
+		}
+		if text, _ := record.Data["error"].(string); strings.HasPrefix(text, stage+": ") {
+			return true
+		}
+	}
+	return false
+}
+
 func processSourceErrors(data map[string]any) map[string]string {
 	errs, _ := data["source_errors"].(map[string]string)
 	return errs
