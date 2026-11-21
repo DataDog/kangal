@@ -16,10 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -116,6 +119,9 @@ func splitUtmpx(t *testing.T, recs []types.Record) (types.Record, []types.Record
 	}
 	if len(status) != 1 || recs[len(recs)-1].Data["record_kind"] != "collection_status" {
 		t.Fatalf("want exactly one trailing status record, got %d of %d", len(status), len(recs))
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("status contract: %v", err)
 	}
 	return status[0], rest
 }
@@ -255,10 +261,14 @@ func TestUtmpxMalformedInputKeepsEvidence(t *testing.T) {
 		}
 		status, entries := splitUtmpx(t, recs)
 		tail := entries[1].Data
-		if tail["parse_error"] == nil || tail["evidence_partial"] != true || tail["entry_base64"] != base64.StdEncoding.EncodeToString([]byte("abcdef")) {
+		if tail["parse_error"] == nil || tail["entry_base64"] != base64.StdEncoding.EncodeToString([]byte("abcdef")) {
 			t.Errorf("tail = %v", tail)
 		}
-		if status.Data["parse_errors"] != 1 || status.Data["partial"] != true {
+		// The raw bytes are kept, so the slot is a neutral count (R4).
+		if _, ok := tail["evidence_partial"]; ok {
+			t.Errorf("tail evidence_partial = %v, want no key: the raw bytes are kept", tail["evidence_partial"])
+		}
+		if status.Data["entries_unparsed_count"] != 1 || status.Data["partial"] != false {
 			t.Errorf("status = %v", status.Data)
 		}
 	})
@@ -279,10 +289,10 @@ func TestUtmpxMalformedInputKeepsEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		status, entries := splitUtmpx(t, recs)
-		if entries[0].Data["parse_error"] == nil || entries[0].Data["user"] != "carol" {
+		if entries[0].Data["parse_error"] == nil || entries[0].Data["user"] != "carol" || entries[0].Data["evidence_partial"] != nil {
 			t.Errorf("entry = %v", entries[0].Data)
 		}
-		if status.Data["signature_valid"] != false || status.Data["partial"] != true {
+		if status.Data["signature_valid"] != false || status.Data["entries_unparsed_count"] != 1 || status.Data["partial"] != false {
 			t.Errorf("status = %v", status.Data)
 		}
 	})
@@ -349,10 +359,12 @@ func TestUtmpxRefusesSymlinkAndNonRegular(t *testing.T) {
 			t.Fatal(err)
 		}
 		status, rest := splitUtmpx(t, recs)
-		if len(rest) != 1 || rest[0].Data["record_kind"] != "collection_error" || rest[0].Data["symlink_target"] != target {
+		if len(rest) != 1 || rest[0].Data["record_kind"] != "collection_error" ||
+			!strings.Contains(rest[0].Data["error"].(string), strconv.Quote(target)) {
 			t.Fatalf("records = %v", rest)
 		}
-		if status.Data["partial"] != true || status.Data["source_errors"] == nil {
+		path := filepath.Join(root, utmpxSourcePath)
+		if errs, ok := status.Data["source_errors"].(map[string]string); status.Data["partial"] != true || !ok || errs[path] == "" {
 			t.Errorf("status = %v", status.Data)
 		}
 	})

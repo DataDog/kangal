@@ -72,7 +72,7 @@ const (
 	recordKindEntry          = "transcript_entry"
 	recordKindSubagentMeta   = "subagent_metadata"
 	recordKindToolResultFile = "tool_result_file"
-	recordKindSourceError    = collection.ErrorRecordKind
+	recordKindNotCollected   = "not_collected_entry"
 	recordKindStatus         = collection.StatusRecordKind
 
 	// source_kind values, describing which part of the session tree a record
@@ -82,7 +82,8 @@ const (
 	sourceKindSubagentMeta   = "subagent_metadata"
 	sourceKindToolResultFile = "tool_result_file"
 
-	// reason values on collection_error records.
+	// reason values on not_collected_entry records. They are also the
+	// excluded_entry reason, the collection_error stage or the issue kind.
 	reasonSymlink        = "symlink"
 	reasonNonRegular     = "non_regular_file"
 	reasonUnreadable     = "unreadable"
@@ -156,26 +157,25 @@ func init() { registry.Register(module{}) }
 // run that emits no entries is still self-describing evidence. status sends
 // every record and writes the status record.
 type collectStats struct {
-	status            *collection.Status
-	homesScanned      int
-	homesExcluded     int
-	projectDirs       int
-	sessionDirs       int
-	subagentDirs      int
-	mainTranscripts   int
-	subagentScripts   int
-	subagentMetadata  int
-	toolResultFiles   int
-	linesRead         int
-	entries           int
-	parseErrors       int
-	timestampMissing  int
-	sourceReadErrors  int
-	directoryErrors   int
-	subagentDirsSkip  int
-	artifactsExcluded int
-	keyCollisions     int
-	retention         []map[string]any
+	status           *collection.Status
+	homesScanned     int
+	projectDirs      int
+	sessionDirs      int
+	subagentDirs     int
+	mainTranscripts  int
+	subagentScripts  int
+	subagentMetadata int
+	toolResultFiles  int
+	linesRead        int
+	entries          int
+	linesUnparsed    int
+	metadataUnparsed int
+	timestampMissing int
+	sourceReadErrors int
+	directoryErrors  int
+	subagentDirsSkip int
+	keyCollisions    int
+	retention        []map[string]any
 }
 
 func (m module) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
@@ -196,7 +196,7 @@ func (m module) Stream(ctx context.Context, _ *collection.Run, fn func(types.Rec
 	log.Debug().
 		Int("homes_scanned_count", st.homesScanned).
 		Int("entries_emitted", st.entries).
-		Int("parse_errors", st.parseErrors).
+		Int("lines_unparsed_count", st.linesUnparsed).
 		Int("source_read_errors", st.sourceReadErrors).
 		Msg(moduleName + ": collection complete")
 
@@ -455,7 +455,7 @@ func openClaudeDir(home string) (*dirHandle, string, error) {
 	return claudeDir, claudeDir.path, nil
 }
 
-// sourceLoc names the artifact a collection_error record is about, and pins the descriptor
+// sourceLoc names the artifact a not_collected_entry record is about, and pins the descriptor
 // its metadata is read through so a record never describes a path that was
 // swapped after the walk reached it. It is built by entryLoc, dirLoc, or
 // pathLoc.
@@ -972,7 +972,7 @@ func emitRawLine(line []byte, src transcriptSource, collectedAt time.Time, st *c
 		return err
 	}
 
-	st.parseErrors++
+	st.linesUnparsed++
 	st.entries++
 	st.keyCollisions += collisions
 	return nil
@@ -1050,7 +1050,7 @@ func emitSubagentMetadata(dir *dirHandle, name string, origin artifactOrigin, co
 
 	st.keyCollisions += collisions
 	if parseFailed {
-		st.parseErrors++
+		st.metadataUnparsed++
 	}
 	return nil
 }
@@ -1111,19 +1111,25 @@ func emitSourceError(fn func(types.Record) error, collectedAt time.Time, st *col
 	return emitNotCollected(fn, collectedAt, st, loc, origin, reason, cause, false)
 }
 
-// emitNotCollected writes the collection_error record for one path and
-// counts it in the status. home is true for a candidate home directory.
+// emitNotCollected records one path that Kangal did not collect. It first
+// writes a not_collected_entry record that keeps the reason, the location in
+// the session tree and the path metadata (never drop data). Then it writes
+// the standard record and counts the path in the status:
+//   - a symlink, a non-user account or an entry of an unknown type is
+//     excluded by design: an excluded_entry record and homes_excluded or
+//     artifacts_excluded (R6). It does not set partial.
+//   - a directory past the depth limit is skipped: subagent_dirs_skipped and
+//     an issue. It sets partial.
+//   - a read failure is a source failure: a collection_error record,
+//     source_read_errors and a source_errors entry (R1). It sets partial.
+//
+// home is true for a candidate home directory.
 func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *collectStats, loc sourceLoc, origin artifactOrigin, reason string, cause error, home bool) error {
 	path := loc.path
 	log.Debug().Str("path", path).Str("reason", reason).Err(cause).Msg(moduleName + ": source not collected")
 
-	source := path
-	if source == "" {
-		source = "home"
-	}
 	data := map[string]any{
-		"record_kind": recordKindSourceError,
-		"source":      source,
+		"record_kind": recordKindNotCollected,
 		"reason":      reason,
 	}
 	if path != "" {
@@ -1155,7 +1161,7 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 		data["file"] = map[string]any{"path": path, "hostname": cachedHostname()}
 	}
 
-	if err := emitRecord(fn, "emitting source error record", types.Record{
+	if err := emitRecord(fn, "emitting not-collected record", types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -1169,38 +1175,39 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 	}); err != nil {
 		return err
 	}
-
-	// Counted only after the consumer accepted the record, so the status
-	// record's totals describe what was actually emitted.
-	countNotCollected(st, source, reason, cause, home)
-	return nil
+	return recordNotCollected(st, path, reason, cause, home)
 }
 
-// countNotCollected puts one path that was not collected in the status. A
-// read failure is an error and sets partial. A path past the depth limit is
-// skipped and sets partial. A symlink, a non-user account or an entry of an
-// unknown type is excluded by design: Kangal keeps its record and does not
-// set partial.
-func countNotCollected(st *collectStats, source, reason string, cause error, home bool) {
+// recordNotCollected writes the standard record for one path that was not
+// collected and counts it in the status. See emitNotCollected.
+func recordNotCollected(st *collectStats, path, reason string, cause error, home bool) error {
 	switch reason {
 	case reasonMaxDepth:
 		st.subagentDirsSkip++
-	case reasonSymlink, reasonNonRegular, reasonUnrecognized, reasonNonUserAccount:
-		if home {
-			st.homesExcluded++
-		} else {
-			st.artifactsExcluded++
+		issue := collection.Issue{Kind: reasonMaxDepth, Path: path}
+		if cause != nil {
+			issue.Error = cause.Error()
 		}
+		st.status.Issue(issue)
+		return nil
+	case reasonSymlink, reasonNonRegular, reasonUnrecognized, reasonNonUserAccount:
+		counter := "artifacts_excluded"
+		if home {
+			counter = "homes_excluded"
+		}
+		return st.status.Excluded(counter, path, reason)
 	default:
 		st.sourceReadErrors++
 		if reason == reasonDirUnreadable {
 			st.directoryErrors++
 		}
-		text := reason
-		if cause != nil {
-			text = reason + ": " + cause.Error()
+		// The path is the source_errors key (R3). A home that Kangal could
+		// not find has no path.
+		source := path
+		if source == "" {
+			source = "home_discovery"
 		}
-		st.status.SourceError(source, text)
+		return st.status.SourceFailure(source, path, reason, cause)
 	}
 }
 
@@ -1212,7 +1219,9 @@ func addStatusFields(st *collectStats) {
 		n    int
 	}{
 		{"homes_scanned_count", st.homesScanned},
-		{"homes_excluded", st.homesExcluded},
+		// Excluded adds to the two _excluded counters. Add 0 here so that
+		// the keys are always there.
+		{"homes_excluded", 0},
 		{"project_dirs_count", st.projectDirs},
 		{"session_dirs_count", st.sessionDirs},
 		{"subagent_dirs_count", st.subagentDirs},
@@ -1223,11 +1232,12 @@ func addStatusFields(st *collectStats) {
 		{"tool_result_files_count", st.toolResultFiles},
 		{"lines_read_count", st.linesRead},
 		{"entries_emitted", st.entries},
-		{"parse_errors", st.parseErrors},
+		{"lines_unparsed_count", st.linesUnparsed},
+		{"subagent_metadata_unparsed_count", st.metadataUnparsed},
 		{"timestamp_missing_count", st.timestampMissing},
 		{"source_read_errors", st.sourceReadErrors},
 		{"directory_errors", st.directoryErrors},
-		{"artifacts_excluded", st.artifactsExcluded},
+		{"artifacts_excluded", 0},
 		{"envelope_key_collisions_count", st.keyCollisions},
 	} {
 		s.Add(c.name, c.n)
@@ -1437,7 +1447,7 @@ func trimLineTerminator(line []byte) []byte {
 // layout. A symlink is named specifically rather than lumped in with
 // unrecognized entries: DirEntry.IsDir reports the entry's own type without
 // following it, so a symlinked directory looks like a non-directory here, and
-// an analyst filtering collection_error records for symlink tampering would
+// an analyst filtering not_collected_entry records for symlink tampering would
 // otherwise never see it.
 func dirEntryReason(e os.DirEntry) string {
 	if e.Type()&os.ModeSymlink != 0 {
@@ -1532,7 +1542,7 @@ func statPath(path string) (fileMetadata, error) {
 	return meta, nil
 }
 
-// artifactError pairs a read failure with the collection_error reason that explains
+// artifactError pairs a read failure with the not_collected_entry reason that explains
 // it, so callers emit an accurate record without re-deriving the cause.
 type artifactError struct {
 	reason string
@@ -1542,7 +1552,7 @@ type artifactError struct {
 func (e *artifactError) Error() string { return e.err.Error() }
 func (e *artifactError) Unwrap() error { return e.err }
 
-// artifactErrorReason returns the collection_error reason carried by err, falling
+// artifactErrorReason returns the not_collected_entry reason carried by err, falling
 // back to a plain unreadable classification for any other error.
 func artifactErrorReason(err error) string {
 	var aerr *artifactError
@@ -1554,7 +1564,7 @@ func artifactErrorReason(err error) string {
 
 // readArtifact reads a whole artifact named inside dir, with the same safety
 // checks as openArtifact. Any error it returns wraps an *artifactError, so
-// callers can recover the collection_error reason with artifactErrorReason.
+// callers can recover the not_collected_entry reason with artifactErrorReason.
 func readArtifact(dir *dirHandle, name string) (raw []byte, meta fileMetadata, issues []string, err error) {
 	path := filepath.Join(dir.path, name)
 

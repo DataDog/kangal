@@ -136,7 +136,7 @@ func (m utmpxModule) Stream(ctx context.Context, run *collection.Run, fn func(ty
 		CollectedAt: envelope.collectedAt,
 	}, fn)
 	st.Add("artifacts_excluded", 0)
-	st.Add("parse_errors", 0)
+	st.Add("entries_unparsed_count", 0)
 	st.Add("entries_skipped", 0)
 	stats := &utmpxStats{st: st}
 	err := m.collect(ctx, envelope, stats)
@@ -153,19 +153,10 @@ func (m utmpxModule) root() string {
 	return "/"
 }
 
-// emitUtmpxSourceError records a whole-file failure (OUT-7).
-func emitUtmpxSourceError(envelope utmpxEnvelope, stats *utmpxStats, path string, err error, extra map[string]any) error {
-	stats.st.SourceError(utmpxName, err.Error())
-	data := map[string]any{
-		"record_kind": "collection_error",
-		"source":      utmpxName,
-		"path":        path,
-		"error":       err.Error(),
-	}
-	for k, v := range extra {
-		data[k] = v
-	}
-	return stats.st.Emit(newUtmpxRecord(envelope, path, envelope.collectedAt, "collection_time (source error)", data))
+// emitUtmpxSourceError records a whole-file failure (R1). The file path is
+// the source_errors key (R3).
+func emitUtmpxSourceError(stats *utmpxStats, path, stage string, err error) error {
+	return stats.st.SourceFailure(path, path, stage, err)
 }
 
 func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats) error {
@@ -182,24 +173,25 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 			log.Debug().Str("path", path).Msg("utmpx: the file is not there")
 			return nil
 		}
-		var extra map[string]any
 		if errors.Is(err, unix.ELOOP) {
+			// Kangal does not follow the symbolic link. The error text keeps
+			// the link target as evidence.
 			if target, linkErr := os.Readlink(path); linkErr == nil {
-				extra = map[string]any{"symlink_target": target}
+				err = fmt.Errorf("%w (symbolic link to %q)", err, target)
 			}
 		}
-		return emitUtmpxSourceError(envelope, stats, path, fmt.Errorf("open: %w", err), extra)
+		return emitUtmpxSourceError(stats, path, "open", err)
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return emitUtmpxSourceError(envelope, stats, path, fmt.Errorf("fstat: %w", err), nil)
+		return emitUtmpxSourceError(stats, path, "fstat", err)
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
-		return emitUtmpxSourceError(envelope, stats, path,
-			fmt.Errorf("not a regular file (mode %#o)", uint32(st.Mode)), nil)
+		return emitUtmpxSourceError(stats, path, "fstat",
+			fmt.Errorf("not a regular file (mode %#o)", uint32(st.Mode)))
 	}
 
 	readFile := m.readFile
@@ -239,7 +231,7 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 		return err
 	}
 	if readErr != nil {
-		return emitUtmpxSourceError(envelope, stats, path, fmt.Errorf("read: %w", readErr), nil)
+		return emitUtmpxSourceError(stats, path, "read", readErr)
 	}
 	log.Debug().Str("path", path).Msg("utmpx: collected records")
 	return nil
@@ -322,10 +314,11 @@ func decodeUtmpxEntry(envelope utmpxEnvelope, stats *utmpxStats, path string, in
 	for k, v := range fileData {
 		data[k] = v
 	}
+	// A slot that Kangal cannot decode keeps all its raw bytes in
+	// entry_base64, so it is a neutral count and does not set partial (R4).
 	if len(raw) < utmpxEntryBytes {
-		stats.st.Add("parse_errors", 1)
+		stats.st.Add("entries_unparsed_count", 1)
 		data["parse_error"] = fmt.Sprintf("the last %d bytes of the file are less than one %d-byte utmpx entry", len(raw), utmpxEntryBytes)
-		data["evidence_partial"] = true
 		return newUtmpxRecord(envelope, path, envelope.collectedAt, "collection_time (Kangal did not decode this slot because it is not full)", data)
 	}
 
@@ -354,9 +347,8 @@ func decodeUtmpxEntry(envelope utmpxEnvelope, stats *utmpxStats, path string, in
 		valid := utType == 10 && user == utmpxSignature
 		stats.signatureValid = &valid
 		if !valid {
-			stats.st.Add("parse_errors", 1)
+			stats.st.Add("entries_unparsed_count", 1)
 			data["parse_error"] = "slot 0 is not the utmpx-1.00 SIGNATURE entry. The decoded fields can be incorrect for this file layout"
-			data["evidence_partial"] = true
 		}
 	}
 

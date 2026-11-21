@@ -35,7 +35,7 @@ Kangal could not open, examine or read the file, or the path is a symbolic link 
 
 ### `collection_status`
 
-The last record of the collection. The [status record](../status-record.md) page gives the standard fields. This module adds `artifacts_excluded`, `parse_errors`, `entries_skipped`, `signature_valid` and `file_truncated`.
+The last record of the collection. The [status record](../status-record.md) page gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped`, `signature_valid` and `file_truncated`.
 
 ## Data formatting
 
@@ -240,12 +240,6 @@ These bytes are usually zero. Kangal writes them as base64 only when one or more
 
 The cause when Kangal could not decode all of the slot. The slot has less than 628 bytes, or slot 0 is not the `utmpx-1.00` signature. If the file has no signature, the file can have a different layout, and the decoded fields can be incorrect. `entry_base64` keeps the bytes.
 
-### `data.evidence_partial`
-
-**Source:** Derived
-
-`true` on each record that has a `parse_error`.
-
 ### `data.file_original_length`
 
 **Source:** Derived — the number of bytes read, or the `fstat` size
@@ -310,7 +304,7 @@ The same time in Unix nanoseconds.
 
 **Source:** Derived
 
-On `collection_error`: the source name, `utmpx`.
+On `collection_error`: the file path. The status `source_errors` map has an entry with the same key.
 
 ### `data.path`
 
@@ -322,13 +316,7 @@ On `collection_error`: the path that Kangal tried to read.
 
 **Source:** Derived
 
-On `collection_error`: the error text, for example `open: …` or `read: …`.
-
-### `data.symlink_target`
-
-**Source:** `readlink` of the path
-
-On `collection_error`: the path in the symbolic link, when the path is a symbolic link. Kangal does not follow the symbolic link.
+On `collection_error`: the stage and the error text, for example `open: …` or `read: …`. When the path is a symbolic link, the text ends with the link target, for example `open: too many levels of symbolic links (symbolic link to "/tmp/x")`. Kangal does not follow the symbolic link.
 
 ### `data.artifacts_excluded`
 
@@ -336,11 +324,11 @@ On `collection_error`: the path in the symbolic link, when the path is a symboli
 
 On `collection_status`: `1` when the file is not there. `0` when Kangal found the file. This counter does not set `partial`.
 
-### `data.parse_errors`
+### `data.entries_unparsed_count`
 
 **Source:** Derived
 
-On `collection_status`: the number of slots with a `parse_error`. A value above 0 sets `partial`.
+On `collection_status`: the number of slots with a `parse_error`. `entry_base64` keeps all bytes of these slots, so this count does not set `partial`.
 
 ### `data.entries_skipped`
 
