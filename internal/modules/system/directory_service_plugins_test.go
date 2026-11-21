@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
@@ -133,7 +134,9 @@ func pluginTestStatus(t *testing.T, records []types.Record) map[string]any {
 	return status
 }
 func pluginFixtureModule(root string) directoryPluginsModule {
-	return directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any { return map[string]any{"partial": false, "fixture": true} }}
+	return directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any {
+		return map[string]any{"evidence_partial": false, "fixture": true}
+	}}
 }
 func TestDirectoryPluginsPlan(t *testing.T) {
 	want := collection.ModulePlan{Lazy: []collection.LazyService{collection.LazyServiceSHA1, collection.LazyServiceCodeSign}}
@@ -159,7 +162,7 @@ func TestDirectoryPluginsPreservePlistAndMetadata(t *testing.T) {
 			if data[0].CollectionID != "fixture" {
 				t.Fatal("collection ID missing")
 			}
-			if d["partial"] != false {
+			if d["evidence_partial"] != false {
 				t.Fatalf("partial=%v", d)
 			}
 			values := d["info_plist"].(map[string]any)
@@ -220,7 +223,7 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 		t.Fatalf("records=%v", records)
 	}
 	for _, r := range pluginTestData(records) {
-		if r.Data["partial"] != true {
+		if r.Data["evidence_partial"] != true {
 			t.Fatal("unsafe source not partial")
 		}
 	}
@@ -300,7 +303,7 @@ func TestDirectoryPluginsFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := pluginTestData(records)
-			if len(data) != 1 || data[0].Data["partial"] != true {
+			if len(data) != 1 || data[0].Data["evidence_partial"] != true {
 				t.Fatalf("records=%v", records)
 			}
 			if len(data[0].Data["errors"].([]string)) == 0 {
@@ -410,7 +413,7 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 	reportCalls := 0
 	m := directoryPluginsModule{roots: roots, report: func(context.Context) map[string]any {
 		reportCalls++
-		return map[string]any{"partial": true, "errors": []string{"fixture diagnostic failure"}}
+		return map[string]any{"evidence_partial": true, "errors": []string{"fixture diagnostic failure"}}
 	}}
 	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
 	if err != nil {
@@ -435,8 +438,46 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 		}
 	}
 	status := pluginTestStatus(t, records)
-	if reports != 1 || status["roots_count"] != 3 || status["roots_scanned_count"] != 3 || status["command_errors"] != 1 || status["loaded_reports_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] == "" {
+	if reports != 1 || status["roots_count"] != 3 || status["roots_scanned_count"] != 3 || status["command_errors"] != 1 || status["loaded_reports_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] != "run: fixture diagnostic failure" {
 		t.Fatalf("status=%v", status)
+	}
+	// The report has no output, so the whole source failed.
+	failures := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind && record.Data["source"] == "odutil" {
+			failures++
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("odutil collection_error records = %d, want 1", failures)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+// A failed odutil run that kept output is a source error only. The report
+// record keeps the output and there is no collection_error record.
+func TestDirectoryPluginsReportWithOutputIsSourceErrorOnly(t *testing.T) {
+	root := pluginTestRoot(t)
+	m := directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any {
+		return map[string]any{"evidence_partial": true, "errors": []string{"exit status 1"}, "stdout": map[string]any{"text": "module\n", "retained_length": 7}}
+	}}
+	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind {
+			t.Fatalf("collection_error record %v, want none", record.Data)
+		}
+	}
+	status := pluginTestStatus(t, records)
+	if status["command_errors"] != 1 || status["evidence_partial_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] != "run: exit status 1" {
+		t.Fatalf("status=%v", status)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
 	}
 }
 func TestDirectoryPluginsCallbackSkipsReport(t *testing.T) {
@@ -467,7 +508,7 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 	m := pluginFixtureModule(root)
 	raw := strings.Repeat("complete raw diagnostic line\n", 40000)
 	m.report = func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "unknown_raw_output": raw}
+		return map[string]any{"evidence_partial": false, "unknown_raw_output": raw}
 	}
 	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
 	if err != nil {
@@ -527,7 +568,7 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 }
 func TestDirectoryPluginsChunkCallbackFailureStops(t *testing.T) {
 	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "raw": strings.Repeat("x", 1100000)}
+		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
 	}}
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	sentinel := errors.New("chunk callback failure")
@@ -550,7 +591,7 @@ func TestDirectoryPluginsChunkCallbackFailureStops(t *testing.T) {
 
 func TestDirectoryPluginsChunkCancellationStatus(t *testing.T) {
 	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "raw": strings.Repeat("x", 1100000)}
+		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
 	}}
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	ctx, cancel := context.WithCancel(t.Context())

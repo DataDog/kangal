@@ -35,7 +35,7 @@ One source-scope result, including an empty, missing, or unreadable root.
 
 ### `collection_error`
 
-One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. The matching `source_status` record keeps the observation.
+One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. For a root, the error text starts with the stage that failed: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`. The [status record](../status-record.md) page describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
@@ -51,9 +51,9 @@ This module adds:
 | `entries_count` | All immediate entries in the scanned roots. |
 | `matched_entries_count` | Entries with the `.prefPane` suffix. |
 | `bundles_emitted` | `bundle` records written. |
-| `evidence_partial_emitted` | `bundle` records with evidence gaps. The record keeps its own errors, so this counter does not set `partial`. |
-| `source_read_errors` | Root open, integrity, read or close failures. Each failed root is also in `source_errors` under its path. |
-| `home_discovery_errors` | Account or home discovery issues. Each issue is also in `source_issues` with kind `home_discovery`. |
+| `evidence_partial_emitted` | `bundle` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
+| `source_read_errors` | Root open, integrity, read or close failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
+| `home_discovery_errors` | Account or home discovery issues. Each issue is also in `source_issues` with kind `home_discovery`, and its error text is in `source_errors["home_discovery"]`. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
@@ -117,13 +117,13 @@ Time when Kangal builds the record.
 
 **Source:** Record construction
 
-Bundle entry modification time when available, otherwise collection time. Source-root status and `collection_error` records use collection time. Home-discovery status uses collection start time. The `collection_status` record uses the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
+Bundle entry modification time when available, otherwise collection time. Source-root status records use collection time. Home-discovery status uses collection start time. The `collection_error` record uses the time the module started. The `collection_status` record uses the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
 
 ### `event_time_desc`
 
 **Source:** Record construction
 
-`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status uses `collection start time` or `collection time` according to its scope. The `collection_status` record uses `collection_time (status record)`.
+`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status uses `collection start time` or `collection time` according to its scope. The `collection_error` record uses `collection_time (source error)`. The `collection_status` record uses `collection_time (status record)`.
 
 ### `source_path`
 
@@ -167,11 +167,11 @@ Record fields described below.
 
 Bundle entry; also included on some root failures.
 
-### `data.partial`
+### `data.evidence_partial`
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition, parsing, or assessment is not full.
+Included on bundles; true when acquisition, parsing, or assessment is not full. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 
@@ -1510,6 +1510,7 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "spctl assessment for \"/System/Library/PreferencePanes/Security.prefPane\": exit status 3: /System/Library/PreferencePanes/Security.prefPane: rejected (the code is valid but does not seem to be an app)"
     ],
+    "evidence_partial": true,
     "executable_file": {
       "integrity_issues": null,
       "metadata": {
@@ -1612,7 +1613,6 @@ These are selected-field excerpts from existing examples. No current same-run pr
       "assessment_status": "unsupported_target",
       "assessment_target": "/System/Library/PreferencePanes/Security.prefPane"
     },
-    "partial": true,
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
@@ -1672,13 +1672,13 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "open plugin path component \"Contents\": no such file or directory"
     ],
+    "evidence_partial": true,
     "executable_file": null,
     "executable_sha1": null,
     "info_plist": null,
     "info_plist_file": null,
     "info_plist_sha1": null,
     "notarization": null,
-    "partial": true,
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
@@ -1745,8 +1745,8 @@ The example paths are placeholders.
     "roots_excluded": 0,
     "roots_scanned_count": 3,
     "source_errors": {
-      "/Users/example/Library/PreferencePanes": "open plugin path component \"Library\": operation not permitted",
-      "/Users/other/Library/PreferencePanes": "open plugin path component \"Library\": operation not permitted"
+      "/Users/example/Library/PreferencePanes": "open: open plugin path component \"Library\": operation not permitted",
+      "/Users/other/Library/PreferencePanes": "open: open plugin path component \"Library\": operation not permitted"
     },
     "source_issue_count": 0,
     "source_read_errors": 2,

@@ -35,7 +35,7 @@ One source-scope result, including an empty, missing, or unreadable root.
 
 ### `collection_error`
 
-One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. The matching `source_status` record keeps the observation.
+One failed source: a root that Kangal could not open or read completely, or one home discovery issue. `data.source` names the source (the root path or `home_discovery`), `data.path` gives the path, and `data.error` gives the error text. For a root, the error text starts with the stage that failed: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`. The [status record](../status-record.md) page describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
@@ -53,8 +53,8 @@ This module adds:
 | `entries_count` | All immediate entries in the scanned roots. |
 | `candidate_entries_count` | Entries with the `.qlgenerator` suffix. |
 | `bundles_emitted` | `bundle` records written. |
-| `evidence_partial_emitted` | `bundle` records with evidence gaps. The record keeps its own errors, so this counter does not set `partial`. |
-| `source_read_errors` | Root open, identity, read, close or integrity failures. Each failed root is also in `source_errors` under its path. |
+| `evidence_partial_emitted` | `bundle` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
+| `source_read_errors` | Root open, identity, read, close or integrity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `home_discovery_errors` | Account or home discovery issues. Each issue is also in `source_issues` with kind `home_discovery`. |
 | `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
@@ -120,13 +120,13 @@ Time when Kangal builds the record.
 
 **Source:** Record construction
 
-Bundle entry modification time when available, otherwise collection time. Source status and `collection_error` records use collection time. The `collection_status` record uses the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
+Bundle entry modification time when available, otherwise collection time. Source status records use collection time. The `collection_error` and `collection_status` records use the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
 
 ### `event_time_desc`
 
 **Source:** Record construction
 
-`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status and `collection_error` records use `collection time`. The `collection_status` record uses `collection_time (status record)`.
+`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status records use `collection time`. The `collection_error` record uses `collection_time (source error)`. The `collection_status` record uses `collection_time (status record)`.
 
 ### `source_path`
 
@@ -170,11 +170,11 @@ Record fields described below.
 
 Bundle entry; also included on some root failures.
 
-### `data.partial`
+### `data.evidence_partial`
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition, parsing, or assessment is not full.
+Included on bundles; true when acquisition, parsing, or assessment is not full. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 
@@ -1643,6 +1643,7 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "spctl assessment for \"/System/Library/QuickLook/PDF.qlgenerator\": exit status 3: /System/Library/QuickLook/PDF.qlgenerator: rejected (the code is valid but does not seem to be an app)"
     ],
+    "evidence_partial": true,
     "executable_file": {
       "integrity_issues": null,
       "metadata": {
@@ -1755,7 +1756,6 @@ These are selected-field excerpts from existing examples. No current same-run pr
       "assessment_target": "/System/Library/QuickLook/PDF.qlgenerator",
       "error": "spctl assessment for \"/System/Library/QuickLook/PDF.qlgenerator\": exit status 3: /System/Library/QuickLook/PDF.qlgenerator: rejected (the code is valid but does not seem to be an app)"
     },
-    "partial": true,
     "record_kind": "bundle",
     "scope": "system",
     "source_entry": {
@@ -1832,8 +1832,8 @@ This status has the counts of the same real run in the current schema. The user 
     "roots_scanned_count": 2,
     "scope": "installed_bundles_in_declared_roots",
     "source_errors": {
-      "/Users/example/Library/QuickLook": "open plugin path component \"Library\": operation not permitted",
-      "/Users/other/Library/QuickLook": "open plugin path component \"Library\": operation not permitted"
+      "/Users/example/Library/QuickLook": "open: open plugin path component \"Library\": operation not permitted",
+      "/Users/other/Library/QuickLook": "open: open plugin path component \"Library\": operation not permitted"
     },
     "source_issue_count": 0,
     "source_read_errors": 2,

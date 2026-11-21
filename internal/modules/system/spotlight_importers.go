@@ -49,7 +49,7 @@ func init() { registry.Register(newSpotlightImportersModule()) }
 
 func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) (retErr error) {
 	log.Debug().Str("module", m.Name()).Msg(m.Name() + ": document plugin collection started")
-	env := collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), CollectedAt: time.Now().UTC()}
+	env := collection.StatusEnvelope{Module: m.Name(), Category: m.Category()}
 	if run != nil {
 		env.Hostname, env.CollectionID = run.Snapshot().Hostname(), run.Snapshot().CollectionID()
 	}
@@ -68,20 +68,20 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		rec := types.Record{Module: env.Module, Category: env.Category, Hostname: env.Hostname, CollectionID: env.CollectionID, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Username: root.username, Tool: "kangal", ToolVersion: types.Version, Data: data}
 		return emitPluginRecord(ctx, st, rec)
 	}
-	// failed records one failed root: the status counter and source error,
-	// a source_status record, and a collection_error record (U7).
-	failed := func(root documentPluginRoot, status string, err error, extra map[string]any) error {
+	// failed records one failed root: the status counter, a source_status
+	// record, and st.SourceFailure (the source error and a collection_error
+	// record).
+	failed := func(root documentPluginRoot, status, stage string, err error, extra map[string]any) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // A cancellation is not a source failure.
 		}
 		st.Add("source_read_errors", 1)
-		st.SourceError(root.path, err.Error())
 		data := map[string]any{"status": status, "error": err.Error(), "scope": root.scope}
 		maps.Copy(data, extra)
 		if emitErr := record(root, root.path, "source_status", data, time.Now().UTC(), "collection time"); emitErr != nil {
 			return emitErr
 		}
-		return record(root, root.path, collection.ErrorRecordKind, map[string]any{"source": root.path, "path": root.path, "error": err.Error(), "scope": root.scope}, time.Now().UTC(), "collection time")
+		return st.SourceFailure(root.path, root.path, stage, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -101,7 +101,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		if err := record(documentPluginRoot{}, issue.Path, "source_status", map[string]any{"status": "partial", "source_path": issue.Path, "error": issue.Error, "scope": "home_discovery"}, time.Now().UTC(), "collection time"); err != nil {
 			return err
 		}
-		if err := record(documentPluginRoot{}, issue.Path, collection.ErrorRecordKind, map[string]any{"source": "home_discovery", "path": issue.Path, "error": issue.Error, "scope": "home_discovery"}, time.Now().UTC(), "collection time"); err != nil {
+		if err := st.SourceFailure("home_discovery", issue.Path, "", errors.New(issue.Error)); err != nil {
 			return err
 		}
 	}
@@ -121,7 +121,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 				}
 				continue
 			}
-			if err := failed(root, "unavailable", err, extra); err != nil {
+			if err := failed(root, "unavailable", "open", err, extra); err != nil {
 				return err
 			}
 			continue
@@ -131,12 +131,12 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		if err != nil {
 			if closeErr != nil {
 				st.Add("source_read_errors", 1)
-				st.SourceError(root.path, closeErr.Error())
+				st.SourceError(root.path, "close: "+closeErr.Error())
 			}
 			return err
 		}
 		if closeErr != nil {
-			if err := failed(root, "partial", closeErr, nil); err != nil {
+			if err := failed(root, "partial", "close", closeErr, nil); err != nil {
 				return err
 			}
 		}
@@ -146,13 +146,14 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 
 type documentPluginEmitter func(documentPluginRoot, string, string, map[string]any, time.Time, string) error
 
-// documentPluginFailure records one failed root with its state and error.
-type documentPluginFailure func(documentPluginRoot, string, error, map[string]any) error
+// documentPluginFailure records one failed root with its state, stage, and
+// error.
+type documentPluginFailure func(documentPluginRoot, string, string, error, map[string]any) error
 
 func (m documentPluginModule) streamRoot(ctx context.Context, root documentPluginRoot, dir *os.File, sha collection.SHA1Handle, signing collection.CodeSignHandle, policy collection.NotarizationHandle, st *collection.Status, record documentPluginEmitter, failed documentPluginFailure) error {
 	rootIdentity, err := pluginDescriptorIdentity(dir)
 	if err != nil {
-		return failed(root, "unavailable", err, nil)
+		return failed(root, "unavailable", "stat", err, nil)
 	}
 	st.Add("roots_scanned_count", 1)
 	found := 0
@@ -180,7 +181,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			log.Debug().Str("module", m.Name()).Str("source_path", path).Msg(m.Name() + ": processing document plugin entry")
 			var stat unix.Stat_t
 			statErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
-			data := map[string]any{"scope": root.scope, "bundle_path": path, "partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
+			data := map[string]any{"scope": root.scope, "bundle_path": path, "evidence_partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
 			observation := map[string]any{"path": path, "name": entry.Name(), "entry_type": entry.Type().String(), "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
 			data["source_entry"] = observation
 			recordRoot := root
@@ -260,14 +261,14 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 				break
 			}
 			scanFailed = true
-			if err := failed(root, "partial", readErr, nil); err != nil {
+			if err := failed(root, "partial", "read", readErr, nil); err != nil {
 				return err
 			}
 			break
 		}
 	}
 	if err := verifyPluginPath(ctx, root.path, rootIdentity, true); err != nil {
-		return failed(root, "partial", err, nil)
+		return failed(root, "partial", "verify", err, nil)
 	}
 	if found == 0 && !scanFailed {
 		return record(root, root.path, "source_status", map[string]any{"status": "empty", "scope": root.scope}, time.Now().UTC(), "collection time")

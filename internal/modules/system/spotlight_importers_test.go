@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
@@ -81,7 +82,7 @@ func TestSpotlightInventoryPreservesCompletePlist(t *testing.T) {
 			if _, duplicated := data["document_types"]; duplicated {
 				t.Fatal("document types duplicated outside the complete plist")
 			}
-			if data["partial"] != false || data["enrichment_integrity_valid"] != true || data["system_location_anomaly"] != true {
+			if data["evidence_partial"] != false || data["enrichment_integrity_valid"] != true || data["system_location_anomaly"] != true {
 				t.Fatalf("unexpected evidence: %#v", data)
 			}
 			if !reflect.DeepEqual(data["supported_utis"], []string{"public.example", "public.data"}) {
@@ -164,7 +165,7 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 	}
 	for _, rec := range bundles {
 		name := filepath.Base(rec.SourcePath)
-		if name != "Good.mdimporter" && rec.Data["partial"] != true {
+		if name != "Good.mdimporter" && rec.Data["evidence_partial"] != true {
 			t.Fatalf("missing partial: %s", name)
 		}
 		if name == "Linked.mdimporter" || name == "Regular.mdimporter" {
@@ -330,7 +331,7 @@ func TestSpotlightRetainsUnassociatedVerification(t *testing.T) {
 	data := documentPluginBundles(records)[0].Data
 	effective := data["apple_signature"].(map[string]any)
 	observed := effective["observed_verification"].(map[string]any)
-	if effective["status"] != "unknown" || effective["association_valid"] != false || effective["apple_anchor"] != nil || data["system_location_anomaly"] != nil || data["partial"] != true {
+	if effective["status"] != "unknown" || effective["association_valid"] != false || effective["apple_anchor"] != nil || data["system_location_anomaly"] != nil || data["evidence_partial"] != true {
 		t.Fatalf("effective evidence %#v", effective)
 	}
 	if observed["status"] != "apple" || observed["diagnostic"] != "retained verification report" || observed["source"] != "fixture verification" {
@@ -440,6 +441,9 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 	}
 	if failures != len(issues) {
 		t.Fatalf("collection_error records=%d, want %d", failures, len(issues))
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
 	}
 }
 

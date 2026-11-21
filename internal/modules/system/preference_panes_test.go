@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
@@ -276,8 +277,8 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 				if _, exists := executable["original_path"]; exists {
 					t.Errorf("bundle %s: executable_file.original_path present, want it stripped from the reference", r.SourcePath)
 				}
-				if d["partial"] != false || d["enrichment_integrity_valid"] != true {
-					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["partial"], d["enrichment_integrity_valid"])
+				if d["evidence_partial"] != false || d["enrichment_integrity_valid"] != true {
+					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["evidence_partial"], d["enrichment_integrity_valid"])
 				}
 				source := d["info_plist"].(map[string]any)
 				if !reflect.DeepEqual(source["UnknownFutureKey"], prefTestValues()["UnknownFutureKey"]) {
@@ -343,8 +344,8 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Errorf("bundle records = %d, want 3; sha observed = %d, want 0", len(data), len(sha.observed))
 	}
 	for _, r := range data {
-		if r.Data["partial"] != true {
-			t.Errorf("bundle %s: partial = %v, want true", r.SourcePath, r.Data["partial"])
+		if r.Data["evidence_partial"] != true {
+			t.Errorf("bundle %s: partial = %v, want true", r.SourcePath, r.Data["evidence_partial"])
 		}
 	}
 	rootLinkSeen := false
@@ -372,6 +373,12 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 	}
 	if !failures[link] || !failures["directory_service"] || len(failures) != 2 {
 		t.Errorf("collection_error sources = %v, want %q and directory_service", failures, link)
+	}
+	if errs, _ := status["source_errors"].(map[string]string); errs["home_discovery"] != "fixture discovery failure" || !strings.HasPrefix(errs[link], "open: ") {
+		t.Errorf("collection_status.source_errors = %v, want home_discovery and an open stage for %q", status["source_errors"], link)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 func TestPreferencePanesFailuresAndGeneration(t *testing.T) {
@@ -457,8 +464,8 @@ func TestPreferencePanesFailuresAndGeneration(t *testing.T) {
 			data := prefTestData(records)
 			if len(data) != 1 {
 				t.Fatalf("kind %s: bundle records = %d, want 1", kind, len(data))
-			} else if data[0].Data["partial"] != true {
-				t.Errorf("kind %s: partial = %v, want true", kind, data[0].Data["partial"])
+			} else if data[0].Data["evidence_partial"] != true {
+				t.Errorf("kind %s: partial = %v, want true", kind, data[0].Data["evidence_partial"])
 			}
 			switch kind {
 			case "malformed", "non_dictionary", "unsafe_executable", "plist_link", "executable_link":

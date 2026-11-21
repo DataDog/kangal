@@ -190,7 +190,7 @@ func pluginEvidenceError(module string, data map[string]any, err error) {
 	if err == nil {
 		return
 	}
-	data["partial"] = true
+	data["evidence_partial"] = true
 	if !slices.Contains(data["errors"].([]string), err.Error()) {
 		data["errors"] = append(data["errors"].([]string), err.Error())
 	}
@@ -219,7 +219,7 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // assess runs only after source generation checks. Its conclusions remain usable
 // only when enrichment_integrity_valid is true after final checks.
 func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) map[string]any {
-	data := map[string]any{"bundle_path": path, "partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
+	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
 		pluginEvidenceError(module, data, err)
 		return data

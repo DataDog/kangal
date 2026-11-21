@@ -26,7 +26,7 @@ This module uses `data.record_kind`.
 ### `bundle`
 
 One immediate source entry, including unexpected types and partial evidence.
-`partial` and `errors` identify missing or failed parts; a bundle record does not prove that the plug-in is usable.
+`evidence_partial` and `errors` identify missing or failed parts; a bundle record does not prove that the plug-in is usable.
 
 ### `source_status`
 
@@ -38,7 +38,7 @@ Raw output from the current odutil diagnostic, with capture and command errors.
 
 ### `collection_error`
 
-One failed source: a plug-in root that Kangal could not open or read completely, or a partial odutil report. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The matching `source_status` record or report keeps the observation.
+One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed: `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil, for example `open: …`. The [status record](../status-record.md) page describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
 
 ### `collection_status`
 
@@ -53,10 +53,10 @@ This module adds:
 | `roots_excluded` | Roots that do not exist. An absent root does not set `partial`. |
 | `entries_count` | Immediate entries that the roots returned, unexpected types included. |
 | `bundles_emitted` | `bundle` records written, partial records included. |
-| `evidence_partial_emitted` | `bundle` records with `partial: true`. The record keeps its own errors, so this counter does not set `partial`. |
-| `source_read_errors` | Root open, descriptor, directory read, close and final root identity failures. Each failed root is also in `source_errors` under its path. |
+| `evidence_partial_emitted` | `bundle` and `loaded_modules_report` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
+| `source_read_errors` | Root open, descriptor, directory read, close and final root identity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `loaded_reports_emitted` | `loaded_modules_report` records written. |
-| `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`. |
+| `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
 
 ### `evidence_chunk`
@@ -75,7 +75,7 @@ A linked part of a large record. The parent summary keeps the original record ty
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
 - Unavailable values are `null`. An available zero is still zero. Output order is unspecified.
 
-Kangal reads each fixed directory in batches and keeps every immediate entry, including unexpected files, links, and failed reads. It does not follow symbolic links, load plug-in code, change daemon state, or read node configurations. Commands for bundle enrichment run only after the primary plist and declared executable pass safe-read checks. Check `partial`, `errors`, and integrity fields before using an enrichment result.
+Kangal reads each fixed directory in batches and keeps every immediate entry, including unexpected files, links, and failed reads. It does not follow symbolic links, load plug-in code, change daemon state, or read node configurations. Commands for bundle enrichment run only after the primary plist and declared executable pass safe-read checks. Check `evidence_partial`, `errors`, and integrity fields before using an enrichment result.
 
 ## Field reference
 
@@ -83,7 +83,7 @@ Kangal reads each fixed directory in batches and keeps every immediate entry, in
 
 **Source:** Derived
 
-Bundle records use the observed entry modification time. This is not installation or execution time. Source status, failed-source and loaded-report records use collection time. The `collection_status` record uses the time the module started.
+Bundle records use the observed entry modification time. This is not installation or execution time. Source status and loaded-report records use collection time. The `collection_error` and `collection_status` records use the time the module started, with `event_time_desc` `collection_time (source error)` and `collection_time (status record)`.
 
 If entry metadata is unavailable, the bundle record uses collection time.
 
@@ -107,7 +107,7 @@ Check status, counters and errors before you interpret zero bundle records. Reco
 
 Source scope: `builtin_modern` for system OpenDirectory entries, `system_modern` for third-party OpenDirectory entries, or `legacy` for DirectoryService entries.
 
-The loaded-module report and its `collection_error` record use `loaded_snapshot`. A `collection_error` record for a root uses the scope of that root.
+The loaded-module report uses `loaded_snapshot`. A `collection_error` record has no `scope`.
 
 ### `data.bundle_path`
 
@@ -214,11 +214,11 @@ True only when Kangal observed the original plist and executable, and final bund
 
 This does not prove cryptographic signature validity or full parsing. Raw assessment output after an integrity failure cannot prove a stable association.
 
-### `data.partial`
+### `data.evidence_partial`
 
 **Source:** Derived
 
-True when a bundle record has an unavailable or failed part. Read [`data.errors`](#dataerrors) for the diagnostics.
+True when a bundle or loaded-module report record has an unavailable or failed part. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 
@@ -1938,6 +1938,7 @@ Current live-test notes for these samples are unavailable. The examples show bun
     },
     "enrichment_integrity_valid": true,
     "errors": [],
+    "evidence_partial": false,
     "executable_file": {
       "integrity_issues": null,
       "metadata": {
@@ -2024,7 +2025,6 @@ Current live-test notes for these samples are unavailable. The examples show bun
       "write_generation": null
     },
     "info_plist_sha1": "e51b00f6affcbeb6a5ab1c4b41259e0e51972b82",
-    "partial": false,
     "record_kind": "bundle",
     "scope": "builtin_modern",
     "source_entry": {
@@ -2112,10 +2112,10 @@ Current live-test notes for these samples are unavailable. The examples show bun
     },
     "command_path": "/usr/bin/odutil",
     "errors": [],
+    "evidence_partial": false,
     "exit_code": 0,
     "finished_at": "2026-10-02T13:09:53.41473Z",
     "interpretation": "current reported loaded-module snapshot; not execution or historical load proof",
-    "partial": false,
     "record_kind": "loaded_modules_report",
     "retention_limit": 8388608,
     "scope": "loaded_snapshot",

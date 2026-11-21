@@ -69,7 +69,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 	if run != nil {
 		snapshot = run.Snapshot()
 	}
-	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID(), CollectedAt: time.Now().UTC()}, emit)
+	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID()}, emit)
 	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
 		st.Add(counter, 0)
 	}
@@ -109,7 +109,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		if err := record(discovery, issue.Path, "source_status", map[string]any{"status": "partial", "error": issue.Error}, snapshot.StartedAt(), "collection start time"); err != nil {
 			return err
 		}
-		if err := record(discovery, issue.Path, collection.ErrorRecordKind, map[string]any{"source": "home_discovery", "path": issue.Path, "error": issue.Error}, time.Now().UTC(), "collection time"); err != nil {
+		if err := st.SourceFailure("home_discovery", issue.Path, "", errors.New(issue.Error)); err != nil {
 			return err
 		}
 	}
@@ -150,18 +150,18 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		}
 		return scan.record(root, root.Path, "source_status", data, time.Now().UTC(), "collection time")
 	}
-	// failed records one failed root: the status counter and source error,
-	// a source_status record, and a collection_error record (U7).
-	failed := func(status string, err error) error {
+	// failed records one failed root: the status counter, a source_status
+	// record, and st.SourceFailure (the source error and a collection_error
+	// record).
+	failed := func(status, stage string, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // A cancellation is not a source failure.
 		}
 		scan.st.Add("source_read_errors", 1)
-		scan.st.SourceError(root.Path, err.Error())
 		if emitErr := statusRecord(status, err); emitErr != nil {
 			return emitErr
 		}
-		return scan.record(root, root.Path, collection.ErrorRecordKind, map[string]any{"source": root.Path, "path": root.Path, "error": err.Error()}, time.Now().UTC(), "collection time")
+		return scan.st.SourceFailure(root.Path, root.Path, stage, err)
 	}
 	if scan.openPath == nil {
 		scan.openPath = openPluginPath
@@ -173,22 +173,22 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 			scan.st.Add("roots_excluded", 1)
 			return statusRecord("absent", nil)
 		}
-		return failed("unavailable", err)
+		return failed("unavailable", "open", err)
 	}
 	defer func() {
 		if closeErr := dir.Close(); closeErr != nil {
 			if retErr == nil {
-				retErr = failed("partial", closeErr)
+				retErr = failed("partial", "close", closeErr)
 			} else {
 				scan.st.Add("source_read_errors", 1)
-				scan.st.SourceError(root.Path, closeErr.Error())
+				scan.st.SourceError(root.Path, "close: "+closeErr.Error())
 				retErr = errors.Join(retErr, closeErr)
 			}
 		}
 	}()
 	identity, err := pluginDescriptorIdentity(dir)
 	if err != nil {
-		return failed("unavailable", err)
+		return failed("unavailable", "stat", err)
 	}
 	if root.Scope == "system" || root.Scope == "builtin" {
 		root.Username = pluginOwnerName(identity.UID)
@@ -227,7 +227,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
 				readFailed = true
-				if err := failed("partial", readErr); err != nil {
+				if err := failed("partial", "read", readErr); err != nil {
 					return err
 				}
 			}
@@ -235,7 +235,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		}
 	}
 	if err := verifyPluginPath(ctx, root.Path, identity, true); err != nil {
-		return failed("partial", err)
+		return failed("partial", "verify", err)
 	}
 	if matched == 0 && !readFailed {
 		return statusRecord("empty", nil)
@@ -248,7 +248,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, path, name string, dirFd int) (map[string]any, time.Time, string) {
 	var stat unix.Stat_t
 	observeErr := unix.Fstatat(dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
-	data := map[string]any{"bundle_path": path, "partial": false, "errors": []string{}, "notarization": nil}
+	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "notarization": nil}
 	observation := map[string]any{"name": name, "entry_type": "unknown", "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
 	data["source_entry"] = observation
 	event, description := time.Now().UTC(), "collection time; source modification time unavailable"

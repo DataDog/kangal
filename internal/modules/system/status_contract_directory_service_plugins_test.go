@@ -14,8 +14,10 @@ import (
 
 func emptyDirectoryPluginsModule() directoryPluginsModule {
 	return directoryPluginsModule{
-		roots:  []directoryPluginRoot{},
-		report: func(context.Context) map[string]any { return map[string]any{"partial": false, "errors": []string{}} },
+		roots: []directoryPluginRoot{},
+		report: func(context.Context) map[string]any {
+			return map[string]any{"evidence_partial": false, "errors": []string{}}
+		},
 	}
 }
 

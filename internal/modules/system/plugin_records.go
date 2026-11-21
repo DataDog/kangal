@@ -24,8 +24,9 @@ const (
 
 // emitPluginRecord emits record through st and keeps each output record
 // below the log intake limit. A large Data map goes completely into linked
-// JSON byte chunks. st counts each chunk in chunks_emitted. After a callback
-// error, the error is a *collection.SinkError.
+// JSON byte chunks. st counts each chunk in chunks_emitted. The chunk parent
+// keeps the evidence_partial value of record. After a callback error, the
+// error is a *collection.SinkError.
 func emitPluginRecord(ctx context.Context, st *collection.Status, record types.Record) error {
 	chunks, _, err := emitPluginRecordLegacy(ctx, record, st.Emit)
 	st.Add("chunks_emitted", chunks)
@@ -65,6 +66,11 @@ func emitPluginRecordLegacy(ctx context.Context, record types.Record, emit func(
 		"record_kind": kind, "scope": scope, "evidence_chunked": true,
 		"evidence_id": id, "evidence_sha256": digest, "evidence_bytes": len(data),
 		"evidence_chunks": count, "evidence_encoding": "json;base64",
+	}
+	// The parent keeps evidence_partial, so that st.Emit counts a chunked
+	// record with incomplete evidence one time. The chunks do not have it.
+	if partial, ok := record.Data["evidence_partial"]; ok {
+		parent.Data["evidence_partial"] = partial
 	}
 	if failed, err := emitBoundedRecord(parent, emit); err != nil {
 		return 0, failed, err

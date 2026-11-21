@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -46,7 +47,7 @@ func pluginTestReconstructData(t *testing.T, records []types.Record, parent type
 func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 	for _, kind := range []string{"raw", "decoded", "command"} {
 		t.Run(kind, func(t *testing.T) {
-			data := map[string]any{"record_kind": "bundle", "scope": "builtin", "partial": true}
+			data := map[string]any{"record_kind": "bundle", "scope": "builtin", "evidence_partial": true}
 			switch kind {
 			case "raw":
 				data["info_plist_raw"] = binaryDataMap(bytes.Repeat([]byte("malformed"), pluginPlistLimit/9))
@@ -92,10 +93,13 @@ func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 				}
 				if calls == 0 {
 					parent = r
-					if r.Data["evidence_chunked"] != true || r.Data["record_kind"] != data["record_kind"] {
-						t.Errorf("kind %s: parent evidence_chunked = %v, want true; record_kind = %v, want %v", kind, r.Data["evidence_chunked"], r.Data["record_kind"], data["record_kind"])
+					if r.Data["evidence_chunked"] != true || r.Data["record_kind"] != data["record_kind"] || r.Data["evidence_partial"] != true {
+						t.Errorf("kind %s: parent evidence_chunked = %v, want true; record_kind = %v, want %v; evidence_partial = %v, want true", kind, r.Data["evidence_chunked"], r.Data["record_kind"], data["record_kind"], r.Data["evidence_partial"])
 					}
 				} else {
+					if _, exists := r.Data["evidence_partial"]; exists {
+						t.Errorf("kind %s: chunk %d has evidence_partial; only the parent has it", kind, calls)
+					}
 					if r.Data["chunk_index"] != calls-1 || r.Data["chunk_offset"] != len(restored) || r.Data["evidence_id"] != parent.Data["evidence_id"] {
 						t.Errorf("kind %s: chunk %d: chunk_index = %v, want %d; chunk_offset = %v, want %d; evidence_id = %v, want %v", kind, calls, r.Data["chunk_index"], calls-1, r.Data["chunk_offset"], len(restored), r.Data["evidence_id"], parent.Data["evidence_id"])
 					}
@@ -178,5 +182,26 @@ func TestPluginRecordSmallStatusAfterCancellation(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
+	}
+}
+
+// A chunked record with incomplete evidence counts one time in
+// evidence_partial_emitted, and the status is partial.
+func TestPluginRecordChunkedPartialCountsOnce(t *testing.T) {
+	var records []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: "plugin", Category: "system"}, func(r types.Record) error {
+		records = append(records, r)
+		return nil
+	})
+	r := types.Record{Module: "plugin", Category: "system", Tool: "kangal", Data: map[string]any{"record_kind": "bundle", "evidence_partial": true, "payload": strings.Repeat("x", 2*pluginRecordLimit)}}
+	if err := emitPluginRecord(t.Context(), st, r); err != nil {
+		t.Fatalf("emitPluginRecord: %v", err)
+	}
+	if err := st.Finish(t.Context(), nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	status := records[len(records)-1].Data
+	if len(records) < 4 || status[collection.EvidencePartialCounter] != 1 || status["partial"] != true {
+		t.Fatalf("records = %d, evidence_partial_emitted = %v, partial = %v; want ≥ 4, 1, true", len(records), status[collection.EvidencePartialCounter], status["partial"])
 	}
 }
