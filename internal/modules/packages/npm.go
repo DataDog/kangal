@@ -206,17 +206,16 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 		stats.evidenceRecords++
 		return nil
 	}})
+	// A walker prepare or walk failure goes only to
+	// source_errors["filesystem"]. The provider owns it, so this module
+	// writes no collection_error record for it.
+	st.AddFilesystemSummary(summary)
 	var sinkErr *collection.SinkError
 	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
-		st.AddFilesystemSummary(summary)
 		return finishNPM(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		st.AddFilesystemSummary(summary)
 		return npmSourceFailure(ctx, st, stats, "consume", consumeErr)
-	}
-	if err := addNPMFilesystemSummary(st, summary); err != nil {
-		return finishNPM(ctx, st, stats, err)
 	}
 	log.Debug().Int("candidates_count", stats.candidates).Int("packages_emitted", stats.packageRecords).
 		Msg("npm_packages: collection complete")
@@ -233,27 +232,6 @@ func npmSourceFailure(ctx context.Context, st *collection.Status, stats *npmStat
 		return finishNPM(ctx, st, stats, err)
 	}
 	return finishNPM(ctx, st, stats, sourceErr)
-}
-
-// addNPMFilesystemSummary writes the shared walker summary to the status. A
-// prepare or walk error of the walker is a failed stage of the filesystem
-// source: st.SourceFailure writes it to source_errors["filesystem"] and emits
-// its collection_error record. The summary goes to AddFilesystemSummary
-// without these errors, so that source_errors holds each text one time. It
-// returns the error of Emit.
-func addNPMFilesystemSummary(st *collection.Status, summary collection.FilesystemSummary) error {
-	prepareErr, walkErr := summary.PrepareError, summary.WalkError
-	summary.PrepareError, summary.WalkError = "", ""
-	st.AddFilesystemSummary(summary)
-	for _, failure := range []struct{ stage, text string }{{"prepare", prepareErr}, {"walk", walkErr}} {
-		if failure.text == "" {
-			continue
-		}
-		if err := st.SourceFailure("filesystem", "", failure.stage, errors.New(failure.text)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // finishNPM adds the module counters and writes the status record.

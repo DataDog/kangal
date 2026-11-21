@@ -962,17 +962,16 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 	}})
 	stats.recordSystemConfigState(runCfg)
 
+	// A walker prepare or walk failure goes only to
+	// source_errors["filesystem"]. The provider owns it, so this module
+	// writes no collection_error record for it.
+	st.AddFilesystemSummary(summary)
 	var sinkErr *collection.SinkError
 	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
-		st.AddFilesystemSummary(summary)
 		return finishGitHooks(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		st.AddFilesystemSummary(summary)
 		return gitHooksSourceFailure(ctx, st, stats, "consume", consumeErr)
-	}
-	if err := addGitHooksFilesystemSummary(st, summary); err != nil {
-		return finishGitHooks(ctx, st, stats, err)
 	}
 
 	log.Debug().Int("candidates_count", stats.candidates).Int("repositories_emitted", stats.repositories).Int("hooks_emitted", stats.hooks).Msg("git_hooks: collection complete")
@@ -989,27 +988,6 @@ func gitHooksSourceFailure(ctx context.Context, st *collection.Status, stats *gi
 		return finishGitHooks(ctx, st, stats, err)
 	}
 	return finishGitHooks(ctx, st, stats, sourceErr)
-}
-
-// addGitHooksFilesystemSummary writes the shared walker summary to the
-// status. A prepare or walk error of the walker is a failed stage of the
-// filesystem source: st.SourceFailure writes it to
-// source_errors["filesystem"] and emits its collection_error record. The
-// summary goes to AddFilesystemSummary without these errors, so that
-// source_errors holds each text one time. It returns the error of Emit.
-func addGitHooksFilesystemSummary(st *collection.Status, summary collection.FilesystemSummary) error {
-	prepareErr, walkErr := summary.PrepareError, summary.WalkError
-	summary.PrepareError, summary.WalkError = "", ""
-	st.AddFilesystemSummary(summary)
-	for _, failure := range []struct{ stage, text string }{{"prepare", prepareErr}, {"walk", walkErr}} {
-		if failure.text == "" {
-			continue
-		}
-		if err := st.SourceFailure("filesystem", "", failure.stage, errors.New(failure.text)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // finishGitHooks writes the xcode-select failure, adds the module fields and

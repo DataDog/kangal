@@ -64,9 +64,9 @@ treats a nested root as a partition boundary, so the subtree is walked once and
 its candidates retain the explicit npm root. A missing optional common or NVM
 path is normal. Other command, lookup, read, or type failures appear as
 root-discovery issues for the npm route. They do not make an IDE-only route
-partial. Each admitted root is read with Darwin
-`getattrlistbulk(2)`[^apple-getattrlistbulk] with four directory readers, each
-with a 64 KiB buffer, and a cache of up to 16 parent directory descriptors. A
+partial. The source reads each admitted root with Darwin
+`getattrlistbulk(2)`[^apple-getattrlistbulk]. It uses four directory readers,
+each with a 64 KiB buffer. It caches up to 16 parent directory descriptors. A
 queue holds at most 64 npm candidates. The source routes each match as it finds
 it and keeps no complete path catalog or disk spool.
 
@@ -80,9 +80,9 @@ The npm interest identifies layout entries instead of matching every file named
 
 The same package-slot rule applies below nested `node_modules` directories on
 real traversed paths. The
-provider uses a real scope directory only for traversal. If a direct `@scope`
-entry is a symlink, file, or other non-directory, the provider routes that scope
-container once but does not enter or resolve it. The child package names are
+provider uses a real scope directory only for traversal. A direct `@scope`
+entry can be a symlink, file, or other non-directory. Then the provider routes
+that scope container once, but does not enter or resolve it. The child package names are
 therefore unavailable. A future expansion must be an explicit central-provider
 policy, not a private module walk.
 
@@ -110,8 +110,8 @@ The shared provider supplies directory metadata only. For a normal directory
 package slot, the module opens the directory without following a link and reads
 its `package.json` relative to that directory. For a local `node_modules`
 anchor, it opens the parent project directory and reads the sibling project manifest. It
-checks stable device and inode identity before it trusts the candidate, reads
-the manifest with a 64 KiB buffer, and retains at most 8 MiB. It computes
+checks stable device and inode identity before it trusts the candidate. It reads
+the manifest with a 64 KiB buffer and retains at most 8 MiB. It computes
 lowercase SHA-1 across the complete byte stream and checks the open descriptors
 again after the read.
 
@@ -142,7 +142,7 @@ Collector-owned top-level keys always win. Thus, a manifest key such as
 the collector's evidence. If the collector has no value for a reserved
 diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
-buffer, its complete byte length and SHA-1 remain available, and the module does
+buffer, its complete byte length and SHA-1 remain available. The module does
 not parse an incomplete JSON prefix. Missing, unreadable, non-regular,
 changed, or truncated manifests produce partial records with the
 available raw and metadata evidence. A malformed manifest keeps its full raw
@@ -180,7 +180,9 @@ a package slot, a local project anchor, or a blocked scope container.
 
 ### `collection_error`
 
-One failed stage of the shared filesystem source. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, `consume:` when the stream stops with an unexpected error, or `prepare:` or `walk:` when the shared walker fails. The same text is in `source_errors["filesystem"]` of the status record.
+One failed stage of the filesystem stream of this module. `data.source` is `filesystem`. `data.error` starts with the stage. `acquire:` shows that the module cannot get its filesystem stream. `consume:` shows that the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+
+A prepare or walk failure of the shared walker has no `collection_error` record. The shared walker owns that failure. The status record has it in `source_errors["filesystem"]`, with the `prepare:` or `walk:` prefix, and `partial` is `true`.
 
 ### `collection_status`
 
@@ -541,16 +543,25 @@ An opened directory supplies `directory_identity`,
 
 **package conditions**
 
-A candidate can produce partial evidence when the walker observation is
-incomplete, a package-slot link target subtree is not expanded, a package-slot
-link is unsafe, a candidate is not a directory, a direct scope container cannot
-be expanded, the package or manifest cannot be opened safely, the manifest
-changes during collection, the read fails, required package
-identity is absent, a parent name exceeds the 4 KiB attribution limit, another
-parent-attribution read, parse, validation, integrity, or storage diagnostic
-occurs, or the manifest exceeds the 8 MiB retained-content limit. The record keeps the complete walker observation, the original path, available
-raw or parsed data, the whole-stream SHA-1 when the read completes, and the
-applicable diagnostic. A truncated JSON prefix is not parsed as a complete
+A candidate can produce partial evidence for these conditions:
+
+- the walker observation is incomplete;
+- a package-slot link target subtree is not expanded;
+- a package-slot link is unsafe;
+- a candidate is not a directory;
+- a direct scope container cannot be expanded;
+- the package or manifest cannot be opened safely;
+- the manifest changes during collection;
+- the read fails;
+- required package identity is absent;
+- a parent name exceeds the 4 KiB attribution limit;
+- another parent-attribution read, parse, validation, integrity, or storage
+  diagnostic occurs; or
+- the manifest exceeds the 8 MiB retained-content limit.
+
+The record keeps the complete walker observation, the original path and the
+available raw or parsed data. It also keeps the applicable diagnostic. It keeps
+the whole-stream SHA-1 when the read completes. A truncated JSON prefix is not parsed as a complete
 manifest. Invalid UTF-8 retained bytes use base64 so JSON output does not
 replace or lose the original byte values. A blocked scope-container record has no manifest or child package names. It
 sets `evidence_partial=true` and `scope_packages_unexpanded=true`. This is a

@@ -27,7 +27,9 @@ Each candidate record describes one discovered `hooks.json` or `tasks.json` entr
 
 ### `collection_error`
 
-One failed stage of the shared filesystem source. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, `consume:` when the stream stops with an unexpected error, or `prepare:` or `walk:` when the shared walker fails. The same text is in `source_errors["filesystem"]` of the status record.
+One failed stage of the filesystem stream of this module. `data.source` is `filesystem`. `data.error` starts with the stage. `acquire:` shows that the module cannot get its filesystem stream. `consume:` shows that the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+
+A prepare or walk failure of the shared walker has no `collection_error` record. The shared walker owns that failure. The status record has it in `source_errors["filesystem"]`, with the `prepare:` or `walk:` prefix, and `partial` is `true`.
 
 ### `collection_status`
 
@@ -63,9 +65,10 @@ Steps 2 and 5 are integrity checks. They detect a file that changed or was
 replaced between discovery, open, and read. The shared walker does not perform
 these checks because the module owns the content read and its meaning.
 
-An observation error does not always prevent content collection. If the walker
-returned the device and inode for a regular candidate, the module keeps the
-error, marks the record as partial, and continues with its safe open and checks.
+An observation error does not always prevent content collection. The walker
+can return the device and inode for a regular candidate. Then the module keeps
+the error and marks the record as partial. It continues with its safe open and
+checks.
 It uses the open descriptor for standard fields such as UID, GID, mode, and
 size. It does not replace values in `filesystem_observation`. If device or inode
 is not available, it emits a metadata-only placeholder.

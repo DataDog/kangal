@@ -825,8 +825,10 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 			t.Fatalf("status record: %v", verr)
 		}
 		ordinary, statuses := splitNPMRecords(records)
-		if len(ordinary) != 2 || ordinary[0].Data["error"] != "prepare: prepare failed" || ordinary[1].Data["error"] != "walk: walk failed" {
-			t.Errorf("records = %#v, want two collection_error records", records)
+		// R15: the provider owns its failure. The consumer writes no
+		// collection_error record for it.
+		if len(ordinary) != 0 || len(statuses) != 1 {
+			t.Fatalf("records = %#v, want only the status", records)
 		}
 		sourceErrors, _ := statuses[0].Data["source_errors"].(map[string]string)
 		if statuses[0].Data["partial"] != true || sourceErrors["filesystem"] != "prepare: prepare failed; walk: walk failed" {

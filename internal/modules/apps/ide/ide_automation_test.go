@@ -730,16 +730,15 @@ func TestIDEAutomationStreamProviderFailureSummaryEmitsStatus(t *testing.T) {
 	if err := statustest.Validate(records); err != nil {
 		t.Fatalf("status record: %v", err)
 	}
-	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
-		t.Fatalf("provider-failure records = %#v, want one collection_error and the status", records)
+	// R15: the provider owns its failure. The consumer writes no
+	// collection_error record for it.
+	if len(records) != 1 || records[0].Data["record_kind"] == collection.ErrorRecordKind {
+		t.Fatalf("provider-failure records = %#v, want only the status", records)
 	}
 	want := "walk: " + sourceErr.Error()
-	if records[0].Data["source"] != "filesystem" || records[0].Data["error"] != want {
-		t.Errorf("collection_error = %#v", records[0].Data)
-	}
-	sourceErrors, _ := records[1].Data["source_errors"].(map[string]string)
-	if sourceErrors["filesystem"] != want || records[1].Data["partial"] != true {
-		t.Errorf("provider-failure status = %#v", records[1].Data)
+	sourceErrors, _ := records[0].Data["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != want || records[0].Data["partial"] != true {
+		t.Errorf("provider-failure status = %#v", records[0].Data)
 	}
 }
 
