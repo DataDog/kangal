@@ -19,7 +19,7 @@ Shell startup files can hold commands for persistence. File content does not pro
 
 Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Reads stop at 640 KiB per file; reference following stops at depth 8 or 512 queued targets.
 
-The separate `ZDOTDIR` lookup reads regular files of at most 512 KiB. It follows dotfile symlinks that point to regular files. Kangal adds a `file_errors` entry for a device, FIFO or larger file. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
+The separate `ZDOTDIR` lookup reads regular files of at most 512 KiB. It follows dotfile symlinks that point to regular files. Kangal emits a `collection_error` record with the stage `zdotdir_lookup` for a device, FIFO or larger file. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
 
 The final-component no-follow check does not protect every ancestor path or path-change race. Links keep metadata and queue their one-hop targets for other checks. A queued path does not prove that Kangal captured its content.
 
@@ -29,15 +29,36 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One startup candidate or referenced file. For a home that cannot be read, Kangal can emit one file record that lists candidates it could not inspect.
+One startup candidate or referenced file. A file that Kangal could not stat or read, and a queued reference past the limit of 512 targets, also have a file record, with `read_error` or `skip_reason` and `evidence_partial: true`.
 
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). The record has `record_kind`, `source` and `error`. A `dscl` record also has `kind`, and a `/Users` record also has `path`. Collection continues with the homes that the other sources give.
+A whole source that Kangal could not read. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. There are two types:
 
-### `status`
+- A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
+- A path source failed: a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
 
-One summary after traversal and reference processing finish without an error. Cancellation or output failure can prevent it.
+Each failure also has an entry in the status `source_errors`.
+
+### `excluded_entry`
+
+A startup directory that is a symbolic link to a file or to no file. A shell does not read such a link as a directory, so Kangal leaves it out by design. The record has `path` and `reason`. It does not set `partial`.
+
+### `collection_status`
+
+The last record of each run uses the standard fields of the [status record](../status-record.md).
+
+This module adds: the scanned sets `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`; the home discovery counters `accounts_excluded` and `homes_excluded`; and the counters `homes_scanned_count`, `system_roots_scanned_count`, `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted`, `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `depth_limit_skipped`, `files_excluded`, `read_errors`, `readlink_errors`, `home_read_errors`, `symlinks_count`, `symlink_dirs_followed_count`, `non_regular_files_count`, `truncated_files_skipped` and `error_records_emitted`. The [field reference](#field-reference) describes each field.
+
+The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
+
+- `read`: the file record has `read_error`.
+- `readlink`: the link target is unknown.
+- `file_truncated`: the content stops at 640 KiB.
+- `reference_cap`: a queued reference that Kangal did not collect because the limit of 512 queued targets was reached. Its file record has `skip_reason`.
+- `max_depth`: a directory is too deeply nested.
+
+`shared_home` and `home_without_account` do not set `partial`. Every other kind sets `partial`.
 
 ## Data formatting
 
@@ -50,7 +71,7 @@ One summary after traversal and reference processing finish without an error. Ca
 
 **Source:** Derived — source timestamp selection
 
-File records use creation time, then modification time. Status, `collection_error`, home-error, and metadata-error records use collection time. File times do not prove when a command was added or executed.
+File records use creation time, then modification time. Status, `collection_error`, `excluded_entry`, skipped-reference and metadata-error records use collection time. File times do not prove when a command was added or executed.
 
 ### `event_time_desc`
 
@@ -62,33 +83,35 @@ Names the source used for `event_time`.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Candidate source: `user_startup_file`, `system_startup_file`, `referenced_file`, or `collection_status`.
+Candidate source: `user_startup_file`, `system_startup_file` or `referenced_file`. The `collection_error`, `excluded_entry` and status records do not include this key.
 
 ### `data.record_kind`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-`file`, `status` or `collection_error`.
+`file`, `collection_error`, `excluded_entry` or `collection_status`.
 
 ### `data.source`
 
 **Source:** Kangal derivation — home discovery
 
-The failed source: `dscl` or `/Users`. Included only on `collection_error` records.
+The failed source: `dscl`, `/Users` or the failed path. The same name is a key in the status `source_errors` map. Included only on `collection_error` records.
 
 ### `data.error`
 
-**Source:** Kangal derivation — home discovery
+**Source:** Kangal derivation — home discovery or path access
 
-The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source or path. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
 
-### `data.kind`
+For a path, the text starts with the stage:
 
-**Source:** Kangal derivation — home discovery
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
+- `lstat`: a home is not searchable, a directory disappeared during the walk, or a configured directory is not a directory.
+- `read_dir`: a directory exists but cannot be read.
+- `readlink` or `stat`: Kangal cannot read the target of a directory link.
+- `glob`: the pattern for the terminal-program variants failed.
+- `zdotdir_lookup`: the `ZDOTDIR` lookup cannot read a `zshenv` file.
 
 ### `data.scope`
 
@@ -100,13 +123,13 @@ How `dscl` failed: `exec` (the command failed), `deadline` (the command did not 
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Candidate or referenced path. On a `collection_error` record for `/Users`, the path `/Users`.
+Candidate or referenced path. On a `collection_error` record, the failed path. On an `excluded_entry` record, the directory link.
 
 ### `data.canonical_source_path`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Path used for deduplication. May be missing on metadata or home errors.
+Path used for deduplication. May be missing on metadata errors and skipped references.
 
 ### `data.filename`
 
@@ -208,15 +231,15 @@ Paths from source directives and environment assignments. A path does not prove 
 
 **Source:** Kangal derivation — reference collection
 
-Status only. Number of references that Kangal did not follow because of the reference-depth limit of 8.
+Status only. Number of references that Kangal did not follow because of a limit: the reference-depth limit of 8, or the limit of 512 queued targets.
 This count includes source directives, environment references and symbolic-link targets.
-A value above zero sets `partial` to `true`. Each affected file record keeps an `unresolved_references` entry.
+A value above zero sets `partial` to `true`. A file record past the depth limit keeps an `unresolved_references` entry. A reference past the target limit has its own file record with `skip_reason` and a `reference_cap` issue.
 
 ### `data.unresolved_references`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-On file records, directives with unknown targets; each object has `directive`, `reason`, and `kind`. On status, the count of unresolved references. An unresolved reference does not prove that the target exists.
+On file records, directives with unknown targets; each object has `directive`, `reason`, and `kind`. The status gives the count in `unresolved_references_count`. An unresolved reference does not prove that the target exists.
 
 ### `data.content_raw`
 
@@ -248,17 +271,29 @@ Captured byte count. Included after a successful read; capped files describe onl
 
 Detected integrity signals, when applicable. This is not an exhaustive assessment.
 
-### `data.unchecked_files`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-Startup candidates that Kangal could not inspect after a home failure.
-
 ### `data.read_error`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Reason content is unavailable. Included on failure.
+Reason content is unavailable. Included on failure. A stat failure, a read failure or a link with an unknown target also sets `evidence_partial: true`. A link or a non-regular file has metadata only by design.
+
+### `data.skip_reason`
+
+**Source:** Collection result
+
+Why Kangal did not collect a queued reference: the limit of 512 queued targets was reached. The text names the file that holds the reference. The record also has `evidence_partial: true`.
+
+### `data.evidence_partial`
+
+**Source:** Collection result
+
+`true` on a file record whose evidence is incomplete: a stat or read failure, a link with an unknown target, content that stops at 640 KiB, or a skipped reference. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+
+### `data.reason`
+
+**Source:** Collection result
+
+Why Kangal left a directory link out, with the link target. Only `excluded_entry` records include this field.
 
 ### `data.file`
 
@@ -386,160 +421,143 @@ Whether reference following is enabled. Status only.
 
 Whether the queued-target limit was reached. Status only; queued targets can be uncollected.
 
-### `data.homes_scanned`
+### `data.homes_scanned_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of homes scanned. Status only.
 
-### `data.homes_unreadable`
+### `data.home_read_errors`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of unreadable homes. Status only.
+Number of homes that are not searchable. Each one also has a `collection_error` record and a `source_errors` entry. Status only.
 
-### `data.source_errors`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Included only when a home-discovery source fails. The map has one key for each failed source, `dscl` or `/Users`, and its value gives the failure. Kangal also emits a `collection_error` record for each failed source. Collection continues with the homes that the other sources give.
-
-### `data.partial`
-
-**Source:** Kangal derivation
-
-Status only. Always included. `true` when the run surfaced a failure. These failures set it:
-
-- `source_errors` is not empty.
-- `source_issues` has a kind that sets `partial`.
-- `file_errors` is not empty. An unreadable home also adds a `file_errors` entry.
-- `truncated_files` is more than 0.
-- `references_skipped` is more than 0.
-
-Otherwise `false`.
-
-### `data.accounts_skipped`
+### `data.accounts_excluded`
 
 **Source:** Kangal derivation — home discovery
 
-Status only. Always included. Count of directory-service accounts and home values that give no home. The causes are no home value, `/var/empty`, a relative path, or a path that does not exist. The home of the user that runs Kangal also counts when the account database gives an empty or relative home.
+Status only. Included when this run discovers the homes. Count of directory-service accounts and home values that give no home. The causes are no home value, `/var/empty`, a relative path, or a path that does not exist. The home of the user that runs Kangal also counts when the account database gives an empty or relative home.
 
-### `data.homes_skipped`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Always included. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
-
-### `data.source_issues`
+### `data.homes_excluded`
 
 **Source:** Kangal derivation — home discovery
 
-Status only. Not included when empty. List of home-discovery issues. Each issue has `kind`, `path` and `error`. `error` gives only failure text. A `shared_home` issue also has `account`.
+Status only. Included when this run discovers the homes. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
 
-`shared_home` and `home_without_account` do not set `partial`. The other kinds set `partial`, because Kangal did not read one or more homes.
-
-See [Home discovery](../ARCHITECTURE.md#home-discovery) for the common issue kinds. An unnamed home has no `home_user`.
-
-A failure to list `/Users` is not a `source_issues` entry. It is a failed source in `source_errors`.
-
-The list keeps at most 256 issues. Kangal uses all issues for the counters and `partial`, including issues after the first 256.
-
-### `data.source_issues_truncated`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Kangal sets this flag to `true` when the limit prevents it from adding an issue to `source_issues`.
-This flag alone does not set `partial`.
-
-### `data.system_roots_scanned`
+### `data.system_roots_scanned_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of system roots scanned. Status only.
 
-### `data.user_files`
+### `data.user_files_emitted`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of user files. Status only.
+Number of user file records. Status only.
 
-### `data.system_files`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-Number of system files. Status only.
-
-### `data.referenced_files`
+### `data.system_files_emitted`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of referenced files. Status only.
+Number of system file records. Status only.
 
-### `data.referenced_missing`
+### `data.referenced_files_emitted`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of missing referenced targets. Status only.
+Number of referenced file records. Status only.
 
-### `data.dirs_scanned`
+### `data.referenced_files_excluded`
+
+**Source:** Shell startup candidate, static reference, or collection result
+
+Number of referenced targets that do not exist. Status only.
+
+### `data.unresolved_references_count`
+
+**Source:** Static reference parser
+
+Number of unresolved references on the file records. Status only.
+
+### `data.dirs_scanned_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of directories scanned. Status only.
 
-### `data.dirs_absent`
+### `data.dirs_excluded`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of absent directories. Status only.
+Number of candidate directories that do not exist. Status only.
 
-### `data.subdirs_recursed`
+### `data.symlink_dirs_excluded`
+
+**Source:** Collection result
+
+Number of directory links to a file or to no file. Each one has an `excluded_entry` record. A value above 0 does not set `partial`. Status only.
+
+### `data.depth_limit_skipped`
+
+**Source:** Collection result
+
+Number of directories below the depth limit. Kangal does not read them. Each one has a `max_depth` issue. Status only.
+
+### `data.subdirs_recursed_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of subdirectories entered. Status only.
 
-### `data.files_absent`
+### `data.files_excluded`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of absent files. Status only.
+Number of candidate files that do not exist. Status only.
 
-### `data.unreadable_files`
+### `data.read_errors`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of unreadable files. Status only.
+Number of files that Kangal could not read. Each one has a file record with `read_error` and a `read` issue. Status only.
 
-### `data.symlinks`
+### `data.readlink_errors`
+
+**Source:** Collection result
+
+Number of link entries whose target Kangal cannot read. Each one has a file record with `evidence_partial: true` and a `readlink` issue. Status only.
+
+### `data.symlinks_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of link entries. Status only.
 
-### `data.symlink_dirs_followed`
+### `data.symlink_dirs_followed_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of configured link roots followed after target-directory checks. Status only.
 
-### `data.non_regular_files`
+### `data.non_regular_files_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of non-regular files. Status only.
 
-### `data.truncated_files`
+### `data.truncated_files_skipped`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of files with capped content. Status only.
+Number of files with capped content. Each one also has a `file_truncated` issue and `evidence_partial: true`. A value above 0 sets `partial`. Status only.
 
-### `data.file_errors`
+### `data.error_records_emitted`
 
-**Source:** Shell startup candidate, static reference, or collection result
+**Source:** Collection result
 
-Status only; not included when empty. Each object has string `path` and `error`. Directory links can be followed or rejected after checks.
+Number of path `collection_error` records. Home-discovery failure records do not count here. Status only.
 
 ### `data.unresolved_references[].directive`
 
@@ -558,18 +576,6 @@ Reason the target could not be resolved. File records only.
 **Source:** Static reference parser
 
 Reference kind. File records only.
-
-### `data.file_errors[].path`
-
-**Source:** Collection result
-
-Path for a status file error.
-
-### `data.file_errors[].error`
-
-**Source:** Collection result
-
-Diagnostic for a status file error.
 
 ## Retention period
 

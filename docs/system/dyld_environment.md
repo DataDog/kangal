@@ -22,27 +22,51 @@ Kangal collects DYLD values from launchd plists, app plists, shell assignments a
 
 One DYLD variable from a source file or a live `launchctl` lookup. File records keep the source dictionary or matched shell assignment.
 
-### `status`
-
-One summary with `source_type: collection_status`, if collection reaches the final callback. Cancellation, shared-service acquisition failure, or an output error can prevent it.
-
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). The record has `record_kind`, `source` and `error`. A `dscl` record also has `kind`, and a `/Users` record also has `path`. Collection continues with the homes that the other sources give.
+A whole source that Kangal could not inspect. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. There are four types:
+
+- A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
+- A source path failed: a launchd directory, an app root, a path in the app walk, a launchd plist or an app `Info.plist` that gives no bytes, or a shell startup file whose content this module cannot inspect. `source` and `path` are the path.
+- A live `launchctl getenv` lookup failed. `source` is `launchctl`. The error text starts with the command, for example `launchctl gui/501 getenv DYLD_INSERT_LIBRARIES: …`.
+- The nested shell startup scan emitted a `collection_error` record. Kangal emits it again as a record of this module, with the same `source`, `path` and `error`.
+
+The error text starts with the stage. See [`data.error`](#dataerror). Each failure also has an entry in the status `source_errors`.
+
+### `malformed_environment`
+
+One source environment block that is not a dictionary. The record has `source_type`, `path`, `error`, and the raw value in `environment_variables_raw` (launchd) or `ls_environment_raw` (app). The raw value is kept, so the record does not set `partial`.
+
+### `excluded_entry`
+
+A path that the nested shell startup scan leaves out by design: a startup directory that is a symbolic link to a file or to no file. Kangal emits it again as a record of this module. The record has `path` and `reason`. It does not set `partial`.
+
+### `collection_status`
+
+The last record of each run uses the standard fields of the [status record](../status-record.md). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
+
+This module adds: the scanned sets `dyld_source_types`, `variables_matched`, `launchctl_variables`, `launchctl_scopes`, `app_roots` and `uses_shell_startup_collection`; the nested `shell_startup_status`; the home discovery counters `accounts_excluded` and `homes_excluded`; and the counters `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted`, `launchd_dirs_scanned_count`, `launchd_dirs_excluded`, `launchd_plists_checked_count`, `app_roots_scanned_count`, `app_roots_excluded`, `app_bundles_checked_count`, `app_info_plists_checked_count`, `app_depth_limit_skipped`, `shell_files_checked_count`, `shell_truncated_files_skipped`, `shell_entries_excluded`, `launchctl_variables_checked_count`, `launchctl_scopes_checked_count`, `launchctl_getenv_calls_count`, `launchctl_gui_scopes_excluded`, `dylibs_enriched_count`, `dylib_enrichments_skipped`, `checksum_errors` and `malformed_environment_emitted`. The [field reference](#field-reference) describes each field.
+
+The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
+
+- `read`: Kangal kept only a prefix of a plist. The `plist_error` record has `evidence_partial: true`.
+- `max_depth`: an app path is deeper than the walk limit.
+- `file_truncated`: a shell startup file has capped content, so DYLD assignments after the cap can be missed.
+- `checksum`: the hash of an inserted dylib failed.
+- `shell_startup_partial`: the nested shell startup scan is partial. Its `error` lists the partial reasons of `shell_startup_status`.
+
+`shared_home` and `home_without_account` do not set `partial`. Every other kind sets `partial`.
 
 ### `plist_error`
 
-For a failed plist, Kangal sends a separate error record when it keeps more than 64 KiB.
-This record keeps the `path`, `error`, and `raw_*` fields described below.
-`evidence_partial` is `true`. The event time comes from the file metadata.
-The status entry keeps the same `evidence_id` and integrity fields, without `raw_base64`.
+One plist that does not decode or that Kangal read only in part. The record keeps the `path`, `error`, and `raw_*` fields described below. The event time comes from the file metadata. When the record keeps every byte of the file, the plist counts in `plist_unparsed_count` and does not set `partial`. When it keeps only a prefix, the record has `evidence_partial: true` and the status has a `read` issue.
 Kangal sends the bytes immediately instead of holding them until collection ends.
 Large error records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
 
 ## Data formatting
 
 - **DYLD variables:** one `record_kind: dyld_variable` record per discovered `DYLD_*` variable in file-backed carriers. Live `launchctl_environment` records require a successful lookup with a non-empty value. Lookups use the known insertion/search-path list in each available bootstrap scope.
-- **Status:** one `record_kind: status`, `source_type: collection_status` record contains scan counters and errors when collection reaches that stage.
+- **Status:** the last record is the standard `collection_status` record, with the scan counters of this module.
 - **Paths:** known path-list variables are split on `:`. Each parsed element records the raw segment, resolved path when possible, and a `resolution_error` when it cannot be resolved at rest. Empty path-list segments are preserved with `resolution_error: empty path`.
 - **Dylib enrichment:** only `DYLD_INSERT_LIBRARIES` paths are enriched with file metadata, SHA-1, `signing`, and `notarization`.
 - **Anomaly flagging:** inserted dylibs are marked anomalous when they are missing, unresolved, unsigned, confirmed as not notarized, directories, or cannot be statted/checksummed. An observation failure can produce false signing and notarisation values and both related anomaly flags. These values do not prove the assessments ran. Any emitted DYLD key with an explicitly empty value is marked with `empty_value`.
@@ -54,7 +78,7 @@ Forensic considerations and limitations:
 - `launchctl getenv` records current live bootstrap state, not necessarily a persisted artifact. The collector checks the current bootstrap and discovered `gui/<uid>` bootstraps; inactive GUI bootstraps are counted in status and skipped.
 - SIP removes DYLD variables from protected process launches.[^sip] Hardened Runtime can restrict library loading.[^runtime] Configured values do not prove successful injection.
 
-Kangal reads only regular plist files and follows symlinks that point to regular files. It keeps at most 8 MiB for each read. A device, FIFO or larger plist causes a `file_errors` entry. Kangal does not parse a plist above the limit. It keeps the prefix bytes, the file size from `Fstat`, and a prefix hash. Large output records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+Kangal reads only regular plist files and follows symlinks that point to regular files. It keeps at most 8 MiB for each read. A device or FIFO gives a `collection_error` record. A larger plist gives a `plist_error` record with the prefix and a `read` issue. Kangal does not parse a plist above the limit. It keeps the prefix bytes, the file size from `Fstat`, and a prefix hash. Large output records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
 
 ## Field reference
 
@@ -62,13 +86,13 @@ Kangal reads only regular plist files and follows symlinks that point to regular
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Source birth time, else modification time. Live, status and `collection_error` records use collection time. RFC3339Nano UTC.
+Source birth time, else modification time. Live, status, `collection_error`, `excluded_entry` and `malformed_environment` records use collection time. RFC3339Nano UTC.
 
 ### `event_time_desc`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Timestamp description from the source, or launchctl environment at collection time, or dyld environment collection status at collection time. A `collection_error` record has `collection status at collection time`.
+Timestamp description from the source, or `launchctl environment at collection time`. The status record has `collection_time (status record)`. A `collection_error` record has `collection_time (source error)`. An `excluded_entry` record has `collection_time (excluded entry)`. A `malformed_environment` record has `collection_time (malformed environment block)`.
 
 ### `username`
 
@@ -88,17 +112,17 @@ user that runs Kangal, that name can also come from the account database (see
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-`dyld_variable`, `status`, `collection_error` or `plist_error`.
+`dyld_variable`, `collection_error`, `plist_error`, `malformed_environment`, `excluded_entry` or `collection_status`.
 
-**status conditions**
+**collection_status conditions**
 
-Zero variables with `file_errors` does not prove full coverage.[^implementation]
+Zero variables with `partial: true` does not prove full coverage. Check `source_errors` and `source_issues` first.[^implementation]
 
 ### `data.source_type`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-launchd_environment, app_lsenvironment, shell_startup_file, launchctl_environment, or collection_status.
+launchd_environment, app_lsenvironment, shell_startup_file or launchctl_environment. A `malformed_environment` record has the source of the block. The `collection_error`, `excluded_entry` and status records do not include this key.
 
 ### `data.variable`
 
@@ -166,7 +190,7 @@ Reason path resolution failed; only when non-empty.
 
 Source file metadata when available. Kangal does not include this field for live values.
 
-The same fields apply under `data.file`, `data.dylibs[].file`, and `data.file_errors[].file` when Kangal includes those containers.
+The same fields apply under `data.file` and `data.dylibs[].file` when Kangal includes those containers.
 
 ### `data.carrier`
 
@@ -510,11 +534,11 @@ Shell reference depth, only when supplied.
 
 True only when Kangal might not have all source content.
 
-### `data.source_types`
+### `data.dyld_source_types`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-The four inspected source types.
+The four inspected source types. Status only.
 
 ### `data.variables_matched`
 
@@ -540,85 +564,109 @@ Selected bootstrap names.
 
 Selected application roots.
 
-### `data.launchd_dirs_scanned`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Launchd directories read.
-
-### `data.launchd_dirs_absent`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Missing launchd directories.
-
-### `data.launchd_plists_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Launchd plists inspected.
-
-### `data.app_roots_scanned`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Application roots read.
-
-### `data.app_roots_absent`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Missing application roots.
-
-### `data.app_bundles_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Application bundles inspected.
-
-### `data.app_info_plists_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Info.plist files inspected.
-
-### `data.shell_files_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Shell files with available content.
-
-### `data.launchctl_variables_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Number of selected live variable names, independent of scope count or lookup success.
-
-### `data.launchctl_scopes_checked`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Live scopes inspected.
-
-### `data.launchctl_getenv_calls`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Live getenv calls.
-
-### `data.launchctl_gui_scopes_unavailable`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-GUI scopes unavailable at collection.
-
-### `data.dyld_variables_found`
+### `data.dyld_variables_emitted`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 Variable records prepared.
 
-### `data.dylibs_enriched`
+### `data.plist_error_records_emitted`
+
+**Source:** Kangal derivation
+
+Number of `plist_error` records.
+
+### `data.plist_unparsed_count`
+
+**Source:** Kangal derivation
+
+Number of plists that do not decode and whose `plist_error` record keeps every byte. A value above zero does not set `partial`.
+
+### `data.plist_read_errors`
+
+**Source:** Kangal derivation
+
+Number of plists that Kangal read only in part. Each one has a `plist_error` record with `evidence_partial: true` and a `read` issue. A value above zero sets `partial`.
+
+### `data.error_records_emitted`
+
+**Source:** Kangal derivation
+
+Number of `collection_error` records for source paths, live lookups and forwarded shell records. Home-discovery records are not in this count.
+
+### `data.launchd_dirs_scanned_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Launchd directories read.
+
+### `data.launchd_dirs_excluded`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Launchd directories that do not exist.
+
+### `data.launchd_plists_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Launchd plists inspected.
+
+### `data.app_roots_scanned_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Application roots read.
+
+### `data.app_roots_excluded`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Application roots that do not exist.
+
+### `data.app_bundles_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Application bundles inspected.
+
+### `data.app_info_plists_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Info.plist files inspected.
+
+### `data.shell_files_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Shell files with available content.
+
+### `data.launchctl_variables_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Number of selected live variable names, independent of scope count or lookup success.
+
+### `data.launchctl_scopes_checked_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Live scopes inspected.
+
+### `data.launchctl_getenv_calls_count`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+Live getenv calls.
+
+### `data.launchctl_gui_scopes_excluded`
+
+**Source:** Source DYLD carrier or Kangal derivation
+
+GUI scopes with no session at collection. They have no live environment, so they do not set `partial`.
+
+### `data.dylibs_enriched_count`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -628,20 +676,38 @@ Dylib entries prepared.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Paths skipped by the enrichment limit.
+Paths skipped by the enrichment limit. A value above zero sets `partial`. A record with `dylib_enrichment_truncated: true` shows the skipped paths and has `evidence_partial: true`.
 
 ### `data.checksum_errors`
 
 **Source:** Kangal derivation — SHA-1 service
 
 Status only. Number of inserted-library hash attempts that failed during file observation or hashing.
-A value above zero sets `partial` to `true`. Each affected library keeps its `checksum_error`.
+A value above zero sets `partial` to `true`. Each affected library keeps its `checksum_error`, the record has `evidence_partial: true`, and the status has a `checksum` issue.
 
-### `data.malformed_environment_blocks`
+### `data.malformed_environment_emitted`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Source environment blocks that were not dictionaries.
+Number of `malformed_environment` records: source environment blocks that were not dictionaries. The records keep the raw value, so a value above zero does not set `partial`.
+
+### `data.app_depth_limit_skipped`
+
+**Source:** Kangal derivation
+
+Number of app paths deeper than the walk limit. Kangal does not inspect them. Each one has a `max_depth` issue. A value above zero sets `partial`.
+
+### `data.shell_truncated_files_skipped`
+
+**Source:** Kangal derivation
+
+Number of shell startup files with capped content. DYLD assignments after the cap can be missed. Each one has a `file_truncated` issue. A value above zero sets `partial`.
+
+### `data.shell_entries_excluded`
+
+**Source:** Kangal derivation
+
+Number of `excluded_entry` records from the nested shell startup scan. A value above zero does not set `partial`.
 
 ### `data.uses_shell_startup_collection`
 
@@ -653,244 +719,105 @@ Always true. The shared shell startup collector supplies shell records.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Full copied shell collector status, only when received. See the [shell status inventory](shell_startup_files.md#field-reference). This copy does not report home discovery, so it does not include `accounts_skipped`, `homes_skipped`, `source_issues` or `source_errors`. The fields that follow give home discovery for this module.
+Full copied shell collector status, only when received. See the [shell status inventory](shell_startup_files.md#field-reference). This copy does not report home discovery, so it does not include `accounts_excluded` or `homes_excluded`. This module reports home discovery in its own status.
 
 ### `data.source`
 
 **Source:** Kangal derivation — home discovery
 
-The failed source: `dscl` or `/Users`. Included only on `collection_error` records.
+The failed source: `dscl`, `/Users`, `launchctl`, or the failed path. The same name is a key in the status `source_errors` map. Included only on `collection_error` records.
 
 ### `data.error`
 
-**Source:** Kangal derivation — home discovery
+**Source:** Kangal derivation — home discovery or source access
 
 The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
 
-### `data.kind`
+For a source path or live lookup, the text starts with the stage:
 
-**Source:** Kangal derivation — home discovery
+- `read_dir`: a launchd directory cannot be read.
+- `lstat`: an app root, a launchd plist or an app `Info.plist` cannot be read, or a configured app root is not a directory.
+- `read`: a plist gives no bytes (for example a device or FIFO), or a shell startup record has no content to inspect.
+- `walk`: the app root walk failed under a path.
+- `inspect`: a shell startup record kind that this module does not inspect.
+- The command, for a `launchctl getenv` lookup.
 
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
+A forwarded shell record keeps the error text of [shell_startup_files](shell_startup_files.md#dataerror).
 
 ### `data.path`
 
-**Source:** Kangal derivation — home discovery
+**Source:** Kangal derivation — home discovery or source access
 
-The path `/Users`. Included only on `collection_error` records for `/Users`.
+The failed path or `/Users`. A `launchctl` record has no path. Included on `collection_error`, `plist_error`, `malformed_environment` and `excluded_entry` records.
 
-### `data.source_errors`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Included only when a home-discovery source fails. The map has one key for each failed source, `dscl` or `/Users`, and its value gives the failure. Kangal also emits a `collection_error` record for each failed source. Collection continues with the homes that the other sources give. If the `/Users` listing fails after it returned some entries, Kangal also keeps the homes in those entries.
-
-### `data.partial`
-
-**Source:** Kangal derivation
-
-Status only. Always included. `true` when the run surfaced a failure. These failures set it:
-
-- `source_errors` is not empty.
-- `source_issues` has a kind that sets `partial`.
-- `file_errors` is not empty.
-- `dylib_enrichments_skipped` is more than zero. A record with `dylib_enrichment_truncated: true` shows the skipped paths.
-- `checksum_errors` is more than zero.
-- `shell_startup_status` has `partial: true`.
-
-Otherwise `false`.
-
-### `data.accounts_skipped`
+### `data.accounts_excluded`
 
 **Source:** Kangal derivation — home discovery
 
 Status only. Included when home discovery ran. Count of directory-service accounts and home values that give no home. The causes are no home value, `/var/empty`, a relative path, or a path that does not exist. The home of the user that runs Kangal also counts when the account database gives an empty or relative home.
 
-### `data.homes_skipped`
+### `data.homes_excluded`
 
 **Source:** Kangal derivation — home discovery
 
 Status only. Included when home discovery ran. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
 
-### `data.source_issues`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Not included when empty. List of home-discovery issues. Each issue has `kind`, `path` and `error`. `error` gives only failure text. A `shared_home` issue also has `account`.
-
-`shared_home` and `home_without_account` do not set `partial`. The other kinds set `partial`, because Kangal did not read one or more homes.
-
-See [Home discovery](../ARCHITECTURE.md#home-discovery) for the common issue kinds.
-
-A failure to list `/Users` is not a `source_issues` entry. It is a failed source in `source_errors`.
-
-The list keeps at most 256 issues. Kangal uses all issues for the counters and `partial`, including issues after the first 256.
-
-### `data.source_issues_truncated`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Kangal sets this flag to `true` when the limit prevents it from adding an issue to `source_issues`.
-This flag alone does not set `partial`.
-
-### `data.file_errors`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Source failures; only when non-empty.
-
-### `data.file_errors[].path`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Source path or live scope identifier; Kangal always includes this field.
-
-### `data.file_errors[].error`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Failure description; Kangal always includes this field.
-
-### `data.file_errors[].raw_sha1`
+### `data.raw_sha1`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 SHA-1 of full non-empty malformed plist bytes, when available.
 
-### `data.file_errors[].raw_size`
+### `data.raw_size`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 Full malformed plist byte count, when available.
 
-### `data.file_errors[].raw_base64`
+### `data.raw_base64`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 All malformed plist bytes read, up to 8 MiB. Larger JSON records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
 
-### `data.file_errors[].raw_truncated`
+### `data.raw_truncated`
 
 **Source:** Bounded plist read
 
 `true` when Kangal kept only a prefix. Kangal does not parse those bytes.
 
-### `data.file_errors[].raw_prefix_sha1`
+### `data.raw_prefix_sha1`
 
 **Source:** Prefix bytes that Kangal kept
 
 SHA-1 of the prefix that Kangal kept. This is not a hash of the full file.
 `raw_sha1` is absent for a partial read.
 
-### `data.file_errors[].raw_original_length`
+### `data.raw_original_length`
 
 **Source:** `Fstat` for a partial read, or the full byte count for a finished read
 
 File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
-### `data.file_errors[].evidence_partial`
+### `data.evidence_partial`
 
 **Source:** Plist read or parse error
 
-`true` when Kangal cannot read or parse the full plist.
+`true` on a `plist_error` record that keeps only a prefix of the plist, and on a `dyld_variable` record that lacks a dylib checksum or the enrichment of some dylibs. The status counts these records in `evidence_partial_emitted`.
 
-### `data.file_errors[].environment_variables_raw`
+### `data.environment_variables_raw`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 Malformed non-null launchd environment block, when available.
 
-### `data.file_errors[].ls_environment_raw`
+### `data.ls_environment_raw`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
 Malformed non-null app environment block, when available.
-
-### `data.file_errors[].source_type`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Shell source identifier, when supplied.
-
-### `data.file_errors[].shell_source_type`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell source type, when supplied.
-
-### `data.file_errors[].shell_record_kind`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell record kind, when supplied.
-
-### `data.file_errors[].file`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell metadata, when supplied; see file metadata above.
-
-### `data.file_errors[].read_error`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell read failure, when supplied.
-
-### `data.file_errors[].integrity_issues`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell integrity signals, when supplied.
-
-### `data.file_errors[].content_truncated`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell truncation flag, when supplied.
-
-### `data.file_errors[].shell_scope`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell scope, when supplied.
-
-### `data.file_errors[].shell_load_phase`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell load phase, when supplied.
-
-### `data.file_errors[].shell_family`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell family, when supplied.
-
-### `data.file_errors[].referenced_by`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied parent shell file, when supplied.
-
-### `data.file_errors[].reference_kind`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied reference kind, when supplied.
-
-### `data.file_errors[].reference_directive`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied shell directive, when supplied.
-
-### `data.file_errors[].ref_depth`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Copied reference depth, when supplied.
 
 ### `data`
 
@@ -908,19 +835,7 @@ All counters below occur on status records, including zero values.
 
 Filesystem path.
 
-### `data.file_errors[].file.path`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem path.
-
 ### `data.dylibs[].file.mode`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file_errors[].file.mode`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -932,19 +847,7 @@ File permission bits in octal.
 
 File size in bytes.
 
-### `data.file_errors[].file.size`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File size in bytes.
-
 ### `data.dylibs[].file.uid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner user ID.
-
-### `data.file_errors[].file.uid`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -956,19 +859,7 @@ Owner user ID.
 
 Owner group ID.
 
-### `data.file_errors[].file.gid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner group ID.
-
 ### `data.dylibs[].file.owner_user`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file_errors[].file.owner_user`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -980,19 +871,7 @@ Owner name; empty if name lookup fails.
 
 Group name; empty if name lookup fails.
 
-### `data.file_errors[].file.owner_group`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Group name; empty if name lookup fails.
-
 ### `data.dylibs[].file.hostname`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Host name at collection.
-
-### `data.file_errors[].file.hostname`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -1004,19 +883,7 @@ Host name at collection.
 
 Filesystem modification time, RFC3339Nano UTC.
 
-### `data.file_errors[].file.mod_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
 ### `data.dylibs[].file.birth_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file_errors[].file.birth_time`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
@@ -1028,32 +895,6 @@ Filesystem creation time, only when available.
 
 Link text, only when available.
 
-### `data.file_errors[].file.symlink_target`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Link text, only when available.
-
-### `data.evidence_id`
-
-**Source:** Plist error record
-
-Unique ID for a large plist error record. The status entry uses the same ID.
-After transport reassembly, use this ID to join the input records.
-
-### `data.file_errors[].evidence_id`
-
-**Source:** Plist error record
-
-Unique ID that links a large plist error record to its status entry.
-After transport reassembly, use this ID to join the input records.
-
-### `data.plist_error_records`
-
-**Source:** Successful plist error callbacks
-
-Number of separate plist error records sent to the output callback.
-Transport chunks do not increase this count.
 
 ## Retention period
 

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 	"os"
 	"path/filepath"
@@ -91,9 +92,9 @@ func TestZDotDirReadKeepsRegularSymlinks(t *testing.T) {
 	if err := os.Symlink("config", filepath.Join(home, ".zshenv")); err != nil {
 		t.Fatal(err)
 	}
-	walk := &shellStartupWalk{stats: &shellStartupStats{}}
-	if got := walk.resolveZDotDir(home); got != want || len(walk.stats.fileErrors) != 0 {
-		t.Fatalf("directory = %q, errors = %v", got, walk.stats.fileErrors)
+	walk, recs := newShellStartupTestWalk()
+	if got, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != want || len(*recs) != 0 {
+		t.Fatalf("directory = %q, err = %v, error records = %v", got, err, *recs)
 	}
 }
 
@@ -124,12 +125,15 @@ func TestZDotDirReadFailures(t *testing.T) {
 			if err := os.Symlink(target, path); err != nil {
 				t.Fatal(err)
 			}
-			walk := &shellStartupWalk{stats: &shellStartupStats{}}
-			if got := walk.resolveZDotDir(home); got != home {
-				t.Fatalf("home = %q, want %q", got, home)
+			walk, recs := newShellStartupTestWalk()
+			if got, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != home {
+				t.Fatalf("home = %q, err = %v, want %q", got, err, home)
 			}
-			if len(walk.stats.fileErrors) != 1 {
-				t.Fatalf("file errors = %v, want one read failure", walk.stats.fileErrors)
+			if len(*recs) != 1 {
+				t.Fatalf("error records = %v, want one", *recs)
+			}
+			if text, _ := (*recs)[0].Data["error"].(string); (*recs)[0].Data["source"] != path || !strings.HasPrefix(text, "zdotdir_lookup: ") {
+				t.Fatalf("error records = %v, want one zdotdir_lookup failure for %s", *recs, path)
 			}
 		})
 	}
@@ -183,12 +187,33 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 		}
 		stats := &dyldEnvironmentStats{}
 		var evidence types.Record
-		walk := dyldEnvironmentWalk{stats: stats, fn: func(record types.Record) error { evidence = record; return nil }}
+		st := collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(record types.Record) error { evidence = record; return nil })
+		walk := dyldEnvironmentWalk{stats: stats, st: st}
 		if e := walk.reportPlistError(t.Context(), path, err, raw, fileMetadata{}); e != nil {
 			t.Fatal(e)
 		}
-		if len(stats.fileErrors) != 1 || stats.fileErrors[0]["raw_base64"] != nil || evidence.Data["raw_base64"] != data["raw_base64"] || stats.plistErrorRecords != 1 {
-			t.Fatal("DYLD lost bytes or held large bytes in status")
+		if evidence.Data["raw_base64"] != data["raw_base64"] || evidence.Data["record_kind"] != "plist_error" || stats.plistErrorRecords != 1 {
+			t.Fatal("DYLD lost bytes in the plist_error record")
+		}
+		// All bytes kept: a neutral count (R4). A prefix only: a partial
+		// record and a read issue (R2).
+		prefixOnly := size > 8<<20
+		if got := evidence.Data["evidence_partial"] == true; got != prefixOnly {
+			t.Fatalf("plist_error evidence_partial = %v, want %v", evidence.Data["evidence_partial"], prefixOnly)
+		}
+		if e := st.Finish(t.Context(), nil); e != nil {
+			t.Fatal(e)
+		}
+		issues, _ := evidence.Data["source_issues"].([]map[string]any)
+		if evidence.Data["raw_base64"] != nil {
+			t.Fatal("DYLD status holds raw bytes")
+		}
+		if prefixOnly {
+			if len(issues) != 1 || issues[0]["kind"] != "read" || stats.plistReadErrors != 1 {
+				t.Fatalf("DYLD status issues = %v plist read errors = %d, want one read issue and 1", issues, stats.plistReadErrors)
+			}
+		} else if len(issues) != 0 || stats.plistUnparsed != 1 {
+			t.Fatalf("DYLD status issues = %v unparsed plists = %d, want none and 1", issues, stats.plistUnparsed)
 		}
 		daemon := &atDaemonStatus{}
 		(atJobsModule{atrunPlistPath: path}).applyAtrunPlistFallback(daemon)
@@ -239,8 +264,12 @@ func TestLaunchdOversizedPlistRetainsPrefix(t *testing.T) {
 func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {
 	sentinel := errors.New("sink stopped")
 	calls := 0
-	walk := dyldEnvironmentWalk{stats: &dyldEnvironmentStats{}, fn: func(types.Record) error { calls++; return sentinel }}
-	raw := bytes.Repeat([]byte("x"), maxDyldRawEvidenceBytes+1)
+	newWalk := func() dyldEnvironmentWalk {
+		st := collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(types.Record) error { calls++; return sentinel })
+		return dyldEnvironmentWalk{stats: &dyldEnvironmentStats{}, st: st}
+	}
+	walk := newWalk()
+	raw := []byte("not a plist")
 	err := walk.reportPlistError(t.Context(), "fixture.plist", errors.New("bad plist"), raw, fileMetadata{})
 	if !errors.Is(err, sentinel) || calls != 1 || walk.stats.plistErrorRecords != 0 {
 		t.Fatal("callback failure was not returned")
@@ -248,6 +277,7 @@ func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(sentinel)
 	calls = 0
+	walk = newWalk()
 	err = walk.reportPlistError(ctx, "fixture.plist", errors.New("bad plist"), raw, fileMetadata{})
 	if !errors.Is(err, sentinel) || calls != 0 {
 		t.Fatal("cancelled callback was called")

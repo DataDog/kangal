@@ -12,11 +12,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"howett.net/plist"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -47,7 +50,7 @@ func splitEmondRecords(t *testing.T, recs []types.Record) (status types.Record, 
 	t.Helper()
 	var statusCount int
 	for _, r := range recs {
-		if r.Data["record_kind"] == emondKindStatus {
+		if r.Data["record_kind"] == collection.StatusRecordKind {
 			status = r
 			statusCount++
 			continue
@@ -56,6 +59,9 @@ func splitEmondRecords(t *testing.T, recs []types.Record) (status types.Record, 
 	}
 	if statusCount != 1 {
 		t.Fatalf("expected exactly 1 status record, got %d (total %d)", statusCount, len(recs))
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("status record: %v", err)
 	}
 	return status, files
 }
@@ -192,14 +198,14 @@ func TestEmondHappyPath(t *testing.T) {
 	}
 
 	// Status record documents what was scanned.
-	if status.Data["rule_files"] != 1 {
-		t.Errorf("status rule_files = %v, want 1", status.Data["rule_files"])
+	if status.Data["rule_files_emitted"] != 1 {
+		t.Errorf("status rule_files_emitted = %v, want 1", status.Data["rule_files_emitted"])
 	}
-	if status.Data["client_markers"] != 1 {
-		t.Errorf("status client_markers = %v, want 1", status.Data["client_markers"])
+	if status.Data["client_markers_emitted"] != 1 {
+		t.Errorf("status client_markers_emitted = %v, want 1", status.Data["client_markers_emitted"])
 	}
-	if status.Data["dirs_scanned"] != 2 {
-		t.Errorf("status dirs_scanned = %v, want 2", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 2 {
+		t.Errorf("status dirs_scanned = %v, want 2", status.Data["dirs_scanned_count"])
 	}
 }
 
@@ -357,7 +363,8 @@ func TestEmondSymlinkMetadataOnly(t *testing.T) {
 
 // A configured root that is itself a symlink must not be followed (os.ReadDir
 // would otherwise traverse the link target and mislabel its files as emond
-// rules). It is surfaced in dir_errors and contributes no file records.
+// rules). It is one excluded_entry record (R6), it gives no file records,
+// and it does not set partial.
 func TestEmondSymlinkedRootNotFollowed(t *testing.T) {
 	clientsDir := t.TempDir()
 
@@ -376,22 +383,24 @@ func TestEmondSymlinkedRootNotFollowed(t *testing.T) {
 	setEmondDirs(t, linkRoot, clientsDir)
 	status, files := splitEmondRecords(t, collectEmond(t))
 
-	if len(files) != 0 {
-		t.Fatalf("symlinked root must not be followed; got %d file records", len(files))
+	if len(files) != 1 || files[0].Data["record_kind"] != collection.ExcludedRecordKind {
+		t.Fatalf("symlinked root must not be followed; got %d records, want 1 excluded_entry", len(files))
 	}
-	dirErrors, ok := status.Data["dir_errors"].([]map[string]any)
-	if !ok || len(dirErrors) != 1 {
-		t.Fatalf("expected 1 dir_error for the symlinked root, got %v", status.Data["dir_errors"])
+	if reason, _ := files[0].Data["reason"].(string); files[0].Data["path"] != linkRoot || !strings.Contains(reason, "not followed") {
+		t.Errorf("excluded_entry = %v, want the not-followed reason for %q", files[0].Data, linkRoot)
 	}
-	if dirErrors[0]["dir"] != linkRoot {
-		t.Errorf("dir_error dir = %v, want %q", dirErrors[0]["dir"], linkRoot)
+	if status.Data["symlink_dirs_excluded"] != 1 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("symlink_dirs_excluded = %v source_issue_count = %v, want 1 and 0", status.Data["symlink_dirs_excluded"], status.Data["source_issue_count"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: a symbolic link that is not followed loses no evidence", status.Data["partial"])
 	}
 	// The symlinked root is not counted as scanned or as a clean absent root.
-	if status.Data["dirs_scanned"] != 1 {
-		t.Errorf("dirs_scanned = %v, want 1 (only the real clients root)", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 1 {
+		t.Errorf("dirs_scanned = %v, want 1 (only the real clients root)", status.Data["dirs_scanned_count"])
 	}
-	if status.Data["dirs_absent"] != 0 {
-		t.Errorf("dirs_absent = %v, want 0", status.Data["dirs_absent"])
+	if status.Data["dirs_excluded"] != 0 {
+		t.Errorf("dirs_absent = %v, want 0", status.Data["dirs_excluded"])
 	}
 }
 
@@ -409,12 +418,12 @@ func TestEmondRecursesSubdirectories(t *testing.T) {
 	status, files := splitEmondRecords(t, collectEmond(t))
 
 	findEmondRecord(t, files, nestedPath) // fatal if missing
-	if status.Data["subdirs_recursed"] != 1 {
-		t.Errorf("subdirs_recursed = %v, want 1", status.Data["subdirs_recursed"])
+	if status.Data["subdirs_recursed_count"] != 1 {
+		t.Errorf("subdirs_recursed = %v, want 1", status.Data["subdirs_recursed_count"])
 	}
 	// dirs_scanned counts the two configured roots only, never the recursed subdir.
-	if status.Data["dirs_scanned"] != 2 {
-		t.Errorf("dirs_scanned = %v, want 2 (configured roots only, excluding subdirs)", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 2 {
+		t.Errorf("dirs_scanned = %v, want 2 (configured roots only, excluding subdirs)", status.Data["dirs_scanned_count"])
 	}
 }
 
@@ -429,11 +438,11 @@ func TestEmondMissingDirsNoError(t *testing.T) {
 	if len(files) != 0 {
 		t.Fatalf("expected 0 file records for absent dirs, got %d", len(files))
 	}
-	if status.Data["dirs_absent"] != 2 {
-		t.Errorf("dirs_absent = %v, want 2", status.Data["dirs_absent"])
+	if status.Data["dirs_excluded"] != 2 {
+		t.Errorf("dirs_absent = %v, want 2", status.Data["dirs_excluded"])
 	}
-	if status.Data["dirs_scanned"] != 0 {
-		t.Errorf("dirs_scanned = %v, want 0", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 0 {
+		t.Errorf("dirs_scanned = %v, want 0", status.Data["dirs_scanned_count"])
 	}
 }
 
@@ -447,8 +456,8 @@ func TestEmondEmitsFileAndStatus(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("expected file records")
 	}
-	if status.Data["record_kind"] != emondKindStatus {
-		t.Fatalf("status record kind = %v, want %s", status.Data["record_kind"], emondKindStatus)
+	if status.Data["record_kind"] != collection.StatusRecordKind {
+		t.Fatalf("status record kind = %v, want %s", status.Data["record_kind"], collection.StatusRecordKind)
 	}
 }
 
@@ -500,5 +509,118 @@ func TestEmondContextCancellation(t *testing.T) {
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("expected context.Canceled, got %v", err)
+	}
+	status, _ := splitEmondRecords(t, recs)
+	if status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
+		t.Errorf("status termination = %v partial = %v, want cancelled and partial", status.Data["termination"], status.Data["partial"])
+	}
+}
+
+// An unreadable rules directory is one collection_error record and one
+// source_errors entry, and the status is partial. A clean run with no rules keeps
+// partial false.
+func TestEmondUnreadableDirIsCollectionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 000 directory")
+	}
+	rulesDir := t.TempDir()
+	clientsDir := t.TempDir()
+	if err := os.Chmod(rulesDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(rulesDir, 0o755) })
+	setEmondDirs(t, rulesDir, clientsDir)
+
+	status, others := splitEmondRecords(t, collectEmond(t))
+	if len(others) != 1 {
+		t.Fatalf("records = %v, want 1 collection_error", others)
+	}
+	if text, _ := others[0].Data["error"].(string); others[0].Data["record_kind"] != collection.ErrorRecordKind ||
+		others[0].Data["source"] != rulesDir || !strings.HasPrefix(text, "read_dir: ") {
+		t.Fatalf("records = %v, want 1 collection_error for %s with the read_dir stage", others, rulesDir)
+	}
+	if status.Data["partial"] != true || status.Data["termination"] != collection.TerminationCompleted {
+		t.Errorf("status termination = %v partial = %v, want completed and partial", status.Data["termination"], status.Data["partial"])
+	}
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if status.Data["error_records_emitted"] != 1 || sourceErrors[rulesDir] != others[0].Data["error"] {
+		t.Errorf("error_records_emitted = %v source_errors = %v, want 1 and the error of %s", status.Data["error_records_emitted"], sourceErrors, rulesDir)
+	}
+	if status.Data["dirs_scanned_count"] != 1 {
+		t.Errorf("dirs_scanned_count = %v, want 1", status.Data["dirs_scanned_count"])
+	}
+}
+
+// A directory below the depth limit is left out by a limit: an issue and
+// depth_limit_skipped, no collection_error, and the status is partial (U6).
+func TestEmondDepthLimitIsSkipped(t *testing.T) {
+	rulesDir := t.TempDir()
+	deep := rulesDir
+	for range maxEmondWalkDepth + 1 {
+		deep = filepath.Join(deep, "d")
+	}
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setEmondDirs(t, rulesDir, t.TempDir())
+
+	status, others := splitEmondRecords(t, collectEmond(t))
+	if len(others) != 0 {
+		t.Errorf("records = %v, want none", others)
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if status.Data["depth_limit_skipped"] != 1 || len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["path"] != deep {
+		t.Errorf("depth_limit_skipped = %v source_issues = %v, want 1 and one max_depth issue for %s", status.Data["depth_limit_skipped"], issues, deep)
+	}
+	if status.Data["partial"] != true || status.Data["termination"] != collection.TerminationCompleted {
+		t.Errorf("termination = %v partial = %v, want completed and partial", status.Data["termination"], status.Data["partial"])
+	}
+}
+
+// A rule file that Kangal cannot read is one failed item: its record keeps
+// read_error and evidence_partial, and the status gets a read issue (R2).
+func TestEmondUnreadableFileIsAnItemError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 000 file")
+	}
+	rulesDir := t.TempDir()
+	path := writeEmondPlist(t, rulesDir, "r.plist", []any{map[string]any{"name": "r"}})
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	setEmondDirs(t, rulesDir, t.TempDir())
+
+	status, files := splitEmondRecords(t, collectEmond(t))
+	if len(files) != 1 || files[0].Data["read_error"] == nil || files[0].Data["evidence_partial"] != true {
+		t.Fatalf("records = %v, want one file record with read_error and evidence_partial", files)
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if status.Data["read_errors"] != 1 || status.Data[collection.EvidencePartialCounter] != 1 ||
+		len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != path {
+		t.Errorf("read_errors = %v evidence_partial_emitted = %v source_issues = %v, want 1, 1 and one read issue",
+			status.Data["read_errors"], status.Data[collection.EvidencePartialCounter], issues)
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
+	}
+}
+
+// A file larger than the read limit keeps a prefix: the record says
+// evidence_partial and the status gets a file_truncated issue (R5).
+func TestEmondTruncatedFileIsPartial(t *testing.T) {
+	rulesDir := t.TempDir()
+	path := filepath.Join(rulesDir, "big.plist")
+	if err := os.WriteFile(path, bytes.Repeat([]byte("a"), maxEmondFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setEmondDirs(t, rulesDir, t.TempDir())
+
+	status, files := splitEmondRecords(t, collectEmond(t))
+	if len(files) != 1 || files[0].Data["content_truncated"] != true || files[0].Data["evidence_partial"] != true {
+		t.Fatalf("records = %d, want one file record with content_truncated and evidence_partial", len(files))
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "file_truncated" || issues[0]["path"] != path || status.Data["partial"] != true {
+		t.Errorf("source_issues = %v partial = %v, want one file_truncated issue and partial", issues, status.Data["partial"])
 	}
 }

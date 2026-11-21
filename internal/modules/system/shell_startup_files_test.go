@@ -18,10 +18,23 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 var errShellStop = errors.New("stop shell_startup collection")
+
+// newShellStartupTestWalk returns a walk whose status keeps every emitted
+// record in recs.
+func newShellStartupTestWalk() (*shellStartupWalk, *[]types.Record) {
+	recs := &[]types.Record{}
+	st := collection.NewStatus(collection.StatusEnvelope{Module: shellStartupModuleName, Category: shellStartupCategory}, func(r types.Record) error {
+		*recs = append(*recs, r)
+		return nil
+	})
+	return &shellStartupWalk{stats: &shellStartupStats{}, st: st}, recs
+}
 
 func makeShellMod(homes, roots []string) shellStartupModule {
 	targets := shellStartupTargets{SystemRoots: roots}
@@ -46,7 +59,7 @@ func splitShellRecords(t *testing.T, recs []types.Record) (status types.Record, 
 	t.Helper()
 	var statusCount int
 	for _, r := range recs {
-		if r.Data["record_kind"] == shellStartupKindStatus {
+		if r.Data["record_kind"] == collection.StatusRecordKind {
 			if statusCount == 0 {
 				status = r
 			}
@@ -58,18 +71,34 @@ func splitShellRecords(t *testing.T, recs []types.Record) (status types.Record, 
 	if statusCount != 1 {
 		t.Fatalf("expected exactly 1 status record, got %d (total %d)", statusCount, len(recs))
 	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("status record: %v", err)
+	}
 	return status, files
 }
 
+// findShellRecord returns the file record for path. It ignores the
+// collection_error records for the same path.
 func findShellRecord(t *testing.T, files []types.Record, path string) types.Record {
 	t.Helper()
 	for _, r := range files {
-		if r.Data["path"] == path {
+		if r.Data["path"] == path && r.Data["record_kind"] != collection.ErrorRecordKind {
 			return r
 		}
 	}
 	t.Fatalf("no record found for path %q", path)
 	return types.Record{}
+}
+
+// shellHasIssue reports whether the status has an issue of kind for path.
+func shellHasIssue(status types.Record, kind, path string) bool {
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	for _, issue := range issues {
+		if issue["kind"] == kind && issue["path"] == path {
+			return true
+		}
+	}
+	return false
 }
 
 func writeShellFile(t *testing.T, path string, content []byte) {
@@ -295,8 +324,8 @@ func TestShellStartupHappyPath(t *testing.T) {
 	findShellRecord(t, files, filepath.Join(etc, "profile.d", "tool.sh"))
 	findShellRecord(t, files, filepath.Join(etc, "paths.d", "tool"))
 
-	if got := status.Data["user_files"].(int); got != 4 {
-		t.Errorf("user_files = %d, want 4", got)
+	if got := status.Data["user_files_emitted"].(int); got != 4 {
+		t.Errorf("user_files_emitted = %d, want 4", got)
 	}
 	if status.Data["follows_source_directives"] != true {
 		t.Error("status should advertise follows_source_directives=true")
@@ -404,11 +433,11 @@ func TestShellStartupSourceFollowing(t *testing.T) {
 	findShellRecord(t, files, filepath.Join(home, ".zsh_aliases"))
 	findShellRecord(t, files, filepath.Join(home, "relative_frag.sh"))
 
-	if got := status.Data["referenced_files"].(int); got != 3 {
-		t.Errorf("referenced_files = %d, want 3", got)
+	if got := status.Data["referenced_files_emitted"].(int); got != 3 {
+		t.Errorf("referenced_files_emitted = %d, want 3", got)
 	}
-	if got := status.Data["unresolved_references"].(int); got != 2 {
-		t.Errorf("unresolved_references = %d, want 2", got)
+	if got := status.Data["unresolved_references_count"].(int); got != 2 {
+		t.Errorf("unresolved_references_count = %d, want 2", got)
 	}
 }
 
@@ -552,8 +581,8 @@ func TestShellStartupDuplicateReferencesDeduped(t *testing.T) {
 	if n != 1 {
 		t.Errorf("expected exactly 1 referenced record for %q despite 50 source lines, got %d", frag, n)
 	}
-	if got := status.Data["referenced_files"].(int); got != 1 {
-		t.Errorf("referenced_files = %d, want 1", got)
+	if got := status.Data["referenced_files_emitted"].(int); got != 1 {
+		t.Errorf("referenced_files_emitted = %d, want 1", got)
 	}
 }
 
@@ -575,8 +604,14 @@ func TestShellStartupTruncation(t *testing.T) {
 	if rec.Data["directives_possibly_incomplete"] != true {
 		t.Error("expected directives_possibly_incomplete=true on a truncated file")
 	}
-	if status.Data["truncated_files"] != 1 {
-		t.Errorf("truncated_files = %v, want 1", status.Data["truncated_files"])
+	if status.Data["truncated_files_skipped"] != 1 {
+		t.Errorf("truncated_files_skipped = %v, want 1", status.Data["truncated_files_skipped"])
+	}
+	if rec.Data["evidence_partial"] != true {
+		t.Error("expected evidence_partial=true on a truncated file")
+	}
+	if !shellHasIssue(status, "file_truncated", zshenvPath) {
+		t.Errorf("source_issues = %v, want a file_truncated entry for %q", status.Data["source_issues"], zshenvPath)
 	}
 	if status.Data["partial"] != true {
 		t.Errorf("partial = %v, want true", status.Data["partial"])
@@ -627,8 +662,8 @@ func TestShellStartupSymlinkMetadataOnly(t *testing.T) {
 	if rec.Data["content_raw"] != nil {
 		t.Error("symlink content must not be read")
 	}
-	if status.Data["symlinks"] != 1 {
-		t.Errorf("symlinks = %v, want 1", status.Data["symlinks"])
+	if status.Data["symlinks_count"] != 1 {
+		t.Errorf("symlinks_count = %v, want 1", status.Data["symlinks_count"])
 	}
 }
 
@@ -648,8 +683,8 @@ func TestShellStartupSymlinkedDirFollowed(t *testing.T) {
 	findShellRecord(t, files, filepath.Join(etc, "profile.d", "evil.sh"))
 
 	// The status must surface the followed symlink so the analyst sees the redirection.
-	if status.Data["symlink_dirs_followed"] != 1 {
-		t.Errorf("symlink_dirs_followed = %v, want 1", status.Data["symlink_dirs_followed"])
+	if status.Data["symlink_dirs_followed_count"] != 1 {
+		t.Errorf("symlink_dirs_followed_count = %v, want 1", status.Data["symlink_dirs_followed_count"])
 	}
 }
 
@@ -661,8 +696,8 @@ func TestShellStartupRecursesSubdirectories(t *testing.T) {
 	status, files := splitShellRecords(t, collectShell(t, nil, []string{etc}))
 
 	findShellRecord(t, files, nestedPath)
-	if status.Data["subdirs_recursed"] != 1 {
-		t.Errorf("subdirs_recursed = %v, want 1", status.Data["subdirs_recursed"])
+	if status.Data["subdirs_recursed_count"] != 1 {
+		t.Errorf("subdirs_recursed_count = %v, want 1", status.Data["subdirs_recursed_count"])
 	}
 }
 
@@ -677,13 +712,13 @@ func TestShellStartupMissingNoError(t *testing.T) {
 		t.Fatalf("expected 0 file records for absent targets, got %d", len(files))
 	}
 	wantAbsent := len(userCandidateNames()) + len(systemSpecs)
-	if status.Data["files_absent"] != wantAbsent {
-		t.Errorf("files_absent = %v, want %d", status.Data["files_absent"], wantAbsent)
+	if status.Data["files_excluded"] != wantAbsent {
+		t.Errorf("files_excluded = %v, want %d", status.Data["files_excluded"], wantAbsent)
 	}
 	// One system root's profile.d + paths.d, plus the home's fish conf.d.
 	wantDirsAbsent := len(systemShellStartupDirs) + 1
-	if status.Data["dirs_absent"] != wantDirsAbsent {
-		t.Errorf("dirs_absent = %v, want %d", status.Data["dirs_absent"], wantDirsAbsent)
+	if status.Data["dirs_excluded"] != wantDirsAbsent {
+		t.Errorf("dirs_excluded = %v, want %d", status.Data["dirs_excluded"], wantDirsAbsent)
 	}
 }
 
@@ -693,11 +728,11 @@ func TestShellStartupHermeticOverride(t *testing.T) {
 
 	status, _ := splitShellRecords(t, collectShell(t, []string{home}, nil)) // homes only; no system roots
 
-	if status.Data["system_roots_scanned"] != 0 {
-		t.Errorf("system_roots_scanned = %v, want 0", status.Data["system_roots_scanned"])
+	if status.Data["system_roots_scanned_count"] != 0 {
+		t.Errorf("system_roots_scanned_count = %v, want 0", status.Data["system_roots_scanned_count"])
 	}
-	if status.Data["system_files"] != 0 {
-		t.Errorf("system_files = %v, want 0", status.Data["system_files"])
+	if status.Data["system_files_emitted"] != 0 {
+		t.Errorf("system_files_emitted = %v, want 0", status.Data["system_files_emitted"])
 	}
 }
 
@@ -712,34 +747,44 @@ func TestShellStartupUnreadableHomeCollapsed(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
 
-	status, files := splitShellRecords(t, collectShell(t, []string{home}, nil))
-
-	if len(files) != 1 {
-		t.Fatalf("expected exactly 1 (home-level) record for an inaccessible home, got %d", len(files))
+	status, all := splitShellRecords(t, collectShell(t, []string{home}, nil))
+	// The home is a whole source: one collection_error record for it (R2).
+	// The ZDOTDIR lookup of the home's .zshenv also fails: one more
+	// collection_error record. No file record.
+	var files, errs []types.Record
+	for _, r := range all {
+		if r.Data["record_kind"] == collection.ErrorRecordKind {
+			errs = append(errs, r)
+			continue
+		}
+		files = append(files, r)
 	}
-	rec := files[0]
-	if rec.Data["path"] != home {
-		t.Errorf("record path = %v, want home %q", rec.Data["path"], home)
+	if len(files) != 0 {
+		t.Fatalf("file records = %v, want none for an inaccessible home", files)
 	}
-	issues, ok := rec.Data["integrity_issues"].([]string)
-	if !ok || len(issues) == 0 || issues[0] != "home_unreadable" {
-		t.Errorf("expected home_unreadable integrity issue, got %v", rec.Data["integrity_issues"])
+	zshenv := filepath.Join(home, ".zshenv")
+	if len(errs) != 2 || errs[0].Data["source"] != zshenv || errs[1].Data["source"] != home {
+		t.Fatalf("collection_error records = %v, want one for %s and one for %s", errs, zshenv, home)
 	}
-	if rec.Data["unchecked_files"] == nil {
-		t.Error("expected unchecked_files listing the candidates that could not be checked")
+	if text, _ := errs[0].Data["error"].(string); !strings.HasPrefix(text, "zdotdir_lookup: ") {
+		t.Errorf("ZDOTDIR lookup error = %q, want the zdotdir_lookup stage", text)
 	}
-	if status.Data["homes_unreadable"] != 1 {
-		t.Errorf("homes_unreadable = %v, want 1", status.Data["homes_unreadable"])
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if text, _ := errs[1].Data["error"].(string); !strings.HasPrefix(text, "lstat: ") || sourceErrors[home] != text {
+		t.Errorf("home error = %q, source_errors = %v, want the lstat stage under %s", text, sourceErrors, home)
+	}
+	if status.Data["home_read_errors"] != 1 {
+		t.Errorf("home_read_errors = %v, want 1", status.Data["home_read_errors"])
 	}
 	// Clean discovery, but an unreadable home is a surfaced failure (OUT-4).
 	if status.Data["partial"] != true {
-		t.Errorf("partial = %v, want true with homes_unreadable 1", status.Data["partial"])
+		t.Errorf("partial = %v, want true with home_read_errors 1", status.Data["partial"])
 	}
 }
 
 // A permission error in a *subdirectory* of the home (e.g. ~/.config/fish) must
 // NOT mark the whole home unreadable: the readable files directly under the home
-// are still collected, and no home_unreadable record is emitted.
+// are still collected, and no collection_error record for the home is emitted.
 func TestShellStartupSubdirPermissionDoesNotCollapseHome(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permission bits do not constrain root")
@@ -762,12 +807,12 @@ func TestShellStartupSubdirPermissionDoesNotCollapseHome(t *testing.T) {
 		t.Errorf(".zshrc content = %v, want collected", zshrc.Data["content_raw"])
 	}
 	// ...and the home must NOT be reported as unreadable.
-	if status.Data["homes_unreadable"] != 0 {
-		t.Errorf("homes_unreadable = %v, want 0 (only a subdir was inaccessible)", status.Data["homes_unreadable"])
+	if status.Data["home_read_errors"] != 0 {
+		t.Errorf("home_read_errors = %v, want 0 (only a subdir was inaccessible)", status.Data["home_read_errors"])
 	}
 	for _, f := range files {
-		if issues, _ := f.Data["integrity_issues"].([]string); slices.Contains(issues, "home_unreadable") {
-			t.Errorf("a subdir permission error must not produce a home_unreadable record: %v", f.Data["path"])
+		if f.Data["record_kind"] == collection.ErrorRecordKind && f.Data["source"] == home {
+			t.Errorf("a subdir permission error must not produce a collection_error for the home: %v", f.Data)
 		}
 	}
 }
@@ -780,8 +825,8 @@ func TestShellStartupEmitsFileAndStatus(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("expected file records")
 	}
-	if status.Data["record_kind"] != shellStartupKindStatus {
-		t.Fatalf("status record kind = %v, want %s", status.Data["record_kind"], shellStartupKindStatus)
+	if status.Data["record_kind"] != collection.StatusRecordKind {
+		t.Fatalf("status record kind = %v, want %s", status.Data["record_kind"], collection.StatusRecordKind)
 	}
 }
 
@@ -824,8 +869,8 @@ func TestShellStartupSourceChainDepth(t *testing.T) {
 	if got := cRec.Data["ref_depth"]; got != 2 {
 		t.Errorf("frag_c ref_depth = %v, want 2", got)
 	}
-	if got := status.Data["referenced_files"].(int); got != 2 {
-		t.Errorf("referenced_files = %d, want 2 (frag_b + frag_c)", got)
+	if got := status.Data["referenced_files_emitted"].(int); got != 2 {
+		t.Errorf("referenced_files_emitted = %d, want 2 (frag_b + frag_c)", got)
 	}
 }
 
@@ -853,8 +898,8 @@ func TestShellStartupReferencedSymlinkMetadataOnly(t *testing.T) {
 	if !ok || !slices.Contains(issues, "symbolic_link") {
 		t.Errorf("referenced symlink: expected symbolic_link integrity issue, got %v", rec.Data["integrity_issues"])
 	}
-	if status.Data["symlinks"].(int) < 1 {
-		t.Errorf("symlinks = %v, want >= 1", status.Data["symlinks"])
+	if status.Data["symlinks_count"].(int) < 1 {
+		t.Errorf("symlinks_count = %v, want >= 1", status.Data["symlinks_count"])
 	}
 }
 
@@ -948,8 +993,11 @@ func TestShellStartupFilesCancelledDiscovery(t *testing.T) {
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}}
 	}
 	recs, err := collectSystemTestModule(ctx, shellStartupModule{}, nil)
-	if !errors.Is(err, cause) || len(recs) != 0 {
-		t.Fatalf("collect = %+v, %v; want no record and the cause", recs, err)
+	if !errors.Is(err, cause) || len(recs) != 1 {
+		t.Fatalf("collect = %+v, %v; want only the status record and the cause", recs, err)
+	}
+	if recs[0].Data["termination"] != collection.TerminationCancelled || recs[0].Data["source_errors"] != nil {
+		t.Errorf("status = %v, want cancelled and no source_errors", recs[0].Data)
 	}
 }
 
@@ -980,11 +1028,11 @@ func TestShellStartupFilesDsclFailure(t *testing.T) {
 	if dsclErrors != 1 {
 		t.Errorf("dscl collection_error records = %d, want 1", dsclErrors)
 	}
-	if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]any{"dscl": "context deadline exceeded"}) {
+	if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "context deadline exceeded"}) {
 		t.Errorf("status partial/source_errors = %v/%v, want true and the dscl error", status.Data["partial"], status.Data["source_errors"])
 	}
-	if status.Data["homes_skipped"] != 1 || status.Data["accounts_skipped"] != 0 {
-		t.Errorf("homes_skipped/accounts_skipped = %v/%v, want 1/0", status.Data["homes_skipped"], status.Data["accounts_skipped"])
+	if status.Data["homes_excluded"] != 1 || status.Data["accounts_excluded"] != 0 {
+		t.Errorf("homes_excluded/accounts_excluded = %v/%v, want 1/0", status.Data["homes_excluded"], status.Data["accounts_excluded"])
 	}
 }
 
@@ -1026,5 +1074,61 @@ func TestShellStartupReferenceDepthStatus(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A system startup directory that is a symbolic link to a file is left out
+// by design: one excluded_entry record, and the status is not partial (R6).
+func TestShellStartupSymlinkDirToFileIsExcluded(t *testing.T) {
+	etc := t.TempDir()
+	writeShellFile(t, filepath.Join(etc, "target"), []byte("x\n"))
+	link := filepath.Join(etc, "profile.d")
+	if err := os.Symlink(filepath.Join(etc, "target"), link); err != nil {
+		t.Fatal(err)
+	}
+
+	status, recs := splitShellRecords(t, collectShell(t, nil, []string{etc}))
+	var excluded []types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] == collection.ExcludedRecordKind {
+			excluded = append(excluded, r)
+		}
+	}
+	if len(excluded) != 1 || excluded[0].Data["path"] != link {
+		t.Fatalf("excluded_entry records = %v, want one for %s", excluded, link)
+	}
+	if status.Data["symlink_dirs_excluded"] != 1 || status.Data["partial"] != false {
+		t.Errorf("symlink_dirs_excluded/partial = %v/%v, want 1 and false", status.Data["symlink_dirs_excluded"], status.Data["partial"])
+	}
+}
+
+// A reference past the referenced-file cap is left out by a limit: a record
+// with skip_reason and evidence_partial, a reference_cap issue and
+// references_skipped (U5, A10). No collection_error.
+func TestShellStartupReferenceCapIsSkipped(t *testing.T) {
+	home := t.TempDir()
+	var script bytes.Buffer
+	for i := range maxShellStartupRefFiles + 1 {
+		fmt.Fprintf(&script, "source %s/missing%d\n", home, i)
+	}
+	writeShellFile(t, filepath.Join(home, ".zshrc"), script.Bytes())
+
+	status, recs := splitShellRecords(t, collectShell(t, []string{home}, nil))
+	skippedPath := fmt.Sprintf("%s/missing%d", home, maxShellStartupRefFiles)
+	var skipped []types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] == collection.ErrorRecordKind {
+			t.Errorf("collection_error record %v, want none", r.Data)
+		}
+		if r.Data["skip_reason"] != nil {
+			skipped = append(skipped, r)
+		}
+	}
+	if len(skipped) != 1 || skipped[0].Data["path"] != skippedPath || skipped[0].Data["evidence_partial"] != true {
+		t.Fatalf("skipped records = %v, want one partial record for %s", skipped, skippedPath)
+	}
+	if status.Data["references_skipped"] != 1 || status.Data["ref_cap_reached"] != true || !shellHasIssue(status, "reference_cap", skippedPath) {
+		t.Errorf("references_skipped = %v ref_cap_reached = %v source_issues = %v, want 1, true and a reference_cap issue",
+			status.Data["references_skipped"], status.Data["ref_cap_reached"], status.Data["source_issues"])
 	}
 }
