@@ -19,23 +19,39 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
+// maxExtensionJSONBytes is the read limit (BOUNDS) for one package.json or
+// extensions.json file. Tests change it.
+var maxExtensionJSONBytes int64 = 8 << 20
+
+// readExtensionJSON reads a package.json or extensions.json file. A user can
+// write these files, so the module reads them through safefile (R18, R19):
+// it does not follow a symbolic link, it does not open a file that is not a
+// regular file, and it reads at most maxExtensionJSONBytes bytes. For a file
+// above the limit, it returns the first bytes and a *safefile.TruncatedError.
+func readExtensionJSON(path string) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularNoFollow(path, maxExtensionJSONBytes)
+}
+
 // loadExtensionsIndex reads an extensions.json file (VS Code/Cursor format) and returns a map
-// keyed by identifier.id to the raw metadata object. It returns the read or
-// parse error. An empty file gives a nil map and no error.
-func loadExtensionsIndex(indexPath string) (map[string]map[string]any, error) {
-	b, err := os.ReadFile(indexPath)
+// keyed by identifier.id to the raw metadata object. It also returns the
+// bytes that it read and the file info, so that the caller can keep them
+// when the file fails. It returns the read or parse error. An empty file
+// gives a nil map and no error.
+func loadExtensionsIndex(indexPath string) (map[string]map[string]any, []byte, os.FileInfo, error) {
+	b, fi, err := readExtensionJSON(indexPath)
 	if err != nil {
-		return nil, err
+		return nil, b, fi, err
 	}
 	if len(b) == 0 {
-		return nil, nil
+		return nil, b, fi, nil
 	}
 	var arr []map[string]any
 	if err := json.Unmarshal(b, &arr); err != nil {
-		return nil, fmt.Errorf("parse: %w", err)
+		return nil, b, fi, fmt.Errorf("parse: %w", err)
 	}
 	index := make(map[string]map[string]any, len(arr))
 	for _, item := range arr {
@@ -47,7 +63,7 @@ func loadExtensionsIndex(indexPath string) (map[string]map[string]any, error) {
 			index[id] = item
 		}
 	}
-	return index, nil
+	return index, b, fi, nil
 }
 
 // computeExtensionID attempts to determine the identifier in the form "publisher.name".
@@ -102,24 +118,20 @@ func parseInstalledTimestamp(meta map[string]any) time.Time {
 	return time.Time{}
 }
 
-// buildExtensionRecord creates a types.Record from an extension directory.
-// It merges all package.json keys and augments with filesystem and extensions.json metadata.
-// It returns the manifest read or parse error.
+// buildExtensionRecord creates a types.Record from an extension directory
+// and the bytes of its package.json. It merges all package.json keys and
+// augments with filesystem and extensions.json metadata. It returns the
+// manifest parse error.
 func buildExtensionRecord(
 	moduleName string,
 	dir string,
 	hostname string,
+	manifest []byte,
 	index map[string]map[string]any,
 	metadataKeyPrefix string, // e.g., "vscode" or "cursor"
 ) (types.Record, error) {
-	manifestPath := filepath.Join(dir, "package.json")
-	b, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return types.Record{}, err
-	}
-
 	var raw map[string]any
-	if err := json.Unmarshal(b, &raw); err != nil {
+	if err := json.Unmarshal(manifest, &raw); err != nil {
 		return types.Record{}, fmt.Errorf("parse: %w", err)
 	}
 

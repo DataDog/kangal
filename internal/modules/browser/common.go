@@ -8,10 +8,8 @@ package browser
 
 import (
 	"context"
-	"crypto/sha1"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,106 +21,34 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 // --- File Operations ---
 
-// OpenRegularNoFollow opens path for reading without following a final
-// symbolic link (R18). O_NONBLOCK stops the open from waiting on a FIFO. The
-// open file must be a regular file and must be the file that Lstat saw before
-// the open.
-//
-// A symbolic link or another entry that is not a regular file (a FIFO, a
-// device or a socket) is not opened. The error then names the entry type,
-// and for a link it also names the link target.
+// OpenRegularNoFollow opens path without following a final symbolic link.
+// It is a wrapper for safefile.OpenRegularNoFollow (R19).
 func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
-	before, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if before.Mode()&os.ModeSymlink != 0 {
-		target, linkErr := os.Readlink(path)
-		if linkErr != nil {
-			return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("a symbolic link is not followed (readlink: %w)", linkErr)}
-		}
-		return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("a symbolic link to %q is not followed", target)}
-	}
-	if !before.Mode().IsRegular() {
-		return nil, before, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode %s)", before.Mode())}
-	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), path)
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode %s)", fi.Mode())}
-	}
-	if !os.SameFile(before, fi) {
-		_ = f.Close()
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: errors.New("the file changed between lstat and open")}
-	}
-	return f, fi, nil
+	return safefile.OpenRegularNoFollow(path)
 }
 
-// TruncatedError reports a file that is larger than the read limit. Raw
-// keeps all the bytes that Kangal read, which is the first Limit bytes of
-// the file (R16). Size is the file size, or the number of bytes seen when
-// the file grew while Kangal read it.
-type TruncatedError struct {
-	Path  string
-	Raw   []byte
-	Size  int64
-	Limit int64
-}
+// TruncatedError reports a file that is larger than the read limit. It is
+// safefile.TruncatedError (R19).
+type TruncatedError = safefile.TruncatedError
 
-func (e *TruncatedError) Error() string {
-	return fmt.Sprintf("%s: the file is larger than the read limit of %d bytes; Kangal kept the first %d bytes", e.Path, e.Limit, len(e.Raw))
-}
-
-// ReadRegularNoFollow reads the regular file at path through
-// OpenRegularNoFollow (R18). It reads at most limit bytes (BOUNDS). When the
-// file is larger, it returns the first limit bytes and a *TruncatedError
-// that keeps them.
+// ReadRegularNoFollow reads at most limit bytes of the regular file at path.
+// It is a wrapper for safefile.ReadRegularNoFollow (R19).
 func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
-	f, fi, err := OpenRegularNoFollow(path)
-	if err != nil {
-		return nil, fi, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return raw, fi, err
-	}
-	if int64(len(raw)) > limit {
-		size := max(fi.Size(), int64(len(raw)))
-		raw = raw[:limit]
-		return raw, fi, &TruncatedError{Path: path, Raw: raw, Size: size, Limit: limit}
-	}
-	return raw, fi, nil
+	return safefile.ReadRegularNoFollow(path, limit)
 }
 
 // AddTruncatedBytes keeps the bytes of a file that is larger than the read
-// limit on data (R16, R11). It writes <field>_base64, <field>_sha1 and
-// <field>_original_length for the bytes that Kangal read, as
-// AddUnparsedBytes does. It also writes <field>_file_size,
-// <field>_truncated, skip_reason and evidence_partial.
+// limit on data. It is a wrapper for safefile.AddTruncatedBytes (R19).
 func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
-	AddUnparsedBytes(data, field, te.Raw, nil)
-	data[field+"_file_size"] = te.Size
-	data[field+"_truncated"] = true
-	data["skip_reason"] = fmt.Sprintf("the file is larger than the read limit of %d bytes", te.Limit)
-	data["evidence_partial"] = true
+	safefile.AddTruncatedBytes(data, field, te)
 }
 
 // QuoteIdentifier quotes name as a SQLite identifier. It puts name in
@@ -228,17 +154,10 @@ type UnparsedError struct {
 func (e *UnparsedError) Error() string { return e.Err.Error() }
 func (e *UnparsedError) Unwrap() error { return e.Err }
 
-// AddUnparsedBytes keeps raw on data as <field>_base64, <field>_sha1 and
-// <field>_original_length, and keeps the decode error as parse_error (R16).
-// The output writer splits a record that is too large into chunks.
+// AddUnparsedBytes keeps raw and the decode error on data. It is a wrapper
+// for safefile.AddUnparsedBytes (R19).
 func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr error) {
-	sum := sha1.Sum(raw)
-	data[field+"_base64"] = base64.StdEncoding.EncodeToString(raw)
-	data[field+"_sha1"] = hex.EncodeToString(sum[:])
-	data[field+"_original_length"] = len(raw)
-	if parseErr != nil {
-		data["parse_error"] = parseErr.Error()
-	}
+	safefile.AddUnparsedBytes(data, field, raw, parseErr)
 }
 
 // --- SQLite Utilities ---
