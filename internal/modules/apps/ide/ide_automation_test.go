@@ -348,7 +348,8 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStreamMalformedContentEmitsPartialStatus(t *testing.T) {
+// The raw content is kept, so a parse failure is a neutral count (R4).
+func TestIDEAutomationStreamMalformedContentKeepsRawAndCompletes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
 	const malformed = `{"on_save":`
 	if err := os.WriteFile(path, []byte(malformed), 0o640); err != nil {
@@ -364,7 +365,10 @@ func TestIDEAutomationStreamMalformedContentEmitsPartialStatus(t *testing.T) {
 	if records[0].Data["content_raw"] != malformed || records[0].Data["content_error"] == nil {
 		t.Errorf("malformed evidence = %#v", records[0].Data)
 	}
-	if records[1].Data["parse_errors"] != 1 || records[1].Data["partial"] != true {
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if records[1].Data["content_unparsed_count"] != 1 || records[1].Data["partial"] != false {
 		t.Errorf("malformed status = %#v", records[1].Data)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
@@ -394,6 +398,14 @@ func TestIDEAutomationStreamSymlinkIsNotFollowed(t *testing.T) {
 	}
 	if _, ok := evidence["content"]; ok {
 		t.Error("symlink target content was parsed")
+	}
+	// The symlink record has evidence_partial: true, so the status is partial (R5).
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if status := records[1].Data; evidence["evidence_partial"] != true ||
+		status["evidence_partial_emitted"] != 1 || status["partial"] != true {
+		t.Errorf("symlink status = %#v, want a partial status", status)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }

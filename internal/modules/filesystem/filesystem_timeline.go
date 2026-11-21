@@ -82,7 +82,7 @@ func (m module) Stream(
 
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		return timelineSourceFailure(ctx, st, snapshot, stats, "acquire", err)
+		return timelineSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	log.Debug().Msg("filesystem_timeline: starting collection")
@@ -132,7 +132,7 @@ func (m module) Stream(
 		return finishTimeline(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		return timelineSourceFailure(ctx, st, snapshot, stats, "consume", consumeErr)
+		return timelineSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
 
 	// Prepare and fatal walk failures are terminal summary fields, not
@@ -174,21 +174,18 @@ func (m module) Stream(
 }
 
 // timelineSourceFailure records a failed stage of the shared filesystem
-// source. It writes the error to source_errors["filesystem"], emits one
-// collection_error record and then the status record. The module result is
-// the source error.
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is the source error.
 func timelineSourceFailure(
 	ctx context.Context,
 	st *collection.Status,
-	snapshot collection.Snapshot,
 	stats *timelineStats,
 	stage string,
 	sourceErr error,
 ) error {
 	log.Debug().Err(sourceErr).Str("stage", stage).Msg("filesystem_timeline: filesystem source failed")
-	text := stage + ": " + sourceErr.Error()
-	st.SourceError("filesystem", text)
-	if err := st.Emit(timelineCollectionErrorRecord(snapshot, text)); err != nil {
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
 		return finishTimeline(ctx, st, stats, err)
 	}
 	return finishTimeline(ctx, st, stats, sourceErr)
@@ -204,28 +201,6 @@ func finishTimeline(ctx context.Context, st *collection.Status, stats *timelineS
 	st.Add("object_type_unavailable_emitted", stats.objectTypeUnavailable)
 	st.Add("event_time_fallback_emitted", stats.eventTimeFallback)
 	return st.Finish(ctx, err)
-}
-
-// timelineCollectionErrorRecord is the collection_error record of a failed
-// filesystem source stage.
-func timelineCollectionErrorRecord(snapshot collection.Snapshot, text string) types.Record {
-	now := time.Now().UTC()
-	return types.Record{
-		Module:        filesystemTimelineModuleName,
-		Category:      filesystemTimelineCategory,
-		CollectionID:  snapshot.CollectionID(),
-		Hostname:      snapshot.Hostname(),
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection_time (source error)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      "filesystem",
-			"error":       text,
-		},
-	}
 }
 
 func timelineEntryRecord(

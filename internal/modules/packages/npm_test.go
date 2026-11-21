@@ -389,10 +389,13 @@ func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *tes
 		t.Fatalf("status records = %d, want 1", len(statuses))
 	}
 	status := statuses[0].Data
-	// An unexpanded package link is the no-follow policy, as a symlink that
-	// the walker does not follow. It does not make the status partial.
+	// The packages under an unexpanded package link are not in the output.
+	// The record has evidence_partial: true, so the status is partial (R5).
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
 	if status["packages_emitted"] != 1 || status["evidence_partial_emitted"] != 1 || status["symlinks_emitted"] != 1 ||
-		status["unexpanded_package_links_emitted"] != 1 || status["partial"] != false {
+		status["unexpanded_package_links_emitted"] != 1 || status["partial"] != true {
 		t.Errorf("status = %#v, want one package symlink with unexpanded children", status)
 	}
 }
@@ -560,6 +563,9 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 	}
 	fields := map[string]bool{}
 	for _, record := range ordinary {
+		// A manifest that does not parse keeps its raw bytes, so the parse
+		// failure alone does not make its record partial (R4). This
+		// record is partial because of its installed_by lookup error.
 		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != true {
 			t.Errorf("partial record lacks complete provenance: %#v", record.Data)
 		}
@@ -575,7 +581,7 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 		}
 	}
 	status := statuses[0].Data
-	if status["partial"] != true || status["evidence_partial_emitted"] != 5 || status["parse_errors"] != 1 || status["validation_errors"] != 1 {
+	if status["partial"] != true || status["evidence_partial_emitted"] != 5 || status["manifest_unparsed_count"] != 1 || status["validation_errors"] != 1 {
 		t.Errorf("status = %#v", status)
 	}
 	observationError, ok := ordinary[0].Data["observation_error"].(string)
@@ -737,8 +743,11 @@ func TestNPMStreamRejectsAndPreservesInvalidUTF8Manifest(t *testing.T) {
 		t.Errorf("manifest = %#v, want no silently repaired parsed manifest", ordinary[0].Data["manifest"])
 	}
 	assertNPMSerializedManifestRaw(t, ordinary[0], content, "base64")
-	if statuses[0].Data["parse_errors"] != 1 || statuses[0].Data["partial"] != true {
-		t.Errorf("status = %#v, want one partial parse error", statuses[0].Data)
+	if ordinary[0].Data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false: the raw manifest is kept", ordinary[0].Data["evidence_partial"])
+	}
+	if statuses[0].Data["manifest_unparsed_count"] != 1 || statuses[0].Data["partial"] != false {
+		t.Errorf("status = %#v, want one unparsed manifest and no partial status", statuses[0].Data)
 	}
 }
 

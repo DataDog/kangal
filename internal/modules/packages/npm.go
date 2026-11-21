@@ -80,7 +80,6 @@ type npmStats struct {
 	candidates         int
 	evidenceRecords    int
 	packageRecords     int
-	partialRecords     int
 	observationErrors  int
 	anchors            int
 	scopeContainers    int
@@ -89,7 +88,7 @@ type npmStats struct {
 	nonRegular         int
 	openErrors         int
 	readErrors         int
-	parseErrors        int
+	manifestUnparsed   int
 	validationErrors   int
 	integrityErrors    int
 	truncatedManifests int
@@ -108,7 +107,7 @@ type npmOutcome struct {
 	nonRegular        bool
 	openError         bool
 	readError         bool
-	parseError        bool
+	manifestUnparsed  bool
 	validationError   bool
 	integrityError    bool
 	truncated         bool
@@ -118,9 +117,6 @@ type npmOutcome struct {
 func (s *npmStats) apply(outcome npmOutcome) {
 	if outcome.packageRecord {
 		s.packageRecords++
-	}
-	if outcome.partial {
-		s.partialRecords++
 	}
 	if outcome.observationError {
 		s.observationErrors++
@@ -146,8 +142,8 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	if outcome.readError {
 		s.readErrors++
 	}
-	if outcome.parseError {
-		s.parseErrors++
+	if outcome.manifestUnparsed {
+		s.manifestUnparsed++
 	}
 	if outcome.validationError {
 		s.validationErrors++
@@ -186,7 +182,7 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 	}
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		return npmSourceFailure(ctx, st, stats, hostname, "acquire: "+err.Error(), err)
+		return npmSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	installedByNames := newNPMBoundedCache[npmInstalledByCacheEntry](npmNameCacheCapacity)
@@ -210,59 +206,54 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 		stats.evidenceRecords++
 		return nil
 	}})
-	st.AddFilesystemSummary(summary)
-
 	var sinkErr *collection.SinkError
 	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		st.AddFilesystemSummary(summary)
 		return finishNPM(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		return npmSourceFailure(ctx, st, stats, hostname, "consume: "+consumeErr.Error(), consumeErr)
+		st.AddFilesystemSummary(summary)
+		return npmSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
-	// AddFilesystemSummary wrote the prepare and walk errors to
-	// source_errors. Each one also gets a collection_error record.
-	for _, text := range npmFilesystemSummaryErrors(summary) {
-		if err := st.Emit(npmCollectionErrorRecord(hostname, text)); err != nil {
-			return finishNPM(ctx, st, stats, err)
-		}
+	if err := addNPMFilesystemSummary(st, summary); err != nil {
+		return finishNPM(ctx, st, stats, err)
 	}
 	log.Debug().Int("candidates_count", stats.candidates).Int("packages_emitted", stats.packageRecords).
-		Int("evidence_partial_emitted", stats.partialRecords).Msg("npm_packages: collection complete")
+		Msg("npm_packages: collection complete")
 	return finishNPM(ctx, st, stats, nil)
 }
 
-// npmSourceFailure records a failed stage of the shared filesystem source. It
-// writes text to source_errors["filesystem"], emits one collection_error
-// record and then the status record. The module result is sourceErr.
-func npmSourceFailure(ctx context.Context, st *collection.Status, stats *npmStats, hostname, text string, sourceErr error) error {
-	log.Debug().Err(sourceErr).Msg("npm_packages: filesystem source failed")
-	st.SourceError("filesystem", text)
-	if err := st.Emit(npmCollectionErrorRecord(hostname, text)); err != nil {
+// npmSourceFailure records a failed stage of the shared filesystem source.
+// st.SourceFailure writes "<stage>: <err>" to source_errors["filesystem"] and
+// emits one collection_error record. Then the status record follows. The
+// module result is sourceErr.
+func npmSourceFailure(ctx context.Context, st *collection.Status, stats *npmStats, stage string, sourceErr error) error {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("npm_packages: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
 		return finishNPM(ctx, st, stats, err)
 	}
 	return finishNPM(ctx, st, stats, sourceErr)
 }
 
-// npmFilesystemSummaryErrors returns the prepare and walk errors of the shared
-// walker summary, with the same text as in source_errors.
-func npmFilesystemSummaryErrors(summary collection.FilesystemSummary) []string {
-	var texts []string
-	if summary.PrepareError != "" {
-		texts = append(texts, "prepare: "+summary.PrepareError)
+// addNPMFilesystemSummary writes the shared walker summary to the status. A
+// prepare or walk error of the walker is a failed stage of the filesystem
+// source: st.SourceFailure writes it to source_errors["filesystem"] and emits
+// its collection_error record. The summary goes to AddFilesystemSummary
+// without these errors, so that source_errors holds each text one time. It
+// returns the error of Emit.
+func addNPMFilesystemSummary(st *collection.Status, summary collection.FilesystemSummary) error {
+	prepareErr, walkErr := summary.PrepareError, summary.WalkError
+	summary.PrepareError, summary.WalkError = "", ""
+	st.AddFilesystemSummary(summary)
+	for _, failure := range []struct{ stage, text string }{{"prepare", prepareErr}, {"walk", walkErr}} {
+		if failure.text == "" {
+			continue
+		}
+		if err := st.SourceFailure("filesystem", "", failure.stage, errors.New(failure.text)); err != nil {
+			return err
+		}
 	}
-	if summary.WalkError != "" {
-		texts = append(texts, "walk: "+summary.WalkError)
-	}
-	return texts
-}
-
-// npmCollectionErrorRecord is the collection_error record of a failed
-// filesystem source stage.
-func npmCollectionErrorRecord(hostname, text string) types.Record {
-	now := time.Now().UTC()
-	return types.Record{Module: npmModuleName, Category: npmModuleCategory, Hostname: hostname, Collected: now,
-		EventTime: now, EventTimeDesc: "collection_time (source error)", Tool: "kangal", ToolVersion: types.Version,
-		Data: map[string]any{"record_kind": collection.ErrorRecordKind, "source": "filesystem", "error": text}}
+	return nil
 }
 
 // finishNPM adds the module counters and writes the status record.
@@ -282,7 +273,7 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"non_regular_emitted", stats.nonRegular},
 		{"open_errors", stats.openErrors},
 		{"read_errors", stats.readErrors},
-		{"parse_errors", stats.parseErrors},
+		{"manifest_unparsed_count", stats.manifestUnparsed},
 		{"validation_errors", stats.validationErrors},
 		{"integrity_errors", stats.integrityErrors},
 		{"truncated_manifests_skipped", stats.truncatedManifests},
@@ -523,10 +514,11 @@ func inspectNPMCandidate(
 	if readErr == nil && !readResult.truncated {
 		raw, err := decodeNPMManifest(readResult.retained)
 		if err != nil {
+			// The raw manifest is kept, so a parse failure alone does
+			// not make the record partial.
 			data["parse_error"] = err.Error()
 			addNPMManifestRaw(data, readResult.retained)
-			data["evidence_partial"] = true
-			outcome.partial, outcome.parseError = true, true
+			outcome.manifestUnparsed = true
 		} else {
 			addNPMManifestData(data, raw)
 			name, nameOK := raw["name"].(string)

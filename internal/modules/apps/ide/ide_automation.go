@@ -65,7 +65,7 @@ type ideAutomationStats struct {
 	symlinks            int
 	nonRegular          int
 	readErrors          int
-	parseErrors         int
+	contentUnparsed     int
 	truncatedFiles      int
 	integrityIssueCount int
 }
@@ -94,7 +94,7 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 	}
 	handle, err := run.Filesystem(ia.Name())
 	if err != nil {
-		return ideAutomationSourceFailure(ctx, st, stats, hostname, "acquire: "+err.Error(), err)
+		return ideAutomationSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	summary, consumeErr := handle.Consume(ctx, collection.FilesystemCallbacks{Candidate: func(candidate collection.FilesystemCandidate) error {
@@ -114,21 +114,17 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		stats.evidenceRecords++
 		return nil
 	}})
-	st.AddFilesystemSummary(summary)
-
 	var sinkErr *collection.SinkError
 	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		st.AddFilesystemSummary(summary)
 		return finishIDEAutomation(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		return ideAutomationSourceFailure(ctx, st, stats, hostname, "consume: "+consumeErr.Error(), consumeErr)
+		st.AddFilesystemSummary(summary)
+		return ideAutomationSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
-	// AddFilesystemSummary wrote the prepare and walk errors to
-	// source_errors. Each one also gets a collection_error record.
-	for _, text := range ideFilesystemSummaryErrors(summary) {
-		if err := st.Emit(ideCollectionErrorRecord(hostname, text)); err != nil {
-			return finishIDEAutomation(ctx, st, stats, err)
-		}
+	if err := addIDEFilesystemSummary(st, summary); err != nil {
+		return finishIDEAutomation(ctx, st, stats, err)
 	}
 
 	log.Debug().
@@ -138,7 +134,7 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		Int("symlinks_emitted", stats.symlinks).
 		Int("non_regular_emitted", stats.nonRegular).
 		Int("read_errors", stats.readErrors).
-		Int("parse_errors", stats.parseErrors).
+		Int("content_unparsed_count", stats.contentUnparsed).
 		Int("truncated_files_skipped", stats.truncatedFiles).
 		Int("integrity_errors", stats.integrityIssueCount).
 		Int("source_issue_count", summary.IssueCount).
@@ -148,56 +144,42 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 }
 
 // ideAutomationSourceFailure records a failed stage of the shared filesystem
-// source. It writes text to source_errors["filesystem"], emits one
-// collection_error record and then the status record. The module result is
-// sourceErr.
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is sourceErr.
 func ideAutomationSourceFailure(
 	ctx context.Context,
 	st *collection.Status,
 	stats *ideAutomationStats,
-	hostname, text string,
+	stage string,
 	sourceErr error,
 ) error {
-	log.Debug().Err(sourceErr).Msg("ide_automation: filesystem source failed")
-	st.SourceError("filesystem", text)
-	if err := st.Emit(ideCollectionErrorRecord(hostname, text)); err != nil {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("ide_automation: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
 		return finishIDEAutomation(ctx, st, stats, err)
 	}
 	return finishIDEAutomation(ctx, st, stats, sourceErr)
 }
 
-// ideFilesystemSummaryErrors returns the prepare and walk errors of the
-// shared walker summary, with the same text as in source_errors.
-func ideFilesystemSummaryErrors(summary collection.FilesystemSummary) []string {
-	var texts []string
-	if summary.PrepareError != "" {
-		texts = append(texts, "prepare: "+summary.PrepareError)
+// addIDEFilesystemSummary writes the shared walker summary to the status. A
+// prepare or walk error of the walker is a failed stage of the filesystem
+// source: st.SourceFailure writes it to source_errors["filesystem"] and emits
+// its collection_error record. The summary goes to AddFilesystemSummary
+// without these errors, so that source_errors holds each text one time. It
+// returns the error of Emit.
+func addIDEFilesystemSummary(st *collection.Status, summary collection.FilesystemSummary) error {
+	prepareErr, walkErr := summary.PrepareError, summary.WalkError
+	summary.PrepareError, summary.WalkError = "", ""
+	st.AddFilesystemSummary(summary)
+	for _, failure := range []struct{ stage, text string }{{"prepare", prepareErr}, {"walk", walkErr}} {
+		if failure.text == "" {
+			continue
+		}
+		if err := st.SourceFailure("filesystem", "", failure.stage, errors.New(failure.text)); err != nil {
+			return err
+		}
 	}
-	if summary.WalkError != "" {
-		texts = append(texts, "walk: "+summary.WalkError)
-	}
-	return texts
-}
-
-// ideCollectionErrorRecord is the collection_error record of a failed
-// filesystem source stage.
-func ideCollectionErrorRecord(hostname, text string) types.Record {
-	now := time.Now().UTC()
-	return types.Record{
-		Module:        ideAutomationModuleName,
-		Category:      ideAutomationCategory,
-		Hostname:      hostname,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection_time (source error)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      "filesystem",
-			"error":       text,
-		},
-	}
+	return nil
 }
 
 // finishIDEAutomation adds the module counters and writes the status record.
@@ -208,7 +190,7 @@ func finishIDEAutomation(ctx context.Context, st *collection.Status, stats *ideA
 	st.Add("symlinks_emitted", stats.symlinks)
 	st.Add("non_regular_emitted", stats.nonRegular)
 	st.Add("read_errors", stats.readErrors)
-	st.Add("parse_errors", stats.parseErrors)
+	st.Add("content_unparsed_count", stats.contentUnparsed)
 	st.Add("truncated_files_skipped", stats.truncatedFiles)
 	st.Add("integrity_errors", stats.integrityIssueCount)
 	return st.Finish(ctx, err)
@@ -239,7 +221,7 @@ func (s *ideAutomationStats) apply(outcome ideCandidateOutcome) {
 		s.readErrors++
 	}
 	if outcome.parseError {
-		s.parseErrors++
+		s.contentUnparsed++
 	}
 	if outcome.truncated {
 		s.truncatedFiles++

@@ -47,3 +47,32 @@ func TestGitHooksConsumeFailureEmitsStatus(t *testing.T) {
 		t.Fatalf("status = %#v, want a failed status with the consume error", status)
 	}
 }
+
+// The test omits t.Parallel(): isolateGitHooksConfigScopes sets package seams.
+func TestGitHooksWalkerErrorsEmitCollectionErrors(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
+		summary: collection.FilesystemSummary{PrepareError: "roots unavailable", WalkError: "walk stopped"},
+	})
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 3 ||
+		records[0].Data["error"] != "prepare: roots unavailable" ||
+		records[1].Data["error"] != "walk: walk stopped" ||
+		records[0].EventTimeDesc != collection.ErrorEventTimeDesc {
+		t.Fatalf("records = %#v, want two collection_error records and the status", records)
+	}
+	status := records[2].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != "prepare: roots unavailable; walk: walk stopped" || status["partial"] != true {
+		t.Fatalf("status = %#v, want each walker error one time in source_errors", status)
+	}
+}

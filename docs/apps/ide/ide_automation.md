@@ -42,11 +42,11 @@ This module adds:
 - `symlinks_emitted`: symlink records. The module does not follow the link.
 - `non_regular_emitted`: records for entries that are not regular files.
 - `read_errors`: candidates with an open, initial stat, pre-read identity, read or close failure.
-- `parse_errors`: candidates that are not valid JSON or JSONC.
+- `content_unparsed_count`: candidates that are not valid JSON or JSONC. The raw content is in `content_raw`, so this count does not make the status partial.
 - `truncated_files_skipped`: files larger than the 8 MiB retained prefix. The content after the prefix is not in the output.
 - `integrity_errors`: identity and read-length issues of all candidates.
 
-An expected `symlink_not_followed` policy event alone does not make the status partial. The matching symlink record still has `evidence_partial: true`.
+A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although its walker `symlink_not_followed` issue alone does not.
 
 ## Data formatting
 

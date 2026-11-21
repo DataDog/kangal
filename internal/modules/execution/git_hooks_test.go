@@ -360,6 +360,14 @@ func TestGitHooksStreamDeduplicatesRepeatedCandidate(t *testing.T) {
 	if got := len(recordsByType(records, "hook")); got != 1 {
 		t.Fatalf("hook records = %d, want 1", got)
 	}
+	excluded := recordsByType(records, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0].Data["path"] != gitDir || excluded[0].SourcePath != gitDir ||
+		excluded[0].Data["reason"] == "" {
+		t.Fatalf("excluded_entry records = %#v, want one for the duplicate .git entry", excluded)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
 	statusRecords := recordsByType(records, "collection_status")
 	if len(statusRecords) != 1 {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))

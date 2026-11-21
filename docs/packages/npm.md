@@ -144,8 +144,9 @@ diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
 buffer, its complete byte length and SHA-1 remain available, and the module does
 not parse an incomplete JSON prefix. Missing, unreadable, non-regular,
-malformed, changed, or truncated manifests produce partial records with the
-available raw and metadata evidence. When retained manifest bytes are valid
+changed, or truncated manifests produce partial records with the
+available raw and metadata evidence. A malformed manifest keeps its full raw
+bytes, so the parse failure alone does not make the record partial. When retained manifest bytes are valid
 UTF-8, `manifest_raw` contains readable text and `manifest_raw_encoding` is
 `utf-8`. When they are not valid UTF-8, `manifest_raw` contains base64 and the
 encoding field is `base64`. When present, `manifest_retained_bytes` counts the
@@ -191,7 +192,6 @@ This module adds:
 - `candidates_count`: candidates that the module inspected.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: manifests with a non-empty string name and version. Valid local project manifests are included.
-- `evidence_partial_emitted`: `package` records with `evidence_partial: true`.
 - `anchors_emitted`: candidates with the local anchor discovery role.
 - `scope_containers_emitted`: direct scope entries that are not directories. The module does not expand them.
 - `unexpanded_package_links_emitted`: package-slot links. The parser does not list the target packages, also when it can read the target manifest.
@@ -200,13 +200,13 @@ This module adds:
 - `observation_errors`: candidates with a shared-observation error.
 - `open_errors`: candidates with a directory-open error.
 - `read_errors`: candidates with a manifest-read or close error.
-- `parse_errors`: candidates with a manifest JSON error.
+- `manifest_unparsed_count`: manifests that are not valid JSON. The full raw manifest is in `manifest_raw`, so this count does not make the status partial.
 - `validation_errors`: manifests without a non-empty string name or version.
 - `integrity_errors`: candidates with an integrity diagnostic.
 - `truncated_manifests_skipped`: manifests larger than the 8 MiB retained-content limit.
 - `installed_by_lookup_errors`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads.
 
-Scope containers, package-slot links and non-regular entries are coverage boundaries by design. They do not make the status partial. Each such record still has `evidence_partial: true`. Expected provider no-follow issues alone also do not make the status partial.
+Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
 
 ## Data formatting
 
@@ -545,7 +545,7 @@ A candidate can produce partial evidence when the walker observation is
 incomplete, a package-slot link target subtree is not expanded, a package-slot
 link is unsafe, a candidate is not a directory, a direct scope container cannot
 be expanded, the package or manifest cannot be opened safely, the manifest
-changes during collection, the read fails, JSON is malformed, required package
+changes during collection, the read fails, required package
 identity is absent, a parent name exceeds the 4 KiB attribution limit, another
 parent-attribution read, parse, validation, integrity, or storage diagnostic
 occurs, or the manifest exceeds the 8 MiB retained-content limit. The record keeps the complete walker observation, the original path, available
@@ -742,7 +742,7 @@ The module could not read, resolve, or safely validate a package-slot link.
 
 **Source:** Module candidate processing
 
-The kept full manifest was not valid JSON.
+The kept full manifest was not valid JSON. The full raw manifest is in `manifest_raw`, so this field alone does not set `evidence_partial`.
 
 ### `data.validation_errors`
 

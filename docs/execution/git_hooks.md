@@ -36,9 +36,13 @@ Shared global and system hook directories are inventoried once by canonical path
 
 One `.git` candidate that could not be resolved. Its timestamp is a missing-time sentinel.
 
+### `excluded_entry`
+
+One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` tells why the module left it out. The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
+
 ### `collection_error`
 
-One failed source. `data.source` is `filesystem` for a failed stage of the shared filesystem source. `data.error` then starts with the stage: `acquire:`, `consume:`, `prepare:` or `walk:`. `data.source` is `xcode-select` when the collector cannot read `/var/db/xcode_select_link` as a symlink, for a reason other than "not exist". `data.path` is then the link path. The same text is in `source_errors` of the status record, under the same source name.
+One failed source. `data.source` is `filesystem` for a failed stage of the shared filesystem source. `data.error` then starts with the stage: `acquire:`, `consume:`, `prepare:` or `walk:`. `data.source` is `xcode-select` when the collector cannot read `/var/db/xcode_select_link` as a symlink, for a reason other than "not exist". `data.error` then starts with `readlink:` and `data.path` is the link path. The same text is in `source_errors` of the status record, under the same source name.
 
 ### `collection_status`
 
@@ -52,7 +56,7 @@ This module adds:
 - `repositories_emitted`, `hooks_emitted`: records written of each kind.
 - `resolve_errors`: `repo_resolve_error` records written.
 - `observation_errors`: candidates whose shared observation has an error.
-- `duplicate_repositories_excluded`: candidates that work-tree deduplication left out.
+- `duplicate_repositories_excluded`: `excluded_entry` records written. Each one is a candidate that work-tree deduplication left out.
 - `parser_errors`: the sum of the parser counters below.
 - `hook_read_errors`, `hook_directory_errors`, `modules_walk_errors`: the sums of `hooks_read_error_count`, `hooks_dir_read_error_count` and `modules_walk_error_count` of the repository records.
 - `config_truncated_skipped`: repository records with `core_hooks_path_config_truncated: true`.
@@ -69,7 +73,7 @@ Symlink-not-followed issues alone do not make the status partial.
 ## Data formatting
 
 - **Record schema**: The module emits `repository`, `hook`,
-  `repo_resolve_error`, `collection_error`, and `collection_status` record types. A resolved
+  `repo_resolve_error`, `excluded_entry`, `collection_error`, and `collection_status` record types. A resolved
   repository has one **repository** record plus one **hook** record per
   inventoried hook, including placeholder rows. Hook records correlate back to
   their repository record through **`repository_path`** (plus
@@ -169,7 +173,7 @@ The `data` fields below are grouped by record type. **Correlation fields** (**`r
 
 **Source:** Derived — record discriminator
 
-`"repository"` on a repository summary record. The full set of values the module emits is `repository`, `hook`, `repo_resolve_error`, `collection_error`, and `collection_status`.
+`"repository"` on a repository summary record. The full set of values the module emits is `repository`, `hook`, `repo_resolve_error`, `excluded_entry`, `collection_error`, and `collection_status`.
 
 **hook record (`record_kind: hook`)**
 

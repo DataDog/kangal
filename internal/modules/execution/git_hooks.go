@@ -367,7 +367,6 @@ type gitHooksStats struct {
 	hooks                       int
 	resolveErrors               int
 	observationErrors           int
-	duplicateRepos              int
 	evidenceRecords             int
 	hookReadErrors              int
 	hookDirectoryErrors         int
@@ -819,7 +818,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 	}, fn)
 	stats := &gitHooksStats{}
 	if ctx.Err() != nil {
-		return finishGitHooks(ctx, st, stats, hostname, nil)
+		return finishGitHooks(ctx, st, stats, nil)
 	}
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
@@ -828,7 +827,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		rc := newRunConfigCache()
 		rc.systemConfig()
 		stats.recordSystemConfigState(rc)
-		return gitHooksSourceFailure(ctx, st, stats, hostname, "acquire: "+err.Error(), err)
+		return gitHooksSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	seenWorkTrees := make(map[string]struct{})
@@ -922,8 +921,8 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			if validationErr := access.validateAndClose(candidate, "git-entry-duplicate"); validationErr != nil {
 				return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, "git_entry_integrity", validationErr)
 			}
-			stats.duplicateRepos++
-			return nil
+			return st.Excluded("duplicate_repositories_excluded", gitEntryPath,
+				"the .git entry resolves to the work tree of a repository that is already collected")
 		}
 
 		gitDir, err := access.resolveGitDirectory()
@@ -962,79 +961,70 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		return nil
 	}})
 	stats.recordSystemConfigState(runCfg)
-	st.AddFilesystemSummary(summary)
 
 	var sinkErr *collection.SinkError
 	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
-		return finishGitHooks(ctx, st, stats, hostname, consumeErr)
+		st.AddFilesystemSummary(summary)
+		return finishGitHooks(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		return gitHooksSourceFailure(ctx, st, stats, hostname, "consume: "+consumeErr.Error(), consumeErr)
+		st.AddFilesystemSummary(summary)
+		return gitHooksSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
-	// AddFilesystemSummary wrote the prepare and walk errors to
-	// source_errors. Each one also gets a collection_error record.
-	for _, text := range gitHooksFilesystemSummaryErrors(summary) {
-		if err := st.Emit(gitHooksCollectionErrorRecord(hostname, "filesystem", "", text)); err != nil {
-			return finishGitHooks(ctx, st, stats, hostname, err)
-		}
+	if err := addGitHooksFilesystemSummary(st, summary); err != nil {
+		return finishGitHooks(ctx, st, stats, err)
 	}
 
 	log.Debug().Int("candidates_count", stats.candidates).Int("repositories_emitted", stats.repositories).Int("hooks_emitted", stats.hooks).Msg("git_hooks: collection complete")
-	return finishGitHooks(ctx, st, stats, hostname, nil)
+	return finishGitHooks(ctx, st, stats, nil)
 }
 
 // gitHooksSourceFailure records a failed stage of the shared filesystem
-// source. It writes text to source_errors["filesystem"], emits one
-// collection_error record and then the status record. The module result is
-// sourceErr.
-func gitHooksSourceFailure(ctx context.Context, st *collection.Status, stats *gitHooksStats, hostname, text string, sourceErr error) error {
-	log.Debug().Err(sourceErr).Msg("git_hooks: filesystem source failed")
-	st.SourceError("filesystem", text)
-	if err := st.Emit(gitHooksCollectionErrorRecord(hostname, "filesystem", "", text)); err != nil {
-		return finishGitHooks(ctx, st, stats, hostname, err)
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is sourceErr.
+func gitHooksSourceFailure(ctx context.Context, st *collection.Status, stats *gitHooksStats, stage string, sourceErr error) error {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("git_hooks: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
+		return finishGitHooks(ctx, st, stats, err)
 	}
-	return finishGitHooks(ctx, st, stats, hostname, sourceErr)
+	return finishGitHooks(ctx, st, stats, sourceErr)
 }
 
-// gitHooksFilesystemSummaryErrors returns the prepare and walk errors of the
-// shared walker summary, with the same text as in source_errors.
-func gitHooksFilesystemSummaryErrors(summary collection.FilesystemSummary) []string {
-	var texts []string
-	if summary.PrepareError != "" {
-		texts = append(texts, "prepare: "+summary.PrepareError)
+// addGitHooksFilesystemSummary writes the shared walker summary to the
+// status. A prepare or walk error of the walker is a failed stage of the
+// filesystem source: st.SourceFailure writes it to
+// source_errors["filesystem"] and emits its collection_error record. The
+// summary goes to AddFilesystemSummary without these errors, so that
+// source_errors holds each text one time. It returns the error of Emit.
+func addGitHooksFilesystemSummary(st *collection.Status, summary collection.FilesystemSummary) error {
+	prepareErr, walkErr := summary.PrepareError, summary.WalkError
+	summary.PrepareError, summary.WalkError = "", ""
+	st.AddFilesystemSummary(summary)
+	for _, failure := range []struct{ stage, text string }{{"prepare", prepareErr}, {"walk", walkErr}} {
+		if failure.text == "" {
+			continue
+		}
+		if err := st.SourceFailure("filesystem", "", failure.stage, errors.New(failure.text)); err != nil {
+			return err
+		}
 	}
-	if summary.WalkError != "" {
-		texts = append(texts, "walk: "+summary.WalkError)
-	}
-	return texts
-}
-
-// gitHooksCollectionErrorRecord is the collection_error record of one failed
-// source. path is optional.
-func gitHooksCollectionErrorRecord(hostname, source, path, text string) types.Record {
-	now := time.Now().UTC()
-	data := map[string]any{
-		"record_kind": collection.ErrorRecordKind,
-		"source":      source,
-		"error":       text,
-	}
-	if path != "" {
-		data["path"] = path
-	}
-	return newGitHooksRecord(hostname, path, now, "collection_time (source error)", "", data)
+	return nil
 }
 
 // finishGitHooks writes the xcode-select failure, adds the module fields and
-// writes the status record. The collection_error record of the xcode-select
-// failure is emitted only while the context is live.
-func finishGitHooks(ctx context.Context, st *collection.Status, stats *gitHooksStats, hostname string, err error) error {
+// writes the status record. st.SourceFailure emits the collection_error
+// record of the xcode-select failure only while the context is live. After
+// a cancel, the failure goes only to source_errors.
+func finishGitHooks(ctx context.Context, st *collection.Status, stats *gitHooksStats, err error) error {
 	if text := stats.xcodeSelectLinkError; text != "" {
-		st.SourceError("xcode-select", text)
 		if ctx.Err() == nil {
 			link := currentGitHooksSystemPaths().xcodeSelectLink
-			if emitErr := st.Emit(gitHooksCollectionErrorRecord(hostname, "xcode-select", link, text)); emitErr != nil {
+			if emitErr := st.SourceFailure("xcode-select", link, "readlink", errors.New(text)); emitErr != nil {
 				err = emitErr
 			}
+		} else {
+			st.SourceError("xcode-select", "readlink: "+text)
 		}
 	}
 	addGitHooksStatus(st, stats)
@@ -1054,7 +1044,8 @@ func addGitHooksStatus(st *collection.Status, stats *gitHooksStats) {
 		{"hooks_emitted", stats.hooks},
 		{"resolve_errors", stats.resolveErrors},
 		{"observation_errors", stats.observationErrors},
-		{"duplicate_repositories_excluded", stats.duplicateRepos},
+		// st.Excluded adds each duplicate; 0 creates the key.
+		{"duplicate_repositories_excluded", 0},
 		{"parser_errors", stats.parserErrorCount()},
 		{"hook_read_errors", stats.hookReadErrors},
 		{"hook_directory_errors", stats.hookDirectoryErrors},
