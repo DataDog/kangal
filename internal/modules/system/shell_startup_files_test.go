@@ -774,12 +774,76 @@ func TestShellStartupUnreadableHomeCollapsed(t *testing.T) {
 	if text, _ := errs[1].Data["error"].(string); !strings.HasPrefix(text, "lstat: ") || sourceErrors[home] != text {
 		t.Errorf("home error = %q, source_errors = %v, want the lstat stage under %s", text, sourceErrors, home)
 	}
+	// The home failure keeps the account and the candidate paths that the
+	// run did not check (R10).
+	user := filepath.Base(home)
+	if errs[1].Username != user || errs[1].Data["home_user"] != user {
+		t.Errorf("home error username = %q, home_user = %v, want %q", errs[1].Username, errs[1].Data["home_user"], user)
+	}
+	unchecked, _ := errs[1].Data["unchecked_files"].([]string)
+	if !slices.Contains(unchecked, filepath.Join(home, ".zshrc")) || !slices.Contains(unchecked, filepath.Join(home, ".bash_profile")) {
+		t.Errorf("unchecked_files = %v, want the home candidates", unchecked)
+	}
 	if status.Data["home_read_errors"] != 1 {
 		t.Errorf("home_read_errors = %v, want 1", status.Data["home_read_errors"])
 	}
 	// Clean discovery, but an unreadable home is a surfaced failure (OUT-4).
 	if status.Data["partial"] != true {
 		t.Errorf("partial = %v, want true with home_read_errors 1", status.Data["partial"])
+	}
+}
+
+// An unreadable home with a $ZDOTDIR set by the system zshenv keeps the
+// $ZDOTDIR candidate paths in unchecked_files (R10).
+func TestShellStartupUnreadableHomeKeepsZDotDirCandidates(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root; cannot simulate an inaccessible home")
+	}
+	etc := t.TempDir()
+	zdotdir := t.TempDir()
+	writeShellFile(t, filepath.Join(etc, "zshenv"), []byte("ZDOTDIR="+zdotdir+"\n"))
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o000); err != nil {
+		t.Fatalf("os.Chmod(%q, 0o000): %v", home, err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+
+	_, all := splitShellRecords(t, collectShell(t, []string{home}, []string{etc}))
+	var homeErr *types.Record
+	for i, r := range all {
+		if r.Data["record_kind"] == collection.ErrorRecordKind && r.Data["source"] == home {
+			homeErr = &all[i]
+		}
+	}
+	if homeErr == nil {
+		t.Fatalf("no collection_error record for %s in %v", home, all)
+	}
+	unchecked, _ := homeErr.Data["unchecked_files"].([]string)
+	for _, want := range []string{filepath.Join(home, ".zshenv"), filepath.Join(zdotdir, ".zshenv"), filepath.Join(zdotdir, ".zshrc"), filepath.Join(home, ".bashrc")} {
+		if !slices.Contains(unchecked, want) {
+			t.Errorf("unchecked_files = %v, want %s", unchecked, want)
+		}
+	}
+}
+
+// A directory below the walk depth limit has its own file record with
+// skip_reason and evidence_partial, so the path is not only in the issue
+// sample (R11).
+func TestShellStartupDepthLimitDirHasRecord(t *testing.T) {
+	etc := t.TempDir()
+	dir := filepath.Join(etc, "profile.d")
+	for range maxShellStartupWalkDepth + 1 {
+		dir = filepath.Join(dir, "d")
+	}
+	writeShellFile(t, filepath.Join(dir, "deep.sh"), []byte("deep\n"))
+
+	status, files := splitShellRecords(t, collectShell(t, nil, []string{etc}))
+	rec := findShellRecord(t, files, dir)
+	if rec.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(rec.Data["skip_reason"]), "max recursion depth") {
+		t.Errorf("depth-limited dir record = %#v, want skip_reason and evidence_partial", rec.Data)
+	}
+	if status.Data["depth_limit_skipped"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want depth_limit_skipped 1 and partial", status.Data)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -31,6 +32,9 @@ const (
 	dyldEnvironmentCategory   = "system"
 
 	dyldRecordKindVariable = "dyld_variable"
+	// dyldRecordKindSkipped is the item record of a path that a limit
+	// leaves out of the DYLD check, fully or in part (R11).
+	dyldRecordKindSkipped = "skipped_path"
 
 	dyldSourceLaunchd          = "launchd_environment"
 	dyldSourceAppLSEnvironment = "app_lsenvironment"
@@ -177,6 +181,7 @@ type dyldEnvironmentStats struct {
 	plistReadErrors               int
 	depthSkipped                  int
 	shellTruncatedSkipped         int
+	shellLimitSkipped             int
 	errorRecords                  int
 	shellStartupStatus            map[string]any
 }
@@ -541,13 +546,14 @@ func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home
 		if depth > maxDyldAppWalkDepth {
 			if d.IsDir() {
 				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; not descending further")
-				w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; directory not read", maxDyldAppWalkDepth))
+				if err := w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; directory not read", maxDyldAppWalkDepth), home); err != nil {
+					return err
+				}
 				return filepath.SkipDir
 			}
 			if strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
 				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; app entry not inspected")
-				w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; app entry not inspected", maxDyldAppWalkDepth))
-				return nil
+				return w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; app entry not inspected", maxDyldAppWalkDepth), home)
 			}
 			return nil
 		}
@@ -667,7 +673,13 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 				Str("source_path", r.SourcePath).
 				Interface("record_kind", r.Data["record_kind"]).
 				Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
-			return w.sourceFailure(ctx, r.SourcePath, r.SourcePath, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
+			return w.shellFileFailure(ctx, r, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
+		}
+		if reason, ok := r.Data["skip_reason"].(string); ok && reason != "" {
+			// The shell startup scan left the path out because of a limit:
+			// the path is skipped here too (R11).
+			w.stats.shellLimitSkipped++
+			return w.emitSkippedPath(r.SourcePath, "shell startup file not collected: "+reason, r.Username, shellFileFields(r))
 		}
 		content, ok, contentErr := shellRecordContent(r.Data)
 		if !ok {
@@ -679,7 +691,11 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 			log.Debug().Str("path", r.SourcePath).Msg("dyld_environment: shell startup content truncated; DYLD assignments may be incomplete")
 			// The DYLD check reads only the captured prefix (U6).
 			w.stats.shellTruncatedSkipped++
-			w.st.Issue(collection.Issue{Kind: "file_truncated", Path: r.SourcePath, Error: "shell startup content truncated; DYLD assignments after captured content may be missed", Account: r.Username})
+			msg := "shell startup content truncated; DYLD assignments after captured content may be missed"
+			w.st.Issue(collection.Issue{Kind: "file_truncated", Path: r.SourcePath, Error: msg, Account: r.Username})
+			if err := w.emitSkippedPath(r.SourcePath, msg, r.Username, shellFileFields(r)); err != nil {
+				return err
+			}
 		}
 		assignments := parseDyldShellAssignments(content)
 		if len(assignments) == 0 {
@@ -738,7 +754,17 @@ func (w *dyldEnvironmentWalk) forwardShellStartupError(r types.Record) error {
 	source, _ := r.Data["source"].(string)
 	path, _ := r.Data["path"].(string)
 	errMsg, _ := r.Data["error"].(string)
-	if err := w.st.SourceFailure(source, path, "", errors.New(errMsg)); err != nil {
+	// Keep every descriptive key of the nested record, for example the
+	// unchecked_files of an unreadable home (R10).
+	fields := map[string]any{}
+	for key, value := range r.Data {
+		switch key {
+		case "record_kind", "source", "error", "path":
+			continue
+		}
+		fields[key] = value
+	}
+	if err := w.st.Fail(collection.Failure{Source: source, Path: path, Err: errors.New(errMsg), Username: r.Username, Fields: fields}); err != nil {
 		return err
 	}
 	w.stats.errorRecords++
@@ -746,10 +772,67 @@ func (w *dyldEnvironmentWalk) forwardShellStartupError(r types.Record) error {
 }
 
 // depthSkipped records a path that the app walk leaves out because of the
-// depth limit (U5): an issue and app_depth_limit_skipped.
-func (w *dyldEnvironmentWalk) depthSkipped(path, errMsg string) {
+// depth limit (U5): an issue, app_depth_limit_skipped and a skipped_path
+// item record (R11).
+func (w *dyldEnvironmentWalk) depthSkipped(path, errMsg string, home userHome) error {
 	w.stats.depthSkipped++
-	w.st.Issue(collection.Issue{Kind: "max_depth", Path: path, Error: errMsg})
+	w.st.Issue(collection.Issue{Kind: "max_depth", Path: path, Error: errMsg, Account: home.Username})
+	fields := map[string]any{"source_type": dyldSourceAppLSEnvironment}
+	if home.Home != "" {
+		fields["home"] = home.Home
+	}
+	if home.Username != "" {
+		fields["home_user"] = home.Username
+	}
+	return w.emitSkippedPath(path, errMsg, home.Username, fields)
+}
+
+// emitSkippedPath emits one skipped_path item record for a path that a limit
+// leaves out of the DYLD check, fully or in part (R11). The record has
+// skip_reason and evidence_partial, so the status is partial (R5). fields
+// are more descriptive keys.
+func (w *dyldEnvironmentWalk) emitSkippedPath(path, reason, username string, fields map[string]any) error {
+	data := make(map[string]any, len(fields)+4)
+	maps.Copy(data, fields)
+	data["record_kind"] = dyldRecordKindSkipped
+	data["path"] = path
+	data["skip_reason"] = reason
+	data["evidence_partial"] = true
+	return w.st.Emit(newRecord(dyldEnvironmentModuleName, dyldEnvironmentCategory, "kangal", w.collectedAt, w.collectedAt,
+		"collection_time (path skipped by a limit)", path, cachedHostname(), username, data))
+}
+
+// dyldShellRecordFields maps the keys of a nested shell startup record to
+// the keys that this module keeps for the file (R10).
+var dyldShellRecordFields = map[string]string{
+	"source_type":         "shell_source_type",
+	"record_kind":         "shell_record_kind",
+	"file":                "file",
+	"read_error":          "read_error",
+	"skip_reason":         "shell_skip_reason",
+	"integrity_issues":    "integrity_issues",
+	"content_truncated":   "content_truncated",
+	"scope":               "shell_scope",
+	"load_phase":          "shell_load_phase",
+	"shell_family":        "shell_family",
+	"home":                "home",
+	"home_user":           "home_user",
+	"referenced_by":       "referenced_by",
+	"reference_kind":      "reference_kind",
+	"reference_directive": "reference_directive",
+	"ref_depth":           "ref_depth",
+}
+
+// shellFileFields returns the descriptive keys of a nested shell startup
+// record that this module keeps when it records the file (R10).
+func shellFileFields(r types.Record) map[string]any {
+	fields := map[string]any{"source_type": dyldSourceShell}
+	for sourceKey, targetKey := range dyldShellRecordFields {
+		if value, ok := r.Data[sourceKey]; ok {
+			fields[targetKey] = value
+		}
+	}
+	return fields
 }
 
 // addShellStartupPartial adds one issue when the nested shell startup scan is
@@ -1008,6 +1091,7 @@ func (w *dyldEnvironmentWalk) addStatus() {
 	st.Add("plist_read_errors", w.stats.plistReadErrors)
 	st.Add("app_depth_limit_skipped", w.stats.depthSkipped)
 	st.Add("shell_truncated_files_skipped", w.stats.shellTruncatedSkipped)
+	st.Add("shell_limit_skipped", w.stats.shellLimitSkipped)
 	st.Add("shell_entries_excluded", 0)
 	// A discovery that the context stopped is not a source failure.
 	if w.homesDiscovered && !w.discoveryCancelled {
@@ -1324,7 +1408,21 @@ func (w *dyldEnvironmentWalk) addShellStartupFileIssue(ctx context.Context, r ty
 		errMsg = contentErr.Error()
 	}
 	log.Debug().Str("path", r.SourcePath).Err(contentErr).Msg("dyld_environment: shell startup content unavailable; DYLD assignments cannot be inspected")
-	return w.sourceFailure(ctx, r.SourcePath, r.SourcePath, "read", errors.New(errMsg))
+	return w.shellFileFailure(ctx, r, "read", errors.New(errMsg))
+}
+
+// shellFileFailure records a shell startup file that the DYLD check cannot
+// inspect as a failed source. The collection_error record keeps the account
+// and the descriptive keys of the nested record (R10).
+func (w *dyldEnvironmentWalk) shellFileFailure(ctx context.Context, r types.Record, stage string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if emitErr := w.st.Fail(collection.Failure{Source: r.SourcePath, Path: r.SourcePath, Stage: stage, Err: err, Username: r.Username, Fields: shellFileFields(r)}); emitErr != nil {
+		return emitErr
+	}
+	w.stats.errorRecords++
+	return nil
 }
 
 func shellRecordContent(data map[string]any) ([]byte, bool, error) {

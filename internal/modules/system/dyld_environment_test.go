@@ -514,6 +514,165 @@ func TestDyldEnvironmentDeepAppEntrySurfaced(t *testing.T) {
 	if status.Data["app_depth_limit_skipped"] != 1 || status.Data["partial"] != true {
 		t.Fatalf("app_depth_limit_skipped/partial = %v/%v, want 1 and true", status.Data["app_depth_limit_skipped"], status.Data["partial"])
 	}
+	// The skipped entry has its own item record (R11).
+	skipped := dyldRecordData(recs, dyldRecordKindSkipped)
+	if len(skipped) != 1 || skipped[0]["path"] != appEntry || skipped[0]["evidence_partial"] != true || skipped[0]["source_type"] != dyldSourceAppLSEnvironment ||
+		!strings.Contains(fmt.Sprint(skipped[0]["skip_reason"]), "max app walk depth") {
+		t.Fatalf("skipped_path records = %#v, want one for %s with skip_reason and evidence_partial", skipped, appEntry)
+	}
+}
+
+// findDyldSkipped returns the skipped_path record for path.
+func findDyldSkipped(t *testing.T, recs []types.Record, path string) types.Record {
+	t.Helper()
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == dyldRecordKindSkipped && rec.Data["path"] == path {
+			return rec
+		}
+	}
+	t.Fatalf("no skipped_path record for %s in %#v", path, recs)
+	return types.Record{}
+}
+
+// A truncated shell startup file and a shell directory below the nested
+// depth limit each have a skipped_path item record that keeps the shell
+// labels and the account (R11).
+func TestDyldEnvironmentShellSkippedPathsHaveRecords(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	writeShellFile(t, zshrc, bytes.Repeat([]byte("A"), maxShellStartupFileBytes+1))
+	deep := filepath.Join(home, userFishConfDir)
+	for range maxShellStartupWalkDepth + 1 {
+		deep = filepath.Join(deep, "d")
+	}
+	writeShellFile(t, filepath.Join(deep, "deep.fish"), []byte("set -x DYLD_INSERT_LIBRARIES /x\n"))
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	recs := collectDyldEnvironment(t, overrides)
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	truncated := findDyldSkipped(t, recs, zshrc)
+	if truncated.Username != "alice" || truncated.Data["evidence_partial"] != true || truncated.Data["content_truncated"] != true ||
+		truncated.Data["shell_scope"] != "user" || truncated.Data["shell_family"] != "zsh" || truncated.Data["home_user"] != "alice" ||
+		!strings.Contains(fmt.Sprint(truncated.Data["skip_reason"]), "truncated") {
+		t.Errorf("truncated file record = %s %#v, want the shell labels, skip_reason and evidence_partial", truncated.Username, truncated.Data)
+	}
+	dir := findDyldSkipped(t, recs, deep)
+	if dir.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(dir.Data["skip_reason"]), "max recursion depth") {
+		t.Errorf("depth-limited dir record = %#v, want skip_reason and evidence_partial", dir.Data)
+	}
+	status := dyldStatusRecord(t, recs)
+	if status.Data["shell_truncated_files_skipped"] != 1 || status.Data["shell_limit_skipped"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want shell_truncated_files_skipped 1, shell_limit_skipped 1 and partial", status.Data)
+	}
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
+		t.Errorf("collection_error records = %#v, want none", errs)
+	}
+}
+
+// A shell startup file whose content the DYLD check cannot read is a failed
+// source; its collection_error record keeps the account and the shell
+// labels (R10).
+func TestDyldEnvironmentShellFileFailureKeepsLabels(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	writeShellFile(t, zshrc, []byte("export DYLD_INSERT_LIBRARIES=/x\n"))
+	if err := os.Chmod(zshrc, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(zshrc, 0o644) })
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	recs := collectDyldEnvironment(t, overrides)
+	var failure *types.Record
+	for i, rec := range dyldErrorRecords(recs) {
+		if rec.Data["source"] == zshrc {
+			failure = &dyldErrorRecords(recs)[i]
+		}
+	}
+	if failure == nil {
+		t.Fatalf("collection_error records = %#v, want one for %s", dyldErrorRecords(recs), zshrc)
+	}
+	want := map[string]any{
+		"source_type":       dyldSourceShell,
+		"shell_source_type": string(shellStartupSourceUserFile),
+		"shell_record_kind": shellStartupKindFile,
+		"shell_scope":       "user",
+		"shell_family":      "zsh",
+		"shell_load_phase":  phaseRC,
+		"home":              home,
+		"home_user":         "alice",
+	}
+	for key, value := range want {
+		if failure.Data[key] != value {
+			t.Errorf("%s = %v, want %v", key, failure.Data[key], value)
+		}
+	}
+	if failure.Username != "alice" {
+		t.Errorf("username = %q, want alice", failure.Username)
+	}
+	if _, ok := failure.Data["file"].(map[string]any); !ok {
+		t.Errorf("file = %#v, want the file metadata", failure.Data["file"])
+	}
+}
+
+// A nested record of a kind the DYLD check does not know is a failed source
+// that keeps the nested source_type and record_kind (R10).
+func TestDyldEnvironmentUnknownShellKindKeepsSourceType(t *testing.T) {
+	var recs []types.Record
+	w := &dyldEnvironmentWalk{
+		stats: &dyldEnvironmentStats{},
+		st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error {
+			recs = append(recs, r)
+			return nil
+		}),
+	}
+	r := types.Record{SourcePath: "/etc/zshrc", Username: "alice", Data: map[string]any{"record_kind": "future_kind", "source_type": "future_source", "scope": "system"}}
+	if err := w.shellFileFailure(t.Context(), r, "inspect", errors.New("not inspected")); err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Username != "alice" || recs[0].Data["shell_source_type"] != "future_source" || recs[0].Data["shell_record_kind"] != "future_kind" || recs[0].Data["shell_scope"] != "system" {
+		t.Errorf("records = %#v, want one collection_error with the nested labels", recs)
+	}
+}
+
+// A forwarded home failure of the nested shell startup scan keeps the
+// account and unchecked_files (R10).
+func TestDyldEnvironmentForwardedHomeFailureKeepsFields(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	var forwarded *types.Record
+	errs := dyldErrorRecords(collectDyldEnvironment(t, overrides))
+	for i := range errs {
+		if errs[i].Data["source"] == home {
+			forwarded = &errs[i]
+		}
+	}
+	if forwarded == nil {
+		t.Fatalf("collection_error records = %#v, want one for %s", errs, home)
+	}
+	unchecked, _ := forwarded.Data["unchecked_files"].([]string)
+	if forwarded.Username != "alice" || forwarded.Data["home_user"] != "alice" || !slices.Contains(unchecked, filepath.Join(home, ".zshrc")) {
+		t.Errorf("forwarded home failure = %s %#v, want the account and unchecked_files", forwarded.Username, forwarded.Data)
+	}
 }
 
 func TestDyldEnvironmentEmptyValueIsEmitted(t *testing.T) {

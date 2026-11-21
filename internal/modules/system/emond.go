@@ -191,9 +191,11 @@ func (w *emondWalk) walkDir(ctx context.Context, dir string, sourceType emondSou
 	if depth > maxEmondWalkDepth {
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("emond: max directory recursion depth reached; not descending further")
 		// A limit leaves the directory out (U5): partial, no collection_error.
+		// The directory has its own item record with skip_reason (R11).
 		w.stats.depthSkipped++
-		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: fmt.Sprintf("max recursion depth %d reached; directory not read", maxEmondWalkDepth)})
-		return nil
+		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxEmondWalkDepth)
+		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg})
+		return w.emitUncollected(dir, sourceType, "skip_reason", msg)
 	}
 
 	// Lstat (no-follow) before reading so a symlinked directory is never
@@ -484,11 +486,18 @@ func (w *emondWalk) record(meta fileMetadata, eventTime time.Time, eventDesc, so
 // lstat'd, so the path is preserved even without metadata. The path is audit
 // evidence that must not be lost.
 func (w *emondWalk) emitUnreadable(path string, sourceType emondSourceType, errMsg string) error {
+	return w.emitUncollected(path, sourceType, "read_error", errMsg)
+}
+
+// emitUncollected emits a partial record for one path that the run does not
+// collect: field (read_error or skip_reason) holds the cause, and
+// evidence_partial is true (R2, R11).
+func (w *emondWalk) emitUncollected(path string, sourceType emondSourceType, field, msg string) error {
 	data := map[string]any{
 		"source_type":      string(sourceType),
 		"record_kind":      emondKindFile,
 		"path":             path,
-		"read_error":       errMsg,
+		field:              msg,
 		"evidence_partial": true,
 	}
 	return w.st.Emit(types.Record{

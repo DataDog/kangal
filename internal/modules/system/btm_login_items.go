@@ -174,7 +174,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 				continue
 			}
 			log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: cannot access artifact; emitting error record")
-			if err := st.SourceFailure(target.BTMPath, target.BTMPath, "lstat", err); err != nil {
+			if err := st.Fail(btmStoreFailure(target, "lstat", err, nil)); err != nil {
 				return err
 			}
 			continue
@@ -187,7 +187,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		if parseErr != nil && raw == nil {
 			// The store could not be read: a failed source (R2, OUT-7).
 			log.Debug().Err(parseErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: cannot read artifact; emitting error record")
-			if err := st.SourceFailure(target.BTMPath, target.BTMPath, "read", parseErr); err != nil {
+			if err := st.Fail(btmStoreFailure(target, "read", parseErr, &meta)); err != nil {
 				return err
 			}
 			continue
@@ -422,6 +422,28 @@ type archiveRef struct {
 	Index int
 	Value any
 	Raw   any
+}
+
+// btmStoreFailure returns the failure of a store that the run cannot access
+// or read (R1, R2). The collection_error record keeps the account of the
+// store, its source_type, source_home, btm_store_version and, when lstat
+// worked, the file metadata (R10).
+func btmStoreFailure(target btmLoginItemTarget, stage string, err error, meta *fileMetadata) collection.Failure {
+	sourceType := target.Kind
+	if sourceType == "" {
+		sourceType = btmLoginItemSourceBTMUserFile
+	}
+	fields := map[string]any{"source_type": string(sourceType)}
+	if target.Home != "" {
+		fields["source_home"] = target.Home
+	}
+	if target.StoreVersion != "" {
+		fields["btm_store_version"] = target.StoreVersion
+	}
+	if meta != nil {
+		fields["file"] = meta.toMap()
+	}
+	return collection.Failure{Source: target.BTMPath, Path: target.BTMPath, Stage: stage, Err: err, Username: target.Username, Fields: fields}
 }
 
 func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, parseErr error, raw []byte) types.Record {

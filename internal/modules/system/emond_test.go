@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -565,8 +566,13 @@ func TestEmondDepthLimitIsSkipped(t *testing.T) {
 	setEmondDirs(t, rulesDir, t.TempDir())
 
 	status, others := splitEmondRecords(t, collectEmond(t))
-	if len(others) != 0 {
-		t.Errorf("records = %v, want none", others)
+	// The skipped directory has its own item record (R11).
+	if len(others) != 1 {
+		t.Fatalf("records = %v, want one record for the skipped directory", others)
+	}
+	rec := others[0]
+	if rec.Data["path"] != deep || rec.Data["record_kind"] != emondKindFile || rec.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(rec.Data["skip_reason"]), "max recursion depth") {
+		t.Errorf("skipped directory record = %#v, want path %s, skip_reason and evidence_partial", rec.Data, deep)
 	}
 	issues, _ := status.Data["source_issues"].([]map[string]any)
 	if status.Data["depth_limit_skipped"] != 1 || len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["path"] != deep {

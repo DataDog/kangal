@@ -47,7 +47,7 @@ The full output of one `crontab -l` run. Kangal emits one record for each run th
 
 ### `collection_error`
 
-One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run that failed with no output. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
+One cron source that Kangal could not read: a directory, a configured path, a listed file, the account lookup or a `crontab -l` run that failed with no output. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
 
 ### `collection_status`
 
@@ -94,13 +94,25 @@ Zero job counts with `partial: false` support an empty result for the configured
 
 **Source:** Cron source file or parsed command output
 
-Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. `crontab_command` identifies a `crontab_output` record. The `collection_error` and status records do not include this key.
+Source role. `command_only` identifies command evidence without a matching file; `access_control` identifies an access list. `crontab_command` identifies a `crontab_output` record or the `collection_error` record of a failed `crontab -l` run. A `collection_error` record has the source type of the failed source; `account_lookup` identifies the account lookup. The status record does not include this key.
 
 ### `data.path`
 
 **Source:** Cron source file or parsed command output
 
 Source file or user path. Command-only jobs do not include file paths or metadata. On a `collection_error` record for a path, this is the path that Kangal could not read. A `crontab -l` error record does not include this key.
+
+### `data.uid`
+
+**Source:** Account lookup
+
+Only on the `collection_error` record of a failed account lookup. The user ID of the account that runs Kangal.
+
+### `data.fallback_name`
+
+**Source:** Account lookup
+
+Only on the `collection_error` record of a failed account lookup. The name `uid:<n>` that labels the records of the account.
 
 ### `data.canonical_source_path`
 

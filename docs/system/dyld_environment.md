@@ -29,9 +29,21 @@ A whole source that Kangal could not inspect. The record has the standard shape 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A source path failed: a launchd directory, an app root, a path in the app walk, a launchd plist or an app `Info.plist` that gives no bytes, or a shell startup file whose content this module cannot inspect. `source` and `path` are the path.
 - A live `launchctl getenv` lookup failed. `source` is `launchctl`. The error text starts with the command, for example `launchctl gui/501 getenv DYLD_INSERT_LIBRARIES: …`.
-- The nested shell startup scan emitted a `collection_error` record. Kangal emits it again as a record of this module, with the same `source`, `path` and `error`.
+- The nested shell startup scan emitted a `collection_error` record. Kangal emits it again as a record of this module, with the same `source`, `path`, `error`, `username` and other fields, for example `home_user` and `unchecked_files` of a home that is not searchable.
+
+The record of a shell startup file that this module cannot inspect has `source_type: shell_startup_file`, the account of the file as `username`, and the labels of the nested file record: `shell_source_type`, `shell_record_kind`, `shell_scope`, `shell_load_phase`, `shell_family`, `home`, `home_user`, `file`, `read_error`, `integrity_issues`, `content_truncated`, and for a referenced file `referenced_by`, `reference_kind`, `reference_directive` and `ref_depth`. Each one is present when the nested record has it.
 
 The error text starts with the stage. See [`data.error`](#dataerror). Each failure also has an entry in the status `source_errors`.
+
+### `skipped_path`
+
+One path that a limit leaves out of the DYLD check, fully or in part. The record has `source_type`, `path`, `skip_reason` and `evidence_partial: true`, so the status is `partial`. There are three types:
+
+- An app path deeper than the walk limit (`source_type: app_lsenvironment`). Kangal does not inspect it. The record has `home` and `home_user` for an app root in a home.
+- A shell startup file with capped content (`source_type: shell_startup_file`). Kangal checks only the captured prefix, so DYLD assignments after the cap can be missed.
+- A shell startup path that the nested shell startup scan did not collect because of a limit (`source_type: shell_startup_file`): a queued reference past the target limit, or a directory below the depth limit. `shell_skip_reason` has the nested `skip_reason`.
+
+A shell record also has the shell labels of the `collection_error` record above, and the account of the file as `username`.
 
 ### `malformed_environment`
 
@@ -45,13 +57,13 @@ A path that the nested shell startup scan leaves out by design: a startup direct
 
 The last record of each run uses the standard fields of the [status record](../status-record.md). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
 
-This module adds: the scanned sets `dyld_source_types`, `variables_matched`, `launchctl_variables`, `launchctl_scopes`, `app_roots` and `uses_shell_startup_collection`; the nested `shell_startup_status`; the home discovery counters `accounts_excluded` and `homes_excluded`; and the counters `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted`, `launchd_dirs_scanned_count`, `launchd_dirs_excluded`, `launchd_plists_checked_count`, `app_roots_scanned_count`, `app_roots_excluded`, `app_bundles_checked_count`, `app_info_plists_checked_count`, `app_depth_limit_skipped`, `shell_files_checked_count`, `shell_truncated_files_skipped`, `shell_entries_excluded`, `launchctl_variables_checked_count`, `launchctl_scopes_checked_count`, `launchctl_getenv_calls_count`, `launchctl_gui_scopes_excluded`, `dylibs_enriched_count`, `dylib_enrichments_skipped`, `checksum_errors` and `malformed_environment_emitted`. The [field reference](#field-reference) describes each field.
+This module adds: the scanned sets `dyld_source_types`, `variables_matched`, `launchctl_variables`, `launchctl_scopes`, `app_roots` and `uses_shell_startup_collection`; the nested `shell_startup_status`; the home discovery counters `accounts_excluded` and `homes_excluded`; and the counters `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted`, `launchd_dirs_scanned_count`, `launchd_dirs_excluded`, `launchd_plists_checked_count`, `app_roots_scanned_count`, `app_roots_excluded`, `app_bundles_checked_count`, `app_info_plists_checked_count`, `app_depth_limit_skipped`, `shell_files_checked_count`, `shell_truncated_files_skipped`, `shell_limit_skipped`, `shell_entries_excluded`, `launchctl_variables_checked_count`, `launchctl_scopes_checked_count`, `launchctl_getenv_calls_count`, `launchctl_gui_scopes_excluded`, `dylibs_enriched_count`, `dylib_enrichments_skipped`, `checksum_errors` and `malformed_environment_emitted`. The [field reference](#field-reference) describes each field.
 
 The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
 
 - `read`: Kangal kept only a prefix of a plist. The `plist_error` record has `evidence_partial: true`.
-- `max_depth`: an app path is deeper than the walk limit.
-- `file_truncated`: a shell startup file has capped content, so DYLD assignments after the cap can be missed.
+- `max_depth`: an app path is deeper than the walk limit. It also has a `skipped_path` record.
+- `file_truncated`: a shell startup file has capped content, so DYLD assignments after the cap can be missed. It also has a `skipped_path` record.
 - `checksum`: the hash of an inserted dylib failed.
 - `shell_startup_partial`: the nested shell startup scan is partial. Its `error` lists the partial reasons of `shell_startup_status`.
 
@@ -86,13 +98,13 @@ Kangal reads only regular plist files and follows symlinks that point to regular
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Source birth time, else modification time. Live, status, `collection_error`, `excluded_entry` and `malformed_environment` records use collection time. RFC3339Nano UTC.
+Source birth time, else modification time. Live, status, `collection_error`, `excluded_entry`, `skipped_path` and `malformed_environment` records use collection time. RFC3339Nano UTC.
 
 ### `event_time_desc`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Timestamp description from the source, or `launchctl environment at collection time`. The status record has `collection_time (status record)`. A `collection_error` record has `collection_time (source error)`. An `excluded_entry` record has `collection_time (excluded entry)`. A `malformed_environment` record has `collection_time (malformed environment block)`.
+Timestamp description from the source, or `launchctl environment at collection time`. The status record has `collection_time (status record)`. A `collection_error` record has `collection_time (source error)`. An `excluded_entry` record has `collection_time (excluded entry)`. A `malformed_environment` record has `collection_time (malformed environment block)`. A `skipped_path` record has `collection_time (path skipped by a limit)`.
 
 ### `username`
 
@@ -106,13 +118,13 @@ account database (`user.Current`), also when `dscl` failed or Kangal cannot list
 
 For a file outside any home, the file owner (`data.file.owner_user`). A live `gui/<uid>` record has the account name of its home, or is empty. For the
 user that runs Kangal, that name can also come from the account database (see
-`username` above). Empty on `current_bootstrap`, status and `collection_error` records.
+`username` above). Empty on `current_bootstrap` and status records, and on `collection_error` records other than shell startup failures, which have the account of the file or home.
 
 ### `data.record_kind`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-`dyld_variable`, `collection_error`, `plist_error`, `malformed_environment`, `excluded_entry` or `collection_status`.
+`dyld_variable`, `collection_error`, `plist_error`, `malformed_environment`, `skipped_path`, `excluded_entry` or `collection_status`.
 
 **collection_status conditions**
 
@@ -122,7 +134,7 @@ Zero variables with `partial: true` does not prove full coverage. Check `source_
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-launchd_environment, app_lsenvironment, shell_startup_file or launchctl_environment. A `malformed_environment` record has the source of the block. The `collection_error`, `excluded_entry` and status records do not include this key.
+launchd_environment, app_lsenvironment, shell_startup_file or launchctl_environment. A `malformed_environment` or `skipped_path` record has the source of the path. A `collection_error` record of a shell startup file has `shell_startup_file`. Other `collection_error` records, the `excluded_entry` records and the status record do not include this key.
 
 ### `data.variable`
 
@@ -695,13 +707,121 @@ Number of `malformed_environment` records: source environment blocks that were n
 
 **Source:** Kangal derivation
 
-Number of app paths deeper than the walk limit. Kangal does not inspect them. Each one has a `max_depth` issue. A value above zero sets `partial`.
+Number of app paths deeper than the walk limit. Kangal does not inspect them. Each one has a `skipped_path` record and a `max_depth` issue. A value above zero sets `partial`.
 
 ### `data.shell_truncated_files_skipped`
 
 **Source:** Kangal derivation
 
-Number of shell startup files with capped content. DYLD assignments after the cap can be missed. Each one has a `file_truncated` issue. A value above zero sets `partial`.
+Number of shell startup files with capped content. DYLD assignments after the cap can be missed. Each one has a `skipped_path` record and a `file_truncated` issue. A value above zero sets `partial`.
+
+### `data.shell_limit_skipped`
+
+**Source:** Kangal derivation
+
+Number of shell startup paths that the nested shell startup scan did not collect because of a limit. Each one has a `skipped_path` record. A value above zero sets `partial`.
+
+### `data.skip_reason`
+
+**Source:** Kangal derivation
+
+Only on `skipped_path` records. Why the DYLD check leaves the path out, fully or in part: the app walk depth limit, capped shell content, or a limit of the nested shell startup scan.
+
+### `data.shell_skip_reason`
+
+**Source:** Nested shell startup scan
+
+Only on a `skipped_path` record of a path that the nested shell startup scan did not collect. The `skip_reason` of the nested file record.
+
+### `data.shell_source_type`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `source_type` of the nested shell startup record: `user_startup_file`, `system_startup_file`, `referenced_file`, or another value for a record kind that this module does not inspect.
+
+### `data.shell_record_kind`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `record_kind` of the nested shell startup record. A value other than `file` is a record kind that this module does not inspect.
+
+### `data.shell_scope`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `scope` of the nested shell startup record: `user` or `system`.
+
+### `data.shell_load_phase`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `load_phase` of the nested shell startup record.
+
+### `data.shell_family`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `shell_family` of the nested shell startup record.
+
+### `data.home`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The home of a user source. A `dyld_variable` record has it in `carrier.home`.
+
+### `data.home_user`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The directory-service account name of the home. A `dyld_variable` record has it in `carrier.home_user`.
+
+### `data.read_error`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `read_error` of the nested shell startup record: why the content is not available.
+
+### `data.integrity_issues`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `integrity_issues` of the nested shell startup record.
+
+### `data.content_truncated`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. `true` when the nested shell startup record has capped content.
+
+### `data.referenced_by`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The file that holds the reference, for a referenced shell file.
+
+### `data.reference_kind`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The kind of reference, for a referenced shell file.
+
+### `data.reference_directive`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The reference text, for a referenced shell file.
+
+### `data.ref_depth`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The reference depth, for a referenced shell file.
+
+### `data.unchecked_files`
+
+**Source:** Nested shell startup scan
+
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. Only on a forwarded `collection_error` record of a home that is not searchable. The candidate startup paths that the nested scan did not check. See [shell_startup_files](shell_startup_files.md#dataunchecked_files).
 
 ### `data.shell_entries_excluded`
 
@@ -750,7 +870,7 @@ A forwarded shell record keeps the error text of [shell_startup_files](shell_sta
 
 **Source:** Kangal derivation — home discovery or source access
 
-The failed path or `/Users`. A `launchctl` record has no path. Included on `collection_error`, `plist_error`, `malformed_environment` and `excluded_entry` records.
+The failed path or `/Users`. A `launchctl` record has no path. Included on `collection_error`, `plist_error`, `malformed_environment`, `skipped_path` and `excluded_entry` records.
 
 ### `data.accounts_excluded`
 
@@ -805,7 +925,7 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 **Source:** Plist read or parse error
 
-`true` on a `plist_error` record that keeps only a prefix of the plist, and on a `dyld_variable` record that lacks a dylib checksum or the enrichment of some dylibs. The status counts these records in `evidence_partial_emitted`.
+`true` on a `plist_error` record that keeps only a prefix of the plist, on a `skipped_path` record, and on a `dyld_variable` record that lacks a dylib checksum or the enrichment of some dylibs. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.environment_variables_raw`
 

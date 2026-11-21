@@ -417,6 +417,78 @@ func TestBTMLoginItemsParseErrorRecord(t *testing.T) {
 	}
 }
 
+// A store that the run cannot access (lstat) or read is a failed source.
+// Its collection_error record keeps the account, source_type, source_home
+// and btm_store_version of the store, and the file metadata when lstat
+// worked (R10).
+func TestBTMLoginItemsStoreFailureKeepsTarget(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	denied, unreadable := t.TempDir(), t.TempDir()
+	deniedPath := btmFixturePath(denied)
+	unreadablePath := btmFixturePath(unreadable)
+	for _, path := range []string{deniedPath, unreadablePath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(unreadablePath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	deniedDir := filepath.Dir(deniedPath)
+	if err := os.Chmod(deniedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(deniedDir, 0o755)
+		_ = os.Chmod(unreadablePath, 0o644)
+	})
+	setBTMLoginItemTargets(t,
+		btmLoginItemTarget{Home: denied, BTMPath: deniedPath, Username: "alice", Kind: btmLoginItemSourceBTMUserFile, StoreVersion: "v4"},
+		btmLoginItemTarget{Home: unreadable, BTMPath: unreadablePath, Username: "bob", Kind: btmLoginItemSourceBTMUserFile},
+	)
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]types.Record{}
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ErrorRecordKind {
+			got[rec.SourcePath] = rec
+		}
+	}
+	for _, tc := range []struct {
+		path, home, user, stage, version string
+		wantFile                         bool
+	}{
+		{path: deniedPath, home: denied, user: "alice", stage: "lstat: ", version: "v4"},
+		{path: unreadablePath, home: unreadable, user: "bob", stage: "read: ", wantFile: true},
+	} {
+		rec, ok := got[tc.path]
+		if !ok {
+			t.Errorf("no collection_error record for %s in %#v", tc.path, recs)
+			continue
+		}
+		if text, _ := rec.Data["error"].(string); !strings.HasPrefix(text, tc.stage) {
+			t.Errorf("%s error = %q, want the %q stage", tc.path, text, tc.stage)
+		}
+		if rec.Username != tc.user || rec.Data["source_home"] != tc.home || rec.Data["source_type"] != string(btmLoginItemSourceBTMUserFile) {
+			t.Errorf("%s record = %s %#v, want user %s, source_home %s and source_type", tc.path, rec.Username, rec.Data, tc.user, tc.home)
+		}
+		if version, _ := rec.Data["btm_store_version"].(string); version != tc.version {
+			t.Errorf("%s btm_store_version = %q, want %q", tc.path, version, tc.version)
+		}
+		if _, ok := rec.Data["file"].(map[string]any); ok != tc.wantFile {
+			t.Errorf("%s file = %#v, want present %v", tc.path, rec.Data["file"], tc.wantFile)
+		}
+	}
+}
+
 func TestBTMLoginItemsMissingObjectsRecord(t *testing.T) {
 	home := t.TempDir()
 	if err := writeBTMDocument(home, map[string]any{

@@ -396,7 +396,7 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 	log.Debug().Msg("shell_startup_files: checking home directory")
 
 	candidates := w.userCandidates(h, zdotdir)
-	for _, t := range candidates {
+	for i, t := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -417,8 +417,10 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 			if errors.Is(err, fs.ErrPermission) && filepath.Dir(t.path) == filepath.Clean(h.Home) {
 				w.stats.homesUnreadable++
 				log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: home directory not searchable; surfacing once and skipping its candidates (needs Full Disk Access or root)")
-				// The home is a whole source (R2).
-				return w.sourceFailure(ctx, h.Home, "lstat", err)
+				// The home is a whole source (R2). The failure keeps the
+				// account and the candidate paths that the run did not
+				// check (R10).
+				return w.homeFailure(ctx, h, err, candidates[i:])
 			}
 			w.stats.unreadableFiles++
 			w.readIssue(t, err.Error())
@@ -625,9 +627,13 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 	if depth > maxShellStartupWalkDepth {
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: max directory recursion depth reached; not descending further")
 		// A limit leaves the directory out (U5): partial, no collection_error.
+		// The directory has its own item record with skip_reason (R11).
 		w.stats.depthSkipped++
-		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: fmt.Sprintf("max recursion depth %d reached; directory not read", maxShellStartupWalkDepth), Account: tmpl.username})
-		return nil
+		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxShellStartupWalkDepth)
+		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg, Account: tmpl.username})
+		skipped := tmpl
+		skipped.path = dir
+		return w.emitUncollected(skipped, "skip_reason", msg)
 	}
 
 	// Lstat (no-follow) before reading so we can detect symlinked directories
@@ -1189,6 +1195,29 @@ func (w *shellStartupWalk) sourceFailure(ctx context.Context, path, stage string
 		return ctxErr
 	}
 	if emitErr := w.st.SourceFailure(path, path, stage, err); emitErr != nil {
+		return emitErr
+	}
+	w.stats.errorRecords++
+	return nil
+}
+
+// homeFailure records a home that is not searchable as a whole source
+// (R1, R2). The collection_error record has the home owner as its username
+// and keeps home_user and unchecked_files: the candidate paths (also the
+// $ZDOTDIR paths) that the run did not check (R10).
+func (w *shellStartupWalk) homeFailure(ctx context.Context, h shellHome, err error, unchecked []shellTarget) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	paths := make([]string, len(unchecked))
+	for i, c := range unchecked {
+		paths[i] = c.path
+	}
+	fields := map[string]any{"unchecked_files": paths}
+	if h.Username != "" {
+		fields["home_user"] = h.Username
+	}
+	if emitErr := w.st.Fail(collection.Failure{Source: h.Home, Path: h.Home, Stage: "lstat", Err: err, Username: h.Username, Fields: fields}); emitErr != nil {
 		return emitErr
 	}
 	w.stats.errorRecords++

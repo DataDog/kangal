@@ -42,9 +42,9 @@ A source failed. Kangal emits one record for each failed source. `data.error` gi
 
 - `dscl`: home discovery (stage `exec`, `deadline` or `decode`), or the list of account GeneratedUID values (stage `list GeneratedUID`). After a GeneratedUID failure, modern records have no account name, so `username` gives the scope.
 - `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
-- The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`.
+- The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
 
 ### `excluded_entry`
 
@@ -142,7 +142,7 @@ The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quote
 
 **Source:** BTM archive or Kangal derivation
 
-`btm_system_store` for modern items. `btm_user_file` for legacy items. `btm_unreconciled_object` for legacy fallback records and modern errors. File errors use the target source type.
+`btm_system_store` for modern items. `btm_user_file` for legacy items. `btm_unreconciled_object` for legacy fallback records and modern errors. File errors and BTM store `collection_error` records use the target source type.
 
 ### `data.canonical_source_path`
 
@@ -154,13 +154,13 @@ Canonical BTM file path. Kangal includes this field on parsed records. Kangal do
 
 **Source:** BTM archive or Kangal derivation
 
-Target user home. Kangal includes this field only when the target has a home.
+Target user home. Kangal includes this field only when the target has a home, also on a BTM store `collection_error` record.
 
 ### `data.btm_store_version`
 
 **Source:** BTM archive or Kangal derivation
 
-System filename suffix, such as `16`. Kangal includes this field on modern records and versioned file errors.
+System filename suffix, such as `16`. Kangal includes this field on modern records, versioned file errors and `collection_error` records of versioned stores.
 
 ### `data.btm_schema_version`
 
@@ -532,7 +532,7 @@ Resolved UID value when supported and the depth limit permits it. Otherwise Kang
 
 **Source:** BTM archive or Kangal derivation
 
-`Lstat` metadata on parsed records and on `file` records with `parse_error`.
+`Lstat` metadata on parsed records, on `file` records with `parse_error`, and on the `collection_error` record of a store that Kangal can `Lstat` but cannot read.
 
 ### `data.file.path`
 

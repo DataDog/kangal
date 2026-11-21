@@ -23,7 +23,7 @@ Kangal collects entries below the rule and client directories, including nested 
 
 ### `file`
 
-One entry under a rule or client directory. `source_type` is `rule_file` or `client_marker`.
+One entry under a rule or client directory. `source_type` is `rule_file` or `client_marker`. A directory below the depth limit of 16 levels also has a file record, with `skip_reason` and `evidence_partial: true`.
 
 ### `collection_error`
 
@@ -189,11 +189,17 @@ Kangal includes this field only when signals exist. List of integrity signals, e
 
 Reason content was not read (symbolic link, non-regular file, or I/O error). The record is still emitted with available metadata so the path is never lost. An I/O error or a failed stat also sets `evidence_partial: true` and adds a `read` issue. A symbolic link or a non-regular file has metadata only by design, so its record has no `evidence_partial`.
 
+### `data.skip_reason`
+
+**Source:** Derived.
+
+Only on the file record of a directory below the depth limit of 16 levels: why Kangal did not read the directory. The record also has `evidence_partial: true`.
+
 ### `data.evidence_partial`
 
 **Source:** Derived.
 
-`true` on a record whose evidence is incomplete: an entry that Kangal could not stat or read, or a file larger than the read cap. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is incomplete: an entry that Kangal could not stat or read, a file larger than the read cap, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.rules_dirs`
 
@@ -235,7 +241,7 @@ Number of configured directories that are symbolic links. Each one has an `exclu
 
 **Source:** Derived — counters (status record).
 
-Number of directories below the depth limit of 16 levels. Kangal does not read them. Each one has a `max_depth` issue. A value above 0 sets `partial`.
+Number of directories below the depth limit of 16 levels. Kangal does not read them. Each one has a file record with `skip_reason` and `evidence_partial: true`, and a `max_depth` issue. A value above 0 sets `partial`.
 
 ### `data.rule_files_emitted`
 

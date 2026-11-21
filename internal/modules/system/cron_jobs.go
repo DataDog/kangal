@@ -164,7 +164,7 @@ func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) err
 // collection_error record (R1, R3). Paths with the same canonical path (macOS
 // links /var/at/tabs and /usr/lib/cron/tabs to /private/var/at/tabs) count
 // once, under the first path seen.
-func (s *cronStats) sourceUnavailable(path, stage string, err error) error {
+func (s *cronStats) sourceUnavailable(sourceType cronSourceType, path, stage string, err error) error {
 	canon := canonicalPath(path)
 	if _, seen := s.unavailable[canon]; seen {
 		log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source already reported through another path; skipping")
@@ -177,13 +177,20 @@ func (s *cronStats) sourceUnavailable(path, stage string, err error) error {
 		return nil
 	}
 	log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source unreadable; emitting collection_error")
-	return s.sourceFailure(path, path, stage, err)
+	return s.sourceFailure(collection.Failure{Source: path, Path: path, Stage: stage, Err: err}, sourceType)
 }
 
-// sourceFailure records one failed source through st.SourceFailure and
-// counts its collection_error record.
-func (s *cronStats) sourceFailure(source, path, stage string, err error) error {
-	if err := s.st.SourceFailure(source, path, stage, err); err != nil {
+// sourceFailure records one failed source through st.Fail and counts its
+// collection_error record. The record keeps the source_type of the source
+// (R10).
+func (s *cronStats) sourceFailure(f collection.Failure, sourceType cronSourceType) error {
+	fields := maps.Clone(f.Fields)
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["source_type"] = string(sourceType)
+	f.Fields = fields
+	if err := s.st.Fail(f); err != nil {
 		return err
 	}
 	s.recordsEmitted++
@@ -248,6 +255,9 @@ const (
 	cronSourceCommandOnly   cronSourceType = "command_only"
 	// cronSourceCrontabCommand labels a crontab_output record.
 	cronSourceCrontabCommand cronSourceType = "crontab_command"
+	// cronSourceAccountLookup labels the collection_error of a failed
+	// lookup of the account that runs Kangal.
+	cronSourceAccountLookup cronSourceType = "account_lookup"
 )
 
 // Values written to the data.record_kind field.
@@ -618,7 +628,7 @@ func emitAccessControlFiles(ctx context.Context, files []string, stats *cronStat
 		}
 		fi, err := os.Lstat(path)
 		if err != nil {
-			if err := stats.sourceUnavailable(path, "lstat", err); err != nil {
+			if err := stats.sourceUnavailable(cronSourceAccessControl, path, "lstat", err); err != nil {
 				return err
 			}
 			continue
@@ -722,7 +732,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		fi, err := os.Lstat(path)
 		if err != nil {
-			return stats.sourceUnavailable(path, "lstat", err)
+			return stats.sourceUnavailable(source, path, "lstat", err)
 		}
 		meta := buildFileMetadata(path, fi)
 		bundle := &fileBundle{
@@ -775,7 +785,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			if err := stats.sourceUnavailable(dir, "read_dir", err); err != nil {
+			if err := stats.sourceUnavailable(cronSourceUserTab, dir, "read_dir", err); err != nil {
 				return 0, err
 			}
 			continue
@@ -797,7 +807,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		fi, err := os.Lstat(p)
 		if err != nil {
-			if err := stats.sourceUnavailable(p, "lstat", err); err != nil {
+			if err := stats.sourceUnavailable(cronSourceSystemCrontab, p, "lstat", err); err != nil {
 				return 0, err
 			}
 			continue
@@ -810,7 +820,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		ents, err := os.ReadDir(p)
 		if err != nil {
-			if err := stats.sourceUnavailable(p, "read_dir", err); err != nil {
+			if err := stats.sourceUnavailable(cronSourceSystemCrontab, p, "read_dir", err); err != nil {
 				return 0, err
 			}
 			continue
@@ -882,7 +892,9 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 							return 0, err
 						}
 					}
-					if err := stats.sourceFailure("crontab", "", invocation, runErr); err != nil {
+					// The record names the account whose crontab failed (R10).
+					failure := collection.Failure{Source: "crontab", Stage: invocation, Err: runErr, Username: username, Fields: map[string]any{"username": username}}
+					if err := stats.sourceFailure(failure, cronSourceCrontabCommand); err != nil {
 						return 0, err
 					}
 					continue
@@ -1060,7 +1072,7 @@ func emitCronAccountLookupError(stats *cronStats, users []string, lookupErr erro
 		fallback = users[0]
 	}
 	err := fmt.Errorf("uid %d, fallback name %q: %w", os.Getuid(), fallback, lookupErr)
-	return stats.sourceFailure("user.Current", "", "lookup", err)
+	return stats.sourceFailure(collection.Failure{Source: "user.Current", Stage: "lookup", Err: err, Fields: map[string]any{"uid": os.Getuid(), "fallback_name": fallback}}, cronSourceAccountLookup)
 }
 
 // cronCurrentUser returns the account that runs Kangal. Tests replace it

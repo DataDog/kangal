@@ -1078,6 +1078,9 @@ func TestCronStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 		t.Fatalf("collection_error records = %d, want 1", len(errs))
 	}
 	e := errs[0]
+	if e.Data["source_type"] != string(cronSourceUserTab) {
+		t.Errorf("collection_error source_type = %v, want %s", e.Data["source_type"], cronSourceUserTab)
+	}
 	if e.Data["source"] != tabs || e.Data["path"] != tabs || e.SourcePath != tabs {
 		t.Errorf("collection_error source/path/SourcePath = %v/%v/%q, want %s/%s/%s",
 			e.Data["source"], e.Data["path"], e.SourcePath, tabs, tabs, tabs)
@@ -1124,6 +1127,10 @@ func TestCronStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T
 	want := "crontab -l (test): exit status 1: crontab: tmp/crontab.x: Operation not permitted"
 	if e.Data["source"] != "crontab" || e.Data["error"] != want {
 		t.Errorf("collection_error data = %v", e.Data)
+	}
+	// The record names the account whose crontab -l failed (R10).
+	if e.Username != username || e.Data["username"] != username || e.Data["source_type"] != string(cronSourceCrontabCommand) {
+		t.Errorf("collection_error username = %q, data = %v, want %s and source_type %s", e.Username, e.Data, username, cronSourceCrontabCommand)
 	}
 	if _, ok := e.Data["path"]; ok {
 		t.Errorf("command collection_error has path %v, want none", e.Data["path"])
@@ -1552,6 +1559,9 @@ func TestCronStreamAccountLookupFailure(t *testing.T) {
 			}
 			lookupErr := lookupErrs[0]
 			wantText := fmt.Sprintf("lookup: uid %d, fallback name %q: %s", os.Getuid(), fallback, tc.wantErr)
+			if lookupErr.Data["source_type"] != string(cronSourceAccountLookup) || lookupErr.Data["uid"] != os.Getuid() || lookupErr.Data["fallback_name"] != fallback {
+				t.Errorf("account lookup collection_error data = %v, want source_type, uid and fallback_name", lookupErr.Data)
+			}
 			if lookupErr.Data["source"] != "user.Current" || lookupErr.Data["error"] != wantText {
 				t.Errorf("account lookup collection_error data = %v, want error %q", lookupErr.Data, wantText)
 			}

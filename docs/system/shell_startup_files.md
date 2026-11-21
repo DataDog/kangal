@@ -29,7 +29,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One startup candidate or referenced file. A file that Kangal could not stat or read, and a queued reference past the limit of 512 targets, also have a file record, with `read_error` or `skip_reason` and `evidence_partial: true`.
+One startup candidate or referenced file. A file that Kangal could not stat or read, a queued reference past the limit of 512 targets, and a directory below the depth limit of 16 levels also have a file record, with `read_error` or `skip_reason` and `evidence_partial: true`.
 
 ### `collection_error`
 
@@ -37,6 +37,8 @@ A whole source that Kangal could not read. The record has the standard shape of 
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A path source failed: a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
+
+The record of a home that is not searchable also has the home account as `username`, `home_user`, and `unchecked_files`: the candidate paths that Kangal did not check, also the paths under `ZDOTDIR`.
 
 Each failure also has an entry in the status `source_errors`.
 
@@ -56,7 +58,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 - `readlink`: the link target is unknown.
 - `file_truncated`: the content stops at 640 KiB.
 - `reference_cap`: a queued reference that Kangal did not collect because the limit of 512 queued targets was reached. Its file record has `skip_reason`.
-- `max_depth`: a directory is too deeply nested.
+- `max_depth`: a directory is too deeply nested. Its file record has `skip_reason`.
 
 `shared_home` and `home_without_account` do not set `partial`. Every other kind sets `partial`.
 
@@ -159,7 +161,7 @@ Home path for a user candidate, when applicable.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-The directory-service account name of the home, when applicable. Not included for a home that only the file system gives.
+The directory-service account name of the home, when applicable. Not included for a home that only the file system gives. The `collection_error` record of a home that is not searchable also has this field.
 
 One exception is the home of the user that runs Kangal. That home keeps the account name from the
 account database (`user.Current`) in `home_user`, also when `dscl` failed or Kangal cannot list `/Users`. When the
@@ -281,13 +283,19 @@ Reason content is unavailable. Included on failure. A stat failure, a read failu
 
 **Source:** Collection result
 
-Why Kangal did not collect a queued reference: the limit of 512 queued targets was reached. The text names the file that holds the reference. The record also has `evidence_partial: true`.
+Why Kangal did not collect a path: the limit of 512 queued targets was reached for a queued reference (the text names the file that holds the reference), or a directory is below the depth limit of 16 levels (Kangal does not read it). The record also has `evidence_partial: true`.
+
+### `data.unchecked_files`
+
+**Source:** Collection result
+
+Only on the `collection_error` record of a home that is not searchable. The candidate startup paths of the home that Kangal did not check, also the paths under `ZDOTDIR`. List of strings.
 
 ### `data.evidence_partial`
 
 **Source:** Collection result
 
-`true` on a file record whose evidence is incomplete: a stat or read failure, a link with an unknown target, content that stops at 640 KiB, or a skipped reference. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a file record whose evidence is incomplete: a stat or read failure, a link with an unknown target, content that stops at 640 KiB, a skipped reference, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.reason`
 
@@ -503,7 +511,7 @@ Number of directory links to a file or to no file. Each one has an `excluded_ent
 
 **Source:** Collection result
 
-Number of directories below the depth limit. Kangal does not read them. Each one has a `max_depth` issue. Status only.
+Number of directories below the depth limit. Kangal does not read them. Each one has a file record with `skip_reason` and `evidence_partial: true`, and a `max_depth` issue. Status only.
 
 ### `data.subdirs_recursed_count`
 
