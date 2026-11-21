@@ -86,8 +86,8 @@ const (
 	descriptorStorageInline  = "inline"
 	descriptorStorageChunked = "chunked"
 
-	// processMaxRawEvidenceBytes caps bounded raw excerpts and tool stderr
-	// carried as durable evidence (duplicate args rows, lsof warnings).
+	// processMaxRawEvidenceBytes caps bounded raw excerpts (duplicate args
+	// rows) and the tool stderr in Debug logs.
 	processMaxRawEvidenceBytes = 512
 
 	// ps/lsof are read-only OS-vendor tools.
@@ -242,6 +242,8 @@ type processStats struct {
 	parseUnparsed                int
 	emissionErrors               int
 	lsofStderr                   string // lsof stderr of the run, durable coverage evidence
+	psStderr                     string // structured ps stderr of the run, kept in full
+	psArgsStderr                 string // args ps stderr of the run, kept in full
 	psSnapshotTruncated          bool
 	uidUnavailableDiagEmitted    bool
 	concurrentInvocation         bool
@@ -463,6 +465,8 @@ func collect(
 	// status before any cancellation or diagnostic callback can return early.
 	// This keeps the final status honest even when parsing never begins.
 	state.stats.lsofStderr = lRes.res.stderr
+	state.stats.psStderr = aRes.res.stderr
+	state.stats.psArgsStderr = bRes.res.stderr
 	if aRes.err != nil {
 		state.stats.psSnapshotTruncated = true
 		logToolFailure("ps structured", aRes.err, aRes.res.stderr)
@@ -495,8 +499,8 @@ func collect(
 	// A failing tool may still have produced usable stdout; salvage it. A
 	// killed process can also leave an unterminated tail segment, and a
 	// partial line is not whole evidence: drop it and surface the drop.
-	// stderr stays out of these paths (it may carry private paths or argv)
-	// but is logged truncated at Debug for diagnostics.
+	// stderr stays out of these paths; addProcessStatus keeps it in full in
+	// the status record, and it is logged truncated at Debug.
 	aStdout, err := salvageStdout(state, aRes, processSourcePS, "ps_truncated_tail",
 		"ps structured output ended mid-line; the partial tail line was omitted", '\n', "", emit)
 	if err != nil {
@@ -2049,7 +2053,8 @@ func newProcessDiagnosticRecord(state *processRunState, source, class, message s
 
 // addProcessStatus writes the counters of the run to the status. Each lsof
 // stderr line becomes an issue of kind stderr: the line is kept, so it does
-// not set partial. collect records the failed ps and lsof sources. A record
+// not set partial. The full stderr of lsof and of the two ps runs is also
+// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources. A record
 // that cannot be emitted puts the run error under source_errors["output"].
 func addProcessStatus(ctx context.Context, st *collection.Status, state *processRunState, collectErr error) {
 	stats := state.stats
@@ -2090,6 +2095,15 @@ func addProcessStatus(ctx context.Context, st *collection.Status, state *process
 	st.Set("concurrent_invocation", stats.concurrentInvocation)
 	if stats.psSnapshotTruncated {
 		st.Set("ps_snapshot_truncated", true)
+	}
+	for _, stderr := range []struct{ key, text string }{
+		{"lsof_stderr", stats.lsofStderr},
+		{"ps_stderr", stats.psStderr},
+		{"ps_args_stderr", stats.psArgsStderr},
+	} {
+		if stderr.text != "" {
+			st.Set(stderr.key, stderr.text)
+		}
 	}
 	for _, line := range strings.Split(stats.lsofStderr, "\n") {
 		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
@@ -2288,8 +2302,7 @@ func sanitizeErr(err error) string {
 
 // logToolFailure logs every invocation error at Debug, adding bounded stderr
 // when available. This logging path does not add stderr to evidence records;
-// collection separately preserves bounded lsof stderr as status evidence,
-// while ps stderr remains debug-only.
+// addProcessStatus keeps the full lsof and ps stderr in the status record.
 func logToolFailure(tool string, err error, stderr string) {
 	event := log.Debug().Str("tool", tool).Err(err)
 	// Rune-aware so a debug line never ends in a mangled character (the same

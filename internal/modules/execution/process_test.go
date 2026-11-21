@@ -537,6 +537,49 @@ func TestProcess_LSOFWarningsInStatus(t *testing.T) {
 	if st["partial"] != false {
 		t.Errorf("partial = %v, want false: a stderr issue keeps the evidence", st["partial"])
 	}
+	if st["lsof_stderr"] != "lsof: WARNING: cannot stat() file: /private" {
+		t.Errorf("lsof_stderr = %v, want the full lsof stderr", st["lsof_stderr"])
+	}
+	for _, key := range []string{"ps_stderr", "ps_args_stderr"} {
+		if _, ok := st[key]; ok {
+			t.Errorf("%s = %v, want no key when ps printed no stderr", key, st[key])
+		}
+	}
+}
+
+// TestProcess_FullStderrInStatus validates that the full stderr of lsof and
+// of both ps runs stays in the status with no cap (R13), also when the
+// per-line stderr issues pass the shared issue sample.
+func TestProcess_FullStderrInStatus(t *testing.T) {
+	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
+	psB := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")
+	var lines []string
+	for i := range collection.MaxStatusIssues + 10 {
+		lines = append(lines, fmt.Sprintf("lsof: WARNING: cannot stat() file: /private/%d %s", i, strings.Repeat("x", 64)))
+	}
+	lsofStderr := strings.Join(lines, "\n")
+	m := processModule{
+		psStructuredRunner: func(context.Context) (processCommandResult, error) {
+			return processCommandResult{stdout: []byte(psA), stderr: "ps: structured warning"}, nil
+		},
+		psArgsRunner: func(context.Context) (processCommandResult, error) {
+			return processCommandResult{stdout: []byte(psB), stderr: "ps: args warning"}, nil
+		},
+		lsofRunner: func(context.Context) (processCommandResult, error) {
+			return processCommandResult{stderr: lsofStderr}, nil
+		},
+	}
+	byKind := collectAll(t, m)
+	st := byKind[processKindCollectionStatus][0].Data
+	for key, want := range map[string]string{
+		"lsof_stderr":    lsofStderr,
+		"ps_stderr":      "ps: structured warning",
+		"ps_args_stderr": "ps: args warning",
+	} {
+		if st[key] != want {
+			t.Errorf("%s = %q, want the full stderr %q", key, st[key], want)
+		}
+	}
 }
 
 // TestProcess_OrphanedCWD validates that an lsof cwd whose PID is not in the
@@ -2201,6 +2244,15 @@ func TestProcess_CancelledStatusCapturesSources(t *testing.T) {
 	}
 	if got := stderrIssueTexts(status.Data); !slices.Equal(got, []string{"bounded lsof warning"}) {
 		t.Errorf("stderr issues = %v, want the lsof warning", got)
+	}
+	for key, want := range map[string]string{
+		"lsof_stderr":    "bounded lsof warning",
+		"ps_stderr":      "structured warning",
+		"ps_args_stderr": "args warning",
+	} {
+		if status.Data[key] != want {
+			t.Errorf("%s = %v, want %q", key, status.Data[key], want)
+		}
 	}
 	if status.Data["ps_snapshot_truncated"] != true {
 		t.Errorf("ps_snapshot_truncated = %v, want true", status.Data["ps_snapshot_truncated"])

@@ -59,8 +59,9 @@ This module adds:
 - Working directories: [`working_directories_resolved_count`](#dataworking_directories_resolved_count), [`orphaned_cwd_count`](#dataorphaned_cwd_count).
 - Errors: [`parse_errors`](#dataparse_errors), [`parse_unparsed_count`](#dataparse_unparsed_count), [`emission_errors`](#dataemission_errors).
 - Invocation: [`concurrent_invocation`](#dataconcurrent_invocation).
+- Tool stderr: [`lsof_stderr`](#datalsof_stderr), [`ps_stderr`](#dataps_stderr), [`ps_args_stderr`](#dataps_args_stderr).
 
-A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. A `stderr` issue keeps the evidence, so it does not set `partial`. A failure because a record cannot fit the output limit goes under `output`.
+A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. The full stderr of each tool is also in `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`, with no cap. A `stderr` issue keeps the evidence, so it does not set `partial`. A failure because a record cannot fit the output limit goes under `output`.
 
 ## Data formatting
 
@@ -903,6 +904,24 @@ Hard record-representability failures. Each one has an `unrepresentable_record` 
 **Source:** Kangal record construction
 
 True because the production ps and lsof invocations run concurrently
+
+### `data.lsof_stderr`
+
+**Source:** lsof stderr
+
+The full stderr of the lsof run, with no cap. Kangal removes the leading and trailing white space. The key is only present when lsof printed stderr. Each line is also a `source_issues` entry of kind `stderr`, but the shared issue sample has a limit, so use this key for the complete text.
+
+### `data.ps_stderr`
+
+**Source:** ps stderr (structured run)
+
+The full stderr of the structured ps run, with no cap. Kangal removes the leading and trailing white space. The key is only present when that ps run printed stderr.
+
+### `data.ps_args_stderr`
+
+**Source:** ps stderr (args run)
+
+The full stderr of the args ps run, with no cap. Kangal removes the leading and trailing white space. The key is only present when that ps run printed stderr.
 
 ### `data`
 

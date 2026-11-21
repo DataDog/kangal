@@ -37,7 +37,7 @@ one exact base64 segment of an oversized command's captured source bytes.
 
 ### `excluded_entry`
 
-one record for each path that the module does not read by design: a symbolic link, a source that does not have the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. An excluded path does not set `partial`.
+one record for each path that the module does not read by design: a symbolic link, a source that does not have the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `data.username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
 
 ### `collection_error`
 
@@ -104,11 +104,17 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 Account associated with the home being inspected. It is empty when multiple accounts share one home, because selecting one would be false attribution, and on the `excluded_entry`, `collection_error` and `collection_status` records.
 
+### `data.username`
+
+**Source:** Directory Services account name
+
+On the `excluded_entry` record of a home that does not exist: the one account that has the home. The key is not present when more accounts share the home; use `data.account_names` then. The record envelope `username` is empty on `excluded_entry` records.
+
 ### `data.account_names`
 
 **Source:** Directory Services account names
 
-Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records. Use this field when `username` is empty because a home is shared.
+Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records, and on the `excluded_entry` record of a home that does not exist. Use this field when `username` is empty because a home is shared.
 
 ### `collected`
 

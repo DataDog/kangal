@@ -688,9 +688,36 @@ func TestShellHistoryMissingHomeIsExcluded(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].Data["path"] != homePath {
 		t.Fatalf("excluded_entry records = %#v, want one for %q", excluded, homePath)
 	}
+	if excluded[0].Data["username"] != "svc" {
+		t.Errorf("excluded_entry username = %#v, want svc", excluded[0].Data["username"])
+	}
+	if names, ok := excluded[0].Data["account_names"].([]string); !ok || !slices.Equal(names, []string{"svc"}) {
+		t.Errorf("excluded_entry account_names = %#v, want [svc]", excluded[0].Data["account_names"])
+	}
 	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)[0]
 	if status.Data["homes_excluded"] != 1 || status.Data["partial"] != false || status.Data["read_errors"] != 0 {
 		t.Fatalf("status = %#v, want homes_excluded 1, read_errors 0 and partial false", status.Data)
+	}
+}
+
+func TestShellHistoryMissingHomeParentKeepsSharedAccounts(t *testing.T) {
+	homePath := filepath.Join(t.TempDir(), "absent-parent", "home")
+	home := shellHistoryHome{path: homePath}
+	home.addAccountName("svc")
+	home.addAccountName("admin")
+	records := collectShellHistory(t, shellHistoryFixtureModule(home))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0].Data["path"] != homePath {
+		t.Fatalf("excluded_entry records = %#v, want one for %q", excluded, homePath)
+	}
+	if _, ok := excluded[0].Data["username"]; ok {
+		t.Errorf("excluded_entry username = %#v, want no key for a shared home", excluded[0].Data["username"])
+	}
+	if names, ok := excluded[0].Data["account_names"].([]string); !ok || !slices.Equal(names, []string{"admin", "svc"}) {
+		t.Errorf("excluded_entry account_names = %#v, want [admin svc]", excluded[0].Data["account_names"])
 	}
 }
 
