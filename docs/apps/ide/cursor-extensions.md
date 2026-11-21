@@ -29,19 +29,18 @@ Kangal reads manifests from fixed `.cursor/extensions` roots and adds directory 
 
 ### Extension record
 
-One manifest that Kangal can read and parse, with directory metadata and available index enrichment. The record has no `record_kind`.[^2]
+One extension directory: the manifest, directory metadata and available index enrichment. The record has no `record_kind`.[^2] When Kangal cannot read or parse the manifest, the record has `manifest_error` and the directory fields only. See [`data.manifest_error`](#datamanifest_error).
 
 ### `collection_error`
 
-One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.cursor/extensions` root, each `extensions.json` and each extension `package.json`. An absent root or an absent `extensions.json` is not a failure. Fields:
+One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.cursor/extensions` root and each `extensions.json`. An absent root or an absent `extensions.json` is not a failure. A failed `package.json` is not a failed source: the extension record shows it. Fields:
 
 - `record_kind`: `collection_error`.
 - `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
 - `path`: the source path. It is not present for `home_discovery`.
-- `stage`: the step that failed. One of `discover`, `stat`, `read`, `read_dir`.
-- `error`: the error text. A JSON parse error starts with `parse:`.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `discover`, `stat`, `read`, `parse`, `read_dir`.
 
-The record uses the collection time as `event_time`, with `collection time`. `username` is the owner of the failed path, when Kangal can find it.
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `collection_status`
 
@@ -50,6 +49,8 @@ The module ends with one standard status record. See [Status record](../../statu
 - `homes_count`: the number of candidate home directories.
 - `extensions_emitted`: the number of extension records.
 - `artifacts_excluded`: the number of extensions roots and `extensions.json` files that do not exist. A root that is not a directory also counts here.
+- `manifest_errors`: the number of `package.json` files that Kangal cannot read. Each one also gives an issue of kind `manifest` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
+- `manifest_unparsed_count`: the number of `package.json` files that Kangal reads but cannot parse. The extension record keeps the raw bytes, so these files do not set `partial`.
 
 ## Data formatting
 
@@ -64,7 +65,7 @@ Derived timestamps use UTC RFC3339Nano, without trailing fractional zeros that a
 Unavailable directory times use `0001-01-01T00:00:00Z`.
 Copying, moving or replacing a directory can change its timestamps; they do not show initial installation time.
 
-Only the fixed extension roots are in scope. Hidden entries produce no record. An unreadable or invalid manifest gives a `collection_error` record and no extension record. An unreadable or invalid index gives a `collection_error` record and adds no index-derived values.
+Only the fixed extension roots are in scope. Hidden entries produce no record. An unreadable or invalid manifest gives an extension record with `manifest_error`. An unreadable or invalid index gives a `collection_error` record and adds no index-derived values.
 
 Index identifiers must have the same case as the calculated identifier. If an identifier occurs more than once, the last entry wins.[^2]
 
@@ -203,6 +204,24 @@ The object can contain `identifier`, `version`, `location`, `relativeLocation`, 
 On an identifier match, this is the same full object as `cursor_metadata`. Otherwise, any manifest value stays unchanged.
 
 The object keeps all source keys, including unknown keys.[^2]
+
+### `data.manifest_error`
+
+**Source:** Derived
+
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. The record then has only the directory fields (`path_installed`, `dir_created`, `dir_modified`, `extension_id`) and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time.
+
+### `data.manifest_raw`
+
+**Source:** package.json - the full file
+
+Present only when `package.json` does not parse. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+`true` only when Kangal cannot read `package.json`. The record then has no manifest data.
 
 ### `data.publisher`
 
@@ -370,7 +389,7 @@ Illustrative record; no current live provenance record is available.
 
 **Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
 
-A `collection_error` record for a `package.json` that Kangal cannot parse:
+A `collection_error` record for an `extensions.json` that Kangal cannot parse:
 
 ```json
 {
@@ -378,19 +397,18 @@ A `collection_error` record for a `package.json` that Kangal cannot parse:
   "category": "apps",
   "collection_id": "00000000-0000-4000-8000-000000000001",
   "hostname": "john-mac",
-  "username": "john.doe",
+  "username": "",
   "collected": "2026-11-20T17:15:05.69311Z",
   "event_time": "2026-11-20T17:15:05.69311Z",
-  "event_time_desc": "collection time",
-  "source_path": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
+  "event_time_desc": "collection_time (source error)",
+  "source_path": "/Users/john.doe/.cursor/extensions/extensions.json",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "error": "parse: invalid character 'n' looking for beginning of object key string",
-    "path": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
+    "path": "/Users/john.doe/.cursor/extensions/extensions.json",
     "record_kind": "collection_error",
-    "source": "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json",
-    "stage": "read"
+    "source": "/Users/john.doe/.cursor/extensions/extensions.json"
   }
 }
 ```
@@ -411,13 +429,16 @@ The status record of the same run:
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 0,
+    "evidence_partial_emitted": 0,
     "extensions_emitted": 1,
     "homes_count": 1,
+    "manifest_errors": 0,
+    "manifest_unparsed_count": 0,
     "partial": true,
     "record_kind": "collection_status",
     "records_emitted": 2,
     "source_errors": {
-      "/Users/john.doe/.cursor/extensions/acme.bad-1.0.0/package.json": "read: parse: invalid character 'n' looking for beginning of object key string"
+      "/Users/john.doe/.cursor/extensions/extensions.json": "parse: invalid character 'n' looking for beginning of object key string"
     },
     "source_issue_count": 0,
     "termination": "completed"

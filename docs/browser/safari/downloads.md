@@ -40,10 +40,9 @@ One record for each failed source. The run continues with the next source. Field
 - `record_kind`: `collection_error`.
 - `source`: the source path. The status record uses the same key in `source_errors`.
 - `path`: the source path.
-- `stage`: the step that failed. One of `stat`, `open`, `decode`.
-- `error`: the error text.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `decode`.
 
-The record uses the collection time as `event_time`, with `collection time`.
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `collection_status`
 
@@ -360,19 +359,18 @@ A `collection_error` record for a `Downloads.plist` that Kangal cannot decode:
   "category": "browser",
   "collection_id": "00000000-0000-4000-8000-000000000001",
   "hostname": "john-mac",
-  "username": "john.doe",
+  "username": "",
   "collected": "2026-11-20T17:15:05.69311Z",
   "event_time": "2026-11-20T17:15:05.69311Z",
-  "event_time_desc": "collection time",
+  "event_time_desc": "collection_time (source error)",
   "source_path": "/Users/john.doe/Library/Safari/Downloads.plist",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "error": "plist: error parsing text property list: missing = in dictionary at line 0 character 5",
+    "error": "decode: plist: error parsing text property list: missing = in dictionary at line 0 character 5",
     "path": "/Users/john.doe/Library/Safari/Downloads.plist",
     "record_kind": "collection_error",
-    "source": "/Users/john.doe/Library/Safari/Downloads.plist",
-    "stage": "decode"
+    "source": "/Users/john.doe/Library/Safari/Downloads.plist"
   }
 }
 ```
@@ -393,6 +391,7 @@ The status record of the same run. `records_emitted` counts the `collection_erro
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 0,
+    "evidence_partial_emitted": 0,
     "downloads_emitted": 0,
     "homes_count": 1,
     "metadata_emitted": 1,

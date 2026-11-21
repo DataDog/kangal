@@ -64,14 +64,14 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 // collection_error record, and the run continues (forensic fail-open).
 func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username string, appleEpoch time.Time) error {
 	log.Debug().Str("db", srcPath).Str("user", username).Msg("safari_history: checking history db")
-	_, ok, err := r.statArtifact(srcPath, username)
+	_, ok, err := r.statArtifact(srcPath)
 	if !ok {
 		return err
 	}
 
 	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_safari_history")
 	if err != nil {
-		return r.sourceFailed(srcPath, username, "stage", err)
+		return r.sourceFailed(srcPath, "stage", err)
 	}
 	defer cleanup()
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("safari_history: staged temp db")
@@ -79,7 +79,7 @@ func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username strin
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return r.sourceFailed(srcPath, username, "open", err)
+		return r.sourceFailed(srcPath, "open", err)
 	}
 	defer db.Close()
 	log.Debug().Str("db", tmpPath).Str("src_path", srcPath).Msg("safari_history: opened temp db")
@@ -95,7 +95,7 @@ func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username strin
 			return nil
 		}
 		log.Debug().Err(err).Str("src_path", srcPath).Int("records_emitted", count).Msg("safari_history: query failed")
-		return r.sourceFailed(srcPath, username, "query", err)
+		return r.sourceFailed(srcPath, "query", err)
 	}
 	log.Debug().Str("user", username).Int("records", count).Msg("safari_history: collected records")
 	return nil

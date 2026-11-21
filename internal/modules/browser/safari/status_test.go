@@ -8,6 +8,7 @@ package safari
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -54,17 +55,30 @@ func errorRecords(recs []types.Record) []types.Record {
 	return out
 }
 
-// checkFailedSource checks that path is a failed source: one
-// collection_error record, a source_errors entry and partial true.
+// checkFailedSource checks that path is a failed source (R1): one
+// collection_error record with the source path and the error text
+// "<stage>: <err>", a source_errors entry with the same text and partial
+// true.
 func checkFailedSource(t *testing.T, recs []types.Record, status map[string]any, path, stage string) {
 	t.Helper()
 	errs := errorRecords(recs)
-	if len(errs) != 1 || errs[0].Data["path"] != path || errs[0].Data["stage"] != stage || errs[0].Data["error"] == "" {
-		t.Errorf("collection_error records = %v, want one for %s at stage %s", errs, path, stage)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %v, want one for %s", errs, path)
+	}
+	rec := errs[0]
+	text, _ := rec.Data["error"].(string)
+	if rec.Data["source"] != path || rec.Data["path"] != path || rec.SourcePath != path || !strings.HasPrefix(text, stage+": ") {
+		t.Errorf("collection_error = %v (source path %q), want source and path %s and an error that starts with %q", rec.Data, rec.SourcePath, path, stage+": ")
+	}
+	if _, ok := rec.Data["stage"]; ok {
+		t.Errorf("collection_error has a stage key: %v", rec.Data)
+	}
+	if rec.EventTimeDesc != collection.ErrorEventTimeDesc {
+		t.Errorf("collection_error event_time_desc = %q, want %q", rec.EventTimeDesc, collection.ErrorEventTimeDesc)
 	}
 	sourceErrors, _ := status["source_errors"].(map[string]string)
-	if sourceErrors[path] == "" {
-		t.Errorf("source_errors = %v, want an entry for %s", status["source_errors"], path)
+	if sourceErrors[path] != text {
+		t.Errorf("source_errors = %v, want %q for %s", status["source_errors"], text, path)
 	}
 	if status["partial"] != true || status["termination"] != collection.TerminationCompleted {
 		t.Errorf("partial = %v, termination = %v, want true and completed", status["partial"], status["termination"])

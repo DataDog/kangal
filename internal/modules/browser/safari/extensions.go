@@ -64,12 +64,12 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 // decode failure is a failed source. Only sink errors are returned.
 func streamExtensionsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "Extensions", "Extensions.plist")
-	if _, ok, err := r.statArtifact(plistPath, username); !ok {
+	if _, ok, err := r.statArtifact(plistPath); !ok {
 		return err
 	}
 	root, err := decodePlist(plistPath)
 	if err != nil {
-		return r.sourceFailed(plistPath, username, plistStage(err), err)
+		return r.sourceFailed(plistPath, plistStage(err), err)
 	}
 	log.Debug().Str("plist", plistPath).Msg("safari_extensions: decoded plist successfully")
 
@@ -100,7 +100,7 @@ func streamExtensionsDirectory(r *safariRun, home, username string) error {
 			r.st.Add("artifacts_excluded", 1)
 			return nil
 		}
-		return r.sourceFailed(dir, username, "read_dir", err)
+		return r.sourceFailed(dir, "read_dir", err)
 	}
 
 	builder := newRecordBuilder(extensionsModuleName)

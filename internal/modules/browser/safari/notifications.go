@@ -70,7 +70,7 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 // returned.
 func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "PushNotifications.plist")
-	fi, ok, err := r.statArtifact(plistPath, username)
+	fi, ok, err := r.statArtifact(plistPath)
 	if !ok {
 		return err
 	}
@@ -81,7 +81,7 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	}
 	root, err := decodePlist(plistPath)
 	if err != nil {
-		if err := r.sourceFailed(plistPath, username, plistStage(err), err); err != nil {
+		if err := r.sourceFailed(plistPath, plistStage(err), err); err != nil {
 			return err
 		}
 		return metadata()
@@ -143,13 +143,13 @@ func streamPlistArray(items []any, path string, hostname, username string, fi os
 // sink errors are returned.
 func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, username string) error {
 	dbPath := filepath.Join(home, "Library", "Safari", "PerSitePreferences.db")
-	if _, ok, err := r.statArtifact(dbPath, username); !ok {
+	if _, ok, err := r.statArtifact(dbPath); !ok {
 		return err
 	}
 
 	tmpPath, cleanup, err := browser.CopyDBWithSidecars(dbPath, "kangal_safari_notifications")
 	if err != nil {
-		return r.sourceFailed(dbPath, username, "stage", err)
+		return r.sourceFailed(dbPath, "stage", err)
 	}
 	defer cleanup()
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", dbPath).Msg("safari_notifications: staged temp db")
@@ -157,7 +157,7 @@ func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, usernam
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return r.sourceFailed(dbPath, username, "open", err)
+		return r.sourceFailed(dbPath, "open", err)
 	}
 	defer db.Close()
 	log.Debug().Str("db", tmpPath).Str("src_path", dbPath).Msg("safari_notifications: opened temp db")
@@ -166,7 +166,7 @@ func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, usernam
 		if stop := stopErr(ctx, err); stop != nil {
 			return stop
 		}
-		return r.sourceFailed(dbPath, username, "query", err)
+		return r.sourceFailed(dbPath, "query", err)
 	}
 	return nil
 }

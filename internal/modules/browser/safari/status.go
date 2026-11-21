@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -21,25 +20,23 @@ import (
 // safariRun holds the state of one Safari module run. All records go
 // through st.Emit.
 type safariRun struct {
-	module       string
-	hostname     string
-	collectionID string
-	st           *collection.Status
+	module   string
+	hostname string
+	st       *collection.Status
 }
 
 // newSafariRun starts the status of one Safari module run. The status
-// record uses the time at which the run starts.
+// record uses the time at which the run starts (the NewStatus default).
 func newSafariRun(run *collection.Run, module, hostname string, fn func(types.Record) error) *safariRun {
 	env := collection.StatusEnvelope{
-		Module:      module,
-		Category:    "browser",
-		Hostname:    hostname,
-		CollectedAt: time.Now().UTC(),
+		Module:   module,
+		Category: "browser",
+		Hostname: hostname,
 	}
 	if run != nil {
 		env.CollectionID = run.Snapshot().CollectionID()
 	}
-	return &safariRun{module: module, hostname: hostname, collectionID: env.CollectionID, st: collection.NewStatus(env, fn)}
+	return &safariRun{module: module, hostname: hostname, st: collection.NewStatus(env, fn)}
 }
 
 // emitCounted sends one record and adds 1 to counter.
@@ -59,7 +56,7 @@ func (r *safariRun) counted(counter string) func(types.Record) error {
 
 // statArtifact reports whether path exists. An absent path adds 1 to
 // artifacts_excluded. Any other stat error is a failed source.
-func (r *safariRun) statArtifact(path, username string) (os.FileInfo, bool, error) {
+func (r *safariRun) statArtifact(path string) (os.FileInfo, bool, error) {
 	fi, err := os.Stat(path)
 	if err == nil {
 		return fi, true, nil
@@ -68,36 +65,15 @@ func (r *safariRun) statArtifact(path, username string) (os.FileInfo, bool, erro
 		r.st.Add("artifacts_excluded", 1)
 		return nil, false, nil
 	}
-	return nil, false, r.sourceFailed(path, username, "stat", err)
+	return nil, false, r.sourceFailed(path, "stat", err)
 }
 
-// sourceFailed records a failed source (OUT-7). It writes the error to
-// source_errors under the source path and emits a collection_error record.
-// It returns only a sink error.
-func (r *safariRun) sourceFailed(path, username, stage string, err error) error {
+// sourceFailed records a failed source (R1). The source is the path.
+// st.SourceFailure writes the error to source_errors and emits a
+// collection_error record. It returns only a sink error.
+func (r *safariRun) sourceFailed(path, stage string, err error) error {
 	log.Debug().Err(err).Str("path", path).Str("stage", stage).Msg(r.module + ": source failed")
-	r.st.SourceError(path, stage+": "+err.Error())
-	now := time.Now().UTC()
-	return r.st.Emit(types.Record{
-		Module:        r.module,
-		Category:      "browser",
-		CollectionID:  r.collectionID,
-		Hostname:      r.hostname,
-		Username:      username,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time",
-		SourcePath:    path,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      path,
-			"path":        path,
-			"stage":       stage,
-			"error":       err.Error(),
-		},
-	})
+	return r.st.SourceFailure(path, path, stage, err)
 }
 
 // plistStage returns the stage of a decodePlist error: open for a file

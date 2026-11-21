@@ -7,12 +7,15 @@ package ide
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -34,32 +37,33 @@ type extensionEditor struct {
 // extensionRun holds the state of one extension module run. All records go
 // through st.Emit.
 type extensionRun struct {
-	editor       extensionEditor
-	hostname     string
-	collectionID string
-	st           *collection.Status
+	editor   extensionEditor
+	hostname string
+	st       *collection.Status
 }
 
 // streamEditorExtensions emits one record for each extension directory of
 // the editor, then one collection_status record. A failed source (home
-// discovery, an extensions root, extensions.json or a package.json) goes to
-// source_errors and a collection_error record, and the run continues.
+// discovery, an extensions root or extensions.json) goes to source_errors
+// and a collection_error record, and the run continues. An extension whose
+// package.json fails still gets an extension record.
 func streamEditorExtensions(ctx context.Context, run *collection.Run, editor extensionEditor, fn func(types.Record) error) error {
 	log.Debug().Msg(editor.module + ": starting collection")
 
 	hostname, _ := os.Hostname()
 	env := collection.StatusEnvelope{
-		Module:      editor.module,
-		Category:    "apps",
-		Hostname:    hostname,
-		CollectedAt: time.Now().UTC(),
+		Module:   editor.module,
+		Category: "apps",
+		Hostname: hostname,
 	}
 	if run != nil {
 		env.CollectionID = run.Snapshot().CollectionID()
 	}
-	r := &extensionRun{editor: editor, hostname: hostname, collectionID: env.CollectionID, st: collection.NewStatus(env, fn)}
+	r := &extensionRun{editor: editor, hostname: hostname, st: collection.NewStatus(env, fn)}
 	r.st.Add("extensions_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
+	r.st.Add("manifest_errors", 0)
+	r.st.Add("manifest_unparsed_count", 0)
 	return r.st.Finish(ctx, r.collect(ctx))
 }
 
@@ -117,7 +121,12 @@ func (r *extensionRun) collectRoot(root string) error {
 	case errors.Is(err, fs.ErrNotExist):
 		r.st.Add("artifacts_excluded", 1)
 	case err != nil:
-		if err := r.sourceFailed(indexPath, indexPath, "read", err); err != nil {
+		stage, cause := "read", err
+		if isJSONError(err) {
+			// The error text already starts with "parse: ".
+			stage, cause = "parse", errors.Unwrap(err)
+		}
+		if err := r.sourceFailed(indexPath, indexPath, stage, cause); err != nil {
 			return err
 		}
 	}
@@ -146,11 +155,7 @@ func (r *extensionRun) collectRoot(root string) error {
 
 		rec, err := buildExtensionRecord(r.editor.module, extDir, r.hostname, index, r.editor.prefix)
 		if err != nil {
-			manifest := filepath.Join(extDir, "package.json")
-			if err := r.sourceFailed(manifest, extDir, "read", err); err != nil {
-				return err
-			}
-			continue
+			rec = r.manifestFailureRecord(extDir, err)
 		}
 		if err := r.st.Emit(rec); err != nil {
 			return err
@@ -160,40 +165,78 @@ func (r *extensionRun) collectRoot(root string) error {
 	return nil
 }
 
-// sourceFailed records a failed source (OUT-7). It writes the error to
-// source_errors under the source and emits a collection_error record. The
-// owner path gives the record username. It returns only a sink error.
-func (r *extensionRun) sourceFailed(source, ownerPath, stage string, err error) error {
-	log.Debug().Err(err).Str("source", source).Str("stage", stage).Msg(r.editor.module + ": source failed")
-	r.st.SourceError(source, stage+": "+err.Error())
+// manifestFailureRecord returns the extension record for an extension
+// whose package.json the module cannot read or parse (R2). The record has
+// the directory data and manifest_error. When the file does not parse, the
+// record keeps the raw bytes (manifest_raw, or manifest_raw_base64 for bytes
+// that are not UTF-8) and adds 1 to manifest_unparsed_count (R4). When the
+// module cannot read the file, the record has evidence_partial, and the
+// failure adds 1 to manifest_errors and an issue of kind manifest.
+func (r *extensionRun) manifestFailureRecord(extDir string, manifestErr error) types.Record {
+	manifest := filepath.Join(extDir, "package.json")
+	createTime, modTime := FileTimes(extDir)
+	eventTime, eventDesc := createTime.UTC(), "directory creation time"
+	if createTime.IsZero() {
+		eventTime, eventDesc = modTime.UTC(), "directory modification time"
+	}
 	data := map[string]any{
-		"record_kind": collection.ErrorRecordKind,
-		"source":      source,
-		"stage":       stage,
-		"error":       err.Error(),
+		"path_installed": extDir,
+		"dir_created":    createTime.UTC().Format(time.RFC3339Nano),
+		"dir_modified":   modTime.UTC().Format(time.RFC3339Nano),
+		"extension_id":   computeExtensionID(extDir, "", ""),
 	}
-	path := ""
-	if filepath.IsAbs(source) {
-		path = source
-		data["path"] = source
+
+	var raw []byte
+	readErr := manifestErr
+	if isJSONError(manifestErr) {
+		raw, readErr = os.ReadFile(manifest)
 	}
-	username := ""
-	if ownerPath != "" {
-		username = UsernameFromPath(ownerPath)
+	switch {
+	case readErr == nil:
+		data["manifest_error"] = manifestErr.Error()
+		if utf8.Valid(raw) {
+			data["manifest_raw"] = string(raw)
+		} else {
+			data["manifest_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
+		}
+		r.st.Add("manifest_unparsed_count", 1)
+		log.Debug().Err(manifestErr).Str("path", manifest).Msg(r.editor.module + ": package.json does not parse; raw bytes kept")
+	default:
+		text := "read: " + readErr.Error()
+		data["manifest_error"] = text
+		data["evidence_partial"] = true
+		r.st.Add("manifest_errors", 1)
+		r.st.Issue(collection.Issue{Kind: "manifest", Path: manifest, Error: text})
+		log.Debug().Err(readErr).Str("path", manifest).Msg(r.editor.module + ": package.json read failed")
 	}
-	now := time.Now().UTC()
-	return r.st.Emit(types.Record{
+
+	return types.Record{
 		Module:        r.editor.module,
 		Category:      "apps",
-		CollectionID:  r.collectionID,
 		Hostname:      r.hostname,
-		Username:      username,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time",
-		SourcePath:    path,
+		Username:      UsernameFromPath(extDir),
+		Collected:     time.Now().UTC(),
+		EventTime:     eventTime,
+		EventTimeDesc: eventDesc,
+		SourcePath:    extDir,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
-	})
+	}
+}
+
+// isJSONError reports whether err comes from the JSON decoder.
+func isJSONError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+}
+
+// sourceFailed records a failed source (R1). st.SourceFailure writes
+// "<stage>: <err>" to source_errors under the source and emits a
+// collection_error record. path is the source path, or empty when the
+// source is not a path. It returns only a sink error.
+func (r *extensionRun) sourceFailed(source, path, stage string, err error) error {
+	log.Debug().Err(err).Str("source", source).Str("stage", stage).Msg(r.editor.module + ": source failed")
+	return r.st.SourceFailure(source, path, stage, err)
 }

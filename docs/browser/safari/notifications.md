@@ -45,10 +45,9 @@ One record for each failed source. The run continues with the next source. Field
 - `record_kind`: `collection_error`.
 - `source`: the source path. The status record uses the same key in `source_errors`.
 - `path`: the source path.
-- `stage`: the step that failed. One of `stat`, `open`, `decode`, `stage`, `query`.
-- `error`: the error text.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `decode`, `stage`, `query`.
 
-The record uses the collection time as `event_time`, with `collection time`.
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `collection_status`
 
@@ -274,6 +273,7 @@ A status record for a home without `PushNotifications.plist` and without `PerSit
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 2,
+    "evidence_partial_emitted": 0,
     "homes_count": 1,
     "metadata_emitted": 0,
     "partial": false,

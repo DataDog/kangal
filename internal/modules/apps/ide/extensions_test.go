@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,38 +74,96 @@ func TestVSCodeExtensionsEmitsExtensionWithIndex(t *testing.T) {
 }
 
 // TestVSCodeExtensionsFailedSources checks that an invalid extensions.json
-// and an invalid package.json are failed sources: each gives a
-// collection_error record and a source_errors entry. The other extension is
-// still emitted.
+// is a failed source (R1): a collection_error record and a source_errors
+// entry with the text "parse: <err>". An invalid package.json is an item
+// failure with the raw bytes kept (R2, R4): the extension record has
+// manifest_error and manifest_raw, and manifest_unparsed_count is 1.
 func TestVSCodeExtensionsFailedSources(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, ".vscode", "extensions")
 	writeTestFile(t, filepath.Join(root, "acme.good-1.0.0", "package.json"), `{"name":"good","publisher":"acme"}`)
-	badManifest := filepath.Join(root, "acme.bad-1.0.0", "package.json")
-	writeTestFile(t, badManifest, `{not json`)
+	badDir := filepath.Join(root, "acme.bad-1.0.0")
+	writeTestFile(t, filepath.Join(badDir, "package.json"), `{not json`)
 	index := filepath.Join(root, "extensions.json")
 	writeTestFile(t, index, `{not json`)
 	withExtensionHomes(t, home)
 
 	recs, status := collectExtensions(t)
-	var failed []string
-	extensions := 0
+	var failed []types.Record
+	byPath := map[string]types.Record{}
 	for _, rec := range recs {
 		if rec.Data["record_kind"] == collection.ErrorRecordKind {
-			failed = append(failed, rec.Data["source"].(string))
+			failed = append(failed, rec)
 			continue
 		}
-		extensions++
+		byPath[rec.SourcePath] = rec
 	}
-	if extensions != 1 || len(failed) != 2 {
-		t.Fatalf("got %d extension records and collection_error sources %v, want 1 and 2", extensions, failed)
+	if len(byPath) != 2 || len(failed) != 1 {
+		t.Fatalf("got %d extension records and %d collection_error records, want 2 and 1: %v", len(byPath), len(failed), recs)
+	}
+	errText, _ := failed[0].Data["error"].(string)
+	if failed[0].Data["source"] != index || failed[0].Data["path"] != index || !strings.HasPrefix(errText, "parse: ") {
+		t.Errorf("collection_error = %v, want source and path %s and an error that starts with \"parse: \"", failed[0].Data, index)
+	}
+	if failed[0].EventTimeDesc != collection.ErrorEventTimeDesc {
+		t.Errorf("collection_error event_time_desc = %q, want %q", failed[0].EventTimeDesc, collection.ErrorEventTimeDesc)
 	}
 	sourceErrors, _ := status["source_errors"].(map[string]string)
-	if sourceErrors[index] == "" || sourceErrors[badManifest] == "" {
-		t.Errorf("source_errors = %v, want entries for %s and %s", sourceErrors, index, badManifest)
+	if len(sourceErrors) != 1 || sourceErrors[index] != errText {
+		t.Errorf("source_errors = %v, want only %q for %s", sourceErrors, errText, index)
+	}
+
+	bad := byPath[badDir].Data
+	manifestErr, _ := bad["manifest_error"].(string)
+	if bad["manifest_raw"] != "{not json" || !strings.HasPrefix(manifestErr, "parse: ") || bad["extension_id"] != "acme.bad" {
+		t.Errorf("bad extension record = %v, want manifest_raw, a parse manifest_error and extension_id acme.bad", bad)
+	}
+	if _, ok := bad["evidence_partial"]; ok {
+		t.Errorf("bad extension record has evidence_partial, want none when the raw bytes are kept: %v", bad)
+	}
+	if status["extensions_emitted"] != 2 || status["manifest_unparsed_count"] != 1 || status["manifest_errors"] != 0 {
+		t.Errorf("status = %v, want extensions_emitted 2, manifest_unparsed_count 1, manifest_errors 0", status)
 	}
 	if status["partial"] != true || status["termination"] != collection.TerminationCompleted {
 		t.Errorf("partial = %v, termination = %v, want true and completed", status["partial"], status["termination"])
+	}
+}
+
+// TestVSCodeExtensionsUnreadableManifest checks that a package.json that
+// the module cannot read is an item failure (R2): the extension record has
+// manifest_error and evidence_partial, manifest_errors is 1, the status has
+// a manifest issue and no collection_error record.
+func TestVSCodeExtensionsUnreadableManifest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a file with mode 0")
+	}
+	home := t.TempDir()
+	extDir := filepath.Join(home, ".vscode", "extensions", "acme.locked-1.0.0")
+	manifest := filepath.Join(extDir, "package.json")
+	writeTestFile(t, manifest, `{"name":"locked","publisher":"acme"}`)
+	if err := os.Chmod(manifest, 0); err != nil {
+		t.Fatal(err)
+	}
+	withExtensionHomes(t, home)
+
+	recs, status := collectExtensions(t)
+	if len(recs) != 1 || recs[0].SourcePath != extDir {
+		t.Fatalf("records = %v, want one extension record for %s", recs, extDir)
+	}
+	data := recs[0].Data
+	text, _ := data["manifest_error"].(string)
+	if data["evidence_partial"] != true || !strings.HasPrefix(text, "read: ") {
+		t.Errorf("extension record = %v, want evidence_partial and a read manifest_error", data)
+	}
+	issues, _ := status["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "manifest" || issues[0]["path"] != manifest {
+		t.Errorf("source_issues = %v, want one manifest issue for %s", status["source_issues"], manifest)
+	}
+	if status["manifest_errors"] != 1 || status[collection.EvidencePartialCounter] != 1 || status["partial"] != true {
+		t.Errorf("status = %v, want manifest_errors 1, evidence_partial_emitted 1, partial true", status)
+	}
+	if _, ok := status["source_errors"]; ok {
+		t.Errorf("source_errors = %v, want none for an item failure", status["source_errors"])
 	}
 }
 
@@ -114,8 +173,11 @@ func TestVSCodeExtensionsHomeDiscoveryFailure(t *testing.T) {
 	t.Cleanup(func() { extensionHomes = old })
 
 	recs, status := collectExtensions(t)
-	if len(recs) != 1 || recs[0].Data["source"] != "home_discovery" {
+	if len(recs) != 1 || recs[0].Data["source"] != "home_discovery" || recs[0].Data["error"] != "discover: no home" {
 		t.Fatalf("records = %v, want one home_discovery collection_error", recs)
+	}
+	if _, ok := recs[0].Data["path"]; ok || recs[0].SourcePath != "" {
+		t.Errorf("collection_error = %v (source path %q), want no path", recs[0].Data, recs[0].SourcePath)
 	}
 	sourceErrors, _ := status["source_errors"].(map[string]string)
 	if sourceErrors["home_discovery"] != "discover: no home" {

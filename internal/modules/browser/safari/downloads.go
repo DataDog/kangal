@@ -104,7 +104,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 // failure is a failed source. After a decode failure, the module still emits
 // a metadata record for the file. Only sink errors are returned.
 func streamPlistFile(r *safariRun, path, username string) error {
-	fi, ok, err := r.statArtifact(path, username)
+	fi, ok, err := r.statArtifact(path)
 	if !ok {
 		return err
 	}
@@ -115,7 +115,7 @@ func streamPlistFile(r *safariRun, path, username string) error {
 	}
 	root, err := decodePlist(path)
 	if err != nil {
-		if err := r.sourceFailed(path, username, plistStage(err), err); err != nil {
+		if err := r.sourceFailed(path, plistStage(err), err); err != nil {
 			return err
 		}
 		return metadata()
