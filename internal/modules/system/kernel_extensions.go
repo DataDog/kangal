@@ -70,15 +70,29 @@ var _ registry.Module = kextModule{}
 // kmutil showloaded provides load-status data but no per-kext timestamp.
 // The last record is the collection_status record.
 func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	env := kextEnvelope{hostname: cachedHostname(), collectedAt: time.Now().UTC()}
+	if run != nil {
+		if h := run.Snapshot().Hostname(); h != "" {
+			env.hostname = h
+		}
+	}
 	st := collection.NewStatus(collection.StatusEnvelope{
-		Module:   kextModuleName,
-		Category: kextCategory,
-		Hostname: cachedHostname(),
+		Module:      kextModuleName,
+		Category:    kextCategory,
+		Hostname:    env.hostname,
+		CollectedAt: env.collectedAt,
 	}, fn)
 	counts := &kextCounts{}
-	err := km.collect(ctx, run, st, counts)
+	err := km.collect(ctx, run, env, st, counts)
 	counts.addTo(st)
 	return st.Finish(ctx, err)
+}
+
+// kextEnvelope holds the run-level envelope values of the loaded_kext
+// records. The status record has the same hostname and collected time.
+type kextEnvelope struct {
+	hostname    string
+	collectedAt time.Time
 }
 
 // kextCounts holds the status counters of one run.
@@ -105,7 +119,7 @@ func (c *kextCounts) addTo(st *collection.Status) {
 // collect emits the kext records. It returns a sink error, a context error
 // or an enrichment error. A failed source does not stop the run: collect
 // records it with st.SourceFailure.
-func (km kextModule) collect(ctx context.Context, run *collection.Run, st *collection.Status, counts *kextCounts) error {
+func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextEnvelope, st *collection.Status, counts *kextCounts) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -122,7 +136,11 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 	var loaded map[string]kextLoadEntry
 	var kmutilOut []byte
 	var kmutilErr error
+	// kmutilRanAt is the event time of the loaded_kext records: the time at
+	// which kmutil reported the kexts as loaded.
+	var kmutilRanAt time.Time
 	if len(dirs) > 0 {
+		kmutilRanAt = time.Now().UTC()
 		loaded, kmutilOut, kmutilErr = buildKmutilMap(ctx)
 	}
 	if kmutilErr != nil {
@@ -243,7 +261,7 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 		}
 	}
 
-	if err := emitLoadedWithoutBundle(st, loaded, matched, counts); err != nil {
+	if err := emitLoadedWithoutBundle(st, env, kmutilRanAt, loaded, matched, counts); err != nil {
 		return err
 	}
 
@@ -293,11 +311,19 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, st *colle
 // bundle in the scan directories.
 const loadedKextRecordKind = "loaded_kext"
 
+// kmutilRunEventTimeDesc is the event_time_desc of a loaded_kext record. Its
+// event time is the time at which kmutil showloaded ran.
+const kmutilRunEventTimeDesc = "kmutil_run_time (loaded kext without bundle)"
+
 // emitLoadedWithoutBundle emits one loaded_kext record for each kext that
 // kmutil reports as loaded and that has no bundle record. Such a kext is
-// loaded, but Kangal found no bundle for it in the scan directories. The
-// records are in kmutil index order.
-func emitLoadedWithoutBundle(st *collection.Status, loaded map[string]kextLoadEntry, matched map[string]struct{}, counts *kextCounts) error {
+// loaded, but no bundle record has its bundle ID. The bundle can be absent
+// from the scan directories, or its Info.plist can fail to decode, so
+// bundle_record_matched is false and does not say that no bundle exists.
+// kmutil gives no bundle path, so Kangal cannot match by path. The records
+// are in kmutil index order. Each record has the run hostname and collected
+// time, and its event time is the kmutil run time.
+func emitLoadedWithoutBundle(st *collection.Status, env kextEnvelope, kmutilRanAt time.Time, loaded map[string]kextLoadEntry, matched map[string]struct{}, counts *kextCounts) error {
 	ids := make([]string, 0, len(loaded))
 	for id := range loaded {
 		if _, ok := matched[id]; !ok {
@@ -315,17 +341,19 @@ func emitLoadedWithoutBundle(st *collection.Status, loaded map[string]kextLoadEn
 		rec := types.Record{
 			Module:        kextModuleName,
 			Category:      kextCategory,
-			Collected:     time.Now().UTC(),
+			Hostname:      env.hostname,
+			Collected:     env.collectedAt,
+			EventTime:     kmutilRanAt,
 			Tool:          "kangal",
 			ToolVersion:   types.Version,
-			EventTimeDesc: "loaded kext without bundle",
+			EventTimeDesc: kmutilRunEventTimeDesc,
 			SourcePath:    kmutilPath,
 			Data: map[string]any{
-				"record_kind":    loadedKextRecordKind,
-				"bundle_id":      id,
-				"load_status":    "loaded",
-				"bundle_on_disk": false,
-				"kmutil":         loaded[id].toMap(),
+				"record_kind":           loadedKextRecordKind,
+				"bundle_id":             id,
+				"load_status":           "loaded",
+				"bundle_record_matched": false,
+				"kmutil":                loaded[id].toMap(),
 			},
 		}
 		if err := st.Emit(rec); err != nil {

@@ -16,7 +16,7 @@ Kernel extensions add code to the kernel. Installed bundles, reported load state
 
 Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. The collection uses canonical bundle targets; path and assessment checks do not prove benign code.[^source]
 
-The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. A loaded kext with no bundle in the scan directories gives a `loaded_kext` record. Malformed load lines give no load record, but the status keeps the full `kmutil` output. Empty output does not prove that no extensions exist.
+The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. A loaded kext with no matching bundle record gives a `loaded_kext` record. Malformed load lines give no load record, but the status keeps the full `kmutil` output. Empty output does not prove that no extensions exist.
 
 ## Tables used
 
@@ -56,14 +56,14 @@ The `kmutil` record also keeps the full combined output (stdout and stderr) of t
 
 ### `loaded_kext`
 
-One kext that `kmutil showloaded` reports as loaded, with no bundle record from the scan directories. Kangal found no bundle with this identifier on disk. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. Do not read it as malicious without other evidence.
+One kext that `kmutil showloaded` reports as loaded, with no bundle record that has its identifier. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. A bundle whose `Info.plist` does not decode has no identifier, so its loaded kext also gets this record. `kmutil` gives no bundle path, so Kangal cannot match by path. Do not read it as malicious without other evidence.
 
 - `data.bundle_id`: the identifier from the `kmutil` row.
 - `data.load_status`: always `loaded`.
-- `data.bundle_on_disk`: always `false`.
+- `data.bundle_record_matched`: always `false`. No bundle record has this identifier. This does not prove that the bundle is absent from disk.
 - `data.kmutil`: the parsed load record. See Load record.
 
-`source_path` is `/usr/bin/kmutil`. `event_time` is `0001-01-01T00:00:00Z`, because macOS exposes no load time. `event_time_desc` is `loaded kext without bundle`. The records are in `kmutil` index order.
+`source_path` is `/usr/bin/kmutil`. `hostname` and `collected` are the same as on the status record. `event_time` is the time at which `kmutil showloaded` ran, because macOS exposes no load time. `event_time_desc` is `kmutil_run_time (loaded kext without bundle)`. The records are in `kmutil` index order.
 
 ### `excluded_entry`
 
@@ -120,7 +120,7 @@ and keeps the file bytes instead. Large records use
 
 **Source:** Bundle-path metadata
 
-Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders, policy anomalies and `loaded_kext` records have `0001-01-01T00:00:00Z`.
+Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`. A `loaded_kext` record has the `kmutil` run time.
 
 ### `event_time_desc`
 
@@ -132,7 +132,7 @@ Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses 
 | `kext bundle directory modification time` | Bundle record without a birth time. |
 | `kext bundle directory stat error` | Stat-failure placeholder. |
 | `kext policy anomaly` | Policy anomaly record. |
-| `loaded kext without bundle` | `loaded_kext` record. |
+| `kmutil_run_time (loaded kext without bundle)` | `loaded_kext` record. |
 | `collection_time (source error)` | `collection_error` record. |
 | `collection_time (excluded entry)` | `excluded_entry` record. |
 | `collection_time (status record)` | Status record. |

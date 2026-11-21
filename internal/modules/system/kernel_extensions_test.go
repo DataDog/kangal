@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 
@@ -1857,8 +1858,11 @@ func TestKernelExtensionsLoadedWithoutBundle(t *testing.T) {
 		t.Fatalf("loaded_kext records = %v, want one for com.example.Ghost", loaded)
 	}
 	data := loaded[0].Data
-	if data["bundle_id"] != "com.example.Ghost" || data["load_status"] != "loaded" || data["bundle_on_disk"] != false {
+	if data["bundle_id"] != "com.example.Ghost" || data["load_status"] != "loaded" || data["bundle_record_matched"] != false {
 		t.Errorf("loaded_kext data = %#v", data)
+	}
+	if _, ok := data["bundle_on_disk"]; ok {
+		t.Errorf("loaded_kext data has bundle_on_disk; want bundle_record_matched only: %#v", data)
 	}
 	entry, _ := data["kmutil"].(map[string]any)
 	if entry["uuid"] != uuidGhost || entry["version"] != "6.6.6" {
@@ -1891,5 +1895,88 @@ func TestKernelExtensionsKmutilSuccessKeepsBinaryOutput(t *testing.T) {
 	status := all[len(all)-1]
 	if status.Data["kmutil_output_base64"] != "//54" {
 		t.Errorf("status kmutil_output_base64 = %#v, want //54", status.Data["kmutil_output_base64"])
+	}
+}
+
+// TestKernelExtensionsLoadedKextEnvelope verifies that a loaded_kext record
+// has the run hostname, the status collected time and a real event time.
+func TestKernelExtensionsLoadedKextEnvelope(t *testing.T) {
+	output := "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n" +
+		"   1    0 0x0000000000000000 0x00002000 0x00002000 com.example.Ghost (6.6.6) AABBCCDD-1122-3344-5566-112233445566 <>\n"
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	injectKmutil(t, output)
+	setKextScanDirs(t, []string{dir})
+
+	before := time.Now().UTC()
+	all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	after := time.Now().UTC()
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	if verr := statustest.Validate(all); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	loaded := recordsOfKind(all, loadedKextRecordKind)
+	if len(loaded) != 1 {
+		t.Fatalf("loaded_kext records = %v, want one", loaded)
+	}
+	rec := loaded[0]
+	status := all[len(all)-1]
+	if rec.Hostname != "test-host" {
+		t.Errorf("loaded_kext Hostname = %q, want the run snapshot hostname test-host", rec.Hostname)
+	}
+	if !rec.Collected.Equal(status.Collected) {
+		t.Errorf("loaded_kext Collected = %v, want the status collected time %v", rec.Collected, status.Collected)
+	}
+	if rec.EventTime.IsZero() || rec.EventTime.Before(before) || rec.EventTime.After(after) {
+		t.Errorf("loaded_kext EventTime = %v, want the kmutil run time in [%v, %v]", rec.EventTime, before, after)
+	}
+	if rec.EventTimeDesc != kmutilRunEventTimeDesc {
+		t.Errorf("loaded_kext EventTimeDesc = %q, want %q", rec.EventTimeDesc, kmutilRunEventTimeDesc)
+	}
+}
+
+// TestKernelExtensionsLoadedKextUndecodablePlist verifies that a loaded kext
+// whose bundle has an Info.plist that does not decode gets a loaded_kext
+// record with bundle_record_matched false, and that the bundle record keeps
+// load_status unknown.
+func TestKernelExtensionsLoadedKextUndecodablePlist(t *testing.T) {
+	output := "Index Refs Address            Size       Wired      Name (Version) UUID <Linked Against>\n" +
+		"   1    0 0x0000000000000000 0x00002000 0x00002000 com.example.Broken (1.0.0) AABBCCDD-1122-3344-5566-112233445566 <>\n"
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	injectKmutil(t, output)
+	bundle := makeKextBundle(t, dir, "com.example.Broken", nil)
+	if err := os.WriteFile(filepath.Join(bundle, "Contents", "Info.plist"), []byte("not a plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setKextScanDirs(t, []string{dir})
+
+	all, err := collectSystemTestModule(t.Context(), kextModule{}, kernelExtensionsTestHandles)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	var bundleRec *types.Record
+	for i := range all {
+		if all[i].SourcePath == bundle {
+			bundleRec = &all[i]
+		}
+	}
+	if bundleRec == nil {
+		t.Fatalf("no bundle record for %s", bundle)
+	}
+	if bundleRec.Data["bundle_id"] != "" || bundleRec.Data["load_status"] != "unknown" {
+		t.Errorf("bundle record bundle_id = %#v, load_status = %#v; want empty and unknown", bundleRec.Data["bundle_id"], bundleRec.Data["load_status"])
+	}
+	loaded := recordsOfKind(all, loadedKextRecordKind)
+	if len(loaded) != 1 || loaded[0].Data["bundle_id"] != "com.example.Broken" {
+		t.Fatalf("loaded_kext records = %v, want one for com.example.Broken", loaded)
+	}
+	if loaded[0].Data["bundle_record_matched"] != false {
+		t.Errorf("loaded_kext bundle_record_matched = %#v, want false", loaded[0].Data["bundle_record_matched"])
+	}
+	if _, ok := loaded[0].Data["bundle_on_disk"]; ok {
+		t.Errorf("loaded_kext has bundle_on_disk, which is wrong when the bundle exists: %#v", loaded[0].Data)
 	}
 }
