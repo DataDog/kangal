@@ -23,11 +23,11 @@ record when it completes, when it fails, and when the run stops.
     module found no evidence.
 
 The status record has the same envelope as the other records of the module.
-`event_time` and `collected` are both the time that the module started its
-run. Some modules give their data records the collection start time, for
-example `utmpx` and `tcc_sudo`. For these modules, the status record also
-has the collection start time. `event_time_desc` is always
-`collection_time (status record)`. The `collection_error` and
+`event_time` and `collected` are both the status time. The status time is
+the time that the module started its run. Some modules, for example `utmpx`
+and `tcc_sudo`, give their data records the collection start time. For
+these modules, the status time is the collection start time.
+`event_time_desc` is always `collection_time (status record)`. The `collection_error` and
 `excluded_entry` records of the module have the same time as the status
 record.
 

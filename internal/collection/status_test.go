@@ -1232,6 +1232,14 @@ func TestCancelledFailure(t *testing.T) {
 		t.Fatalf("signalled Run = %v, want *exec.ExitError", signalErr)
 	}
 	exitStatus := exec.Command("/bin/sh", "-c", "exit 3").Run()
+	// Crash signals are real failures, also under a done ctx.
+	segvErr := exec.Command("/bin/sh", "-c", "kill -SEGV $$").Run()
+	abrtErr := exec.Command("/bin/sh", "-c", "kill -ABRT $$").Run()
+	for _, crashErr := range []error{segvErr, abrtErr} {
+		if !errors.As(crashErr, &exitErr) {
+			t.Fatalf("crash Run = %v, want *exec.ExitError", crashErr)
+		}
+	}
 
 	done := cancelledContext(errors.New("operator stop"))
 	for _, tc := range []struct {
@@ -1252,6 +1260,10 @@ func TestCancelledFailure(t *testing.T) {
 		{name: "done ctx, canceled text", ctx: done, err: errors.New("run: context canceled"), want: true},
 		{name: "done ctx, cause text", ctx: done, err: errors.New("walk: operator stop"), want: true},
 		{name: "done ctx, exit status", ctx: done, err: exitStatus},
+		{name: "done ctx, SIGSEGV exit error", ctx: done, err: segvErr},
+		{name: "done ctx, SIGABRT exit error", ctx: done, err: abrtErr},
+		{name: "done ctx, wrapped SIGSEGV exit error", ctx: done, err: fmt.Errorf("lsof: %w", segvErr)},
+		{name: "done ctx, wrapped signal exit error", ctx: done, err: fmt.Errorf("lsof: %w", signalErr), want: true},
 		{name: "done ctx, permission denied", ctx: done, err: errors.New("open /Users: permission denied")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

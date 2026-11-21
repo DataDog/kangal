@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/DataDog/kangal/internal/types"
@@ -286,8 +287,10 @@ func (s *Status) SourceFailureWith(source, path, stage string, err error, fields
 
 // CancelledFailure reports whether err is a failure that the done ctx
 // caused (R12): ctx is done, and err is context.Canceled,
-// context.DeadlineExceeded, context.Cause(ctx), or a command that a signal
+// context.DeadlineExceeded, context.Cause(ctx), or a command that SIGKILL
 // stopped ("signal: killed"). An error with one of these texts also counts.
+// A command that a crash signal stopped (for example SIGSEGV or SIGABRT) is
+// a real failure, also when ctx is done.
 // A cause text shorter than minCauseMarker is matched only with errors.Is.
 // Such a failure is not a source failure: the module does not record it
 // with Fail or SourceError. Finish records the
@@ -301,9 +304,12 @@ func CancelledFailure(ctx context.Context, err error) bool {
 	if isContextError(ctx, err) {
 		return true
 	}
+	// exec.CommandContext stops the command with SIGKILL. A crash signal
+	// (for example SIGSEGV or SIGABRT) is a real failure of the command.
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ProcessState != nil && !exitErr.Exited() {
-		return true
+		ws, ok := exitErr.Sys().(syscall.WaitStatus)
+		return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
 	}
 	// An error that lost its type (for example a text kept from an
 	// earlier step) is matched by its text.
