@@ -6,7 +6,12 @@ package statustest_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,6 +106,40 @@ func TestValidateAcceptsStandardRecordKinds(t *testing.T) {
 	recs[3].Data["records_emitted"] = 3
 	recs[3].Data["evidence_partial_emitted"] = 1
 	recs[3].Data["dirs_excluded"] = 1
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+// A collection_error or excluded_entry record can have other descriptive
+// keys, for example the raw output of a failed command.
+func TestValidateAcceptsDescriptiveKeys(t *testing.T) {
+	recs := []types.Record{errorRecord(), excludedRecord(), validStatusWithError()}
+	recs[0].Data["raw_output"] = "x"
+	recs[0].Data["exit_code"] = 1
+	recs[1].Data["resolved_path"] = "/private/dev"
+	recs[2].Data["records_emitted"] = 2
+	recs[2].Data["dirs_excluded"] = 1
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate = %v", err)
+	}
+}
+
+func TestValidateAcceptsStatusHelperRecordsWithFields(t *testing.T) {
+	var recs []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: "m", Category: "c", CollectedAt: fixedTime}, func(r types.Record) error {
+		recs = append(recs, r)
+		return nil
+	})
+	if err := st.SourceFailureWith("profiles", "", "run", errors.New("exit status 1"), map[string]any{"raw_output": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ExcludedWith("dirs_excluded", "/var/at/jobs", "duplicate", map[string]any{"resolved_path": "/private/var/at/jobs"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := statustest.Validate(recs); err != nil {
 		t.Fatalf("Validate = %v", err)
 	}
@@ -261,6 +300,41 @@ func TestValidateRejects(t *testing.T) {
 			r[0].Data["error"] = "x"
 			return r
 		}, "error"},
+		{"collection_error reason key", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].Data["reason"] = "x"
+			return r
+		}, "reason"},
+		{"collection_error evidence_partial key", func(r []types.Record) []types.Record {
+			r[0] = errorRecord()
+			r[0].Data["evidence_partial"] = false
+			return r
+		}, "evidence_partial"},
+		{"excluded_entry no path", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			delete(r[0].Data, "path")
+			return r
+		}, "path"},
+		{"excluded_entry source key", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			r[0].Data["source"] = "x"
+			return r
+		}, "source"},
+		{"excluded_entry stage key", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			r[0].Data["stage"] = "x"
+			return r
+		}, "stage"},
+		{"excluded_entry kind key", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			r[0].Data["kind"] = "x"
+			return r
+		}, "kind"},
+		{"excluded_entry evidence_partial key", func(r []types.Record) []types.Record {
+			r[0] = excludedRecord()
+			r[0].Data["evidence_partial"] = false
+			return r
+		}, "evidence_partial"},
 		{"evidence_partial not counted", func(r []types.Record) []types.Record {
 			r[0].Data["evidence_partial"] = true
 			r[1].Data["partial"] = true
@@ -334,7 +408,7 @@ func TestGoodModulePassesEveryCheck(t *testing.T) {
 	statustest.SinkFailure(t, goodModule{n: 2}, run, 2)
 }
 
-func TestFailuresReportsChecks(t *testing.T) {
+func TestChecksReportFailures(t *testing.T) {
 	run := testRun()
 	cases := []struct {
 		name  string
@@ -400,19 +474,78 @@ func TestFailuresReportsChecks(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			failures := statustest.Failures(t, tc.check)
-			if len(failures) == 0 {
-				t.Fatal("Failures = none, want a failure")
+			got := failures(t, tc.check)
+			if len(got) == 0 {
+				t.Fatal("failures = none, want a failure")
 			}
-			if joined := strings.Join(failures, "\n"); !strings.Contains(joined, tc.want) {
-				t.Errorf("Failures = %q, want one that names %q", joined, tc.want)
+			if joined := strings.Join(got, "\n"); !strings.Contains(joined, tc.want) {
+				t.Errorf("failures = %q, want one that names %q", joined, tc.want)
 			}
 		})
 	}
 }
 
-func TestFailuresEmptyForPassingCheck(t *testing.T) {
-	if failures := statustest.Failures(t, func(tb testing.TB) { statustest.Cancelled(tb, goodModule{}, testRun()) }); len(failures) != 0 {
-		t.Errorf("Failures = %q, want none", failures)
+func TestChecksPassForGoodModule(t *testing.T) {
+	if got := failures(t, func(tb testing.TB) { statustest.Cancelled(tb, goodModule{}, testRun()) }); len(got) != 0 {
+		t.Errorf("failures = %q, want none", got)
 	}
 }
+
+// failures runs check with a testing.TB that records each failure and does
+// not fail t. It returns the failures. A Fatal call or a panic stops check.
+// The tests of the checks use it to see the failures that a check reports.
+func failures(t testing.TB, check func(testing.TB)) []string {
+	t.Helper()
+	rec := &recorder{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if p := recover(); p != nil {
+				rec.add(fmt.Sprintf("panic: %v\n%s", p, debug.Stack()))
+			}
+		}()
+		check(rec)
+	}()
+	<-done
+	return rec.failures()
+}
+
+// recorder is a testing.TB that records failures. FailNow and the Fatal and
+// Skip calls stop the goroutine that runs the check.
+type recorder struct {
+	testing.TB
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *recorder) add(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, msg)
+}
+
+func (r *recorder) failures() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.msgs)
+}
+
+func (r *recorder) Helper() {}
+func (r *recorder) Fail()   { r.add("failed") }
+func (r *recorder) Failed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.msgs) > 0
+}
+func (r *recorder) FailNow()                          { r.Fail(); runtime.Goexit() }
+func (r *recorder) Error(args ...any)                 { r.add(strings.TrimSuffix(fmt.Sprintln(args...), "\n")) }
+func (r *recorder) Errorf(format string, args ...any) { r.add(fmt.Sprintf(format, args...)) }
+func (r *recorder) Fatal(args ...any)                 { r.Error(args...); runtime.Goexit() }
+func (r *recorder) Fatalf(format string, args ...any) { r.Errorf(format, args...); runtime.Goexit() }
+func (r *recorder) Skip(args ...any)                  { r.add("skipped: " + fmt.Sprint(args...)); runtime.Goexit() }
+func (r *recorder) Skipf(format string, args ...any) {
+	r.add("skipped: " + fmt.Sprintf(format, args...))
+	runtime.Goexit()
+}
+func (r *recorder) SkipNow() { r.add("skipped"); runtime.Goexit() }

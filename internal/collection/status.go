@@ -101,6 +101,23 @@ var (
 		"home_without_account":    true,
 		"stderr":                  true,
 		"reported_count_unparsed": true,
+		// An enrichment step failed, but the record keeps the evidence it
+		// enriches (for example at_jobs, when at -c fails and the record has
+		// the spool file content).
+		"enrichment": true,
+	}
+
+	// extraFieldReservedKeys are the keys that the fields of
+	// SourceFailureWith and ExcludedWith must not have.
+	extraFieldReservedKeys = map[string]bool{
+		"record_kind":      true,
+		"source":           true,
+		"error":            true,
+		"path":             true,
+		"reason":           true,
+		"stage":            true,
+		"kind":             true,
+		"evidence_partial": true,
 	}
 )
 
@@ -218,6 +235,16 @@ func (s *Status) Emit(rec types.Record) error {
 // envelope, the event_time_desc ErrorEventTimeDesc and the path as its
 // source path. path is optional. SourceFailure returns the error of Emit.
 func (s *Status) SourceFailure(source, path, stage string, err error) error {
+	return s.SourceFailureWith(source, path, stage, err, nil)
+}
+
+// SourceFailureWith is SourceFailure with more descriptive keys in the
+// collection_error record, for example the raw output of a failed command.
+// fields can be nil. SourceFailureWith panics when fields has a reserved
+// key: record_kind, source, error, path, reason, stage, kind or
+// evidence_partial. It does not change fields.
+func (s *Status) SourceFailureWith(source, path, stage string, err error, fields map[string]any) error {
+	checkExtraFields("SourceFailureWith", fields)
 	text := emptySourceErrorText
 	if err != nil && err.Error() != "" {
 		text = err.Error()
@@ -226,7 +253,7 @@ func (s *Status) SourceFailure(source, path, stage string, err error) error {
 		text = stage + ": " + text
 	}
 	s.SourceError(source, text)
-	data := map[string]any{"record_kind": ErrorRecordKind, "source": source, "error": text}
+	data := withExtraFields(fields, map[string]any{"record_kind": ErrorRecordKind, "source": source, "error": text})
 	if path != "" {
 		data["path"] = path
 	}
@@ -240,12 +267,39 @@ func (s *Status) SourceFailure(source, path, stage string, err error) error {
 // panics when counter does not end in _excluded. It returns the error of
 // Emit.
 func (s *Status) Excluded(counter, path, reason string) error {
+	return s.ExcludedWith(counter, path, reason, nil)
+}
+
+// ExcludedWith is Excluded with more descriptive keys in the excluded_entry
+// record. fields can be nil. ExcludedWith panics when fields has a reserved
+// key (see SourceFailureWith). It does not change fields.
+func (s *Status) ExcludedWith(counter, path, reason string, fields map[string]any) error {
 	if !strings.HasSuffix(counter, "_excluded") || counter == "_excluded" {
 		panic(fmt.Sprintf("collection status: counter %q does not end in _excluded", counter))
 	}
+	checkExtraFields("ExcludedWith", fields)
 	s.Add(counter, 1)
-	data := map[string]any{"record_kind": ExcludedRecordKind, "path": path, "reason": reason}
+	data := withExtraFields(fields, map[string]any{"record_kind": ExcludedRecordKind, "path": path, "reason": reason})
 	return s.Emit(s.envelopeRecord(path, ExcludedEventTimeDesc, data))
+}
+
+// checkExtraFields panics when fields has a reserved key. The check runs
+// before the call changes the status.
+func checkExtraFields(caller string, fields map[string]any) {
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if extraFieldReservedKeys[key] {
+			panic(fmt.Sprintf("collection status: %s field %q is a reserved key", caller, key))
+		}
+	}
+}
+
+// withExtraFields returns a new map with fields and then the standard keys.
+// A standard key is never replaced by a field.
+func withExtraFields(fields, standard map[string]any) map[string]any {
+	data := make(map[string]any, len(fields)+len(standard)+1)
+	maps.Copy(data, fields)
+	maps.Copy(data, standard)
+	return data
 }
 
 // envelopeRecord returns a record with the status envelope. Collected and

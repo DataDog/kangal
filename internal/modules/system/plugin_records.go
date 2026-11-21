@@ -26,36 +26,24 @@ const (
 // below the log intake limit. A large Data map goes completely into linked
 // JSON byte chunks. st counts each chunk in chunks_emitted. The chunk parent
 // keeps the evidence_partial value of record. After a callback error, the
-// error is a *collection.SinkError.
-func emitPluginRecord(ctx context.Context, st *collection.Status, record types.Record) error {
-	chunks, _, err := emitPluginRecordLegacy(ctx, record, st.Emit)
-	st.Add("chunks_emitted", chunks)
-	return err
-}
-
-// emitPluginRecordLegacy keeps each output record below the log intake limit. Large
-// Data maps are retained completely in linked JSON byte chunks. The return
-// count covers successful chunk callbacks, not bundle or report records.
-// On cancellation the module makes one best-effort status attempt; the
-// production callback rejects post-cancel emits, so delivery is not guaranteed.
-//
-// Deprecated: use emitPluginRecord with a collection.Status. Remove this
-// shim when the last caller moves.
-func emitPluginRecordLegacy(ctx context.Context, record types.Record, emit func(types.Record) error) (chunks int, callbackFailed bool, err error) {
+// error is a *collection.SinkError. A small record is emitted also when ctx
+// is done; the production callback rejects it then.
+func emitPluginRecord(ctx context.Context, st *collection.Status, record types.Record) (err error) {
+	chunks := 0
+	defer func() { st.Add("chunks_emitted", chunks) }()
 	encoded, err := record.JSONLine()
 	if err != nil {
-		return 0, false, fmt.Errorf("encode plugin evidence: %w", err)
+		return fmt.Errorf("encode plugin evidence: %w", err)
 	}
 	if len(encoded) <= pluginRecordLimit {
-		err := emit(record)
-		return 0, err != nil, err
+		return st.Emit(record)
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, false, err
+		return err
 	}
 	data, err := json.Marshal(record.Data)
 	if err != nil {
-		return 0, false, fmt.Errorf("encode plugin evidence data: %w", err)
+		return fmt.Errorf("encode plugin evidence data: %w", err)
 	}
 	idHash, dataHash := sha256.Sum256(encoded), sha256.Sum256(data)
 	id, digest := hex.EncodeToString(idHash[:]), hex.EncodeToString(dataHash[:])
@@ -72,12 +60,12 @@ func emitPluginRecordLegacy(ctx context.Context, record types.Record, emit func(
 	if partial, ok := record.Data["evidence_partial"]; ok {
 		parent.Data["evidence_partial"] = partial
 	}
-	if failed, err := emitBoundedRecord(parent, emit); err != nil {
-		return 0, failed, err
+	if err := emitBoundedRecord(st, parent); err != nil {
+		return err
 	}
 	for offset := 0; offset < len(data); offset += pluginChunkBytes {
 		if err := ctx.Err(); err != nil {
-			return chunks, false, err
+			return err
 		}
 		end := min(offset+pluginChunkBytes, len(data))
 		child := record
@@ -88,22 +76,23 @@ func emitPluginRecordLegacy(ctx context.Context, record types.Record, emit func(
 			"data_base64": base64.StdEncoding.EncodeToString(data[offset:end]),
 			"data_length": end - offset, "data_total_length": len(data),
 		}
-		if failed, err := emitBoundedRecord(child, emit); err != nil {
-			return chunks, failed, err
+		if err := emitBoundedRecord(st, child); err != nil {
+			return err
 		}
 		chunks++
 	}
-	return chunks, false, nil
+	return nil
 }
 
-func emitBoundedRecord(record types.Record, emit func(types.Record) error) (bool, error) {
+// emitBoundedRecord emits one parent or chunk record through st. The record
+// must encode within pluginRecordLimit.
+func emitBoundedRecord(st *collection.Status, record types.Record) error {
 	encoded, err := record.JSONLine()
 	if err != nil {
-		return false, fmt.Errorf("encode bounded plugin evidence: %w", err)
+		return fmt.Errorf("encode bounded plugin evidence: %w", err)
 	}
 	if len(encoded) > pluginRecordLimit {
-		return false, fmt.Errorf("bounded plugin evidence is %d bytes, exceeds %d bytes", len(encoded), pluginRecordLimit)
+		return fmt.Errorf("bounded plugin evidence is %d bytes, exceeds %d bytes", len(encoded), pluginRecordLimit)
 	}
-	err = emit(record)
-	return err != nil, err
+	return st.Emit(record)
 }

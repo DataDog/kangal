@@ -1267,7 +1267,7 @@ func TestDiscoverHomesSharedHomeLowestUID(t *testing.T) {
 		t.Fatalf("issues = %+v, want the other account as %+v", issues, want)
 	}
 	// The status entry carries it as account; error stays error text only.
-	if got := summarizeHomeDiscovery(issues).sourceIssues; !reflect.DeepEqual(got, []map[string]any{{"kind": "shared_home", "path": shared, "error": "", "account": "bob"}}) {
+	if got := addHomeDiscoveryStatus(t, issues)["source_issues"]; !reflect.DeepEqual(got, []map[string]any{{"kind": "shared_home", "path": shared, "error": "", "account": "bob"}}) {
 		t.Errorf("source_issues = %v, want the account under account", got)
 	}
 }
@@ -1306,7 +1306,17 @@ func TestDiscoverHomesFallbackKeepsUsersDirError(t *testing.T) {
 	}
 }
 
-// Each discovery issue reaches a status record under its ACQ-6 class.
+// addHomeDiscoveryStatus runs addHomeDiscovery on a new status and returns
+// the data of the status record.
+func addHomeDiscoveryStatus(t *testing.T, issues []dsclDiscoveryIssue) map[string]any {
+	t.Helper()
+	var recs []types.Record
+	st := newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
+	addHomeDiscovery(st, issues)
+	return finishTestStatus(t, st, &recs)
+}
+
+// Each discovery issue reaches the status record under its ACQ-6 class.
 func TestHomeDiscoveryStatusClasses(t *testing.T) {
 	var issues []dsclDiscoveryIssue
 	for _, reason := range []string{
@@ -1318,20 +1328,25 @@ func TestHomeDiscoveryStatusClasses(t *testing.T) {
 	} {
 		issues = append(issues, dsclDiscoveryIssue{Home: "/h/" + reason, Reason: reason, ParseError: reason + " error"})
 	}
-	got := summarizeHomeDiscovery(issues)
-	if got.accountsSkipped != 4 || got.homesSkipped != 2 || !got.partial || !got.ran {
-		t.Errorf("summary = %+v, want accounts_skipped 4, homes_skipped 2, partial, ran", got)
+	data := addHomeDiscoveryStatus(t, issues)
+	if data["accounts_excluded"] != 4 || data["homes_excluded"] != 2 || data["partial"] != true {
+		t.Errorf("status = %#v, want accounts_excluded 4, homes_excluded 2, partial", data)
 	}
 	var kinds []string
-	for _, entry := range got.sourceIssues {
+	entries, _ := data["source_issues"].([]map[string]any)
+	for _, entry := range entries {
 		kinds = append(kinds, entry["kind"].(string))
 		if entry["path"] != "/h/"+entry["kind"].(string) || entry["error"] != entry["kind"].(string)+" error" {
 			t.Errorf("source issue = %+v, want {kind, path, error}", entry)
 		}
 	}
-	// Both failed sources (dscl, /Users) are source_errors, not source_issues.
+	// Both failed sources (dscl, /Users) go to emitHomeDiscoveryFailures,
+	// not to source_issues.
 	if want := []string{"shared_home", "home_without_account", "unusable_uid", "home_symlink", "home_not_directory", "home_unreadable", "unlisted_home_symlink"}; !reflect.DeepEqual(kinds, want) {
 		t.Errorf("source issue kinds = %v, want %v", kinds, want)
+	}
+	if _, present := data["source_errors"]; present {
+		t.Errorf("source_errors = %#v, want none from addHomeDiscovery", data["source_errors"])
 	}
 	byReason := func(reasons ...string) []dsclDiscoveryIssue {
 		var out []dsclDiscoveryIssue
@@ -1343,49 +1358,8 @@ func TestHomeDiscoveryStatusClasses(t *testing.T) {
 		return out
 	}
 	// Issues that lose no evidence do not set partial (OUT-4).
-	if s := summarizeHomeDiscovery(byReason("missing_home", "var_empty_home", "relative_home", "home_absent", "users_shared", "users_entry_not_directory", "shared_home", "home_without_account")); s.partial {
-		t.Errorf("summary = %+v, want not partial", s)
-	}
-
-	data := map[string]any{}
-	lost := addHomeDiscoveryOutcome(data, byReason("dscl_exec_failed", "users_dir_unreadable"))
-	want := map[string]any{
-		"accounts_skipped": 0,
-		"homes_skipped":    0,
-		"source_errors":    map[string]any{"dscl": "dscl_exec_failed error", "/Users": "users_dir_unreadable error"},
-	}
-	if !reflect.DeepEqual(data, want) || !lost {
-		t.Errorf("status data = %#v lost = %v, want %#v and lost", data, lost, want)
-	}
-	data = map[string]any{}
-	if lost := addHomeDiscoveryOutcome(data, byReason("missing_home")); lost || data["accounts_skipped"] != 1 {
-		t.Errorf("status data = %#v lost = %v, want accounts_skipped 1 and nothing lost", data, lost)
-	}
-	// Counters that were not measured are not written as 0.
-	data = map[string]any{}
-	homeDiscoveryStatus{}.addTo(data)
-	if len(data) != 0 {
-		t.Errorf("status data = %#v, want no counters when discovery did not run", data)
-	}
-
-	failures := homeDiscoveryFailures(issues)
-	for _, tc := range []struct {
-		source string
-		want   map[string]any
-	}{
-		{"dscl", map[string]any{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "dscl_exec_failed error"}},
-		{"/Users", map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/h/users_dir_unreadable", "error": "users_dir_unreadable error"}},
-	} {
-		rec := homeDiscoveryErrorRecord("launch_items", "system", time.Unix(0, 0).UTC(), tc.source, failures[tc.source])
-		if rec.Module != "launch_items" || rec.Category != "system" || !reflect.DeepEqual(rec.Data, tc.want) {
-			t.Errorf("record = %+v, want data %v", rec, tc.want)
-		}
-	}
-	for reason, kind := range map[string]string{"dscl_deadline_exceeded": "deadline", "dscl_decode_failed": "decode"} {
-		issue := dsclDiscoveryIssue{Reason: reason, ParseError: "e"}
-		if got := homeDiscoveryErrorRecord("m", "c", time.Time{}, "dscl", issue).Data["kind"]; got != kind {
-			t.Errorf("%s kind = %v, want %s", reason, got, kind)
-		}
+	if data := addHomeDiscoveryStatus(t, byReason("missing_home", "var_empty_home", "relative_home", "home_absent", "users_shared", "users_entry_not_directory", "shared_home", "home_without_account")); data["partial"] != false {
+		t.Errorf("status = %#v, want not partial", data)
 	}
 }
 
@@ -1544,16 +1518,20 @@ func TestHomeDiscoveryStatusIssueLimit(t *testing.T) {
 					issues[len(issues)-1].Reason = "home_unreadable"
 				}
 				issues = append(issues, dsclDiscoveryIssue{Reason: "missing_home"}, dsclDiscoveryIssue{Reason: "users_shared"})
-				data := map[string]any{}
-				lost := addHomeDiscoveryOutcome(data, issues)
-				if got := len(data["source_issues"].([]map[string]any)); got != min(count, 256) {
-					t.Errorf("source_issues length = %d, want %d", got, min(count, 256))
+				data := addHomeDiscoveryStatus(t, issues)
+				if got := len(data["source_issues"].([]map[string]any)); got != min(count, collection.MaxStatusIssues) {
+					t.Errorf("source_issues length = %d, want %d", got, min(count, collection.MaxStatusIssues))
 				}
-				if got := data["source_issues_truncated"] == true; got != (count > 256) {
+				if got := data["source_issues_truncated"] == true; got != (count > collection.MaxStatusIssues) {
 					t.Errorf("source_issues_truncated = %v, count = %d", got, count)
 				}
-				if lost != lostAfterLimit || data["accounts_skipped"] != 1 || data["homes_skipped"] != 1 {
-					t.Errorf("lost = %v, status = %#v; want lost %v and both skipped counts 1", lost, data, lostAfterLimit)
+				if data["source_issue_count"] != count {
+					t.Errorf("source_issue_count = %v, want %d", data["source_issue_count"], count)
+				}
+				// An issue that loses evidence sets partial also when it is
+				// not in the sample.
+				if data["partial"] != lostAfterLimit || data["accounts_excluded"] != 1 || data["homes_excluded"] != 1 {
+					t.Errorf("status = %#v; want partial %v and both excluded counts 1", data, lostAfterLimit)
 				}
 			})
 		}

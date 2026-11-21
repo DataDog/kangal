@@ -12,11 +12,8 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -205,10 +202,17 @@ func Validate(recs []types.Record) error {
 	return errors.Join(errs...)
 }
 
+// reservedRecordKeys are the keys that a module must not add to a
+// collection_error or excluded_entry record. Each record kind has some of
+// them as its standard keys.
+var reservedRecordKeys = []string{"record_kind", "source", "error", "path", "reason", "stage", "kind", "evidence_partial"}
+
 // validateErrorRecord checks that a collection_error record has the R1
 // shape: record_kind, source, error and an optional path, the event_time_desc
-// collection.ErrorEventTimeDesc, and a source in source_errors. Build it with
-// collection.Status.SourceFailure.
+// collection.ErrorEventTimeDesc, and a source in source_errors. Other
+// descriptive keys are allowed; the other reserved keys are not (the stage
+// goes into the error text). Build it with collection.Status.SourceFailure
+// or SourceFailureWith.
 func validateErrorRecord(n int, rec types.Record, sourceErrors map[string]string, fail func(string, ...any)) {
 	source := requireString(n, rec, "collection_error", "source", fail)
 	requireString(n, rec, "collection_error", "error", fail)
@@ -217,13 +221,7 @@ func validateErrorRecord(n int, rec types.Record, sourceErrors map[string]string
 			fail("record %d collection_error path = %#v, want a non-empty string or no path key", n, v)
 		}
 	}
-	for _, key := range slices.Sorted(maps.Keys(rec.Data)) {
-		switch key {
-		case "record_kind", "source", "error", "path":
-		default:
-			fail("record %d collection_error has key %q, want only record_kind, source, error and path (the stage goes into the error text)", n, key)
-		}
-	}
+	forbidReservedKeys(n, rec, "collection_error", []string{"record_kind", "source", "error", "path"}, fail)
 	if rec.EventTimeDesc != collection.ErrorEventTimeDesc {
 		fail("record %d collection_error event_time_desc = %q, want %q", n, rec.EventTimeDesc, collection.ErrorEventTimeDesc)
 	}
@@ -234,16 +232,24 @@ func validateErrorRecord(n int, rec types.Record, sourceErrors map[string]string
 	}
 }
 
-// validateExcludedRecord checks that an excluded_entry record has exactly
-// record_kind, path and reason (R6).
+// validateExcludedRecord checks that an excluded_entry record has
+// record_kind, path and reason (R6). Other descriptive keys are allowed; the
+// other reserved keys are not.
 func validateExcludedRecord(n int, rec types.Record, fail func(string, ...any)) {
 	requireString(n, rec, "excluded_entry", "path", fail)
 	requireString(n, rec, "excluded_entry", "reason", fail)
-	for _, key := range slices.Sorted(maps.Keys(rec.Data)) {
-		switch key {
-		case "record_kind", "path", "reason":
-		default:
-			fail("record %d excluded_entry has key %q, want only record_kind, path and reason", n, key)
+	forbidReservedKeys(n, rec, "excluded_entry", []string{"record_kind", "path", "reason"}, fail)
+}
+
+// forbidReservedKeys fails for each reserved key of rec that is not one of
+// the standard keys of its record kind.
+func forbidReservedKeys(n int, rec types.Record, kind string, standard []string, fail func(string, ...any)) {
+	for _, key := range reservedRecordKeys {
+		if slices.Contains(standard, key) {
+			continue
+		}
+		if _, present := rec.Data[key]; present {
+			fail("record %d %s has reserved key %q; its standard keys are %s", n, kind, key, strings.Join(standard, ", "))
 		}
 	}
 }
@@ -457,62 +463,3 @@ func SinkFailure(t testing.TB, m Module, run *collection.Run, at int) {
 		t.Errorf("%s: Stream = %v, want an error that wraps the sink failure", m.Name(), err)
 	}
 }
-
-// Failures runs check with a testing.TB that records each failure and does
-// not fail t. It returns the failures. A Fatal call or a panic stops check.
-// Use it to check a module that is not migrated yet.
-func Failures(t testing.TB, check func(testing.TB)) []string {
-	t.Helper()
-	rec := &recorder{TB: t}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() {
-			if p := recover(); p != nil {
-				rec.add(fmt.Sprintf("panic: %v\n%s", p, debug.Stack()))
-			}
-		}()
-		check(rec)
-	}()
-	<-done
-	return rec.failures()
-}
-
-// recorder is a testing.TB that records failures. FailNow and the Fatal and
-// Skip calls stop the goroutine that runs the check.
-type recorder struct {
-	testing.TB
-	mu   sync.Mutex
-	msgs []string
-}
-
-func (r *recorder) add(msg string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.msgs = append(r.msgs, msg)
-}
-
-func (r *recorder) failures() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.msgs)
-}
-
-func (r *recorder) Helper() {}
-func (r *recorder) Fail()   { r.add("failed") }
-func (r *recorder) Failed() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.msgs) > 0
-}
-func (r *recorder) FailNow()                          { r.Fail(); runtime.Goexit() }
-func (r *recorder) Error(args ...any)                 { r.add(strings.TrimSuffix(fmt.Sprintln(args...), "\n")) }
-func (r *recorder) Errorf(format string, args ...any) { r.add(fmt.Sprintf(format, args...)) }
-func (r *recorder) Fatal(args ...any)                 { r.Error(args...); runtime.Goexit() }
-func (r *recorder) Fatalf(format string, args ...any) { r.Errorf(format, args...); runtime.Goexit() }
-func (r *recorder) Skip(args ...any)                  { r.add("skipped: " + fmt.Sprint(args...)); runtime.Goexit() }
-func (r *recorder) Skipf(format string, args ...any) {
-	r.add("skipped: " + fmt.Sprintf(format, args...))
-	runtime.Goexit()
-}
-func (r *recorder) SkipNow() { r.add("skipped"); runtime.Goexit() }

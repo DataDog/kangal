@@ -135,7 +135,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 
 	targets, homeIssues := btmLoginItemTargetsResolver(ctx)
 	addHomeDiscovery(st, homeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, btmLoginItemsModuleName, btmLoginItemsCategory, time.Time{}, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
 	st.Add("stores_count", len(targets))

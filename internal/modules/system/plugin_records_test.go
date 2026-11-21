@@ -20,6 +20,11 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
+// newPluginRecordStatus returns a Status that sends every record to fn.
+func newPluginRecordStatus(fn func(types.Record) error) *collection.Status {
+	return collection.NewStatus(collection.StatusEnvelope{Module: "plugin", Category: "system"}, fn)
+}
+
 func pluginTestReconstructData(t *testing.T, records []types.Record, parent types.Record) map[string]any {
 	t.Helper()
 	var raw []byte
@@ -65,7 +70,7 @@ func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 			var parent types.Record
 			var restored []byte
 			calls := 0
-			chunks, failed, err := emitPluginRecordLegacy(t.Context(), record, func(r types.Record) error {
+			st := newPluginRecordStatus(func(r types.Record) error {
 				line, encodeErr := r.JSONLine()
 				if encodeErr != nil {
 					t.Errorf("kind %s: encode chunk record %d: %v", kind, calls, encodeErr)
@@ -115,8 +120,10 @@ func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 				calls++
 				return nil
 			})
-			if err != nil || failed || chunks != calls-1 || chunks < 2 {
-				t.Errorf("kind %s: chunks = %d, callbacks = %d, failed = %v, err = %v; want chunks = callbacks-1 ≥ 2, no failure", kind, chunks, calls, failed, err)
+			err = emitPluginRecord(t.Context(), st, record)
+			chunks := calls - 1
+			if err != nil || chunks < 2 {
+				t.Errorf("kind %s: chunks = %d, callbacks = %d, err = %v; want chunks ≥ 2, no error", kind, chunks, calls, err)
 			}
 			if !bytes.Equal(original, restored) || parent.Data["evidence_bytes"] != len(original) || parent.Data["evidence_chunks"] != chunks {
 				t.Errorf("kind %s: restored %d of %d bytes; evidence_bytes = %v, want %d; evidence_chunks = %v, want %d", kind, len(restored), len(original), parent.Data["evidence_bytes"], len(original), parent.Data["evidence_chunks"], chunks)
@@ -137,7 +144,7 @@ func TestPluginRecordChunksStopOnFailureOrCancellation(t *testing.T) {
 			callbackErr := errors.New("output failed")
 			r := types.Record{Data: map[string]any{"record_kind": "bundle", "payload": strings.Repeat("x", 2*pluginRecordLimit)}}
 			calls := 0
-			chunks, failed, err := emitPluginRecordLegacy(ctx, r, func(types.Record) error {
+			st := newPluginRecordStatus(func(types.Record) error {
 				calls++
 				if calls == 2 && cancel {
 					stop()
@@ -147,38 +154,39 @@ func TestPluginRecordChunksStopOnFailureOrCancellation(t *testing.T) {
 				}
 				return nil
 			})
+			err := emitPluginRecord(ctx, st, r)
 			if cancel {
-				if chunks != 1 || failed || calls != 2 || !errors.Is(err, context.Canceled) {
-					t.Errorf("cancel case: chunks = %d, want 1; failed = %v, want false; calls = %d, want 2; err = %v, want context.Canceled", chunks, failed, calls, err)
+				if calls != 2 || !errors.Is(err, context.Canceled) {
+					t.Errorf("cancel case: calls = %d, want 2; err = %v, want context.Canceled", calls, err)
 				}
-			} else if chunks != 1 || !failed || calls != 3 || !errors.Is(err, callbackErr) {
-				t.Errorf("callback case: chunks = %d, want 1; failed = %v, want true; calls = %d, want 3; err = %v, want %v", chunks, failed, calls, err, callbackErr)
+			} else {
+				var sinkErr *collection.SinkError
+				if calls != 3 || !errors.As(err, &sinkErr) || !errors.Is(err, callbackErr) {
+					t.Errorf("callback case: calls = %d, want 3; err = %v, want a *collection.SinkError that wraps %v", calls, err, callbackErr)
+				}
 			}
 		})
 	}
 }
 
-func TestPluginRecordSmallStatusAfterCancellation(t *testing.T) {
+// A small record is emitted once also after cancellation, and the
+// rejection of the production callback is returned.
+func TestPluginRecordSmallRecordAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	r := types.Record{Data: map[string]any{"record_kind": "collection_status", "status": "partial"}}
+	r := types.Record{Data: map[string]any{"record_kind": "bundle", "scope": "builtin"}}
 	calls := 0
-	chunks, failed, err := emitPluginRecordLegacy(ctx, r, func(record types.Record) error {
+	st := newPluginRecordStatus(func(record types.Record) error {
 		calls++
-		if record.Data["evidence_chunked"] != nil || record.Data["status"] != "partial" {
-			t.Errorf("small status record = %#v, want unchanged status payload", record.Data)
+		if record.Data["evidence_chunked"] != nil || record.Data["scope"] != "builtin" {
+			t.Errorf("small record = %#v, want it unchanged", record.Data)
 		}
-		// The production callback shape rejects every post-cancel emit.
+		// The production callback rejects every emit after cancellation.
 		return ctx.Err()
 	})
-	if calls > 1 {
-		t.Errorf("callback calls = %d, want at most one status attempt", calls)
-	}
-	if chunks != 0 {
-		t.Errorf("chunks = %d, want 0 for a small status record", chunks)
-	}
-	if !failed {
-		t.Error("failed = false, want true for a callback refusal")
+	err := emitPluginRecord(ctx, st, r)
+	if calls != 1 {
+		t.Errorf("callback calls = %d, want one attempt", calls)
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)

@@ -799,7 +799,7 @@ func TestStatusAddUnifiedLogSummaryMinimal(t *testing.T) {
 }
 
 func TestIssueKeepsEvidence(t *testing.T) {
-	for _, kind := range []string{"symlink_not_followed", "shared_home", "home_without_account", "stderr", "reported_count_unparsed"} {
+	for _, kind := range []string{"symlink_not_followed", "shared_home", "home_without_account", "stderr", "reported_count_unparsed", "enrichment"} {
 		if !collection.IssueKeepsEvidence(kind) {
 			t.Errorf("IssueKeepsEvidence(%q) = false", kind)
 		}
@@ -1026,6 +1026,127 @@ func TestStatusExcludedPanicsOnCounterWithoutExcludedSuffix(t *testing.T) {
 				}
 			}()
 			_ = st.Excluded(name, "/p", "r")
+		})
+	}
+}
+
+// statusExtraReservedKeys are the keys that SourceFailureWith and
+// ExcludedWith must refuse in fields.
+var statusExtraReservedKeys = []string{"record_kind", "source", "error", "path", "reason", "stage", "kind", "evidence_partial"}
+
+func TestStatusSourceFailureWithAddsFields(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	fields := map[string]any{"raw_output": "line 1\nline 2", "exit_code": 3}
+	if err := st.SourceFailureWith("profiles", "", "run", errors.New("exit status 3"), fields); err != nil {
+		t.Fatalf("SourceFailureWith = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"record_kind": collection.ErrorRecordKind, "source": "profiles", "error": "run: exit status 3",
+		"raw_output": "line 1\nline 2", "exit_code": 3,
+	}
+	if got := sink.records[0].Data; !reflect.DeepEqual(got, want) {
+		t.Errorf("data = %#v, want %#v", got, want)
+	}
+	if sink.records[0].EventTimeDesc != collection.ErrorEventTimeDesc {
+		t.Errorf("EventTimeDesc = %q", sink.records[0].EventTimeDesc)
+	}
+	// The caller's map is not changed.
+	if len(fields) != 2 {
+		t.Errorf("fields = %#v, want the two caller keys only", fields)
+	}
+	if got := sink.status(t).Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"profiles": "run: exit status 3"}) {
+		t.Errorf("source_errors = %#v", got)
+	}
+}
+
+func TestStatusSourceFailureWithNilFieldsEqualsSourceFailure(t *testing.T) {
+	a, b := &recordSink{}, &recordSink{}
+	if err := collection.NewStatus(statusTestEnvelope(), a.fn).SourceFailure("/p", "/p", "open", errors.New("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.NewStatus(statusTestEnvelope(), b.fn).SourceFailureWith("/p", "/p", "open", errors.New("x"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.records, b.records) {
+		t.Errorf("SourceFailure = %#v, SourceFailureWith(nil) = %#v", a.records, b.records)
+	}
+}
+
+func TestStatusSourceFailureWithPanicsOnReservedKey(t *testing.T) {
+	for _, key := range statusExtraReservedKeys {
+		t.Run(key, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("SourceFailureWith with key %q did not panic", key)
+				}
+				if sink.calls != 0 {
+					t.Errorf("callback calls = %d, want 0 after the panic", sink.calls)
+				}
+			}()
+			_ = st.SourceFailureWith("/p", "/p", "open", errors.New("x"), map[string]any{key: "v"})
+		})
+	}
+}
+
+func TestStatusExcludedWithAddsFields(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	fields := map[string]any{"resolved_path": "/private/var/at/jobs"}
+	if err := st.ExcludedWith("job_dirs_excluded", "/var/at/jobs", "duplicate of a resolved path", fields); err != nil {
+		t.Fatalf("ExcludedWith = %v", err)
+	}
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"record_kind": collection.ExcludedRecordKind, "path": "/var/at/jobs", "reason": "duplicate of a resolved path",
+		"resolved_path": "/private/var/at/jobs",
+	}
+	if got := sink.records[0].Data; !reflect.DeepEqual(got, want) {
+		t.Errorf("data = %#v, want %#v", got, want)
+	}
+	if len(fields) != 1 {
+		t.Errorf("fields = %#v, want the caller key only", fields)
+	}
+	data := sink.status(t).Data
+	if data["job_dirs_excluded"] != 1 || data["partial"] != false {
+		t.Errorf("job_dirs_excluded = %v, partial = %v, want 1 and false", data["job_dirs_excluded"], data["partial"])
+	}
+}
+
+func TestStatusExcludedWithNilFieldsEqualsExcluded(t *testing.T) {
+	a, b := &recordSink{}, &recordSink{}
+	if err := collection.NewStatus(statusTestEnvelope(), a.fn).Excluded("roots_excluded", "/dev", "device files"); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.NewStatus(statusTestEnvelope(), b.fn).ExcludedWith("roots_excluded", "/dev", "device files", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.records, b.records) {
+		t.Errorf("Excluded = %#v, ExcludedWith(nil) = %#v", a.records, b.records)
+	}
+}
+
+func TestStatusExcludedWithPanicsOnReservedKey(t *testing.T) {
+	for _, key := range statusExtraReservedKeys {
+		t.Run(key, func(t *testing.T) {
+			sink := &recordSink{}
+			st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("ExcludedWith with key %q did not panic", key)
+				}
+				if sink.calls != 0 {
+					t.Errorf("callback calls = %d, want 0 after the panic", sink.calls)
+				}
+			}()
+			_ = st.ExcludedWith("roots_excluded", "/p", "r", map[string]any{key: "v"})
 		})
 	}
 }

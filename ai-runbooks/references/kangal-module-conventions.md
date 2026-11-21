@@ -202,7 +202,11 @@ section is the author rule for the same schema.
 - A whole source that fails goes through
   `st.SourceFailure(source, path, stage, err)` (OUT-7). A path excluded by
   design goes through `st.Excluded(counter, path, reason)`. These are the
-  only ways to write those two record kinds.
+  only ways to write those two record kinds. `st.SourceFailureWith` and
+  `st.ExcludedWith` take one more argument, a map of other descriptive keys
+  for the record (for example the raw output of a failed command). They
+  panic on a reserved key: `record_kind`, `source`, `error`, `path`,
+  `reason`, `stage`, `kind` or `evidence_partial`.
 - Every exit path ends in `return st.Finish(ctx, err)`. Only `Finish`
   writes the status record (OUT-3, CHK-7).
 - `Status` is safe for concurrent use. Goroutines share the one `st`.
@@ -301,8 +305,9 @@ of a module whose data records all use it.
 
 **Issues that keep evidence.** These issue kinds do not set `partial`
 (`collection.IssueKeepsEvidence`): `symlink_not_followed`, `shared_home`,
-`home_without_account`, `stderr` (stderr of a command that succeeded) and
-`reported_count_unparsed`. Every other kind sets it. These cases also keep
+`home_without_account`, `stderr` (stderr of a command that succeeded),
+`reported_count_unparsed` and `enrichment` (an enrichment step failed, but
+the record keeps the evidence it enriches). Every other kind sets it. These cases also keep
 the complete evidence and do not set `partial`:
 - an out-of-range or NaN/±Inf value whose raw form is kept (OUT-2, and the
   FIELD stand-in rule);
@@ -406,8 +411,8 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   one `collection_error` record through `st.Emit`:
   `{record_kind: "collection_error", source, error[, path]}`, where `error`
   is `"<stage>: <err>"` and `event_time_desc` is
-  `collection_time (source error)`. The record has no `stage` key and no
-  other key. Return its error at once when it is not nil (ACQ-8). This is
+  `collection_time (source error)`. The record has no `stage` key. Other
+  descriptive keys come only from `st.SourceFailureWith`. Return its error at once when it is not nil (ACQ-8). This is
   required, also in a module that only logged the failure before.
 - A single item that fails keeps its item record, with its `<stage>_error`
   and `evidence_partial: true`, an `_errors` counter (`st.Add`) and an issue

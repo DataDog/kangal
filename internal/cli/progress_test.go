@@ -178,7 +178,7 @@ func TestProgressShowsPartialReasonsFromAStatusRecord(t *testing.T) {
 				"! test_progress_reasons: partial\n",
 				"macOS privacy (Full Disk Access): 1 path",
 				"/Users/a/Library/Mail/V10",
-				"fix: give Full Disk Access to the terminal app, then run Kangal again",
+				"fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
 				"/private/var/at/tabs/root",
 				"other: read_errors 2",
 			} {

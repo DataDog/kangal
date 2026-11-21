@@ -92,7 +92,7 @@ func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Tim
 	}
 	homes, homeIssues := resolveTALHomes(ctx)
 	addHomeDiscovery(st, homeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
 	st.Add("homes_count", len(homes))

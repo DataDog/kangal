@@ -326,7 +326,7 @@ func (m hooksModule) stream(ctx context.Context, st *collection.Status, state *h
 
 	targets := m.resolveTargets(ctx)
 	addHomeDiscovery(st, targets.HomeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, hooksModuleName, hooksCategory, state.collectedAt, targets.HomeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, targets.HomeIssues); err != nil {
 		return err
 	}
 

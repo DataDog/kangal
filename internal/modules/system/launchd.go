@@ -97,7 +97,7 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 	}
 	homes, homeIssues := launchdUserHomes(ctx)
 	addHomeDiscovery(st, homeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, launchdModuleName, launchdCategory, time.Time{}, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
 	targets := resolveTargets(homes)
@@ -1017,8 +1017,8 @@ func listUsersDir(dir string) usersDirListing {
 
 // dsclDiscoveryIssue describes one candidate that discovery did not turn
 // into a home, or a home with no account record, so discovery gaps stay
-// durable evidence instead of silent drops. summarizeHomeDiscovery owns the
-// ACQ-6 class of each Reason.
+// durable evidence instead of silent drops. addHomeDiscovery and
+// homeDiscoveryFailures own the ACQ-6 class of each Reason.
 type dsclDiscoveryIssue struct {
 	Home       string // the candidate home, when there is one
 	UIDRaw     string

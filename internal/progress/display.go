@@ -860,7 +860,7 @@ func (d *Display) partialLines(r *row) []string {
 		}
 	}
 	s := &r.reasons
-	group("macOS privacy (Full Disk Access)", s.privacy, "give Full Disk Access to the terminal app, then run Kangal again")
+	group("macOS privacy (Full Disk Access)", s.privacy, "give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again")
 	if d.header.Root {
 		group("permission denied as root", s.root, "")
 	} else {

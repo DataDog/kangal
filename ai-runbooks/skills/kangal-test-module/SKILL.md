@@ -243,12 +243,15 @@ func TestExampleStatusContract(t *testing.T) {
 ```
 
 `Completed` runs `statustest.Validate` and requires `termination:
-completed`. `Validate` also checks each `collection_error` record (only
-`record_kind`, `source`, `error` and an optional `path`; `event_time_desc`
+completed`. `Validate` also checks each `collection_error` record
+(`record_kind`, `source`, `error` and an optional `path`; `event_time_desc`
 `collection_time (source error)`; `source` is a `source_errors` key), each
-`excluded_entry` record (only `record_kind`, `path` and `reason`), and that
+`excluded_entry` record (`record_kind`, `path` and `reason`), and that
 `evidence_partial_emitted` equals the number of records with
-`evidence_partial: true`. `SinkFailure(…, 1)` fails the first callback call, which is the
+`evidence_partial: true`. Other descriptive keys are allowed in these two
+records, from `st.SourceFailureWith` or `st.ExcludedWith`. The keys
+`stage`, `kind` and `evidence_partial`, and the standard keys of the other
+record kind, are not. `SinkFailure(…, 1)` fails the first callback call, which is the
 status record of an empty run, and requires no later call. The registry test
 also runs `statustest.Cancelled` and `statustest.RejectAfterCancel` on every
 module, with no handles. A consumer passes its fake with no candidates or

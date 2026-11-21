@@ -22,25 +22,6 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// statusContractPending lists the modules that do not pass the status
-// contract yet, with a short reason. A module leaves this list when it
-// passes Cancelled and RejectAfterCancel and has a statustest.Completed
-// test. The test fails when a listed module passes, so the list stays
-// current.
-var statusContractPending = map[string]string{
-	"authorization_plugins":  "returns the acquire error under cancel; no status record",
-	"configuration_profiles": "returns nil under cancel; cancel becomes a collection_error; old event_time_desc",
-	"connected_devices":      "returns the acquire error under cancel; old event_time_desc and device_log_ keys",
-	"cron_jobs":              "no source_issue_count; no Completed test",
-	"dyld_environment":       "no status record under cancel; returns ctx.Err, not the cause",
-	"emond":                  "no status record under cancel; returns ctx.Err, not the cause",
-	"kernel_extensions":      "returns the acquire error under cancel; no status record",
-	"keychain_items":         "old status keys and event_time_desc; returns ctx.Err",
-	"shell_startup_files":    "no status record under cancel",
-	"system_extensions":      "no status record under cancel; returns ctx.Err, not the cause",
-	"tcc_sudo":               "old record_type status record",
-}
-
 // statusContractTimeout stops the wait for one module check. A module that
 // is cancelled before it starts must return quickly.
 const statusContractTimeout = time.Minute
@@ -49,22 +30,22 @@ func statusContractRun() *collection.Run {
 	return collection.NewRun(collection.NewSnapshot("status-contract", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), "status-contract-host"))
 }
 
-// statusContractFailures runs the cancellation checks for one module with
-// no shared-resource handles. It returns every failure.
-func statusContractFailures(t *testing.T, module registry.Module) []string {
+// checkStatusContract runs the cancellation checks for one module with no
+// shared-resource handles. The checks report failures with t.Errorf only,
+// so they can run in a separate goroutine. A module that does not return
+// within statusContractTimeout fails the test.
+func checkStatusContract(t *testing.T, module registry.Module) {
 	t.Helper()
-	done := make(chan []string, 1)
+	done := make(chan struct{})
 	go func() {
-		done <- statustest.Failures(t, func(tb testing.TB) {
-			statustest.Cancelled(tb, module, statusContractRun())
-			statustest.RejectAfterCancel(tb, module, statusContractRun())
-		})
+		defer close(done)
+		statustest.Cancelled(t, module, statusContractRun())
+		statustest.RejectAfterCancel(t, module, statusContractRun())
 	}()
 	select {
-	case failures := <-done:
-		return failures
+	case <-done:
 	case <-time.After(statusContractTimeout):
-		return []string{"the module did not return within " + statusContractTimeout.String() + " under a cancelled context"}
+		t.Fatalf("%s did not return within %v under a cancelled context", module.Name(), statusContractTimeout)
 	}
 }
 
@@ -114,40 +95,17 @@ func completedCoverage(t *testing.T) map[string]bool {
 	return covered
 }
 
-func TestStatusContractPendingNamesRegisteredModules(t *testing.T) {
-	for name, reason := range statusContractPending {
-		if _, ok := registry.Get(name); !ok {
-			t.Errorf("statusContractPending lists %q, which is not a registered module", name)
-		}
-		if strings.TrimSpace(reason) == "" {
-			t.Errorf("statusContractPending[%q] has no reason", name)
-		}
-	}
-}
-
 // TestStatusContractCancelled runs every registered module with a cancelled
 // context and no shared-resource handles. Each module must end with a valid
 // status record, return context.Cause(ctx), and not call the callback after
 // the sink rejects a record.
 func TestStatusContractCancelled(t *testing.T) {
-	covered := completedCoverage(t)
 	for _, module := range registry.All() {
 		name := module.Name()
 		t.Run(name, func(t *testing.T) {
 			start := time.Now()
-			failures := statusContractFailures(t, module)
+			checkStatusContract(t, module)
 			t.Logf("%s: checks took %v; records other than the status under a cancelled context: %v", name, time.Since(start), cancelledDataRecords(module))
-			reason, pending := statusContractPending[name]
-			switch {
-			case pending && len(failures) == 0 && covered[name]:
-				t.Errorf("%s passes the status contract and has a Completed test; remove it from statusContractPending (%s)", name, reason)
-			case pending:
-				t.Logf("%s is pending (%s): %d failures", name, reason, len(failures))
-			default:
-				for _, failure := range failures {
-					t.Error(failure)
-				}
-			}
 		})
 	}
 }
@@ -158,12 +116,8 @@ func TestStatusContractCoverage(t *testing.T) {
 	covered := completedCoverage(t)
 	for _, module := range registry.All() {
 		name := module.Name()
-		if covered[name] {
-			continue
+		if !covered[name] {
+			t.Errorf(`%s has no statustest.Completed(t, %q, ...) call in its tests`, name, name)
 		}
-		if _, pending := statusContractPending[name]; pending {
-			continue
-		}
-		t.Errorf(`%s has no statustest.Completed(t, %q, ...) call in its tests`, name, name)
 	}
 }

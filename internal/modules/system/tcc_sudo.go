@@ -2517,7 +2517,8 @@ type tccDiscovery struct {
 
 // classifyTCCDiscovery turns the discovery issues buildScopes returned into
 // status evidence (ACQ-6, OUT-4, OUT-7). The classes are the ones
-// summarizeHomeDiscovery gives; the status keys are tcc_sudo's own:
+// addHomeDiscovery and homeDiscoveryFailures give; the status keys are
+// tcc_sudo's own:
 //   - a dscl failure, timeout or undecodable output is a failed dscl source,
 //     and an unreadable users directory a failed "/Users" source;
 //   - an account with no home, a /var/empty home in either spelling, a

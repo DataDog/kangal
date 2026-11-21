@@ -881,7 +881,7 @@ func TestPartialSummaryGroupsReasonsByCause(t *testing.T) {
 		"      macOS privacy (Full Disk Access): 2 paths",
 		"        /Users/a/Library/Mail",
 		"        /Users/a/Library/Safari",
-		"      fix: give Full Disk Access to the terminal app, then run Kangal again",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
 		"      needs root: 1 path",
 		"        /private/var/at/tabs/root",
 		"      fix: run Kangal with sudo",
@@ -908,7 +908,7 @@ func TestPartialSummaryShowsThreePathsAndTheRest(t *testing.T) {
 		"        /b",
 		"        /c",
 		"        and 2 more",
-		"      fix: give Full Disk Access to the terminal app, then run Kangal again",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -927,7 +927,7 @@ func TestPartialSummaryRootHintOnlyWithoutRoot(t *testing.T) {
 		"  ! cron_jobs: partial",
 		"      macOS privacy (Full Disk Access): 1 path",
 		"        /p",
-		"      fix: give Full Disk Access to the terminal app, then run Kangal again",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
 		"      permission denied as root: 1 path",
 		"        /r",
 	}
@@ -991,7 +991,7 @@ func TestPartialSummaryOtherPathsAndSecondRecord(t *testing.T) {
 		"  ! git_hooks: partial",
 		"      macOS privacy (Full Disk Access): 1 path",
 		"        dscl",
-		"      fix: give Full Disk Access to the terminal app, then run Kangal again",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
 		"      other issues: 1 path",
 		"        /repo (walk: loop)",
 	}

@@ -272,12 +272,11 @@ func TestAtJobsStatusAtCFailure(t *testing.T) {
 			if status["at_c_command_errors"] != tc.wantAtCErrors {
 				t.Errorf("at_c_command_errors = %v, want %d", status["at_c_command_errors"], tc.wantAtCErrors)
 			}
-			wantPartial := tc.wantStatusPartial || !collection.IssueKeepsEvidence(tc.wantIssueKind)
-			if status["partial"] != wantPartial {
-				t.Errorf("partial = %v, want %v", status["partial"], wantPartial)
+			if status["partial"] != tc.wantStatusPartial {
+				t.Errorf("partial = %v, want %v", status["partial"], tc.wantStatusPartial)
 			}
-			if tc.spoolFile && !collection.IssueKeepsEvidence(atCEnrichmentIssueKind) {
-				t.Logf("collection.IssueKeepsEvidence(%q) is false: the status helper must list this kind before the record is not partial", atCEnrichmentIssueKind)
+			if got := collection.IssueKeepsEvidence(tc.wantIssueKind); got == tc.wantStatusPartial {
+				t.Errorf("collection.IssueKeepsEvidence(%q) = %v, want %v", tc.wantIssueKind, got, !tc.wantStatusPartial)
 			}
 		})
 	}

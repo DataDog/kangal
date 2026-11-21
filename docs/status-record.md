@@ -56,9 +56,10 @@ one or more of these conditions is true:
 - A record of the module has `evidence_partial: true`
   (`evidence_partial_emitted` is more than 0).
 - `source_issues` has an issue whose kind loses evidence. The kinds
-  `symlink_not_followed`, `shared_home`, `home_without_account`, `stderr`
-  and `reported_count_unparsed` keep the evidence, so they do not set
-  `partial`.
+  `symlink_not_followed`, `shared_home`, `home_without_account`, `stderr`,
+  `reported_count_unparsed` and `enrichment` keep the evidence, so they do
+  not set `partial`. An `enrichment` issue tells you that an extra step
+  failed, but the record keeps the evidence of the item.
 - The shared filesystem walker reports more issues than symbolic links that
   it did not follow.
 - Kangal cut the `stderr` text of the Unified Log provider
@@ -244,6 +245,8 @@ same fields:
 | `data.error` | The stage and the error text, as `<stage>: <error>`, for example `"open: permission denied"`. |
 | `data.path` | The path of the source, when there is one. |
 
+A module can add other fields that describe the failure, for example the
+raw output of a failed command. The module page lists them.
 `event_time` and `collected` are the time that the module started its run.
 `event_time_desc` is always `collection_time (source error)`.
 
@@ -269,6 +272,9 @@ modules write the same fields:
 | `data.record_kind` | Always `excluded_entry`. |
 | `data.path` | The path that the module did not collect. |
 | `data.reason` | Why the module did not collect the path. |
+
+A module can add other fields that describe the path. The module page lists
+them.
 
 The module also counts each of these records in a counter that ends in
 `_excluded`. `event_time` and `collected` are the time that the module

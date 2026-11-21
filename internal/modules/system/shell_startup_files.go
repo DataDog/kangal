@@ -350,7 +350,7 @@ func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn fu
 // system roots and the referenced files. It stops on cancellation or a sink
 // failure.
 func (w *shellStartupWalk) collect(ctx context.Context, targets shellStartupTargets) error {
-	if err := emitHomeDiscoveryFailures(ctx, w.st, shellStartupModuleName, shellStartupCategory, w.collectedAt, targets.HomeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, w.st, targets.HomeIssues); err != nil {
 		return err
 	}
 	log.Debug().Int("homes", len(targets.Homes)).Msg("shell_startup_files: resolved targets")
