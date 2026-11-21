@@ -63,20 +63,18 @@ func init() { registry.Register(launchdModule{}) }
 var _ registry.Module = launchdModule{}
 
 func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
-	collectedAt := time.Now().UTC()
 	st := collection.NewStatus(collection.StatusEnvelope{
-		Module:      launchdModuleName,
-		Category:    launchdCategory,
-		Hostname:    cachedHostname(),
-		CollectedAt: collectedAt,
+		Module:   launchdModuleName,
+		Category: launchdCategory,
+		Hostname: cachedHostname(),
 	}, fn)
-	return st.Finish(ctx, m.collect(ctx, run, st, collectedAt))
+	return st.Finish(ctx, m.collect(ctx, run, st))
 }
 
 // collect emits the launch item records through st and writes the counters
 // to st.
-func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *collection.Status, collectedAt time.Time) error {
-	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors"} {
+func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
+	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", "plist_truncated_skipped"} {
 		st.Add(counter, 0)
 	}
 	if err := ctx.Err(); err != nil {
@@ -93,13 +91,13 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 	seen := make(map[string]struct{})
 	overrides, overrideFailures := loadLaunchdOverrides()
 	for _, failure := range overrideFailures {
-		if err := launchdEmitSourceError(st, collectedAt, failure.Path, "", failure.Err); err != nil {
+		if err := st.SourceFailure(failure.Path, failure.Path, failure.Stage, failure.Err); err != nil {
 			return err
 		}
 	}
 	homes, homeIssues := launchdUserHomes(ctx)
 	addHomeDiscovery(st, homeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, launchdModuleName, launchdCategory, collectedAt, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, launchdModuleName, launchdCategory, time.Time{}, homeIssues); err != nil {
 		return err
 	}
 	targets := resolveTargets(homes)
@@ -123,11 +121,13 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 		if err != nil {
 			log.Debug().Err(err).Str("dir", target.Dir).Msg("launch_items: skip directory")
 			if errors.Is(err, fs.ErrNotExist) {
-				// Most homes have no LaunchAgents directory.
-				st.Add("directories_excluded", 1)
+				// Most homes have no LaunchAgents directory (R6).
+				if err := st.Excluded("directories_excluded", target.Dir, "absent"); err != nil {
+					return err
+				}
 				continue
 			}
-			if err := launchdEmitSourceError(st, collectedAt, target.Dir, target.Username, err); err != nil {
+			if err := st.SourceFailure(target.Dir, target.Dir, "list", err); err != nil {
 				return err
 			}
 			continue
@@ -145,7 +145,14 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 				continue
 			}
 			seen[key] = struct{}{}
-			if err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, emit); err != nil {
+			err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, emit)
+			var statErr *launchdPlistStatError
+			if errors.As(err, &statErr) {
+				// The directory listed this plist, so a failed lstat is a
+				// failed source (R2, OUT-7).
+				err = st.SourceFailure(full, full, "lstat", statErr.Err)
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -155,52 +162,37 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 	return nil
 }
 
-// launchdCountRecord writes one emitted record to the status. A
-// collection_error record names a failed source. A launch item record with
-// evidence_partial lost part of its plist: a cut plist adds a
-// file_truncated issue, any other failure counts in plist_errors and adds
-// a plist issue.
+// launchdCountRecord writes one emitted launch item record to the status.
+// A plist that does not decode but whose bytes the record keeps loses no
+// evidence: it counts in plist_unparsed_count (R4). A record with
+// evidence_partial lost part of its plist: a cut plist counts in
+// plist_truncated_skipped and adds a file_truncated issue, and a plist that
+// could not be read counts in plist_errors and adds a plist issue.
 func launchdCountRecord(st *collection.Status, rec types.Record) {
-	if rec.Data["record_kind"] == collection.ErrorRecordKind {
-		source, _ := rec.Data["source"].(string)
-		text, _ := rec.Data["error"].(string)
-		st.SourceError(source, text)
-		return
-	}
 	st.Add("items_emitted", 1)
-	if rec.Data["evidence_partial"] != true {
-		return
-	}
 	text, _ := rec.Data["plist_error"].(string)
 	if text == "" {
 		text, _ = rec.Data["parse_error"].(string)
 	}
-	if rec.Data["plist_raw_truncated"] == true {
+	switch {
+	case rec.Data["evidence_partial"] == true && rec.Data["plist_raw_truncated"] == true:
+		st.Add("plist_truncated_skipped", 1)
 		st.Issue(collection.Issue{Kind: "file_truncated", Path: rec.SourcePath, Error: text, Account: rec.Username})
-		return
+	case rec.Data["evidence_partial"] == true:
+		st.Add("plist_errors", 1)
+		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: text, Account: rec.Username})
+	case rec.Data["plist_error"] != nil:
+		st.Add("plist_unparsed_count", 1)
 	}
-	st.Add("plist_errors", 1)
-	st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: text, Account: rec.Username})
 }
 
-// launchdEmitSourceError records one failed source in the status and emits
-// its collection_error record (OUT-7).
-func launchdEmitSourceError(st *collection.Status, collectedAt time.Time, path, username string, err error) error {
-	st.SourceError(path, err.Error())
-	return st.Emit(launchdErrorRecord(collectedAt, path, username, err))
-}
+// launchdPlistStatError is the error of emitLaunchdRecord when lstat of a
+// listed plist fails. The caller records it as a failed source.
+type launchdPlistStatError struct{ Err error }
 
-// launchdErrorRecord is the collection_error record of one failed source
-// (OUT-7).
-func launchdErrorRecord(collectedAt time.Time, path, username string, err error) types.Record {
-	return newRecord(launchdModuleName, launchdCategory, "kangal", collectedAt, collectedAt,
-		"collection status at collection time", path, cachedHostname(), username, map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      path,
-			"path":        path,
-			"error":       err.Error(),
-		})
-}
+func (e *launchdPlistStatError) Error() string { return e.Err.Error() }
+
+func (e *launchdPlistStatError) Unwrap() error { return e.Err }
 
 type launchdKind string
 
@@ -284,8 +276,9 @@ func resolveTargets(userHomes []userHome) []launchdTarget {
 
 // launchdOverrideFailure is one override source that could not be read.
 type launchdOverrideFailure struct {
-	Path string
-	Err  error
+	Path  string
+	Stage string
+	Err   error
 }
 
 // loadLaunchdOverrides reads the disabled labels from the launchd override
@@ -303,7 +296,7 @@ func loadLaunchdOverrides() (launchdOverrides, []launchdOverrideFailure) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return ov, nil
 		}
-		return ov, []launchdOverrideFailure{{Path: baseDir, Err: err}}
+		return ov, []launchdOverrideFailure{{Path: baseDir, Stage: "list", Err: err}}
 	}
 
 	currentUID := uint64(os.Getuid())
@@ -328,7 +321,7 @@ func loadLaunchdOverrides() (launchdOverrides, []launchdOverrideFailure) {
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				log.Debug().Err(err).Str("path", overridePath).Msg("launch_items: override stat failed")
-				failures = append(failures, launchdOverrideFailure{Path: overridePath, Err: err})
+				failures = append(failures, launchdOverrideFailure{Path: overridePath, Stage: "stat", Err: err})
 			}
 			continue
 		}
@@ -336,9 +329,9 @@ func loadLaunchdOverrides() (launchdOverrides, []launchdOverrideFailure) {
 			continue
 		}
 
-		labels, err := parseDisabledOverrides(overridePath)
+		labels, stage, err := parseDisabledOverrides(overridePath)
 		if err != nil {
-			failures = append(failures, launchdOverrideFailure{Path: overridePath, Err: err})
+			failures = append(failures, launchdOverrideFailure{Path: overridePath, Stage: stage, Err: err})
 			continue
 		}
 		for _, lbl := range labels {
@@ -362,10 +355,10 @@ func emitLaunchdRecord(
 ) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		// The directory listed this plist, so a failed lstat is a failed
-		// source (OUT-7).
+		// The directory listed this plist, so the caller records a failed
+		// lstat as a failed source (OUT-7).
 		log.Debug().Err(err).Str("path", path).Msg("launch_items: cannot stat plist; emitting error record")
-		return fn(launchdErrorRecord(time.Now().UTC(), path, target.Username, err))
+		return &launchdPlistStatError{Err: err}
 	}
 
 	meta := buildFileMetadata(path, fi)
@@ -439,6 +432,11 @@ func emitLaunchdRecord(
 	}
 
 	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	if plistErr != nil && len(plistRaw) > 0 {
+		// The plist does not decode, but the record keeps all of its bytes:
+		// no evidence is lost (R4).
+		delete(data, "evidence_partial")
+	}
 
 	rec := types.Record{
 		Module:        launchdModuleName,
@@ -1302,17 +1300,17 @@ func parseOverrideUID(name string) uint64 {
 
 // parseDisabledOverrides returns the disabled labels of one overrides.plist.
 // It returns an error when the file cannot be read or decoded.
-func parseDisabledOverrides(path string) ([]string, error) {
+func parseDisabledOverrides(path string) ([]string, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("launch_items: override read failed")
-		return nil, err
+		return nil, "read", err
 	}
 
 	var parsed map[string]any
 	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&parsed); err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("launch_items: override decode failed")
-		return nil, fmt.Errorf("decode %s: %w", path, err)
+		return nil, "decode", err
 	}
 
 	var disabled []string
@@ -1330,5 +1328,5 @@ func parseDisabledOverrides(path string) ([]string, error) {
 		}
 	}
 
-	return disabled, nil
+	return disabled, "", nil
 }

@@ -362,12 +362,16 @@ func TestTALAppsRelaunchNoOtherTopLevelKeys(t *testing.T) {
 	}
 }
 
+// A home with no ByHost directory is excluded by design (R6): one
+// excluded_entry record and no file record.
 func TestTALAppsRelaunchMissingArtifact(t *testing.T) {
-	setTALHomes(t, t.TempDir())
+	home := t.TempDir()
+	setTALHomes(t, home)
 
 	recs := collectTAL(t)
-	if len(recs) != 0 {
-		t.Fatalf("expected 0 records for missing artifact, got %d", len(recs))
+	byHost := filepath.Join(home, talByHostDir)
+	if len(recs) != 1 || recs[0].Data["record_kind"] != "excluded_entry" || recs[0].Data["path"] != byHost {
+		t.Fatalf("records = %v, want one excluded_entry for %s", recs, byHost)
 	}
 }
 
@@ -975,10 +979,10 @@ func TestTALUUIDFromPath(t *testing.T) {
 func TestTALSurfacesDsclFailure(t *testing.T) {
 	setHomeDiscoveryFixture(t, nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "exit status 1"}}, nil)
 	recs, status := collectTALWithStatus(t)
-	if len(recs) != 1 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != "dscl" || recs[0].Data["error"] != "exit status 1" {
+	if len(recs) != 1 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != "dscl" || recs[0].Data["error"] != "exec: exit status 1" {
 		t.Fatalf("records = %+v, want one dscl collection_error", recs)
 	}
-	if got := status.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"dscl": "exit status 1"}) || status.Data["partial"] != true {
+	if got := status.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"dscl": "exec: exit status 1"}) || status.Data["partial"] != true {
 		t.Errorf("status source_errors = %v, partial = %v; want the dscl error and partial", got, status.Data["partial"])
 	}
 }
@@ -1009,7 +1013,7 @@ func TestTALHomeAttributionAndDiscoveryFailures(t *testing.T) {
 			got[rec.SourcePath] = rec.Username
 		}
 	}
-	if want := []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"}}; !reflect.DeepEqual(errs, want) {
+	if want := []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"}}; !reflect.DeepEqual(errs, want) {
 		t.Errorf("collection_error records = %v, want %v", errs, want)
 	}
 	if want := map[string]string{listedPath: "alice", departedPath: ""}; !reflect.DeepEqual(got, want) {

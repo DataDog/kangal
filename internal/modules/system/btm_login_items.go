@@ -91,14 +91,12 @@ func init() { registry.Register(btmLoginItemsModule{}) }
 var _ registry.Module = btmLoginItemsModule{}
 
 func (m btmLoginItemsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
-	collectedAt := time.Now().UTC()
 	st := collection.NewStatus(collection.StatusEnvelope{
-		Module:      btmLoginItemsModuleName,
-		Category:    btmLoginItemsCategory,
-		Hostname:    cachedHostname(),
-		CollectedAt: collectedAt,
+		Module:   btmLoginItemsModuleName,
+		Category: btmLoginItemsCategory,
+		Hostname: cachedHostname(),
 	}, fn)
-	return st.Finish(ctx, m.collect(ctx, run, st, collectedAt))
+	return st.Finish(ctx, m.collect(ctx, run, st))
 }
 
 // btmRecordCounters maps each data record_kind to its status counter.
@@ -111,8 +109,8 @@ var btmRecordCounters = map[string]string{
 
 // collect emits the records of every BTM store through st and writes the
 // counters to st.
-func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, st *collection.Status, collectedAt time.Time) error {
-	for _, counter := range []string{"stores_count", "stores_excluded", "access_errors", "parse_errors",
+func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
+	for _, counter := range []string{"stores_count", "stores_excluded", "stores_unparsed_count",
 		"items_emitted", "containers_emitted", "files_emitted", "unresolved_references_emitted"} {
 		st.Add(counter, 0)
 	}
@@ -137,7 +135,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 
 	targets, homeIssues := btmLoginItemTargetsResolver(ctx)
 	addHomeDiscovery(st, homeIssues)
-	if err := emitHomeDiscoveryFailures(ctx, st, btmLoginItemsModuleName, btmLoginItemsCategory, collectedAt, homeIssues); err != nil {
+	if err := emitHomeDiscoveryFailures(ctx, st, btmLoginItemsModuleName, btmLoginItemsCategory, time.Time{}, homeIssues); err != nil {
 		return err
 	}
 	st.Add("stores_count", len(targets))
@@ -165,21 +163,20 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		fi, err := os.Lstat(target.BTMPath)
 		if err != nil {
 			// A missing artifact is expected (most user homes have no legacy
-			// file), so that is skipped quietly. Any other access error (e.g.
-			// permission denied) is surfaced as a record so a blind spot is
-			// never mistaken for an absence of login items.
+			// file): an excluded_entry record (R6). Any other access error
+			// (e.g. permission denied) is a failed source (R2, OUT-7), so a
+			// blind spot is never mistaken for an absence of login items.
 			if errors.Is(err, fs.ErrNotExist) {
 				log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: artifact absent; skipping")
-				st.Add("stores_excluded", 1)
+				if err := st.Excluded("stores_excluded", target.BTMPath, "absent"); err != nil {
+					return err
+				}
 				continue
 			}
 			log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: cannot access artifact; emitting error record")
-			rec := buildBTMLoginItemsAccessErrorRecord(target, err)
-			if emitErr := emit(rec); emitErr != nil {
-				return emitErr
+			if err := st.SourceFailure(target.BTMPath, target.BTMPath, "lstat", err); err != nil {
+				return err
 			}
-			st.Add("access_errors", 1)
-			st.Issue(collection.Issue{Kind: "access", Path: target.BTMPath, Error: err.Error(), Account: target.Username})
 			continue
 		}
 
@@ -187,14 +184,23 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		eventTime, eventDesc := meta.eventTime()
 
 		parsed, raw, parseErr := parseBTMFile(target.BTMPath)
+		if parseErr != nil && raw == nil {
+			// The store could not be read: a failed source (R2, OUT-7).
+			log.Debug().Err(parseErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: cannot read artifact; emitting error record")
+			if err := st.SourceFailure(target.BTMPath, target.BTMPath, "read", parseErr); err != nil {
+				return err
+			}
+			continue
+		}
 		if parseErr != nil {
+			// The file record keeps all bytes of the store, so no evidence is
+			// lost (R4): a neutral count, not partial.
 			log.Debug().Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: failed to parse artifact; emitting error record")
 			rec := buildBTMLoginItemsErrorRecord(target, meta, eventTime, eventDesc, parseErr, raw)
 			if err := emit(rec); err != nil {
 				return err
 			}
-			st.Add("parse_errors", 1)
-			st.Issue(collection.Issue{Kind: "parse", Path: target.BTMPath, Error: parseErr.Error(), Account: target.Username})
+			st.Add("stores_unparsed_count", 1)
 			continue
 		}
 
@@ -211,8 +217,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 					}
 					// A failed source (OUT-7): the records keep their GeneratedUID,
 					// but they name no user.
-					st.SourceError(btmGeneratedUIDSource, namesErr.Error())
-					if err := st.Emit(btmErrorRecord(collectedAt, btmGeneratedUIDSource, namesErr)); err != nil {
+					if err := st.SourceFailure(btmGeneratedUIDSource, "", btmGeneratedUIDStage, namesErr); err != nil {
 						return err
 					}
 				}
@@ -230,8 +235,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 			// record rather than dropping the artifact silently.
 			log.Debug().Str("path", target.BTMPath).Msg("btm_login_items: unknown archive schema; emitting error record")
 			schemaErr := fmt.Errorf("unknown archive schema %q", parsed.Schema)
-			st.Add("parse_errors", 1)
-			st.Issue(collection.Issue{Kind: "parse", Path: target.BTMPath, Error: schemaErr.Error(), Account: target.Username})
+			st.Add("stores_unparsed_count", 1)
 			records = []types.Record{buildBTMLoginItemsErrorRecord(target, meta, eventTime, eventDesc, schemaErr, raw)}
 		}
 		for i := range records {
@@ -254,19 +258,11 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 }
 
 // btmGeneratedUIDSource is the source name of the dscl GeneratedUID
-// listing.
-const btmGeneratedUIDSource = "dscl GeneratedUID"
+// listing: the tool name (R3).
+const btmGeneratedUIDSource = "dscl"
 
-// btmErrorRecord is the collection_error record of one failed source
-// (OUT-7).
-func btmErrorRecord(collectedAt time.Time, source string, err error) types.Record {
-	return newRecord(btmLoginItemsModuleName, btmLoginItemsCategory, "kangal", collectedAt, collectedAt,
-		"collection status at collection time", source, cachedHostname(), "", map[string]any{
-			"record_kind": collection.ErrorRecordKind,
-			"source":      source,
-			"error":       err.Error(),
-		})
-}
+// btmGeneratedUIDStage is the stage name of the dscl GeneratedUID listing.
+const btmGeneratedUIDStage = "list GeneratedUID"
 
 type btmLoginItemTarget struct {
 	Home         string
@@ -466,39 +462,6 @@ func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
-	}
-}
-
-// buildBTMLoginItemsAccessErrorRecord records an artifact that exists but could
-// not be stat'd (e.g. permission denied). It is emitted without file metadata
-// because Lstat — the source of that metadata — is what failed.
-func buildBTMLoginItemsAccessErrorRecord(target btmLoginItemTarget, accessErr error) types.Record {
-	sourceType := target.Kind
-	if sourceType == "" {
-		sourceType = btmLoginItemSourceBTMUserFile
-	}
-	data := map[string]any{
-		"path":         target.BTMPath,
-		"source_type":  string(sourceType),
-		"record_kind":  btmLoginItemKindFile,
-		"access_error": accessErr.Error(),
-	}
-	if target.Home != "" {
-		data["source_home"] = target.Home
-	}
-	if target.StoreVersion != "" {
-		data["btm_store_version"] = target.StoreVersion
-	}
-	return types.Record{
-		Module:      btmLoginItemsModuleName,
-		Category:    btmLoginItemsCategory,
-		Hostname:    cachedHostname(),
-		Username:    target.Username,
-		Collected:   time.Now().UTC(),
-		SourcePath:  target.BTMPath,
-		Tool:        "kangal",
-		ToolVersion: types.Version,
-		Data:        data,
 	}
 }
 

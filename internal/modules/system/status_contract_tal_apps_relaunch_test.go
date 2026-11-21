@@ -6,6 +6,7 @@
 package system
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,10 +24,13 @@ func TestStatusContractTALAppsRelaunch(t *testing.T) {
 }
 
 // The status record counts the files and entries. A plist that does not
-// decode counts in plist_errors, adds an issue and sets partial. A
-// malformed entry keeps its raw value, so it does not set partial.
+// decode keeps its raw bytes in the file record (R8), so it counts in
+// plist_unparsed_count and does not set partial (R4). A malformed entry
+// keeps its raw value, so it does not set partial. A TAL key that is not an
+// array loses its entries: the file record has evidence_partial, the record
+// counts in plist_errors, adds an issue and sets partial.
 func TestTALAppsRelaunchStatusCounters(t *testing.T) {
-	good, bad := t.TempDir(), t.TempDir()
+	good, bad, lost := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTALPlist(t, good, talUUID, map[string]any{
 		talKey: []any{map[string]any{"BundleID": "com.test.valid"}, "not-a-dict"},
 	})
@@ -35,13 +39,15 @@ func TestTALAppsRelaunchStatusCounters(t *testing.T) {
 		t.Fatal(err)
 	}
 	badPath := filepath.Join(dir, "com.apple.loginwindow."+talUUID+".plist")
-	if err := os.WriteFile(badPath, []byte("not a valid plist >>>"), 0o644); err != nil {
+	badBytes := []byte("not a valid plist >>>")
+	if err := os.WriteFile(badPath, badBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	lostPath := writeTALPlist(t, lost, talUUID, map[string]any{talKey: "not-an-array"})
 
 	setTALHomes(t, good)
 	_, status := collectTALWithStatus(t)
-	want := map[string]any{"homes_count": 1, "byhost_directories_excluded": 0, "files_emitted": 1, "entries_emitted": 2, "malformed_entries_emitted": 1, "plist_errors": 0, "partial": false}
+	want := map[string]any{"homes_count": 1, "byhost_directories_excluded": 0, "files_emitted": 1, "entries_emitted": 2, "malformed_entries_emitted": 1, "plist_errors": 0, "plist_unparsed_count": 0, "partial": false}
 	for key, value := range want {
 		if status.Data[key] != value {
 			t.Errorf("good home: status %s = %#v, want %#v", key, status.Data[key], value)
@@ -49,13 +55,34 @@ func TestTALAppsRelaunchStatusCounters(t *testing.T) {
 	}
 
 	setTALHomes(t, good, bad)
-	_, status = collectTALWithStatus(t)
-	if status.Data["plist_errors"] != 1 || status.Data["files_emitted"] != 2 || status.Data["partial"] != true {
-		t.Errorf("bad home: status = %v, want plist_errors 1, files_emitted 2, partial", status.Data)
+	recs, status := collectTALWithStatus(t)
+	if status.Data["plist_unparsed_count"] != 1 || status.Data["plist_errors"] != 0 || status.Data["files_emitted"] != 2 || status.Data["partial"] != false {
+		t.Errorf("bad home: status = %v, want plist_unparsed_count 1, plist_errors 0, files_emitted 2, not partial", status.Data)
+	}
+	if _, present := status.Data["source_issues"]; present {
+		t.Errorf("bad home: source_issues = %v, want none", status.Data["source_issues"])
+	}
+	var badRec map[string]any
+	for _, rec := range recs {
+		if rec.SourcePath == badPath && rec.Data["record_kind"] == talKindFile {
+			badRec = rec.Data
+		}
+	}
+	if badRec == nil || badRec["plist_raw_base64"] != base64.StdEncoding.EncodeToString(badBytes) || badRec["plist_error"] == nil || badRec["evidence_partial"] != nil {
+		t.Errorf("bad home: file record = %v, want plist_error, the raw bytes in plist_raw_base64 and no evidence_partial", badRec)
+	}
+
+	setTALHomes(t, lost)
+	recs, status = collectTALWithStatus(t)
+	if status.Data["plist_errors"] != 1 || status.Data["evidence_partial_emitted"] != 1 || status.Data["partial"] != true {
+		t.Errorf("lost home: status = %v, want plist_errors 1, evidence_partial_emitted 1, partial", status.Data)
 	}
 	issues, _ := status.Data["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "plist" || issues[0]["path"] != badPath {
-		t.Errorf("bad home: source_issues = %v, want one plist issue for %s", issues, badPath)
+	if len(issues) != 1 || issues[0]["kind"] != "plist" || issues[0]["path"] != lostPath {
+		t.Errorf("lost home: source_issues = %v, want one plist issue for %s", issues, lostPath)
+	}
+	if len(recs) != 1 || recs[0].Data["evidence_partial"] != true {
+		t.Errorf("lost home: records = %v, want one file record with evidence_partial", recs)
 	}
 }
 
@@ -85,7 +112,9 @@ func TestTALAppsRelaunchByHostDirectoryFailure(t *testing.T) {
 	if len(sourceErrors) != 1 || !strings.Contains(sourceErrors[dir], "permission denied") {
 		t.Errorf("status source_errors = %v, want the permission error of %s", sourceErrors, dir)
 	}
-	if len(recs) != 1 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["path"] != dir {
-		t.Errorf("records = %v, want one collection_error for %s", recs, dir)
+	emptyByHost := filepath.Join(empty, talByHostDir)
+	if len(recs) != 2 || recs[0].Data["record_kind"] != "excluded_entry" || recs[0].Data["path"] != emptyByHost ||
+		recs[1].Data["record_kind"] != "collection_error" || recs[1].Data["path"] != dir || !strings.HasPrefix(recs[1].Data["error"].(string), "list: ") {
+		t.Errorf("records = %v, want the excluded_entry of %s, then one collection_error for %s", recs, emptyByHost, dir)
 	}
 }

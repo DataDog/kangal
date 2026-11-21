@@ -270,8 +270,9 @@ func TestBTMLoginItemsMissingArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect should not fail: %v", err)
 	}
-	if len(recs) != 0 {
-		t.Fatalf("expected 0 records, got %d", len(recs))
+	// An absent store is excluded by design (R6): one excluded_entry record.
+	if len(recs) != 1 || recs[0].Data["record_kind"] != "excluded_entry" || recs[0].Data["path"] != btmFixturePath(home) {
+		t.Fatalf("records = %v, want one excluded_entry for %s", recs, btmFixturePath(home))
 	}
 }
 
@@ -1005,7 +1006,7 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	if want := map[string]string{"dscl": "exit status 1", "/Users": "permission denied"}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+	if want := map[string]string{"dscl": "exec: exit status 1", "/Users": "list: permission denied"}; !reflect.DeepEqual(status.Data["source_errors"], want) {
 		t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
 	}
 	if status.Data["accounts_excluded"] != 1 {
@@ -1016,8 +1017,8 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 		got = append(got, rec.Data)
 	}
 	want := []map[string]any{
-		{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"},
-		{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"},
+		{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"},
+		{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("records = %v, want %v", got, want)

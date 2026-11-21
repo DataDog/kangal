@@ -60,9 +60,9 @@ func TestAddHomeDiscovery(t *testing.T) {
 	if !reflect.DeepEqual(data["source_issues"], wantIssues) {
 		t.Errorf("source_issues = %#v, want %#v", data["source_issues"], wantIssues)
 	}
-	wantErrors := map[string]string{"dscl": "dscl_exec_failed error", "/Users": "users_dir_unreadable error"}
-	if !reflect.DeepEqual(data["source_errors"], wantErrors) {
-		t.Errorf("source_errors = %#v, want %#v", data["source_errors"], wantErrors)
+	// emitHomeDiscoveryFailures writes the failed sources, not addHomeDiscovery.
+	if _, present := data["source_errors"]; present {
+		t.Errorf("source_errors = %#v, want none", data["source_errors"])
 	}
 	if data["partial"] != true {
 		t.Errorf("partial = %v, want true", data["partial"])
@@ -112,11 +112,36 @@ func TestEmitHomeDiscoveryFailuresThroughStatus(t *testing.T) {
 			t.Errorf("record_kind = %v, want collection_error", rec.Data["record_kind"])
 		}
 	}
-	if recs[0].Data["source"] != "/Users" || recs[1].Data["source"] != "dscl" {
-		t.Errorf("sources = %v, %v, want /Users then dscl", recs[0].Data["source"], recs[1].Data["source"])
+	want := []map[string]any{
+		{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"},
+		{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"},
+	}
+	for i, rec := range recs[:2] {
+		if !reflect.DeepEqual(rec.Data, want[i]) || rec.EventTimeDesc != collection.ErrorEventTimeDesc {
+			t.Errorf("record %d = %v (%q), want %v (%q)", i, rec.Data, rec.EventTimeDesc, want[i], collection.ErrorEventTimeDesc)
+		}
+	}
+	wantErrors := map[string]string{"/Users": "list: permission denied", "dscl": "exec: exit status 1"}
+	if !reflect.DeepEqual(data["source_errors"], wantErrors) {
+		t.Errorf("source_errors = %#v, want %#v", data["source_errors"], wantErrors)
 	}
 	if data["records_emitted"] != 2 {
 		t.Errorf("records_emitted = %v, want 2", data["records_emitted"])
+	}
+}
+
+// Each dscl failure reason gives its stage name in the error text.
+func TestEmitHomeDiscoveryFailuresDsclStages(t *testing.T) {
+	for reason, stage := range dsclFailureKinds {
+		var recs []types.Record
+		st := newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
+		if err := emitHomeDiscoveryFailures(context.Background(), st, "launch_items", "system", homeDiscoveryStatusTime,
+			[]dsclDiscoveryIssue{{Reason: reason, ParseError: "boom"}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := recs[0].Data["error"]; got != stage+": boom" {
+			t.Errorf("%s error = %v, want %q", reason, got, stage+": boom")
+		}
 	}
 }
 
@@ -126,9 +151,17 @@ func TestEmitHomeDiscoveryFailuresCancelledEmitsNothing(t *testing.T) {
 	cancel(cause)
 	calls := 0
 	st := newTestStatus(func(types.Record) error { calls++; return nil })
-	err := emitHomeDiscoveryFailures(ctx, st, "launch_items", "system", homeDiscoveryStatusTime, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed"}})
+	err := emitHomeDiscoveryFailures(ctx, st, "launch_items", "system", homeDiscoveryStatusTime, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}})
 	if !errors.Is(err, cause) || calls != 0 {
 		t.Errorf("err = %v, calls = %d, want the cause and no call", err, calls)
+	}
+	// The failure text is not lost: it is in source_errors of the status.
+	var recs []types.Record
+	st = newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
+	_ = emitHomeDiscoveryFailures(ctx, st, "launch_items", "system", homeDiscoveryStatusTime, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}})
+	_ = st.Finish(ctx, nil)
+	if len(recs) != 1 || !reflect.DeepEqual(recs[0].Data["source_errors"], map[string]string{"dscl": "exec: signal: killed"}) {
+		t.Errorf("records = %v, want only the status with the dscl text in source_errors", recs)
 	}
 }
 

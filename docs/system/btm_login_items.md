@@ -30,7 +30,7 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 ### `file`
 
-An `Lstat` failure produces `access_error` without file metadata. A read or decode failure after successful `Lstat` produces `parse_error`.
+A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing. A store that Kangal cannot `Lstat` or read has no `file` record. It has a `collection_error` record.
 
 ### `unresolved_reference`
 
@@ -38,21 +38,25 @@ A legacy container reference does not resolve to a `BackgroundItem`, or a modern
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.error` gives the failure text. `data.source` is one of these sources:
+A source failed. Kangal emits one record for each failed source. `data.error` gives the failure text as `<stage>: <error>`. `data.source` is one of these sources:
 
-- `dscl` or `/Users`: a home-discovery source. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
-- `dscl GeneratedUID`: the list of account GeneratedUID values. Modern records then have no account name, so `username` gives the scope.
+- `dscl`: home discovery (stage `exec`, `deadline` or `decode`), or the list of account GeneratedUID values (stage `list GeneratedUID`). After a GeneratedUID failure, modern records have no account name, so `username` gives the scope.
+- `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
+- The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`.
 
-The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+
+### `excluded_entry`
+
+One record for each candidate store path that does not exist. Most homes have no legacy store. No evidence is missing. `data.path` gives the path, and `data.reason` is `absent`. The record uses the collection time as `event_time`.
 
 ### `collection_status`
 
 The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
 
 - `stores_count`: the candidate BTM store paths, legacy and modern.
-- `stores_excluded`: candidate paths that do not exist. Most homes have no legacy store.
-- `access_errors`: stores that exist but that Kangal cannot `Lstat`. Each one is also an `access` issue in `source_issues` and a `file` record with `access_error`.
-- `parse_errors`: stores that Kangal cannot read or decode. Each one is also a `parse` issue in `source_issues` and a `file` record with `parse_error`.
+- `stores_excluded`: candidate paths that do not exist. Each one is also an `excluded_entry` record.
+- `stores_unparsed_count`: stores that Kangal reads but cannot decode or parse. Each one is also a `file` record with `parse_error` and the raw bytes. This counter does not set `partial`.
 - `items_emitted`, `containers_emitted`, `files_emitted` and `unresolved_references_emitted`: the records of each kind.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
@@ -98,47 +102,41 @@ File and fallback records outside a home use the file owner when no account name
 
 **Source:** BTM archive or Kangal derivation
 
-BTM file birth time, or modification time when birth time is unavailable. UTC RFC3339. An `access_error` record uses `0001-01-01T00:00:00Z`. This zero time means unavailable. A `collection_error` record uses the collection time.
+BTM file birth time, or modification time when birth time is unavailable. UTC RFC3339. A `collection_error` or `excluded_entry` record uses the collection time.
 
 ### `event_time_desc`
 
 **Source:** BTM archive or Kangal derivation
 
-`file creation time` or `file modification time`. Empty on `access_error` records. `collection status at collection time` on `collection_error` records. `collection_time (status record)` on the `collection_status` record.
+`file creation time` or `file modification time`. `collection_time (source error)` on `collection_error` records. `collection_time (excluded entry)` on `excluded_entry` records. `collection_time (status record)` on the `collection_status` record.
 
 ### `data.record_kind`
 
 **Source:** BTM archive or Kangal derivation
 
-Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`, or `collection_status`. See Record kinds.
+Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`, `excluded_entry`, or `collection_status`. See Record kinds.
 
 **file conditions**
 
-Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no raw bytes.
+Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record.
 
 **unresolved_reference conditions**
 
-A missing file produces no record. Valid empty stores and modern nil/`$null` padding can also produce no records. Use the `collection_status` record to see if the collection is complete.
+A missing file produces only an `excluded_entry` record. Valid empty stores and modern nil/`$null` padding can also produce no records. Use the `collection_status` record to see if the collection is complete.
 
 ### `data.source`
 
 **Source:** Kangal derivation
 
-The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`), or `dscl GeneratedUID` (the list of account GeneratedUID values). Included only on `collection_error` records.
+The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`), or the path of a BTM store. Included only on `collection_error` records.
 
 ### `data.error`
 
 **Source:** Kangal derivation
 
-The failure text of the failed source. For a `dscl` or `dscl GeneratedUID` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time), `decode` (Kangal cannot decode the output) or `list GeneratedUID` (the GeneratedUID list failed). For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
-
-### `data.kind`
-
-**Source:** Kangal derivation
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
 
 ### `data.source_type`
 
@@ -210,7 +208,13 @@ Derived reason for a fallback or unresolved record. Kangal does not include this
 
 **Source:** BTM archive or Kangal derivation
 
-Modern URL, then executable path, first absolute `items` path, then bookmark path. Legacy bookmark path. Empty when no path resolves. On file errors, the BTM file path. On a `collection_error` record for `/Users`, the path `/Users`.
+Modern URL, then executable path, first absolute `items` path, then bookmark path. Legacy bookmark path. Empty when no path resolves. On file errors, the BTM file path. On a `collection_error` record for `/Users` or a BTM store, the path of the failed source. On an `excluded_entry` record, the store path that does not exist.
+
+### `data.reason`
+
+**Source:** Kangal derivation
+
+Why Kangal excluded the path: `absent` (the store does not exist). Included only on `excluded_entry` records.
 
 ### `data.name`
 
@@ -528,7 +532,7 @@ Resolved UID value when supported and the depth limit permits it. Otherwise Kang
 
 **Source:** BTM archive or Kangal derivation
 
-`Lstat` metadata on parsed and post-stat error records. Kangal does not include this field on `access_error`.
+`Lstat` metadata on parsed records and on `file` records with `parse_error`.
 
 ### `data.file.path`
 
@@ -662,17 +666,11 @@ Signing error. Kangal does not include this field when empty.
 
 Bundle metadata or executable-resolution error. Kangal does not include this field when none occurs. Separate from signing errors.
 
-### `data.access_error`
-
-**Source:** BTM archive or Kangal derivation
-
-`Lstat` error. Only on stat-failure `file` records.
-
 ### `data.parse_error`
 
 **Source:** BTM archive or Kangal derivation
 
-Read/decode error. Only on post-stat `file` records.
+Decode or parse error. Only on `file` records. The record also has `raw_btm_sha1` and `raw_btm_base64`.
 
 ### `data.raw_btm_sha1`
 
@@ -912,26 +910,21 @@ are not a macOS bookmark. The length and SHA-1 match these bytes.
     "record_kind": "collection_status",
     "termination": "completed",
     "partial": true,
-    "records_emitted": 6,
+    "records_emitted": 8,
     "stores_count": 4,
     "stores_excluded": 2,
-    "access_errors": 1,
-    "parse_errors": 0,
+    "stores_unparsed_count": 0,
     "items_emitted": 5,
     "containers_emitted": 0,
-    "files_emitted": 1,
+    "files_emitted": 0,
     "unresolved_references_emitted": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
-    "source_issue_count": 1,
-    "source_issues": [
-      {
-        "kind": "access",
-        "path": "/var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm",
-        "error": "lstat /var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm: permission denied",
-        "account": "root"
-      }
-    ]
+    "evidence_partial_emitted": 0,
+    "source_issue_count": 0,
+    "source_errors": {
+      "/var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm": "lstat: lstat /var/root/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm: permission denied"
+    }
   }
 }
 ```

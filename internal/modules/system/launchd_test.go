@@ -1413,9 +1413,9 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 		cancel bool
 	}{
 		{name: "dscl failure", issue: dsclDiscoveryIssue{Reason: "dscl_exec_failed", ParseError: "exit status 1"},
-			want: map[string]any{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"}},
+			want: map[string]any{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"}},
 		{name: "users directory failure", issue: dsclDiscoveryIssue{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "permission denied"},
-			want: map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"}},
+			want: map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"}},
 		{name: "cancellation", issue: dsclDiscoveryIssue{Reason: "dscl_exec_failed", ParseError: "signal: killed"}, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1446,7 +1446,7 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 				t.Errorf("second record = %+v, want the agent record", recs[1])
 			}
 			source, _ := tc.want["source"].(string)
-			if want := map[string]string{source: tc.issue.ParseError}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+			if want := map[string]string{source: tc.want["error"].(string)}; !reflect.DeepEqual(status.Data["source_errors"], want) {
 				t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
 			}
 		})

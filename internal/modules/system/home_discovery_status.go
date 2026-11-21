@@ -8,6 +8,7 @@ package system
 import (
 	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -17,16 +18,17 @@ import (
 )
 
 // addHomeDiscovery writes the home discovery outcome to the module status
-// (ACQ-6, OUT-4). It adds accounts_excluded and homes_excluded, one issue
-// for each other discovery issue, and each failed source (dscl, /Users)
-// under source_errors. A shared_home or home_without_account issue loses no
-// evidence, so it does not set partial.
+// (ACQ-6, OUT-4). It adds accounts_excluded, homes_excluded and one issue
+// for each other discovery issue. A shared_home or home_without_account
+// issue loses no evidence, so it does not set partial. A failed source
+// (dscl, /Users) is not written here: emitHomeDiscoveryFailures writes it
+// to source_errors and emits its collection_error record.
 func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 	accountsExcluded, homesExcluded := 0, 0
 	for _, issue := range issues {
 		switch issue.Reason {
 		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "users_dir_unreadable":
-			// A failed source goes to source_errors below.
+			// emitHomeDiscoveryFailures records a failed source.
 		case "missing_home", "var_empty_home", "relative_home", "home_absent":
 			accountsExcluded++
 		case "users_shared", "users_entry_not_directory":
@@ -37,34 +39,70 @@ func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 	}
 	st.Add("accounts_excluded", accountsExcluded)
 	st.Add("homes_excluded", homesExcluded)
-	failures := homeDiscoveryFailures(issues)
-	for _, source := range slices.Sorted(maps.Keys(failures)) {
-		st.SourceError(source, failures[source].ParseError)
-	}
 }
 
-// emitHomeDiscoveryFailures emits one collection_error record through st for
-// each failed discovery source (OUT-7). When ctx is done it emits nothing
+// emitHomeDiscoveryFailures records each failed discovery source with
+// st.SourceFailure (R1, OUT-7): a source_errors entry and a collection_error
+// record. The source is "dscl" or the users directory path, and the error
+// text is "<stage>: <error>". The record has the status envelope, so
+// module, category and at are not used. When ctx is done it emits nothing
 // and returns context.Cause(ctx): a cancellation is never a source failure.
-func emitHomeDiscoveryFailures(ctx context.Context, st *collection.Status, module, category string, at time.Time, issues []dsclDiscoveryIssue) error {
+// The error text still goes to source_errors, so no failure text is lost.
+func emitHomeDiscoveryFailures(ctx context.Context, st *collection.Status, _, _ string, _ time.Time, issues []dsclDiscoveryIssue) error {
+	failures := homeDiscoveryFailures(issues)
+	sources := slices.Sorted(maps.Keys(failures))
 	if ctx.Err() != nil {
+		for _, source := range sources {
+			st.SourceError(source, failures[source].failureText())
+		}
 		return context.Cause(ctx)
 	}
-	failures := homeDiscoveryFailures(issues)
-	for _, source := range slices.Sorted(maps.Keys(failures)) {
-		if err := st.Emit(homeDiscoveryErrorRecord(module, category, at, source, failures[source])); err != nil {
+	for _, source := range sources {
+		issue := failures[source]
+		if err := st.SourceFailure(source, issue.failurePath(), issue.failureStage(), errors.New(issue.ParseError)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// dsclFailureKinds maps each failed-dscl reason to the kind of the
-// collection_error record.
+// dsclFailureKinds maps each failed-dscl reason to its stage name. The
+// stage is the first part of the error text of the failed source.
 var dsclFailureKinds = map[string]string{
 	"dscl_exec_failed":       "exec",
 	"dscl_deadline_exceeded": "deadline",
 	"dscl_decode_failed":     "decode",
+}
+
+// usersDirFailureStage is the stage name of a users directory that cannot
+// be listed.
+const usersDirFailureStage = "list"
+
+// failureStage is the stage name of a failed discovery source.
+func (issue dsclDiscoveryIssue) failureStage() string {
+	if kind := dsclFailureKinds[issue.Reason]; kind != "" {
+		return kind
+	}
+	return usersDirFailureStage
+}
+
+// failurePath is the path of a failed discovery source: the users
+// directory, or "" for dscl.
+func (issue dsclDiscoveryIssue) failurePath() string {
+	if dsclFailureKinds[issue.Reason] != "" {
+		return ""
+	}
+	return issue.Home
+}
+
+// failureText is the source_errors text of a failed discovery source:
+// "<stage>: <error>", as st.SourceFailure writes it.
+func (issue dsclDiscoveryIssue) failureText() string {
+	text := issue.ParseError
+	if text == "" {
+		text = "the source failed without error text" // the text that st.SourceFailure writes
+	}
+	return issue.failureStage() + ": " + text
 }
 
 // homeDiscoveryFailures returns each failed discovery source, keyed "dscl"
@@ -102,8 +140,12 @@ func emitHomeDiscoveryFailuresLegacy(ctx context.Context, fn func(types.Record) 
 	return nil
 }
 
-// homeDiscoveryErrorRecord is the collection_error record for one failed
-// discovery source (OUT-7): kind for dscl, path for the users directory.
+// homeDiscoveryErrorRecord is the old collection_error record for one
+// failed discovery source: kind for dscl, path for the users directory.
+// Only the legacy shim uses it.
+//
+// Deprecated: emitHomeDiscoveryFailures builds the R1 record with
+// st.SourceFailure. Remove this function with the shim.
 func homeDiscoveryErrorRecord(module, category string, at time.Time, source string, issue dsclDiscoveryIssue) types.Record {
 	data := issue.failureFields()
 	data["record_kind"], data["source"], data["error"] = collection.ErrorRecordKind, source, issue.ParseError

@@ -33,16 +33,22 @@ One record for each failed source. Collection continues with the other sources. 
 - A plist that the directory lists but that Kangal cannot `Lstat`.
 - An override source under `/private/var/db/launchd.db` that Kangal cannot read or decode. Then `data.autorun` can be wrong for a job that an override disables.
 
-`data.source` names the source, and `data.error` gives the failure text. The record uses the collection time as `event_time`.
+`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records).
+
+### `excluded_entry`
+
+One record for each scan directory that does not exist. Most homes have no `Library/LaunchAgents` directory. No evidence is missing. `data.path` gives the directory, and `data.reason` is `absent`. The record uses the collection time as `event_time`.
 
 ### `collection_status`
 
 The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
 
 - `directories_count`: the scan directories, system and per-user.
-- `directories_excluded`: scan directories that do not exist. Most homes have no `Library/LaunchAgents` directory.
+- `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.
 - `items_emitted`: item records.
-- `plist_errors`: item records with `evidence_partial` for a read, decode or encode failure. Each one is also a `plist` issue in `source_issues`. A plist that is cut at 8 MiB is a `file_truncated` issue instead.
+- `plist_errors`: item records with `evidence_partial` because Kangal cannot read the plist. Each one is also a `plist` issue in `source_issues`.
+- `plist_unparsed_count`: item records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
+- `plist_truncated_skipped`: item records with `evidence_partial` for a plist that is cut at 8 MiB. Each one is also a `file_truncated` issue in `source_issues`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
 `source_errors` has one entry for each failed source, keyed by its `data.source`.
@@ -83,13 +89,13 @@ and keeps the file bytes instead. Large records use
 
 **Source:** Filesystem timestamps
 
-File creation time, or modification time if creation time is unavailable. A `collection_error` record uses the collection time.
+File creation time, or modification time if creation time is unavailable. A `collection_error` or `excluded_entry` record uses the collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-`file creation time` or `file modification time`. `collection status at collection time` on `collection_error` records. `collection_time (status record)` on the `collection_status` record.
+`file creation time` or `file modification time`. `collection_time (source error)` on `collection_error` records. `collection_time (excluded entry)` on `excluded_entry` records. `collection_time (status record)` on the `collection_status` record.
 
 ### `username`
 
@@ -101,13 +107,13 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-For a file outside any home, the file owner (`data.file.owner_user`). On a `collection_error` record for a per-user directory or plist, the account name of the home. Empty on other `collection_error` records.
+For a file outside any home, the file owner (`data.file.owner_user`). Empty on `collection_error`, `excluded_entry` and `collection_status` records.
 
 ### `data.record_kind`
 
 **Source:** Derived
 
-`collection_error` or `collection_status`. Item records have no `record_kind`.
+`collection_error`, `excluded_entry` or `collection_status`. Item records have no `record_kind`.
 
 ### `data.source`
 
@@ -119,15 +125,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Derived
 
-The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a scan directory, the stage is `list`. For a plist, the stage is `lstat`. For an override source, the stage is `list`, `stat`, `read` or `decode`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
-
-### `data.kind`
-
-**Source:** Derived
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
 
 ### `data.label`
 
@@ -157,7 +157,13 @@ Status query domain: `system` or `gui/<uid>`. Empty for a global agent without a
 
 **Source:** Filesystem
 
-Plist path. On a `collection_error` record other than `dscl`, the path of the failed source.
+Plist path. On a `collection_error` record other than `dscl`, the path of the failed source. On an `excluded_entry` record, the scan directory that does not exist.
+
+### `data.reason`
+
+**Source:** Derived
+
+Why Kangal excluded the path: `absent` (the scan directory does not exist). Included only on `excluded_entry` records.
 
 ### `data.autorun`
 
@@ -496,7 +502,7 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 **Source:** Plist read or parse error
 
-`true` when Kangal cannot read or parse the full plist.
+`true` when Kangal cannot read the full plist. Absent when the plist does not decode but `plist_raw_base64` keeps all of its bytes.
 Splitting a full record into chunks does not set this field.
 
 ### `data.plist_truncated`
@@ -612,16 +618,19 @@ This example shows the record structure. Live-test notes for this example are no
     "record_kind": "collection_status",
     "termination": "completed",
     "partial": true,
-    "records_emitted": 952,
+    "records_emitted": 953,
     "directories_count": 6,
     "directories_excluded": 1,
     "items_emitted": 951,
     "plist_errors": 0,
+    "plist_unparsed_count": 0,
+    "plist_truncated_skipped": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
+    "evidence_partial_emitted": 0,
     "source_issue_count": 0,
     "source_errors": {
-      "/var/root/Library/LaunchAgents": "open /var/root/Library/LaunchAgents: permission denied"
+      "/var/root/Library/LaunchAgents": "list: open /var/root/Library/LaunchAgents: permission denied"
     }
   }
 }

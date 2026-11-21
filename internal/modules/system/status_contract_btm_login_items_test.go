@@ -45,8 +45,10 @@ func collectBTMWithStatus(t *testing.T, ctx context.Context) ([]types.Record, ty
 }
 
 // The status record counts the stores and the records. An absent store is
-// excluded. A store that does not parse counts in parse_errors and adds an
-// issue. A failed GeneratedUID listing is a failed source (OUT-7).
+// excluded (an excluded_entry record, R6). A store that does not parse keeps
+// its raw bytes in the file record, so it counts in stores_unparsed_count
+// and adds no issue (R4). A failed GeneratedUID listing is a failed source
+// (OUT-7).
 func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	absent, corrupt := t.TempDir(), t.TempDir()
 	corruptPath := btmFixturePath(corrupt)
@@ -80,7 +82,7 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	want := map[string]any{
-		"stores_count": 3, "stores_excluded": 1, "access_errors": 0, "parse_errors": 1,
+		"stores_count": 3, "stores_excluded": 1, "stores_unparsed_count": 1,
 		"items_emitted": 1, "files_emitted": 1, "containers_emitted": 0, "unresolved_references_emitted": 0,
 		"partial": true, "termination": "completed",
 	}
@@ -89,23 +91,33 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
 		}
 	}
-	if want := map[string]string{btmGeneratedUIDSource: "exit status 1"}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+	wantText := "list GeneratedUID: exit status 1"
+	if want := map[string]string{"dscl": wantText}; !reflect.DeepEqual(status.Data["source_errors"], want) {
 		t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
 	}
-	issues, _ := status.Data["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "parse" || issues[0]["path"] != corruptPath {
-		t.Errorf("source_issues = %v, want one parse issue for %s", issues, corruptPath)
+	if _, present := status.Data["source_issues"]; present {
+		t.Errorf("source_issues = %v, want none", status.Data["source_issues"])
 	}
-	var errorRecords int
+	var errorRecords, excludedRecords int
 	for _, rec := range recs {
-		if rec.Data["record_kind"] == "collection_error" {
+		switch rec.Data["record_kind"] {
+		case "collection_error":
 			errorRecords++
-			if rec.Data["source"] != btmGeneratedUIDSource || rec.Data["error"] != "exit status 1" {
+			if rec.Data["source"] != "dscl" || rec.Data["error"] != wantText {
 				t.Errorf("collection_error = %v, want the GeneratedUID failure", rec.Data)
+			}
+		case "excluded_entry":
+			excludedRecords++
+			if rec.Data["path"] != btmFixturePath(absent) {
+				t.Errorf("excluded_entry = %v, want the absent store", rec.Data)
+			}
+		case btmLoginItemKindFile:
+			if rec.SourcePath == corruptPath && (rec.Data["raw_btm_base64"] == nil || rec.Data["evidence_partial"] != nil) {
+				t.Errorf("corrupt store record = %v, want raw_btm_base64 and no evidence_partial", rec.Data)
 			}
 		}
 	}
-	if errorRecords != 1 {
-		t.Errorf("collection_error records = %d, want 1", errorRecords)
+	if errorRecords != 1 || excludedRecords != 1 {
+		t.Errorf("collection_error records = %d, excluded_entry records = %d, want 1 and 1", errorRecords, excludedRecords)
 	}
 }
