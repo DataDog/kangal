@@ -895,10 +895,11 @@ func TestLoginHooksProfilesEmitWithStatus(t *testing.T) {
 }
 
 // partial is true when any item failure was surfaced (D7): a record
-// carrying read_error, plist_error, target_read_error or a capped field, a
-// preference path whose Lstat failed for a reason other than absence (a
-// placeholder record), or a profiles output failure. An absent path is a
-// counter only.
+// carrying read_error, target_read_error or a capped field, a preference
+// path whose Lstat failed for a reason other than absence (a placeholder
+// record), or a cut profiles output. A plist or a profiles output that does
+// not decode, but whose bytes the record keeps, is a neutral count (R4). An
+// absent path is a counter only.
 func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 	dir := t.TempDir()
 	notDir := filepath.Join(dir, "regular")
@@ -922,11 +923,11 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 		{name: "absent path", pref: filepath.Join(dir, "missing.plist"), wantCounts: map[string]any{"paths_excluded": 1, "path_errors": 0}},
 		{name: "path lstat failure", pref: filepath.Join(notDir, "child.plist"), wantPartial: true, wantCounts: map[string]any{"paths_excluded": 0, "path_errors": 1}},
 		{name: "preference read error", pref: dir, wantPartial: true},
-		{name: "preference plist error", pref: undecodable, wantPartial: true},
+		{name: "preference plist error", pref: undecodable, wantCounts: map[string]any{"plist_unparsed_count": 1, "item_errors": 0}},
 		{name: "hook target read error", pref: hookPlist("absent-target.plist", filepath.Join(dir, "absent-hook.sh")), wantPartial: true},
 		{name: "hook target truncated", pref: hookPlist("big-target.plist", bigTarget), wantPartial: true},
 		{name: "readable hook", pref: hookPlist("readable.plist", notDir)},
-		{name: "profiles output not plist", profiles: &profilesCommandResult{Attempted: true, Stdout: "plain text"}, wantPartial: true},
+		{name: "profiles output not plist", profiles: &profilesCommandResult{Attempted: true, Stdout: "plain text"}, wantCounts: map[string]any{"profiles_output_unparsed_count": 1}},
 		{name: "profiles stdout truncated", profiles: &profilesCommandResult{Attempted: true, Stdout: "<plist>", StdoutTruncated: true}, wantPartial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1059,16 +1060,16 @@ func TestLoginHooksProfilesNonZeroWithStdoutStillParses(t *testing.T) {
 	if out.Data["profiles_command_error"] == nil {
 		t.Fatalf("profiles_command_error = %v, want non-nil", out.Data["profiles_command_error"])
 	}
-	// A failed command is a failed source (U7): source_errors, a
-	// collection_error record and partial.
+	// A failed command that printed usable output (R2): source_errors and
+	// partial, no collection_error record, and the output is parsed.
 	if status[0].Data["partial"] != true {
 		t.Errorf("partial = %v, want true with a failed profiles command", status[0].Data["partial"])
 	}
-	if got := status[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"profiles": "exit status 1"}) {
+	if got := status[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"profiles": "run: exit status 1"}) {
 		t.Errorf("source_errors = %v, want the profiles entry", got)
 	}
-	if got := len(recordsByKind(recs, "collection_error")); got != 1 {
-		t.Errorf("collection_error records = %d, want 1", got)
+	if got := len(recordsByKind(recs, "collection_error")); got != 0 {
+		t.Errorf("collection_error records = %d, want 0", got)
 	}
 	if got := len(recordsByKind(recs, kindProfile)); got != 1 {
 		t.Fatalf("profile payload records = %d, want 1", got)
@@ -1732,7 +1733,7 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 		fallback         []userHome
 		wantErrors       []map[string]any
 		wantSourceErrors any
-		wantSourceIssues any
+		wantSourceIssues []map[string]any
 		wantPartial      bool
 	}{
 		{
@@ -1777,7 +1778,7 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 				}
 				// The root targets are host paths: unreadable to a non-root
 				// test run, they set partial themselves.
-				if r.Data["scope"] == string(scopeRootUser) && itemFailed(r.Data) {
+				if r.Data["scope"] == string(scopeRootUser) && r.Data["evidence_partial"] == true {
 					wantPartial = true
 				}
 			}
@@ -1791,8 +1792,17 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 			if got := status.Data["source_errors"]; !reflect.DeepEqual(got, tc.wantSourceErrors) {
 				t.Errorf("source_errors = %v, want %v", got, tc.wantSourceErrors)
 			}
-			if got := status.Data["source_issues"]; !reflect.DeepEqual(got, tc.wantSourceIssues) {
-				t.Errorf("source_issues = %v, want %v", got, tc.wantSourceIssues)
+			// The root targets are host paths: a non-root test run gets
+			// their stat issues too. Compare only the home discovery issues.
+			var issues []map[string]any
+			all, _ := status.Data["source_issues"].([]map[string]any)
+			for _, issue := range all {
+				if issue["kind"] != "stat" {
+					issues = append(issues, issue)
+				}
+			}
+			if !reflect.DeepEqual(issues, tc.wantSourceIssues) {
+				t.Errorf("source_issues = %v, want %v", issues, tc.wantSourceIssues)
 			}
 		})
 	}
@@ -1903,6 +1913,12 @@ func TestResolveHookTargetsRootTargetsInRootHome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// itemFailed reports whether itemFailure finds a failure in data.
+func itemFailed(data map[string]any) bool {
+	_, _, ok := itemFailure(data)
+	return ok
 }
 
 // D7: a capped field nested inside a decoded container (a truncated filedata

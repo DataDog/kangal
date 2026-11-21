@@ -49,7 +49,9 @@ One record per run with the `profiles` command result: `profiles_command_attempt
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`. A `profiles` record also has `data.invocation`. The status record also shows the failure in `source_errors`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../status-record.md): `data.error` is `run: <error text>` and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
+
+A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
 ### `collection_status`
 
@@ -65,14 +67,16 @@ This module adds:
 - `hooks_emitted`: classic `LoginHook` and `LogoutHook` records.
 - `managed_scripts_emitted`: `loginscripts` and `logoutscripts` entry records, malformed entries included.
 - `profile_payloads_emitted`: `com.apple.loginwindow` and `com.apple.mcxloginscripts` payloads from `profiles` stdout.
-- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `plist_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts.
+- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
+- `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
+- `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
 - `accounts_excluded` and `homes_excluded`: from [home discovery](../ARCHITECTURE.md#home-discovery).
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
-- `output_truncated`: the `profiles` stdout or stderr is larger than 256 KiB. The `profiles_output` record keeps the first 256 KiB.
-- `plist_decode`: the `profiles` stdout is not plist XML, or it does not decode. The `profiles_output` record keeps the raw output.
+- `output_truncated`: the `profiles` stdout or stderr is larger than 256 KiB. The `profiles_output` record keeps the first 256 KiB and has `evidence_partial: true`.
 - `stderr`: the `profiles` command succeeded and wrote to stderr. This kind does not set `partial`.
+- One kind for each item failure: `read`, `target_read`, `stat`, `scripts_parse` or `filedata_type` (the failure field without `_error` or `_issue`), or `field_truncated` for a field that ends in `_truncated`. `path` is the record `source_path`.
 
 ## Data formatting
 
@@ -112,7 +116,7 @@ For **file**, **hook**, and **managed_script** records: file birth time when ava
 
 **Source:** Derived
 
-`file creation time`, `file modification time`, `collection_time (lstat failed)` (placeholder `file` record), `collection_time (status record)` (`collection_status`), `collection status at collection time` (`collection_error`), or `profiles command collection time` (`profiles_output` and `profile_payload`).
+`file creation time`, `file modification time`, `collection_time (lstat failed)` (placeholder `file` record), `collection_time (status record)` (`collection_status`), `collection_time (source error)` (`collection_error`), or `profiles command collection time` (`profiles_output` and `profile_payload`).
 
 ### `data.record_kind`
 
@@ -169,13 +173,7 @@ How `dscl` failed: `exec` (the command failed), `deadline` (the command did not 
 
 **Source:** Derived
 
-The path `/Users`. Included only on `collection_error` records for `/Users`.
-
-### `data.invocation`
-
-**Source:** Derived
-
-The `profiles` command line. Included only on `collection_error` records for `profiles`.
+The path `/Users` or `/usr/bin/profiles`. Included only on `collection_error` records for `/Users` and `profiles`.
 
 ### `username`
 
@@ -207,7 +205,7 @@ Command line, e.g. `/usr/bin/profiles show -type configuration -output stdout-xm
 
 **Source:** Derived
 
-Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text.
+Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text after `run: `.
 
 ### `data.profiles_command_stderr`
 
@@ -327,7 +325,7 @@ The `lstat` failure text of a preference or managed plist path. Included only on
 
 **Source:** Derived
 
-`true` on a placeholder `file` record. Kangal did not read the path, so evidence can be missing. Included only on placeholder `file` records.
+`true` when the record carries an item failure (see `item_errors` in the status), for example a placeholder `file` record, a `read_error`, a `target_read_error` or a cut field. It is also `true` on a `profiles_output` record whose stdout or stderr is cut. Not included otherwise. The status counts these records in `evidence_partial_emitted`.
 
 ---
 
@@ -856,7 +854,7 @@ The file and hook excerpts are not from that run.
 }
 ```
 
-**`profiles_output` and status excerpts:** from a live run on macOS as a user that is not root, 2026-11-20. Kangal cannot `lstat` some per-user paths, so `path_errors` and `item_errors` set `partial`.
+**`profiles_output` and status excerpts:** from a live run on macOS as a user that is not root, 2026-11-20. Kangal cannot `lstat` some paths, so `path_errors`, `item_errors` and `evidence_partial_emitted` set `partial`. The status example shows 3 of the 37 issues.
 
 ```json
 {
@@ -893,12 +891,16 @@ The file and hook excerpts are not from that run.
     "managed_scripts_emitted": 0,
     "profile_payloads_emitted": 0,
     "item_errors": 35,
+    "plist_unparsed_count": 0,
+    "profiles_output_unparsed_count": 0,
+    "evidence_partial_emitted": 35,
     "accounts_excluded": 81,
     "homes_excluded": 2,
-    "source_issue_count": 2,
+    "source_issue_count": 37,
     "source_issues": [
       {"kind": "shared_home", "path": "/var/root", "account": "daemon", "error": ""},
-      {"kind": "shared_home", "path": "/var/virusmails", "account": "_amavisd", "error": ""}
+      {"kind": "shared_home", "path": "/var/virusmails", "account": "_amavisd", "error": ""},
+      {"kind": "stat", "path": "/private/var/root/Library/Preferences/com.apple.loginwindow.plist", "error": "lstat /private/var/root/Library/Preferences/com.apple.loginwindow.plist: permission denied"}
     ]
   }
 }

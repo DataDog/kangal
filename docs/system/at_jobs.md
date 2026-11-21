@@ -19,7 +19,7 @@ The `at` service stores commands for scheduled execution. Job files can exist ev
 
 Kangal reads job and output spools, access-control files, the `atq` queue, and `atrun` state. It compares queue entries with files and keeps command failures and unmatched jobs. It does not follow links for content reads.
 
-A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. An absent source is counted in `artifacts_excluded`. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
+A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record with `read_error` and `evidence_partial: true`. An absent source is counted in `artifacts_excluded`. Two directory paths that resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`, are read one time. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
 
 ## Record kinds
 
@@ -39,7 +39,13 @@ One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` co
 
 ### `collection_error`
 
-One record for each source that failed. The fields are `source` (the path or the command), `error` (the error text) and `path` (only for a file or a directory). The sources are the access-control files, the job and output spool directories, the files in them, the atrun plist, the override plist, `launchctl print-disabled system` and `atq`. A failed `launchctl print` is not a source failure: launchd does not know the job when `atrun` is not loaded. The `at_daemon.error` field keeps that text.
+One record for each source that failed. It has the [standard `collection_error` fields](../status-record.md): `source` (the path, `launchctl` or `atq`), `error` (`<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`) and `path` (only for a file or a directory). The sources are the access-control files, the job and output spool directories, the files in them that Kangal cannot `lstat`, the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+
+These are not source failures:
+
+- A failed `launchctl print`: launchd does not know the job when `atrun` is not loaded. The `at_daemon.error` field keeps that text.
+- An atrun plist that does not decode, but whose bytes the record keeps. The status counts it in `atrun_plist_unparsed_count`.
+- A failed `atq` that printed output. The status `source_errors["atq"]` has the error, and Kangal parses the output.
 
 ### `collection_status`
 
@@ -52,13 +58,17 @@ This module adds:
 - `jobs_emitted`: the number of `job` records, file-backed and command-only.
 - `output_spool_files_emitted`: the number of output spool file records.
 - `artifacts_excluded`: the number of access-control files and spool directories that do not exist.
+- `read_errors`: the number of files whose content Kangal could not read. Each record has `read_error` and `evidence_partial: true`.
+- `at_c_command_errors`: the number of `at -c` failures on jobs that have no spool file content in the record. Each record has `at_c_command_error` and `evidence_partial: true`.
+- `atrun_plist_unparsed_count`: 1 when the atrun plist does not decode, but `at_daemon.plist_read_evidence` keeps its bytes. This does not set `partial`.
 
-`source_errors` has one entry for each failed source. The key is the path, `atq` or `launchctl print-disabled system`. `source_issues` can have these kinds:
+`source_errors` has one entry for each failed source. The key is the path, `atq` or `launchctl`. `source_issues` can have these kinds:
 
 - `read`: Kangal found the file but could not read its content. The item record has `read_error`.
-- `file_truncated`: the output spool record keeps only the first 256 KiB.
-- `output_truncated`: the `atq` or `at -c` output field keeps only the first 256 KiB.
-- `at_c`: `at -c` failed for one job. The job record has `at_c_command_error`.
+- `file_truncated`: the output spool record keeps only the first 256 KiB. The record has `evidence_partial: true`.
+- `output_truncated`: the `atq` output or the `at -c` output of a job with no spool file content keeps only the first 256 KiB. The record has `evidence_partial: true`.
+- `at_c`: `at -c` failed for a job with no spool file content in the record. The job record has `at_c_command_error`.
+- `enrichment`: `at -c` failed, or its output is cut, for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
 
 ## Data formatting
 
@@ -233,6 +243,12 @@ SHA-1 of content read with no error. Not included on read error or for a truncat
 **Source:** Job, control, or output spool artifact and collection result
 
 Read failure, link refusal, or integrity failure. Content fields are not included on failure.
+
+### `data.evidence_partial`
+
+**Source:** Collection result
+
+`true` when the record misses evidence: the content read failed, the record keeps only a prefix of the output spool content or of the command output, `at -c` failed for a job with no spool file content, or the atrun plist was not read. Not included otherwise. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -684,8 +700,11 @@ Fallback override plist read error. Not included when empty.
 
 Present when the fallback read or parse fails. `path` identifies the file.
 `parse_error` gives the error, and `evidence_partial` is `true`.
-A `job` record also sets `data.evidence_partial` to `true`.
-The status `source_errors` has an entry under the plist path.
+When the read fails or keeps only a prefix, the `atrun_daemon` record and
+each `job` record set `data.evidence_partial` to `true`, and the status
+`source_errors` has an entry under the plist path. When the plist does not
+decode but the container keeps all its bytes, the status counts it in
+`atrun_plist_unparsed_count`.
 
 The container keeps bytes in `plist_raw_base64`, up to 8 MiB.
 `plist_raw_original_length` gives the full byte count or the initial `Fstat` size.
@@ -745,7 +764,7 @@ From a live run as a user that is not root, on a host with no at jobs. `atrun` i
     },
     "atq_command_attempted": true,
     "atq_command_invocation": "atq -v",
-    "atq_invoked_at": "2026-11-20T17:16:08.643959Z"
+    "atq_invoked_at": "2026-11-20T22:42:41.46386Z"
   }
 }
 ```
@@ -761,11 +780,14 @@ From a live run as a user that is not root, on a host with no at jobs. `atrun` i
     "partial": false,
     "records_emitted": 2,
     "access_control_files_emitted": 1,
-    "spool_control_files_emitted": 0,
+    "artifacts_excluded": 1,
+    "at_c_command_errors": 0,
+    "evidence_partial_emitted": 0,
     "jobs_emitted": 0,
     "output_spool_files_emitted": 0,
-    "artifacts_excluded": 1,
-    "source_issue_count": 0
+    "read_errors": 0,
+    "source_issue_count": 0,
+    "spool_control_files_emitted": 0
   }
 }
 ```
