@@ -49,7 +49,7 @@ One record per run with the `profiles` command result: `profiles_command_attempt
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../status-record.md): `data.error` is `run: <error text>` and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../status-record.md), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
 
 A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
@@ -76,7 +76,7 @@ This module adds:
 
 - `output_truncated`: the `profiles` stdout or stderr is larger than 256 KiB. The `profiles_output` record keeps the first 256 KiB and has `evidence_partial: true`.
 - `stderr`: the `profiles` command succeeded and wrote to stderr. This kind does not set `partial`.
-- One kind for each item failure: `read`, `target_read`, `stat`, `scripts_parse` or `filedata_type` (the failure field without `_error` or `_issue`), or `field_truncated` for a field that ends in `_truncated`. `path` is the record `source_path`.
+- One kind for each item failure: `read`, `target_read`, `stat`, `scripts_parse` or `filedata_type`. The kind is the failure field without `_error` or `_issue`. A field that ends in `_truncated` gives `field_truncated`. `path` is the record `source_path`.
 
 ## Data formatting
 
@@ -89,7 +89,7 @@ This module adds:
   Successful reads include `data.plist`, with other top-level source keys unchanged. Dictionary entries in `loginscripts` and `logoutscripts` keep selected keys only.
   See the source-container rules below. Plists above the decode cap produce `read_error` and no hook extraction.
 
-Apple’s archived documentation and [LoginWindowScripts](https://developer.apple.com/documentation/devicemanagement/loginwindowscripts) place **effective** classic hooks in the **root** preference domain (`/var/root/Library/Preferences/com.apple.loginwindow.plist`, often reached via `/private/var/root/...`). `sudo defaults write com.apple.loginwindow LoginHook …` updates that domain. MITRE T1037.002[^4][^5][^6] also cites **`/Library/Preferences/com.apple.loginwindow.plist`**. The collector reads root, system-global, per-user, and managed paths: per-user `~/Library/Preferences/...` plists are **not authoritative** for hook execution but can retain stale or investigative timeline evidence.
+Apple’s archived documentation and [LoginWindowScripts](https://developer.apple.com/documentation/devicemanagement/loginwindowscripts) place **effective** classic hooks in the **root** preference domain (`/var/root/Library/Preferences/com.apple.loginwindow.plist`, often reached via `/private/var/root/...`). `sudo defaults write com.apple.loginwindow LoginHook …` updates that domain. MITRE T1037.002[^4][^5][^6] also cites **`/Library/Preferences/com.apple.loginwindow.plist`**. The collector reads root, system-global, per-user and managed paths. Per-user `~/Library/Preferences/...` plists do **not** control hook execution. They can keep old values that are useful for a timeline.
 
 Login hooks are **deprecated** (Apple TN2228[^11]; MITRE notes LaunchAgents/Daemons as the modern approach). For broader persistence collection, use group **`forensic/persistence`** with [Launch Items](launch_items.md), `cron_jobs`, and `at_jobs`.
 
@@ -99,9 +99,9 @@ Kangal can also copy identically named script-item keys. Their execution meaning
 
 
 
-- **Disk vs. cfprefsd:** This module reads on-disk plist layers (root, system-global, managed, per-user). These are the persisted artifacts and are authoritative on disk images. The OS-merged effective value served by `cfprefsd` may differ by a short flush window immediately after a `defaults write`, but for post-hoc forensic collection that lag is not a practical concern. To cross-check the live merged state use `sudo defaults read com.apple.loginwindow`; note that `defaults read` causes cfprefsd to load/cache the domain, which is a minor read-side footprint.
+- **Disk vs. cfprefsd:** This module reads on-disk plist layers (root, system-global, managed, per-user). These are the persisted artifacts, and they are authoritative on disk images. The merged value from `cfprefsd` can differ for a short time after a `defaults write`. For forensic collection after the event, this delay is not important. To compare with the live merged state, use `sudo defaults read com.apple.loginwindow`. This command causes `cfprefsd` to load and cache the domain, which is a small footprint.
 - **ByHost loginwindow plist (`TALAppsToRelaunchAtLogin`):** This module does **not** collect `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist`, which holds the per-user "reopen windows at login" array (MITRE [T1547.007](https://attack.mitre.org/techniques/T1547/007/)). That technique is distinct from classic LoginHook/LogoutHook execution. Use the [`tal_apps_relaunch`](tal_apps_relaunch.md) module to collect those ByHost plists.
-- **`profiles` scope:** Device-level configuration profiles require **root** (or `sudo kangal`). When `euid` is 0, the collector runs `profiles show -type configuration -output stdout-xml -all` per profiles(1)[^10]. Non-root runs query the current user's profiles only; plain-text stdout (common when the user is not in the local directory service) is not parsed—use on-disk `/Library/Managed Preferences/` file records instead. Non-zero exit with valid plist XML stdout still allows payload parsing. The subprocess times out after **5 seconds** (`hooksCmdTimeout`). For profile inventory only, `profiles list -output stdout-xml` is an alternative CLI (this module uses `show` for full payload content).
+- **`profiles` scope:** Device-level configuration profiles require **root** (or `sudo kangal`). When `euid` is 0, the collector runs `profiles show -type configuration -output stdout-xml -all` per profiles(1)[^10]. Non-root runs query the profiles of the current user only. Kangal does not parse plain-text stdout, which is common when the user is not in the local directory service. Use the `file` records of `/Library/Managed Preferences/` instead. Non-zero exit with valid plist XML stdout still allows payload parsing. The subprocess times out after **5 seconds** (`hooksCmdTimeout`). For profile inventory only, `profiles list -output stdout-xml` is an alternative CLI (this module uses `show` for full payload content).
 - **Counter semantics:** `files_count` counts deduplicated paths that exist on disk. `files_parsed_count` counts successful plist decodes.
 
 ## Field reference
@@ -116,7 +116,13 @@ For **file**, **hook**, and **managed_script** records: file birth time when ava
 
 **Source:** Derived
 
-`file creation time`, `file modification time`, `collection_time (lstat failed)` (placeholder `file` record), `collection_time (status record)` (`collection_status`), `collection_time (source error)` (`collection_error`), or `profiles command collection time` (`profiles_output` and `profile_payload`).
+| Value | Records |
+|---|---|
+| `file creation time` or `file modification time` | `file`, `hook` and `managed_script` |
+| `collection_time (lstat failed)` | Placeholder `file` |
+| `collection_time (status record)` | `collection_status` |
+| `collection_time (source error)` | `collection_error` |
+| `profiles command collection time` | `profiles_output` and `profile_payload` |
 
 ### `data.record_kind`
 
@@ -159,15 +165,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Derived
 
-The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users`, the stage is `list`. For `profiles`, the stage is `run`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
-
-### `data.kind`
-
-**Source:** Derived
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
 
 ### `data.path`
 
@@ -235,7 +235,7 @@ Full XML/text stdout on the **`profiles_output` record only** (not duplicated on
 
 **Source:** Derived
 
-Plist decode failure for `profiles` stdout, parse skipped because output was truncated or over cap, or stdout was not plist XML (e.g. plain-text error message from `profiles`).
+Why Kangal has no payloads from the `profiles` stdout. The stdout does not decode, is cut, or is not plist XML. For example, `profiles` can print a plain-text error message.
 
 ### `data.scope`
 
@@ -282,7 +282,7 @@ Kangal does not include other script-entry keys. Non-dictionary members are unch
 
 **Source:** Plist — selected keys
 
-Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. Script arrays sanitize `filedata` to size/sha1/base64 (capped), not raw bytes. **`MCXScriptTrust`:** trust/policy flag for MCX script execution; semantics may vary by macOS version—treat as observation only.
+Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and capped base64, not raw bytes. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
 
 Populated from the bounded payload when relevant keys exist.
 
@@ -305,7 +305,7 @@ You cannot check that hash from truncated base64 alone. `plist_raw_truncated` oc
 
 e.g. symlink or open/stat mismatch signals during read.
 
-Includes `symbolic_link` when the hook target is a symlink (content not read), or `opened_file_*` values when `lstat` and post-open `fstat` disagree (device, inode, uid, gid, or size).
+Includes `symbolic_link` when the hook target is a symlink, and Kangal does not read its content. Includes `opened_file_*` values when `lstat` and the `fstat` after open do not agree. The values compare device, inode, uid, gid and size.
 
 ---
 
@@ -325,7 +325,7 @@ The `lstat` failure text of a preference or managed plist path. Included only on
 
 **Source:** Derived
 
-`true` when the record carries an item failure (see `item_errors` in the status), for example a placeholder `file` record, a `read_error`, a `target_read_error` or a cut field. It is also `true` on a `profiles_output` record whose stdout or stderr is cut. Not included otherwise. The status counts these records in `evidence_partial_emitted`.
+`true` when the record has an item failure (see `item_errors` in the status). Examples are a placeholder `file` record, a `read_error`, a `target_read_error` or a cut field. It is also `true` on a `profiles_output` record whose stdout or stderr is cut. Not included otherwise. The status counts these records in `evidence_partial_emitted`.
 
 ---
 
@@ -387,7 +387,7 @@ SHA1 of the emitted `target_content` prefix (up to 256 KiB).
 
 **Source:** Derived
 
-SHA1 of the full target file only when the opened file was read completely (not truncated), there were no `opened_file_*` integrity issues between `lstat` and `open`, and `target_content_sha1` reflects the entire file. Omitted when truncated or when `integrity_issues` includes open/stat mismatches.
+SHA1 of the full target file. Kangal includes it only when it read all of the opened file and found no `opened_file_*` integrity issues between `lstat` and `open`. Then `target_content_sha1` covers the full file. Omitted when truncated or when `integrity_issues` includes open/stat mismatches.
 
 ### `data.target_content_truncated`
 

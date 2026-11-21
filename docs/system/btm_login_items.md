@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -30,7 +30,19 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 ### `file`
 
-A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing. A store that Kangal cannot `Lstat` or read has no `file` record. It has a `collection_error` record.
+A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing.
+
+A store that Kangal does not read by design also produces a `file` record. The record has `read_error`, the `Lstat` metadata in `file`, and `evidence_partial: true`. Kangal does not read the content of these stores:
+
+- A symbolic link. `integrity_issues` is `symbolic_link`, and `file.symlink_target` gives the target. Kangal does not follow the link.
+- A file that is not regular, for example a FIFO or a device. `integrity_issues` is `non_regular_file`.
+- A file that changed between `Lstat` and open. `integrity_issues` is `opened_file_mismatch`.
+
+A store larger than 8 MiB also produces a `file` record. Kangal reads only the first 8 MiB and does not decode them. The record has `skip_reason`, `raw_btm_truncated: true`, `raw_btm_original_size`, `raw_btm_prefix_sha1`, `raw_btm_prefix_base64` and `evidence_partial: true`.
+
+Kangal opens a store with `O_NOFOLLOW` and `O_NONBLOCK`, and it checks the open file with `Fstat`. A per-user store is writable by its user, and Kangal reads it as root.
+
+A store that Kangal cannot `Lstat` or read has no `file` record. It has a `collection_error` record.
 
 ### `unresolved_reference`
 
@@ -118,7 +130,7 @@ Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`
 
 **file conditions**
 
-Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record.
+Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`. A store larger than 8 MiB has a `file` record with `skip_reason` and the first 8 MiB.
 
 **unresolved_reference conditions**
 
@@ -134,7 +146,14 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Kangal derivation
 
-The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time), `decode` (Kangal cannot decode the output) or `list GeneratedUID` (the GeneratedUID list failed). For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is one of these values:
+
+- `exec`: the command failed.
+- `deadline`: the command did not finish in time.
+- `decode`: Kangal cannot decode the output.
+- `list GeneratedUID`: the GeneratedUID list failed.
+
+ For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
 
@@ -532,7 +551,7 @@ Resolved UID value when supported and the depth limit permits it. Otherwise Kang
 
 **Source:** BTM archive or Kangal derivation
 
-`Lstat` metadata on parsed records, on `file` records with `parse_error`, and on the `collection_error` record of a store that Kangal can `Lstat` but cannot read.
+`Lstat` metadata on parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `Lstat` but cannot read.
 
 ### `data.file.path`
 
@@ -671,6 +690,54 @@ Bundle metadata or executable-resolution error. Kangal does not include this fie
 **Source:** BTM archive or Kangal derivation
 
 Decode or parse error. Only on `file` records. The record also has `raw_btm_sha1` and `raw_btm_base64`.
+
+### `data.read_error`
+
+**Source:** Kangal derivation
+
+Why Kangal did not read the store content. See [`file`](#file) for the causes. Only on `file` records. The record also has `evidence_partial: true`.
+
+### `data.integrity_issues`
+
+**Source:** Kangal derivation
+
+`symbolic_link`, `non_regular_file` or `opened_file_mismatch`. Only on `file` records with `read_error`.
+
+### `data.evidence_partial`
+
+**Source:** Kangal derivation
+
+`true` on a `file` record with `read_error` or `skip_reason`. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
+
+### `data.skip_reason`
+
+**Source:** Kangal derivation
+
+Why Kangal kept only a prefix of the store. It gives the store size and the read limit of 8 MiB. Only on `file` records of a store larger than 8 MiB.
+
+### `data.raw_btm_truncated`
+
+**Source:** Kangal derivation
+
+`true` when the record keeps only the first 8 MiB of the store. Same condition as `skip_reason`.
+
+### `data.raw_btm_original_size`
+
+**Source:** Filesystem metadata
+
+Size of the store in bytes, from `Lstat` or `Fstat`, whichever is larger. Same condition as `skip_reason`.
+
+### `data.raw_btm_prefix_sha1`
+
+**Source:** Kangal derivation
+
+SHA-1 of the first 8 MiB of the store. It is not the SHA-1 of the full file. Same condition as `skip_reason`.
+
+### `data.raw_btm_prefix_base64`
+
+**Source:** BTM archive
+
+The first 8 MiB of the store in base64. Kangal does not decode these bytes. Same condition as `skip_reason`.
 
 ### `data.raw_btm_sha1`
 

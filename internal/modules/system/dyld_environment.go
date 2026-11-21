@@ -182,6 +182,8 @@ type dyldEnvironmentStats struct {
 	depthSkipped                  int
 	shellTruncatedSkipped         int
 	shellLimitSkipped             int
+	shellSymlinks                 int
+	shellNonRegularFiles          int
 	errorRecords                  int
 	shellStartupStatus            map[string]any
 }
@@ -681,6 +683,18 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 			w.stats.shellLimitSkipped++
 			return w.emitSkippedPath(r.SourcePath, "shell startup file not collected: "+reason, r.Username, shellFileFields(r))
 		}
+		if issue := shellNotReadByDesign(r.Data); issue != "" {
+			// The nested scan does not read a symbolic link or a file that is
+			// not regular, by design. Its record is complete and the nested
+			// scan queues the link target, so this is not a failed source.
+			log.Debug().Str("path", r.SourcePath).Str("integrity_issue", issue).Msg("dyld_environment: shell startup entry not read by design; no DYLD check")
+			if issue == "symbolic_link" {
+				w.stats.shellSymlinks++
+			} else {
+				w.stats.shellNonRegularFiles++
+			}
+			return nil
+		}
 		content, ok, contentErr := shellRecordContent(r.Data)
 		if !ok {
 			return w.addShellStartupFileIssue(ctx, r, contentErr)
@@ -1092,6 +1106,8 @@ func (w *dyldEnvironmentWalk) addStatus() {
 	st.Add("app_depth_limit_skipped", w.stats.depthSkipped)
 	st.Add("shell_truncated_files_skipped", w.stats.shellTruncatedSkipped)
 	st.Add("shell_limit_skipped", w.stats.shellLimitSkipped)
+	st.Add("shell_symlinks_count", w.stats.shellSymlinks)
+	st.Add("shell_non_regular_files_count", w.stats.shellNonRegularFiles)
 	st.Add("shell_entries_excluded", 0)
 	// A discovery that the context stopped is not a source failure.
 	if w.homesDiscovered && !w.discoveryCancelled {
@@ -1427,6 +1443,29 @@ func (w *dyldEnvironmentWalk) shellFileFailure(ctx context.Context, r types.Reco
 	}
 	w.stats.errorRecords++
 	return nil
+}
+
+// shellNotReadByDesign returns symbolic_link or non_regular_file when the
+// nested shell startup record is a complete record of an entry that the
+// nested scan does not read by design. It returns "" otherwise, for example
+// for a link whose target the nested scan cannot resolve (evidence_partial).
+func shellNotReadByDesign(data map[string]any) string {
+	if boolFromAny(data["evidence_partial"]) {
+		return ""
+	}
+	if _, ok := data["content_raw"]; ok {
+		return ""
+	}
+	if _, ok := data["content_base64"]; ok {
+		return ""
+	}
+	issues, _ := data["integrity_issues"].([]string)
+	for _, issue := range []string{"symbolic_link", "non_regular_file"} {
+		if slices.Contains(issues, issue) {
+			return issue
+		}
+	}
+	return ""
 }
 
 func shellRecordContent(data map[string]any) ([]byte, bool, error) {

@@ -1698,3 +1698,38 @@ func TestDyldEnvironmentForwardsShellStartupExclusions(t *testing.T) {
 		t.Errorf("shell_entries_excluded/partial = %v/%v, want 1 and false", status.Data["shell_entries_excluded"], status.Data["partial"])
 	}
 }
+
+// A shell startup file that is a symbolic link or not a regular file is not
+// read by design. The nested record is complete, so it is not a failed
+// source: a neutral counter, no collection_error and no partial. The target
+// of the link is queued and checked.
+func TestDyldEnvironmentShellSymlinkAndNonRegularAreNotFailures(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home, other := t.TempDir(), t.TempDir()
+	target := filepath.Join(other, "rc")
+	writeShellFile(t, target, []byte("export DYLD_INSERT_LIBRARIES=/tmp/x.dylib\n"))
+	if err := os.Symlink(target, filepath.Join(home, ".zshrc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(home, ".zprofile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+
+	recs := collectDyldEnvironment(t, overrides)
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %#v, want none", errs)
+	}
+	if inserted := findDyldVariable(t, dyldVariableRecords(recs), "DYLD_INSERT_LIBRARIES"); inserted.SourcePath != target {
+		t.Errorf("DYLD_INSERT_LIBRARIES source = %s, want the link target %s", inserted.SourcePath, target)
+	}
+	status := dyldStatusRecord(t, recs)
+	if status.Data["shell_symlinks_count"] != 1 || status.Data["shell_non_regular_files_count"] != 1 {
+		t.Errorf("shell_symlinks_count/shell_non_regular_files_count = %v/%v, want 1 and 1", status.Data["shell_symlinks_count"], status.Data["shell_non_regular_files_count"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: %#v", status.Data["partial"], status.Data)
+	}
+}

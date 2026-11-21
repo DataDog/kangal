@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"net/url"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -183,15 +185,37 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		meta := buildFileMetadata(target.BTMPath, fi)
 		eventTime, eventDesc := meta.eventTime()
 
-		parsed, raw, parseErr := parseBTMFile(target.BTMPath)
-		if parseErr != nil && raw == nil {
-			// The store could not be read: a failed source (R2, OUT-7).
-			log.Debug().Err(parseErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: cannot read artifact; emitting error record")
-			if err := st.Fail(btmStoreFailure(target, "read", parseErr, &meta)); err != nil {
+		raw, readErr := readBTMStore(target.BTMPath, fi)
+		var notRead *btmStoreNotReadError
+		var oversize *btmStoreOversizeError
+		if errors.As(readErr, &oversize) {
+			// The store is above the BOUNDS limit: the file record keeps the
+			// prefix that Kangal read (never drop data), and evidence_partial
+			// marks the missing tail (R11).
+			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: store above read limit; emitting file record with prefix")
+			if err := emit(buildBTMOversizeStoreRecord(target, meta, eventTime, eventDesc, oversize)); err != nil {
 				return err
 			}
 			continue
 		}
+		if errors.As(readErr, &notRead) {
+			// The store is not read by design (R18): the file record keeps
+			// the Lstat metadata, and evidence_partial marks the missing content.
+			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: store content not read; emitting file record")
+			if err := emit(buildBTMUnreadStoreRecord(target, meta, eventTime, eventDesc, notRead)); err != nil {
+				return err
+			}
+			continue
+		}
+		if readErr != nil {
+			// The store could not be read: a failed source (R2, OUT-7).
+			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: cannot read artifact; emitting error record")
+			if err := st.Fail(btmStoreFailure(target, "read", readErr, &meta)); err != nil {
+				return err
+			}
+			continue
+		}
+		parsed, parseErr := parseBTMBytes(target.BTMPath, raw)
 		if parseErr != nil {
 			// The file record keeps all bytes of the store, so no evidence is
 			// lost (R4): a neutral count, not partial.
@@ -230,7 +254,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 			}
 			records = buildBTMLoginItemRecords(target, meta, eventTime, eventDesc, archive)
 		default:
-			// parseBTMFile only ever returns the legacy or modern schema today;
+			// parseBTMBytes only ever returns the legacy or modern schema today;
 			// this branch is defensive. If it is ever reached, emit an error
 			// record rather than dropping the artifact silently.
 			log.Debug().Str("path", target.BTMPath).Msg("btm_login_items: unknown archive schema; emitting error record")
@@ -447,6 +471,46 @@ func btmStoreFailure(target btmLoginItemTarget, stage string, err error, meta *f
 }
 
 func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, parseErr error, raw []byte) types.Record {
+	fields := map[string]any{"parse_error": parseErr.Error()}
+	if len(raw) > 0 {
+		fields["raw_btm_sha1"] = sha1Sum(raw)
+		fields["raw_btm_base64"] = base64.StdEncoding.EncodeToString(raw)
+	}
+	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
+}
+
+// buildBTMUnreadStoreRecord returns the file record of a store that Kangal
+// does not read by design (R18). The record has the Lstat metadata only, so
+// evidence_partial is true.
+func buildBTMUnreadStoreRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, notRead *btmStoreNotReadError) types.Record {
+	fields := map[string]any{
+		"read_error":       notRead.Error(),
+		"evidence_partial": true,
+	}
+	if notRead.Issue != "" {
+		fields["integrity_issues"] = []string{notRead.Issue}
+	}
+	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
+}
+
+// buildBTMOversizeStoreRecord returns the file record of a store above the
+// BOUNDS limit. The record keeps the prefix that Kangal read, so
+// evidence_partial is true.
+func buildBTMOversizeStoreRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, oversize *btmStoreOversizeError) types.Record {
+	fields := map[string]any{
+		"skip_reason":           oversize.Error(),
+		"evidence_partial":      true,
+		"raw_btm_truncated":     true,
+		"raw_btm_original_size": oversize.OriginalSize,
+		"raw_btm_prefix_sha1":   sha1Sum(oversize.Prefix),
+		"raw_btm_prefix_base64": base64.StdEncoding.EncodeToString(oversize.Prefix),
+	}
+	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
+}
+
+// buildBTMFileRecord returns a file record for the store of target with the
+// target fields, the Lstat metadata and fields.
+func buildBTMFileRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, fields map[string]any) types.Record {
 	sourceType := target.Kind
 	if sourceType == "" {
 		sourceType = btmLoginItemSourceBTMUserFile
@@ -456,7 +520,6 @@ func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata,
 		"source_type": string(sourceType),
 		"record_kind": btmLoginItemKindFile,
 		"file":        meta.toMap(),
-		"parse_error": parseErr.Error(),
 	}
 	if target.Home != "" {
 		data["source_home"] = target.Home
@@ -464,10 +527,7 @@ func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata,
 	if target.StoreVersion != "" {
 		data["btm_store_version"] = target.StoreVersion
 	}
-	if len(raw) > 0 {
-		data["raw_btm_sha1"] = sha1Sum(raw)
-		data["raw_btm_base64"] = base64.StdEncoding.EncodeToString(raw)
-	}
+	maps.Copy(data, fields)
 	username := target.Username
 	if username == "" && target.Home == "" { // a home with no account names no user (ACQ-6)
 		username = meta.OwnerUser
@@ -643,24 +703,94 @@ type btmParseResult struct {
 	Modern parsedModernStore
 }
 
-func parseBTMFile(path string) (btmParseResult, []byte, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return btmParseResult{}, nil, fmt.Errorf("read btm file %s: %w", path, err)
-	}
+// btmStoreNotReadError reports a store that Kangal does not read by design
+// (R18): a symbolic link, a file that is not regular, a file above the
+// file that changed between Lstat and open. Issue is the integrity_issues
+// value.
+type btmStoreNotReadError struct {
+	Issue  string
+	Reason string
+}
 
+func (e *btmStoreNotReadError) Error() string { return e.Reason }
+
+// btmStoreOversizeError reports a store above the BOUNDS limit. Prefix holds
+// the first maxPlistFileBytes bytes, and OriginalSize is the larger of the
+// Lstat and Fstat sizes.
+type btmStoreOversizeError struct {
+	Path         string
+	Prefix       []byte
+	OriginalSize int64
+}
+
+func (e *btmStoreOversizeError) Error() string {
+	return fmt.Sprintf("store %s is %d bytes, above the read limit of %d bytes; the record keeps the first %d bytes", e.Path, e.OriginalSize, maxPlistFileBytes, len(e.Prefix))
+}
+
+// readBTMStore reads the store at path. lstat is the Lstat baseline of the
+// caller. A per-user store is user-writable and Kangal reads it as root, so
+// the read applies R18. The Lstat checks stop a symlink, a FIFO or a device
+// before the open. O_NOFOLLOW, O_NONBLOCK and the Fstat check stop a swap
+// between Lstat and open. O_CLOEXEC keeps the descriptor out of child
+// processes of other modules. A store that Kangal does not read by design
+// returns *btmStoreNotReadError. A store above the BOUNDS limit returns
+// *btmStoreOversizeError with a prefix of the limit size. Kangal never reads
+// more than the limit. Other errors are read failures.
+func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
+	switch {
+	case lstat.Mode()&os.ModeSymlink != 0:
+		return nil, &btmStoreNotReadError{Issue: "symbolic_link", Reason: fmt.Sprintf("store %s is a symbolic link; content not read", path)}
+	case !lstat.Mode().IsRegular():
+		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file; content not read", path)}
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ELOOP) {
+		return nil, &btmStoreNotReadError{Issue: "symbolic_link", Reason: fmt.Sprintf("store %s became a symbolic link after lstat; content not read", path)}
+	}
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			log.Debug().Err(cerr).Str("path", path).Msg("btm_login_items: close of store failed")
+		}
+	}()
+	fst, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("fstat %s: %w", path, err)
+	}
+	if !fst.Mode().IsRegular() {
+		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file after open; content not read", path)}
+	}
+	if !os.SameFile(lstat, fst) {
+		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s changed between lstat and open; content not read", path)}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPlistFileBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	// The Fstat size also finds a file that grew after Lstat.
+	if size := max(lstat.Size(), fst.Size()); size > maxPlistFileBytes {
+		return nil, &btmStoreOversizeError{Path: path, Prefix: raw, OriginalSize: size}
+	}
+	return raw, nil
+}
+
+// parseBTMBytes decodes the raw bytes of the store at path.
+func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 	var archive map[string]any
 	if err := plist.NewDecoder(bytes.NewReader(raw)).Decode(&archive); err != nil {
-		return btmParseResult{}, raw, fmt.Errorf("decode btm plist %s: %w", path, err)
+		return btmParseResult{}, fmt.Errorf("decode btm plist %s: %w", path, err)
 	}
 
 	objectsRaw, ok := archive["$objects"].([]any)
 	if !ok {
-		return btmParseResult{}, raw, fmt.Errorf("parse btm plist %s: missing $objects array", path)
+		return btmParseResult{}, fmt.Errorf("parse btm plist %s: missing $objects array", path)
 	}
 	top, ok := archive["$top"].(map[string]any)
 	if !ok {
-		return btmParseResult{}, raw, fmt.Errorf("parse btm plist %s: missing $top dictionary", path)
+		return btmParseResult{}, fmt.Errorf("parse btm plist %s: missing $top dictionary", path)
 	}
 	// The legacy per-user file roots at $top.root; the modern system store roots
 	// at $top.store (and carries the BTM schema version in $top.version).
@@ -668,12 +798,12 @@ func parseBTMFile(path string) (btmParseResult, []byte, error) {
 	// unreadable rather than silently producing an empty modern parse.
 	rootRef, modernRoot := top["store"]
 	if modernRoot && rootRef == nil {
-		return btmParseResult{}, raw, fmt.Errorf("parse btm plist %s: $top.store is nil", path)
+		return btmParseResult{}, fmt.Errorf("parse btm plist %s: $top.store is nil", path)
 	}
 	if !modernRoot {
 		rootRef, ok = top["root"]
 		if !ok {
-			return btmParseResult{}, raw, fmt.Errorf("parse btm plist %s: missing $top.root and $top.store", path)
+			return btmParseResult{}, fmt.Errorf("parse btm plist %s: missing $top.root and $top.store", path)
 		}
 	}
 
@@ -694,13 +824,13 @@ func parseBTMFile(path string) (btmParseResult, []byte, error) {
 		return btmParseResult{
 			Schema: btmSchemaModern,
 			Modern: parseBTMModernStore(rootObj, objectsRaw, summary, toInt64(top["version"])),
-		}, raw, nil
+		}, nil
 	}
 
 	// Legacy per-user store: backgroundItems -> allContainers -> BackgroundItem.
 	backgroundItemsObj, ok := keyedArchiveDictValue(rootObj, objectsRaw, "backgroundItems")
 	if !ok {
-		return btmParseResult{}, raw, fmt.Errorf("parse btm plist %s: missing backgroundItems key", path)
+		return btmParseResult{}, fmt.Errorf("parse btm plist %s: missing backgroundItems key", path)
 	}
 	backgroundItems := objectMap(resolveObj(backgroundItemsObj, objectsRaw))
 
@@ -761,7 +891,7 @@ func parseBTMFile(path string) (btmParseResult, []byte, error) {
 		result.UnreconciledItems = append(result.UnreconciledItems, allItems[idx])
 	}
 
-	return btmParseResult{Schema: btmSchemaLegacy, Legacy: result}, raw, nil
+	return btmParseResult{Schema: btmSchemaLegacy, Legacy: result}, nil
 }
 
 // =============================================================================

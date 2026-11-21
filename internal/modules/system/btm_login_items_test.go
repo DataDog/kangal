@@ -6,19 +6,25 @@
 package system
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -1144,5 +1150,184 @@ func TestBTMLoginItemsHomeAttribution(t *testing.T) {
 		if rec.Username != "" {
 			t.Errorf("record %q Username = %q, want empty for a home with no account", rec.SourcePath, rec.Username)
 		}
+	}
+}
+
+// assertBTMUnreadStoreRecord checks that recs is one file record for path
+// with the Lstat metadata, evidence_partial and no store content (R18).
+func assertBTMUnreadStoreRecord(t *testing.T, recs []types.Record, path, wantIssue string) {
+	t.Helper()
+	if len(recs) != 1 {
+		t.Fatalf("records = %#v, want one file record", recs)
+	}
+	data := recs[0].Data
+	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
+		t.Fatalf("record = %#v, want a file record for %s", data, path)
+	}
+	if data["evidence_partial"] != true {
+		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	}
+	if _, ok := data["file"].(map[string]any); !ok {
+		t.Errorf("file = %#v, want the Lstat metadata", data["file"])
+	}
+	if text, _ := data["read_error"].(string); text == "" {
+		t.Errorf("read_error = %#v, want the reason", data["read_error"])
+	}
+	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s = present, want absent (no content read)", key)
+		}
+	}
+	issues, _ := data["integrity_issues"].([]string)
+	if wantIssue == "" {
+		if len(issues) != 0 {
+			t.Errorf("integrity_issues = %#v, want absent", issues)
+		}
+	} else if !slices.Contains(issues, wantIssue) {
+		t.Errorf("integrity_issues = %#v, want %q", issues, wantIssue)
+	}
+}
+
+// collectBTMWithTimeout runs the module and fails the test when the run
+// does not finish, for example when a read blocks on a FIFO.
+func collectBTMWithTimeout(t *testing.T) ([]types.Record, types.Record) {
+	t.Helper()
+	type result struct {
+		recs []types.Record
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+		done <- result{recs, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("collect: %v", res.err)
+		}
+		if verr := statustest.Validate(res.recs); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		return res.recs[:len(res.recs)-1], res.recs[len(res.recs)-1]
+	case <-time.After(10 * time.Second):
+		t.Fatal("collect did not finish: the store read blocked")
+		return nil, types.Record{}
+	}
+}
+
+// A per-user store that is a symbolic link to another store is not
+// followed (R18): the file record keeps the link metadata only.
+func TestBTMLoginItemsSymlinkStoreNotFollowed(t *testing.T) {
+	other := t.TempDir()
+	if err := writeFixtureBTM(other); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(btmFixturePath(other), path); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, status := collectBTMWithTimeout(t)
+	assertBTMUnreadStoreRecord(t, recs, path, "symbolic_link")
+	if status.Data["partial"] != true {
+		t.Errorf("status partial = %#v, want true", status.Data["partial"])
+	}
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want absent", status.Data["source_errors"])
+	}
+}
+
+// A per-user store that is a FIFO is not read (R18): the read does not
+// block, and the file record keeps the metadata only.
+func TestBTMLoginItemsFIFOStoreNotRead(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, _ := collectBTMWithTimeout(t)
+	assertBTMUnreadStoreRecord(t, recs, path, "non_regular_file")
+}
+
+// A per-user store above the BOUNDS limit keeps a prefix of the limit size
+// on its file record (never drop data), with evidence_partial (R11).
+func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := []byte("bplist00 oversize store prefix")
+	if _, err := f.Write(head); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxPlistFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	// The byte after the limit must not reach the record.
+	if _, err := f.WriteAt([]byte{0xff}, maxPlistFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, status := collectBTMWithTimeout(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %#v, want one file record", recs)
+	}
+	data := recs[0].Data
+	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
+		t.Fatalf("record = %#v, want a file record for %s", data, path)
+	}
+	if data["evidence_partial"] != true {
+		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	}
+	if text, _ := data["skip_reason"].(string); text == "" {
+		t.Errorf("skip_reason = %#v, want the reason", data["skip_reason"])
+	}
+	if data["raw_btm_truncated"] != true {
+		t.Errorf("raw_btm_truncated = %#v, want true", data["raw_btm_truncated"])
+	}
+	if data["raw_btm_original_size"] != int64(maxPlistFileBytes+1) {
+		t.Errorf("raw_btm_original_size = %#v, want %d", data["raw_btm_original_size"], maxPlistFileBytes+1)
+	}
+	encoded, _ := data["raw_btm_prefix_base64"].(string)
+	prefix, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode raw_btm_prefix_base64: %v", err)
+	}
+	if len(prefix) != maxPlistFileBytes {
+		t.Fatalf("prefix length = %d, want %d", len(prefix), maxPlistFileBytes)
+	}
+	if !bytes.HasPrefix(prefix, head) {
+		t.Errorf("prefix does not start with the store bytes")
+	}
+	if data["raw_btm_prefix_sha1"] != sha1Sum(prefix) {
+		t.Errorf("raw_btm_prefix_sha1 = %#v, want the SHA-1 of the prefix", data["raw_btm_prefix_sha1"])
+	}
+	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error", "integrity_issues", "read_error"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s = present, want absent", key)
+		}
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("status partial = %#v, want true", status.Data["partial"])
 	}
 }
