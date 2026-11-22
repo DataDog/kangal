@@ -113,27 +113,15 @@ in this runtime review reference.
 
 **A1 - Missing collection status / counter record** - *Critical*
 - **Smell:** a missing, extra, hand-built or log-only status record: an exit
-  path where the callback remains usable does not end in `st.Finish`, an exit
-  path emits more than one status, the module builds the status map itself
-  (a `"collection_status"` literal or `record_kind: "status"`, CHK-7), a
-  record bypasses `st.Emit`, or counters live only in a log line. The same
-  smell covers a hand-built `collection_error` or `excluded_entry` record and
-  a module that counts `evidence_partial_emitted` itself (CHK-8). A
-  `collection_error` record for a shared provider failure is A5 or A6.
+  path where the callback remains usable does not end in `st.Finish`, a
+  record bypasses `st.Emit`, a hand-built status or helper record (CHK-7,
+  CHK-8), or counters only in a log line.
 - **Why:** "ran and found nothing" is indistinguishable from "never ran."
-  A hand-built status also drifts from the standard fields that analysts and
-  `--progress` read.
-- **Fix:** build the status with `collection.NewStatus`, send every record
-  through `st.Emit`, and end every exit path in `return st.Finish(ctx, err)`.
-  Write a failed source with `st.SourceFailure` and an excluded path with
-  `st.Excluded`; `st.Emit` counts the `evidence_partial` records.
-  Name counters per OUT-4 (`*_emitted`, `*_errors`, `*_skipped`,
-  `*_excluded`, `*_count`). Cancellation and callback-rejection behaviour is
-  not A1: a defect there is an
-  [OUT-4](kangal-module-conventions.md#out-4-terminal-status-record) finding
-  (Major with a concrete scenario). The `statustest` checks find most of
-  these defects
-  ([TEST-3](kangal-module-conventions.md#test-3-what-tests-must-prove)).
+- **Fix:** use the status helper as
+  [OUT-4](kangal-module-conventions.md#out-4-terminal-status-record) says;
+  `statustest` finds most of these defects. Cancellation and
+  callback-rejection behaviour is not A1: a defect there is an OUT-4 finding
+  (Major with a concrete scenario).
 
 **A2 - Shared-helper return value discarded** - *Major*
 - **Smell:** a package helper returns `[]types.Record`, but the caller relies only
@@ -202,8 +190,6 @@ in this runtime review reference.
   not return that provider-owned phase error a second time. Handle-acquisition,
   callback, context, and module-processing errors still return normally. Follow
   the orchestration contract's [Unified Log streaming](kangal-collection-orchestration/unified-log.md#unified-log-streaming).
-  Write the query and the summary to the status only through
-  `st.AddUnifiedLogSummary(query, summary)`; do not copy its keys by hand.
 
 **A6 - Shared filesystem contract bypassed or incomplete** - *Major*
 - **Smell:** a filesystem consumer starts `filepath.Walk`/`WalkDir`, keeps a
@@ -227,7 +213,7 @@ in this runtime review reference.
   consumer that emits the provider-owned `FilesystemSourceError` as a
   `collection_error` or returns it again after it emitted terminal status
   (OUT-7). Dropped symlink, permission or coverage-failure records (including
-  failures past the 256-detail status sample) are OUT-7, rated in
+  failures past the 1,024-detail status sample) are OUT-7, rated in
   `kangal-reviewer` pass 1; a walker issue missing from `source_issues` is
   OUT-4.
 - **Why:** the disk is walked more than once, memory can grow with disk size,
@@ -273,10 +259,6 @@ in this runtime review reference.
   and high-output limits. Compare device values only after accounting for
   `FSOPT_RETURN_REALDEV` and the metadata source. Follow the orchestration
   contract's [Darwin filesystem streaming](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming).
-  Write the walker summary to the status only through
-  `st.AddFilesystemSummary(summary)`: it writes the OUT-4 walker key set,
-  merges the walker issues and records a prepare or walk failure. Do not copy
-  summary keys or phase keys by hand.
 
 **A7 - Shared file identity or SHA-1 contract bypassed** - *Major*
 - **Smell:** a module declares or needs path-based verified whole-file SHA-1

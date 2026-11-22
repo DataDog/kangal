@@ -219,12 +219,8 @@ func newExampleStatus(envelope exampleEnvelope, fn func(types.Record) error) *co
 }
 ```
 
-The helper writes `record_kind`, `termination`, `partial`,
-`records_emitted`, `evidence_partial_emitted`, `source_errors`,
-`source_issues`, `source_issue_count` and `source_issues_truncated`.
-`partial` is derived only: never set it. `st.Emit` counts every record with
-`evidence_partial: true` in `evidence_partial_emitted`; never add that
-counter. Record each outcome with the call that matches it:
+The helper writes the standard fields and derives `partial`. Record each
+outcome with the call that matches it (OUT-4, OUT-7):
 
 | Outcome | Call |
 |---|---|
@@ -234,21 +230,16 @@ counter. Record each outcome with the call that matches it:
 | A command that fails but gave usable output | `st.SourceError("<tool>", "run: "+err.Error())`, then parse the output |
 | One item that fails | Its record with `<stage>_error` and `evidence_partial: true`, `st.Add("<stage>_errors", 1)` and `st.Issue(…)` |
 | An item not decoded, raw bytes kept in full | Its record with `parse_error` and the raw bytes, no `evidence_partial`; `st.Add("unparsed_count", 1)` |
+| A failed enrichment | `st.Add("<x>_count", 1)` or an issue of kind `enrichment`; no `evidence_partial` |
 | A path excluded by design | `if err := st.Excluded("<x>_excluded", path, reason); err != nil { return err }` |
 | An issue about one item | `st.Issue(collection.Issue{Kind: kind, Path: path, Error: text})` |
 | A note to the analyst | `st.Set("note", "<a full sentence>")` |
 | A shared provider summary | `st.AddFilesystemSummary(summary)` or `st.AddUnifiedLogSummary(query, summary)` |
 
-`source` is the path for a file or a directory, and the tool name for a
-command (OUT-4). Never build a `collection_error` or `excluded_entry`
-record yourself (CHK-8).
-
 Errors a helper or `Consume` returns to `Stream` are wrapped with `%w` and
 context (`fmt.Errorf("read %s: %w", path, err)`). Two are returned as they
 are (ACQ-8): the `*collection.SinkError` from `st.Emit`, and
-`context.Cause(ctx)`. `st.Finish` picks the result: the sink error, the
-cancellation cause, or `err`. A rejection of the status record itself, with
-the context still live, comes back as `emit collection status: %w`. A shared
+`context.Cause(ctx)`. `st.Finish` picks the result. A shared
 provider failure is never an error here: `Consume` returns the terminal
 summary with the failed phase's field set and a nil error, and the summary
 call records that phase in status only

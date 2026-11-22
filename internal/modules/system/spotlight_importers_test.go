@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -165,7 +166,13 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 	}
 	for _, rec := range bundles {
 		name := filepath.Base(rec.SourcePath)
-		if name != "Good.mdimporter" && rec.Data["evidence_partial"] != true {
+		if name == "Linked.mdimporter" {
+			// A bundle symlink is excluded by design, not partial.
+			source, _ := rec.Data["source_entry"].(map[string]any)
+			if rec.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != target {
+				t.Fatalf("linked record = %v, want no evidence_partial and a symlink source_entry", rec.Data)
+			}
+		} else if name != "Good.mdimporter" && rec.Data["evidence_partial"] != true {
 			t.Fatalf("missing partial: %s", name)
 		}
 		if name == "Linked.mdimporter" || name == "Regular.mdimporter" {
@@ -181,7 +188,7 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 		}
 	}
 	status := records[len(records)-1].Data
-	if status["evidence_partial_emitted"] != 5 || status["candidate_entries_count"] != 6 || status["entries_count"] != 7 {
+	if status["evidence_partial_emitted"] != 4 || status["symlinks_excluded"] != 1 || status["candidate_entries_count"] != 6 || status["entries_count"] != 7 {
 		t.Fatalf("status %#v", status)
 	}
 }
@@ -520,5 +527,65 @@ func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
 				t.Fatalf("prefix/scan counts incorrect: %v", status)
 			}
 		})
+	}
+}
+
+func emptyDocumentPluginModule(m documentPluginModule) documentPluginModule {
+	m.fixtureRoots = []documentPluginRoot{}
+	return m
+}
+
+func TestStatusContractSpotlightImporters(t *testing.T) {
+	m := emptyDocumentPluginModule(newSpotlightImportersModule())
+	status := statustest.Completed(t, "spotlight_importers", m, newSystemTestRun(m, newDocumentPluginTestHandles()))
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
+		if status.Data[key] != 0 {
+			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
+		}
+	}
+	if status.Data["scope"] != "installed_bundles_in_declared_roots" || status.Data["home_scope"] != "discovered_local_accounts" {
+		t.Errorf("collection_status scope = %v, home_scope = %v", status.Data["scope"], status.Data["home_scope"])
+	}
+}
+
+func TestStatusContractSpotlightImportersSinkFailure(t *testing.T) {
+	m := emptyDocumentPluginModule(newSpotlightImportersModule())
+	statustest.SinkFailure(t, m, newSystemTestRun(m, newDocumentPluginTestHandles()), 1)
+}
+
+// Code signing, Apple signature verification and notarization are
+// enrichment (R20): when they fail, the bundle evidence is complete. The
+// record keeps the error texts in errors, the status counts the bundle in
+// enrichment_failed_count, and nothing sets partial.
+func TestSpotlightFailedEnrichmentIsNotPartial(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	writeDocumentPluginFixture(t, root, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+	handles := newDocumentPluginTestHandles()
+	handles.CodeSign.BundleErr = errors.New("codesign fixture failure")
+	handles.CodeSign.AppleErr = errors.New("verify fixture failure")
+	handles.Notarization.BundleErr = errors.New("spctl fixture failure")
+	records, err := collectSystemTestModule(t.Context(), m, handles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles := documentPluginBundles(records)
+	if len(bundles) != 1 {
+		t.Fatalf("bundle records %d", len(bundles))
+	}
+	data := bundles[0].Data
+	if data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false", data["evidence_partial"])
+	}
+	errs, _ := data["errors"].([]string)
+	for _, want := range []string{"codesign fixture failure", "verify fixture failure", "spctl fixture failure"} {
+		if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
+			t.Errorf("errors = %q, want an entry with %q", errs, want)
+		}
+	}
+	status := records[len(records)-1].Data
+	if status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 || status["partial"] != false {
+		t.Errorf("status = %#v, want enrichment_failed_count 1 and partial false", status)
 	}
 }

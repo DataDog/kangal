@@ -199,6 +199,32 @@ func pluginEvidenceError(module string, data map[string]any, err error) {
 	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin evidence is partial")
 }
 
+// pluginEnrichmentError keeps the text of a failed enrichment step (code
+// signing, Apple signature verification, notarization) in the record errors
+// list. Enrichment only adds context to a bundle that Kangal collected, so
+// it does not set evidence_partial (R20). Each error of a joined error is
+// one entry. It reports whether err is not nil.
+func pluginEnrichmentError(module string, data map[string]any, err error) bool {
+	if err == nil {
+		return false
+	}
+	errs := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = joined.Unwrap()
+	}
+	for _, e := range errs {
+		if e != nil && !slices.Contains(data["errors"].([]string), e.Error()) {
+			data["errors"] = append(data["errors"].([]string), e.Error())
+		}
+	}
+	log.Debug().Err(errPluginEnrichmentLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin enrichment failed")
+	return true
+}
+
+// errPluginEnrichmentLogged is the constant error logged for a failed
+// enrichment step; the real error text is kept in the record.
+var errPluginEnrichmentLogged = errors.New("plugin enrichment failed: the record errors list holds the details")
+
 // verifyPluginSources re-checks the bundle directory and every already-observed
 // plist and executable source after external work. It reports each check
 // separately so callers can stop at a failing checkpoint or combine the
@@ -217,12 +243,15 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // inspectPluginBundle keeps the full plist as primary evidence. The canonical
 // full-plist exception avoids a duplicate shared Bundle.Metadata read.
 // assess runs only after source generation checks. Its conclusions remain usable
-// only when enrichment_integrity_valid is true after final checks.
-func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) map[string]any {
-	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
+// only when enrichment_integrity_valid is true after final checks. Code
+// signing, assess and the executable SHA-1 are enrichment (R20): their errors
+// go to the errors list without evidence_partial, and enrichmentFailed
+// reports them.
+func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) (data map[string]any, enrichmentFailed bool) {
+	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
 		pluginEvidenceError(module, data, err)
-		return data
+		return data, enrichmentFailed
 	}
 	plistPath := filepath.Join(path, "Contents", "Info.plist")
 	file, err := openPluginPath(ctx, plistPath, false)
@@ -273,7 +302,7 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 						data["info_plist"] = object
 						if values, ok := object.(map[string]any); ok {
 							plistVerified = true
-							executableReference, executableVerified = inspectPluginExecutable(ctx, module, path, values, sha, data)
+							executableReference, executableVerified, enrichmentFailed = inspectPluginExecutable(ctx, module, path, values, sha, data)
 						} else {
 							pluginEvidenceError(module, data, errors.New("Info.plist root is not a dictionary"))
 						}
@@ -287,49 +316,53 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 	}
 	if err := ctx.Err(); err != nil {
 		pluginEvidenceError(module, data, err)
-		return data
+		return data, enrichmentFailed
 	}
 	bundleErr, plistErr, executableErr := verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	if err := errors.Join(bundleErr, plistErr, executableErr); err != nil {
 		pluginEvidenceError(module, data, err)
-		return data
+		return data, enrichmentFailed
 	}
 	if !plistVerified || !executableVerified {
 		data["enrichment_skipped"] = "incomplete_primary_evidence"
-		return data
+		return data, enrichmentFailed
 	}
 	result, signErr := signing.InspectBundle(ctx, path)
 	data["code_signing"] = map[string]any{"authority_chain_present": result.Signed, "authorities": result.Authorities, "identifier": result.Identifier, "team_id": result.TeamID, "source": result.Source}
-	pluginEvidenceError(module, data, signErr)
+	enrichmentFailed = pluginEnrichmentError(module, data, signErr) || enrichmentFailed
 	if result.Error != "" && (signErr == nil || result.Error != signErr.Error()) {
-		pluginEvidenceError(module, data, errors.New(result.Error))
+		enrichmentFailed = pluginEnrichmentError(module, data, errors.New(result.Error)) || enrichmentFailed
 	}
 
 	bundleErr, plistErr, executableErr = verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	if err := errors.Join(bundleErr, plistErr, executableErr); err != nil {
 		pluginEvidenceError(module, data, err)
-		return data
+		return data, enrichmentFailed
 	}
 	if assess != nil {
-		pluginEvidenceError(module, data, assess(ctx, path, data))
+		enrichmentFailed = pluginEnrichmentError(module, data, assess(ctx, path, data)) || enrichmentFailed
 	}
 	finalBundleErr, finalPlistErr, finalExecutableErr := verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	pluginEvidenceError(module, data, finalBundleErr)
 	pluginEvidenceError(module, data, finalPlistErr)
 	pluginEvidenceError(module, data, finalExecutableErr)
 	data["enrichment_integrity_valid"] = finalBundleErr == nil && finalPlistErr == nil && finalExecutableErr == nil && !plistIdentity.IsZero() && executableVerified
-	return data
+	return data, enrichmentFailed
 }
 
 // pluginRawData retains one reversible encoding of the acquired bytes.
 func pluginRawData(raw []byte) map[string]any {
 	return map[string]any{"length": len(raw), "sha1": sha1Sum(raw), "base64": base64.StdEncoding.EncodeToString(raw)}
 }
-func inspectPluginExecutable(ctx context.Context, module, path string, values map[string]any, sha collection.SHA1Handle, data map[string]any) (collection.FileReference, bool) {
+
+// inspectPluginExecutable observes the bundle executable and hashes it. It
+// reports whether Kangal observed the executable and whether the hash
+// (enrichment, R20) failed.
+func inspectPluginExecutable(ctx context.Context, module, path string, values map[string]any, sha collection.SHA1Handle, data map[string]any) (reference collection.FileReference, observed, hashFailed bool) {
 	name, ok := values["CFBundleExecutable"].(string)
 	if !ok || name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, "/\\\x00\r\n") {
 		pluginEvidenceError(module, data, errors.New("CFBundleExecutable is missing or is not a safe basename"))
-		return collection.FileReference{}, false
+		return collection.FileReference{}, false, false
 	}
 	executable := filepath.Join(path, "Contents", "MacOS", name)
 	reference, err := sha.Observe(ctx, executable)
@@ -350,15 +383,21 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 		if errors.As(err, &link) && link.Component != link.Path {
 			data["executable_observation"] = map[string]any{"path": executable, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
 		}
-		return reference, false
+		return reference, false, false
 	}
 	digest, err := sha.Digest(ctx, reference)
 	if err != nil {
-		pluginEvidenceError(module, data, err)
-		return reference, false
+		if ctx.Err() != nil {
+			pluginEvidenceError(module, data, err)
+			return reference, false, false
+		}
+		// The SHA-1 only adds context to the observed executable: a failure
+		// is enrichment (R20). The source re-checks after this step still
+		// find an executable that changed.
+		return reference, true, pluginEnrichmentError(module, data, err)
 	}
 	data["executable_sha1"] = digest.Digest
-	return reference, true
+	return reference, true, false
 }
 
 type pluginContextReader struct {

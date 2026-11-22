@@ -37,7 +37,7 @@ One array member, including a malformed member with its source value.
 
 A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text as `<stage>: <error>`. Records other than `dscl` also have `data.path`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
 
 ### `excluded_entry`
 
@@ -45,7 +45,7 @@ One record for each home without a `Library/Preferences/ByHost` directory. No ev
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
+The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
 
 - `homes_count`: the number of discovered homes.
 - `byhost_directories_excluded`: homes without a `Library/Preferences/ByHost` directory. Each one is also an `excluded_entry` record.
@@ -54,8 +54,7 @@ The last record of the run. It uses the [standard status record](../status-recor
 - `malformed_entries_emitted`: `entry` records for a member that is not a dictionary. The record keeps the source value, so this counter does not set `partial`.
 - `plist_errors`: `file` records with `plist_error` and `evidence_partial`. Each one is also a `plist` issue in `source_issues`.
 - `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
-
-Kangal does not follow a symbolic link, by design. Its `file` record has `plist_error`, and the status has a `symlink_not_followed` issue. That issue does not set `partial`.
+- `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
 In the field reference, "Always" means on every `file` and `entry` record.

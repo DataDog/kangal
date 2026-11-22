@@ -63,7 +63,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 	}
 	st := collection.NewStatus(env, emit)
 	st.Add("roots_count", len(roots))
-	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "source_read_errors", "chunks_emitted", "loaded_reports_emitted", "command_errors"} {
+	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "source_read_errors", "chunks_emitted", "loaded_reports_emitted", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -238,13 +238,18 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
 					observation["symlink_target"] = target
-					pluginEvidenceError(directoryPluginsName, data, errors.New("bundle symlink not followed"))
+					// Kangal does not follow a bundle symlink, by design: the
+					// record keeps the link, and the status counts it (R20).
+					st.Add("symlinks_excluded", 1)
 					if linkErr != nil {
 						observation["observation_error"] = linkErr.Error()
 						pluginEvidenceError(directoryPluginsName, data, linkErr)
 					}
 				case unix.S_IFDIR:
-					parsed := inspectPluginBundle(ctx, directoryPluginsName, path, identity, sha, signing, nil)
+					parsed, enrichmentFailed := inspectPluginBundle(ctx, directoryPluginsName, path, identity, sha, signing, nil)
+					if enrichmentFailed {
+						st.Add("enrichment_failed_count", 1)
+					}
 					for key, value := range parsed {
 						data[key] = value
 					}

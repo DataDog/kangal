@@ -184,3 +184,29 @@ func TestVSCodeExtensionsHomeDiscoveryFailure(t *testing.T) {
 		t.Errorf("source_errors = %v, want home_discovery entry", sourceErrors)
 	}
 }
+
+// TestStatusContractCursorExtensions runs cursor_extensions on a home without
+// an extensions root. The module must end with one valid completed status
+// record and must stop after a sink failure.
+func TestStatusContractCursorExtensions(t *testing.T) {
+	withExtensionHomes(t, t.TempDir())
+	mod := cursorModule{}
+	rec := statustest.Completed(t, "cursor_extensions", mod, newExtensionTestRun())
+	if rec.Data["partial"] != false || rec.Data["artifacts_excluded"] != 1 {
+		t.Errorf("partial = %v, artifacts_excluded = %v, want false and 1 (status %#v)", rec.Data["partial"], rec.Data["artifacts_excluded"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newExtensionTestRun(), 1)
+}
+
+// TestStatusContractVSCodeExtensions runs vscode_extensions on a home without
+// an extensions root. The module must end with one valid completed status
+// record and must stop after a sink failure.
+func TestStatusContractVSCodeExtensions(t *testing.T) {
+	withExtensionHomes(t, t.TempDir())
+	mod := vscodeModule{}
+	rec := statustest.Completed(t, "vscode_extensions", mod, newExtensionTestRun())
+	if rec.Data["partial"] != false || rec.Data["artifacts_excluded"] != 1 {
+		t.Errorf("partial = %v, artifacts_excluded = %v, want false and 1 (status %#v)", rec.Data["partial"], rec.Data["artifacts_excluded"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newExtensionTestRun(), 1)
+}

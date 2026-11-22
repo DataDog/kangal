@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -957,4 +958,15 @@ func assertExactNumber(t *testing.T, data map[string]any, key, want string) {
 	if got := n.String(); got != want {
 		t.Errorf("%s = %q, want %q", key, got, want)
 	}
+}
+
+func TestStatusContractUnifiedLogs(t *testing.T) {
+	t.Run("completed", func(t *testing.T) {
+		handle := fakeHandle(t, "", "", collection.UnifiedLogSummary{})
+		statustest.Completed(t, "unifiedlogs", module{}, newUnifiedLogTestRun(t, handle))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		handle := fakeHandle(t, "", "", collection.UnifiedLogSummary{})
+		statustest.SinkFailure(t, module{}, newUnifiedLogTestRun(t, handle), 1)
+	})
 }

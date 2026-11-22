@@ -10,6 +10,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/DataDog/kangal/internal/collection"
 )
@@ -30,6 +31,8 @@ func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 			accountsExcluded++
 		case "users_shared", "users_entry_not_directory":
 			homesExcluded++
+		case "shared_home":
+			st.Issue(sharedHomeIssue(issue))
 		default:
 			st.Issue(collection.Issue{Kind: issue.Reason, Path: issue.Home, Error: issue.ParseError, Account: issue.Account})
 		}
@@ -128,4 +131,33 @@ func homeDiscoveryFailures(issues []dsclDiscoveryIssue) map[string]dsclDiscovery
 		}
 	}
 	return failures
+}
+
+// sharedHomeIssue is the one form of a shared_home issue for every module
+// (ACQ-6). Path is the home as home discovery reports it: the module does
+// not change it to the /private form. Account is the name of the account
+// that Kangal did not collect the home for, when it has one. The error text
+// is never empty and names that account.
+func sharedHomeIssue(issue dsclDiscoveryIssue) collection.Issue {
+	return collection.Issue{
+		Kind:    "shared_home",
+		Path:    issue.Home,
+		Account: issue.Account,
+		Error:   "another account uses this home, so Kangal collects it once, for that account, and not again for " + sharedHomeAccount(issue),
+	}
+}
+
+// sharedHomeAccount names the account that Kangal did not collect a shared
+// home for: the label of the module (in ParseError), the account name, or
+// the raw UID.
+func sharedHomeAccount(issue dsclDiscoveryIssue) string {
+	switch {
+	case issue.ParseError != "":
+		return issue.ParseError
+	case issue.Account != "":
+		return issue.Account
+	case strings.TrimSpace(issue.UIDRaw) != "":
+		return "uid " + issue.UIDRaw
+	}
+	return "an unidentified account"
 }

@@ -70,7 +70,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		snapshot = run.Snapshot()
 	}
 	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID()}, emit)
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "enrichment_failed_count", "symlinks_excluded"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -270,7 +270,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 	event, description = time.Unix(entryIdentity.MTimeSec, entryIdentity.MTimeNsec).UTC(), "bundle entry modification time; not installation or execution time"
 	switch entryIdentity.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
-		parsed := inspectPluginBundle(ctx, preferencePanesName, path, entryIdentity, scan.sha, scan.signing, func(ctx context.Context, path string, fields map[string]any) error {
+		parsed, enrichmentFailed := inspectPluginBundle(ctx, preferencePanesName, path, entryIdentity, scan.sha, scan.signing, func(ctx context.Context, path string, fields map[string]any) error {
 			result, err := scan.policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
 			fields["notarization"] = notarizationInfoFromResult(result, err).toMap()
 			fields["notarization"].(map[string]any)["assessment_kind"] = "execute"
@@ -280,11 +280,16 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 			}
 			return err
 		})
+		if enrichmentFailed {
+			scan.st.Add("enrichment_failed_count", 1)
+		}
 		maps.Copy(data, parsed)
 	case unix.S_IFLNK:
 		target, linkErr := pluginReadlinkAt(dirFd, name)
 		observation["symlink_target"] = target
-		pluginEvidenceError(preferencePanesName, data, errors.New("preference pane symlink not followed"))
+		// Kangal does not follow a bundle symlink, by design: the record
+		// keeps the link, and the status counts it (R20).
+		scan.st.Add("symlinks_excluded", 1)
 		pluginEvidenceError(preferencePanesName, data, linkErr)
 	default:
 		pluginEvidenceError(preferencePanesName, data, fmt.Errorf("preference pane entry is %s, not a bundle directory", pluginEntryType(entryIdentity.Mode)))

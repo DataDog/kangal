@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -1347,4 +1348,14 @@ func TestNDPStateDescription(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStatusContractNeighborCache(t *testing.T) {
+	m := stubNeighborFull(neighborStub{})
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "neighbor_cache", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
 }

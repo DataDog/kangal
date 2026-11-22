@@ -56,7 +56,7 @@ A source failed. Kangal emits one record for each failed source. `data.error` gi
 - `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
 - The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
 
 ### `excluded_entry`
 
@@ -64,7 +64,7 @@ One record for each candidate store path that does not exist. Most homes have no
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
+The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
 
 - `stores_count`: the candidate BTM store paths, legacy and modern.
 - `stores_excluded`: candidate paths that do not exist. Each one is also an `excluded_entry` record.

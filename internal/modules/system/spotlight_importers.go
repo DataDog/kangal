@@ -56,7 +56,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	st := collection.NewStatus(env, emit)
 	st.Set("scope", "installed_bundles_in_declared_roots")
 	st.Set("home_scope", "discovered_local_accounts")
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count", "enrichment_failed_count", "symlinks_excluded"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -207,18 +207,23 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
 					observation["symlink_target"] = target
-					pluginEvidenceError(m.Name(), data, errors.New("bundle symlink not followed"))
+					// Kangal does not follow a bundle symlink, by design: the
+					// record keeps the link, and the status counts it (R20).
+					st.Add("symlinks_excluded", 1)
 					pluginEvidenceError(m.Name(), data, linkErr)
 				case unix.S_IFDIR:
-					parsed := inspectPluginBundle(ctx, m.Name(), path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
+					parsed, enrichmentFailed := inspectPluginBundle(ctx, m.Name(), path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
 						result, verifyErr := signing.VerifyAppleBundle(ctx, path)
 						fields["apple_signature"] = map[string]any{"status": result.Status, "diagnostic": result.Diagnostic, "signature_valid": result.SignatureValid, "apple_anchor": result.AppleAnchor, "source": result.Source, "error": result.Error}
-						pluginEvidenceError(m.Name(), fields, serviceResultError(verifyErr, result.Error))
 						assessment, assessmentErr := policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
 						fields["notarization"] = notarizationInfoFromResult(assessment, assessmentErr).toMap()
-						pluginEvidenceError(m.Name(), fields, serviceResultError(assessmentErr, assessment.Error))
-						return nil
+						// Both checks are enrichment (R20): inspectPluginBundle
+						// keeps each error text without evidence_partial.
+						return errors.Join(serviceResultError(verifyErr, result.Error), serviceResultError(assessmentErr, assessment.Error))
 					})
+					if enrichmentFailed {
+						st.Add("enrichment_failed_count", 1)
+					}
 					for key, value := range parsed {
 						data[key] = value
 					}

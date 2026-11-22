@@ -25,6 +25,8 @@ As root, Kangal runs `crontab -u <user> -l` for each user that has a user tab fi
 
 Kangal emits a `collection_error` record for each source that it cannot read. A file that Kangal cannot read keeps its file record with `read_error` and `evidence_partial: true`. It ends each run with one `collection_status` record. A path that does not exist is absent, not an error. A user without a crontab is also absent. Linked paths to one directory give one error record. As a normal user, Kangal cannot read the user tab directories, so the status record has `partial: true`.
 
+When Kangal read the user's tab file, `crontab -l` only adds context to the records of that file. Then a failed `crontab -l` run is an enrichment failure: it gives an `enrichment` issue and does not set `partial`. When Kangal did not read the tab file, the `crontab -l` output is the only evidence of the user's jobs, and a failed run sets `partial`.
+
 ## Record kinds
 
 The discriminator is `data.record_kind` on file, job, `crontab_output`, error and status records. Access-control records have no discriminator.
@@ -47,13 +49,13 @@ The full output of one `crontab -l` run. Kangal emits one record for each run th
 
 ### `collection_error`
 
-One cron source that Kangal could not read. The source is a directory, a configured path, a listed file, or the account lookup. It can also be a `crontab -l` run that failed with no output. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
+One cron source that Kangal could not read. The source is a directory, a configured path, a listed file, or the account lookup. It can also be a `crontab -l` run that failed with no output, for a user whose tab file Kangal did not read. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../status-record.md).
+The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record).
 
-This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `crontab_outputs_emitted`, `artifacts_excluded`, `read_errors`, `scan_unparsed_count`, `crontab_command_errors`, `crontab_commands_attempted_count`, `crontab_commands_succeeded_count` and `crontab_commands_empty_count`. The [field reference](#field-reference) describes each field. A `read_errors` or `crontab_command_errors` value above 0 sets `partial`. Each file record with `read_error` also adds a `read` issue. `scan_unparsed_count` does not set `partial`, because the records keep the full raw text.
+This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `crontab_outputs_emitted`, `artifacts_excluded`, `read_errors`, `scan_unparsed_count`, `crontab_command_errors`, `crontab_enrichment_failed_count`, `crontab_commands_attempted_count`, `crontab_commands_succeeded_count` and `crontab_commands_empty_count`. The [field reference](#field-reference) describes each field. A `read_errors` or `crontab_command_errors` value above 0 sets `partial`. Each file record with `read_error` also adds a `read` issue. `scan_unparsed_count` and `crontab_enrichment_failed_count` do not set `partial`, because the records keep the evidence. Each `crontab_enrichment_failed_count` failure adds an `enrichment` issue. The issue has the command as `path`, the error text as `error` and the user as `account`.
 
 ## Data formatting
 
@@ -600,7 +602,7 @@ Number of file and access-control records with `scan_error`, plus each `crontab 
 
 **Source:** Derived — counter (status record)
 
-Number of `crontab -l` runs. Each run has one of three outcomes: `crontab_commands_succeeded_count`, `crontab_commands_empty_count` or `crontab_command_errors`. A run cancelled during a command has no outcome for that command. Then this count is larger than the sum of the three outcomes.
+Number of `crontab -l` runs. Each run has one of four outcomes: `crontab_commands_succeeded_count`, `crontab_commands_empty_count`, `crontab_command_errors` or `crontab_enrichment_failed_count`. A run cancelled during a command has no outcome for that command. Then this count is larger than the sum of the four outcomes.
 
 ### `data.crontab_commands_succeeded_count`
 
@@ -624,7 +626,13 @@ Number of `crontab -l` runs that reported `no crontab for <user>`. The user has 
 
 **Source:** Derived — counter (status record)
 
-Number of other `crontab -l` failures. Each failure has an entry in `source_errors["crontab"]`. A failure with no stdout also has a `collection_error` record.
+Number of other `crontab -l` failures for a user whose tab file Kangal did not read. The output is then the only evidence of the user's jobs. Each failure has an entry in `source_errors["crontab"]`. A failure with no stdout also has a `collection_error` record. A value above 0 sets `partial`.
+
+### `data.crontab_enrichment_failed_count`
+
+**Source:** Derived — counter (status record)
+
+Number of other `crontab -l` failures for a user whose tab file Kangal read. The file record keeps the evidence, so the run only adds context. Each failure has an `enrichment` issue, and the job records of the tab file have `crontab_command_error`. A `crontab_output` record keeps any output of the run. A value above 0 does not set `partial`.
 
 ## Retention period
 

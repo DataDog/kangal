@@ -73,7 +73,7 @@ One slice row with unavailable association keys, under the same conditions as
 One record for each whole source that failed. A failed source is a browser
 root or a profile directory that Kangal could not open or read. It can also be
 a History database that Kangal could not acquire, open or read. The record has the shape of the shared
-[`collection_error` record](../../status-record.md#collection_error-records).
+[`collection_error` record](../../ARCHITECTURE.md#status-record).
 `data.source`, `data.path` and `source_path` are the path of the failed
 source, and `data.error` is `<stage>: <error text>`. The stage is
 `browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
@@ -107,7 +107,7 @@ design: the record does not set `partial`, and it counts in
 
 ### `collection_status`
 
-The module writes the standard [status record](../../status-record.md) as its last record.
+The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
@@ -257,7 +257,7 @@ A valid nonzero modern start time gives the browser download start time. If it i
 
 **Source:** Derived
 
-`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `source_evidence`, `symlink_not_followed`, `collection_error`, `excluded_entry`, or `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
+`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `source_evidence`, `symlink_not_followed`, `collection_error`, `excluded_entry`, or `collection_status`. The [status record](../../ARCHITECTURE.md#status-record) section gives the `collection_status` fields.
 
 ### `data.chrome_profile.directory`
 

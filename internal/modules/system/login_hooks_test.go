@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 var errLoginHooksStop = errors.New("stop collection")
@@ -1968,4 +1968,13 @@ func TestLoginHooksProfilePayloadItemFailureSetsPartial(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoginHooksStatusContract(t *testing.T) {
+	m := testHooksModule(nil, nil, nil)
+	rec := statustest.Completed(t, "login_hooks", m, newTestCollectionRun(m))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false on an empty fixture", rec.Data["partial"])
+	}
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

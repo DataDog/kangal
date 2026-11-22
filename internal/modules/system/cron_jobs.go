@@ -105,21 +105,22 @@ func collectCron(ctx context.Context, targets cronTargets, crontabDisabled bool,
 // cronStats holds the counters of one run for the collection_status record.
 // The Status helper owns the record and the exit-path rule (OUT-4).
 type cronStats struct {
-	st                  *collection.Status
-	collectedAt         time.Time
-	recordsEmitted      int                 // records the sink accepted before the status record
-	filesEmitted        int                 // file records: cron files and access control files
-	jobsEmitted         int                 // job records: active, commented-out and command-only
-	errorRecordsEmitted int                 // collection_error records
-	artifactsExcluded   int                 // configured or listed paths that do not exist
-	readErrors          int                 // file records with read_error
-	scanUnparsed        int                 // records with scan_error; the record keeps the full raw text (R4)
-	commandsAttempted   int                 // crontab -l runs
-	commandsSucceeded   int                 // crontab -l runs with exit status 0, each with a crontab_output record
-	commandsEmpty       int                 // crontab -l reported "no crontab for <user>"
-	commandErrors       int                 // other crontab -l failures, each in source_errors["crontab"]
-	outputsEmitted      int                 // crontab_output records
-	unavailable         map[string]struct{} // canonical paths already counted or reported
+	st                      *collection.Status
+	collectedAt             time.Time
+	recordsEmitted          int                 // records the sink accepted before the status record
+	filesEmitted            int                 // file records: cron files and access control files
+	jobsEmitted             int                 // job records: active, commented-out and command-only
+	errorRecordsEmitted     int                 // collection_error records
+	artifactsExcluded       int                 // configured or listed paths that do not exist
+	readErrors              int                 // file records with read_error
+	scanUnparsed            int                 // records with scan_error; the record keeps the full raw text (R4)
+	commandsAttempted       int                 // crontab -l runs
+	commandsSucceeded       int                 // crontab -l runs with exit status 0, each with a crontab_output record
+	commandsEmpty           int                 // crontab -l reported "no crontab for <user>"
+	commandErrors           int                 // other crontab -l failures for a user whose crontab file Kangal did not read, each in source_errors["crontab"]
+	commandEnrichmentFailed int                 // other crontab -l failures for a user whose crontab file Kangal read, each an enrichment issue (R20)
+	outputsEmitted          int                 // crontab_output records
+	unavailable             map[string]struct{} // canonical paths already counted or reported
 }
 
 // counting wraps the sink. It counts each record the sink accepts (file, job
@@ -198,9 +199,11 @@ func (s *cronStats) sourceFailure(f collection.Failure, sourceType cronSourceTyp
 	return nil
 }
 
-// addTo writes the counters of the run to the status. A read or crontab -l
-// error sets partial (U6). A scan error keeps the raw text, so it is a
-// neutral count (R4).
+// addTo writes the counters of the run to the status. A read error, and a
+// crontab -l error for a user whose crontab file Kangal did not read, set
+// partial (U6). A crontab -l error for a user whose crontab file Kangal read
+// is enrichment (R20), and a scan error keeps the raw text: both are neutral
+// counts (R4).
 func (s *cronStats) addTo(st *collection.Status) {
 	st.Add("files_emitted", s.filesEmitted)
 	st.Add("jobs_emitted", s.jobsEmitted)
@@ -212,6 +215,7 @@ func (s *cronStats) addTo(st *collection.Status) {
 	st.Add("crontab_commands_succeeded_count", s.commandsSucceeded)
 	st.Add("crontab_commands_empty_count", s.commandsEmpty)
 	st.Add("crontab_command_errors", s.commandErrors)
+	st.Add("crontab_enrichment_failed_count", s.commandEnrichmentFailed)
 	st.Add("crontab_outputs_emitted", s.outputsEmitted)
 }
 
@@ -884,7 +888,24 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 					stats.commandsEmpty++
 					continue
 				}
-				stats.commandErrors++
+				if userCrontabRead(bundles, username) {
+					// Kangal read the user's crontab file, so crontab -l only
+					// adds context to records already collected: the failure
+					// is an enrichment issue and does not set partial (R20).
+					stats.commandEnrichmentFailed++
+					stats.st.Issue(collection.Issue{Kind: cronEnrichmentIssueKind, Path: invocation, Error: runErr.Error(), Account: username})
+					if out == "" {
+						cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
+						if run.Stderr != "" {
+							if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, run, runErr, nil)); err != nil {
+								return 0, err
+							}
+						}
+						continue
+					}
+				} else {
+					stats.commandErrors++
+				}
 				if out == "" {
 					// No usable output: the source failed (R2). An output
 					// record keeps a non-empty stderr (OUT-6).
@@ -902,8 +923,11 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 					continue
 				}
 				// The command failed but printed output: Kangal keeps and
-				// parses it, and the failure goes to source_errors only (R2).
-				stats.st.SourceError("crontab", invocation+": "+runErr.Error())
+				// parses it, and the failure goes to source_errors only (R2),
+				// unless it is an enrichment failure.
+				if !userCrontabRead(bundles, username) {
+					stats.st.SourceError("crontab", invocation+": "+runErr.Error())
+				}
 			} else {
 				stats.commandsSucceeded++
 			}
@@ -1023,6 +1047,23 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	}
 
 	return len(bundles), nil
+}
+
+// cronEnrichmentIssueKind is the issue kind of a failed crontab -l run for a
+// user whose crontab file Kangal read. The file record keeps the evidence, so
+// the issue loses no evidence (R20).
+const cronEnrichmentIssueKind = "enrichment"
+
+// userCrontabRead reports whether Kangal read the crontab file of username
+// in a user tab directory. Then crontab -l is enrichment, not the only
+// evidence of the user's jobs.
+func userCrontabRead(bundles map[string]*fileBundle, username string) bool {
+	for _, b := range bundles {
+		if b.source == cronSourceUserTab && b.username == username && b.readError == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // collectReconcileUsers returns the users for crontab -l. As a normal user,

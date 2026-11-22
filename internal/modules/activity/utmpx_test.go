@@ -602,3 +602,12 @@ func TestUtmpxPartialSlotTimeNotDecoded(t *testing.T) {
 		t.Error("entry_base64 must keep the partial slot bytes, including ut_tv")
 	}
 }
+
+// TestUtmpxStatusContract runs the shared status checks on a fixture root
+// that has no utmpx file.
+func TestUtmpxStatusContract(t *testing.T) {
+	m := utmpxModule{fixtureRoot: writeUtmpxFixture(t, nil)}
+	run := newUtmpxTestRun(t, m)
+	statustest.Completed(t, "utmpx", m, run)
+	statustest.SinkFailure(t, m, run, 1)
+}

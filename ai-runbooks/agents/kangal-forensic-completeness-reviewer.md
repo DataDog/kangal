@@ -101,20 +101,11 @@ After the checklist pass, trace these failure modes explicitly:
 - Status counters ([OUT-4](../references/kangal-module-conventions.md#out-4-terminal-status-record), rated in
   pass 2, so list gaps under Context for pass 2): verify the counters
   cover every scanned, unreadable/unsupported, emitted, and skipped/partial path
-  that exists. The module builds the status only with `collection.Status`;
-  a counter's suffix (`_emitted`, `_errors`, `_skipped`, `_excluded`,
-  `_count`) must match what it counts, because `_errors` and `_skipped` set
-  `partial`. Lost evidence counted as `_excluded` or `_count` hides a
-  partial run. A counter that stays zero on an error branch is an OUT-4
-  finding, not A1 (A1 covers a missing, extra, hand-built or log-only status
-  record). Also check the other helper rules: a whole source that fails goes
-  through `st.SourceFailure`, a single item failure keeps its item record
-  with `evidence_partial: true`, an `_errors` count and an issue, an item
-  whose raw bytes are kept in full counts in a neutral `_unparsed_count` (or
-  `malformed_emitted`) without `evidence_partial`, and a path excluded by
-  design goes through `st.Excluded`. A hand-built `collection_error` or
-  `excluded_entry` record, or a module-side `evidence_partial_emitted`
-  count, is an OUT-4 finding (CHK-8).
+  that exists. A counter that stays zero on an error branch, or lost
+  evidence counted as `_excluded` or `_count`, is an OUT-4 finding, not A1
+  (A1 covers a missing, extra, hand-built or log-only status record). Check
+  the OUT-4 and OUT-7 judgment rules: whole source or item, `_excluded` or
+  `_skipped`, and raw kept or failed enrichment is not partial.
 
 ### Per-finding judgement rule
 - **Absent artifact** (file not found, dir missing): skipping it is OK once it is
@@ -179,8 +170,7 @@ These are calibration anchors — the kind and shape of finding you must produce
   parse; `count` not incremented, no log. **Principle 1, rows #2/#3.** Lost: the
   entire notification whose key format is unexpected, even though `entry.value`
   (title/body/icon) is in hand. Fix: emit a record with the raw key per OUT-6 + the raw
-  value + a `parse_error` (OUT-7). The raw key and value are kept in full,
-  so the record has no `evidence_partial` and counts in an `_unparsed_count`.
+  value + a `parse_error` (OUT-7; raw kept in full, so not partial).
 - `notifications.go:517-542` — protobuf parse emits only inner fields 1/3/4/5/6 and
   `break`s after outer field 4. **Principle 2, row #5.** Lost: every other proto
   field present (actions, data payload, per-notification timestamp). Fix: iterate
@@ -190,12 +180,10 @@ These are calibration anchors — the kind and shape of finding you must produce
   rows #4/#8.** Lost: all notification-permission evidence for the profile. Fix:
   a stat or read failure is an item failure: emit the file's record with an
   inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
-  decode failure keeps `parse_error` and the raw bytes in full, with no
-  `evidence_partial` and an `_unparsed_count`, and an over-limit file follows the
+  decode failure keeps `parse_error` and the raw bytes in full (not
+  partial), and an over-limit file follows the
   over-the-parse-limit rule (BOUNDS artifact retention).
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a
-  `parse_error` (OUT-7). A complete payload counts in an `_unparsed_count`;
-  a cut payload also has `evidence_partial` and counts in an `_errors` or
-  `_skipped` counter.
+  `parse_error` (OUT-7); only a cut payload is partial.

@@ -583,7 +583,7 @@ func TestFilesystemSummaryCloneOwnsSlices(t *testing.T) {
 		SourceDirectories:              4,
 		RoutedCandidates:               2,
 		PrunedDirectories:              3,
-		SymlinksNotFollowed:            1,
+		SymlinksExcluded:               1,
 		MountBoundariesNotDescended:    6,
 		FirmlinkDuplicatesNotDescended: 7,
 		QueueCapacity:                  64,
@@ -623,7 +623,6 @@ func TestFilesystemIssueAndErrorStableValues(t *testing.T) {
 		{FilesystemIssueWalk, "walk"},
 		{FilesystemIssueStat, "stat"},
 		{FilesystemIssueReadlink, "readlink"},
-		{FilesystemIssueSymlinkNotFollowed, "symlink_not_followed"},
 	}
 	for _, issue := range issues {
 		if got := string(issue.got); got != issue.want {

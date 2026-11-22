@@ -159,10 +159,10 @@ parent manifest. The parser keeps at most 1,024 parent-name cache entries. A
 decoded parent name can use at most 4 KiB in that attribution cache. If it is
 larger, the parent record still keeps the complete source value in
 `data.manifest`. A child record uses the path-derived parent name, adds
-`installed_by_lookup_error`, and becomes partial. The cache reuses both
+`installed_by_lookup_error`. The cache reuses both
 successful attribution and diagnostics without another parent read until an
-entry is replaced or evicted. Any parent-attribution diagnostic makes each
-affected child partial. The module does not keep a complete package graph, wait
+entry is replaced or evicted. The parent attribution is enrichment, so a
+diagnostic does not make the child partial. The module does not keep a complete package graph, wait
 for the walk to finish, or perform a private recursive scan.
 
 Every candidate evidence record includes the complete shared observation at
@@ -186,11 +186,11 @@ A prepare or walk failure of the shared walker has no `collection_error` record.
 
 ### `collection_status`
 
-The module writes the standard [status record](../status-record.md) as its last record.
+The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `candidates_count`: candidates that the module inspected.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: manifests with a non-empty string name and version. Valid local project manifests are included.
@@ -206,7 +206,7 @@ This module adds:
 - `validation_errors`: manifests without a non-empty string name or version.
 - `integrity_errors`: candidates with an integrity diagnostic.
 - `truncated_manifests_skipped`: manifests larger than the 8 MiB retained-content limit.
-- `installed_by_lookup_errors`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads.
+- `installed_by_lookup_failed_count`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads. The attribution is enrichment, so this counter does not set `partial`.
 
 Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
 
@@ -767,7 +767,7 @@ Candidates with invalid source name or version.
 
 **Source:** Module candidate processing
 
-Parent attribution diagnostic. The child is partial. If a valid parent name is not available, `installed_by` uses the path-derived name.
+Parent attribution diagnostic. The child is not partial because of it: the attribution is enrichment. If a valid parent name is not available, `installed_by` uses the path-derived name.
 
 ### `data.integrity_error`
 

@@ -1107,8 +1107,9 @@ func TestCronStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T
 	username := reconcileUser(t)
 	if os.Geteuid() == 0 {
 		// Root runs crontab -u only for tab owners, so it needs a tab file.
+		// Kangal must not read it: crontab -l is then the only evidence.
 		// A normal user runs crontab -l without one.
-		writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+		unreadableCronTab(t, dir, username)
 	}
 	setCronTargets(t, cronFixtureTargets(dir))
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
@@ -1279,7 +1280,13 @@ func TestCronStreamSinkFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			username := reconcileUser(t)
-			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			if tc.crontabErr {
+				// crontab -l is the only evidence only when Kangal did not
+				// read the tab file.
+				unreadableCronTab(t, dir, username)
+			} else {
+				writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			}
 			setCronTargets(t, cronFixtureTargets(dir))
 			withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 				return "", "crontab -l (test)", errors.New("exit status 1: crontab: Operation not permitted")
@@ -1764,10 +1771,133 @@ func checkCronStderrFields(t *testing.T, data map[string]any, stderr string) {
 	}
 }
 
+// unreadableCronTab adds a user tab file for username that Kangal cannot
+// read: a link to a file that does not exist. It works as root too.
+func unreadableCronTab(t *testing.T, dir, username string) {
+	t.Helper()
+	tabs := filepath.Join(dir, "user_tabs")
+	if err := os.MkdirAll(tabs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-tab"), filepath.Join(tabs, username)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When Kangal read the user's crontab file, a failed crontab -l is an
+// enrichment failure (R20): an issue of kind enrichment and a neutral
+// counter, no source error, no collection_error and no partial. The records
+// keep the error text and the command output.
+func TestCronStreamCrontabFailureWithReadTabFileIsEnrichment(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, stdout, wantErr string
+	}{
+		{name: "with output", script: `printf 'partial stdout\n'; printf 'bad thing\n' >&2; exit 2`,
+			stdout: "partial stdout\n", wantErr: "exit status 2: bad thing"},
+		{name: "stderr only", script: `printf 'bad thing\n' >&2; exit 3`, wantErr: "exit status 3: bad thing"},
+		{name: "no output", script: `exit 3`, wantErr: "exit status 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			username := reconcileUser(t)
+			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCrontabScript(t, tc.script)
+
+			recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			status := cronStatus(t, recs)
+			checkCronCounters(t, status, map[string]any{
+				"partial":                          false,
+				"crontab_commands_attempted_count": 1,
+				"crontab_command_errors":           0,
+				"crontab_enrichment_failed_count":  1,
+				"error_records_emitted":            0,
+			})
+			if errs := cronErrors(recs); len(errs) != 0 {
+				t.Errorf("collection_error records = %d, want none", len(errs))
+			}
+			if se, ok := status.Data["source_errors"].(map[string]string); ok && len(se) > 0 {
+				t.Errorf("source_errors = %v, want none", se)
+			}
+			issues, _ := status.Data["source_issues"].([]map[string]any)
+			if len(issues) != 1 || issues[0]["kind"] != "enrichment" || issues[0]["error"] != tc.wantErr || issues[0]["account"] != username {
+				t.Errorf("source_issues = %v, want one enrichment issue with %q for %s", status.Data["source_issues"], tc.wantErr, username)
+			}
+			var job *types.Record
+			for i, r := range recs {
+				if r.Data["record_kind"] == cronKindJob && r.Data["source_type"] == string(cronSourceUserTab) {
+					job = &recs[i]
+				}
+			}
+			if job == nil {
+				t.Fatal("no job record from the tab file")
+			}
+			if tc.stdout == "" && job.Data["crontab_command_error"] != tc.wantErr {
+				t.Errorf("job crontab_command_error = %v, want %q", job.Data["crontab_command_error"], tc.wantErr)
+			}
+			if _, ok := job.Data["evidence_partial"]; ok {
+				t.Errorf("job record has evidence_partial: %v", job.Data)
+			}
+			outputs := cronRecordsOfKind(recs, cronKindOutput)
+			if tc.name == "no output" {
+				if len(outputs) != 0 {
+					t.Errorf("crontab_output records = %d, want 0", len(outputs))
+				}
+				return
+			}
+			if len(outputs) != 1 || outputs[0].Data["crontab_command_error"] != tc.wantErr {
+				t.Fatalf("crontab_output records = %v, want one with the error %q", outputs, tc.wantErr)
+			}
+			if tc.stdout != "" {
+				checkCronOutputFields(t, outputs[0].Data, tc.stdout)
+			}
+		})
+	}
+}
+
+// A failed crontab -l that printed a job missing from the user's crontab
+// file gives evidence that only the failed run has. The command-only record
+// keeps the run error and evidence_partial, so the status is partial (R5),
+// although the failure itself is an enrichment issue.
+func TestCronStreamCrontabFailureWithExtraJobIsPartial(t *testing.T) {
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabScript(t, `printf '0 7 * * * /opt/a.sh\n5 5 * * * /opt/b.sh\n'; exit 2`)
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"partial":                         true,
+		"crontab_command_errors":          0,
+		"crontab_enrichment_failed_count": 1,
+	})
+	var cmdOnly []types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindJob && r.Data["source_type"] == string(cronSourceCommandOnly) {
+			cmdOnly = append(cmdOnly, r)
+		}
+	}
+	if len(cmdOnly) != 1 {
+		t.Fatalf("command-only records = %d, want 1", len(cmdOnly))
+	}
+	if cmdOnly[0].Data["crontab_command_error"] != "exit status 2" || cmdOnly[0].Data["evidence_partial"] != true {
+		t.Errorf("command-only record = %v, want crontab_command_error and evidence_partial", cmdOnly[0].Data)
+	}
+}
+
 // A failed or timed-out crontab -l that printed output keeps its stdout and
 // stderr on a crontab_output record, and the failure goes to source_errors
 // only (R2). A failed run with no output is a failed source: one
-// collection_error record.
+// collection_error record. Kangal did not read the user's crontab file, so
+// crontab -l is the only evidence.
 func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, stdout, stderr, wantErr string
@@ -1782,7 +1912,7 @@ func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			username := reconcileUser(t)
-			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			unreadableCronTab(t, dir, username)
 			setCronTargets(t, cronFixtureTargets(dir))
 			withCrontabScript(t, tc.script)
 			if tc.timeout {
@@ -1960,4 +2090,13 @@ func TestCronStreamUnreadableFileIsAnItemError(t *testing.T) {
 	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != tab {
 		t.Errorf("source_issues = %v, want one read issue for %s", status.Data["source_issues"], tab)
 	}
+}
+
+// TestCronJobsStatusContract checks the standard collection_status record on
+// an empty fixture: every source is absent and crontab -l does not run.
+func TestCronJobsStatusContract(t *testing.T) {
+	setCronTargets(t, cronFixtureTargets(t.TempDir()))
+	m := cronJobsModule{crontabDisabled: true}
+	statustest.Completed(t, "cron_jobs", m, newTestCollectionRun(m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

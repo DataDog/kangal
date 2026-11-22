@@ -48,11 +48,11 @@ A prepare or walk failure of the shared walker has no `collection_error` record.
 
 ### `collection_status`
 
-The module writes the standard [status record](../status-record.md) as its last record.
+The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
 - `candidates_count`: `.git` candidates that the module started to process.
 - `evidence_emitted`: `repository`, `hook` and `repo_resolve_error` records written.
 - `repositories_emitted`, `hooks_emitted`: records written of each kind.
@@ -70,7 +70,7 @@ This module adds:
 - `default_git_install`: the Apple Git installation that the `core_hooks_path_*` fields of the run use, `apple_xcode` or `apple_clt`. See [System config per Git installation](#system-config-per-git-installation). The field is not present when the run stops before the system config read.
 - Issues of kind `system_config` in `source_issues`: one for each open, read or presence-check failure of a system config file or installation path. The status record has them also when no repository record exists.
 
-Symlink-not-followed issues alone do not make the status partial.
+The `symlinks_excluded` counter does not make the status partial.
 
 ## Data formatting
 
@@ -1375,7 +1375,7 @@ shows the status fields of a clean run with small illustrative counts:
     "source_directories": 200,
     "routed_candidates": 1,
     "pruned_directories": 13,
-    "symlinks_not_followed": 0,
+    "symlinks_excluded": 0,
     "mount_boundaries_not_descended": 0,
     "firmlink_duplicates_not_descended": 0,
     "queue_capacity": 64,

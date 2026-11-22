@@ -17,11 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 var errEmondStop = errors.New("stop emond collection")
@@ -629,4 +628,14 @@ func TestEmondTruncatedFileIsPartial(t *testing.T) {
 	if len(issues) != 1 || issues[0]["kind"] != "file_truncated" || issues[0]["path"] != path || status.Data["partial"] != true {
 		t.Errorf("source_issues = %v partial = %v, want one file_truncated issue and partial", issues, status.Data["partial"])
 	}
+}
+
+// TestEmondStatusContract checks the standard collection_status record on an
+// empty fixture: both configured directories are absent.
+func TestEmondStatusContract(t *testing.T) {
+	base := t.TempDir()
+	setEmondDirs(t, filepath.Join(base, "rules"), filepath.Join(base, "clients"))
+	m := emondModule{}
+	statustest.Completed(t, "emond", m, newTestCollectionRun(m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

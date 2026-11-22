@@ -223,6 +223,15 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 		t.Fatalf("records=%v", records)
 	}
 	for _, r := range pluginTestData(records) {
+		// A bundle symlink is excluded by design: its record tells the
+		// analyst that the bundle is a symlink, without evidence_partial.
+		if filepath.Base(r.SourcePath) == "linked" {
+			source, _ := r.Data["source_entry"].(map[string]any)
+			if r.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != filepath.Join(outside, "outside") {
+				t.Errorf("linked record = %v, want no evidence_partial and a symlink source_entry", r.Data)
+			}
+			continue
+		}
 		if r.Data["evidence_partial"] != true {
 			t.Fatal("unsafe source not partial")
 		}
@@ -230,8 +239,9 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 	if len(sign.calls) > 0 || len(sha.observed) > 0 {
 		t.Fatal("unsafe target enriched")
 	}
-	if pluginTestStatus(t, records)["evidence_partial_emitted"] != 2 {
-		t.Fatal("partial counter mismatch")
+	status := pluginTestStatus(t, records)
+	if status["evidence_partial_emitted"] != 1 || status["symlinks_excluded"] != 1 {
+		t.Fatalf("evidence_partial_emitted/symlinks_excluded = %v/%v, want 1/1", status["evidence_partial_emitted"], status["symlinks_excluded"])
 	}
 }
 func TestDirectoryPluginsFailures(t *testing.T) {
@@ -303,7 +313,8 @@ func TestDirectoryPluginsFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := pluginTestData(records)
-			if len(data) != 1 || data[0].Data["evidence_partial"] != true {
+			// A failed signing check is enrichment (R20): no evidence_partial.
+			if len(data) != 1 || data[0].Data["evidence_partial"] != (kind != "signing_error") {
 				t.Fatalf("records=%v", records)
 			}
 			if len(data[0].Data["errors"].([]string)) == 0 {
@@ -670,4 +681,32 @@ func TestDirectoryPluginsFailedScanDoesNotReportEmpty(t *testing.T) {
 			}
 		})
 	}
+}
+
+func emptyDirectoryPluginsModule() directoryPluginsModule {
+	return directoryPluginsModule{
+		roots: []directoryPluginRoot{},
+		report: func(context.Context) map[string]any {
+			return map[string]any{"evidence_partial": false, "errors": []string{}}
+		},
+	}
+}
+
+func TestStatusContractDirectoryServicePlugins(t *testing.T) {
+	m := emptyDirectoryPluginsModule()
+	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
+	status := statustest.Completed(t, "directory_service_plugins", m, run)
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "command_errors"} {
+		if status.Data[key] != 0 {
+			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
+		}
+	}
+	if status.Data["loaded_reports_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("collection_status = %#v, want loaded_reports_emitted 1 and partial false", status.Data)
+	}
+}
+
+func TestStatusContractDirectoryServicePluginsSinkFailure(t *testing.T) {
+	m := emptyDirectoryPluginsModule()
+	statustest.SinkFailure(t, m, pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), 1)
 }

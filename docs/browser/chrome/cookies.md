@@ -539,7 +539,7 @@ Known label or `unknown(N)`
 ### `collection_error` records
 
 One record for each source that failed. The record has the shape of the
-shared [`collection_error` record](../../status-record.md#collection_error-records).
+shared [`collection_error` record](../../ARCHITECTURE.md#status-record).
 `source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
 The record has no `username` and no `chrome_profile`: the path identifies the
@@ -565,7 +565,7 @@ One record for each symlinked profile directory. The record does not set
 
 ### `collection_status`
 
-The module writes the standard [status record](../../status-record.md) as its last record.
+The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 

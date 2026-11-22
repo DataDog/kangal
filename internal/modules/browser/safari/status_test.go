@@ -294,3 +294,42 @@ func TestSafariHistoryStageFailureIsFailedSource(t *testing.T) {
 	recs, status := collectValid(t, module{})
 	checkFailedSource(t, recs, status, path, "stage")
 }
+
+// TestStatusContractDownloads runs safari_downloads on a home without Safari files.
+// The module must end with one valid completed status record and must stop
+// after a sink failure.
+func TestStatusContractDownloads(t *testing.T) {
+	withSafariHomes(t, t.TempDir())
+	mod := downloadsModule{}
+	rec := statustest.Completed(t, "safari_downloads", mod, newTestCollectionRun(t, mod))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a home without Safari files (status %#v)", rec.Data["partial"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newTestCollectionRun(t, mod), 1)
+}
+
+// TestStatusContractExtensions runs safari_extensions on a home without Safari files.
+// The module must end with one valid completed status record and must stop
+// after a sink failure.
+func TestStatusContractExtensions(t *testing.T) {
+	withSafariHomes(t, t.TempDir())
+	mod := extensionsModule{}
+	rec := statustest.Completed(t, "safari_extensions", mod, newTestCollectionRun(t, mod))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a home without Safari files (status %#v)", rec.Data["partial"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newTestCollectionRun(t, mod), 1)
+}
+
+// TestStatusContractNotifications runs safari_notifications on a home without Safari files.
+// The module must end with one valid completed status record and must stop
+// after a sink failure.
+func TestStatusContractNotifications(t *testing.T) {
+	withSafariHomes(t, t.TempDir())
+	mod := notificationsModule{}
+	rec := statustest.Completed(t, "safari_notifications", mod, newTestCollectionRun(t, mod))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a home without Safari files (status %#v)", rec.Data["partial"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newTestCollectionRun(t, mod), 1)
+}

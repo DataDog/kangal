@@ -20,11 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 func TestFileOwnershipFromFileInfo(t *testing.T) {
@@ -310,7 +309,7 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	candidate := testIDECandidate(t, path, "", "")
 	summary := collection.FilesystemSummary{
 		Roots: []string{filepath.Dir(path)}, SourceEntries: 4, SourceDirectories: 2,
-		RoutedCandidates: 1, PrunedDirectories: 3, SymlinksNotFollowed: 2,
+		RoutedCandidates: 1, PrunedDirectories: 3, SymlinksExcluded: 2,
 		QueueCapacity: 8, BackpressureEvents: 1, BackpressureDuration: 2 * time.Millisecond,
 	}
 	run := newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}, summary: summary})
@@ -339,7 +338,7 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	}
 	for key, want := range map[string]any{
 		"source_entries": 4, "routed_candidates": 1, "pruned_directories": 3,
-		"symlinks_not_followed": 2, "backpressure_events": 1,
+		"symlinks_excluded": 2, "backpressure_events": 1,
 		"candidates_count": 1, "evidence_emitted": 1,
 	} {
 		if got := status.Data[key]; got != want {
@@ -1093,36 +1092,23 @@ func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStatusUsesExactNonPolicyIssueCount(t *testing.T) {
-	const filesystemIssueDetailTestLimit = 256
-
-	symlinkIssues := make([]collection.FilesystemIssue, filesystemIssueDetailTestLimit)
-	for index := range symlinkIssues {
-		symlinkIssues[index] = collection.FilesystemIssue{Kind: collection.FilesystemIssueSymlinkNotFollowed}
-	}
-
+func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
 	tests := []struct {
 		name    string
 		summary collection.FilesystemSummary
 		want    bool
 	}{
 		{
-			name: "only expected symlink details are truncated",
-			summary: collection.FilesystemSummary{
-				IssueCount:          filesystemIssueDetailTestLimit + 1,
-				Issues:              symlinkIssues,
-				IssuesTruncated:     true,
-				SymlinksNotFollowed: filesystemIssueDetailTestLimit + 1,
-			},
-			want: false,
+			name:    "only excluded symlinks",
+			summary: collection.FilesystemSummary{SymlinksExcluded: collection.MaxStatusIssues + 1},
+			want:    false,
 		},
 		{
 			name: "one unretained coverage issue exists",
 			summary: collection.FilesystemSummary{
-				IssueCount:          filesystemIssueDetailTestLimit + 2,
-				Issues:              symlinkIssues,
-				IssuesTruncated:     true,
-				SymlinksNotFollowed: filesystemIssueDetailTestLimit + 1,
+				IssueCount:       1,
+				IssuesTruncated:  true,
+				SymlinksExcluded: collection.MaxStatusIssues + 1,
 			},
 			want: true,
 		},
@@ -1138,4 +1124,9 @@ func TestIDEAutomationStatusUsesExactNonPolicyIssueCount(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIDEAutomationStatusContract(t *testing.T) {
+	statustest.Completed(t, "ide_automation", ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}))
+	statustest.SinkFailure(t, ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}), 1)
 }

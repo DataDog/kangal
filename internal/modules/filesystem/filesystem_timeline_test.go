@@ -416,17 +416,13 @@ func TestFilesystemTimelineStreamsCoverageErrorsWithOptionalObservation(t *testi
 	}
 }
 
-func TestFilesystemTimelineExpectedSymlinkIssueDoesNotMakeStatusPartial(t *testing.T) {
+func TestFilesystemTimelineExcludedSymlinkDoesNotMakeStatusPartial(t *testing.T) {
 	metadata := newTimelineTestMetadata(t, "getattrlistbulk", timelineTestIdentity(), 5, 7, timelineTestAllBulkFields())
 	candidate := newTimelineTestCandidate(t, "/link", fs.ModeSymlink, metadata, "target", "")
 	summary := collection.FilesystemSummary{
-		IssueCount:          1,
-		SymlinksNotFollowed: 1,
-		RoutedCandidates:    1,
-		QueueCapacity:       64,
-		Issues: []collection.FilesystemIssue{{
-			Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: candidate.Path(), Error: "symlink target was not followed",
-		}},
+		SymlinksExcluded: 1,
+		RoutedCandidates: 1,
+		QueueCapacity:    64,
 	}
 	records, err := streamTimelineTest(t.Context(), newTimelineTestRun(t, &fakeTimelineFilesystemHandle{
 		deliveries: []timelineTestDelivery{{candidate: &candidate}}, summary: summary,
@@ -710,4 +706,9 @@ func timelineTestAllBulkFields() collection.FilesystemMetadataField {
 		collection.FilesystemMetadataModificationTime |
 		collection.FilesystemMetadataChangeTime |
 		collection.FilesystemMetadataBirthTime
+}
+
+func TestFilesystemTimelineStatusContract(t *testing.T) {
+	statustest.Completed(t, "filesystem_timeline", module{}, newTimelineTestRun(t, &fakeTimelineFilesystemHandle{}))
+	statustest.SinkFailure(t, module{}, newTimelineTestRun(t, &fakeTimelineFilesystemHandle{}), 1)
 }

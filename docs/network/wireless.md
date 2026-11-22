@@ -74,7 +74,7 @@ A source failed: Kangal could not read a plist file, or `system_profiler` printe
 
 ### `collection_status`
 
-The last record of the run uses the standard fields of the [status record](../status-record.md). This module adds:
+The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
 
 - `networks_emitted`, `bssids_emitted`, `airport_networks_emitted`: the number of current WiFi network, BSSID, and Airport network records written.
 - `bt_controllers_emitted`, `bt_devices_emitted`, `bt_live_details_emitted`, `bt_paired_emitted`: the number of Bluetooth controller, live device, full live source, and history entry records written.

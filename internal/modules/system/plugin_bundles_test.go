@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -21,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,7 +40,7 @@ func TestSharedPluginBundleAssessmentIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	invoked := false
-	data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
+	data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
 		invoked = true
 		data["fixture_assessment"] = "reported"
 		return os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), []byte("replaced during assessment"), 0600)
@@ -48,6 +50,41 @@ func TestSharedPluginBundleAssessmentIntegrity(t *testing.T) {
 	}
 	if data["fixture_assessment"] != "reported" {
 		t.Errorf("fixture_assessment = %v, want %q", data["fixture_assessment"], "reported")
+	}
+}
+
+// A failed SHA-1 of the bundle executable is enrichment (R20): the record
+// keeps the error text without evidence_partial, the later enrichment steps
+// still run, and the status counts the bundle in enrichment_failed_count
+// without partial.
+func TestSharedPluginBundleExecutableHashFailureIsEnrichment(t *testing.T) {
+	root := prefTestRoot(t)
+	prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+	m := prefRoots(preferencePaneRoot{Path: root, Scope: "system"})
+	sha := &prefTestSHA{digestErr: errors.New("fixture hash failure")}
+	sign := &prefTestSign{}
+	run := prefTestRun(t, m, sha, sign)
+	var records []types.Record
+	if err := m.Stream(t.Context(), run, func(record types.Record) error { records = append(records, record); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 1 {
+		t.Fatalf("bundle records = %d, want 1", len(data))
+	}
+	bundle := data[0].Data
+	if bundle["evidence_partial"] != false || bundle["executable_sha1"] != nil {
+		t.Errorf("evidence_partial = %v, want false; executable_sha1 = %v, want nil", bundle["evidence_partial"], bundle["executable_sha1"])
+	}
+	if errs, _ := bundle["errors"].([]string); !slices.Contains(errs, "fixture hash failure") {
+		t.Errorf("errors = %v, want the hash error text", bundle["errors"])
+	}
+	if bundle["executable_file"] == nil || bundle["enrichment_skipped"] != nil || len(sign.calls) != 1 || bundle["enrichment_integrity_valid"] != true {
+		t.Errorf("executable_file = %v, enrichment_skipped = %v, signing calls = %d, enrichment_integrity_valid = %v; want the executable observed and code signing run", bundle["executable_file"], bundle["enrichment_skipped"], len(sign.calls), bundle["enrichment_integrity_valid"])
+	}
+	status := prefTestStatus(t, records)
+	if status["partial"] != false || status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 {
+		t.Errorf("partial/enrichment_failed_count/evidence_partial_emitted = %v/%v/%v, want false/1/0", status["partial"], status["enrichment_failed_count"], status["evidence_partial_emitted"])
 	}
 }
 
@@ -205,7 +242,7 @@ func TestSharedPluginBundleExecutableMutationAcrossCommands(t *testing.T) {
 			} else {
 				assess = func(context.Context, string, map[string]any) error { return mutate() }
 			}
-			data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signer, assess)
+			data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signer, assess)
 			if data["evidence_partial"] != true || data["enrichment_integrity_valid"] != false {
 				t.Errorf("kind %s: partial = %v, want true; enrichment_integrity_valid = %v, want false", kind, data["evidence_partial"], data["enrichment_integrity_valid"])
 			}
@@ -510,7 +547,7 @@ func TestSharedPluginBundleRelaxedAppleXML(t *testing.T) {
 			}
 			signing := &prefTestSign{}
 			assessed := false
-			data := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
+			data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
 			if data["info_plist_sha1"] != sha1Sum(raw) {
 				t.Fatal("digest must identify original bytes")
 			}

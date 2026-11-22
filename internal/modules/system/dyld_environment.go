@@ -174,8 +174,8 @@ type dyldEnvironmentStats struct {
 	launchctlGUIScopesUnavailable int
 	dyldVariablesFound            int
 	dylibsEnriched                int
-	dylibEnrichmentsSkipped       int
-	checksumErrors                int
+	dylibEnrichmentsCapped        int
+	checksumFailed                int
 	malformedEnvironmentBlocks    int
 	plistUnparsed                 int
 	plistReadErrors               int
@@ -1027,11 +1027,12 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 			w.stats.dylibsEnriched++
 		}
 		if skippedEnrichments > 0 {
+			// The record keeps every dylib path in the variable value. The
+			// cap only stops the enrichment of more dylibs, so it does not
+			// set evidence_partial (R20).
 			data["dylib_enrichment_truncated"] = true
-			// The record lacks the enrichment of some dylibs (R5).
-			data["evidence_partial"] = true
 			data["dylib_enrichment_skipped_count"] = skippedEnrichments
-			w.stats.dylibEnrichmentsSkipped += skippedEnrichments
+			w.stats.dylibEnrichmentsCapped += skippedEnrichments
 			log.Debug().
 				Str("source_path", source.SourcePath).
 				Int("max_enrichments", maxDyldDylibEnrichments).
@@ -1041,10 +1042,6 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 		if len(dylibs) > 0 {
 			data["dylibs"] = dylibs
 		}
-	}
-	if slices.Contains(anomalyReasons, "dylib_checksum_error") {
-		// The record lacks the checksum of a dylib (R5).
-		data["evidence_partial"] = true
 	}
 	if len(anomalyReasons) > 0 {
 		slices.Sort(anomalyReasons)
@@ -1071,7 +1068,8 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 }
 
 // addStatus writes the scanned sources and the counters to the status. A
-// capped dylib enrichment and a checksum error set partial (U6).
+// capped dylib enrichment and a checksum failure are enrichment (R20): they
+// are neutral counts and do not set partial.
 func (w *dyldEnvironmentWalk) addStatus() {
 	st := w.st
 	st.Set("dyld_source_types", []string{dyldSourceLaunchd, dyldSourceAppLSEnvironment, dyldSourceShell, dyldSourceLaunchctl})
@@ -1099,8 +1097,8 @@ func (w *dyldEnvironmentWalk) addStatus() {
 	st.Add("launchctl_gui_scopes_excluded", w.stats.launchctlGUIScopesUnavailable)
 	st.Add("dyld_variables_emitted", w.stats.dyldVariablesFound)
 	st.Add("dylibs_enriched_count", w.stats.dylibsEnriched)
-	st.Add("dylib_enrichments_skipped", w.stats.dylibEnrichmentsSkipped)
-	st.Add("checksum_errors", w.stats.checksumErrors)
+	st.Add("dylib_enrichments_capped_count", w.stats.dylibEnrichmentsCapped)
+	st.Add("checksum_failed_count", w.stats.checksumFailed)
 	st.Add("malformed_environment_emitted", w.stats.malformedEnvironmentBlocks)
 	st.Add("plist_unparsed_count", w.stats.plistUnparsed)
 	st.Add("plist_read_errors", w.stats.plistReadErrors)
@@ -1261,9 +1259,11 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 		return data, reasons
 	}
 	if err != nil {
+		// The SHA-1 only adds context to the dylib record: a failure is
+		// enrichment (R20). The record keeps the error text.
 		data["checksum_error"] = err.Error()
-		w.stats.checksumErrors++
-		w.st.Issue(collection.Issue{Kind: "checksum", Path: canon, Error: err.Error()})
+		w.stats.checksumFailed++
+		w.st.Issue(collection.Issue{Kind: "enrichment", Path: canon, Error: err.Error()})
 		reasons = append(reasons, "dylib_checksum_error")
 	}
 	if err := ctx.Err(); err != nil {

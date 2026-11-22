@@ -162,10 +162,7 @@ func (m connectionsModule) collectProcessPaths(ctx context.Context, st *collecti
 		return nil, nil
 	}
 	result, err := m.runProcessPaths(ctx, pids)
-	failed, emitErr := recordCommand(ctx, st, lsofTool, processPathSource, result, err)
-	if emitErr != nil {
-		return nil, emitErr
-	}
+	failed := recordEnrichmentCommand(ctx, st, processPathSource, result, err)
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 		return nil, err
 	}

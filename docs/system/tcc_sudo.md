@@ -61,7 +61,7 @@ A source that failed as a whole: a database, `dscl` or the `/Users` listing. The
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../status-record.md) for the standard fields and the shared Unified Log fields.
+The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields and the shared Unified Log fields.
 
 This module adds:
 
@@ -92,7 +92,7 @@ Each `source_issues` entry is one home discovery issue. A record with `evidence_
 | `kind` | Meaning | Sets `partial` |
 |---|---|---|
 | `home_without_account` | A `/Users` folder that no directory-service account publishes. The module still collects its database. | No |
-| `shared_home` | Several accounts share one home. The `path` is in the `/private` form, and the `error` text is `these accounts also use this home: <names>`. | No |
+| `shared_home` | Several accounts share one home. Each other account has one issue. The `path` is the home as discovery gives it. The `account` gives the account name when it is known. The `error` text names the account. | No |
 | `home_symlink` | A directory-service home that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
 | `home_not_directory` | A directory-service home that is not a directory, for example `/dev/null`. The module does not collect its database. | Yes |
 | `home_unreadable` | A directory-service home that the no-follow walk could not read. The `error` text holds the walk error. The module does not collect its database. | Yes |
@@ -163,7 +163,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Retained cell, column name, table name in an error, envelope value and `sudo_join` value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
 | Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
-| Listed source issues | 256 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
+| Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
 | Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | The module does not store a key past the cap. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_excluded`, with no `partial`. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
@@ -1692,9 +1692,10 @@ The records below are anonymised live output. They come from a root run with Ful
         "path": "/Users/_mbsetupuser"
       },
       {
-        "error": "these accounts also use this home: daemon",
+        "account": "daemon",
+        "error": "another account uses this home, so Kangal collects it once, for that account, and not again for daemon",
         "kind": "shared_home",
-        "path": "/private/var/root"
+        "path": "/var/root"
       }
     ],
     "source_lines_read": 1,

@@ -123,6 +123,23 @@ func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine
 	return true, nil
 }
 
+// recordEnrichmentCommand writes the result of one enrichment command to
+// the status. An enrichment command only adds context to records that the
+// module already collected (R20), so its failure is not a source failure:
+// it is an issue of kind enrichment with the command line as its path, and
+// it does not set partial. Command stderr becomes an issue of kind stderr.
+// failed tells if the command failed.
+func recordEnrichmentCommand(ctx context.Context, st *collection.Status, commandLine string, result commandResult, cmdErr error) (failed bool) {
+	if result.stderr != "" {
+		st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: result.stderr})
+	}
+	if !commandFailed(ctx, cmdErr) {
+		return false
+	}
+	st.Issue(collection.Issue{Kind: "enrichment", Path: commandLine, Error: "run: " + cmdErr.Error()})
+	return true
+}
+
 type recordSpec struct {
 	module      string
 	tool        string

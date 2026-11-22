@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 // Device identifiers and coordinates below are synthetic test data.
@@ -574,4 +574,16 @@ func TestWirelessBluetoothKeyAbsent(t *testing.T) {
 		t.Error("no bluetooth_device records expected when key is absent")
 	}
 	requireWirelessStatus(t, recs)
+}
+
+func TestStatusContractWirelessDevices(t *testing.T) {
+	writeWiFiFixture(t, map[string]any{})
+	stubBluetooth(t, []byte(`{"SPBluetoothDataType":[]}`), nil)
+	m := wirelessModule{}
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "wireless_devices", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
 }

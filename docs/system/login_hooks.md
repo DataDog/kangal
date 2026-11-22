@@ -49,13 +49,13 @@ One record per run with the `profiles` command result: `profiles_command_attempt
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../status-record.md), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../ARCHITECTURE.md#status-record), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
 
 A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status fields](../status-record.md).
+The last record of the run. It uses the [standard status fields](../ARCHITECTURE.md#status-record).
 
 This module adds:
 
@@ -898,8 +898,8 @@ The file and hook excerpts are not from that run.
     "homes_excluded": 2,
     "source_issue_count": 37,
     "source_issues": [
-      {"kind": "shared_home", "path": "/var/root", "account": "daemon", "error": ""},
-      {"kind": "shared_home", "path": "/var/virusmails", "account": "_amavisd", "error": ""},
+      {"kind": "shared_home", "path": "/var/root", "account": "daemon", "error": "another account uses this home, so Kangal collects it once, for that account, and not again for daemon"},
+      {"kind": "shared_home", "path": "/var/virusmails", "account": "_amavisd", "error": "another account uses this home, so Kangal collects it once, for that account, and not again for _amavisd"},
       {"kind": "stat", "path": "/private/var/root/Library/Preferences/com.apple.loginwindow.plist", "error": "lstat /private/var/root/Library/Preferences/com.apple.loginwindow.plist: permission denied"}
     ]
   }

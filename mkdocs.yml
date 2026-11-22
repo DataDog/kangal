@@ -49,7 +49,6 @@ nav:
     - Overview: index.md
     - Contributing: CONTRIBUTING.md
     - Architecture: ARCHITECTURE.md
-    - Status Record: status-record.md
     - Releases: RELEASES.md
     - Activity:
       - utmpx: activity/utmpx.md

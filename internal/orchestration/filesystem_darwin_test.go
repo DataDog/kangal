@@ -128,11 +128,12 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEConsumers(t *testing.T) {
 		if result.summary.PrunedDirectories != 3 {
 			t.Errorf("%s pruned directories = %d, want 3", name, result.summary.PrunedDirectories)
 		}
-		if result.summary.SymlinksNotFollowed != 2 {
-			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksNotFollowed)
+		if result.summary.SymlinksExcluded != 2 {
+			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksExcluded)
 		}
-		if result.summary.IssueCount != 2 || result.summary.IssuesTruncated {
-			t.Errorf("%s issue summary = %+v, want two retained issues", name, result.summary)
+		// An excluded symlink is a counter, not an issue.
+		if result.summary.IssueCount != 0 || len(result.summary.Issues) != 0 || result.summary.IssuesTruncated {
+			t.Errorf("%s issue summary = %+v, want no issues", name, result.summary)
 		}
 		if !slices.Equal(result.summary.Roots, []string{root}) {
 			t.Errorf("%s roots = %v, want %v", name, result.summary.Roots, []string{root})
@@ -253,11 +254,11 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 			t.Errorf("IDE candidate %q interests = %v", candidate.Path(), got)
 		}
 	}
-	if npm.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("npm symlinks not followed = %d, want 1", npm.summary.SymlinksNotFollowed)
+	if npm.summary.SymlinksExcluded != 1 {
+		t.Errorf("npm symlinks not followed = %d, want 1", npm.summary.SymlinksExcluded)
 	}
-	if ide.summary.SymlinksNotFollowed != 0 {
-		t.Errorf("IDE symlinks not followed = %d, want 0 below its pruned node_modules", ide.summary.SymlinksNotFollowed)
+	if ide.summary.SymlinksExcluded != 0 {
+		t.Errorf("IDE symlinks not followed = %d, want 0 below its pruned node_modules", ide.summary.SymlinksExcluded)
 	}
 }
 
@@ -892,8 +893,8 @@ func TestFilesystemSourceRoutesNonDirectoryNPMScopeWithoutFollowingTarget(t *tes
 	if brokenCandidate.Path() == "" || brokenCandidate.Type().IsDir() || brokenCandidate.Type()&fs.ModeSymlink != 0 {
 		t.Errorf("non-directory scope candidate = %+v", brokenCandidate)
 	}
-	if got.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("symlinks not followed = %d, want one", got.summary.SymlinksNotFollowed)
+	if got.summary.SymlinksExcluded != 1 {
+		t.Errorf("symlinks not followed = %d, want one", got.summary.SymlinksExcluded)
 	}
 	for _, path := range visited {
 		if path == targetScope || strings.HasPrefix(path, targetScope+string(filepath.Separator)) ||
@@ -1387,34 +1388,19 @@ func TestFilesystemWalkIssuesRespectConsumerPruning(t *testing.T) {
 	}
 }
 
-func TestFilesystemIssueRetentionPrioritizesNonSymlinkFailures(t *testing.T) {
+func TestFilesystemIssueRetentionKeepsHead(t *testing.T) {
 	consumer := &filesystemConsumer{}
 	source := &filesystemSource{issueLimit: 2}
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/first-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/second-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind:  collection.FilesystemIssueWalk,
-		Path:  "/unreadable",
-		Error: fs.ErrPermission.Error(),
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/later-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind:  collection.FilesystemIssueStat,
-		Path:  "/missing",
-		Error: fs.ErrNotExist.Error(),
-	}, nil, false)
+	for _, issue := range []collection.FilesystemIssue{
+		{Kind: collection.FilesystemIssueWalk, Path: "/unreadable", Error: fs.ErrPermission.Error()},
+		{Kind: collection.FilesystemIssueStat, Path: "/missing", Error: fs.ErrNotExist.Error()},
+		{Kind: collection.FilesystemIssueReadlink, Path: "/later", Error: fs.ErrNotExist.Error()},
+	} {
+		source.addIssue(consumer, issue, nil, false)
+	}
 
-	if consumer.stats.issueCount != 5 {
-		t.Errorf("issue count = %d, want 5", consumer.stats.issueCount)
+	if consumer.stats.issueCount != 3 {
+		t.Errorf("issue count = %d, want 3", consumer.stats.issueCount)
 	}
 	if len(consumer.stats.issues) != 2 {
 		t.Fatalf("retained issue count = %d, want 2", len(consumer.stats.issues))
@@ -1468,7 +1454,7 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 			return fn(missing, filesystemTestDirEntry{name: "tasks.json", typeMode: fs.ModeSymlink}, nil)
 		},
 		2,
-		2,
+		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1492,11 +1478,16 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 	if candidate.ObservationError() == "" || candidate.Type()&fs.ModeSymlink == 0 {
 		t.Errorf("candidate = type %v observation error %q", candidate.Type(), candidate.ObservationError())
 	}
-	if got.summary.IssueCount != 3 || len(got.summary.Issues) != 2 || !got.summary.IssuesTruncated {
-		t.Errorf("issue summary = %+v, want 3 exact and 2 retained", got.summary)
+	for _, issue := range got.summary.Issues {
+		if issue.Kind == "symlink_not_followed" {
+			t.Errorf("issue = %+v, want no issue for an excluded symlink", issue)
+		}
 	}
-	if got.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("symlinks not followed = %d, want 1", got.summary.SymlinksNotFollowed)
+	if got.summary.IssueCount != 2 || len(got.summary.Issues) != 1 || !got.summary.IssuesTruncated {
+		t.Errorf("issue summary = %+v, want 2 exact and 1 retained", got.summary)
+	}
+	if got.summary.SymlinksExcluded != 1 {
+		t.Errorf("symlinks not followed = %d, want 1", got.summary.SymlinksExcluded)
 	}
 }
 

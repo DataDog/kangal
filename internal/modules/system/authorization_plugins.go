@@ -912,9 +912,11 @@ func (w *authPluginsWalk) processEntry(ctx context.Context, dir authPluginsDir, 
 
 	if isBundle {
 		signing := checkBundleSigning(ctx, w.codeSign, path)
+		// Code signing is enrichment (R20): a failed check loses no plugin
+		// evidence, so it does not set evidence_partial. signing_detail
+		// keeps the error text.
 		if signing.status == signingFailed {
 			w.stats.signingFailed++
-			data["evidence_partial"] = true
 		}
 		data["signing_status"] = signing.status
 		data["signing_verified"] = false // metadata inspection never performs cryptographic verification
@@ -1244,7 +1246,7 @@ func (w *authPluginsWalk) addStatus() {
 	st.Add("plugins_count", w.stats.plugins)
 	st.Add("entries_emitted", w.stats.entries)
 	st.Add("symlinks_count", w.stats.symlinks)
-	st.Add("signing_errors", w.stats.signingFailed)
+	st.Add("signing_failed_count", w.stats.signingFailed)
 	st.Add("entry_read_errors", w.stats.unreadable)
 	st.Add("mechanisms_count", w.stats.mechanisms)
 	st.Add("orphans_emitted", w.stats.orphans)

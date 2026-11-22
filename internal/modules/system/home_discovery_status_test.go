@@ -53,7 +53,7 @@ func TestAddHomeDiscovery(t *testing.T) {
 		t.Errorf("accounts_excluded = %v, homes_excluded = %v, want 4 and 2", data["accounts_excluded"], data["homes_excluded"])
 	}
 	wantIssues := []map[string]any{
-		{"kind": "shared_home", "path": "/h/shared_home", "error": "shared_home error", "account": "bob"},
+		{"kind": "shared_home", "path": "/h/shared_home", "error": "another account uses this home, so Kangal collects it once, for that account, and not again for shared_home error", "account": "bob"},
 		{"kind": "home_without_account", "path": "/h/home_without_account", "error": "home_without_account error"},
 		{"kind": "unusable_uid", "path": "/h/unusable_uid", "error": "unusable_uid error"},
 	}

@@ -39,9 +39,6 @@ func (m exampleModule) Stream(
 			// Open, read and parse the candidate here (ACQ-2), adding its
 			// fields to data; record a failure inline, as <stage>_error with
 			// evidence_partial, and count it with st.Add and st.Issue (OUT-7).
-			// A decode failure with the raw bytes kept in full has no
-			// evidence_partial and counts in unparsed_count. A candidate out
-			// of scope by design goes through st.Excluded.
 			// username stays "" unless the specification names its source;
 			// consumer roots come from the provider, not ACQ-6.
 			username := ""
@@ -61,15 +58,11 @@ func (m exampleModule) Stream(
 }
 ```
 
-`st.AddFilesystemSummary` writes the OUT-4 walker key set. It merges
-`summary.Issues` into `source_issues` and `summary.IssueCount` into
-`source_issue_count`. It records `summary.PrepareError` or
-`summary.WalkError` as `prepare: <text>` or `walk: <text>` in
-`source_errors["filesystem"]`
+`st.AddFilesystemSummary` writes the OUT-4 walker key set, the walker
+issues and a prepare or walk failure
 ([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)).
-It sets `partial` when the summary reports more issues than
-`summary.SymlinksNotFollowed`; the summary's scope counters are OUT-4
-exceptions. Do not copy any of these keys by hand.
+Do not copy these keys by hand. An excluded symlink
+(`summary.SymlinksExcluded`) is not an issue.
 
 Author steps; the contract is
 [Darwin filesystem streaming](../../../references/kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)

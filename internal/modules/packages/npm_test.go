@@ -23,11 +23,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 type fakeNPMFilesystemHandle struct {
@@ -564,10 +563,11 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 	fields := map[string]bool{}
 	for _, record := range ordinary {
 		// A manifest that does not parse keeps its raw bytes, so the parse
-		// failure alone does not make its record partial (R4). This
-		// record is partial because of its installed_by lookup error.
-		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != true {
-			t.Errorf("partial record lacks complete provenance: %#v", record.Data)
+		// failure does not make its record partial (R4). Its failed
+		// installed_by lookup is enrichment and does not either (R20).
+		wantPartial := record.Data["parse_error"] == nil
+		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != wantPartial {
+			t.Errorf("record lacks complete provenance or has evidence_partial != %t: %#v", wantPartial, record.Data)
 		}
 		for _, field := range []string{"observation_error", "read_error", "parse_error", "validation_errors", "non_regular_reason"} {
 			if _, ok := record.Data[field]; ok {
@@ -581,7 +581,7 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 		}
 	}
 	status := statuses[0].Data
-	if status["partial"] != true || status["evidence_partial_emitted"] != 5 || status["manifest_unparsed_count"] != 1 || status["validation_errors"] != 1 {
+	if status["partial"] != true || status["evidence_partial_emitted"] != 4 || status["manifest_unparsed_count"] != 1 || status["validation_errors"] != 1 {
 		t.Errorf("status = %#v", status)
 	}
 	observationError, ok := ordinary[0].Data["observation_error"].(string)
@@ -1067,13 +1067,18 @@ func TestNPMStreamPreservesCachedInstalledByLookupFailures(t *testing.T) {
 		if got := record.Data["installed_by_lookup_error"]; got != firstError {
 			t.Errorf("installed_by_lookup_error = %#v, want cached %q", got, firstError)
 		}
-		if got := record.Data["evidence_partial"]; got != true {
-			t.Errorf("evidence_partial = %#v, want true", got)
+		// installed_by is enrichment (R20): its failure loses no package
+		// evidence.
+		if got := record.Data["evidence_partial"]; got != false {
+			t.Errorf("evidence_partial = %#v, want false", got)
 		}
 	}
 	status := statuses[0].Data
-	if status["installed_by_lookup_errors"] != 2 || status["evidence_partial_emitted"] != 2 || status["partial"] != true {
-		t.Errorf("status = %#v, want two cached lookup failures", status)
+	if status["installed_by_lookup_failed_count"] != 2 || status["evidence_partial_emitted"] != 0 || status["partial"] != false {
+		t.Errorf("status = %#v, want two cached lookup failures and no partial", status)
+	}
+	if _, ok := status["installed_by_lookup_errors"]; ok {
+		t.Errorf("status = %#v, want no installed_by_lookup_errors", status)
 	}
 }
 
@@ -1128,7 +1133,7 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 				t.Fatal("child package record is absent")
 			}
 			lookupError, ok := childRecord.Data["installed_by_lookup_error"].(string)
-			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != true ||
+			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != false ||
 				!ok || !strings.Contains(lookupError, "installed-by cache limit") {
 				t.Errorf("child attribution evidence = %#v, want bounded path fallback", childRecord.Data)
 			}
@@ -1137,9 +1142,9 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 			}
 
 			status := statuses[0].Data
-			if status["packages_emitted"] != 2 || status["evidence_partial_emitted"] != 1 ||
-				status["installed_by_lookup_errors"] != 1 || status["partial"] != true {
-				t.Errorf("status = %#v, want one partial child attribution", status)
+			if status["packages_emitted"] != 2 || status["evidence_partial_emitted"] != 0 ||
+				status["installed_by_lookup_failed_count"] != 1 || status["partial"] != false {
+				t.Errorf("status = %#v, want one failed child attribution and no partial", status)
 			}
 		})
 	}
@@ -1464,4 +1469,9 @@ func assertNPMContext(t *testing.T, record types.Record, dependency bool, instal
 	if !strings.HasSuffix(record.Data["manifest_path"].(string), npmManifestName) || record.Data["manifest_sha1"] == "" {
 		t.Errorf("manifest evidence = %#v", record.Data)
 	}
+}
+
+func TestNPMPackagesStatusContract(t *testing.T) {
+	statustest.Completed(t, "npm_packages", module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}))
+	statustest.SinkFailure(t, module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), 1)
 }

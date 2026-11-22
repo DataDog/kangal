@@ -30,11 +30,11 @@ One process-path fragment that did not parse. The record keeps `parse_error` and
 
 ### `collection_error`
 
-An `lsof` command failed and printed no output. The record has `source` (`lsof`), `path` (the command string) and `error`. A command failure does not mean that no sockets exist. When the command fails but prints output, Kangal parses the output and writes no `collection_error` record.
+The socket `lsof` command failed and printed no output. The record has `source` (`lsof`), `path` (the command string) and `error`. A command failure does not mean that no sockets exist. When the command fails but prints output, Kangal parses the output and writes no `collection_error` record.
 
 ### `collection_status`
 
-The last record of the run uses the standard fields of the [status record](../status-record.md). This module adds:
+The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
 
 - `source`: the socket command string.
 - `sockets_emitted`: the number of socket records written.
@@ -42,7 +42,7 @@ The last record of the run uses the standard fields of the [status record](../st
 - `malformed_process_paths_emitted`: the number of `malformed_process_path` records. Each record keeps its raw fields, so this count does not set `partial`.
 - `process_paths_cached_count`: the number of processes with a cached executable path.
 
-The `source_errors` key of both commands is `lsof`. The text starts with `run: `. Command stderr becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`.
+The `source_errors` key of the socket command is `lsof`. The text starts with `run: `. The process-path lookup is enrichment. When it fails, Kangal writes a `source_issues` entry of kind `enrichment`, with the command string as its `path` and an error text that starts with `run: `. That issue does not set `partial`. Command stderr becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`.
 
 ## Data formatting
 

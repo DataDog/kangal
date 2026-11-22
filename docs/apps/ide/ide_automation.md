@@ -33,11 +33,11 @@ A prepare or walk failure of the shared walker has no `collection_error` record.
 
 ### `collection_status`
 
-The module writes the standard [status record](../../status-record.md) as its last record.
+The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `candidates_count`: candidates that the module started to process.
 - `evidence_emitted`: candidate records written.
 - `observation_errors`: candidates with an observation error.
@@ -48,7 +48,7 @@ This module adds:
 - `truncated_files_skipped`: files larger than the 8 MiB retained prefix. The content after the prefix is not in the output.
 - `integrity_errors`: identity and read-length issues of all candidates.
 
-A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although its walker `symlink_not_followed` issue alone does not.
+A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although the walker `symlinks_excluded` counter alone does not.
 
 ## Data formatting
 

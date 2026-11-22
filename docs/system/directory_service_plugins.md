@@ -38,11 +38,11 @@ Raw output from the current odutil diagnostic, with capture and command errors.
 
 ### `collection_error`
 
-One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../status-record.md) page describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
+One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../status-record.md) page describes the standard fields.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
 
 This module adds:
 
@@ -58,6 +58,8 @@ This module adds:
 | `loaded_reports_emitted` | `loaded_modules_report` records written. |
 | `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
+| `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 ### `evidence_chunk`
 
@@ -149,7 +151,7 @@ SHA-1 of the full original byte stream. Null unless the read and integrity check
 
 **Source:** Hash service
 
-SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.executable_file`](#dataexecutable_file).
+SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.executable_file`](#dataexecutable_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.info_plist_decode_mode`
 
@@ -204,7 +206,7 @@ Reported signing map, or null when enrichment did not run
 Signing diagnostics are in `data.errors`, not in the signing map.
 An ad hoc signature can have no certificate authority chain. A path or identifier prefix does not prove Apple origin. No notarization or signature-verification claim is made. The separate diagnostic report below supplies current reported loaded state only.
 
-External bundle commands require a complete stable plist dictionary and a safely observed and hashed declared executable. Incomplete, refused, malformed, or oversized sources skip these commands. `enrichment_skipped` records the reason and `code_signing` remains unavailable.
+External bundle commands require a complete stable plist dictionary and a safely observed declared executable. A failed executable hash does not skip these commands. Incomplete, refused, malformed, or oversized sources skip these commands. `enrichment_skipped` records the reason and `code_signing` remains unavailable.
 
 ### `data.enrichment_integrity_valid`
 
@@ -218,7 +220,7 @@ This does not prove cryptographic signature validity or full parsing. Raw assess
 
 **Source:** Derived
 
-True when a bundle or loaded-module report record has an unavailable or failed part. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, or a bundle symbolic link that Kangal does not follow does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 

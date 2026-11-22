@@ -19,12 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 func TestParseShellHistoryBashFormats(t *testing.T) {
@@ -1201,4 +1200,17 @@ func TestShellHistoryRegistrationAndGroups(t *testing.T) {
 	if slices.Contains(persistence, shellHistoryModuleName) {
 		t.Errorf("forensic/persistence group unexpectedly contains shell_history: %v", persistence)
 	}
+}
+
+func TestStatusContractShellHistory(t *testing.T) {
+	m := shellHistoryFixtureModule()
+	rec := statustest.Completed(t, "shell_history", m, newTestCollectionRun(m))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a run without homes", rec.Data["partial"])
+	}
+}
+
+func TestStatusContractShellHistorySinkFailure(t *testing.T) {
+	m := shellHistoryFixtureModule()
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

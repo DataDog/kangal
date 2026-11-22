@@ -19,11 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 // setHomes points collection at fixture homes for the duration of one test.
@@ -1382,4 +1381,14 @@ func TestModuleRegistrationMetadata(t *testing.T) {
 	if m.Description() == "" {
 		t.Error("Description() is empty")
 	}
+}
+
+// TestClaudeTranscriptsStatusContract runs the shared status checks on one
+// empty fixture home.
+func TestClaudeTranscriptsStatusContract(t *testing.T) {
+	setHomes(t, t.TempDir())
+	m := module{}
+	run := newTestCollectionRun(t, m)
+	statustest.Completed(t, "claude_transcripts", m, run)
+	statustest.SinkFailure(t, m, run, 1)
 }

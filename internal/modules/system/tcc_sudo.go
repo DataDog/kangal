@@ -97,10 +97,6 @@ const (
 	// never silently dropped.
 	tccMaxRowsPerDatabase = 4096
 
-	// tccMaxDiscoveryIssues is the BOUNDS issues-listed limit on the status
-	// record's source_issues.
-	tccMaxDiscoveryIssues = 256
-
 	// maxTCCSudoIdentifierBytes is the longest table name interpolated into
 	// SQL (an approved specification exception).
 	maxTCCSudoIdentifierBytes = 128
@@ -2320,7 +2316,8 @@ func (tccSudoModule) buildScopes(ctx context.Context) ([]tccSudoScope, []dsclDis
 		if i > 0 && tccLowerAccountUID(scope, scopes[i]) {
 			dropped, scopes[i] = scopes[i], scope
 		}
-		discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: tccHomeOf(key), Reason: "shared_home", ParseError: tccAccountLabel(dropped)})
+		// The issue has the home as discovery reports it (sharedHomeIssue).
+		discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: tccHomeOf(dropped.path), Reason: "shared_home", Account: dropped.username, ParseError: tccAccountLabel(dropped)})
 	}
 	homes, issues := tccUserHomes(ctx)
 	discoveryIssues = append(discoveryIssues, issues...)
@@ -2505,6 +2502,7 @@ type tccSourceIssue struct {
 	kind    string
 	path    string
 	err     string
+	account string
 	partial bool
 }
 
@@ -2532,7 +2530,7 @@ type tccDiscovery struct {
 //     counted in homes_excluded;
 //   - a home found only on the filesystem, still collected, is a
 //     home_without_account issue that does not set partial;
-//   - a shared database is one shared_home issue per home, listing every
+//   - a shared database is one shared_home issue (sharedHomeIssue) for each
 //     account not collected as its owner, which does not set partial;
 //   - any other home that was not collected (a symlinked home, the
 //     /dev/null home, or a home that is not a directory or fails the
@@ -2554,8 +2552,6 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 		}
 	}
 	var dsclErr string
-	shared := map[string][]string{}
-	var sharedHomes []string
 	for _, issue := range raw {
 		switch issue.Reason {
 		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed":
@@ -2570,11 +2566,8 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 		case "users_shared", "users_entry_not_directory":
 			d.homesExcluded++
 		case "shared_home":
-			home := homeKey(issue.Home)
-			if _, ok := shared[home]; !ok {
-				sharedHomes = append(sharedHomes, home)
-			}
-			shared[home] = append(shared[home], tccSharedAccount(issue))
+			shared := sharedHomeIssue(issue)
+			d.issues = append(d.issues, tccSourceIssue{kind: shared.Kind, path: shared.Path, err: shared.Error, account: shared.Account})
 		case "home_without_account":
 			// Reported once, by the refusal buildScopes recorded, when the
 			// home was refused.
@@ -2607,23 +2600,7 @@ func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDi
 	if dsclErr != "" {
 		d.failures = append([]tccSourceFailure{{key: "dscl", err: dsclErr, path: "/usr/bin/dscl"}}, d.failures...)
 	}
-	for _, home := range sharedHomes {
-		d.issues = append(d.issues, tccSourceIssue{kind: "shared_home", path: home,
-			err: "these accounts also use this home: " + strings.Join(shared[home], ", ")})
-	}
 	return d
-}
-
-// tccSharedAccount names an account dropped from a shared database: the
-// label buildScopes recorded, or the directory-service record's name.
-func tccSharedAccount(issue dsclDiscoveryIssue) string {
-	switch {
-	case issue.ParseError != "":
-		return issue.ParseError
-	case issue.Account != "":
-		return issue.Account
-	}
-	return "uid " + issue.UIDRaw
 }
 
 // tccIssueText is the error text of one source issue: what happened, the
@@ -3624,7 +3601,7 @@ func addTCCStatus(st *collection.Status, stats *tccSudoStats) {
 	// shared_home and home_without_account lose no evidence, so they do not
 	// set partial. The other kinds do: a home's database was not collected.
 	for _, issue := range stats.sourceIssues {
-		st.Issue(collection.Issue{Kind: issue.kind, Path: issue.path, Error: issue.err})
+		st.Issue(collection.Issue{Kind: issue.kind, Path: issue.path, Error: issue.err, Account: issue.account})
 	}
 }
 

@@ -3129,3 +3129,26 @@ func stderrIssueTexts(data map[string]any) []string {
 	}
 	return texts
 }
+
+// minimalProcessModule lists one process and no descriptor. A ps snapshot
+// without a row is a failed run, so the fixture has one row.
+func minimalProcessModule() processModule {
+	return processModule{
+		psStructuredRunner: runnerFrom("  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"),
+		psArgsRunner:       runnerFrom(psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")),
+		lsofRunner:         runnerFrom(""),
+	}
+}
+
+func TestStatusContractProcess(t *testing.T) {
+	m := minimalProcessModule()
+	rec := statustest.Completed(t, "process", m, newTestCollectionRun(m))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", rec.Data["partial"])
+	}
+}
+
+func TestStatusContractProcessSinkFailure(t *testing.T) {
+	m := minimalProcessModule()
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}

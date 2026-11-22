@@ -46,7 +46,7 @@ it writes to the progress display (the observer). The display marks a module
 as partial when its `collection_status` record has `partial: true`. It reads
 the reasons from the standard status fields through `collection.PartialReasons`.
 A module does not write a separate list of reasons
-([status record](status-record.md)). The display writes to the terminal outside its lock. Thus, while modules run, a slow
+([status record](#status-record)). The display writes to the terminal outside its lock. Thus, while modules run, a slow
 terminal cannot slow the records or the scheduler.
 
 The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps
@@ -69,8 +69,10 @@ These calls use no other module permit.
 A preparation failure does not start the source worker. Its consumers can emit
 status or partial evidence from terminal summaries. A running source failure
 unblocks its consumers. Final collection statistics include their failures.
+A source that cancellation stops is not a failed source, and its consumers
+are not failed modules.
 Each consumer status record gives the failed provider stage in `source_errors["filesystem"]`
-or `source_errors["unified_log"]` ([status record](status-record.md)).
+or `source_errors["unified_log"]` ([status record](#status-record)).
 The consumer does not write a `collection_error` record for a provider failure.
 
 See the [planner](https://github.com/DataDog/kangal/blob/main/internal/orchestration/plan.go) and
@@ -139,6 +141,26 @@ is uncapped even though source and consumer queues have fixed capacities.
 An `all` collection includes the timeline and can produce millions of records
 and multiple gigabytes.
 
+**Status keys**
+
+A module that reads the walker adds these keys to its status record. The
+walker issues join `source_issues` and `source_issue_count`. A prepare or
+walk failure goes to `source_errors["filesystem"]`.
+
+| Key | Meaning |
+|---|---|
+| `source_roots` | The roots that the walker searched. |
+| `source_entries` | The entries that the walker found. |
+| `source_directories` | The directories that the walker read. |
+| `routed_candidates` | The entries that the walker sent to this module. |
+| `pruned_directories` | The directories that the walker did not enter, by design. |
+| `symlinks_excluded` | The symbolic links that the walker did not follow, by design. |
+| `mount_boundaries_not_descended` | The mount points that the walker did not enter, by design. |
+| `firmlink_duplicates_not_descended` | The firmlink paths that the walker did not enter again, by design. |
+| `queue_capacity` | The size of the queue between the walker and the module. |
+| `backpressure_events` | The number of times that the walker waited for the module. |
+| `backpressure_duration_ms` | The total time that the walker waited for the module. |
+
 See the [filesystem provider](https://github.com/DataDog/kangal/blob/main/internal/orchestration/filesystem_darwin.go) for acquisition and routing implementation.
 
 ## Shared Unified Log provider
@@ -157,6 +179,34 @@ malformed line not routed to it. See the [Unified Log provider contract](https:/
 Source counts and routed counts have different meanings. A broad or combined
 trailer count is not a focused device count. The last consumer release cancels and reaps the process.
 The query has no provider-specific timeout; the collection context can cancel it.
+
+**Status keys**
+
+A module that reads the provider adds these keys to its status record. A
+failed phase goes to `source_errors["unified_log"]`, for example
+`"read: …"`. A reported count that is not an integer gives an issue of kind
+`reported_count_unparsed`.
+
+| Key | Meaning |
+|---|---|
+| `query_scope` | The query interests, separated by commas. |
+| `query_end` | The end time of the query, in RFC 3339 format. |
+| `invocation` | The `log` command that the provider ran. |
+| `source_lines_read` | The lines that the provider read. |
+| `source_entries` | The log entries that the provider decoded. |
+| `source_malformed` | The lines that the provider could not decode. |
+| `source_trailers` | The trailer lines from `log`. |
+| `routed_lines` | The lines that the provider sent to this module. |
+| `routed_entries` | The entries that the provider sent to this module. |
+| `routed_malformed` | The lines that the provider could not decode and sent to this module. |
+| `routed_trailers` | The trailer lines that the provider sent to this module. |
+| `unroutable_malformed` | The lines that the provider could not decode or send to a module. |
+| `queue_capacity` | The size of the queue between the provider and the module. |
+| `backpressure_events` | The number of times that the provider waited for the module. |
+| `backpressure_duration_ms` | The total time that the provider waited for the module. |
+| `source_reported_count` | The count that `log` reported, only when it reported one. |
+| `stderr` | The `stderr` text of `log`, only when there is some. |
+| `stderr_truncated` | `true` when Kangal cut the `stderr` text. This sets `partial`. |
 
 See the [Unified Log provider](https://github.com/DataDog/kangal/blob/main/internal/orchestration/unified_log_darwin.go) for query and routing implementation.
 
@@ -190,6 +240,76 @@ writer. A second goroutine sends the debug log records to the same writer.
 Record delivery runs while modules collect. The orchestrator does not
 keep the full collection. `show` writes its module's callback records directly
 to stdout.
+
+## Status record
+
+Each module writes one `collection_status` record for each run. It is the
+last record of the module. The module writes it when it completes, fails
+or stops. All modules use the same standard fields from
+[`collection.Status`](https://github.com/DataDog/kangal/blob/main/internal/collection/status.go).
+Module pages give only the fields that the module adds.
+
+When the writer rejects a record, the module stops and writes no status
+record. A module without a status record did not finish. A missing status
+record does not show that the module found no evidence.
+
+| Field | Meaning |
+|---|---|
+| `termination` | `completed`, `cancelled` or `failed`. |
+| `partial` | `true` when some evidence is missing. Kangal sets it from the other fields. |
+| `records_emitted` | The number of records before the status record. |
+| `evidence_partial_emitted` | The number of records with `evidence_partial: true`. |
+| `source_errors` | A map from each failed source to its error text, as `<stage>: <error>`. The key is a path, a tool name, a provider name or `home_discovery`. Present only when a source failed. |
+| `source_issues` | A sample of up to 1,024 issues about single items. Each issue has `kind`, `path`, `error` and, when the issue belongs to one account, `account`. Present only when there is an issue. |
+| `source_issue_count` | The number of all issues, also the issues that are not in the sample. |
+| `source_issues_truncated` | `true` when the sample does not list all the issues. |
+
+To keep the status record under the output limit of 920 KiB, Kangal
+removes issues from the end of `source_issues`, and
+`source_issues_truncated` and `source_issue_count` stay correct.
+
+Each other integer field is a counter. Its suffix gives its meaning:
+
+| Suffix | Meaning | Sets `partial` |
+|---|---|---|
+| `_emitted` | The records of one kind that the module wrote. | No |
+| `_errors` | The items that failed, for example files that Kangal could not read. | Yes, above 0 |
+| `_skipped` | The items that a limit or a condition left out. | Yes, above 0 |
+| `_excluded` | The items that are absent or out of scope by design. | No |
+| `_count` | A neutral count. | No |
+
+A measurement ends in its unit, for example `_ms` or `_bytes`. The
+filesystem walker and Unified Log key sets have no suffix.
+
+`partial` is `true` when one or more of these conditions is true:
+`termination` is not `completed`, a source failed, an `_errors` or
+`_skipped` counter is above 0, an issue loses evidence, a record has
+`evidence_partial: true`, or Kangal cut the Unified Log `stderr` text.
+These do not set `partial`: an `_excluded` counter, an item whose raw bytes
+Kangal kept, a failed enrichment, and a symbolic link that Kangal leaves
+out by design. The issue kinds `shared_home`, `home_without_account`,
+`stderr`, `reported_count_unparsed` and `enrichment` keep the evidence.
+
+A source that fails because the run stopped gets no `source_errors` entry.
+A specific cause, for example `signal: interrupt`, goes under
+`source_errors["context"]`.
+
+All modules write two shared record kinds before the status record:
+
+- `collection_error`: one record for each source that failed as a whole.
+  It has `source` (the same key as in `source_errors`), `error` as
+  `<stage>: <error>`, and `path` when there is one. A single item that
+  fails keeps its own record with `evidence_partial: true`.
+  A failed shared provider, a failed command that gave usable output and
+  a source that failed because the run stopped also get no
+  `collection_error` record.
+- `excluded_entry`: one record for each path that the module found but
+  does not collect by design. It has `path` and `reason`. The module counts
+  it in an `_excluded` counter.
+
+These three record kinds have the same `event_time` and `collected` time.
+Their `event_time_desc` is `collection_time (status record)`,
+`collection_time (source error)` or `collection_time (excluded entry)`.
 
 ## Error isolation
 
@@ -356,7 +476,7 @@ this check. Connected Devices applies a separate local-path allowlist.
 
 A `dscl` command or decode failure and a `/Users` listing failure are whole-source
 errors. For each one, the module writes a `collection_error` record and a
-`source_errors` entry in its status record ([status record](status-record.md)).
+`source_errors` entry in its status record ([status record](#status-record)).
 Collection continues with the available homes. An empty decoded `dscl`
 result is not a source failure.
 
@@ -364,7 +484,7 @@ The modules with discovery status use these common issue kinds:
 
 | `kind` | Meaning |
 |---|---|
-| `shared_home` | Several accounts give this home. Each other account has an issue whose `account` gives its directory-service name. |
+| `shared_home` | Several accounts give this home. Each other account has an issue whose `account` gives its directory-service name. The `path` is the home as discovery gives it. The `error` text names the account. |
 | `home_without_account` | Only the file system gives this home. No issue of this kind is reported when `dscl` fails. |
 | `home_symlink` | The home path is a symlink. Discovery does not follow it. |
 | `home_not_directory` | The home path is not a directory. |

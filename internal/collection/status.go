@@ -45,7 +45,7 @@ const (
 	// true. Emit writes it. Add must not write it.
 	EvidencePartialCounter = "evidence_partial_emitted"
 	// MaxStatusIssues is the largest number of entries in source_issues.
-	MaxStatusIssues = 256 // BOUNDS
+	MaxStatusIssues = 1024 // BOUNDS
 	// TerminationCompleted means the module ran to its end.
 	TerminationCompleted = "completed"
 	// TerminationCancelled means the context stopped the module.
@@ -100,7 +100,6 @@ var (
 
 	// keptEvidenceIssueKinds are the issue kinds that lose no evidence.
 	keptEvidenceIssueKinds = map[string]bool{
-		"symlink_not_followed":    true,
 		"shared_home":             true,
 		"home_without_account":    true,
 		"stderr":                  true,
@@ -499,7 +498,7 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		"source_directories":                sum.SourceDirectories,
 		"routed_candidates":                 sum.RoutedCandidates,
 		"pruned_directories":                sum.PrunedDirectories,
-		"symlinks_not_followed":             sum.SymlinksNotFollowed,
+		"symlinks_excluded":                 sum.SymlinksExcluded,
 		"mount_boundaries_not_descended":    sum.MountBoundariesNotDescended,
 		"firmlink_duplicates_not_descended": sum.FirmlinkDuplicatesNotDescended,
 		"queue_capacity":                    sum.QueueCapacity,
@@ -510,7 +509,7 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		s.sampleIssueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
 	}
 	s.issueCount += max(sum.IssueCount, len(sum.Issues))
-	if sum.IssueCount > sum.SymlinksNotFollowed {
+	if sum.IssueCount > 0 {
 		s.filesystemLossy = true
 	}
 	if sum.PrepareError != "" {

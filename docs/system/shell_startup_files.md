@@ -33,7 +33,7 @@ One startup candidate or referenced file. Some paths have a file record although
 
 ### `collection_error`
 
-A whole source that Kangal could not read. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. There are two types:
+A whole source that Kangal could not read. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. There are two types:
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A path source failed. The source is a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
@@ -48,7 +48,7 @@ A startup directory that is a symbolic link to a file or to no file. A shell doe
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../status-record.md).
+The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record).
 
 This module adds these fields. The [field reference](#field-reference) describes each field.
 

@@ -19,12 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
+	"howett.net/plist"
 )
 
 type dyldTestSHA1Handle struct{}
@@ -289,8 +288,8 @@ func (h *dyldCancellingSHA1Handle) Digest(ctx context.Context, _ collection.File
 }
 
 // TestDyldEnvironmentCancelledChecksumIsNotIssue checks that a checksum
-// that the cancellation stopped is not a failure (R12): no checksum_errors
-// count and no issue.
+// that the cancellation stopped is not a failure (R12): no
+// checksum_failed_count count and no issue.
 func TestDyldEnvironmentCancelledChecksumIsNotIssue(t *testing.T) {
 	root, overrides := prepareDyldEnvironmentTest(t)
 	dylibPath := writeDyldDylib(t, root, "cancel.dylib", []byte("cancel evidence"))
@@ -323,12 +322,15 @@ func TestDyldEnvironmentCancelledChecksumIsNotIssue(t *testing.T) {
 	if status == nil {
 		t.Fatal("missing status record")
 	}
-	if status.Data["checksum_errors"] != 0 || status.Data["source_issue_count"] != 0 {
-		t.Errorf("checksum_errors = %v, source_issue_count = %v, want 0 and 0 for a cancelled checksum",
-			status.Data["checksum_errors"], status.Data["source_issue_count"])
+	if status.Data["checksum_failed_count"] != 0 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("checksum_failed_count = %v, source_issue_count = %v, want 0 and 0 for a cancelled checksum",
+			status.Data["checksum_failed_count"], status.Data["source_issue_count"])
 	}
 }
 
+// A failed SHA-1 of an inserted dylib is enrichment (R20): the dylib keeps
+// checksum_error, the status counts it in checksum_failed_count with an
+// enrichment issue, and neither the record nor the status is partial.
 func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -371,12 +373,27 @@ func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 
 			recs := collectDyldEnvironmentWithSHA1(t, overrides, handle)
 			status := dyldStatusRecord(t, recs)
-			if status.Data["partial"] != true || status.Data["checksum_errors"] != 1 {
-				t.Errorf("status = %#v, want partial true and checksum_errors 1", status.Data)
+			if status.Data["partial"] != false || status.Data["checksum_failed_count"] != 1 {
+				t.Errorf("status = %#v, want partial false and checksum_failed_count 1", status.Data)
+			}
+			if _, ok := status.Data["checksum_errors"]; ok {
+				t.Errorf("status has checksum_errors: %#v", status.Data)
+			}
+			var enrichment []map[string]any
+			for _, issue := range dyldIssues(status) {
+				if issue["kind"] == "enrichment" {
+					enrichment = append(enrichment, issue)
+				}
+			}
+			if len(enrichment) != 1 || len(dyldLossyIssues(status)) != 0 {
+				t.Errorf("source_issues = %v, want one enrichment issue and no lossy issue", dyldIssues(status))
 			}
 			variables := dyldVariableRecords(recs)
 			if len(variables) != 1 {
 				t.Fatalf("variables = %d, want 1: %#v", len(variables), variables)
+			}
+			if _, ok := variables[0].Data["evidence_partial"]; ok {
+				t.Errorf("variable record has evidence_partial after a checksum failure: %#v", variables[0].Data)
 			}
 			dylibs := mapSliceData(t, variables[0], "dylibs")
 			if len(dylibs) != 1 {
@@ -1479,9 +1496,8 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 	})
 }
 
-// dyld's partial covers the failures that are not its own source issues: a
-// capped dylib enrichment and a nested shell scan that truncated a file
-// (OUT-4, D4).
+// A capped dylib enrichment is not partial (R20): it is a neutral count. A
+// nested shell scan that truncated a file sets partial (OUT-4, D4).
 func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 	t.Run("dylib enrichment cap", func(t *testing.T) {
 		root, overrides := prepareDyldEnvironmentTest(t)
@@ -1496,10 +1512,24 @@ func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 		})
 		overrides.launchdPlists = []string{plistPath}
 		overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
-		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		if status.Data["dylib_enrichments_skipped"] != 1 || len(dyldLossyIssues(status)) != 0 || status.Data["partial"] != true {
-			t.Errorf("dylib_enrichments_skipped/source_issues/partial = %v/%v/%v, want 1, none and partial true",
-				status.Data["dylib_enrichments_skipped"], status.Data["source_issues"], status.Data["partial"])
+		recs := collectDyldEnvironment(t, overrides)
+		status := dyldStatusRecord(t, recs)
+		if status.Data["dylib_enrichments_capped_count"] != 1 || len(dyldLossyIssues(status)) != 0 || status.Data["partial"] != false {
+			t.Errorf("dylib_enrichments_capped_count/source_issues/partial = %v/%v/%v, want 1, none and partial false",
+				status.Data["dylib_enrichments_capped_count"], status.Data["source_issues"], status.Data["partial"])
+		}
+		if _, ok := status.Data["dylib_enrichments_skipped"]; ok {
+			t.Errorf("status has dylib_enrichments_skipped: %#v", status.Data)
+		}
+		variables := dyldVariableRecords(recs)
+		if len(variables) != 1 {
+			t.Fatalf("variables = %d, want 1", len(variables))
+		}
+		if _, ok := variables[0].Data["evidence_partial"]; ok || variables[0].Data["dylib_enrichment_truncated"] != true {
+			t.Errorf("variable record = %#v, want dylib_enrichment_truncated and no evidence_partial", variables[0].Data)
+		}
+		if got := len(mapSliceData(t, variables[0], "dylibs")); got != maxDyldDylibEnrichments {
+			t.Errorf("dylibs = %d, want the cap %d", got, maxDyldDylibEnrichments)
 		}
 	})
 	t.Run("nested shell scan truncates a file", func(t *testing.T) {
@@ -1757,4 +1787,14 @@ func TestDyldEnvironmentShellSymlinkAndNonRegularAreNotFailures(t *testing.T) {
 	if status.Data["partial"] != false {
 		t.Errorf("partial = %v, want false: %#v", status.Data["partial"], status.Data)
 	}
+}
+
+// TestDyldEnvironmentStatusContract checks the standard collection_status
+// record on an empty fixture: no launchd plist, an empty app root, no shell
+// startup target and no launchctl value.
+func TestDyldEnvironmentStatusContract(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	m := dyldEnvironmentModule{overrides: overrides}
+	statustest.Completed(t, "dyld_environment", m, newDyldTestCollectionRun(t))
+	statustest.SinkFailure(t, m, newDyldTestCollectionRun(t), 1)
 }

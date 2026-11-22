@@ -39,7 +39,7 @@ One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` co
 
 ### `collection_error`
 
-One record for each source that failed. It has the [standard `collection_error` fields](../status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+One record for each source that failed. It has the [standard `collection_error` fields](../ARCHITECTURE.md#status-record). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
 
 These are not source failures:
 
@@ -49,7 +49,7 @@ These are not source failures:
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status fields](../status-record.md).
+The last record of the run. It uses the [standard status fields](../ARCHITECTURE.md#status-record).
 
 This module adds:
 

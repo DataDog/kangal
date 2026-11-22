@@ -373,8 +373,7 @@ func TestValidateAcceptsSharedKeySets(t *testing.T) {
 		recs = append(recs, r)
 		return nil
 	})
-	st.AddFilesystemSummary(collection.FilesystemSummary{Roots: []string{"/"}, SourceEntries: 1, SymlinksNotFollowed: 1, IssueCount: 1,
-		Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: "/l"}}})
+	st.AddFilesystemSummary(collection.FilesystemSummary{Roots: []string{"/"}, SourceEntries: 1, SymlinksExcluded: 1})
 	st.AddUnifiedLogSummary(collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestAll, End: fixedTime, Invocation: "log show"},
 		collection.UnifiedLogSummary{SourceLines: 1, SourceCountSet: true, SourceReportedCount: 1, Stderr: "x"})
 	if err := st.Finish(context.Background(), nil); err != nil {

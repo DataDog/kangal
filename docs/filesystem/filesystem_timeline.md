@@ -129,11 +129,11 @@ One failed stage of the shared filesystem source that has no `coverage_error` re
 
 ### `collection_status`
 
-The module writes the standard [status record](../status-record.md) as its last record.
+The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_not_followed`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `entries_emitted`: `filesystem_entry` records written.
 - `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal is not in this count.
 - `observation_errors`: entry records whose observation contains an error.
@@ -237,9 +237,9 @@ Issue details. Only coverage records have this object.
 The table uses the `data.coverage_issue` prefix. Only `coverage_error` records
 have this object.
 
-`symlink_not_followed` can appear in the bounded status issue sample, but it
-does not create a `coverage_error`. It records the expected no-follow policy
-and does not make the status partial by itself.
+A symbolic link that Kangal does not follow is not an issue. It counts in
+`symlinks_excluded`. It does not create a `coverage_error` and does not make
+the status partial.
 
 ### `event_time`
 

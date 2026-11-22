@@ -35,7 +35,7 @@ Kangal could not open, examine or read the file, or the path is a symbolic link 
 
 ### `collection_status`
 
-The last record of the collection. The [status record](../status-record.md) page gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped`, `signature_valid` and `file_truncated`.
+The last record of the collection. The [status record](../ARCHITECTURE.md#status-record) section gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped`, `signature_valid` and `file_truncated`.
 
 ## Data formatting
 

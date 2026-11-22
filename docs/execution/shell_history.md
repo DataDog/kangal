@@ -45,7 +45,7 @@ one record for each failed source. `source` is the source key in `source_errors`
 
 ### `collection_status`
 
-The module writes one standard [status record](../status-record.md) as its last record, also when the run stops early.
+The module writes one standard [status record](../ARCHITECTURE.md#status-record) as its last record, also when the run stops early.
 
 This module adds:
 

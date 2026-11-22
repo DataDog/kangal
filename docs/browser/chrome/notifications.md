@@ -79,7 +79,7 @@ Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per
 
 ### `collection_status`
 
-The module writes the standard [status record](../../status-record.md) as its last record.
+The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
 
 This module adds:
 
@@ -293,7 +293,7 @@ Source identifier: `preferences` for Preferences records, or `platform_notificat
 
 **Source:** Kangal routing
 
-Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable`, `collection_error`, `excluded_entry` and `collection_status`. The [status record](../../status-record.md) page gives the `collection_status` fields.
+Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable`, `collection_error`, `excluded_entry` and `collection_status`. The [status record](../../ARCHITECTURE.md#status-record) section gives the `collection_status` fields.
 
 Platform entries keep their parsed prefix, including `DATA` for notification content and `RESOURCES` for resource bytes. Other parsed WAL prefixes can also occur.
 
@@ -361,7 +361,7 @@ The fields depend on what Kangal could recover. Common fields are `status`, `err
 
 ### `collection_error` records
 
-One record for each whole source that failed. The record has the shape of the shared [`collection_error` record](../../status-record.md#collection_error-records). `source_path`, `data.source` and `data.path` are the path of the failed source. The status record has a `source_errors` entry under the same path.
+One record for each whole source that failed. The record has the shape of the shared [`collection_error` record](../../ARCHITECTURE.md#status-record). `source_path`, `data.source` and `data.path` are the path of the failed source. The status record has a `source_errors` entry under the same path.
 
 | Field | Content |
 |-------|---------|

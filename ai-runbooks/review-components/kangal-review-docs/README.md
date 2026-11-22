@@ -166,24 +166,13 @@ For module docs, verify the page matches the code behavior:
   and its known source keys, with a statement that other source keys are kept
   verbatim (a nested source key needs no entry of its own)
 - documented fields the module cannot emit are removed
-- the `collection_status` section has one sentence and a link to the shared
-  [status record page](../../../docs/status-record.md), with the correct
-  relative depth (`../status-record.md` or `../../status-record.md`), then
-  "This module adds:" and only the module's own status fields. The page does
-  not document the standard status fields or the shared walker and Unified
-  Log key sets again, and it does not list renamed or removed keys
-- every status counter on the page ends in `_emitted`, `_errors`,
-  `_skipped`, `_excluded` or `_count` (or a unit such as `_ms`), and its
-  meaning agrees with its suffix
+- the status-related sections follow
+  [Status record fields](../../skills/kangal-document-module/SKILL.md#status-record-fields),
+  and each status counter's meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
   `excluded_entry`, partial and `evidence_chunk` records included), and its
-  binary, timestamp, enum and raw values, are documented. The
-  `collection_error` and `excluded_entry` sections link the shared status
-  page and give only the module's sources (with their `source_errors` keys)
-  or reasons, not the standard fields
-- a record that the page calls incomplete has `evidence_partial: true`, and
-  an item whose raw bytes are kept in full is not called partial
+  binary, timestamp, enum and raw values, are documented
 - example output is valid JSON, anonymized, and structurally consistent with the
   module's records
 - caveats and "Further research needed" notes match known parser limitations

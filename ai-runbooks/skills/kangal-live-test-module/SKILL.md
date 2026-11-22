@@ -157,64 +157,20 @@ Verify from the output records, not from logs (logs are optional diagnostics,
 - [ ] The count of records other than `collection_status` matches the status `records_emitted` counter (which includes `evidence_chunk` records; `chunks_emitted` is a subset)
 - [ ] No permission-denied errors in the root + Full Disk Access run
 - [ ] Each module has exactly one `collection_status` record, and it is the module's last record
-- [ ] The status has the standard keys ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)): `termination`, `partial`, `records_emitted`, `evidence_partial_emitted` and `source_issue_count` always; `source_errors`, `source_issues` and `source_issues_truncated` only when set; no banned key such as `status`, `warning` or `evidence_partial`
-- [ ] Every other integer key of the status ends in `_emitted`, `_errors`, `_skipped`, `_excluded` or `_count` (or a unit such as `_ms`), except the OUT-4 shared key sets
-- [ ] When `partial` is `true`, a standard field gives the reason: a `termination` other than `completed`, a `source_errors` entry, an issue, an `_errors` or `_skipped` counter above 0, or `evidence_partial_emitted` above 0
-- [ ] `evidence_partial_emitted` equals the number of the module's records with `evidence_partial: true`
-- [ ] Each `collection_error` record has `record_kind`, `source`, `error` (`<stage>: <error>`) and an optional `path`, its `event_time_desc` is `collection_time (source error)`, and its `source` is a key of the status `source_errors`
-- [ ] Each `excluded_entry` record has `record_kind`, `path` and `reason`, and an `_excluded` counter counts it
-- [ ] Both record kinds can have other descriptive keys from `Failure.Fields` or `Exclusion.Fields`. They do not have `stage`, `kind`, `evidence_partial`, or a standard key of the other record kind (`reason` on a `collection_error`; `source` or `error` on an `excluded_entry`)
+- [ ] `partial` is `true` only when evidence is missing, and the reason is correct: each `collection_error` is a whole source that failed, each `_errors` or `_skipped` count lost evidence, and each `_excluded` or `_count` count lost none ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record), [OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
 
-Run these `jq` checks on the output (`/usr/bin/jq` ships with macOS 15 and
-later):
+The module's `statustest` checks (TEST-3) cover the shape of the status,
+`collection_error` and `excluded_entry` records. This `jq` check
+(`/usr/bin/jq` ships with macOS 15 and later) prints nothing when each module
+has one status record, as its last record:
 
 ```bash
-# One status per module, and it is the module's last record: prints nothing when correct.
 /usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -s -r '
   map(select(.module != "kangal_debug")) | group_by(.module)[]
   | select(([.[] | select(.data.record_kind == "collection_status")] | length) != 1
            or (.[-1].data.record_kind != "collection_status"))
   | "status problem: \(.[0].module)"'
-
-# The standard keys of each status record.
-/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -c '
-  select(.data.record_kind == "collection_status")
-  | {module, termination: .data.termination, partial: .data.partial,
-     records_emitted: .data.records_emitted,
-     source_issue_count: .data.source_issue_count,
-     source_errors: .data.source_errors,
-     issues_listed: (.data.source_issues // [] | length),
-     source_issues_truncated: .data.source_issues_truncated}'
-
-# Banned keys on a status record: prints nothing when correct.
-/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -r '
-  select(.data.record_kind == "collection_status")
-  | .module as $m | .data | keys[]
-  | select(IN("status", "record_type", "source_type", "warning", "error", "errors",
-              "evidence_partial", "canceled", "cancelled", "context_error"))
-  | "\($m): banned key \(.)"'
-
-# The shape of collection_error and excluded_entry records: prints nothing when correct.
-# Other descriptive keys (Failure.Fields, Exclusion.Fields) are allowed.
-/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -r '
-  select(.data.record_kind == "collection_error" or .data.record_kind == "excluded_entry")
-  | .module as $m | .data.record_kind as $k | .data
-  | (if $k == "collection_error"
-     then {required: ["source", "error"], forbidden: ["stage", "kind", "evidence_partial", "reason"]}
-     else {required: ["path", "reason"], forbidden: ["stage", "kind", "evidence_partial", "source", "error"]} end) as $rule
-  | (($rule.forbidden[] as $f | select(has($f)) | "\($m): \($k) has key \($f)"),
-     ($rule.required[] as $r | select(has($r) | not) | "\($m): \($k) has no key \($r)"))'
-
-# evidence_partial_emitted matches the records: prints nothing when correct.
-/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -s -r '
-  map(select(.module != "kangal_debug")) | group_by(.module)[]
-  | ([.[] | select(.data.evidence_partial == true)] | length) as $n
-  | (.[] | select(.data.record_kind == "collection_status") | .data.evidence_partial_emitted) as $c
-  | select($c != $n) | "\(.[0].module): evidence_partial_emitted \($c), records \($n)"'
 ```
-
-The `Validate` check in `internal/collection/statustest` has the full list of
-banned keys.
 
 Record the record count per `record_kind` in "Data records observed". Record
 the `collection_status` `termination`, `partial`, and counters, and each
@@ -251,8 +207,8 @@ For data records, also verify `source_path` points to the artifact and
 `event_time_desc` describes the artifact timestamp, or is
 `collection_time (<reason>)` when the item has none
 ([OUT-2](../../references/kangal-module-conventions.md#out-2-event-time)). For `collection_status`
-records, verify that `event_time` equals `collected`, that `event_time_desc` is
-`collection_time (status record)`, and that the status counters explain what was scanned, emitted, absent, unreadable,
+records, verify `event_time`/`event_time_desc` describe collection provenance and
+the status counters explain what was scanned, emitted, absent, unreadable,
 unsupported, or failed. Do not require an artifact `source_path` on status
 records unless the module intentionally emits one.
 

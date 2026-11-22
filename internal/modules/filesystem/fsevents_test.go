@@ -22,12 +22,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
-
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 func TestDefaultStores(t *testing.T) {
@@ -1919,4 +1918,20 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 		status.Data["evidence_partial_emitted"] != 1 || status.Data["partial"] != true {
 		t.Errorf("status = %#v, want malformed_emitted 1, malformed_truncated_skipped 1, evidence_partial_emitted 1 and partial", status.Data)
 	}
+}
+
+// emptyFSEventsModule finds no store, so the run emits only its status.
+func emptyFSEventsModule() fseventsModule {
+	return fseventsModule{storesResolver: func(context.Context) ([]string, error) { return nil, nil }}
+}
+
+func TestStatusContractFSEvents(t *testing.T) {
+	rec := statustest.Completed(t, "fsevents", emptyFSEventsModule(), newTestRun(t))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a run without stores", rec.Data["partial"])
+	}
+}
+
+func TestStatusContractFSEventsSinkFailure(t *testing.T) {
+	statustest.SinkFailure(t, emptyFSEventsModule(), newTestRun(t), 1)
 }

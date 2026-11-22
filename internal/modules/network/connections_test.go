@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -359,10 +360,28 @@ func TestNetworkConnectionsProcessPathErrorIsSoft(t *testing.T) {
 	}
 	socket := requireKindRecord(t, recs, "socket")
 	requireAbsent(t, socket.Data, "process_executable_path")
+	// The process path lookup is enrichment (R20): the socket records are
+	// complete, so its failure is an enrichment issue, not a source failure.
+	if errRecs := recordsByKind(recs, collection.ErrorRecordKind); len(errRecs) != 0 {
+		t.Errorf("collection_error records = %d, want 0", len(errRecs))
+	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[lsofTool] == "" {
-		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
+	requireEnrichmentIssue(t, status, "lsof path lookup failed")
+}
+
+// requireEnrichmentIssue checks that a failed process path lookup is one
+// enrichment issue and that the status is not partial.
+func requireEnrichmentIssue(t *testing.T, status types.Record, text string) {
+	t.Helper()
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want none for a failed enrichment", status.Data["source_errors"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status.Data["partial"])
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "enrichment" || issues[0]["path"] != processPathSource || issues[0]["error"] != "run: "+text {
+		t.Errorf("source_issues = %#v, want one enrichment issue for the process path lookup", issues)
 	}
 }
 
@@ -383,10 +402,7 @@ func TestNetworkConnectionsProcessPathPartialErrorPreservesPaths(t *testing.T) {
 		t.Fatalf("process_executable_path_source = %v, want %s", socket.Data["process_executable_path_source"], processPathSource)
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[lsofTool] == "" {
-		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
-	}
+	requireEnrichmentIssue(t, status, "lsof path lookup failed")
 	if status.Data["process_paths_cached_count"] != 1 {
 		t.Fatalf("process_paths_cached_count = %v, want 1", status.Data["process_paths_cached_count"])
 	}
@@ -551,7 +567,7 @@ func TestNetworkConnectionsSourceExecutionCancellationPreservesSourceError(t *te
 	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
-func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(t *testing.T) {
+func TestNetworkConnectionsProcessPathExecutionCancellationPreservesEnrichmentError(t *testing.T) {
 	sourceErr := errors.New("path lookup canceled")
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -578,7 +594,14 @@ func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(
 		t.Fatalf("records = %d, want only the status record after process path execution cancellation", len(recs))
 	}
 	status := requireStatus(t, recs, collection.TerminationCancelled)
-	requireSourceError(t, status, lsofTool, sourceErr.Error())
+	// The process path lookup is enrichment (R20): its error text stays in
+	// an enrichment issue.
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if !slices.ContainsFunc(issues, func(issue map[string]any) bool {
+		return issue["kind"] == "enrichment" && issue["error"] == "run: "+sourceErr.Error()
+	}) {
+		t.Fatalf("source_issues = %#v, want the enrichment error", issues)
+	}
 }
 
 func TestNetworkConnectionsSourceError(t *testing.T) {
@@ -824,4 +847,14 @@ func TestNetworkConnectionsCancellationAfterLastSocketWritesStatus(t *testing.T)
 	if len(kinds) != 2 || kinds[0] != "socket" || kinds[1] != collection.StatusRecordKind {
 		t.Fatalf("emitted kinds = %#v, want socket, then the cancelled status", kinds)
 	}
+}
+
+func TestStatusContractNetworkConnections(t *testing.T) {
+	m := stubConnections(nil, nil)
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "network_connections", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
 }

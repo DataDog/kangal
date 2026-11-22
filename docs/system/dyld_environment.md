@@ -24,7 +24,7 @@ One DYLD variable from a source file or a live `launchctl` lookup. File records 
 
 ### `collection_error`
 
-A whole source that Kangal could not inspect. The record has the standard shape of the [status record page](../status-record.md): `source`, `error` and an optional `path`. There are four types:
+A whole source that Kangal could not inspect. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. There are four types:
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A source path failed. `source` and `path` are the path. The path is one of these:
@@ -64,29 +64,29 @@ A path that the nested shell startup scan leaves out by design. The path is a st
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../status-record.md). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
+The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
 
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
 - Scanned sets: `dyld_source_types`, `variables_matched`, `launchctl_variables`, `launchctl_scopes`, `app_roots` and `uses_shell_startup_collection`.
 - The nested `shell_startup_status`.
 - Home discovery counters: `accounts_excluded` and `homes_excluded`.
-- Record and error counters: `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted`, `malformed_environment_emitted` and `checksum_errors`.
+- Record and error counters: `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted` and `malformed_environment_emitted`.
 - launchd counters: `launchd_dirs_scanned_count`, `launchd_dirs_excluded` and `launchd_plists_checked_count`.
 - App counters: `app_roots_scanned_count`, `app_roots_excluded`, `app_bundles_checked_count`, `app_info_plists_checked_count` and `app_depth_limit_skipped`.
 - Shell counters: `shell_files_checked_count`, `shell_truncated_files_skipped`, `shell_limit_skipped`, `shell_entries_excluded`, `shell_symlinks_count` and `shell_non_regular_files_count`.
 - Live counters: `launchctl_variables_checked_count`, `launchctl_scopes_checked_count`, `launchctl_getenv_calls_count` and `launchctl_gui_scopes_excluded`.
-- Enrichment counters: `dylibs_enriched_count` and `dylib_enrichments_skipped`.
+- Enrichment counters: `dylibs_enriched_count`, `dylib_enrichments_capped_count` and `checksum_failed_count`.
 
 The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
 
 - `read`: Kangal kept only a prefix of a plist. The `plist_error` record has `evidence_partial: true`.
 - `max_depth`: an app path is deeper than the walk limit. It also has a `skipped_path` record.
 - `file_truncated`: a shell startup file has capped content, so DYLD assignments after the cap can be missed. It also has a `skipped_path` record.
-- `checksum`: the hash of an inserted dylib failed.
+- `enrichment`: the hash of an inserted dylib failed. The dylib keeps its `checksum_error`.
 - `shell_startup_partial`: the nested shell startup scan is partial. Its `error` lists the partial reasons of `shell_startup_status`.
 
-`shared_home` and `home_without_account` do not set `partial`. Every other kind sets `partial`.
+`shared_home`, `home_without_account` and `enrichment` do not set `partial`. Every other kind sets `partial`.
 
 ### `plist_error`
 
@@ -263,7 +263,7 @@ Unique resolved inserted-library paths, only when at least one receives enrichme
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Only true when the per-variable enrichment limit skips paths.
+Only true when the per-variable enrichment limit skips paths. The variable value keeps all paths, so the record does not have `evidence_partial`.
 
 ### `data.dylib_enrichment_skipped_count`
 
@@ -703,18 +703,18 @@ GUI scopes with no session at collection. They have no live environment, so they
 
 Dylib entries prepared.
 
-### `data.dylib_enrichments_skipped`
+### `data.dylib_enrichments_capped_count`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Paths skipped by the enrichment limit. A value above zero sets `partial`. A record with `dylib_enrichment_truncated: true` shows the skipped paths and has `evidence_partial: true`.
+Paths that the enrichment limit did not enrich. A record with `dylib_enrichment_truncated: true` shows these paths in its variable value. Enrichment only adds context to the record, so a value above zero does not set `partial`.
 
-### `data.checksum_errors`
+### `data.checksum_failed_count`
 
 **Source:** Kangal derivation — SHA-1 service
 
 Status only. Number of inserted-library hash attempts that failed during file observation or hashing.
-A value above zero sets `partial` to `true`. Each affected library keeps its `checksum_error`, the record has `evidence_partial: true`, and the status has a `checksum` issue.
+Each affected library keeps its `checksum_error`, and the status has an `enrichment` issue. The hash only adds context to the record, so a value above zero does not set `partial`.
 
 ### `data.malformed_environment_emitted`
 
@@ -960,9 +960,8 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 - A `plist_error` record that keeps only a prefix of the plist.
 - A `skipped_path` record.
-- A `dyld_variable` record that has no dylib checksum, or no enrichment for some dylibs.
 
- The status counts these records in `evidence_partial_emitted`.
+A failed dylib hash or a capped dylib enrichment does not set it. The status counts the records above in `evidence_partial_emitted`.
 
 ### `data.environment_variables_raw`
 

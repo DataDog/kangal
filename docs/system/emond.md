@@ -27,7 +27,7 @@ One entry under a rule or client directory. `source_type` is `rule_file` or `cli
 
 ### `collection_error`
 
-One directory that Kangal could not read. The cause is a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record page](../status-record.md): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
+One directory that Kangal could not read. The cause is a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
 
 ### `excluded_entry`
 
@@ -35,7 +35,7 @@ One configured directory that is a symbolic link. Kangal does not follow it by d
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../status-record.md). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
+The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
 
 This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `depth_limit_skipped`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
 

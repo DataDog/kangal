@@ -621,8 +621,9 @@ func TestTCCStagingOpenTimeChanges(t *testing.T) {
 }
 
 // One database is one scope, whoever publishes its home: it is collected as
-// the account with the lowest UniqueID, and each shared home is one
-// shared_home issue listing the other accounts, which does not set partial.
+// the account with the lowest UniqueID, and each other account is one
+// shared_home issue, which does not set partial. The issue has the form of
+// every module: the home as discovery reports it, and a non-empty text.
 // Shared discovery already keeps a shared directory-service home once and
 // names the other accounts; an unusable-UID account that publishes a home
 // already collected is dropped here, as no lower UniqueID is known for it.
@@ -631,7 +632,7 @@ func TestTCCScopesDeduplicated(t *testing.T) {
 	t.Cleanup(func() { tccSystemPath, tccUserHomes, tccLookupID = origSystem, origHomes, origLookup })
 	tccSystemPath = filepath.Join(tccTempDir(t), "TCC.db")
 	tccLookupID = func(uid string) (*user.User, error) { return &user.User{Uid: uid, Username: "owner"}, nil }
-	// Fixture homes spelled under /var: a shared home is reported in its /private form.
+	// Fixture homes spelled under /var: a shared home keeps the spelling that discovery reports.
 	root, virusmails := tccVarSpelling(t, tccTempDir(t)), tccVarSpelling(t, tccTempDir(t))
 	tccUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) {
 		return []userHome{{Home: root, UID: 0, Username: "account-0"}, {Home: virusmails, UID: 83, Username: "account-83"}}, []dsclDiscoveryIssue{
@@ -653,14 +654,19 @@ func TestTCCScopesDeduplicated(t *testing.T) {
 	}
 	discovery := classifyTCCDiscovery(scopes, issues)
 	want := []tccSourceIssue{
-		{kind: "shared_home", path: "/private" + root, err: "these accounts also use this home: account-1"},
-		{kind: "shared_home", path: "/private" + virusmails, err: "these accounts also use this home: account-84, a home owned by owner"},
+		{kind: "shared_home", path: "/private" + root, err: "another account uses this home, so Kangal collects it once, for that account, and not again for account-1", account: "account-1"},
+		{kind: "shared_home", path: virusmails, err: "another account uses this home, so Kangal collects it once, for that account, and not again for account-84", account: "account-84"},
+		{kind: "shared_home", path: "/private" + virusmails, err: "another account uses this home, so Kangal collects it once, for that account, and not again for a home owned by owner"},
 	}
 	if !slices.Equal(discovery.issues, want) {
 		t.Errorf("source issues = %+v, want %+v", discovery.issues, want)
 	}
-	if status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: discovery.issues}); status.Data["partial"] == true {
+	status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccSudoStats{sourceIssues: discovery.issues})
+	if status.Data["partial"] == true {
 		t.Error("shared_home issues set partial, want them to keep complete evidence")
+	}
+	if listed, _ := status.Data["source_issues"].([]map[string]any); len(listed) != 3 || listed[0]["account"] != "account-1" {
+		t.Errorf("status source_issues = %v, want the account of each shared_home issue", listed)
 	}
 }
 
@@ -1563,7 +1569,7 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 	})
 	t.Run("full list of large entries", func(t *testing.T) {
 		large := strings.Repeat("x", 8<<10)
-		issues := make([]tccSourceIssue, tccMaxDiscoveryIssues)
+		issues := make([]tccSourceIssue, collection.MaxStatusIssues)
 		for i := range issues {
 			issues[i] = tccSourceIssue{kind: "unusable_uid", path: "/" + large, err: large, partial: true}
 		}
@@ -2163,8 +2169,8 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 		databases int
 		text      string
 	}{
-		{"failed sources at the issue limit", tccMaxDiscoveryIssues - 1, "read: failed"},
-		{"more failed sources than the issue limit", tccMaxDiscoveryIssues, "read: failed"},
+		{"failed sources at the issue limit", collection.MaxStatusIssues - 1, "read: failed"},
+		{"more failed sources than the issue limit", collection.MaxStatusIssues, "read: failed"},
 		{"error text over the preview", 0, long},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

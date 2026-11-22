@@ -42,7 +42,6 @@ var (
 		"source_directories":                true,
 		"routed_candidates":                 true,
 		"pruned_directories":                true,
-		"symlinks_not_followed":             true,
 		"mount_boundaries_not_descended":    true,
 		"firmlink_duplicates_not_descended": true,
 		"queue_capacity":                    true,

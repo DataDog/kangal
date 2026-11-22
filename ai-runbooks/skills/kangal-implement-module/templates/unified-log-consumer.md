@@ -153,10 +153,8 @@ A module that declares `UnifiedLogInterestSudoCommands` receives
 `UnifiedLogItemGap` controls on a broad query only
 ([Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
 On a combined query, or a query with one focused interest, the module receives
-the malformed line itself. Emit its record. Its `malformed_emitted` count does
-not set `partial`, because the record keeps the complete line. Only a line
-cut to a prefix counts in `malformed_truncated_skipped`, which sets
-`partial`. Add both counters at 0 in `newExampleStatus` for this variant.
+the malformed line itself. Emit its record and count it as above (OUT-7). Add
+both malformed counters at 0 in `newExampleStatus` for this variant.
 
 Switch on `item.Kind()` at the top of the callback. Emit no record for a gap.
 Count it in a `_skipped` counter: part of a held notice can be lost, so the
@@ -171,14 +169,10 @@ if item.Kind() == collection.UnifiedLogItemGap {
 
 `st.AddUnifiedLogSummary` writes the
 [OUT-4](../../../references/kangal-module-conventions.md#out-4-terminal-status-record)
-query keys (`query_scope`, `query_end`, `invocation`) and the OUT-4 summary
-keys. Call it only when `Consume` returned a nil error. It records a failed
-phase as `<phase>: <text>` (`prepare`, `start`, `read` or `wait`) in
-`source_errors["unified_log"]`
+query and summary keys and a failed phase
 ([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)).
-`stderr_truncated` sets `partial` (OUT-4). A reported count that is not an
-integer becomes a `reported_count_unparsed` issue. Do not copy any of these
-keys by hand.
+Call it only when `Consume` returned a nil error. Do not copy these keys by
+hand.
 Use `UnifiedLogInterestAll` only when the module needs
 the complete retained log. The contract is
 [Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)

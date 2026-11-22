@@ -33,7 +33,7 @@ One record for each failed source. Collection continues with the other sources. 
 - A plist that the directory lists but that Kangal cannot `Lstat`.
 - An override source under `/private/var/db/launchd.db` that Kangal cannot read or decode. Then `data.autorun` can be wrong for a job that an override disables.
 
-`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../status-record.md#collection_error-records).
+`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record).
 
 ### `excluded_entry`
 
@@ -41,7 +41,7 @@ One record for each scan directory that does not exist. Most homes have no `Libr
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../status-record.md). This module adds:
+The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
 
 - `directories_count`: the scan directories, system and per-user.
 - `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.

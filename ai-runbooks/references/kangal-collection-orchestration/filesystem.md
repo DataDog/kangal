@@ -261,21 +261,21 @@ target validation or the manifest read fails. Count it in
 `unexpanded_package_links_emitted`. Other consumers do not gain implicit
 permission to read a symlink target. This exception does not apply to a
 non-directory direct `@scope` entry. The npm parser must not resolve or
-enumerate that scope container. Count reachable symlinks that were not followed.
+enumerate that scope container. Count reachable symlinks that were not followed
+in `symlinks_excluded`; they are not issues.
 Surface
-root-discovery, directory-open, bulk-read, entry-metadata, `readlink`, and
-symlink-not-followed issues through the consumer summary. Keep exact issue and
-pruning totals, but retain no more than 256 detailed issues per consumer and set
-the truncation flag when needed. When that buffer is full, keep non-symlink
-failures ahead of routine symlink-not-followed details.
-A consumer that declares the timeline interest also receives every non-symlink
+root-discovery, directory-open, bulk-read, entry-metadata and `readlink`
+issues through the consumer summary. Keep exact issue and
+pruning totals, but retain no more than 1,024 detailed issues per consumer and set
+the truncation flag when needed.
+A consumer that declares the timeline interest also receives every
 issue as one ordered `FilesystemCoverageError`. Attach the immutable candidate
 when the affected entry was observed. Do not limit this durable failure stream
-to the summary's 256 retained details. Preparation and fatal walk failures stay
+to the summary's 1,024 retained details. Preparation and fatal walk failures stay
 in the terminal summary; the existing timeline module converts each non-empty
 terminal field to one `coverage_error` before its status (a known deviation in
-`kangal-module-conventions.md`; a new consumer follows OUT-7). A symlink-not-followed issue
-by itself does not make collection status partial
+`kangal-module-conventions.md`; a new consumer follows OUT-7). A symlink that
+is not followed does not make collection status partial
 because target non-traversal is the provider contract.
 The npm parser can still try a routed package-slot target manifest as described
 above, but that record is partial because target packages remain unexpanded.
@@ -369,7 +369,8 @@ module keeps at most 1,024 parent-name entries (a known deviation outside
 BOUNDS), and retain at most 4 KiB for each decoded name in this
 attribution cache. Cache both successful results and diagnostics; a cache hit
 must not reread the parent until replacement or eviction. Any attribution
-diagnostic makes each affected child partial. When no acceptable decoded name
+diagnostic is a failed enrichment; it does not make the child partial
+(OUT-7). When no acceptable decoded name
 is available, use the path-derived fallback and emit
 `installed_by_lookup_error`. An oversized name must stay complete in the parent
 record's `data.manifest`. The module must not retain a full package graph or wait
@@ -396,9 +397,7 @@ no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
 mount and firmlink no-descent counters, exact source issue total, bounded issue
-sample and queue pressure, through `st.AddFilesystemSummary`. A prepare or
-walk failure goes to `source_errors["filesystem"]`, and a handle or consume
-error goes to `source_errors` through `st.Finish` (OUT-4, OUT-7). Emit exactly
+sample and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
 one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of
 records and multiple gigabytes.

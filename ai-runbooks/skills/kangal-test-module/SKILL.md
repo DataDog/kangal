@@ -26,16 +26,10 @@ named per NAME ([TEST-1](../../references/kangal-module-conventions.md#test-1-st
 [NAME](../../references/kangal-module-conventions.md#name-identifiers); test
 function names are exempt from its three-word preference). The templates below use the `example`/`Example` stem placeholder
 and the `exampleName`/`exampleCategory` constants from the `kangal-implement-module`
-scaffold; replace them with the module's own. Status expectations match the
-shared `collection.Status` helper and that skill's `newExampleStatus`
-(`termination`, `partial`, `records_emitted`, `evidence_partial_emitted` and
-`source_issue_count` (always present), `chunks_emitted`, `artifacts_excluded`,
-`unparsed_count`, `parse_errors`, `read_errors`, the ACQ-6
-`accounts_excluded` and `homes_excluded`, `source_errors`, `source_issues`,
-`source_issues_truncated`), and envelope checks match its record constructor
-built from `newExampleEnvelope(run)`. Check the status record with
-`internal/collection/statustest`; do not write your own status checks for
-the standard fields.
+scaffold; replace them with the module's own. Status expectations match that
+skill's `newExampleStatus` counters, and envelope checks match its record
+constructor built from `newExampleEnvelope(run)`. `statustest` checks the
+standard status fields; do not write your own checks for them.
 
 ## Templates by Module Variant
 
@@ -56,7 +50,7 @@ Tests 3 to 7 are written for the zero-plan variant. A consumer never sets
 `run := newExampleRun(t, m)` with `m := exampleModule{}` and
 `run := newExampleFilesystemRun(t, m, fake)` (or `newExampleUnifiedLogRun`).
 The fake carries no candidates or items for the status contract test and
-test 3 (`artifacts_excluded` is then 0: nothing was absent), at least three for tests 4 to 6, and one per
+test 3 (`artifacts_excluded` is then 0), at least three for tests 4 to 6, and one per
 `exampleWriteEntries` value for test 7.
 
 ## Test File Location
@@ -93,8 +87,7 @@ Every variant uses these helpers. Imports: `testing`, `time`,
 
 ```go
 // exampleStartedAt is the run snapshot time. Every data record's Collected
-// equals it (OUT-1). The status, collection_error and excluded_entry records
-// use the status time, the time Stream starts (OUT-4); statustest checks them.
+// equals it (OUT-1); statustest checks the status time (OUT-4).
 var exampleStartedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 // newExampleRun builds the run from the module's exact m.Plan() (TEST-2,
@@ -226,13 +219,14 @@ callback and cancellation templates add the `errors` import (and `context`).
 
 ### Status contract (required)
 
-Every module has this test, in `status_contract_<module_name>_test.go` in
-the module's package. Write it first and watch it fail. The registry
-coverage test looks for the `statustest.Completed(t, "<module_name>"` call
-([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record),
-[TEST-3](../../references/kangal-module-conventions.md#test-3-what-tests-must-prove)).
-Use an empty fixture through the module's existing seam. Add an unexported
-seam only when none exists.
+Every module has this test in the module's test file (for example
+`cron_jobs_test.go`). Write it first and watch it fail.
+The registry contract test looks for the `statustest.Completed(t,
+"<module_name>"` call, and runs `Cancelled` and `RejectAfterCancel` on every
+module ([TEST-3](../../references/kangal-module-conventions.md#test-3-what-tests-must-prove)).
+Use an empty fixture through the module's existing seam (a consumer passes a
+fake with no candidates or items). Add an unexported seam only when none
+exists.
 
 ```go
 func TestExampleStatusContract(t *testing.T) {
@@ -241,21 +235,6 @@ func TestExampleStatusContract(t *testing.T) {
 	statustest.SinkFailure(t, m, newExampleRun(t, m), 1)
 }
 ```
-
-`Completed` runs `statustest.Validate` and requires `termination:
-completed`. `Validate` also checks each `collection_error` record
-(`record_kind`, `source`, `error` and an optional `path`; `event_time_desc`
-`collection_time (source error)`; `source` is a `source_errors` key), each
-`excluded_entry` record (`record_kind`, `path` and `reason`), and that
-`evidence_partial_emitted` equals the number of records with
-`evidence_partial: true`. Other descriptive keys are allowed in these two
-records, from `Failure.Fields` or `Exclusion.Fields`. The keys
-`stage`, `kind` and `evidence_partial`, and the standard keys of the other
-record kind, are not. `SinkFailure(…, 1)` fails the first callback call, which is the
-status record of an empty run, and requires no later call. The registry test
-also runs `statustest.Cancelled` and `statustest.RejectAfterCancel` on every
-module, with no handles. A consumer passes its fake with no candidates or
-items (`newExampleFilesystemRun(t, m, fake)` or `newExampleUnifiedLogRun`).
 
 ### 1. Declarative Plan
 
@@ -380,11 +359,9 @@ func TestExampleStreamMissingArtifactCompletes(t *testing.T) {
 		"termination":        "completed",
 		"partial":            false,
 		"records_emitted":    0,
-		"source_issue_count": 0,
-		"artifacts_excluded":       1, // one per absent artifact (0 for a consumer); not partial
-		"unparsed_count":           0,
-		"parse_errors":             0,
-		"evidence_partial_emitted": 0,
+		"artifacts_excluded": 1, // one per absent artifact (0 for a consumer); not partial
+		"unparsed_count":     0,
+		"parse_errors":       0,
 	} {
 		if got := status[0].Data[key]; got != want {
 			t.Errorf("Stream(missing artifact) status %s = %v, want %v", key, got, want)
@@ -748,8 +725,7 @@ Before proceeding to live testing (kangal-live-test-module skill):
 - [ ] Every test run is built from the module's exact `m.Plan()` with one option per declared handle (TEST-2, pitfall C4); the missing-handle test leaves out exactly one
 - [ ] Fakes follow the real provider contract; missing or undeclared resources have no direct-acquisition fallback
 - [ ] Provider, planner and scheduler behavior is left to the orchestration [Required validation](../../references/kangal-collection-orchestration/validation.md#required-validation)
-- [ ] `TestExampleStatusContract` calls `statustest.Completed` and `statustest.SinkFailure(…, 1)` on an empty fixture, and it failed before the module used `collection.Status`
-- [ ] `go test ./internal/registry/ -run StatusContract` passes for the module (`Cancelled`, `RejectAfterCancel`, the `Completed` call)
+- [ ] `TestExampleStatusContract` failed first, and `go test ./internal/registry/ -run StatusContract` passes for the module
 - [ ] Happy path and record envelope verified through `exampleVerifyRecord`
 - [ ] Missing/empty artifact: no error, zero data records, one status with `termination: completed`, `partial: false`, counters
 - [ ] First-call and midstream callback rejection with exact attempt counts; `errors.Is` finds the callback's own error

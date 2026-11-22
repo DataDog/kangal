@@ -1208,3 +1208,14 @@ func TestShellStartupReferenceCapIsSkipped(t *testing.T) {
 			status.Data["references_skipped"], status.Data["ref_cap_reached"], status.Data["source_issues"])
 	}
 }
+
+// TestShellStartupFilesStatusContract checks the standard collection_status
+// record on an empty fixture: no home and one empty system root.
+func TestShellStartupFilesStatusContract(t *testing.T) {
+	root := t.TempDir()
+	m := shellStartupModule{targetsResolver: func(context.Context) shellStartupTargets {
+		return shellStartupTargets{SystemRoots: []string{root}, ReportDiscovery: true}
+	}}
+	statustest.Completed(t, "shell_startup_files", m, newTestCollectionRun(m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}

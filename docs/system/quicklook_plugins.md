@@ -44,11 +44,11 @@ The error text starts with the stage that failed:
 
 An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
 
-The [status record](../status-record.md) page describes this record. The matching `source_status` record keeps the observation.
+The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../status-record.md) page describes the standard fields.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
 
 This module adds:
 
@@ -67,6 +67,8 @@ This module adds:
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
+| `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
@@ -183,7 +185,7 @@ Bundle entry; also included on some root failures.
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition, parsing, or assessment is not full. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, or a bundle symbolic link that Kangal does not follow does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 
@@ -237,7 +239,7 @@ Optional diagnostic object for an ancestor link. Kangal does not observe the exe
 
 **Source:** Shared SHA-1 service
 
-Full-stream digest after safe observation and hashing. Null until a digest is available.
+Full-stream digest after safe observation and hashing. Null until a digest is available. A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.code_signing`
 

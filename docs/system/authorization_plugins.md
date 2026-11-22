@@ -57,16 +57,16 @@ One plugin label whose bundle lookup failed. `plugin` is the label, `path` is th
 
 ### `collection_error`
 
-One failed whole source, in the standard [`collection_error` shape](../status-record.md#collection_error-records): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
+One failed whole source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../status-record.md).
+The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
 
 This module adds:
 
 - `directories`, `coverage_mode`, `plugins_present`, `rights_checked`, `unresolved_mechanism_refs` and `note`.
-- `dirs_scanned_count`, `dirs_excluded`, `plugins_count`, `entries_emitted`, `symlinks_count`, `signing_errors`, `entry_read_errors`.
+- `dirs_scanned_count`, `dirs_excluded`, `plugins_count`, `entries_emitted`, `symlinks_count`, `signing_failed_count`, `entry_read_errors`.
 - `mechanisms_count`, `orphans_emitted`, `rows_skipped`, `dangling_rows_count`, `partial_rows_emitted`, `non_bundle_provider_refs_count`, `correlation_lookup_errors`, `right_read_errors`, `unresolved_mechanisms_count`.
 - `source_errors` keys: a plugin directory path, `/var/db/auth.db` (the auth.db read failed) and `security` (the security CLI fallback failed). Each key has a `collection_error` record.
 - When the auth.db row iteration stops after some rows, `source_errors["/var/db/auth.db"]` is `iterate: <error>`. The rows read before the error stay, and `partial` is true. This entry has no `collection_error` record.
@@ -500,11 +500,11 @@ Status only. Plugin records, including anomalies and unreadable entries.
 
 Status only. Symlink entries.
 
-### `data.signing_errors`
+### `data.signing_failed_count`
 
 **Source:** Collection counters
 
-Status only. Bundle signing checks that failed. Each such `plugin` record has `evidence_partial: true`.
+Status only. Bundle signing checks that failed. Code signing is enrichment, so this counter does not set `partial`. The `plugin` record keeps the error in `signing_detail`.
 
 ### `data.entry_read_errors`
 
@@ -797,7 +797,7 @@ On `collection_error`: the failed source. This is the directory path, `security`
 
 **Source:** Collector
 
-`true` on a record whose evidence is not complete. An unreadable `plugin` entry and a `plugin` bundle whose signing check failed have it. A `partial_mapping_row` with values that cannot be decoded has it. Every `unreadable_mapping_row`, `unreadable_right` and `plugin_lookup` record has it. Otherwise Kangal does not include this field.
+`true` on a record whose evidence is not complete. An unreadable `plugin` entry has it. A failed signing check does not set it. A `partial_mapping_row` with values that cannot be decoded has it. Every `unreadable_mapping_row`, `unreadable_right` and `plugin_lookup` record has it. Otherwise Kangal does not include this field.
 
 ### `data.scan_error`
 
@@ -1296,7 +1296,7 @@ and omits `system.login.done`, whose default entry has no mechanisms;
       "system.shutdown"
     ],
     "rows_skipped": 0,
-    "signing_errors": 0,
+    "signing_failed_count": 0,
     "source_issue_count": 0,
     "symlinks_count": 0,
     "termination": "completed"

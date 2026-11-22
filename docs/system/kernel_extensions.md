@@ -42,7 +42,7 @@ One policy row with a scan error or unusable bundle identifier. Its data contain
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../status-record.md#collection_error-records). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
+One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
 
 `data.error` starts with the stage:
 
@@ -71,7 +71,7 @@ One bundle path that Kangal does not collect, because it resolves to a bundle th
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../status-record.md).
+The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
 
 This module adds:
 

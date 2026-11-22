@@ -92,26 +92,26 @@ type npmStats struct {
 	validationErrors   int
 	integrityErrors    int
 	truncatedManifests int
-	parentLookupErrors int
+	parentLookupFailed int
 }
 
 type npmOutcome struct {
-	record            types.Record
-	packageRecord     bool
-	partial           bool
-	observationError  bool
-	anchor            bool
-	scopeContainer    bool
-	unexpandedPkgLink bool
-	symlink           bool
-	nonRegular        bool
-	openError         bool
-	readError         bool
-	manifestUnparsed  bool
-	validationError   bool
-	integrityError    bool
-	truncated         bool
-	parentLookupError bool
+	record             types.Record
+	packageRecord      bool
+	partial            bool
+	observationError   bool
+	anchor             bool
+	scopeContainer     bool
+	unexpandedPkgLink  bool
+	symlink            bool
+	nonRegular         bool
+	openError          bool
+	readError          bool
+	manifestUnparsed   bool
+	validationError    bool
+	integrityError     bool
+	truncated          bool
+	parentLookupFailed bool
 }
 
 func (s *npmStats) apply(outcome npmOutcome) {
@@ -154,8 +154,8 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	if outcome.truncated {
 		s.truncatedManifests++
 	}
-	if outcome.parentLookupError {
-		s.parentLookupErrors++
+	if outcome.parentLookupFailed {
+		s.parentLookupFailed++
 	}
 }
 
@@ -255,7 +255,7 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"validation_errors", stats.validationErrors},
 		{"integrity_errors", stats.integrityErrors},
 		{"truncated_manifests_skipped", stats.truncatedManifests},
-		{"installed_by_lookup_errors", stats.parentLookupErrors},
+		{"installed_by_lookup_failed_count", stats.parentLookupFailed},
 	} {
 		st.Add(counter.name, counter.value)
 	}
@@ -424,10 +424,10 @@ func inspectNPMCandidate(
 		installedBy, lookupErr := npmInstalledByName(ctx, installedByPath, npmPackageNameFromPath(installedByPath), names)
 		data["installed_by"] = installedBy
 		if lookupErr != nil {
+			// installed_by is enrichment (R20): the package evidence is
+			// complete, so a failed lookup does not set evidence_partial.
 			data["installed_by_lookup_error"] = lookupErr.Error()
-			data["evidence_partial"] = true
-			outcome.partial = true
-			outcome.parentLookupError = true
+			outcome.parentLookupFailed = true
 		}
 	}
 

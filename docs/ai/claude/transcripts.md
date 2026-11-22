@@ -49,7 +49,7 @@ One path that Kangal could not read. The record has `source`, `path` and `error`
 
 ### `collection_status`
 
-The last record of the run. The [status record](../../status-record.md) page gives the standard fields. This module adds the walk counters, `retention` and `note`. Each failed read has an entry in `source_errors` under its path, or under `home_discovery` when there is no path. Each directory more than eight levels below `subagents/` has a `max_subagent_depth_exceeded` issue in `source_issues`.
+The last record of the run. The [status record](../../ARCHITECTURE.md#status-record) section gives the standard fields. This module adds the walk counters, `retention` and `note`. Each failed read has an entry in `source_errors` under its path, or under `home_discovery` when there is no path. Each directory more than eight levels below `subagents/` has a `max_subagent_depth_exceeded` issue in `source_issues`.
 
 ## Data formatting
 

@@ -81,7 +81,7 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 // talCollect emits the records of every home through st and writes the
 // counters to st.
 func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
-	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count"} {
+	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count", "symlinks_excluded"} {
 		st.Add(counter, 0)
 	}
 	log.Debug().
@@ -383,9 +383,9 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 // with plist_error and plist_raw_base64 keeps all bytes of a plist that does
 // not decode: it counts in plist_unparsed_count (R4). Any other file record
 // with plist_error lost the entries of that plist (evidence_partial): it
-// counts in plist_errors and adds an issue. A symbolic link is not followed
-// by design, so it adds a symlink_not_followed issue, which does not set
-// partial.
+// counts in plist_errors and adds an issue. Kangal does not follow a
+// symbolic link, by design. The link counts in symlinks_excluded. It is not
+// an issue and does not set partial.
 func talEmitFile(st *collection.Status, rec types.Record, integrityIssues []string) error {
 	if err := st.Emit(rec); err != nil {
 		return err
@@ -395,7 +395,7 @@ func talEmitFile(st *collection.Status, rec types.Record, integrityIssues []stri
 	switch {
 	case plistErr == "":
 	case slices.Contains(integrityIssues, "symbolic_link"):
-		st.Issue(collection.Issue{Kind: "symlink_not_followed", Path: rec.SourcePath, Error: plistErr, Account: rec.Username})
+		st.Add("symlinks_excluded", 1)
 	case rec.Data["plist_raw_base64"] != nil:
 		st.Add("plist_unparsed_count", 1)
 	default:

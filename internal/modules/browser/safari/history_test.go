@@ -13,10 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	_ "modernc.org/sqlite"
 )
 
 // writeSafariHistory creates a one-visit Safari History.db under home.
@@ -127,4 +126,17 @@ func TestSafariHistoryStreamStopsOnCallbackError(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("Stream() with failing callback called fn %d times, want 1", calls)
 	}
+}
+
+// TestStatusContractHistory runs safari_history on a home without Safari files.
+// The module must end with one valid completed status record and must stop
+// after a sink failure.
+func TestStatusContractHistory(t *testing.T) {
+	withSafariHomes(t, t.TempDir())
+	mod := module{}
+	rec := statustest.Completed(t, "safari_history", mod, newTestCollectionRun(t, mod))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a home without Safari files (status %#v)", rec.Data["partial"], rec.Data)
+	}
+	statustest.SinkFailure(t, mod, newTestCollectionRun(t, mod), 1)
 }

@@ -252,12 +252,18 @@ func TestStatusPartialDerivation(t *testing.T) {
 		{"lossy issue", func(s *collection.Status) { s.Issue(collection.Issue{Kind: "walk", Path: "/x", Error: "e"}) }, true},
 		{"kept issue", func(s *collection.Status) { s.Issue(collection.Issue{Kind: "stderr", Error: "warning"}) }, false},
 		{"filesystem lossy count", func(s *collection.Status) {
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 2, SymlinksNotFollowed: 1})
+			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 2, SymlinksExcluded: 1})
 		}, true},
 		{"filesystem symlinks only", func(s *collection.Status) {
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1, SymlinksNotFollowed: 1,
-				Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: "/l"}}})
+			s.AddFilesystemSummary(collection.FilesystemSummary{SymlinksExcluded: 3})
 		}, false},
+		{"filesystem one issue", func(s *collection.Status) {
+			// The issue detail is not in the sample. The count alone sets partial.
+			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1, SymlinksExcluded: 3, IssuesTruncated: true})
+		}, true},
+		{"filesystem issues without count", func(s *collection.Status) {
+			s.AddFilesystemSummary(collection.FilesystemSummary{Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
+		}, true},
 		{"unified log stderr truncated", func(s *collection.Status) {
 			s.AddUnifiedLogSummary(collection.UnifiedLogQuery{}, collection.UnifiedLogSummary{Stderr: "x", StderrTruncated: true})
 		}, true},
@@ -732,15 +738,14 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		SourceDirectories:              4,
 		RoutedCandidates:               3,
 		PrunedDirectories:              2,
-		SymlinksNotFollowed:            1,
+		SymlinksExcluded:               1,
 		MountBoundariesNotDescended:    5,
 		FirmlinkDuplicatesNotDescended: 6,
 		QueueCapacity:                  64,
 		BackpressureEvents:             7,
 		BackpressureDuration:           1500 * time.Millisecond,
-		IssueCount:                     3,
+		IssueCount:                     2,
 		Issues: []collection.FilesystemIssue{
-			{Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: "/l"},
 			{Kind: collection.FilesystemIssueWalk, Path: "/w", Error: "operation not permitted"},
 		},
 		IssuesTruncated: true,
@@ -761,17 +766,16 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		"source_directories":                4,
 		"routed_candidates":                 3,
 		"pruned_directories":                2,
-		"symlinks_not_followed":             1,
+		"symlinks_excluded":                 1,
 		"mount_boundaries_not_descended":    5,
 		"firmlink_duplicates_not_descended": 6,
 		"queue_capacity":                    64,
 		"backpressure_events":               7,
 		"backpressure_duration_ms":          int64(1500),
-		"source_issue_count":                4,
+		"source_issue_count":                3,
 		"evidence_partial_emitted":          0,
 		"source_issues": []map[string]any{
 			{"kind": "read", "path": "/mine", "error": "permission denied"},
-			{"kind": "symlink_not_followed", "path": "/l", "error": ""},
 			{"kind": "walk", "path": "/w", "error": "operation not permitted"},
 		},
 		"source_issues_truncated": true,
@@ -875,12 +879,12 @@ func TestStatusAddUnifiedLogSummaryMinimal(t *testing.T) {
 }
 
 func TestIssueKeepsEvidence(t *testing.T) {
-	for _, kind := range []string{"symlink_not_followed", "shared_home", "home_without_account", "stderr", "reported_count_unparsed", "enrichment"} {
+	for _, kind := range []string{"shared_home", "home_without_account", "stderr", "reported_count_unparsed", "enrichment"} {
 		if !collection.IssueKeepsEvidence(kind) {
 			t.Errorf("IssueKeepsEvidence(%q) = false", kind)
 		}
 	}
-	for _, kind := range []string{"walk", "count_mismatch", "file_truncated", ""} {
+	for _, kind := range []string{"walk", "count_mismatch", "file_truncated", "symlink_not_followed", ""} {
 		if collection.IssueKeepsEvidence(kind) {
 			t.Errorf("IssueKeepsEvidence(%q) = true", kind)
 		}
@@ -1567,5 +1571,12 @@ func TestPartialReasonsSourceErrorPathKey(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("PartialReasons =\n%#v\nwant\n%#v", got, want)
+	}
+}
+
+func TestMaxStatusIssuesBound(t *testing.T) {
+	// The BOUNDS table in the module conventions gives 1,024 issues listed.
+	if collection.MaxStatusIssues != 1024 {
+		t.Errorf("MaxStatusIssues = %d, want 1024", collection.MaxStatusIssues)
 	}
 }

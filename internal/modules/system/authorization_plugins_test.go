@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -1270,6 +1271,17 @@ func TestAuthPlugins_CodesignCheckFailed(t *testing.T) {
 	if !strings.Contains(detail, "deadline exceeded") {
 		t.Errorf("signing_detail = %q, want the service error surfaced", detail)
 	}
+	// Code signing is enrichment (R20): its failure loses no plugin evidence.
+	if p.Data["evidence_partial"] == true {
+		t.Errorf("evidence_partial = true, want no partial for a failed signing check")
+	}
+	status := statusRecord(t, records).Data
+	if status["signing_failed_count"] != 1 || status["partial"] != false {
+		t.Errorf("status = %#v, want signing_failed_count 1 and partial false", status)
+	}
+	if _, ok := status["signing_errors"]; ok {
+		t.Errorf("status has signing_errors, want signing_failed_count")
+	}
 }
 
 // The original mechanism entry must survive successful decoding: unknown,
@@ -1890,4 +1902,58 @@ func TestAuthPlugins_AuthDBCorruptRowSkipped(t *testing.T) {
 	if !ok || len(errs) != 1 || !strings.Contains(errs[0], "corrupt") {
 		t.Errorf("partial field_errors = %v, want the underlying conversion failure", row["field_errors"])
 	}
+}
+
+func TestStatusContract_AuthorizationPlugins(t *testing.T) {
+	m := authPluginsModule{}
+	t.Run("completed", func(t *testing.T) {
+		useFixtureDirs(t)
+		st := statustest.Completed(t, "authorization_plugins", m, newSystemTestRun(m, defaultAuthHandles()))
+		if st.Data["partial"] != false {
+			t.Errorf("partial = %v, want false on an empty run", st.Data["partial"])
+		}
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		useFixtureDirs(t)
+		statustest.SinkFailure(t, m, newSystemTestRun(m, defaultAuthHandles()), 1)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		useFixtureDirs(t)
+		statustest.Cancelled(t, m, newSystemTestRun(m, defaultAuthHandles()))
+		statustest.RejectAfterCancel(t, m, newSystemTestRun(m, defaultAuthHandles()))
+	})
+}
+
+// useAuthTestStatus gives w a status whose callback appends to records.
+func useAuthTestStatus(w *authPluginsWalk, records *[]types.Record) {
+	w.st = collection.NewStatus(collection.StatusEnvelope{Module: authModuleName, Category: authPluginsCategory},
+		func(r types.Record) error {
+			*records = append(*records, r)
+			return nil
+		})
+	w.fn = w.st.Emit
+}
+
+// finishAuthTestStatus writes the module fields and the status record of w.
+func finishAuthTestStatus(t *testing.T, w *authPluginsWalk) {
+	t.Helper()
+	w.addStatus()
+	if err := w.st.Finish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// authSourceError returns the source_errors text of source.
+func authSourceError(status types.Record, source string) string {
+	errs, _ := status.Data["source_errors"].(map[string]string)
+	return errs[source]
+}
+
+// authPartialRows returns the data of each partial_mapping_row record. ok is
+// true when there is at least one.
+func authPartialRows(records []types.Record) (rows []map[string]any, ok bool) {
+	for _, rec := range recordsOfKind(records, authPartialRowKind) {
+		rows = append(rows, rec.Data)
+	}
+	return rows, len(rows) > 0
 }
