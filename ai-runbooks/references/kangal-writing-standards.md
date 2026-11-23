@@ -93,8 +93,8 @@ Do not change a captured error or an artifact value because of a language rule.
 Do a language check of the explanation and the Kangal-authored part of a message.
 Do a language check of human-readable strings in code blocks.
 
-Keep [Go error formatting](../agents/go-errors-reviewer.md#error-string-formatting),
-[Go doc-comment structure](../agents/go-style-reviewer.md#comments), and
+Keep [Go error formatting](../agents/go-code-reviewer.md#error-string-formatting),
+[Go doc-comment structure](../agents/go-code-reviewer.md#comments), and
 [logging contracts](kangal-module-conventions.md#acq-9-logging) with their owners.
 These contracts control their technical form. Use STE for the language within
 that form. Keep fixed output tokens such as `cancelled`.
@@ -161,8 +161,10 @@ Cite the section of this file for a local LANG violation.
 For reports outside the repository, identify the report section or message.
 
 Record reviewed surfaces, source issue, applicable rules, dictionary checks,
-and unresolved questions. Use `pass`, `incomplete`, or `not applicable` for
-the language result. Tell the reader why you used `not applicable`.
+and unresolved questions. Use `pass`, `incomplete`, `not applicable`, or
+`not checked` for the language result. Use `not applicable` only when no text
+is in scope, and `not checked` when the review skipped the check.
+Give the reason for both.
 If you are not sure whether the text obeys a required rule or dictionary entry, record `incomplete`.
 Missing source access is not proof of compliance or a violation.
 

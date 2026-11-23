@@ -6,11 +6,13 @@ Review the specified files or directory for Kangal. `/kangal-review` is the
 single public pre-PR and final review entrypoint for module and runbook PRs. It
 builds one review manifest, then runs two lanes:
 
-1. `go-code-reviewer` for Go quality only
+1. `go-code-reviewer` for Go quality only, with focused concurrency and
+   testing reviewers for relevant changes
 2. `kangal-reviewer` for forensic completeness, recurring Kangal pitfalls, and
    docs correctness/readability
 
-`kangal-reviewer` delegates docs checks to its internal `kangal-docs-reviewer` child.
+`kangal-reviewer` delegates docs checks to its internal `kangal-docs-reviewer` child,
+which runs only when the [docs pass rule](#docs-pass) selects it.
 That child loads the docs review component and the [writing standards](../references/kangal-writing-standards.md) for LANG checks.
 Load the same reference before you write the report for the user.
 Do not give it to other review agents only for internal handoffs.
@@ -49,10 +51,11 @@ Do not give it to other review agents only for internal handoffs.
   naming the fix; otherwise it is a new finding with `introduced_by` (see
   "Same finding" in the
   [fix ledger terms](../skills/kangal-implement-fix/SKILL.md#terms)). Launch
-  each sub-reviewer whose owned rules, context sections or Go domain the
-  declared surface, its scope changes or the checks they trigger touch
-  (`/kangal-implement-fix` Step 4); run the docs pass when a field, record kind
-  or counter changes, even without doc changes.
+  each Kangal-lane pass whose owned rules or context sections the declared
+  surface, its scope changes or the checks they trigger touch
+  (`/kangal-implement-fix` Step 4). Apply the
+  [Go review team](../agents/go-code-reviewer.md#review-team) triggers and
+  the [docs pass rule](#docs-pass) to the fix's surface and its scope changes.
 
 Do not edit files while a review runs. Record the reviewed commit, or a
 working-tree hash from `kangal_snapshot`, in the manifest; if the tree changes
@@ -122,6 +125,7 @@ Build a small review manifest once before launching reviewers:
 - Fix ledger (context in both modes, when one exists): [...]
 - Change patch and its base (`review_base` in a full review, `fix_base` in a fix review): [...]
 - Declared surfaces (fix review only): [...]
+- Docs pass: run, PR text check only, or skipped, with the reason: [...]
 ```
 
 Identify context from package paths, module `Name()` values, docs `Source code`
@@ -168,6 +172,37 @@ These remain context rather than automatic edit targets. Keep `/kangal-review`
 as the two-lane public entrypoint; do not create a separate orchestration review
 command or skill.
 
+### Docs pass
+
+Apply this rule in full and fix reviews. Run the full docs pass
+(`kangal-docs-reviewer`, launched by `kangal-reviewer`) when the change
+touches at least one of these:
+
+- any Markdown file in the review inventory (including `README.md` and
+  `CONTRIBUTING.md`), any file under `docs/`, `ai-runbooks/` or `overrides/`,
+  `mkdocs.yml`, or `check_links.py`;
+- documented behaviour, also without a doc change: code whose behaviour a
+  docs page or the README describes. Examples:
+  - `internal/modules/**` (module pages): timestamp meaning, field type or
+    value, source paths, limits, partial rules;
+  - a record field, record kind or status counter that Kangal emits;
+  - `internal/output`, `internal/upload`, and `internal/cli` flags,
+    defaults, output and help text (archive, `--no-archive`,
+    `--split-size`, upload, compression, `--progress`);
+  - collection and orchestration code (`internal/collection/**`, the
+    scheduler, CLI collection concurrency, `filesystem_timeline`): the docs
+    lane checks `docs/ARCHITECTURE.md` and the diagrams in the
+    consistency-file list.
+
+Otherwise skip the full docs pass. When a PR title or body exists, run only
+the PR text check: `kangal-reviewer` gives `kangal-docs-reviewer` only the PR
+title and body for a LANG check, with no docs build and no page checks.
+
+Record the decision and the reason in the manifest ("Docs pass"). For text
+that no check read, the report gives the LANG result as
+`not checked (docs pass skipped: <reason>)`, never `not applicable`. A PR body
+that AI will write is still a pending check (resolution policy).
+
 Before launching, write the change patch, so both lanes can tell in-delta
 lines from pre-existing ones (severity contract). In a full review, set
 `review_base=$(git merge-base HEAD origin/main)` (with `main` when target
@@ -195,8 +230,8 @@ lane found it:
 
 | Owner | Contracts |
 |---|---|
-| `kangal-reviewer` | Worst-offender threats W1–W5; every entry in `kangal-common-pitfalls.md`; the OUT, FIELD, BOUNDS and ACQ-1–ACQ-8 rules in `kangal-module-conventions.md` (record shape and size, the status record and its cancellation contract, field names, limits, acquisition safety); module conformance (plan, registry); the fix ledger's declared surface and scope changes; docs |
-| `go-code-reviewer` | Go correctness outside those contracts (panics, races, leaks, resource handling, error wrapping, standard-library misuse); in the conventions, ACQ-9 (`go-logging-reviewer`), NAME (`go-naming-reviewer`) and TEST (`go-testing-reviewer`); structure, style and performance |
+| `kangal-reviewer` | Worst-offender threats W1–W5; every entry in `kangal-common-pitfalls.md`; the OUT, FIELD, BOUNDS and ACQ-1–ACQ-8 rules in `kangal-module-conventions.md` (record shape and size, the status record and its cancellation contract, field names, limits, acquisition safety); module conformance (plan, registry); the fix ledger's declared surface and scope changes; a change the fix skill's Invariants reserve for the user that neither the specification nor a user decision ID approves; docs |
+| `go-code-reviewer` | Go correctness outside those contracts (panics, races, leaks, resource handling, error wrapping, standard-library misuse); in the conventions, ACQ-9 and NAME, and TEST (`go-testing-reviewer`); structure, style and performance |
 
 `kangal-module-conventions.md` owns the OUT, FIELD, BOUNDS, ACQ, NAME, and TEST rules.
 The [writing standards](../references/kangal-writing-standards.md) own LANG.
@@ -206,7 +241,7 @@ Use the owning text in full and fix reviews. Do not copy its rules.
 
 Test-related pitfalls (C1, C4 and the section D test-fixture entries D1–D4)
 belong to `kangal-reviewer`; TEST findings that are not one of them belong to
-`go-testing-reviewer`.
+the Go lane.
 When a finding violates contracts in both rows, `kangal-reviewer` owns it (an
 I/O error recorded as a tampering refusal misclassifies evidence, W4).
 
@@ -222,6 +257,10 @@ A lane that finds an issue owned by the other lane reports it under
   15, keeping those closest to Major. Give the rest only as
   `Theme: N (file, file)` lines, with no item text, except when a fix ledger
   is passed: then list every Minor, one line each.
+- A "no findings" report, from a lane or from one of its reviewers, is
+  complete only when it names the target files, context files, commands,
+  checklist sections and high-risk checks it actually performed. Otherwise record the residual
+  review risk or run a more specific pass.
 
 Severity follows the severity contract in
 [`kangal-common-pitfalls.md`](../references/kangal-common-pitfalls.md#how-to-use-this-checklist)
@@ -251,7 +290,9 @@ lanes running separately in the UI. When consolidating:
 ### Resolution policy
 
 - Use the [author scope](../references/kangal-writing-standards.md#author-scope) to select text for LANG checks.
-  An incomplete required LANG check blocks approval. Record the unresolved
+  An incomplete required LANG check blocks approval only for text where a
+  confirmed violation is Major (the severity contract's LANG bullet); for
+  other text, report it with the Minor findings. Record the unresolved
   rule or word use and the missing evidence. Get the required evidence or the user's
   explicit acceptance of that specific risk. Do not claim complete compliance.
   A missing future PR body that AI will write is a pending check. Do its language review before submission
@@ -273,5 +314,3 @@ lanes running separately in the UI. When consolidating:
   risk. Only the user can accept a Major or Critical finding.
 
 Include the LANG result and evidence in the consolidated report.
-Treat "no findings" reports as complete only when each lane names the target
-files, context files, commands, and high-risk checks it actually performed.
