@@ -446,8 +446,8 @@ func TestPamModulesResolution(t *testing.T) {
 		})
 	}
 	link := res.module(t, filepath.Join(f.libA, "pam_link.so.2"))
-	if link.Data["entry_type"] != "symlink" || link.Data["symlink_target"] != "/not/read/target" {
-		t.Errorf("symlink module entry_type/symlink_target = %v/%v", link.Data["entry_type"], link.Data["symlink_target"])
+	if link.Data["file_type"] != "symlink" || link.Data["symlink_target"] != "/not/read/target" {
+		t.Errorf("symlink module file_type/symlink_target = %v/%v", link.Data["file_type"], link.Data["symlink_target"])
 	}
 	for _, key := range []string{"sha1", "sha1_error", "signing", "platform_signed"} {
 		if _, ok := link.Data[key]; ok {
@@ -476,7 +476,7 @@ func TestPamModulesHappyPath(t *testing.T) {
 		t.Fatalf("files/rules/modules = %d/%d/%d, want 3/6/4", len(res.files), len(res.rules), len(res.mods))
 	}
 	sudoLocal := res.file(t, "sudo_local")
-	if sudoLocal.Data["policy_search_rank"] != 3 || sudoLocal.Data["policy_style"] != "pam_d" || sudoLocal.Data["service"] != "sudo_local" || sudoLocal.Data["entry_type"] != "regular" || sudoLocal.Data["rule_count"] != 1 {
+	if sudoLocal.Data["policy_search_rank"] != 3 || sudoLocal.Data["policy_style"] != "pam_d" || sudoLocal.Data["service"] != "sudo_local" || sudoLocal.Data["file_type"] != "regular" || sudoLocal.Data["rule_count"] != 1 {
 		t.Errorf("sudo_local file record = %v", sudoLocal.Data)
 	}
 	include := res.rulesOf("sudo")[0]
@@ -510,8 +510,8 @@ func TestPamModulesHappyPath(t *testing.T) {
 		t.Errorf("pam_env references = %#v, want an empty list", env.Data["references"])
 	}
 	pamWantStatus(t, res.status, map[string]any{
-		"policy_roots_count": 1, "policy_roots_excluded": 0, "policy_files_emitted": 3, "rules_emitted": 6, "rules_unparsed_count": 0,
-		"modules_emitted": 4, "modules_unreferenced_count": 1, "modules_not_found_count": 0, "module_directories_excluded": 0,
+		"policy_roots_count": 1, "artifacts_excluded": 0, "symlinks_excluded": 0, "policy_files_emitted": 3, "rules_emitted": 6, "rules_unparsed_count": 0,
+		"modules_emitted": 4, "modules_unreferenced_count": 1, "modules_not_found_count": 0,
 		"policy_symlinks_count": 0, "policy_non_regular_count": 0, "policy_read_errors": 0, "enrichment_failed_count": 0, "partial": false,
 	})
 }
@@ -633,7 +633,7 @@ func TestPamModulesMissingSourcesAreExcluded(t *testing.T) {
 	if res.err != nil || len(res.errs) != 0 || len(res.all) != 1 {
 		t.Fatalf("err = %v, collection_error records = %d, records = %d; want a clean run with only the status", res.err, len(res.errs), len(res.all))
 	}
-	pamWantStatus(t, res.status, map[string]any{"policy_roots_count": 3, "policy_roots_excluded": 3, "module_directories_excluded": 2, "partial": false})
+	pamWantStatus(t, res.status, map[string]any{"policy_roots_count": 3, "artifacts_excluded": 5, "symlinks_excluded": 0, "partial": false})
 	if _, ok := res.status["source_errors"]; ok {
 		t.Errorf("source_errors = %v, want none", res.status["source_errors"])
 	}
@@ -681,7 +681,7 @@ func TestPamModulesPolicySymlinksAndNonRegularEntries(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	linked := res.file(t, "linked").Data
-	if linked["entry_type"] != "symlink" || linked["symlink_target"] != secret || linked["content_base64"] != nil || linked["rule_count"] != nil {
+	if linked["file_type"] != "symlink" || linked["symlink_target"] != secret || linked["content_base64"] != nil || linked["rule_count"] != nil {
 		t.Errorf("symlink record = %v", linked)
 	}
 	for _, name := range []string{"subdir", "fifo"} {
@@ -690,8 +690,8 @@ func TestPamModulesPolicySymlinksAndNonRegularEntries(t *testing.T) {
 			t.Errorf("%s record = %v", name, d)
 		}
 	}
-	if res.file(t, "subdir").Data["entry_type"] != "directory" || res.file(t, "fifo").Data["entry_type"] != "fifo" {
-		t.Error("the directory or the fifo has the wrong entry_type")
+	if res.file(t, "subdir").Data["file_type"] != "directory" || res.file(t, "fifo").Data["file_type"] != "fifo" {
+		t.Error("the directory or the fifo has the wrong file_type")
 	}
 	if len(res.rules) != 0 {
 		t.Errorf("rules = %d: Kangal followed a symlink or entered a directory", len(res.rules))
@@ -878,7 +878,7 @@ func TestPamModulesListsUnreferencedAndNonFileEntries(t *testing.T) {
 		t.Errorf("staged module = %v", staged)
 	}
 	nested := res.module(t, filepath.Join(f.libB, "nested")).Data
-	if nested["entry_type"] != "directory" || nested["sha1"] != nil || nested["sha1_error"] != nil || nested["signing"] != nil {
+	if nested["file_type"] != "directory" || nested["sha1"] != nil || nested["sha1_error"] != nil || nested["signing"] != nil {
 		t.Errorf("directory entry = %v", nested)
 	}
 	pamWantStatus(t, res.status, map[string]any{"modules_emitted": 2, "modules_unreferenced_count": 2, "enrichment_failed_count": 0, "partial": false})
@@ -890,8 +890,8 @@ func TestPamModulesStatusCountersAtZero(t *testing.T) {
 	res := f.collect()
 	want := map[string]any{"partial": false, "records_emitted": 0}
 	for _, counter := range []string{
-		"policy_roots_count", "policy_roots_excluded", "policy_files_emitted", "rules_emitted", "rules_unparsed_count",
-		"policy_symlinks_count", "policy_non_regular_count", "policy_read_errors", "module_directories_excluded",
+		"policy_roots_count", "artifacts_excluded", "symlinks_excluded", "policy_files_emitted", "rules_emitted", "rules_unparsed_count",
+		"policy_symlinks_count", "policy_non_regular_count", "policy_read_errors",
 		"modules_emitted", "modules_unreferenced_count", "modules_not_found_count", "enrichment_failed_count",
 	} {
 		want[counter] = 0
@@ -1017,7 +1017,7 @@ func TestPamModulesSymlinkedFoldersAreExcludedWithTheLink(t *testing.T) {
 	if res.err != nil || len(res.errs) != 0 {
 		t.Fatalf("err = %v, collection_error records = %d, want none", res.err, len(res.errs))
 	}
-	pamWantStatus(t, res.status, map[string]any{"policy_roots_excluded": 1, "module_directories_excluded": 1, "partial": false})
+	pamWantStatus(t, res.status, map[string]any{"artifacts_excluded": 0, "symlinks_excluded": 2, "partial": false})
 	found := map[string]string{}
 	for _, rec := range res.all {
 		if rec.Data["record_kind"] == collection.ExcludedRecordKind {

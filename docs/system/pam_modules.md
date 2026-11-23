@@ -91,6 +91,10 @@ One record for each logical line of a regular policy file that has text and is n
 
 One record for each different module path. The set of paths is every `module_resolved_path` of the rules and every entry in the module directories. A record that a rule and a listing both find is one record.
 
+### `excluded_entry`
+
+One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. `data.path` gives the path, `data.reason` gives the reason, and `data.symlink_component` and `data.symlink_target` give the link. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
+
 ### `collection_error`
 
 One record for a root or a module directory that exists and that Kangal cannot open or list. `data.source` and `data.path` give the path. `data.error` gives the error text. The text starts with the stage: `open` or `list`. A policy file that exists but cannot be read is not a `collection_error`. It is a `pam_policy_file` record with `read_error`.
@@ -99,7 +103,7 @@ One record for a root or a module directory that exists and that Kangal cannot o
 
 The last record of the module. It uses the standard fields of the [status record](../output/status-record.md).
 
-This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.policy_roots_excluded`](#datapolicy_roots_excluded), [`data.policy_files_emitted`](#datapolicy_files_emitted), [`data.rules_emitted`](#datarules_emitted), [`data.rules_unparsed_count`](#datarules_unparsed_count), [`data.policy_symlinks_count`](#datapolicy_symlinks_count), [`data.policy_non_regular_count`](#datapolicy_non_regular_count), [`data.policy_read_errors`](#datapolicy_read_errors), [`data.module_directories_excluded`](#datamodule_directories_excluded), [`data.modules_emitted`](#datamodules_emitted), [`data.modules_unreferenced_count`](#datamodules_unreferenced_count), [`data.modules_not_found_count`](#datamodules_not_found_count) and [`data.enrichment_failed_count`](#dataenrichment_failed_count).
+This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.symlinks_excluded`](#datasymlinks_excluded), [`data.policy_files_emitted`](#datapolicy_files_emitted), [`data.rules_emitted`](#datarules_emitted), [`data.rules_unparsed_count`](#datarules_unparsed_count), [`data.policy_symlinks_count`](#datapolicy_symlinks_count), [`data.policy_non_regular_count`](#datapolicy_non_regular_count), [`data.policy_read_errors`](#datapolicy_read_errors), [`data.modules_emitted`](#datamodules_emitted), [`data.modules_unreferenced_count`](#datamodules_unreferenced_count), [`data.modules_not_found_count`](#datamodules_not_found_count) and [`data.enrichment_failed_count`](#dataenrichment_failed_count).
 
 ## Data formatting
 
@@ -168,7 +172,7 @@ The OpenPAM search order, with 1 first. A file with a lower rank hides a file wi
 
 The service name. A `pam_policy_file` record for a `pam_conf` file has no `service`.
 
-### `data.entry_type`
+### `data.file_type`
 
 **Source:** `stat` file mode
 
@@ -197,6 +201,12 @@ The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and thei
 **Source:** Parser
 
 The number of logical lines of the file that have a `pam_rule` record. It is present when Kangal read bytes of the file.
+
+### `data.skip_reason`
+
+**Source:** Read result
+
+On a `pam_policy_file` record whose bytes Kangal read only in part. The file was larger than its size when Kangal listed it, or it grew during the read. The record keeps the bytes that Kangal read, with `content_truncated`, `content_file_size` and `evidence_partial`, and has an issue of kind `read`.
 
 ### `data.read_error`
 
@@ -379,11 +389,17 @@ An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `sourc
 
 The number of policy roots. It is 7 in production.
 
-### `data.policy_roots_excluded`
+### `data.artifacts_excluded`
 
 **Source:** Open result
 
-The roots that do not exist, and the roots with a symbolic link in the path. A root with a symbolic link has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link. This does not set `partial`.
+The policy roots and the module directories that do not exist. This does not set `partial`.
+
+### `data.symlinks_excluded`
+
+**Source:** Open result
+
+The policy roots and the module directories with a symbolic link in the path. Each one has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link, by design. This does not set `partial`.
 
 ### `data.policy_files_emitted`
 
@@ -420,12 +436,6 @@ The policy entries that are directories, FIFOs, sockets or other entries that ar
 **Source:** Read result
 
 The policy entries whose bytes Kangal lost. A value above 0 sets `partial`. Each one has a `pam_policy_file` record with `read_error` and an issue of kind `read`.
-
-### `data.module_directories_excluded`
-
-**Source:** Open result
-
-The module directories that do not exist, and the module directories with a symbolic link in the path. A directory with a symbolic link has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link. This does not set `partial`.
 
 ### `data.modules_emitted`
 
@@ -511,7 +521,7 @@ An excerpt of the `pam_module` record that the rule above resolves to. The `meta
   "source_path": "/usr/lib/pam/pam_tid.so.2",
   "data": {
     "discovery": ["reference", "directory_listing"],
-    "entry_type": "regular",
+    "file_type": "regular",
     "in_standard_directory": true,
     "path": "/usr/lib/pam/pam_tid.so.2",
     "platform_signed": true,
@@ -540,9 +550,9 @@ The `collection_status` record of the same run, as a user without privileges. Al
 
 ```json
 {
+  "artifacts_excluded": 7,
   "enrichment_failed_count": 0,
   "evidence_partial_emitted": 0,
-  "module_directories_excluded": 1,
   "modules_emitted": 19,
   "modules_not_found_count": 0,
   "modules_unreferenced_count": 2,
@@ -551,13 +561,13 @@ The `collection_status` record of the same run, as a user without privileges. Al
   "policy_non_regular_count": 0,
   "policy_read_errors": 0,
   "policy_roots_count": 7,
-  "policy_roots_excluded": 6,
   "policy_symlinks_count": 0,
   "record_kind": "collection_status",
   "records_emitted": 148,
   "rules_emitted": 103,
   "rules_unparsed_count": 0,
   "source_issue_count": 0,
+  "symlinks_excluded": 0,
   "termination": "completed"
 }
 ```

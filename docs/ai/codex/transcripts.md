@@ -83,7 +83,7 @@ This module adds these counters:
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
 - Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
 
-The issue kinds are `read_error`, `depth_limit` and `compressed_rollout`, which set `partial`, and the home discovery reasons. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
+The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `partial`, and the home discovery reasons. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
 
 ## Data formatting
 
@@ -247,7 +247,7 @@ Per file. `line_count` is the number of physical lines, and it matches `wc -l` e
 
 **Source:** The failed open or read
 
-On a `jsonl_file` record when Kangal could not open the file, or the file changed before the open, or the read stopped. The lines that Kangal emitted before the failure stay. The status has `read_errors` and an issue of kind `read_error`.
+On a `jsonl_file` record when Kangal could not open the file, or the file changed before the open, or the read stopped. The lines that Kangal emitted before the failure stay. The status has `read_errors` and an issue of kind `read`.
 
 ### `data.path`, `data.reason`, `data.symlink_target`, `data.symlink_target_error`
 
@@ -361,7 +361,7 @@ The files that Kangal could not open or read in full. It sets `partial`.
 
 **Source:** Derived
 
-The directories that are more than 16 levels below `sessions/` or `archived_sessions/`. Kangal does not read them. It sets `partial`, and each one has an issue of kind `depth_limit`.
+The directories that are more than 16 levels below `sessions/` or `archived_sessions/`. Kangal does not read them. It sets `partial`, and each one has an issue of kind `max_depth`.
 
 ### `data.compressed_rollouts_skipped`
 

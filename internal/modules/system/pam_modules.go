@@ -167,15 +167,15 @@ func newPamModulesStatus(hostname string, fn func(types.Record) error) *collecti
 	}, fn)
 	for _, counter := range []string{
 		"policy_roots_count",
-		"policy_roots_excluded",       // absent roots; not partial
-		"policy_files_emitted",        // pam_policy_file records
-		"rules_emitted",               // pam_rule records
-		"rules_unparsed_count",        // rules with parse_error; raw kept, not partial
-		"policy_symlinks_count",       // symlinked policy entries; target not read by design
-		"policy_non_regular_count",    // directories, fifos and other entries; not entered
-		"policy_read_errors",          // policy entries whose bytes were lost; partial
-		"module_directories_excluded", // absent module directories; not partial
-		"modules_emitted",             // pam_module records
+		"artifacts_excluded",       // absent roots and module directories; not partial
+		"symlinks_excluded",        // roots and module directories with a symbolic link in the path; not partial
+		"policy_files_emitted",     // pam_policy_file records
+		"rules_emitted",            // pam_rule records
+		"rules_unparsed_count",     // rules with parse_error; raw kept, not partial
+		"policy_symlinks_count",    // symlinked policy entries; target not read by design
+		"policy_non_regular_count", // directories, fifos and other entries; not entered
+		"policy_read_errors",       // policy entries whose bytes were lost; partial
+		"modules_emitted",          // pam_module records
 		"modules_unreferenced_count",
 		"modules_not_found_count",
 		"enrichment_failed_count", // SHA-1, code-signing or resolution failures; not partial
@@ -257,19 +257,19 @@ func (r *pamRun) eventTime(identity collection.FileIdentity, desc, unavailable s
 // path and a path with a symlink are excluded by design: the symlink and its
 // target are kept as data and Kangal does not follow the link. Any other
 // failure is a failed source.
-func (r *pamRun) openFailed(ctx context.Context, counter, path string, err error) error {
+func (r *pamRun) openFailed(ctx context.Context, path string, err error) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
 	if errors.Is(err, unix.ENOENT) {
-		r.st.Add(counter, 1)
+		r.st.Add("artifacts_excluded", 1)
 		log.Debug().Str("path", path).Msg(pamModulesName + ": path does not exist")
 		return nil
 	}
 	var link *collection.FileSymlinkError
 	if errors.As(err, &link) {
 		fields := map[string]any{"symlink_component": link.Component, "symlink_target": link.Target}
-		return r.st.Exclude(collection.Exclusion{Counter: counter, Path: path, Reason: "symlink in path; Kangal does not follow it", Fields: fields})
+		return r.st.Exclude(collection.Exclusion{Counter: "symlinks_excluded", Path: path, Reason: "symlink in path; Kangal does not follow it", Fields: fields})
 	}
 	return r.st.Fail(collection.Failure{Source: path, Path: path, Stage: "open", Err: err})
 }
@@ -296,7 +296,7 @@ func (r *pamRun) collectRoot(ctx context.Context, root pamPolicyRoot) error {
 	}
 	dir, err := openPluginPath(ctx, root.path, true)
 	if err != nil {
-		return r.openFailed(ctx, "policy_roots_excluded", root.path, err)
+		return r.openFailed(ctx, root.path, err)
 	}
 	defer func() { _ = dir.Close() }() // Read-only directory descriptor.
 	names, listErr := pamListNames(dir)
@@ -322,13 +322,13 @@ func (r *pamRun) collectRoot(ctx context.Context, root pamPolicyRoot) error {
 func (r *pamRun) collectConf(ctx context.Context, root pamPolicyRoot) error {
 	dir, err := openPluginPath(ctx, filepath.Dir(root.path), true)
 	if err != nil {
-		return r.openFailed(ctx, "policy_roots_excluded", root.path, err)
+		return r.openFailed(ctx, root.path, err)
 	}
 	defer func() { _ = dir.Close() }() // Read-only directory descriptor.
 	name := filepath.Base(root.path)
 	info, lstatErr := safefile.LstatAt(dir, name)
 	if lstatErr != nil && errors.Is(lstatErr, unix.ENOENT) {
-		r.st.Add("policy_roots_excluded", 1)
+		r.st.Add("artifacts_excluded", 1)
 		return nil
 	}
 	return r.policyEntry(ctx, dir, name, root.path, root, info, lstatErr)
@@ -390,7 +390,7 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 		r.readFailure(data, path, lstatErr)
 	} else {
 		identity = pamIdentity(info)
-		data["entry_type"] = pluginEntryType(identity.Mode)
+		data["file_type"] = pluginEntryType(identity.Mode)
 		metadata := pluginMetadata(identity)
 		metadata["source"] = "fstatat" // the lstat of the entry, not a descriptor
 		data["metadata"] = metadata
@@ -632,7 +632,7 @@ func (r *pamRun) listModuleDir(ctx context.Context, path string) error {
 	}
 	dir, err := openPluginPath(ctx, path, true)
 	if err != nil {
-		return r.openFailed(ctx, "module_directories_excluded", path, err)
+		return r.openFailed(ctx, path, err)
 	}
 	defer func() { _ = dir.Close() }() // Read-only directory descriptor.
 	names, listErr := pamListNames(dir)
@@ -701,7 +701,7 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 	}
 	reference, observeErr := observation.reference, observation.err
 	if !reference.Identity.IsZero() {
-		data["entry_type"] = pluginEntryType(reference.Identity.Mode)
+		data["file_type"] = pluginEntryType(reference.Identity.Mode)
 		data["metadata"] = pluginMetadata(reference.Identity)
 	} else {
 		data["metadata"] = pluginUnavailableMetadata()
@@ -714,7 +714,7 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 		var integrity *collection.FileIntegrityError
 		switch {
 		case errors.As(observeErr, &link) && (link.Component == "" || link.Component == path):
-			data["entry_type"] = "symlink"
+			data["file_type"] = "symlink"
 			data["symlink_target"] = link.Target
 		case errors.As(observeErr, &integrity) && slices.Contains(integrity.Issues, "not_regular_file"):
 			// A directory or another entry that is not a file has no hash.

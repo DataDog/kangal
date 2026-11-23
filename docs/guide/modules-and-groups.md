@@ -110,7 +110,8 @@ details: [FSEvents](../filesystem/fsevents.md),
 `kangal list` shows `!!!` after the group `all` and after each large-output
 module. In one live run, `fsevents` wrote 113 million records,
 `unifiedlogs` wrote 37 million records and `filesystem_timeline` wrote 11
-million records. The next largest module wrote 0.13 million records.
+million records. The next largest modules wrote 0.45 million records
+(`codex_transcripts`) and 0.13 million records.
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.

@@ -811,7 +811,7 @@ func TestTranscriptsDepthLimit(t *testing.T) {
 		t.Error("a skipped directory is not partial")
 	}
 	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "depth_limit" || issues[0]["path"] != tooDeep {
+	if len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["path"] != tooDeep {
 		t.Errorf("source_issues = %v", status["source_issues"])
 	}
 }
@@ -857,7 +857,7 @@ func TestTranscriptsUnreadableRolloutIsAnItemFailure(t *testing.T) {
 		t.Error("an unreadable file is not partial")
 	}
 	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "read_error" || issues[0]["path"] != bad {
+	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != bad {
 		t.Errorf("source_issues = %v", status["source_issues"])
 	}
 }

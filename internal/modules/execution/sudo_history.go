@@ -211,7 +211,6 @@ type sudoHistoryStats struct {
 	logSummary             collection.UnifiedLogSummary
 	logSummarySet          bool
 	sourceErrors           map[string]string // source name -> error text of a source without a collection_error record
-	recordsEmitted         int               // records the sink accepted
 }
 
 // noteSourceError records one failed source in the status record's
@@ -254,7 +253,6 @@ func (m sudoHistoryModule) Stream(ctx context.Context, run *collection.Run, sink
 		if err := st.Emit(rec); err != nil {
 			return &sudoCallbackError{err: err}
 		}
-		stats.recordsEmitted++
 		return nil
 	}
 	finalize := func(err error) error { return m.finalize(ctx, st, stats, err) }

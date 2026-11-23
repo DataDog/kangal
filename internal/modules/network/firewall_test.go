@@ -713,6 +713,7 @@ func TestFirewallSymlinks(t *testing.T) {
 		t.Errorf("symlinked ancestor record = %#v, want read_error and evidence_partial", inner.Data)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
+	fwRequireIssueKinds(t, status, "read")
 	fwRequireCounters(t, status, map[string]int{"pf_config_file_errors": 1, "pf_references_excluded": 1})
 	if !fwPartial(status) {
 		t.Error("partial = false, want true after a read error")
@@ -1015,6 +1016,7 @@ func TestFirewallPlists(t *testing.T) {
 			t.Errorf("unreadable plist record = %#v", rec.Data)
 		}
 		status := requireStatus(t, recs, collection.TerminationCompleted)
+		fwRequireIssueKinds(t, status, "read")
 		fwRequireCounters(t, status, map[string]int{"alf_plist_errors": 1})
 		if !fwPartial(status) {
 			t.Error("partial = false, want true")
@@ -1376,5 +1378,18 @@ func TestFirewallNonGatePFQueryFailure(t *testing.T) {
 	}
 	if n := len(recordsByKind(recs, "pf_query")); n != 5 {
 		t.Errorf("pf_query records = %d, want the 5 other queries", n)
+	}
+}
+
+// fwRequireIssueKinds fails unless the status issues have exactly these kinds.
+func fwRequireIssueKinds(t *testing.T, status types.Record, want ...string) {
+	t.Helper()
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	var got []string
+	for _, issue := range issues {
+		got = append(got, issue["kind"].(string))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("issue kinds = %v, want %v", got, want)
 	}
 }

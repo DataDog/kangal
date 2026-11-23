@@ -333,7 +333,7 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 		data[read.stage+"_error"] = read.err.Error()
 		data["evidence_partial"] = true
 		r.st.Add("pf_config_file_errors", 1)
-		r.st.Issue(collection.Issue{Kind: read.stage + "_error", Path: file.path, Error: read.err.Error()})
+		r.st.Issue(collection.Issue{Kind: read.stage, Path: file.path, Error: read.err.Error()})
 	}
 	if len(file.refs) > 0 {
 		data["file_references"] = file.refs
@@ -388,7 +388,7 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 		data[read.stage+"_error"] = read.err.Error()
 		data["evidence_partial"] = true
 		r.st.Add("alf_plist_errors", 1)
-		r.st.Issue(collection.Issue{Kind: read.stage + "_error", Path: path, Error: read.err.Error()})
+		r.st.Issue(collection.Issue{Kind: read.stage, Path: path, Error: read.err.Error()})
 	}
 	desc := "plist file modification time; the last write of the settings, not when they took effect"
 	if read.state == firewallReadSymlink {

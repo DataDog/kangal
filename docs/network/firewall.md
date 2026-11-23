@@ -75,7 +75,7 @@ This module adds these counters:
 - Left out by a limit or a condition: [`pf_references_skipped`](#datapf_references_skipped), [`pf_queries_skipped`](#datapf_queries_skipped), [`pf_tables_skipped`](#datapf_tables_skipped).
 - Kept raw, not decoded: [`alf_queries_unparsed_count`](#dataalf_queries_unparsed_count), [`alf_app_rules_unparsed_count`](#dataalf_app_rules_unparsed_count), [`alf_plists_unparsed_count`](#dataalf_plists_unparsed_count), [`pf_queries_unparsed_count`](#datapf_queries_unparsed_count).
 
-The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps` header count differs from the number of entries that Kangal parsed. `stat_error` and `read_error`: an item that Kangal could not stat or read. Each of these kinds sets `partial`.
+The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps` header count differs from the number of entries that Kangal parsed. `stat` and `read`: an item that Kangal could not stat or read. Each of these kinds sets `partial`.
 
 ## Data formatting
 

@@ -408,7 +408,7 @@ func (s *transcriptsScan) walkDir(dir *os.File, dirPath string, depth int, src l
 func (s *transcriptsScan) walkSubdir(dir *os.File, name, path string, fi fs.FileInfo, depth int, src lineSource) error {
 	if depth >= maxTranscriptsWalkDepth {
 		s.st.Add("depth_skipped", 1)
-		s.st.Issue(collection.Issue{Kind: "depth_limit", Path: path, Error: "the directory is more than 16 levels below the session directory; Kangal did not read it"})
+		s.st.Issue(collection.Issue{Kind: "max_depth", Path: path, Error: "the directory is more than 16 levels below the session directory; Kangal did not read it"})
 		return nil
 	}
 	sub, err := safefile.OpenDirAt(dir, name, fi)
@@ -638,7 +638,7 @@ func (s *transcriptsScan) emitFileRecord(path string, src lineSource, ids map[st
 		data["read_error"] = readErr.Error()
 		data["evidence_partial"] = true
 		s.st.Add("read_errors", 1)
-		s.st.Issue(collection.Issue{Kind: "read_error", Path: path, Error: readErr.Error()})
+		s.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 	}
 	s.st.Add("jsonl_files_emitted", 1)
 	return s.st.Emit(newTranscriptsRecord(s.env, s.username, path, mtime,
