@@ -64,6 +64,10 @@ var errNotificationCallback = errors.New("chrome notifications callback error")
 
 type levelDBParser func(context.Context, io.Reader, string, func(ldbEntry) error) error
 
+// levelDBTableParser reads one LevelDB table (SSTable) of size bytes from
+// the reader. parseLevelDBTable is the production parser.
+type levelDBTableParser func(context.Context, io.ReaderAt, int64, string, func(ldbEntry) error) error
+
 type platformArtifact struct {
 	name  string
 	path  string
@@ -98,6 +102,8 @@ func (loc *notificationProfileLocation) close() {
 
 type notificationsModule struct {
 	logParser levelDBParser
+	// tableParser replaces parseLevelDBTable in tests.
+	tableParser levelDBTableParser
 }
 
 // collectionStats accumulates cross-profile counters that are reported in the
@@ -211,6 +217,13 @@ func (m notificationsModule) parser() levelDBParser {
 		return m.logParser
 	}
 	return parseLevelDBLog
+}
+
+func (m notificationsModule) sstableParser() levelDBTableParser {
+	if m.tableParser != nil {
+		return m.tableParser
+	}
+	return parseLevelDBTable
 }
 
 func (notificationsModule) Name() string { return moduleName }
@@ -358,7 +371,7 @@ outer:
 				recordsEmitted++
 				continue
 			}
-			platformCount, err := streamPlatformNotifications(ctx, loc.dir, info, prefs, m.parser(), &stats, fn)
+			platformCount, err := streamPlatformNotifications(ctx, loc.dir, info, prefs, m.parser(), m.sstableParser(), &stats, fn)
 			recordsEmitted += platformCount
 			loc.close()
 			if err != nil {
@@ -1563,6 +1576,7 @@ func streamPlatformNotifications(
 	info profileInfo,
 	prefs notificationPrefsData,
 	parser levelDBParser,
+	tableParser levelDBTableParser,
 	stats *collectionStats,
 	fn func(types.Record) error,
 ) (count int, retErr error) {
@@ -1635,7 +1649,7 @@ func streamPlatformNotifications(
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		count, err := processPlatformSSTable(ctx, openedDir.file, ldbFile, info, prefs, rb, stats, fn)
+		count, err := processPlatformSSTable(ctx, openedDir.file, ldbFile, info, prefs, rb, tableParser, stats, fn)
 		total += count
 		if err != nil {
 			return total, err
@@ -1741,6 +1755,7 @@ func processPlatformSSTable(
 	info profileInfo,
 	prefs notificationPrefsData,
 	rb recordBuilder,
+	tableParser levelDBTableParser,
 	stats *collectionStats,
 	fn func(types.Record) error,
 ) (_ int, retErr error) {
@@ -1796,7 +1811,7 @@ func processPlatformSSTable(
 	// stays in the file that Kangal opened.
 	size := opened.info.Size()
 	count, err := emitPlatformEntries(ctx, ldbFile.path, platformFormatSSTable, opened, info, prefs, rb, fn, func(cb func(ldbEntry) error) error {
-		return parseLevelDBTable(ctx, src, size, ldbFile.path, cb)
+		return tableParser(ctx, src, size, ldbFile.path, cb)
 	})
 	if err == nil {
 		log.Debug().Str("path", ldbFile.path).Int("records", count).Msg("chrome_notifications: platform SSTable records collected")
@@ -1806,15 +1821,32 @@ func processPlatformSSTable(
 		return count, err
 	}
 	status := "sstable_parse_aborted"
-	if errors.Is(err, errLevelDBTableUnreadable) {
+	unreadable := errors.Is(err, errLevelDBTableUnreadable)
+	if unreadable {
 		status = "sstable_unreadable"
 	}
 	log.Debug().Str("path", ldbFile.path).Err(err).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform SSTable failed; recording the failed source and continuing")
 	fields := notificationSourceFields(status, opened.info, opened.integrityIssues)
+	if unreadable {
+		// Kangal cannot find the data blocks without the footer and the
+		// index block, so the record keeps all bytes of the table.
+		addRawTable(fields, src, size)
+	}
 	if emitErr := stats.platformParseAborted(info, ldbFile.path, "sstable", platformFormatSSTable, count, err, fields, rb, fn); emitErr != nil {
 		return count, emitErr
 	}
 	return count + 1, nil
+}
+
+// addRawTable adds raw_table with all size bytes of the table r to fields.
+// It reads only through r. When the read stops with an error, raw_table has
+// the bytes read before the error and raw_table_read_error has the error.
+func addRawTable(fields map[string]any, r io.ReaderAt, size int64) {
+	raw, err := io.ReadAll(io.NewSectionReader(r, 0, size))
+	fields["raw_table"] = formatRecordBinary(raw)
+	if err != nil {
+		fields["raw_table_read_error"] = err.Error()
+	}
 }
 
 // processPlatformLog opens one LevelDB WAL file, fstats the open fd to

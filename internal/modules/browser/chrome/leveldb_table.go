@@ -99,12 +99,21 @@ func parseLevelDBTable(ctx context.Context, r io.ReaderAt, size int64, path stri
 	if problem != nil {
 		return fmt.Errorf("%w: %s: index block at offset %d: %s: %s", errLevelDBTableUnreadable, path, indexHandle.offset, problem.status, problem.message)
 	}
+	// Chrome writes each data block handle one time. A crafted index can
+	// repeat a handle many times to make many copies of the same records.
+	// Kangal parses each block one time and counts the repeats.
 	var handles []ldbBlockHandle
+	repeats := make(map[ldbBlockHandle]int)
 	indexErr := iterateTableBlock(index, func(_ int, _, value []byte) error {
 		h, _, err := decodeBlockHandle(value)
 		if err != nil {
 			return err
 		}
+		if n, seen := repeats[h]; seen {
+			repeats[h] = n + 1
+			return nil
+		}
+		repeats[h] = 0
 		handles = append(handles, h)
 		return nil
 	})
@@ -118,6 +127,17 @@ func parseLevelDBTable(ctx context.Context, r io.ReaderAt, size int64, path stri
 		}
 		if err := parseTableDataBlock(r, size, path, h, fn); err != nil {
 			return err
+		}
+		if n := repeats[h]; n > 0 {
+			blockOffset := int64(h.offset) //nolint:gosec // diagnostic offset; an out-of-range handle was already reported
+			if err := fn(ldbEntry{
+				opType:      "malformed",
+				parseStatus: "duplicate_block_handle",
+				parseError:  fmt.Sprintf("the index has %d more entries for the block at offset %d size %d; Kangal parsed the block one time", n, h.offset, h.size),
+				blockOffset: blockOffset,
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

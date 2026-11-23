@@ -114,7 +114,7 @@ Kangal does not merge or remove duplicate keys. When the same key is in a WAL lo
 
 Kangal reads an SSTable only through the file descriptor of its safe open (`O_NOFOLLOW`). It does not open the LevelDB database, and it does not write to the store. It does not create `LOCK`, `LOG` or `MANIFEST` files. It reads one block at a time. It verifies the CRC32C of each block and decompresses Snappy blocks. The SSTable filter block has no entries, so Kangal does not read it.
 
-**Partial rule for SSTables.** A fully read SSTable does not set `partial`. A data block with a bad CRC32C, a decompression failure or an unknown compression type gives a `parser_diagnostic` record with the raw block bytes in `raw` and `evidence_partial = true`, because its entries are not decoded. A bad entry in a block gives a `parser_diagnostic` record with `status = "malformed_block_entry"`, the raw bytes from that entry to the end of the entries, and `evidence_partial = true`. The entries before it stay. Kangal continues with the next block in the two cases. An SSTable whose footer or index block Kangal cannot read gives a `collection_error` record with the status `sstable_unreadable`. A read error after some records gives a `source_errors` entry and a `parser_diagnostic` record with `status = "sstable_parse_aborted"`.
+**Partial rule for SSTables.** A fully read SSTable does not set `partial`. A data block with a bad CRC32C, a decompression failure or an unknown compression type gives a `parser_diagnostic` record with the raw block bytes in `raw` and `evidence_partial = true`, because its entries are not decoded. A bad entry in a block gives a `parser_diagnostic` record with `status = "malformed_block_entry"`, the raw bytes from that entry to the end of the entries, and `evidence_partial = true`. The entries before it stay. Kangal continues with the next block in the two cases. An SSTable whose footer or index block Kangal cannot read gives a `collection_error` record with the status `sstable_unreadable`. That record keeps all bytes of the file in `raw_table`. If the index has the same block handle more than one time, Kangal parses that block one time and gives one `parser_diagnostic` record with `status = "duplicate_block_handle"` and the number of repeats in `error`. This record does not set `evidence_partial`, because no entry is lost. A read error after some records gives a `source_errors` entry and a `parser_diagnostic` record with `status = "sstable_parse_aborted"`.
 
 ### Timestamp storage
 
@@ -370,6 +370,7 @@ Diagnostic records use `record_kind = "parser_diagnostic"`. They keep the parser
 - Trailing partial WAL headers (`trailing_partial_header`) and empty-key deletions.
 - A WAL log whose parse stopped after it gave records. The record has `platform_log_parse_aborted`, `records_emitted_before_error`, `size_bytes` or `stat_error`, `mod_time` and `evidence_partial = true`.
 - SSTable data blocks that do not decode: `block_checksum_mismatch`, `block_decompress_failed`, `unknown_block_compression` or `block_handle_out_of_range`, with the raw block and trailer bytes in `raw` when Kangal read them, and `evidence_partial = true`.
+- SSTable block handles that the index repeats: `duplicate_block_handle`, with `block_offset` and the number of repeats in `error`. Chrome does not write repeated handles.
 - SSTable entries that do not decode: `malformed_block_entry` (with `evidence_partial = true`), `short_internal_key` or `unknown_value_type`, with the raw bytes in `raw` and `raw_value`.
 - An SSTable whose parse stopped after it gave records: `sstable_parse_aborted`, with the same fields as `platform_log_parse_aborted`.
 
@@ -394,6 +395,8 @@ One record for each whole source that failed. The record has the shape of the sh
 | `data.max_size_bytes` | Size limit, for a `Preferences` file with `size_limit_exceeded` |
 | `data.integrity_issues` | Integrity issues of the open, when there are some |
 | `data.records_emitted_before_error` | For the `platform_log` and `sstable` stages: records written before the parse error (0) |
+| `data.raw_table` | For `sstable_unreadable`: all bytes of the SSTable file, as a binary object. If the read stopped, the bytes read before the error |
+| `data.raw_table_read_error` | For `sstable_unreadable`: the read error when Kangal could not read all bytes of the file |
 | `data.chrome_profile` | `directory`, `browser` and, when known, `name`, `email` and `gaia_id` of the profile. Not on a Chrome variant directory |
 | `data.chrome_variant` | Browser name, only for a Chrome variant directory stage |
 

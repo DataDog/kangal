@@ -268,4 +268,41 @@ func TestParseLevelDBTableReadErrorStopsAfterPrefix(t *testing.T) {
 	if err == nil || len(got) != 1 || string(got[0].key) != "k1" {
 		t.Fatalf("entries = %+v, err = %v, want k1 and a read error", got, err)
 	}
+	if errors.Is(err, errLevelDBTableUnreadable) {
+		t.Errorf("err = %v, want a data block read error, not errLevelDBTableUnreadable", err)
+	}
+}
+
+// A crafted index can point many times to the same data block. Kangal
+// parses the block one time and records the repeats in one diagnostic.
+func TestParseLevelDBTableDuplicateHandleParsedOnce(t *testing.T) {
+	block := buildTableBlock([][]byte{internalKey(tableKV{key: []byte("k1"), seq: 1, kind: 1})}, [][]byte{[]byte("v1")})
+	var data []byte
+	data, off, size := appendTableBlock(data, block, false)
+	handle := binary.AppendUvarint(binary.AppendUvarint(nil, off), size)
+	const repeats = 4
+	var keys, values [][]byte
+	for i := range repeats {
+		keys = append(keys, []byte{byte('a' + i)})
+		values = append(values, handle)
+	}
+	var metaOff, metaSize, indexOff, indexSize uint64
+	data, metaOff, metaSize = appendTableBlock(data, buildTableBlock(nil, nil), false)
+	data, indexOff, indexSize = appendTableBlock(data, buildTableBlock(keys, values), false)
+	footer := binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(binary.AppendUvarint(nil, metaOff), metaSize), indexOff), indexSize)
+	footer = append(footer, make([]byte, 40-len(footer))...)
+	data = append(data, binary.LittleEndian.AppendUint64(footer, ldbTableMagic)...)
+
+	got, err := collectTableEntries(t, data)
+	if err != nil {
+		t.Fatalf("parse error = %v, want nil", err)
+	}
+	if len(got) != 2 || string(got[0].key) != "k1" {
+		t.Fatalf("entries = %+v, want k1 one time and one duplicate_block_handle diagnostic", got)
+	}
+	diag := got[1]
+	if diag.parseStatus != "duplicate_block_handle" || diag.blockOffset != int64(off) || diag.evidencePartial ||
+		!bytes.Contains([]byte(diag.parseError), []byte("3 more")) {
+		t.Errorf("diagnostic = %+v, want duplicate_block_handle at offset %d with 3 more index entries and evidencePartial false", diag, off)
+	}
 }

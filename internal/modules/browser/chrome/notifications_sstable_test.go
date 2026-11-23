@@ -6,7 +6,12 @@
 package chrome
 
 import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/types"
@@ -139,6 +144,10 @@ func TestNotificationsUnreadableSSTableFailsSource(t *testing.T) {
 	if rec.Data["size_bytes"] != int64(len("sstable bytes")) || rec.Data["status"] != "sstable_unreadable" {
 		t.Errorf("collection_error = %v", rec.Data)
 	}
+	raw, _ := rec.Data["raw_table"].(map[string]any)
+	if raw["base64"] != base64.StdEncoding.EncodeToString([]byte("sstable bytes")) || raw["length"] != len("sstable bytes") {
+		t.Errorf("raw_table = %v, want the %d file bytes", rec.Data["raw_table"], len("sstable bytes"))
+	}
 	useChromeHomes(t, home)
 	status := collectStatus(t, notificationsModule{})
 	if status["partial"] != true || status["read_errors"] != 1 {
@@ -146,5 +155,79 @@ func TestNotificationsUnreadableSSTableFailsSource(t *testing.T) {
 	}
 	if text := sourceErrorFor(status, path); text == "" {
 		t.Errorf("source_errors has no entry for %s: %v", path, status["source_errors"])
+	}
+}
+
+// A table that has no footer (for example, a truncated copy) keeps all of
+// its bytes in the collection_error record.
+func TestNotificationsTruncatedSSTableKeepsRawBytes(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Users", "john.doe")
+	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	key := notificationKey("DATA", "https_a.example.com_0", "https://a.example.com/n#1")
+	full := buildTable([][]tableKV{{{key: key, seq: 1, kind: 1, value: notificationValue("lost", "", "b", "g", "")}}}, true).data
+	truncated := full[:len(full)-10]
+	path := writePlatformTable(t, profilePath, "000007.ldb", truncated)
+
+	recs := collectNotifications(t, home)
+	requireSourceFailure(t, recs, path, "sstable: sstable_unreadable: ")
+	raw, _ := findSourceFailure(recs, path).Data["raw_table"].(map[string]any)
+	if raw["base64"] != base64.StdEncoding.EncodeToString(truncated) || raw["length"] != len(truncated) {
+		t.Errorf("raw_table = %v, want the %d file bytes", raw, len(truncated))
+	}
+}
+
+// sstableAbortModule returns a module whose SSTable parser gives the
+// entries and then fails with a read error.
+func sstableAbortModule(entries []ldbEntry, readErr error) notificationsModule {
+	return notificationsModule{tableParser: func(_ context.Context, _ io.ReaderAt, _ int64, _ string, fn func(ldbEntry) error) error {
+		for _, e := range entries {
+			if err := fn(e); err != nil {
+				return err
+			}
+		}
+		return readErr
+	}}
+}
+
+func TestNotificationsSSTableParseAbortedAfterRecords(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Users", "john.doe")
+	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	key := notificationKey("DATA", "https_a.example.com_0", "https://a.example.com/n#1")
+	path := writePlatformTable(t, profilePath, "000005.ldb", []byte("table bytes"))
+	readErr := errors.New("synthetic read error")
+	mod := sstableAbortModule([]ldbEntry{{seq: 1, opType: "write", key: key, value: notificationValue("kept", "", "b", "g", "")}}, readErr)
+
+	recs := platformRecords(collectNotificationsWithModule(t, home, mod), path)
+	if len(recs) != 2 || recs[0].Data["title"] != "kept" {
+		t.Fatalf("records = %v, want the notification and a parser_diagnostic", recs)
+	}
+	diag := recs[1].Data
+	if diag["record_kind"] != "parser_diagnostic" || diag["status"] != "sstable_parse_aborted" || diag["records_emitted_before_error"] != 1 ||
+		diag["evidence_partial"] != true || diag["source_format"] != "sstable" {
+		t.Errorf("diagnostic = %v, want status sstable_parse_aborted, records_emitted_before_error 1, evidence_partial true, source_format sstable", diag)
+	}
+	if got := recs[1].EventTimeDesc; got != "platform notification SSTable mtime" {
+		t.Errorf("event_time_desc = %q, want %q", got, "platform notification SSTable mtime")
+	}
+	useChromeHomes(t, home)
+	status := collectStatus(t, mod)
+	if status["partial"] != true || status["read_errors"] != 1 {
+		t.Errorf("status = %v, want partial true and read_errors 1", status)
+	}
+	if text := sourceErrorFor(status, path); !strings.HasPrefix(text, "sstable: sstable_parse_aborted: ") || !strings.Contains(text, readErr.Error()) {
+		t.Errorf("source_errors[%s] = %q, want prefix %q and the read error", path, text, "sstable: sstable_parse_aborted: ")
+	}
+}
+
+func TestNotificationsSSTableParseAbortedAtFirstBlockFailsSource(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Users", "john.doe")
+	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	path := writePlatformTable(t, profilePath, "000005.ldb", []byte("table bytes"))
+	mod := sstableAbortModule(nil, errors.New("synthetic read error"))
+
+	recs := collectNotificationsWithModule(t, home, mod)
+	requireSourceFailure(t, recs, path, "sstable: sstable_parse_aborted: ")
+	if rec := findSourceFailure(recs, path); rec.Data["records_emitted_before_error"] != 0 || rec.Data["raw_table"] != nil {
+		t.Errorf("collection_error = %v, want records_emitted_before_error 0 and no raw_table", rec.Data)
 	}
 }
