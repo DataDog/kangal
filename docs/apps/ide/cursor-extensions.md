@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Cursor extensions
 
 **Category**: Apps<br>
@@ -51,7 +48,7 @@ The record uses the time at which the run starts as `event_time` and `collected`
 
 ### `collection_status`
 
-The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+The module ends with one standard status record. See [Status record](../../output/status-record.md) for the standard fields. This module adds:
 
 - `homes_count`: the number of candidate home directories.
 - `extensions_emitted`: the number of extension records.

@@ -36,3 +36,12 @@
   overflow: visible;
   text-overflow: clip;
 }
+
+/* Module names in nested lists wrap instead of being cut. */
+[data-slot="sidebar"] [data-slot="sidebar-menu-sub"] [data-slot="sidebar-menu-button"] {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  min-height: 30px;
+  white-space: normal;
+}

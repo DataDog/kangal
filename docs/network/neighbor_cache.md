@@ -48,7 +48,7 @@ A primary or context command failed and printed no output. The record has `sourc
 
 ### `collection_status`
 
-The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run uses the standard fields of the [status record](../output/status-record.md). This module adds:
 
 - `arp_captured_count`, `ndp_captured_count`: primary ARP and NDP records parsed into memory.
 - `arp_emitted`, `ndp_emitted`: primary ARP and NDP records written, including malformed rows.

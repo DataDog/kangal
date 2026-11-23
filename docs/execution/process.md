@@ -1,6 +1,3 @@
----
-new: true
----
 # Process
 
 **Category**: Execution<br>
@@ -49,7 +46,7 @@ One failed tool without usable output. `source` is `ps` or `lsof`, `path` is the
 
 ### `collection_status`
 
-The module writes one standard [status record](../ARCHITECTURE.md#status-record) as its last record.
+The module writes one standard [status record](../output/status-record.md) as its last record.
 
 This module adds:
 

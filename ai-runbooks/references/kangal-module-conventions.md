@@ -170,7 +170,7 @@ Rules:
 
 ### OUT-4 Terminal status record
 
-Analysts read the [status record](../../docs/ARCHITECTURE.md#status-record)
+Analysts read the [status record](../../docs/output/status-record.md)
 section.
 
 **Use the helper.** Build the status with `collection.NewStatus`

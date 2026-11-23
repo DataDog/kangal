@@ -42,7 +42,7 @@ One policy row with a scan error or unusable bundle identifier. Its data contain
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
+One failed source, in the standard [`collection_error` shape](../output/status-record.md). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
 
 `data.error` starts with the stage:
 
@@ -71,7 +71,7 @@ One bundle path that Kangal does not collect, because it resolves to a bundle th
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 
@@ -112,7 +112,7 @@ Devices and FIFOs cause a read error without a content read.
 Failed reads keep the available prefix. Failed parses keep all bytes read.
 When the decoded plist makes the record too large, Kangal sets `plist` to `null`
 and keeps the file bytes instead. Large records use
-[linked chunk events](../ARCHITECTURE.md#large-output-records).
+[linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 

@@ -16,7 +16,7 @@ Background Task Manager stores login-item and background-task state.[^1] Its ena
 
 Kangal reads modern system BTM stores and legacy per-user archives. It emits item records and fallback records for source mismatches. Legacy login-item plists are outside this module.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -56,7 +56,7 @@ A source failed. Kangal emits one record for each failed source. `data.error` gi
 - `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
 - The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`. When the read stops after some bytes, the record keeps these bytes in `data.raw_btm_prefix_base64`, with `data.raw_btm_prefix_sha1` and `data.raw_btm_truncated: true`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
 
 ### `excluded_entry`
 
@@ -64,7 +64,7 @@ One record for each candidate store path that does not exist. Most homes have no
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
 
 - `stores_count`: the candidate BTM store paths, legacy and modern.
 - `stores_excluded`: candidate paths that do not exist. Each one is also an `excluded_entry` record.
@@ -107,7 +107,7 @@ Forensic considerations:
 
 **Source:** Home account identity, BTM user UUID lookup or file owner
 
-Legacy home records use the account name from [shared home discovery](../ARCHITECTURE.md#home-discovery). An unnamed home has an empty value. The current user’s home keeps its account-database name when directory services fail.
+Legacy home records use the account name from [shared home discovery](../output/coverage.md#home-discovery). An unnamed home has an empty value. The current user’s home keeps its account-database name when directory services fail.
 
 Modern item and anomaly records use the account name mapped from their BTM user UUID. Without a name, they use the scope: `system`, `all_users`, `nobody`, `synthetic` or `unknown`.
 

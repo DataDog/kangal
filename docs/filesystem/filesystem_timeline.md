@@ -1,6 +1,3 @@
----
-new: true
----
 # Filesystem Timeline
 
 **Category**: Filesystem<br>
@@ -133,7 +130,7 @@ One failed stage of the shared filesystem source that has no `coverage_error` re
 
 ### `collection_status`
 
-The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../output/status-record.md) as its last record.
 
 This module adds:
 

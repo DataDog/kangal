@@ -1,6 +1,3 @@
----
-new: true
----
 # Spotlight Importers
 
 **Category**: System<br>
@@ -44,11 +41,11 @@ The error text starts with the stage that failed:
 
 An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
 
-The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record keeps the observation.
+The [status record](../output/status-record.md) section describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
 
 This module adds:
 

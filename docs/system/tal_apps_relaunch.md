@@ -1,6 +1,3 @@
----
-alpha: true
----
 # TAL Apps Relaunch
 
 **Category**: System<br>
@@ -19,7 +16,7 @@ The ByHost login-window plist can list applications to reopen after logout or re
 
 Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A ByHost directory that Kangal cannot list is a failed source, not zero matches.[^source]
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -37,7 +34,7 @@ One array member, including a malformed member with its source value.
 
 A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text as `<stage>: <error>`. Records other than `dscl` also have `data.path`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
 
 ### `excluded_entry`
 
@@ -45,7 +42,7 @@ One record for each home without a `Library/Preferences/ByHost` directory. No ev
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
 
 - `homes_count`: the number of discovered homes.
 - `byhost_directories_excluded`: homes without a `Library/Preferences/ByHost` directory. Each one is also an `excluded_entry` record.

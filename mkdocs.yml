@@ -44,63 +44,76 @@ extra_css:
 extra_javascript:
   - assets/js/permalink-copy.js
   - assets/js/header-logo.js
+  - assets/js/sidebar-collapsible.js
 
 nav:
     - Overview: index.md
-    - Contributing: CONTRIBUTING.md
-    - Architecture: ARCHITECTURE.md
-    - Releases: RELEASES.md
-    - Activity:
-      - utmpx: activity/utmpx.md
-    - AI:
-      - Claude Code Transcripts: ai/claude/transcripts.md
-    - Apps:
-      - Cursor Extensions: apps/ide/cursor-extensions.md
-      - IDE Hooks: apps/ide/ide_automation.md
-      - VS Code Extensions: apps/ide/vscode-extensions.md
-    - Browser:
-      - Chrome Cookies: browser/chrome/cookies.md
-      - Chrome Downloads: browser/chrome/downloads.md
-      - Chrome Extensions: browser/chrome/extensions.md
-      - Chrome History: browser/chrome/history.md
-      - Chrome Notifications: browser/chrome/notifications.md
-      - Safari Downloads: browser/safari/downloads.md
-      - Safari Extensions: browser/safari/extensions.md
-      - Safari History: browser/safari/history.md
-      - Safari Notifications: browser/safari/notifications.md
-    - Execution:
-      - Git hooks: execution/git_hooks.md
-      - Process: execution/process.md
-      - Shell History: execution/shell_history.md
-    - Filesystem:
-      - Filesystem Timeline: filesystem/filesystem_timeline.md
-      - FSEvents: filesystem/fsevents.md
-    - Logs:
-      - Unified Logs: logs/unifiedlogs.md
-    - Network:
-      - Neighbor Cache (ARP & NDP): network/neighbor_cache.md
-      - Network Connections: network/connections.md
-      - Wireless (WiFi & Bluetooth): network/wireless.md
-    - Packages:
-      - npm: packages/npm.md
-    - System:
-      - At Jobs: system/at_jobs.md
-      - Authorization Plugins: system/authorization_plugins.md
-      - BTM Login Items: system/btm_login_items.md
-      - Configuration Profiles: system/configuration_profiles.md
-      - Connected Devices: system/connected_devices.md
-      - Cron Jobs: system/cron_jobs.md
-      - Directory Service Plug-ins: system/directory_service_plugins.md
-      - DYLD Environment: system/dyld_environment.md
-      - Emond: system/emond.md
-      - Kernel Extensions: system/kernel_extensions.md
-      - Keychain Items: system/keychain_items.md
-      - Launch Items: system/launch_items.md
-      - Login Hooks: system/login_hooks.md
-      - Preference Panes: system/preference_panes.md
-      - Quick Look Plugins: system/quicklook_plugins.md
-      - Shell Startup Files: system/shell_startup_files.md
-      - Spotlight Importers: system/spotlight_importers.md
-      - System Extensions: system/system_extensions.md
-      - TAL Apps Relaunch: system/tal_apps_relaunch.md
-      - TCC Privacy Grants & Sudo Usage: system/tcc_sudo.md
+    - Using Kangal:
+      - Quick start: guide/quick-start.md
+      - Modules and groups: guide/modules-and-groups.md
+      - Output: guide/output.md
+      - Permissions: guide/permissions.md
+    - Reading the output:
+      - Record schema: output/record-schema.md
+      - Collection manifest: output/collection-manifest.md
+      - Status record: output/status-record.md
+      - What Kangal covers: output/coverage.md
+    - Modules:
+      - Activity:
+        - utmpx: activity/utmpx.md
+      - AI:
+        - Claude Code Transcripts: ai/claude/transcripts.md
+      - Apps:
+        - Cursor Extensions: apps/ide/cursor-extensions.md
+        - IDE Hooks: apps/ide/ide_automation.md
+        - VS Code Extensions: apps/ide/vscode-extensions.md
+      - Browser:
+        - Chrome Cookies: browser/chrome/cookies.md
+        - Chrome Downloads: browser/chrome/downloads.md
+        - Chrome Extensions: browser/chrome/extensions.md
+        - Chrome History: browser/chrome/history.md
+        - Chrome Notifications: browser/chrome/notifications.md
+        - Safari Downloads: browser/safari/downloads.md
+        - Safari Extensions: browser/safari/extensions.md
+        - Safari History: browser/safari/history.md
+        - Safari Notifications: browser/safari/notifications.md
+      - Execution:
+        - Git hooks: execution/git_hooks.md
+        - Process: execution/process.md
+        - Shell History: execution/shell_history.md
+      - Filesystem:
+        - Filesystem Timeline: filesystem/filesystem_timeline.md
+        - FSEvents: filesystem/fsevents.md
+      - Logs:
+        - Unified Logs: logs/unifiedlogs.md
+      - Network:
+        - Neighbor Cache (ARP & NDP): network/neighbor_cache.md
+        - Network Connections: network/connections.md
+        - Wireless (WiFi & Bluetooth): network/wireless.md
+      - Packages:
+        - npm: packages/npm.md
+      - System:
+        - At Jobs: system/at_jobs.md
+        - Authorization Plugins: system/authorization_plugins.md
+        - BTM Login Items: system/btm_login_items.md
+        - Configuration Profiles: system/configuration_profiles.md
+        - Connected Devices: system/connected_devices.md
+        - Cron Jobs: system/cron_jobs.md
+        - Directory Service Plug-ins: system/directory_service_plugins.md
+        - DYLD Environment: system/dyld_environment.md
+        - Emond: system/emond.md
+        - Kernel Extensions: system/kernel_extensions.md
+        - Keychain Items: system/keychain_items.md
+        - Launch Items: system/launch_items.md
+        - Login Hooks: system/login_hooks.md
+        - Preference Panes: system/preference_panes.md
+        - Quick Look Plugins: system/quicklook_plugins.md
+        - Shell Startup Files: system/shell_startup_files.md
+        - Spotlight Importers: system/spotlight_importers.md
+        - System Extensions: system/system_extensions.md
+        - TAL Apps Relaunch: system/tal_apps_relaunch.md
+        - TCC Privacy Grants & Sudo Usage: system/tcc_sudo.md
+    - Contributing:
+      - Contributing: CONTRIBUTING.md
+      - Architecture: ARCHITECTURE.md
+      - Releases: RELEASES.md

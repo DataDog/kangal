@@ -34,7 +34,7 @@ A database that Kangal read but cannot decode. The record keeps all the database
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage:
+One failed source, in the standard [`collection_error` shape](../output/status-record.md): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage:
 
 - `stat`: Kangal cannot stat the database, or the database is not a regular file.
 - `read`: Kangal cannot read the database.
@@ -42,7 +42,7 @@ One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 

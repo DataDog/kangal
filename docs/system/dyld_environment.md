@@ -24,7 +24,7 @@ One DYLD variable from a source file or a live `launchctl` lookup. File records 
 
 ### `collection_error`
 
-A whole source that Kangal could not inspect. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. There are four types:
+A whole source that Kangal could not inspect. The record has the standard shape of the [status record section](../output/status-record.md): `source`, `error` and an optional `path`. There are four types:
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A source path failed. `source` and `path` are the path. The path is one of these:
@@ -64,7 +64,7 @@ A path that the nested shell startup scan leaves out by design. The path is a st
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
+The last record of each run uses the standard fields of the [status record](../output/status-record.md). A failure to get the shared enrichment services gives a `failed` status with the error under `source_errors["enrichment_services"]`.
 
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
@@ -78,7 +78,7 @@ This module adds these fields. The [field reference](#field-reference) describes
 - Live counters: `launchctl_variables_checked_count`, `launchctl_scopes_checked_count`, `launchctl_getenv_calls_count` and `launchctl_gui_scopes_excluded`.
 - Enrichment counters: `dylibs_enriched_count`, `dylib_enrichments_capped_count` and `checksum_failed_count`.
 
-The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
+The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../output/coverage.md#home-discovery)) and these kinds:
 
 - `read`: Kangal kept only a prefix of a plist. The `plist_error` record has `evidence_partial: true`.
 - `max_depth`: an app path is deeper than the walk limit. It also has a `skipped_path` record.
@@ -92,7 +92,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 
 One plist that does not decode or that Kangal read only in part. The record keeps the `path`, `error`, and `raw_*` fields described below. The event time comes from the file metadata. When the record keeps every byte of the file, the plist counts in `plist_unparsed_count` and does not set `partial`. When it keeps only a prefix, the record has `evidence_partial: true` and the status has a `read` issue.
 Kangal sends the bytes immediately instead of holding them until collection ends.
-Large error records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+Large error records use [linked chunk events](../guide/output.md#large-output-records).
 
 ## Data formatting
 
@@ -109,7 +109,7 @@ Forensic considerations and limitations:
 - `launchctl getenv` records current live bootstrap state, not necessarily a persisted artifact. The collector checks the current bootstrap and discovered `gui/<uid>` bootstraps; inactive GUI bootstraps are counted in status and skipped.
 - SIP removes DYLD variables from protected process launches.[^sip] Hardened Runtime can restrict library loading.[^runtime] Configured values do not prove successful injection.
 
-Kangal reads only regular plist files and follows symlinks that point to regular files. It keeps at most 8 MiB for each read. A device or FIFO gives a `collection_error` record. A larger plist gives a `plist_error` record with the prefix and a `read` issue. Kangal does not parse a plist above the limit. It keeps the prefix bytes, the file size from `Fstat`, and a prefix hash. Large output records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+Kangal reads only regular plist files and follows symlinks that point to regular files. It keeps at most 8 MiB for each read. A device or FIFO gives a `collection_error` record. A larger plist gives a `plist_error` record with the prefix and a `read` issue. Kangal does not parse a plist above the limit. It keeps the prefix bytes, the file size from `Fstat`, and a prefix hash. Large output records use [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -931,7 +931,7 @@ Full malformed plist byte count, when available.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-All malformed plist bytes read, up to 8 MiB. Larger JSON records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+All malformed plist bytes read, up to 8 MiB. Larger JSON records use [linked chunk events](../guide/output.md#large-output-records).
 
 ### `data.raw_truncated`
 

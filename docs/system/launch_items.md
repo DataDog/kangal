@@ -16,7 +16,7 @@ LaunchAgents and LaunchDaemons configure launchd jobs.[^launchd] File timestamps
 
 Kangal collects launchd plists from system and user paths and queries current status with `launchctl`.[^launchctl] It enriches referenced executables only for items tagged `custom`. An unreadable source has no item records. The status record names each one.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -33,7 +33,7 @@ One record for each failed source. Collection continues with the other sources. 
 - A plist that the directory lists but that Kangal cannot `Lstat`.
 - An override source under `/private/var/db/launchd.db` that Kangal cannot read or decode. Then `data.autorun` can be wrong for a job that an override disables.
 
-`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record).
+`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../output/status-record.md).
 
 ### `excluded_entry`
 
@@ -41,7 +41,7 @@ One record for each scan directory that does not exist. Most homes have no `Libr
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
 
 - `directories_count`: the scan directories, system and per-user.
 - `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.
@@ -81,7 +81,7 @@ Devices and FIFOs cause a read error without a content read.
 Failed reads keep the available prefix. Failed parses keep all bytes read.
 When the decoded plist makes the record too large, Kangal sets `plist` to `null`
 and keeps the file bytes instead. Large records use
-[linked chunk events](../ARCHITECTURE.md#large-output-records).
+[linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 

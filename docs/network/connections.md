@@ -34,7 +34,7 @@ The socket `lsof` command failed and printed no output. The record has `source` 
 
 ### `collection_status`
 
-The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run uses the standard fields of the [status record](../output/status-record.md). This module adds:
 
 - `source`: the socket command string.
 - `sockets_emitted`: the number of socket records written.

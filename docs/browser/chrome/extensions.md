@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Chrome Extensions
 
 **Category**: Browser<br>
@@ -752,7 +749,7 @@ counts these records in `evidence_partial_emitted` and has `partial: true`.
 ### `collection_error` records
 
 One record for each whole source that failed. The record has the shape of the
-shared [`collection_error` record](../../ARCHITECTURE.md#status-record).
+shared [`collection_error` record](../../output/status-record.md).
 `source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
 The record has no `username` and no `chrome_profile`: the path identifies the
@@ -817,7 +814,7 @@ read the link target.
 
 ### `collection_status`
 
-The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
 
 This module adds:
 

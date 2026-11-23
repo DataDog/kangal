@@ -1,6 +1,3 @@
----
-new: true
----
 # Authorization Plugins
 
 **Category**: system<br>
@@ -57,11 +54,11 @@ One plugin label whose bundle lookup failed. `plugin` is the label, `path` is th
 
 ### `collection_error`
 
-One failed whole source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
+One failed whole source, in the standard [`collection_error` shape](../output/status-record.md): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 

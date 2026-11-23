@@ -1,6 +1,3 @@
----
-alpha: true
----
 # IDE Hooks Collection
 
 **Category**: Apps<br>
@@ -33,7 +30,7 @@ A prepare or walk failure of the shared walker has no `collection_error` record.
 
 ### `collection_status`
 
-The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
 
 This module adds:
 

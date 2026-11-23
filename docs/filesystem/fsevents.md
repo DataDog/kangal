@@ -1,6 +1,3 @@
----
-new: true
----
 # FSEvents
 
 **Category**: Filesystem<br>
@@ -60,7 +57,7 @@ One failed source: a failed mount enumeration, store, store entry, or journal. `
 
 ### `collection_status`
 
-The module writes one standard [status record](../ARCHITECTURE.md#status-record) as its last record, also when the run stops early.
+The module writes one standard [status record](../output/status-record.md) as its last record, also when the run stops early.
 
 This module adds:
 

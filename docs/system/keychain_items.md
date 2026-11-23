@@ -1,6 +1,3 @@
----
-new: true
----
 # Keychain Items
 
 **Category**: System<br>
@@ -64,7 +61,7 @@ A `dscl` command that fails but prints output that Kangal can use adds only a `s
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields.
+The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields.
 
 This module adds:
 

@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Login Hooks
 
 **Category**: System<br>
@@ -19,7 +16,7 @@ Login and logout hooks, managed scripts and profile payloads can configure login
 
 Kangal reads preference plists, managed script payloads and configuration-profile output. Per-user paths use discovered homes.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails.
 
 Kangal can read absolute hook targets through safe, no-follow reads. It never executes scripts. Output can contain credentials and script content.
 
@@ -49,13 +46,13 @@ One record per run with the `profiles` command result: `profiles_command_attempt
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../ARCHITECTURE.md#status-record), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../output/status-record.md), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
 
 A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status fields](../ARCHITECTURE.md#status-record).
+The last record of the run. It uses the [standard status fields](../output/status-record.md).
 
 This module adds:
 
@@ -70,7 +67,7 @@ This module adds:
 - `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
 - `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
 - `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
-- `accounts_excluded` and `homes_excluded`: from [home discovery](../ARCHITECTURE.md#home-discovery).
+- `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 

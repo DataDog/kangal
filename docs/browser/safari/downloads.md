@@ -1,6 +1,3 @@
----
-new: true
----
 # Safari Downloads 
 
 **Category**: Browser<br>
@@ -58,7 +55,7 @@ The record uses the time at which the run starts as `event_time` and `collected`
 
 ### `collection_status`
 
-The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+The module ends with one standard status record. See [Status record](../../output/status-record.md) for the standard fields. This module adds:
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `Downloads.plist` files that do not exist.

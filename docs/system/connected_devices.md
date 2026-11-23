@@ -118,7 +118,7 @@ A command that fails but prints output that Kangal can decode adds only a `sourc
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields, [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider) for the shared Unified Log fields and [Home discovery](../ARCHITECTURE.md#home-discovery) for the home discovery fields.
+The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields, [Unified Log status keys](../output/status-record.md#unified-log-status-keys) for the shared Unified Log fields and [Home discovery](../output/coverage.md#home-discovery) for the home discovery fields.
 
 This module adds:
 
@@ -186,7 +186,7 @@ For example, an external display connected over USB-C may appear as:
 
 - **Display history** — `com.apple.windowserver.displays.plist` (the system plist plus every **resolved** user's per-host `ByHost` variant, discovered via the shared home enumeration). The module parses observed Apple windowserver keys such as `DisplayUUIDMappings_v3.UsedUUIDs`, UUID→identity mappings and saved configuration sets. These keys are private implementation details, not stable public API.
 
-    User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Failed sources have `collection_error` records and `source_errors` entries. The status fields describe other discovery results.
+    User homes come from [shared home discovery](../output/coverage.md#home-discovery). Failed sources have `collection_error` records and `source_errors` entries. The status fields describe other discovery results.
 
     Kangal reads only an allowlist of homes that it treats as local: homes under `/Users/`, plus the root homes `/var/root` and `/private/var/root`. The same paths under `/System/Volumes/Data` are also local. The comparison is case-sensitive. Kangal does not verify the locality of other homes, so it does not read them. The status record counts these homes in `display_history_homes_excluded`, but it does not name them. An excluded home does not set `partial`.
 

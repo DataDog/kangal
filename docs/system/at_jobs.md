@@ -1,6 +1,3 @@
----
-alpha: true
----
 # At Jobs
 
 **Category**: System<br>
@@ -39,7 +36,7 @@ One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` co
 
 ### `collection_error`
 
-One record for each source that failed. It has the [standard `collection_error` fields](../ARCHITECTURE.md#status-record). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+One record for each source that failed. It has the [standard `collection_error` fields](../output/status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
 
 These are not source failures:
 
@@ -49,7 +46,7 @@ These are not source failures:
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status fields](../ARCHITECTURE.md#status-record).
+The last record of the run. It uses the [standard status fields](../output/status-record.md).
 
 This module adds:
 
@@ -713,7 +710,7 @@ A finished read has `plist_raw_sha1`. A partial read has
 The prefix hash is not a full-file hash. A concurrent change can make the initial size stale.
 Devices and FIFOs have no bytes that Kangal kept.
 
-Large records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+Large records use [linked chunk events](../guide/output.md#large-output-records).
 
 Source: [`at_jobs.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/at_jobs.go)
 and [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
