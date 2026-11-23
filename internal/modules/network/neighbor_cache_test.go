@@ -7,6 +7,7 @@ package network
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -1358,4 +1359,47 @@ func TestStatusContractNeighborCache(t *testing.T) {
 	t.Run("sink failure", func(t *testing.T) {
 		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 	})
+}
+
+// TestNeighborCacheKeepsStderrAboveStatusLimit checks R17: the status keeps
+// the full stderr of each command in a descriptive key, also when the stderr
+// is larger than the status record limit. Stderr that is not valid UTF-8 goes
+// to the _base64 key.
+func TestNeighborCacheKeepsStderrAboveStatusLimit(t *testing.T) {
+	huge := "arp: " + strings.Repeat("a", 1<<20)
+	binary := "ndp: \xff\xfe"
+	m := stubNeighborFull(neighborStub{
+		arpOut:                []byte(arpFixture),
+		ndpOut:                []byte(ndpFixture),
+		arpStderr:             huge,
+		ndpStderr:             binary,
+		arpReachabilityStderr: "arp -l warning",
+		ndpReachabilityStderr: "ndp -l warning",
+		routeStderr:           "route warning",
+	})
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	if status.Data["arp_stderr"] != huge {
+		t.Fatalf("arp_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["arp_stderr"])), len(huge))
+	}
+	if got, want := status.Data["ndp_stderr_base64"], base64.StdEncoding.EncodeToString([]byte(binary)); got != want {
+		t.Fatalf("ndp_stderr_base64 = %v, want %q", got, want)
+	}
+	requireAbsent(t, status.Data, "ndp_stderr")
+	for key, want := range map[string]string{
+		"arp_reachability_stderr": "arp -l warning",
+		"ndp_reachability_stderr": "ndp -l warning",
+		"route_stderr":            "route warning",
+	} {
+		if status.Data[key] != want {
+			t.Fatalf("%s = %v, want %q", key, status.Data[key], want)
+		}
+	}
+	if status.Data["source_issue_count"] != 5 {
+		t.Fatalf("source_issue_count = %v, want 5", status.Data["source_issue_count"])
+	}
 }

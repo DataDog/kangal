@@ -452,7 +452,7 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, st *collecti
 
 func (m neighborCacheModule) collectARP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runARP(ctx)
-	failed, emitErr := recordCommand(ctx, st, arpTool, arpSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpSource, "arp_stderr", result, err)
 	if emitErr != nil {
 		return emitErr
 	}
@@ -592,7 +592,7 @@ func bracketValue(s string) string {
 
 func (m neighborCacheModule) collectNDP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runNDP(ctx)
-	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpSource, "ndp_stderr", result, err)
 	if emitErr != nil {
 		return emitErr
 	}
@@ -939,7 +939,7 @@ func normalizeResolvedHostnames(names []string) []string {
 
 func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runARPReachability(ctx)
-	failed, emitErr := recordCommand(ctx, st, arpTool, arpReachabilitySource, result, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpReachabilitySource, "arp_reachability_stderr", result, err)
 	if emitErr != nil {
 		return nil, emitErr
 	}
@@ -1026,7 +1026,7 @@ func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *col
 
 func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runNDPReachability(ctx)
-	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpReachabilitySource, result, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpReachabilitySource, "ndp_reachability_stderr", result, err)
 	if emitErr != nil {
 		return nil, emitErr
 	}
@@ -1104,7 +1104,7 @@ func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *col
 
 func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, st *collection.Status, stats *neighborStats) (defaultRouteInfo, error) {
 	result, err := m.runRoute(ctx)
-	failed, emitErr := recordCommand(ctx, st, routeTool, defaultRouteSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, routeTool, defaultRouteSource, "route_stderr", result, err)
 	if emitErr != nil {
 		return defaultRouteInfo{}, emitErr
 	}

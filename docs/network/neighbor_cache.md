@@ -59,6 +59,7 @@ The last record of the run uses the standard fields of the [status record](../AR
 - `unmatched_context_emitted`: unmatched reachability records written.
 - `default_routes_emitted`: default-route records written.
 - `default_route_unparsed_count`: route outputs without a gateway. The `default_route` record keeps the raw output and a `parse_error`, so this count does not set `partial`.
+- `arp_stderr`, `ndp_stderr`, `arp_reachability_stderr`, `ndp_reachability_stderr`, `route_stderr`: the full stderr of `arp -a -n`, `ndp -a -n`, `arp -a -n -l`, `ndp -a -n -l` and `route -n get default`, with no cap. A key is absent when its command printed no stderr. Stderr that is not valid UTF-8 goes to the key with the `_base64` suffix, as standard base64.
 - `hostname_enrichment_enabled`: always true.
 - `hostname_enrichment_candidates_count`: unique lookup targets.
 - `hostname_enrichment_attempted_count`: unique targets for which Kangal tried a lookup.
@@ -76,7 +77,7 @@ The last record of the run uses the standard fields of the [status record](../AR
 - `hostname_enrichment_duration_ms`: elapsed lookup-pass time in milliseconds.
 - `hostname_enrichment_budget_exhausted`: true when the full-pass deadline stopped the work.
 
-When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`.
+When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr also becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`. When the status record is larger than the output limit, the sample can drop this issue. The stderr keys keep the full text.
 
 ## Data formatting
 

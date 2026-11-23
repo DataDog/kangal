@@ -8,6 +8,7 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -857,4 +858,39 @@ func TestStatusContractNetworkConnections(t *testing.T) {
 	t.Run("sink failure", func(t *testing.T) {
 		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 	})
+}
+
+// TestNetworkConnectionsKeepsStderrAboveStatusLimit checks R17: the status
+// keeps the full stderr of each command in a descriptive key. The size guard
+// can drop the stderr issue from the sample, but it cannot drop that key.
+func TestNetworkConnectionsKeepsStderrAboveStatusLimit(t *testing.T) {
+	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
+	lsofStderr := "lsof: " + strings.Repeat("w", 1<<20)
+	pathStderr := "lsof path: " + strings.Repeat("p", 1<<20)
+	m := connectionsModule{
+		lsofRunner: func(_ context.Context, _ time.Duration) (commandResult, error) {
+			return commandResult{stdout: out, stderr: lsofStderr}, nil
+		},
+		pathRunner: func(_ context.Context, _ time.Duration, _ []int) (commandResult, error) {
+			return commandResult{stderr: pathStderr}, nil
+		},
+	}
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	if status.Data["lsof_stderr"] != lsofStderr {
+		t.Fatalf("lsof_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["lsof_stderr"])), len(lsofStderr))
+	}
+	if status.Data["process_path_stderr"] != pathStderr {
+		t.Fatalf("process_path_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["process_path_stderr"])), len(pathStderr))
+	}
+	if status.Data["source_issue_count"] != 2 {
+		t.Fatalf("source_issue_count = %v, want 2", status.Data["source_issue_count"])
+	}
+	if status.Data["partial"] != false {
+		t.Fatalf("partial = %v, want false: the status keeps the full stderr", status.Data["partial"])
+	}
 }

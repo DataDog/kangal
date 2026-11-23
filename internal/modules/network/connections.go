@@ -122,7 +122,7 @@ func (m connectionsModule) Stream(ctx context.Context, _ *collection.Run, fn fun
 		return finish(err)
 	}
 	result, err := m.runLsof(ctx)
-	failed, emitErr := recordCommand(ctx, st, lsofTool, lsofConnectionsSource, result, err)
+	failed, emitErr := recordCommand(ctx, st, lsofTool, lsofConnectionsSource, "lsof_stderr", result, err)
 	if emitErr != nil {
 		return finish(emitErr)
 	}
@@ -162,7 +162,7 @@ func (m connectionsModule) collectProcessPaths(ctx context.Context, st *collecti
 		return nil, nil
 	}
 	result, err := m.runProcessPaths(ctx, pids)
-	failed := recordEnrichmentCommand(ctx, st, processPathSource, result, err)
+	failed := recordEnrichmentCommand(ctx, st, processPathSource, "process_path_stderr", result, err)
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 		return nil, err
 	}

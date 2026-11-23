@@ -10,6 +10,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -100,17 +102,33 @@ func commandFailed(ctx context.Context, err error) bool {
 	return err != nil && !collection.CancelledFailure(ctx, err)
 }
 
+// keepCommandStderr writes the full stderr of one command to the status key
+// stderrKey (R17). The size guard of the status can drop issues from the
+// sample, but it does not drop this key: the output writer splits a status
+// record above the limit into chunks. Stderr that is not valid UTF-8 goes to
+// stderrKey + "_base64". The stderr issue stays as the pointer in the sample.
+func keepCommandStderr(st *collection.Status, stderrKey, commandLine, stderr string) {
+	if stderr == "" {
+		return
+	}
+	if utf8.ValidString(stderr) {
+		st.Set(stderrKey, stderr)
+	} else {
+		st.Set(stderrKey+"_base64", base64.StdEncoding.EncodeToString([]byte(stderr)))
+	}
+	st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: stderr})
+}
+
 // recordCommand writes the result of one command to the status. Command
-// stderr becomes an issue of kind stderr with the command line as its path.
+// stderr goes in full to the status key stderrKey, and it becomes an issue of
+// kind stderr with the command line as its path.
 // tool is the source_errors key (the command name). A command that failed
 // and printed no output is a failed source: recordCommand writes
 // source_errors[tool] and a collection_error record. A command that failed
 // but printed output gets only source_errors[tool], and the caller parses the
 // output. failed tells if the command failed. err is the error of Emit.
-func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine string, result commandResult, cmdErr error) (failed bool, err error) {
-	if result.stderr != "" {
-		st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: result.stderr})
-	}
+func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine, stderrKey string, result commandResult, cmdErr error) (failed bool, err error) {
+	keepCommandStderr(st, stderrKey, commandLine, result.stderr)
 	if !commandFailed(ctx, cmdErr) {
 		return false, nil
 	}
@@ -127,12 +145,11 @@ func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine
 // the status. An enrichment command only adds context to records that the
 // module already collected (R20), so its failure is not a source failure:
 // it is an issue of kind enrichment with the command line as its path, and
-// it does not set partial. Command stderr becomes an issue of kind stderr.
+// it does not set partial. Command stderr goes in full to the status key
+// stderrKey, and it becomes an issue of kind stderr.
 // failed tells if the command failed.
-func recordEnrichmentCommand(ctx context.Context, st *collection.Status, commandLine string, result commandResult, cmdErr error) (failed bool) {
-	if result.stderr != "" {
-		st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: result.stderr})
-	}
+func recordEnrichmentCommand(ctx context.Context, st *collection.Status, commandLine, stderrKey string, result commandResult, cmdErr error) (failed bool) {
+	keepCommandStderr(st, stderrKey, commandLine, result.stderr)
 	if !commandFailed(ctx, cmdErr) {
 		return false
 	}
