@@ -696,6 +696,32 @@ func TestStatusSizeGuardKeepsRecordWithoutIssues(t *testing.T) {
 	}
 }
 
+// TestStatusSizeGuardKeepsIssuesWhenRecordIsChunked checks that the size
+// guard keeps the full issue sample when the other fields alone are above
+// the limit. The output writer then splits the record into chunks, so to cut
+// the sample keeps the record no smaller than the limit and only loses data.
+func TestStatusSizeGuardKeepsIssuesWhenRecordIsChunked(t *testing.T) {
+	sink := &recordSink{}
+	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
+	st.Set("tool_stderr", strings.Repeat("y", 1<<20))
+	st.Issue(collection.Issue{Kind: "stderr", Path: "/usr/bin/tool", Error: "pointer"})
+	st.Issue(collection.Issue{Kind: "enrichment", Path: "/usr/bin/other", Error: "run: failed"})
+	if err := st.Finish(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	data := sink.status(t).Data
+	issues, _ := data["source_issues"].([]map[string]any)
+	if len(issues) != 2 {
+		t.Errorf("len(source_issues) = %d, want 2: the record is chunked, so the guard must not cut the sample", len(issues))
+	}
+	if _, ok := data["source_issues_truncated"]; ok {
+		t.Errorf("source_issues_truncated present, want absent")
+	}
+	if got, _ := data["tool_stderr"].(string); len(got) != 1<<20 {
+		t.Errorf("tool_stderr length = %d, want %d", len(got), 1<<20)
+	}
+}
+
 func cloneData(data map[string]any) map[string]any {
 	out := make(map[string]any, len(data))
 	for k, v := range data {

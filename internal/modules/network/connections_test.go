@@ -470,8 +470,11 @@ func TestNetworkConnectionsSourceWarning(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	issues := statusIssues(status, "stderr")
-	if len(issues) != 1 || issues[0]["path"] != lsofConnectionsSource || issues[0]["error"] != "lsof warning" {
-		t.Fatalf("stderr issues = %#v, want lsof warning", status.Data["source_issues"])
+	if len(issues) != 1 || issues[0]["path"] != lsofConnectionsSource || issues[0]["error"] != stderrPointer(len("lsof warning"), "lsof_stderr") {
+		t.Fatalf("stderr issues = %#v, want a pointer to lsof_stderr", status.Data["source_issues"])
+	}
+	if status.Data["lsof_stderr"] != "lsof warning" {
+		t.Fatalf("lsof_stderr = %v, want lsof warning", status.Data["lsof_stderr"])
 	}
 	if status.Data["partial"] != false {
 		t.Fatalf("partial = %v, want false: stderr of a command that succeeded loses no evidence", status.Data["partial"])
@@ -861,8 +864,9 @@ func TestStatusContractNetworkConnections(t *testing.T) {
 }
 
 // TestNetworkConnectionsKeepsStderrAboveStatusLimit checks R17: the status
-// keeps the full stderr of each command in a descriptive key. The size guard
-// can drop the stderr issue from the sample, but it cannot drop that key.
+// keeps the full stderr of each command in a descriptive key, also when the
+// stderr is larger than the status record limit. Each stderr issue stays in
+// the sample as a short pointer to its key.
 func TestNetworkConnectionsKeepsStderrAboveStatusLimit(t *testing.T) {
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	lsofStderr := "lsof: " + strings.Repeat("w", 1<<20)
@@ -882,15 +886,60 @@ func TestNetworkConnectionsKeepsStderrAboveStatusLimit(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	if status.Data["lsof_stderr"] != lsofStderr {
-		t.Fatalf("lsof_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["lsof_stderr"])), len(lsofStderr))
+		t.Errorf("lsof_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["lsof_stderr"])), len(lsofStderr))
 	}
 	if status.Data["process_path_stderr"] != pathStderr {
-		t.Fatalf("process_path_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["process_path_stderr"])), len(pathStderr))
+		t.Errorf("process_path_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["process_path_stderr"])), len(pathStderr))
+	}
+	for _, key := range []string{"lsof_stderr_base64", "process_path_stderr_base64"} {
+		if v, ok := status.Data[key]; ok {
+			t.Errorf("%s present = %.40v, want absent for valid UTF-8 stderr", key, v)
+		}
 	}
 	if status.Data["source_issue_count"] != 2 {
-		t.Fatalf("source_issue_count = %v, want 2", status.Data["source_issue_count"])
+		t.Errorf("source_issue_count = %v, want 2", status.Data["source_issue_count"])
 	}
+	requireStderrPointers(t, status, map[string]string{
+		lsofConnectionsSource: stderrPointer(len(lsofStderr), "lsof_stderr"),
+		processPathSource:     stderrPointer(len(pathStderr), "process_path_stderr"),
+	})
 	if status.Data["partial"] != false {
-		t.Fatalf("partial = %v, want false: the status keeps the full stderr", status.Data["partial"])
+		t.Errorf("partial = %v, want false: the status keeps the full stderr", status.Data["partial"])
 	}
+}
+
+// TestNetworkConnectionsKeepsStderrOfFailedCommand checks that a failed
+// command with stderr gets its source_errors entry and its stderr key.
+func TestNetworkConnectionsKeepsStderrOfFailedCommand(t *testing.T) {
+	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
+	lsofStderr := "lsof: WARNING: can't stat() fuse file system\n"
+	pathStderr := "lsof: no such process\n"
+	m := connectionsModule{
+		lsofRunner: func(_ context.Context, _ time.Duration) (commandResult, error) {
+			return commandResult{stdout: out, stderr: lsofStderr}, errors.New("exit status 1")
+		},
+		pathRunner: func(_ context.Context, _ time.Duration, _ []int) (commandResult, error) {
+			return commandResult{stderr: pathStderr}, errors.New("exit status 1")
+		},
+	}
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	requireSourceError(t, status, lsofTool, "run: exit status 1")
+	if status.Data["lsof_stderr"] != lsofStderr {
+		t.Errorf("lsof_stderr = %q, want %q", status.Data["lsof_stderr"], lsofStderr)
+	}
+	if status.Data["process_path_stderr"] != pathStderr {
+		t.Errorf("process_path_stderr = %q, want %q", status.Data["process_path_stderr"], pathStderr)
+	}
+	if got := statusIssues(status, "enrichment"); len(got) != 1 || got[0]["path"] != processPathSource {
+		t.Errorf("enrichment issues = %#v, want one for %s", got, processPathSource)
+	}
+	requireStderrPointers(t, status, map[string]string{
+		lsofConnectionsSource: stderrPointer(len(lsofStderr), "lsof_stderr"),
+		processPathSource:     stderrPointer(len(pathStderr), "process_path_stderr"),
+	})
 }

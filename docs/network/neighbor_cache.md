@@ -77,7 +77,7 @@ The last record of the run uses the standard fields of the [status record](../AR
 - `hostname_enrichment_duration_ms`: elapsed lookup-pass time in milliseconds.
 - `hostname_enrichment_budget_exhausted`: true when the full-pass deadline stopped the work.
 
-When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr also becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`. When the status record is larger than the output limit, the sample can drop this issue. The stderr keys keep the full text.
+When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key arp_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
 
 ## Data formatting
 

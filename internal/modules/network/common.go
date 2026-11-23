@@ -54,16 +54,19 @@ func runCommand(ctx context.Context, timeout time.Duration, name string, args ..
 	cmd.Stderr = &stderr
 
 	out, err := cmd.Output()
-	result := commandResult{stdout: out, stderr: strings.TrimSpace(stderr.String())}
+	// The result keeps the raw stderr bytes (R17). Only the error text uses
+	// the trimmed stderr.
+	result := commandResult{stdout: out, stderr: stderr.String()}
 	if err != nil {
 		invocation := strings.TrimSpace(name + " " + strings.Join(args, " "))
+		errStderr := strings.TrimSpace(result.stderr)
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return result, wrapCommandError(invocation, ctxErr, result.stderr)
+			return result, wrapCommandError(invocation, ctxErr, errStderr)
 		}
 		if commandErr := commandCtx.Err(); commandErr != nil {
-			return result, wrapCommandError(invocation, commandErr, result.stderr)
+			return result, wrapCommandError(invocation, commandErr, errStderr)
 		}
-		return result, wrapCommandError(invocation, err, result.stderr)
+		return result, wrapCommandError(invocation, err, errStderr)
 	}
 	return result, nil
 }
@@ -103,25 +106,32 @@ func commandFailed(ctx context.Context, err error) bool {
 }
 
 // keepCommandStderr writes the full stderr of one command to the status key
-// stderrKey (R17). The size guard of the status can drop issues from the
-// sample, but it does not drop this key: the output writer splits a status
-// record above the limit into chunks. Stderr that is not valid UTF-8 goes to
-// stderrKey + "_base64". The stderr issue stays as the pointer in the sample.
+// stderrKey (R17). The size guard of the status does not drop this key: the
+// output writer splits a status record above the limit into chunks. Stderr
+// that is not valid UTF-8 goes to stderrKey + "_base64". The stderr issue is
+// a short pointer to the key: its error text gives the stderr size and the
+// key name, and not a second copy of the stderr.
 func keepCommandStderr(st *collection.Status, stderrKey, commandLine, stderr string) {
 	if stderr == "" {
 		return
 	}
+	key := stderrKey
 	if utf8.ValidString(stderr) {
-		st.Set(stderrKey, stderr)
+		st.Set(key, stderr)
 	} else {
-		st.Set(stderrKey+"_base64", base64.StdEncoding.EncodeToString([]byte(stderr)))
+		key += "_base64"
+		st.Set(key, base64.StdEncoding.EncodeToString([]byte(stderr)))
 	}
-	st.Issue(collection.Issue{Kind: "stderr", Path: commandLine, Error: stderr})
+	st.Issue(collection.Issue{
+		Kind:  "stderr",
+		Path:  commandLine,
+		Error: fmt.Sprintf("%d bytes of stderr are in the status key %s", len(stderr), key),
+	})
 }
 
 // recordCommand writes the result of one command to the status. Command
-// stderr goes in full to the status key stderrKey, and it becomes an issue of
-// kind stderr with the command line as its path.
+// stderr goes in full to the status key stderrKey, and an issue of kind
+// stderr with the command line as its path points to that key.
 // tool is the source_errors key (the command name). A command that failed
 // and printed no output is a failed source: recordCommand writes
 // source_errors[tool] and a collection_error record. A command that failed
@@ -146,7 +156,7 @@ func recordCommand(ctx context.Context, st *collection.Status, tool, commandLine
 // module already collected (R20), so its failure is not a source failure:
 // it is an issue of kind enrichment with the command line as its path, and
 // it does not set partial. Command stderr goes in full to the status key
-// stderrKey, and it becomes an issue of kind stderr.
+// stderrKey, and an issue of kind stderr points to that key.
 // failed tells if the command failed.
 func recordEnrichmentCommand(ctx context.Context, st *collection.Status, commandLine, stderrKey string, result commandResult, cmdErr error) (failed bool) {
 	keepCommandStderr(st, stderrKey, commandLine, result.stderr)

@@ -43,7 +43,7 @@ The last record of the run uses the standard fields of the [status record](../AR
 - `process_paths_cached_count`: the number of processes with a cached executable path.
 - `lsof_stderr`, `process_path_stderr`: the full stderr of the socket command and of the process-path command, with no cap. The key is absent when the command printed no stderr. Stderr that is not valid UTF-8 goes to the key with the `_base64` suffix, as standard base64.
 
-The `source_errors` key of the socket command is `lsof`. The text starts with `run: `. The process-path lookup is enrichment. When it fails, Kangal writes a `source_issues` entry of kind `enrichment`, with the command string as its `path` and an error text that starts with `run: `. That issue does not set `partial`. Command stderr also becomes a `source_issues` entry of kind `stderr`, with the command string as its `path`. When the status record is larger than the output limit, the sample can drop this issue. The stderr keys keep the full text.
+The `source_errors` key of the socket command is `lsof`. The text starts with `run: `. The process-path lookup is enrichment. When it fails, Kangal writes a `source_issues` entry of kind `enrichment`, with the command string as its `path` and an error text that starts with `run: `. That issue does not set `partial`. Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key lsof_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
 
 ## Data formatting
 

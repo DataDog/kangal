@@ -7,8 +7,10 @@ package network
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
@@ -86,5 +88,65 @@ func TestWrapCommandErrorIncludesStderrAndCause(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "stderr: arp: cannot open kernel memory") {
 		t.Fatalf("wrapped error = %q, want stderr detail", err)
+	}
+}
+
+// stderrPointer is the error text of a stderr issue: a short pointer to the
+// status key that holds the full stderr.
+func stderrPointer(n int, key string) string {
+	return fmt.Sprintf("%d bytes of stderr are in the status key %s", n, key)
+}
+
+// requireStderrPointers checks that source_issues holds exactly one stderr
+// issue for each command line in want, with the pointer text in want.
+func requireStderrPointers(t *testing.T, status types.Record, want map[string]string) {
+	t.Helper()
+	got := map[string]string{}
+	for _, issue := range statusIssues(status, "stderr") {
+		path, _ := issue["path"].(string)
+		text, _ := issue["error"].(string)
+		if _, dup := got[path]; dup {
+			t.Errorf("stderr issue for %q is present two times", path)
+		}
+		got[path] = text
+	}
+	if _, ok := status.Data["source_issues_truncated"]; ok {
+		t.Errorf("source_issues_truncated present, want the full sample")
+	}
+	if len(got) != len(want) {
+		t.Errorf("stderr issues = %d, want %d", len(got), len(want))
+	}
+	for path, text := range want {
+		if got[path] != text {
+			t.Errorf("stderr issue for %q = %.80q, want %q", path, got[path], text)
+		}
+	}
+}
+
+// TestRunCommandKeepsRawStderr checks that runCommand keeps the stderr
+// bytes as the command wrote them, with the leading and trailing white space.
+func TestRunCommandKeepsRawStderr(t *testing.T) {
+	const want = "  first line\n\tsecond line\n\n"
+	result, err := runCommand(t.Context(), 10*time.Second, "/bin/sh", "-c", `printf '  first line\n\tsecond line\n\n' >&2`)
+	if err != nil {
+		t.Fatalf("runCommand: %v", err)
+	}
+	if result.stderr != want {
+		t.Errorf("stderr = %q, want %q", result.stderr, want)
+	}
+}
+
+// TestRunCommandErrorTrimsStderr checks that the error text of a failed
+// command holds the stderr with no leading or trailing white space.
+func TestRunCommandErrorTrimsStderr(t *testing.T) {
+	result, err := runCommand(t.Context(), 10*time.Second, "/bin/sh", "-c", `printf '  bad\n' >&2; exit 3`)
+	if err == nil {
+		t.Fatal("runCommand error = nil, want an error")
+	}
+	if !strings.HasSuffix(err.Error(), "; stderr: bad") {
+		t.Errorf("error = %q, want the trimmed stderr at the end", err)
+	}
+	if result.stderr != "  bad\n" {
+		t.Errorf("stderr = %q, want the raw stderr", result.stderr)
 	}
 }

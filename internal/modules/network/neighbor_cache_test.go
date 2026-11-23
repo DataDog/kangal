@@ -1266,8 +1266,11 @@ func TestNeighborCacheContextErrorsAreSurfaced(t *testing.T) {
 	if status.Data["default_routes_emitted"] != 1 {
 		t.Fatalf("default_routes_emitted = %v, want 1", status.Data["default_routes_emitted"])
 	}
-	if issues := statusIssues(status, "stderr"); len(issues) != 1 || issues[0]["path"] != defaultRouteSource || issues[0]["error"] != "route warning" {
-		t.Fatalf("stderr issues = %#v, want route warning", issues)
+	if issues := statusIssues(status, "stderr"); len(issues) != 1 || issues[0]["path"] != defaultRouteSource || issues[0]["error"] != stderrPointer(len("route warning"), "route_stderr") {
+		t.Fatalf("stderr issues = %#v, want a pointer to route_stderr", issues)
+	}
+	if status.Data["route_stderr"] != "route warning" {
+		t.Fatalf("route_stderr = %v, want route warning", status.Data["route_stderr"])
 	}
 	unparsed, ok := status.Data["unparsed_context_lines"].(map[string][]string)
 	if !ok {
@@ -1364,7 +1367,8 @@ func TestStatusContractNeighborCache(t *testing.T) {
 // TestNeighborCacheKeepsStderrAboveStatusLimit checks R17: the status keeps
 // the full stderr of each command in a descriptive key, also when the stderr
 // is larger than the status record limit. Stderr that is not valid UTF-8 goes
-// to the _base64 key.
+// to the _base64 key. Each stderr issue stays in the sample as a short
+// pointer to its key.
 func TestNeighborCacheKeepsStderrAboveStatusLimit(t *testing.T) {
 	huge := "arp: " + strings.Repeat("a", 1<<20)
 	binary := "ndp: \xff\xfe"
@@ -1384,22 +1388,37 @@ func TestNeighborCacheKeepsStderrAboveStatusLimit(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	if status.Data["arp_stderr"] != huge {
-		t.Fatalf("arp_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["arp_stderr"])), len(huge))
+		t.Errorf("arp_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["arp_stderr"])), len(huge))
 	}
 	if got, want := status.Data["ndp_stderr_base64"], base64.StdEncoding.EncodeToString([]byte(binary)); got != want {
-		t.Fatalf("ndp_stderr_base64 = %v, want %q", got, want)
+		t.Errorf("ndp_stderr_base64 = %v, want %q", got, want)
 	}
-	requireAbsent(t, status.Data, "ndp_stderr")
+	if v, ok := status.Data["ndp_stderr"]; ok {
+		t.Errorf("ndp_stderr present = %#v, want absent", v)
+	}
 	for key, want := range map[string]string{
 		"arp_reachability_stderr": "arp -l warning",
 		"ndp_reachability_stderr": "ndp -l warning",
 		"route_stderr":            "route warning",
 	} {
 		if status.Data[key] != want {
-			t.Fatalf("%s = %v, want %q", key, status.Data[key], want)
+			t.Errorf("%s = %v, want %q", key, status.Data[key], want)
+		}
+		if v, ok := status.Data[key+"_base64"]; ok {
+			t.Errorf("%s_base64 present = %#v, want absent for valid UTF-8 stderr", key, v)
 		}
 	}
-	if status.Data["source_issue_count"] != 5 {
-		t.Fatalf("source_issue_count = %v, want 5", status.Data["source_issue_count"])
+	if v, ok := status.Data["arp_stderr_base64"]; ok {
+		t.Errorf("arp_stderr_base64 present = %.40v, want absent for valid UTF-8 stderr", v)
 	}
+	if status.Data["source_issue_count"] != 5 {
+		t.Errorf("source_issue_count = %v, want 5", status.Data["source_issue_count"])
+	}
+	requireStderrPointers(t, status, map[string]string{
+		arpSource:             stderrPointer(len(huge), "arp_stderr"),
+		ndpSource:             stderrPointer(len(binary), "ndp_stderr_base64"),
+		arpReachabilitySource: stderrPointer(len("arp -l warning"), "arp_reachability_stderr"),
+		ndpReachabilitySource: stderrPointer(len("ndp -l warning"), "ndp_reachability_stderr"),
+		defaultRouteSource:    stderrPointer(len("route warning"), "route_stderr"),
+	})
 }

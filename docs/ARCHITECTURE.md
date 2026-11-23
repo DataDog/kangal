@@ -266,7 +266,9 @@ record does not show that the module found no evidence.
 
 To keep the status record under the output limit of 920 KiB, Kangal
 removes issues from the end of `source_issues`, and
-`source_issues_truncated` and `source_issue_count` stay correct.
+`source_issues_truncated` and `source_issue_count` stay correct. When the
+other fields alone are larger than the limit, Kangal keeps all the issues:
+the output writer then splits the record into chunks.
 
 Each other integer field is a counter. Its suffix gives its meaning:
 

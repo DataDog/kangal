@@ -728,8 +728,9 @@ func (s *Status) partialLocked(termination string) bool {
 
 // fitIssues writes the largest head of the issue sample that keeps the
 // record under the output event limit (A4). It drops issues from the sample
-// tail only. When no issue fits, the record keeps its other fields: the
-// output writer then splits it into chunks.
+// tail only. When the other fields alone are above the limit, the output
+// writer splits the record into chunks in all cases, so fitIssues keeps the
+// full sample: to cut it then only loses issues.
 func (s *Status) fitIssues(rec types.Record, sample []Issue) {
 	entries := make([]map[string]any, len(sample))
 	for i, issue := range sample {
@@ -754,7 +755,7 @@ func (s *Status) fitIssues(rec types.Record, sample []Issue) {
 		line, err := rec.JSONLine()
 		return err == nil && len(line)+1 <= maxStatusRecordBytes
 	}
-	if len(entries) == 0 || fits(len(entries)) {
+	if len(entries) == 0 || fits(len(entries)) || !fits(0) {
 		put(len(entries))
 		return
 	}
