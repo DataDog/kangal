@@ -89,6 +89,7 @@ nav:
       - Logs:
         - Unified Logs: logs/unifiedlogs.md
       - Network:
+        - Firewall (PF & Application Firewall): network/firewall.md
         - Neighbor Cache (ARP & NDP): network/neighbor_cache.md
         - Network Connections: network/connections.md
         - Wireless (WiFi & Bluetooth): network/wireless.md
