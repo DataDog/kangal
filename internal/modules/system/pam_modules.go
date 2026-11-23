@@ -41,6 +41,9 @@ const (
 	pamStateNotFound   = "not_found"
 	pamStateRelative   = "relative_unresolved"
 	pamStateObserveErr = "observe_error"
+	// pamStateSymlinkComponent: a folder above the module is a symlink. OpenPAM
+	// follows it. Kangal does not.
+	pamStateSymlinkComponent = "symlink_component"
 
 	pamFormBare     = "bare"
 	pamFormAbsolute = "absolute"
@@ -122,6 +125,7 @@ type pamReference struct {
 type pamObservation struct {
 	reference collection.FileReference
 	err       error
+	counted   bool // the failure is already counted as enrichment
 }
 
 // pamResolution is the resolution of one module name as written in a rule.
@@ -131,6 +135,8 @@ type pamResolution struct {
 	path       string
 	errText    string
 	candidates []string
+
+	symlinkComponent, symlinkTarget string
 }
 
 // pamModuleEntry is one distinct module path.
@@ -248,7 +254,9 @@ func (r *pamRun) eventTime(identity collection.FileIdentity, desc, unavailable s
 }
 
 // openFailed records a root or directory that cannot be opened. An absent
-// path is excluded by design. Any other failure is a failed source.
+// path and a path with a symlink are excluded by design: the symlink and its
+// target are kept as data and Kangal does not follow the link. Any other
+// failure is a failed source.
 func (r *pamRun) openFailed(ctx context.Context, counter, path string, err error) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -258,10 +266,15 @@ func (r *pamRun) openFailed(ctx context.Context, counter, path string, err error
 		log.Debug().Str("path", path).Msg(pamModulesName + ": path does not exist")
 		return nil
 	}
+	var link *collection.FileSymlinkError
+	if errors.As(err, &link) {
+		fields := map[string]any{"symlink_component": link.Component, "symlink_target": link.Target}
+		return r.st.Exclude(collection.Exclusion{Counter: counter, Path: path, Reason: "symlink in path; Kangal does not follow it", Fields: fields})
+	}
 	return r.st.Fail(collection.Failure{Source: path, Path: path, Stage: "open", Err: err})
 }
 
-// listNames returns the sorted entry names of an open directory. When the
+// pamListNames returns the sorted entry names of an open directory. When the
 // listing fails, it returns the names read so far and the error.
 func pamListNames(dir *os.File) ([]string, error) {
 	entries, err := dir.ReadDir(-1)
@@ -498,6 +511,10 @@ func (r *pamRun) emitRule(ctx context.Context, path, name string, root pamPolicy
 		if res.errText != "" {
 			data["module_resolution_error"] = res.errText
 		}
+		if res.symlinkComponent != "" {
+			data["module_symlink_component"] = res.symlinkComponent
+			data["module_symlink_target"] = res.symlinkTarget
+		}
 		if res.path != "" {
 			data["module_resolved_path"] = res.path
 			data["module_in_standard_directory"] = r.inStandardDir(res.path)
@@ -582,9 +599,13 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 			break
 		}
 		var link *collection.FileSymlinkError
-		if errors.As(err, &link) && (link.Component == "" || link.Component == candidate) {
-			res.state, res.path = pamStateSymlink, candidate
-			r.observed[candidate] = pamObservation{reference: reference, err: err}
+		if errors.As(err, &link) {
+			if link.Component == "" || link.Component == candidate {
+				res.state, res.path = pamStateSymlink, candidate
+				r.observed[candidate] = pamObservation{reference: reference, err: err}
+			} else {
+				res.state, res.symlinkComponent, res.symlinkTarget = pamStateSymlinkComponent, link.Component, link.Target
+			}
 			break
 		}
 		if collection.CancelledFailure(ctx, err) {
@@ -595,6 +616,7 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 		}
 		res.state, res.errText = pamStateObserveErr, err.Error()
 		r.enrichmentFailed(candidate, err)
+		r.observed[candidate] = pamObservation{reference: reference, err: err, counted: true}
 		break
 	}
 	if res.state == pamStateNotFound {
@@ -698,7 +720,9 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 			// A directory or another entry that is not a file has no hash.
 		default:
 			data["sha1_error"] = observeErr.Error()
-			r.enrichmentFailed(path, observeErr)
+			if !observation.counted {
+				r.enrichmentFailed(path, observeErr)
+			}
 		}
 		return data, reference.Identity, nil
 	}
@@ -718,7 +742,9 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 	}
 	info := signedInfoFromResult(result, err)
 	signing := info.toMap()
-	signing["adhoc"] = result.Adhoc
+	if info.Error == "" {
+		signing["adhoc"] = result.Adhoc
+	}
 	data["signing"] = signing
 	if len(result.Authorities) > 0 {
 		data["platform_signed"] = isPlatformSigner(result.Authorities)

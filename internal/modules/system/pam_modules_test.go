@@ -771,8 +771,11 @@ func TestPamModulesEnrichmentFailuresAreNotPartial(t *testing.T) {
 		t.Errorf("sha1_error/sha1 = %v/%v", ok["sha1_error"], ok["sha1"])
 	}
 	signing, _ := ok["signing"].(map[string]any)
-	if signing["error"] != "fixture signing failure" || signing["signed"] != false || signing["adhoc"] != false {
+	if signing["error"] != "fixture signing failure" || signing["signed"] != false {
 		t.Errorf("signing = %v", signing)
+	}
+	if _, present := signing["adhoc"]; present {
+		t.Error("adhoc is present when the signing check failed")
 	}
 	if _, present := ok["platform_signed"]; present {
 		t.Error("platform_signed is present without authorities")
@@ -969,5 +972,85 @@ func TestPamModulesMissingHandleFailsOnce(t *testing.T) {
 	}
 	if len(res.all) != 1 || res.status["termination"] != collection.TerminationFailed {
 		t.Errorf("records = %d, termination = %v; want one failed status", len(res.all), res.status["termination"])
+	}
+}
+
+// A symlink in a folder above a module is a defined resolution state with the
+// link as data. It is not an enrichment failure, and Kangal does not follow it.
+func TestPamModulesSymlinkAboveModuleIsNotAnEnrichmentFailure(t *testing.T) {
+	f := newPamFixture(t)
+	f.policyFile("svc", "auth optional pam_reattach.so\n")
+	f.sha.observeErr = func(path string) error {
+		return errors.Join(&collection.FileSymlinkError{Path: path, Component: f.libA, Target: "../Cellar/pam-reattach/1/lib/pam"})
+	}
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	d := res.rulesOf("svc")[0].Data
+	if d["module_resolution_state"] != "symlink_component" || d["module_symlink_component"] != f.libA || d["module_symlink_target"] != "../Cellar/pam-reattach/1/lib/pam" {
+		t.Errorf("state/component/target = %v/%v/%v", d["module_resolution_state"], d["module_symlink_component"], d["module_symlink_target"])
+	}
+	if _, ok := d["module_resolution_error"]; ok {
+		t.Error("module_resolution_error is present for a symlink component")
+	}
+	pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": 0, "partial": false})
+}
+
+func TestPamModulesSymlinkedFoldersAreExcludedWithTheLink(t *testing.T) {
+	f := newPamFixture(t)
+	realPolicy := filepath.Join(f.root, "real-policy")
+	realLib := filepath.Join(f.root, "real-lib")
+	for _, dir := range []string{realPolicy, realLib} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkPolicy, linkLib := filepath.Join(f.root, "link-policy"), filepath.Join(f.root, "link-lib")
+	for link, target := range map[string]string{linkPolicy: realPolicy, linkLib: realLib} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.module = pamModulesModule{roots: []pamPolicyRoot{{linkPolicy, 3, pamStyleDir}}, moduleDirs: []string{linkLib}}
+	res := f.collect()
+	if res.err != nil || len(res.errs) != 0 {
+		t.Fatalf("err = %v, collection_error records = %d, want none", res.err, len(res.errs))
+	}
+	pamWantStatus(t, res.status, map[string]any{"policy_roots_excluded": 1, "module_directories_excluded": 1, "partial": false})
+	found := map[string]string{}
+	for _, rec := range res.all {
+		if rec.Data["record_kind"] == collection.ExcludedRecordKind {
+			found[rec.Data["path"].(string)], _ = rec.Data["symlink_target"].(string)
+		}
+	}
+	if found[linkPolicy] != realPolicy || found[linkLib] != realLib {
+		t.Errorf("excluded symlink targets = %v, want %s and %s", found, realPolicy, realLib)
+	}
+}
+
+func TestPamModulesFailedObservationIsCountedOnce(t *testing.T) {
+	f := newPamFixture(t)
+	module := f.lib("pam_bad.so.2")
+	f.policyFile("svc", "auth required pam_bad.so\n")
+	f.sha.observeErr = func(path string) error {
+		if path == module {
+			return errors.New("observe failed")
+		}
+		return nil
+	}
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": 1, "partial": false})
+	count := 0
+	for _, p := range f.sha.observed {
+		if p == module {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("Observe ran %d times for %s, want 1", count, module)
 	}
 }

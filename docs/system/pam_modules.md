@@ -276,6 +276,7 @@ The first candidate that the SHA-1 service finds. A symbolic link counts. It joi
 | `symlink` | A symbolic link exists at `module_resolved_path`. Kangal does not follow it. |
 | `not_found` | No candidate exists on disk. A module that exists only in the dyld shared cache also shows this value. |
 | `relative_unresolved` | The name has a slash and is not absolute. Kangal does not resolve it. |
+| `symlink_component` | A folder above the candidate is a symbolic link, for example a Homebrew link to a `lib/pam` folder. OpenPAM follows it. Kangal does not. See `module_symlink_component` and `module_symlink_target`. The rule has no `module_resolved_path`. |
 | `observe_error` | A candidate failed with an error other than "does not exist". See `module_resolution_error`. |
 
 ### `data.module_resolution_error`
@@ -283,6 +284,18 @@ The first candidate that the SHA-1 service finds. A symbolic link counts. It joi
 **Source:** SHA-1 service
 
 The error text of an `observe_error`. This is enrichment, so it does not set `partial`.
+
+### `data.module_symlink_component`
+
+**Source:** SHA-1 service
+
+The symbolic link in the folders above the candidate, as a path. It is present only when `module_resolution_state` is `symlink_component`. This is not an enrichment failure.
+
+### `data.module_symlink_target`
+
+**Source:** SHA-1 service
+
+The target of `module_symlink_component`, as the link holds it. Kangal does not follow it.
 
 ### `data.module_in_standard_directory`
 
@@ -324,7 +337,7 @@ The SHA-1 of the whole module file. A symbolic link has none. `sha1_error` has t
 
 **Source:** `codesign` display through the shared code-signing service
 
-An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. Apple platform modules have no `team_id`. A symbolic link has no `signing`. A failed check has `error` and does not set `partial`.
+An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. It is absent when the check failed. Apple platform modules have no `team_id`. A symbolic link has no `signing`. A failed check has `error` and does not set `partial`.
 
 ### `data.platform_signed`
 
@@ -342,7 +355,7 @@ The number of policy roots. It is 7 in production.
 
 **Source:** Open result
 
-The roots that do not exist. This does not set `partial`.
+The roots that do not exist, and the roots with a symbolic link in the path. A root with a symbolic link has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link. This does not set `partial`.
 
 ### `data.policy_files_emitted`
 
@@ -384,7 +397,7 @@ The policy entries whose bytes Kangal lost. A value above 0 sets `partial`. Each
 
 **Source:** Open result
 
-The module directories that do not exist. This does not set `partial`.
+The module directories that do not exist, and the module directories with a symbolic link in the path. A directory with a symbolic link has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link. This does not set `partial`.
 
 ### `data.modules_emitted`
 
@@ -418,8 +431,8 @@ The failed lookups, hashes and code-signing checks, including each `observe_erro
 - **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false`, an absolute module path or a file in `/usr/local/lib/pam` loads code from a place that root can change. The stock rules use bare names.
 - **Signing.** A referenced module with `platform_signed: false` or `signing.adhoc: true` is not an Apple platform module. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
 - **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
-- **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` skips the password check for `sudo`.
-- **Control flags that skip checks.** For example, `auth sufficient pam_permit.so` or `pam_rootok` in `sudo`, `su`, `screensaver` or `authorization` lets a user pass without a password.
+- **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
+- **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
 
 ## What the evidence can prove, suggest and not prove
 
