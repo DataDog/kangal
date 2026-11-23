@@ -52,7 +52,7 @@ A legacy container reference does not resolve to a `BackgroundItem`, or a modern
 
 A source failed. Kangal emits one record for each failed source. `data.error` gives the failure text as `<stage>: <error>`. `data.source` is one of these sources:
 
-- `dscl`: home discovery (stage `exec`, `deadline` or `decode`), or the list of account GeneratedUID values (stage `list GeneratedUID`). After a GeneratedUID failure, modern records have no account name, so `username` gives the scope.
+- `dscl`: home discovery (stage `exec`, `deadline` or `decode`).
 - `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
 - The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`.
 
@@ -71,6 +71,8 @@ The last record of the run. It uses the [standard status record](../ARCHITECTURE
 - `stores_unparsed_count`: stores that Kangal reads but cannot decode or parse. Each one is also a `file` record with `parse_error` and the raw bytes. This counter does not set `partial`.
 - `items_emitted`, `containers_emitted`, `files_emitted` and `unresolved_references_emitted`: the records of each kind.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+
+A failed GeneratedUID-to-account-name lookup adds an issue of kind `enrichment` to `source_issues`. It does not set `partial` or emit a `collection_error`. Modern records keep their UUID values; `username` gives the scope when no account name is available. Home-discovery failures remain source errors.
 
 ## Data formatting
 

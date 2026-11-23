@@ -1454,8 +1454,7 @@ func collectBTMWithStatus(t *testing.T, ctx context.Context) ([]types.Record, ty
 // The status record counts the stores and the records. An absent store is
 // excluded (an excluded_entry record, R6). A store that does not parse keeps
 // its raw bytes in the file record, so it counts in stores_unparsed_count
-// and adds no issue (R4). A failed GeneratedUID listing is a failed source
-// (OUT-7).
+// and adds no issue (R4). A failed GeneratedUID lookup is enrichment.
 func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	absent, corrupt := t.TempDir(), t.TempDir()
 	corruptPath := btmFixturePath(corrupt)
@@ -1491,28 +1490,26 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	want := map[string]any{
 		"stores_count": 3, "stores_excluded": 1, "stores_unparsed_count": 1,
 		"items_emitted": 1, "files_emitted": 1, "containers_emitted": 0, "unresolved_references_emitted": 0,
-		"partial": true, "termination": "completed",
+		"partial": false, "termination": "completed",
 	}
 	for key, value := range want {
 		if status.Data[key] != value {
 			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
 		}
 	}
-	wantText := "list GeneratedUID: exit status 1"
-	if want := map[string]string{"dscl": wantText}; !reflect.DeepEqual(status.Data["source_errors"], want) {
-		t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
+	wantText := "dscl list GeneratedUID: exit status 1"
+	if _, present := status.Data["source_errors"]; present {
+		t.Errorf("source_errors = %v, want none for enrichment", status.Data["source_errors"])
 	}
-	if _, present := status.Data["source_issues"]; present {
-		t.Errorf("source_issues = %v, want none", status.Data["source_issues"])
+	wantIssues := []map[string]any{{"kind": "enrichment", "path": "", "error": wantText}}
+	if !reflect.DeepEqual(status.Data["source_issues"], wantIssues) {
+		t.Errorf("source_issues = %v, want %v", status.Data["source_issues"], wantIssues)
 	}
 	var errorRecords, excludedRecords int
 	for _, rec := range recs {
 		switch rec.Data["record_kind"] {
 		case "collection_error":
 			errorRecords++
-			if rec.Data["source"] != "dscl" || rec.Data["error"] != wantText {
-				t.Errorf("collection_error = %v, want the GeneratedUID failure", rec.Data)
-			}
 		case "excluded_entry":
 			excludedRecords++
 			if rec.Data["path"] != btmFixturePath(absent) {
@@ -1524,7 +1521,7 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 			}
 		}
 	}
-	if errorRecords != 1 || excludedRecords != 1 {
-		t.Errorf("collection_error records = %d, excluded_entry records = %d, want 1 and 1", errorRecords, excludedRecords)
+	if errorRecords != 0 || excludedRecords != 1 {
+		t.Errorf("collection_error records = %d, excluded_entry records = %d, want 0 and 1", errorRecords, excludedRecords)
 	}
 }

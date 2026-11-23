@@ -239,11 +239,9 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					// A failed source (OUT-7): the records keep their GeneratedUID,
-					// but they name no user.
-					if err := st.SourceFailure(btmGeneratedUIDSource, "", btmGeneratedUIDStage, namesErr); err != nil {
-						return err
-					}
+					// The records keep their GeneratedUID. A failed account-name
+					// lookup is enrichment and does not set partial.
+					st.Issue(collection.Issue{Kind: "enrichment", Error: btmGeneratedUIDSource + " " + btmGeneratedUIDStage + ": " + namesErr.Error()})
 				}
 			}
 			records = buildModernBTMRecords(target, meta, eventTime, eventDesc, parsed.Modern, systemUserNames)
@@ -281,11 +279,10 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 	return nil
 }
 
-// btmGeneratedUIDSource is the source name of the dscl GeneratedUID
-// listing: the tool name (R3).
+// btmGeneratedUIDSource names the tool in the account-name lookup issue.
 const btmGeneratedUIDSource = "dscl"
 
-// btmGeneratedUIDStage is the stage name of the dscl GeneratedUID listing.
+// btmGeneratedUIDStage names the lookup in the enrichment issue.
 const btmGeneratedUIDStage = "list GeneratedUID"
 
 type btmLoginItemTarget struct {
