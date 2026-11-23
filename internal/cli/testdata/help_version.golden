@@ -1,0 +1,10 @@
+Print the Kangal version
+
+Usage:
+  kangal version [flags]
+
+Flags:
+  -h, --help   show help for version
+
+Global Flags:
+  -v, --verbose   also print debug logs on stderr

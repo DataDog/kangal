@@ -7,7 +7,12 @@ new: true
 **Evidence type**: Multi-member gzip + binary Disk Log Stream (DLS)<br>
 **Default paths**: `/.fseventsd`, `/System/Volumes/Data/.fseventsd`, and `<local-volume-root>/.fseventsd`<br>
 **Source code**: `internal/modules/filesystem/fsevents.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-22
+
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
 
 ## Description
 

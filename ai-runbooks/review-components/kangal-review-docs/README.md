@@ -132,6 +132,9 @@ content. Inspect Markdown outside fenced code blocks and the rendered headings:
   the `filesystem_timeline` page,
   [Filesystem Timeline Documentation](../../skills/kangal-document-module/SKILL.md#filesystem-timeline-documentation)).
   Verify that each exception fits the module's evidence type and content.
+- The template has one optional slot between the header and `## Description`:
+  exactly one `!!! warning "Large output"` admonition, only for a module in
+  `largeOutputModules` in `internal/cli/list.go`.
 - Check field heading levels against the field conventions. Logical grouping
   must not change the required level of individual field headings.
 

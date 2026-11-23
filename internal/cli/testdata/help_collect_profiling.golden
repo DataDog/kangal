@@ -1,0 +1,66 @@
+Run modules and write their records. By default, Kangal writes one file,
+<timestamp>-<host>-kangal.tar, in the current directory.
+
+Usage:
+  kangal collect -m <modules> [flags]
+
+Examples:
+  # Run the triage group
+  kangal collect -m triage
+
+  # Run the browser/chrome category with its short name, and keep the
+  # output directory; do not make a .tar
+  kangal collect -m chrome --no-archive
+
+  # Send records as plain JSONL to a receiver on localhost port 9000
+  kangal collect -m triage --tcp 9000
+
+  # Upload the .tar to S3. Kangal deletes the local file only after S3
+  # confirms the upload.
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --s3-upload
+
+  # Upload one gzip JSONL file for a log pipeline
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --out records.json.gz --s3-upload
+
+Collection:
+  -m, --modules string         modules or groups to run, comma-separated
+                               (see kangal list)
+      --concurrency int        maximum modules that run at the same time;
+                               0 means no limit (default 8)
+      --collection-id string   ID for this run (default: a new UUID)
+
+Output:
+  -o, --out string          write all records to this one file (gzip JSONL
+                            unless --no-compression)
+      --no-compression      write plain JSONL, not gzip
+      --no-archive          keep the output directory; do not make a .tar
+      --split-size string   split the .tar into parts of this size, e.g.
+                            500M or 2G (binary units)
+  -t, --tcp string          send records to this port on localhost; a
+                            receiver must listen
+  -p, --progress            show live progress on stderr, with the Kangal
+                            logo when the terminal can draw images
+                            (terminal only)
+
+Upload:
+      --s3-upload    upload the output file to the presigned S3 PUT URL in
+                     KANGAL_S3_PUT_URL (⚠️ use sudo -E)
+      --keep-local   keep the local file after the upload
+
+Flags:
+  -h, --help   show help for collect
+
+Global Flags:
+      --blockprofile string   write a goroutine blocking profile to this
+                              file (profiling build only)
+      --cpuprofile string     write a CPU profile to this file (profiling
+                              build only)
+      --memprofile string     write a cumulative allocation profile to
+                              this file (profiling build only)
+      --mutexprofile string   write a mutex contention profile to this
+                              file (profiling build only)
+      --trace string          write a Go runtime execution trace to this
+                              file (profiling build only)
+  -v, --verbose               also print debug logs on stderr

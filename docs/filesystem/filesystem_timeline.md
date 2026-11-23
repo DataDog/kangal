@@ -7,7 +7,31 @@ new: true
 **Evidence type**: Live Darwin filesystem metadata enumeration<br>
 **Default paths**: Startup-disk namespace rooted at `/`<br>
 **Source code**: `internal/modules/filesystem/filesystem_timeline.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-22
+
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
+
+    `filesystem_timeline` is in the `filesystem` and `all` groups. A startup
+    disk can contain millions of paths, so this module can create multiple
+    gigabytes of JSONL and can take a long time. Use an output target with
+    enough free space. A slow output target applies back-pressure and slows the
+    shared walk.
+
+    One root run with the original recursive walker on 2026-09-22 took
+    3 minutes 52 seconds. It wrote
+    16,777,918,172 bytes (about 15.6 GiB) for 11,479,150 entry records, 76
+    coverage-error records, and one status record. Sampled resident memory was
+    about 33 MiB. This measurement is one host result, not a size, time, or
+    memory limit. It does not measure the current parallel walker, which still
+    needs a privileged full-disk performance run.
+
+    The final status was partial and kept all 76 coverage gaps: 74 walk
+    failures and two stat failures. Its capacity-64 queue recorded 32,839
+    back-pressure events with 959 ms of total wait time. It also counted five
+    mount boundaries and 17 duplicate firmlink boundaries.
 
 ## Description
 
@@ -57,26 +81,6 @@ bypassing mount exclusions. It does not lowercase paths or follow a final
 symlink.[^getattrlist] The query runs only for selected roots, not for every entry or excluded
 mount. If it fails, the provider emits a timeline coverage error and omits that
 partition from the timeline route; other modules retain their existing scope.
-
-!!! warning "Large output and the `all` group"
-    `filesystem_timeline` is in the `filesystem` and `all` groups. A startup
-    disk can contain millions of paths, so this module can create multiple
-    gigabytes of JSONL and can take a long time. Use an output target with
-    enough free space. A slow output target applies back-pressure and slows the
-    shared walk.
-
-    One root run with the original recursive walker on 2026-09-22 took
-    3 minutes 52 seconds. It wrote
-    16,777,918,172 bytes (about 15.6 GiB) for 11,479,150 entry records, 76
-    coverage-error records, and one status record. Sampled resident memory was
-    about 33 MiB. This measurement is one host result, not a size, time, or
-    memory limit. It does not measure the current parallel walker, which still
-    needs a privileged full-disk performance run.
-
-    The final status was partial and kept all 76 coverage gaps: 74 walk
-    failures and two stat failures. Its capacity-64 queue recorded 32,839
-    back-pressure events with 959 ms of total wait time. It also counted five
-    mount boundaries and 17 duplicate firmlink boundaries.
 
 ## Collection and record flow
 

@@ -1,0 +1,24 @@
+List the groups, the categories and the modules.
+Give a group, category or module name to see its details.
+
+Usage:
+  kangal list [name] [flags]
+
+Examples:
+  # Show all groups, categories and modules
+  kangal list
+
+  # Show the modules of the triage group
+  kangal list triage
+
+  # Show the modules of browser/chrome; chrome is its short name
+  kangal list chrome
+
+  # Show the full description of a module
+  kangal list fsevents
+
+Flags:
+  -h, --help   show help for list
+
+Global Flags:
+  -v, --verbose   also print debug logs on stderr

@@ -621,6 +621,8 @@ func TestValidateModuleNames(t *testing.T) {
 	}{
 		{name: "module", names: []string{module}},
 		{name: "group", names: []string{"triage"}},
+		{name: "short name", names: []string{"chrome", "persistence"}},
+		{name: "short name and full name", names: []string{"chrome", "browser/chrome"}},
 		{name: "no names", names: nil},
 		{name: "unknown with a group", names: []string{"triage", "nope"}, wantErr: `unknown module or group: "nope";`},
 		{name: "duplicate unknown", names: []string{"nope", "nope", "other"}, wantErr: `unknown module or group: "nope", "other";`},
@@ -642,6 +644,36 @@ func TestValidateModuleNames(t *testing.T) {
 	}
 }
 
+// A short name of two or more groups stops the run, and the error names
+// each full name.
+func TestValidateModuleNamesAmbiguous(t *testing.T) {
+	orig := resolveName
+	t.Cleanup(func() { resolveName = orig })
+	resolveName = func(name string) (string, error) {
+		if name == "chrome" {
+			return "", &registry.AmbiguousNameError{Name: name, Matches: []string{"browser/chrome", "x/chrome"}}
+		}
+		return orig(name)
+	}
+	err := validateModuleNames([]string{"triage", "chrome"})
+	var ambiguous *registry.AmbiguousNameError
+	if !errors.As(err, &ambiguous) {
+		t.Fatalf("validateModuleNames([triage chrome]) error = %v, want an AmbiguousNameError", err)
+	}
+	if want := []string{"browser/chrome", "x/chrome"}; !slices.Equal(ambiguous.Matches, want) {
+		t.Errorf("validateModuleNames([triage chrome]) matches = %v, want %v", ambiguous.Matches, want)
+	}
+
+	// An unknown name and an ambiguous name show in one error.
+	err = validateModuleNames([]string{"nope", "chrome"})
+	if !errors.As(err, &ambiguous) {
+		t.Fatalf("validateModuleNames([nope chrome]) error = %v, want an AmbiguousNameError", err)
+	}
+	if want := `unknown module or group: "nope";`; !strings.Contains(err.Error(), want) {
+		t.Errorf("validateModuleNames([nope chrome]) error = %v, want it to contain %q", err, want)
+	}
+}
+
 func assertEmptyDir(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -654,58 +686,71 @@ func assertEmptyDir(t *testing.T, dir string) {
 }
 
 func TestCollectExpandsGroupInRequestedModules(t *testing.T) {
-	const (
-		groupMember = "connected_devices"
-		groupName   = "forensic/peripherals"
-	)
-	if original, ok := registry.Get(groupMember); ok {
-		t.Cleanup(func() { registry.Register(original) })
+	const groupName = "forensic/peripherals"
+	members, ok := registry.GetGroup(groupName)
+	if !ok || len(members) == 0 {
+		t.Fatalf("group %s has no members", groupName)
 	}
-	registry.Register(collectTestModule{
-		name: groupMember,
-		stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
-			return emit(types.Record{Module: groupMember, Category: "test", Tool: "kangal", Data: map[string]any{"k": 1}})
-		},
-	})
-
-	outPath := filepath.Join(t.TempDir(), "out.json")
-	cmd := *collectCmd
-	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
-		OutPath:       outPath,
-		Modules:       []string{groupName},
-		NoCompression: true,
-	}))
-
-	if err := cmd.RunE(&cmd, nil); err != nil {
-		t.Fatalf("collect RunE error = %v", err)
-	}
-	out, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("read output: %v", err)
-	}
-	records := decodeJSONL(t, out)
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records (started + 1 module + final), got %d", len(records))
+	for _, member := range members {
+		if original, ok := registry.Get(member); ok {
+			t.Cleanup(func() { registry.Register(original) })
+		}
+		registry.Register(collectTestModule{
+			name: member,
+			stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
+				return emit(types.Record{Module: member, Category: "test", Tool: "kangal", Data: map[string]any{"k": 1}})
+			},
+		})
 	}
 
-	startedRec := records[0]
-	// requested_modules must reflect the expanded group, not the raw --modules flag value.
-	requested, _ := startedRec.Data["requested_modules"].([]any)
-	if len(requested) != 1 || requested[0] != groupMember {
-		t.Errorf("started requested_modules = %v, want [%s]", requested, groupMember)
-	}
-	resolved, _ := startedRec.Data["resolved_modules"].([]any)
-	if len(resolved) != 1 || resolved[0] != groupMember {
-		t.Errorf("started resolved_modules = %v, want [%s]", resolved, groupMember)
-	}
+	// The short name of the group gives the same modules.
+	for _, tc := range []struct{ label, name string }{{"full name", groupName}, {"short name", "peripherals"}} {
+		name := tc.name
+		t.Run(tc.label, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "out.json")
+			cmd := *collectCmd
+			cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
+				OutPath:       outPath,
+				Modules:       []string{name},
+				NoCompression: true,
+			}))
 
-	finalRec := records[2]
-	if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompleted {
-		t.Errorf("final status = %q, want %q", status, collection.StatusCompleted)
-	}
-	finalRequested, _ := finalRec.Data["requested_modules"].([]any)
-	if len(finalRequested) != 1 || finalRequested[0] != groupMember {
-		t.Errorf("final requested_modules = %v, want [%s]", finalRequested, groupMember)
+			if err := cmd.RunE(&cmd, nil); err != nil {
+				t.Fatalf("collect RunE error = %v", err)
+			}
+			out, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read output: %v", err)
+			}
+			records := decodeJSONL(t, out)
+			if want := len(members) + 2; len(records) != want {
+				t.Fatalf("expected %d records (started + one for each module + final), got %d", want, len(records))
+			}
+
+			want := make([]any, len(members))
+			for i, member := range members {
+				want[i] = member
+			}
+			startedRec := records[0]
+			// requested_modules must reflect the expanded group, not the raw --modules flag value.
+			requested, _ := startedRec.Data["requested_modules"].([]any)
+			if !slices.Equal(requested, want) {
+				t.Errorf("started requested_modules = %v, want %v", requested, want)
+			}
+			resolved, _ := startedRec.Data["resolved_modules"].([]any)
+			if !slices.Equal(resolved, want) {
+				t.Errorf("started resolved_modules = %v, want %v", resolved, want)
+			}
+
+			finalRec := records[len(records)-1]
+			if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompleted {
+				t.Errorf("final status = %q, want %q", status, collection.StatusCompleted)
+			}
+			finalRequested, _ := finalRec.Data["requested_modules"].([]any)
+			if !slices.Equal(finalRequested, want) {
+				t.Errorf("final requested_modules = %v, want %v", finalRequested, want)
+			}
+		})
 	}
 }
 
