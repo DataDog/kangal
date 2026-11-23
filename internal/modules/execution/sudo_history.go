@@ -78,14 +78,6 @@ const (
 	// sudoMaxTrackedExecutions bounds the per-process execution digests kept
 	// to corroborate exit events.
 	sudoMaxTrackedExecutions = 1024
-	// sudoRawLineChunkBytes is the raw bytes one evidence_chunk record
-	// carries (the BOUNDS chunk size).
-	sudoRawLineChunkBytes = 192 << 10
-	// sudoRawLineInlineBytes is the encoded raw line that always stays inline.
-	sudoRawLineInlineBytes = 4096
-	// sudoRawLineChunkAboveBytes is the encoded record size above which a
-	// raw line moves to evidence_chunk records (the output chunk limit).
-	sudoRawLineChunkAboveBytes = 920 << 10
 )
 
 var (
@@ -219,7 +211,7 @@ type sudoHistoryStats struct {
 	logSummary             collection.UnifiedLogSummary
 	logSummarySet          bool
 	sourceErrors           map[string]string // source name -> error text of a source without a collection_error record
-	recordsEmitted         int               // records the sink accepted; it keeps evidence IDs unique
+	recordsEmitted         int               // records the sink accepted
 }
 
 // noteSourceError records one failed source in the status record's
@@ -754,7 +746,7 @@ func (c *sudoLogConsumer) emitMalformed(item collection.UnifiedLogItem) error {
 	rec := newSudoRecord(c.collectedAt, c.collectedAt,
 		"collection_time (malformed unified log line)", sudoRecordSourcePath, c.snapshot.Hostname(), "",
 		data)
-	return c.emit(rec)
+	return c.fn(rec)
 }
 
 // emitNotice parses one complete notice (message is the reassembled text
@@ -909,7 +901,7 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 	}
 	rec := newSudoRecord(c.collectedAt, line.eventTime,
 		eventDesc, sudoRecordSourcePath, c.snapshot.Hostname(), usage.actingUser, data)
-	return c.emit(rec)
+	return c.fn(rec)
 }
 
 // emitOrphan emits a continuation part that cannot be attached.
@@ -959,45 +951,7 @@ func (c *sudoLogConsumer) emitContinuation(line sudoLine, actingUser, text strin
 	}
 	rec := newSudoRecord(c.collectedAt, line.eventTime,
 		eventDesc, sudoRecordSourcePath, c.snapshot.Hostname(), actingUser, data)
-	return c.emit(rec)
-}
-
-// emit emits one sudo record whole. A raw line that keeps the
-// record over the guard leaves it and follows it in evidence_chunk records
-// (OUT-6), so every retained byte is kept: the parent keeps the line's
-// length and SHA-1, mirroring connected_devices' malformed-entry chunks.
-func (c *sudoLogConsumer) emit(rec types.Record) error {
-	var raw []byte
-	if b64, _ := rec.Data["raw_line_base64"].(string); len(b64) > sudoRawLineInlineBytes {
-		if line, err := rec.JSONLine(); err == nil && len(line) > sudoRawLineChunkAboveBytes {
-			raw, _ = base64.StdEncoding.DecodeString(b64) // the module encoded it
-			delete(rec.Data, "raw_line_base64")
-			delete(rec.Data, "raw_line")
-			rec.Data["evidence_chunked"] = true
-			rec.Data["evidence_id"] = sudoSHA1Hex([]byte(fmt.Sprintf("unified_log|%d|%v", c.stats.recordsEmitted, rec.Data["raw_line_sha1"])))
-			rec.Data["raw_line_chunk_count"] = (len(raw) + sudoRawLineChunkBytes - 1) / sudoRawLineChunkBytes
-		}
-	}
-	if err := c.fn(rec); err != nil || raw == nil {
-		return err
-	}
-	count, _ := rec.Data["raw_line_chunk_count"].(int)
-	for index := range count {
-		start := index * sudoRawLineChunkBytes
-		chunk := map[string]any{
-			"record_kind":          "evidence_chunk",
-			"evidence_chunked":     true,
-			"evidence_id":          rec.Data["evidence_id"],
-			"raw_line_chunk_index": index,
-			"raw_line_chunk_count": count,
-			"raw_line_base64":      base64.StdEncoding.EncodeToString(raw[start:min(start+sudoRawLineChunkBytes, len(raw))]),
-		}
-		if err := c.fn(newSudoRecord(c.collectedAt, rec.EventTime,
-			rec.EventTimeDesc, rec.SourcePath, c.snapshot.Hostname(), rec.Username, chunk)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.fn(rec)
 }
 
 // sudoFieldsMap converts parsed fields to the record representation.

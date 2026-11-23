@@ -982,8 +982,8 @@ func TestSudoLargeRecordKeptWhole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("JSONLine: %v", err)
 	}
-	if len(encoded) <= sudoRawLineChunkAboveBytes {
-		t.Fatalf("encoded record = %d bytes, want a record over %d", len(encoded), sudoRawLineChunkAboveBytes)
+	if len(encoded) <= 920<<10 {
+		t.Fatalf("encoded record = %d bytes, want a record over %d", len(encoded), 920<<10)
 	}
 	if commands[0].Data["raw_message"] != message {
 		t.Errorf("raw_message = %d bytes, want the complete %d-byte message", len(fmt.Sprint(commands[0].Data["raw_message"])), len(message))
@@ -1757,10 +1757,9 @@ func TestSudoUnverifiedImageMarked(t *testing.T) {
 	}
 }
 
-// A raw line too large for one record is chunked, never cut (OUT-6): the
-// chunks rebuild every byte, the parent keeps the line's length and SHA-1,
-// and every record is counted. Every chunk is under the output limit.
-func TestSudoOversizedRawLineChunked(t *testing.T) {
+// A raw line too large for one record stays whole in its record: the module
+// does not chunk it. The output writer splits a large record without loss.
+func TestSudoOversizedRawLineKeptWhole(t *testing.T) {
 	item := sudoEntryItem(t, "alice : TTY=ttys001 ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/tool "+strings.Repeat("x", 2<<20))
 	raw := item.Raw()
 	handle := emptySudoLogHandle()
@@ -1769,47 +1768,29 @@ func TestSudoOversizedRawLineChunked(t *testing.T) {
 	if streamErr != nil {
 		t.Fatalf("Stream error = %v", streamErr)
 	}
-	for _, rec := range records {
-		if rec.Data["record_kind"] != "evidence_chunk" {
-			continue
-		}
-		if line, err := rec.JSONLine(); err != nil || len(line) > sudoRawLineChunkAboveBytes {
-			t.Errorf("chunk encoded size = %d (err %v), want <= %d", len(line), err, sudoRawLineChunkAboveBytes)
-		}
+	if chunks := sudoRecords(records, "evidence_chunk"); len(chunks) != 0 {
+		t.Errorf("evidence_chunk records = %d, want 0", len(chunks))
 	}
 	commands := sudoRecords(records, "sudo_command")
 	if len(commands) != 1 {
 		t.Fatalf("sudo_command records = %d, want 1", len(commands))
 	}
-	parent := commands[0].Data
-	wantCount := (len(raw) + 192<<10 - 1) / (192 << 10)
-	if parent["evidence_chunked"] != true || parent["evidence_id"] == nil || parent["raw_line_chunk_count"] != wantCount ||
-		parent["raw_line_sha1"] != sudoSHA1Hex(raw) || parent["raw_line_original_length"] != len(raw) {
-		t.Errorf("parent chunked/id/count/sha1/length = %v/%v/%v/%v/%v, want true/set/%d/%s/%d", parent["evidence_chunked"], parent["evidence_id"],
-			parent["raw_line_chunk_count"], parent["raw_line_sha1"], parent["raw_line_original_length"], wantCount, sudoSHA1Hex(raw), len(raw))
-	}
-	if _, ok := parent["raw_line_base64"]; ok {
-		t.Error("parent keeps raw_line_base64, want it only in the chunks")
-	}
-	if _, ok := parent["raw_line"]; ok {
-		t.Error("parent keeps raw_line, want it omitted from a chunked value")
-	}
-	var rebuilt []byte
-	chunks := sudoRecords(records, "evidence_chunk")
-	for i, chunk := range chunks {
-		if chunk.Data["evidence_chunked"] != true || chunk.Data["evidence_id"] != parent["evidence_id"] ||
-			chunk.Data["raw_line_chunk_index"] != i || chunk.Data["raw_line_chunk_count"] != wantCount {
-			t.Errorf("chunk %d = chunked %v id %v index %v count %v, want linked to the parent", i, chunk.Data["evidence_chunked"],
-				chunk.Data["evidence_id"], chunk.Data["raw_line_chunk_index"], chunk.Data["raw_line_chunk_count"])
+	data := commands[0].Data
+	for _, key := range []string{"evidence_chunked", "evidence_id", "raw_line_chunk_count"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s is set, want it absent", key)
 		}
-		part, err := base64.StdEncoding.DecodeString(chunk.Data["raw_line_base64"].(string))
-		if err != nil {
-			t.Fatalf("chunk %d raw_line_base64: %v", i, err)
-		}
-		rebuilt = append(rebuilt, part...)
 	}
-	if len(chunks) != wantCount || !slices.Equal(rebuilt, raw) {
-		t.Errorf("chunks = %d rebuilding %d bytes, want %d rebuilding the %d-byte line", len(chunks), len(rebuilt), wantCount, len(raw))
+	encoded, ok := data["raw_line_base64"].(string)
+	if !ok {
+		t.Fatal("raw_line_base64 is missing, want the whole raw line")
+	}
+	got, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || !slices.Equal(got, raw) {
+		t.Errorf("raw_line_base64 decodes to %d bytes (err %v), want the %d-byte line", len(got), err, len(raw))
+	}
+	if data["raw_line_sha1"] != sudoSHA1Hex(raw) || data["raw_line_original_length"] != len(raw) {
+		t.Errorf("sha1/length = %v/%v, want %s/%d", data["raw_line_sha1"], data["raw_line_original_length"], sudoSHA1Hex(raw), len(raw))
 	}
 	if status := records[len(records)-1].Data; status["records_emitted"] != len(records)-1 {
 		t.Errorf("records_emitted = %v, want %d", status["records_emitted"], len(records)-1)

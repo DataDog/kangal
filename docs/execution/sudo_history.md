@@ -18,7 +18,7 @@ Kangal reads sudo entries from the shared Unified Log source.[^1][^2] It emits o
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status and chunks use `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind, except status uses `record_kind`. Run-level `collection_meta` records are separate.
 
 ### `sudo_command`
 
@@ -39,10 +39,6 @@ One `(command continued)` part of a split notice. For each part.
 ### `sudo_log_line`
 
 A log line that the provider could not decode. Emitted when the provider sends an undecodable raw line.
-
-### `evidence_chunk`
-
-One part of a raw line that is too large for its sudo record. Right after that record, one for each 192 KiB of the line.
 
 ### `collection_status`
 
@@ -80,7 +76,7 @@ A gap control and a malformed line that arrives in place have the same effect. E
 ## Data formatting
 
 - **Large records**: the module keeps a large record whole. The output writer splits a record over 920 KiB into `evidence_manifest` and `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
-- **Raw lines**: a raw line that makes a sudo record larger than 920 KiB is not cut. It moves to `evidence_chunk` records, and the parent keeps its length and SHA-1.
+- **Raw lines**: the module keeps a raw line whole in its record, with its length and SHA-1. It does not cut or split the line.
 
 ### Limits
 
@@ -88,8 +84,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 
 | Limit | Value | Effect when reached |
 |---|---|---|
-| Encoded record size | 920 KiB | The module does not cut the record. A raw line moves to `evidence_chunk` records first, and the output writer splits any other large record into chunks. The status record keeps every other value. |
-| Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
+| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. The status record keeps every other value. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
 | Reassembled message | 128 KiB | The module keeps a prefix and sets `reassembled_message_truncated`. The length and digest cover the complete message. |
@@ -143,7 +138,7 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 **Source:** The sudo message
 
-The acting user for sudo records and their `evidence_chunk` records. Empty for the status record, and for `sudo_log_line` and its `evidence_chunk` records. Cut to 4096 bytes.
+The acting user for sudo records. Empty for the status record and for `sudo_log_line`. Cut to 4096 bytes.
 
 ### `source_path`
 
@@ -166,7 +161,6 @@ Time of the evidence. See the table below.
 | `sudo_command_continuation` | Unified Log entry timestamp. | `unified log entry timestamp (sudo command-line continuation part)` |
 | Any of the four kinds above, no usable log timestamp | Collection time. | `collection_time (log timestamp unknown)` |
 | `sudo_log_line` | Collection time. | `collection_time (malformed unified log line)` |
-| `evidence_chunk` | The value of its parent record. | The value of its parent record. |
 
 ### `event_time_desc`
 
@@ -184,7 +178,7 @@ Kind of a sudo record. See Record kinds.
 
 **Source:** Derived
 
-`collection_status` or `evidence_chunk`.
+`collection_status`.
 
 ### `data.evidence_partial`
 
@@ -358,15 +352,15 @@ Sudo records: Present, and `true`, when `process_image_path` is absent or is not
 
 **Source:** Provider
 
-Sudo records: The retained raw line. Present only when the retained bytes are valid UTF-8 and the line is not chunked.
+Sudo records: The retained raw line. Present only when the retained bytes are valid UTF-8.
 
-`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They have `evidence_partial: true` only when the provider cut the raw line. A chunked parent omits `raw_line` and `raw_line_base64`.
+`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They have `evidence_partial: true` only when the provider cut the raw line.
 
 ### `data.raw_line_base64`
 
 **Source:** Provider
 
-Base64 of retained raw bytes. Absent on a parent whose line is chunked. Each `evidence_chunk` holds up to 192 KiB of those bytes.
+Base64 of retained raw bytes.
 
 ### `data.raw_line_sha1`
 
@@ -385,26 +379,6 @@ Sudo records: Length of the complete line in bytes.
 **Source:** Provider
 
 Sudo records: Present, and `true`, only when the provider cut the line. The retained bytes are then a prefix.
-
-### `data.evidence_chunked`
-
-**Source:** Derived
-
-`true` on a chunked parent and its `evidence_chunk` records.
-
-A raw line is chunked when it makes its record larger than 920 KiB. The parent record comes first, and its chunks follow in order. Decode each `raw_line_base64` value. Join the decoded bytes in `raw_line_chunk_index` order. The result is the retained line. Its SHA-1 is the parent's `raw_line_sha1` when the provider did not cut the line.
-
-### `data.evidence_id`
-
-**Source:** Derived
-
-Shared identifier on a chunked parent and all its `evidence_chunk` records.
-
-### `data.raw_line_chunk_count`
-
-**Source:** Derived
-
-Number of chunks for the line. Included on a chunked parent and its `evidence_chunk` records.
 
 ### `data.parse_error`
 
@@ -522,12 +496,6 @@ Sudo records: Present only on a reassembled notice. A gap control or malformed l
 **Source:** Derived — order of `PWD` and subsequent fields
 
 `true` when the command path is relative and a field other than `USER` follows `PWD`. An unescaped working directory can contain ` ; KEY=` and make an incorrect field boundary. The module then does not resolve the command against `cwd`. The record has no `command_path_resolved`. Included only when true.
-
-### `data.raw_line_chunk_index`
-
-**Source:** Derived
-
-Evidence chunks: Position of the chunk, from 0.
 
 ### `data.continues`
 
