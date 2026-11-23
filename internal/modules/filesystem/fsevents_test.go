@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -89,8 +90,9 @@ func TestAnchorFailure(t *testing.T) {
 				if outcome == "cancel context" {
 					want = context.Canceled
 				}
-				if !errors.Is(err, want) || source.calls != 1 || len(records) != 1 {
-					t.Fatalf("error/reads/records = %v/%d/%d, want %v/1/1", err, source.calls, len(records), want)
+				// The second read keeps the whole journal on the diagnostic.
+				if !errors.Is(err, want) || source.calls != 2 || len(records) != 1 {
+					t.Fatalf("error/reads/records = %v/%d/%d, want %v/2/1", err, source.calls, len(records), want)
 				}
 				return
 			}
@@ -105,10 +107,10 @@ func TestAnchorFailure(t *testing.T) {
 				t.Fatalf("record counts = %d/%d/%d, want one diagnostic, two events, one page", len(byKind["malformed_record"]), len(byKind["fsevent"]), len(byKind["journal_page"]))
 			}
 			diagnostic := byKind["malformed_record"][0].Data
-			sum := sha256.Sum256(content[:8])
-			if diagnostic["parser_pass"] != "anchor_discovery" || diagnostic["raw_length"] != int64(8) ||
-				diagnostic["raw_b64"] != base64.StdEncoding.EncodeToString(content[:8]) || diagnostic["raw_sha256"] != hex.EncodeToString(sum[:]) {
-				t.Errorf("diagnostic = %#v, want first-pass evidence", diagnostic)
+			sum := sha256.Sum256(content)
+			if diagnostic["parser_pass"] != "anchor_discovery" || diagnostic["raw_length"] != int64(len(content)) ||
+				diagnostic["raw_b64"] != base64.StdEncoding.EncodeToString(content) || diagnostic["raw_sha256"] != hex.EncodeToString(sum[:]) {
+				t.Errorf("diagnostic = %#v, want first-pass evidence of the whole journal", diagnostic)
 			}
 			for key, want := range map[string]int{"malformed_emitted": 1, "pages_emitted": 1, "events_emitted": 2} {
 				if status.Data[key] != want {
@@ -1897,7 +1899,7 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 	kept := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 3}
 	cut := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 9000, RawTruncated: true}
 	for _, issue := range []parseIssue{kept, cut} {
-		if err := c.recordParseIssue(store, journal, issue, "event_collection"); err != nil {
+		if err := c.recordParseIssue(store, journal, issue, "event_collection", nil); err != nil {
 			t.Fatalf("recordParseIssue() error = %v", err)
 		}
 	}
@@ -1934,4 +1936,127 @@ func TestStatusContractFSEvents(t *testing.T) {
 
 func TestStatusContractFSEventsSinkFailure(t *testing.T) {
 	statustest.SinkFailure(t, emptyFSEventsModule(), newTestRun(t), 1)
+}
+
+// tailFailReader serves bytes before limit and fails any read past it.
+type tailFailReader struct {
+	source io.ReaderAt
+	limit  int64
+}
+
+func (r tailFailReader) ReadAt(p []byte, offset int64) (int, error) {
+	if offset+int64(len(p)) <= r.limit {
+		return r.source.ReadAt(p, offset)
+	}
+	n := 0
+	if offset < r.limit {
+		n, _ = r.source.ReadAt(p[:r.limit-offset], offset)
+	}
+	return n, errors.New("tail read failure")
+}
+
+// largeGZIPFailureJournals returns journals larger than the parser's first
+// buffered read that fail at gzip_header and at gzip_stream.
+func largeGZIPFailureJournals(t *testing.T) map[string][]byte {
+	t.Helper()
+	invalidHeader := bytes.Repeat([]byte("not a gzip journal "), 500)
+	var payload []byte
+	for i := range 400 {
+		sum := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, uint64(i)))
+		payload = appendTestEvent(payload, "/private/tmp/"+hex.EncodeToString(sum[:]), uint64(i+1))
+	}
+	compressed := gzipForTest(t, makeTestPage("1SLD", payload))
+	// Remove the gzip trailer. All pages decode, then the stream ends early.
+	truncatedStream := compressed[:len(compressed)-8]
+	for name, content := range map[string][]byte{"gzip_header": invalidHeader, "gzip_stream": truncatedStream} {
+		if len(content) <= 2*fseventsPreviewLimit {
+			t.Fatalf("%s journal is %d bytes, want more than %d", name, len(content), 2*fseventsPreviewLimit)
+		}
+	}
+	return map[string][]byte{"gzip_header": invalidHeader, "gzip_stream": truncatedStream}
+}
+
+// TestGZIPFailureKeepsWholeJournal checks that a gzip_header or gzip_stream
+// diagnostic keeps every byte of a journal larger than the first parser read,
+// so the record is complete evidence and partial stays false (R4).
+func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
+	for stage, content := range largeGZIPFailureJournals(t) {
+		t.Run(stage, func(t *testing.T) {
+			var records []types.Record
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+				records = append(records, record)
+				return nil
+			})
+			journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
+			store := storeInfo{}
+			if _, err := c.parseJournal(t.Context(), &store, &journal, nil, bytes.NewReader(content)); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.finish(t.Context(), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			status, byKind := splitModuleRecords(t, records)
+			var diagnostics []types.Record
+			for _, record := range byKind["malformed_record"] {
+				if record.Data["stage"] == stage {
+					diagnostics = append(diagnostics, record)
+				}
+			}
+			if len(diagnostics) != 2 {
+				t.Fatalf("%s diagnostics = %d, want one per pass", stage, len(diagnostics))
+			}
+			sum := sha256.Sum256(content)
+			for _, record := range diagnostics {
+				data := record.Data
+				if data["raw_length"] != int64(len(content)) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+					data["raw_b64"] != base64.StdEncoding.EncodeToString(content) {
+					t.Errorf("diagnostic raw_length = %v, want journal size %d with whole-journal raw_b64 and raw_sha256", data["raw_length"], len(content))
+				}
+				if data["raw_preview_length"] != fseventsPreviewLimit || data["raw_preview_truncated"] != true {
+					t.Errorf("preview length/truncated = %v/%v, want %d/true", data["raw_preview_length"], data["raw_preview_truncated"], fseventsPreviewLimit)
+				}
+				if data["evidence_partial"] != nil {
+					t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
+				}
+			}
+			if status.Data["partial"] != false || status.Data["malformed_truncated_skipped"] != 0 {
+				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want false/0", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+			}
+		})
+	}
+}
+
+// TestGZIPFailureTailReadError checks that a failed read of the rest of the
+// journal is lost evidence: the diagnostic is partial and so is the status.
+func TestGZIPFailureTailReadError(t *testing.T) {
+	content := largeGZIPFailureJournals(t)["gzip_header"]
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
+	store := storeInfo{}
+	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsPreviewLimit}
+	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, byKind := splitModuleRecords(t, records)
+	if len(byKind["malformed_record"]) != 2 {
+		t.Fatalf("malformed records = %d, want one per pass", len(byKind["malformed_record"]))
+	}
+	for _, record := range byKind["malformed_record"] {
+		if record.Data["evidence_partial"] != true || record.Data["raw_b64"] != nil {
+			t.Errorf("evidence_partial/raw_b64 present = %v/%t, want true/false", record.Data["evidence_partial"], record.Data["raw_b64"] != nil)
+		}
+	}
+	if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
+		t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+	}
+	if !strings.Contains(fmt.Sprint(status.Data["source_issues"]), "tail read failure") {
+		t.Errorf("source_issues = %v, want the tail read error", status.Data["source_issues"])
+	}
 }

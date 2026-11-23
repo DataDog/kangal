@@ -704,7 +704,7 @@ func (c *collector) parseJournal(ctx context.Context, store *storeInfo, journal 
 			return nil
 		},
 		OnIssue: func(issue parseIssue) error {
-			return c.recordParseIssue(store, journal, issue, "anchor_discovery")
+			return c.recordParseIssue(store, journal, issue, "anchor_discovery", source)
 		},
 	})
 	if err != nil {
@@ -728,7 +728,7 @@ func (c *collector) parseJournal(ctx context.Context, store *storeInfo, journal 
 			return c.emitFSEvent(store, journal, event, anchors)
 		},
 		OnIssue: func(issue parseIssue) error {
-			return c.recordParseIssue(store, journal, issue, "event_collection")
+			return c.recordParseIssue(store, journal, issue, "event_collection", source)
 		},
 	})
 }
@@ -837,8 +837,24 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 // unsupported_pages_emitted. A record whose raw bytes are cut at the preview
 // limit has evidence_partial and counts in malformed_truncated_skipped or
 // unsupported_pages_truncated_skipped, with an issue.
-func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string) error {
-	rawComplete := !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
+//
+// A gzip_header or gzip_stream failure stops the parser after the bytes it
+// consumed, which can be less than the journal. The record then keeps the
+// whole journal, read again from the same open source. A failed read keeps the
+// consumed evidence and the record is partial.
+func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string, source io.ReaderAt) error {
+	var wholeErr error
+	if source != nil && (issue.Stage == "gzip_header" || issue.Stage == "gzip_stream") &&
+		(issue.RawTruncated || issue.RawTotalLength != journal.Meta.Size) {
+		whole, err := io.ReadAll(io.NewSectionReader(source, 0, journal.Meta.Size))
+		if err == nil {
+			sum := sha256.Sum256(whole)
+			issue.Raw, issue.RawTotalLength, issue.RawSHA256, issue.RawTruncated = whole, int64(len(whole)), hex.EncodeToString(sum[:]), false
+		} else {
+			wholeErr = fmt.Errorf("read the whole journal: %w", err)
+		}
+	}
+	rawComplete := wholeErr == nil && !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
 	switch {
 	case issue.RecordKind == "unsupported_page" && rawComplete:
 		c.stats.unsupported++
@@ -869,22 +885,27 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 	if issue.RawSHA256 != "" {
 		data["raw_sha256"] = issue.RawSHA256
 	}
+	preview := issue.Raw[:min(len(issue.Raw), fseventsPreviewLimit)]
 	if len(issue.Raw) > 0 {
-		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
-		data["raw_preview_length"] = len(issue.Raw)
-		if !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength {
+		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(preview)
+		data["raw_preview_length"] = len(preview)
+		if rawComplete {
 			data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
 		}
 	}
-	if issue.RawTruncated {
+	if issue.RawTruncated || len(preview) < len(issue.Raw) {
 		data["raw_preview_truncated"] = true
 	}
 	if !rawComplete {
 		data["evidence_partial"] = true
+		message := fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength)
+		if wholeErr != nil {
+			message = fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v", issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, wholeErr)
+		}
 		c.st.Issue(collection.Issue{
 			Kind:  issue.RecordKind + "_raw_truncated",
 			Path:  journal.Path,
-			Error: fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength),
+			Error: message,
 		})
 	}
 	log.Debug().
