@@ -38,6 +38,18 @@ One entry in the Extensions directory, including other files and directories. Wh
 
 One record for an `Extensions.plist` that did not decode, that is larger than the read limit, or whose root is not a dictionary. It has `path`, `size_bytes`, `mod_time` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
 
+### `excluded_entry`
+
+One record for each artifact path that is a symbolic link: `~/Library/Safari/Extensions` and `~/Library/Safari/Extensions/Extensions.plist`. When the Extensions directory is a link, Kangal reads neither the plist below it nor the directory listing. Kangal does not follow a symbolic link, by design, also when its target does not exist. Fields:
+
+- `record_kind`: `excluded_entry`.
+- `path`: the path of the link.
+- `reason`: `symlink not followed`.
+- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
+- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -55,6 +67,7 @@ The module ends with one standard status record. See [Status record](../../ARCHI
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `Extensions.plist` files and Extensions directories that do not exist.
+- `symlinks_excluded`: the number of artifact paths that are symbolic links. Each one has an `excluded_entry` record. This count does not set `partial`.
 - `extensions_emitted`: the number of plist entry records.
 - `directory_entries_emitted`: the number of directory entry records.
 - `metadata_emitted`: the number of file metadata records.
@@ -69,7 +82,9 @@ A dictionary root with an `Installed Extensions` array produces one record per i
 
 A source that Kangal cannot read produces a `collection_error` record, except for an absent file or directory. A root that is not a dictionary gives an `unsupported_schema` issue. Empty output with `partial: false` does not prove that no extensions exist.
 
-Kangal opens `Extensions.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link, a FIFO or another file type gives an `open` failure, and Kangal does not read it.
+Kangal does not follow a symbolic link at `Extensions.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
+
+Kangal opens the Extensions directory once, with `O_NOFOLLOW` and `O_DIRECTORY`. The open directory must be the directory of the `Lstat` before it. Kangal reads `Extensions.plist`, the listing and the metadata of each entry relative to the open directory, so a later change of the path has no effect. A directory that becomes a symbolic link or another directory after the `Lstat` is not followed: it gives one `read_dir` failure whose error text starts with `opened_file_mismatch`, and the failure sets `partial`. Kangal then reads neither `Extensions.plist` nor the listing. A path that Kangal cannot `Lstat` gives one `stat` failure for the directory. A path that is not a directory gives one `read_dir` failure. An absent directory counts twice in `artifacts_excluded`: once for `Extensions.plist` and once for the directory.
 
 Kangal reads at most 8 MiB of `Extensions.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
@@ -328,6 +343,7 @@ A status record for a home without `Extensions.plist` and without an Extensions 
     "record_kind": "collection_status",
     "records_emitted": 0,
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "termination": "completed"
   }
 }

@@ -1018,8 +1018,9 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	if writeErr == nil {
 		t.Fatal("writeErr = nil, want error from failed writes")
 	}
-	if got := len(collection.FlattenErrors(writeErr)); got != 2 {
-		t.Errorf("flattened writeErr count = %d, want 2 (no silently dropped errors)", got)
+	flat := collection.FlattenErrors(writeErr)
+	if want := []string{"write failed for bad (and 1 more records of bad)"}; !slices.Equal(flat, want) {
+		t.Errorf("flattened writeErr = %q, want %q (each failure kept as text or count)", flat, want)
 	}
 	for i, r := range fw.written {
 		if r.CollectionID != "cid-123" {
@@ -1282,3 +1283,107 @@ func executeTestModules(ctx context.Context, mods []registry.Module, concurrency
 	snapshot := collection.NewSnapshot("test-collection", time.Unix(0, 0), "test-host")
 	return executeCollectionPlan(ctx, plan, snapshot, make(chan types.Record))
 }
+
+// A full disk fails every record. The drain logs the first failure of each
+// module and error in full at error level, and one line with the count of
+// the later failures. With -v, each failure also shows at debug level.
+func TestDrainRecordsLogsRepeatedWriteFailuresOnce(t *testing.T) {
+	originalLogger, originalLevel := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	var logs bytes.Buffer
+	held := &heldLines{}
+	log.Logger = zerolog.New(zerolog.MultiLevelWriter(&logs, held.writer()))
+
+	const failures = 1000
+	recordsCh := make(chan types.Record, failures+1)
+	for i := range failures {
+		recordsCh <- types.Record{Module: "bad", Data: map[string]any{"k": i}}
+	}
+	recordsCh <- types.Record{Module: "good", Data: map[string]any{"k": 0}}
+	close(recordsCh)
+
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, &fakeWriter{failOnMod: "bad"}, "", nil)
+	if total != 1 {
+		t.Errorf("totalRecords = %d, want 1", total)
+	}
+	// writeErr has one entry for each module and error text, with the count
+	// of the later failures, so the error text stays small and the count is
+	// kept.
+	flat := collection.FlattenErrors(writeErr)
+	if len(flat) != 1 {
+		t.Fatalf("flattened writeErr count = %d, want 1 (one entry for each module and error)", len(flat))
+	}
+	wantErr := fmt.Sprintf("write failed for bad (and %d more records of bad)", failures-1)
+	if flat[0] != wantErr {
+		t.Errorf("flattened writeErr[0] = %q, want %q", flat[0], wantErr)
+	}
+	if got := len(writeErr.Error()); got > 1024 {
+		t.Errorf("writeErr text = %d bytes, want a small text", got)
+	}
+
+	var errorLines, debugLines []string
+	for line := range strings.Lines(logs.String()) {
+		switch {
+		case strings.Contains(line, `"level":"error"`):
+			errorLines = append(errorLines, line)
+		case strings.Contains(line, `"level":"debug"`):
+			debugLines = append(debugLines, line)
+		}
+	}
+	if len(errorLines) != 2 {
+		t.Fatalf("error lines = %d, want 2 (first failure and one count line):\n%s", len(errorLines), strings.Join(errorLines, ""))
+	}
+	if !strings.Contains(errorLines[0], `"module":"bad"`) || !strings.Contains(errorLines[0], "write failed for bad") {
+		t.Errorf("first error line = %s, want the first failure in full", errorLines[0])
+	}
+	want := fmt.Sprintf("write failed for %d more records of bad: write failed for bad", failures-1)
+	if !strings.Contains(errorLines[1], want) {
+		t.Errorf("count line = %s, want it to contain %q", errorLines[1], want)
+	}
+	if len(debugLines) != failures-1 {
+		t.Errorf("debug lines = %d, want %d (each later failure at debug level)", len(debugLines), failures-1)
+	}
+	if got := len(held.take()); got > 1024 {
+		t.Errorf("held error text = %d bytes, want a small buffer", got)
+	}
+}
+
+// Failures with different modules or error text each keep their own entry
+// in writeErr, in the order of the first failure, and a single failure has
+// no count.
+func TestDrainRecordsGroupsWriteErrorsByModuleAndText(t *testing.T) {
+	recordsCh := make(chan types.Record, 8)
+	for _, m := range []string{"a", "b", "a", "a", "c", "b"} {
+		recordsCh <- types.Record{Module: m, Data: map[string]any{"k": m}}
+	}
+	close(recordsCh)
+	w := &perModuleErrWriter{}
+	_, _, writeErr := drainRecords(t.Context(), recordsCh, w, "", nil)
+
+	want := []string{
+		"write failed for a (and 2 more records of a)",
+		"write failed for b (and 1 more records of b)",
+		"write failed for c",
+	}
+	if got := collection.FlattenErrors(writeErr); !slices.Equal(got, want) {
+		t.Errorf("flattened writeErr = %q, want %q", got, want)
+	}
+	if !errors.Is(writeErr, errPerModuleWrite) {
+		t.Errorf("writeErr = %v, want it to wrap the writer error", writeErr)
+	}
+}
+
+var errPerModuleWrite = errors.New("write failed")
+
+// perModuleErrWriter fails every record with an error that names its module.
+type perModuleErrWriter struct{}
+
+func (perModuleErrWriter) Write(_ context.Context, r types.Record) error {
+	return fmt.Errorf("%w for %s", errPerModuleWrite, r.Module)
+}
+
+func (perModuleErrWriter) Close() error { return nil }

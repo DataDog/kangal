@@ -18,8 +18,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-
-	"golang.org/x/sys/unix"
 )
 
 // NotRegularError reports an entry that is not opened because it is not a
@@ -45,6 +43,31 @@ func (e *NotRegularError) Error() string {
 // IsSymlink reports whether the entry is a symbolic link.
 func (e *NotRegularError) IsSymlink() bool { return e.Mode&fs.ModeSymlink != 0 }
 
+// ErrFileChanged reports an open file that is not the file that Lstat saw
+// before the open: the path changed between the two calls.
+var ErrFileChanged = errors.New("the file changed between lstat and open")
+
+// ErrLinkChanged reports a path that was a symbolic link at Lstat, but is
+// not the same symbolic link after Readlink: the path changed between the
+// two calls. The caller must not record the path as a symbolic link.
+var ErrLinkChanged = errors.New("the symbolic link changed after lstat")
+
+// testAfterLstat is a test hook. When it is set, OpenRegularNoFollow calls
+// it after its Lstat. Production leaves it nil.
+var testAfterLstat func(path string)
+
+// ReadlinkSame reads the target of the symbolic link at path. link is the
+// Lstat metadata that showed the link. After Readlink, it runs Lstat again,
+// and the path must still be the same symbolic link. When it is not, changed
+// is an *os.PathError that wraps ErrLinkChanged, and target and readlinkErr
+// are empty. The text of changed keeps the Lstat and Readlink errors, but
+// changed does not match them: a path that was a link at the first Lstat is
+// not absent. readlinkErr is the error of a Readlink of the same link, for
+// example EACCES.
+func ReadlinkSame(path string, link fs.FileInfo) (target string, readlinkErr, changed error) {
+	return pathEntry(path).readlinkSame(link)
+}
+
 // OpenRegularNoFollow opens path for reading without following a final
 // symbolic link (R18). O_NONBLOCK stops the open from waiting on a FIFO. The
 // open file must be a regular file and must be the file that Lstat saw before
@@ -53,37 +76,21 @@ func (e *NotRegularError) IsSymlink() bool { return e.Mode&fs.ModeSymlink != 0 }
 // A symbolic link or another entry that is not a regular file (a FIFO, a
 // device or a socket) is not opened. The error then wraps a
 // *NotRegularError, and the file info is the Lstat metadata of the entry.
+// A symbolic link that changes between the Lstat and the Readlink is not a
+// *NotRegularError: the error then wraps ErrLinkChanged (see ReadlinkSame).
 func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
-	before, err := os.Lstat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if before.Mode()&os.ModeSymlink != 0 {
-		target, linkErr := os.Readlink(path)
-		return nil, before, &os.PathError{Op: "open", Path: path, Err: &NotRegularError{Mode: before.Mode(), Target: target, ReadlinkErr: linkErr}}
-	}
-	if !before.Mode().IsRegular() {
-		return nil, before, &os.PathError{Op: "open", Path: path, Err: &NotRegularError{Mode: before.Mode()}}
-	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), path)
-	fi, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		_ = f.Close()
-		return nil, fi, &os.PathError{Op: "open", Path: path, Err: &NotRegularError{Mode: fi.Mode()}}
-	}
-	if !os.SameFile(before, fi) {
-		_ = f.Close()
-		return nil, nil, &os.PathError{Op: "open", Path: path, Err: errors.New("the file changed between lstat and open")}
-	}
-	return f, fi, nil
+	return pathEntry(path).openRegular(nil)
+}
+
+// OpenRegularSame is OpenRegularNoFollow for a path whose Lstat metadata
+// the caller already has: baseline. The entry must still be the entry of
+// baseline before Kangal opens it, so the content and the caller's
+// metadata come from one file. When it is not, the error wraps
+// ErrFileChanged and no file is opened. A symbolic link at baseline is not
+// followed: the error wraps a *NotRegularError, or ErrLinkChanged when the
+// link changed.
+func OpenRegularSame(path string, baseline fs.FileInfo) (*os.File, os.FileInfo, error) {
+	return pathEntry(path).openRegular(baseline)
 }
 
 // TruncatedError reports a file that is larger than the read limit. Raw
@@ -106,21 +113,36 @@ func (e *TruncatedError) Error() string {
 // file is larger, it returns the first limit bytes and a *TruncatedError
 // that keeps them.
 func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
-	f, fi, err := OpenRegularNoFollow(path)
-	if err != nil {
-		return nil, fi, err
+	return readOpened(path, limit)(OpenRegularNoFollow(path))
+}
+
+// ReadRegularSame reads the regular file at path through OpenRegularSame:
+// the file must be the file of baseline, the caller's Lstat, before Kangal
+// reads a byte. The bytes read before a read error come only from that
+// file. It reads at most limit bytes, as ReadRegularNoFollow does.
+func ReadRegularSame(path string, baseline fs.FileInfo, limit int64) ([]byte, os.FileInfo, error) {
+	return readOpened(path, limit)(OpenRegularSame(path, baseline))
+}
+
+// readOpened returns a function that reads at most limit bytes of an open
+// file and closes it. When the open failed, it returns the open error.
+func readOpened(path string, limit int64) func(*os.File, os.FileInfo, error) ([]byte, os.FileInfo, error) {
+	return func(f *os.File, fi os.FileInfo, err error) ([]byte, os.FileInfo, error) {
+		if err != nil {
+			return nil, fi, err
+		}
+		defer f.Close()
+		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		if err != nil {
+			return raw, fi, err
+		}
+		if int64(len(raw)) > limit {
+			size := max(fi.Size(), int64(len(raw)))
+			raw = raw[:limit]
+			return raw, fi, &TruncatedError{Path: path, Raw: raw, Size: size, Limit: limit}
+		}
+		return raw, fi, nil
 	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return raw, fi, err
-	}
-	if int64(len(raw)) > limit {
-		size := max(fi.Size(), int64(len(raw)))
-		raw = raw[:limit]
-		return raw, fi, &TruncatedError{Path: path, Raw: raw, Size: size, Limit: limit}
-	}
-	return raw, fi, nil
 }
 
 // AddUnparsedBytes keeps raw on data as <field>_base64, <field>_sha1 and

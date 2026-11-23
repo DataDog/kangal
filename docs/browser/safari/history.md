@@ -30,6 +30,18 @@ Kangal reads joined rows from `history_items` and `history_visits` in `History.d
 
 One visit joined to its URL row. The record has no `record_kind`.
 
+### `excluded_entry`
+
+One record for each artifact path that is a symbolic link: `~/Library/Safari/History.db` and its `-wal`, `-shm` and `-journal` sidecars. Kangal does not follow a symbolic link, by design, also when its target does not exist. Fields:
+
+- `record_kind`: `excluded_entry`.
+- `path`: the path of the link.
+- `reason`: `symlink not followed`.
+- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
+- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -47,6 +59,7 @@ The module ends with one standard status record. See [Status record](../../ARCHI
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `History.db` files that do not exist.
+- `symlinks_excluded`: the number of artifact paths that are symbolic links. Each one has an `excluded_entry` record. This count does not set `partial`.
 - `visits_emitted`: the number of joined visit records.
 - `row_scan_errors`: the number of rows that Kangal could not scan. Each row also gives a `row_scan` issue.
 - `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
@@ -57,7 +70,7 @@ A `History.db` without the `history_items` or `history_visits` table gives an `u
 
 Each inner-joined row produces one record. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. A stat failure other than an absent file, and a staging, open or query failure, give a `collection_error` record and a `source_errors` entry. A scan failure gives a `row_scan` issue. Empty output with `partial: false` does not prove missing browsing history.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 Every discovered visit column becomes `data.hv_<column>`; every item column becomes `data.hi_<column>`.[^parser] Columns missing from the schema have no output key. SQL NULL stays null except for a declared `BLOB`.
 
@@ -442,6 +455,7 @@ A status record after one joined visit:
     "row_scan_errors": 0,
     "sidecar_copy_errors": 0,
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "termination": "completed",
     "visits_emitted": 1
   }

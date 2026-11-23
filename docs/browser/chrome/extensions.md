@@ -24,7 +24,7 @@ Chrome extension manifests contain extension identity and function information.[
 
 Kangal reads version manifests and per-extension settings from Chrome-family profiles at the default paths. It also emits settings-only records when no version record was written for an extension ID.
 
-Kangal opens `Preferences` and each `manifest.json` without following a symbolic link. The open file must be a regular file. Kangal does not read a symbolic link, a FIFO or another file type. The error text names the file type, and for a link it also names the link target.
+Kangal does not follow a symbolic link at `Preferences`, at the `Extensions` directory, at an extension or version directory, at a `manifest.json`, or at `_metadata` or `_metadata/verified_contents.json`, by design. Each link gives an `excluded_entry` record and does not set `partial`. Kangal opens `Preferences` and each `manifest.json` without following a symbolic link. The open file must be a regular file. Kangal does not read a FIFO or another file type. The error text names the file type. A file that becomes a symbolic link or another file after the `Lstat` is not excluded: its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. It gives a `read` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`. A `Preferences` link also marks a profile, also when its target does not exist: the link gives an `excluded_entry` record, and Kangal still collects the extensions on disk. Kangal opens the `Extensions` directory, each extension directory and each version directory once, with `O_NOFOLLOW` and `O_DIRECTORY`. The open directory must be the directory of the `Lstat` before it. Kangal lists each directory and opens its entries relative to the open directory, so a later change of a path has no effect. A directory that becomes a symbolic link or another directory after its `Lstat` is not followed: it gives a failure whose error text starts with `opened_file_mismatch`, and the failure sets `partial`. For the `Extensions` directory, this failure is a `read` failure. For an extension or version directory, it is an item error record with `extension_directory_error`. Kangal records each symbolic link in the `Extensions` directory, also a link whose name is not an extension ID. When `manifest.json` is a symbolic link, the extension record has no manifest mtime. Its `event_time` comes from `install_time` in `Preferences`, or it is empty with `event_time_desc` `unknown (manifest.json not read)`.
 
 Kangal reads at most 8 MiB of a `manifest.json` and 32 MiB of a `Preferences` file. A larger file gives a record that keeps the bytes read, with `evidence_partial: true`.
 
@@ -35,7 +35,7 @@ Kangal reads at most 8 MiB of a `manifest.json` and 32 MiB of a `Preferences` fi
 | `Extensions/[ID]/[Version]/manifest.json` | Extension name, version, permissions, and all other manifest metadata |
 | `Preferences` → `profile`, `account_info[0]` | Chrome profile display name, Google account email, GAIA ID |
 | `Preferences` → `extensions.settings[ID]` | Per-extension install time, last update time, enabled state, webstore origin, install location, disable reasons, runtime permissions, and recorded path |
-| `Extensions/[ID]/[Version]/_metadata/verified_contents.json` | `os.Stat` success or failure; no content or signature check |
+| `Extensions/[ID]/[Version]/_metadata/verified_contents.json` | `lstat` of `_metadata` relative to the open version directory, then `lstat` of `verified_contents.json` relative to the open `_metadata` directory; no symbolic link is followed; no content or signature check |
 
 ## Record kinds
 
@@ -46,6 +46,8 @@ Kangal reads at most 8 MiB of a `manifest.json` and 32 MiB of a `Preferences` fi
 ### Preferences-only records
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields.
+
+When the `Extensions` directory, the extension directory or a version directory is a symbolic link, Kangal does not read the files behind it. The Preferences-only record then has no `has_on_disk_files`, and has `manifest_excluded_reason: "symlink not followed"` and `verified_contents_note: "symbolic_link"`.
 
 ### Unparsed manifest records
 
@@ -63,10 +65,14 @@ record with `has_on_disk_files=true`. The record keeps the bytes read and has
 
 ### Item error records
 
-An extension directory that Kangal could not read gives an item error record.
+An extension or version directory that Kangal could not open or read gives an
+item error record.
 A version manifest that is absent, unreadable or not a regular file also gives
-one. A symbolic link at the manifest path is not a regular file. The record has
-`has_on_disk_files=true`, an error field and `evidence_partial: true`. Refer
+one. The record has
+`has_on_disk_files=true`, an error field and `evidence_partial: true`. A
+symbolic link at the manifest path is excluded by design: the extension record
+has `manifest_excluded_reason: "symlink not followed"`, no manifest fields and
+no `evidence_partial`, and an `excluded_entry` record names the link. Refer
 to [`data.manifest_error`](#datamanifest_error) and
 [`data.extension_directory_error`](#dataextension_directory_error).
 
@@ -86,7 +92,8 @@ One record for each whole source that failed: a Chrome directory, a
 ### `excluded_entry`
 
 One record for each symlinked profile directory. Kangal does not follow
-profile symlinks, so the profile is out of scope by design. Refer to
+profile symlinks, so the profile is out of scope by design. There is also one
+record for each artifact path that is a symbolic link: `Preferences`, the `Extensions` directory, an extension or version directory, a `manifest.json`, `_metadata`, or `_metadata/verified_contents.json`. When the `Extensions` directory is a link, Kangal still writes the Preferences-only records. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `collection_status`
@@ -247,6 +254,10 @@ item error record. `false` identifies a
 Preferences-only record with no written version for that ID in this run. It does
 not prove deletion. Such records have no `manifest` or `version_dir`, but include
 `has_verified_contents=false` and a classification note without a filesystem check.
+
+**Conditional:** absent from a Preferences-only record when the files of the
+extension are behind a symbolic link that Kangal excluded. The record has
+`manifest_excluded_reason: "symlink not followed"`.
 
 ### `data.extension_id`
 
@@ -538,13 +549,16 @@ contain optional permissions; the saved object does not show current grants.
 
 **Conditional:** Kangal always includes this field
 
-`true` means `os.Stat` succeeded for the metadata path. This follows a final
-symlink. It does not verify file type, origin, writer, signature, or contents.
+`true` means that `_metadata` is a directory and that `verified_contents.json`
+is in it, and that neither is a symbolic link. Kangal runs `lstat` on
+`_metadata` relative to the open version directory, opens `_metadata` without
+following a symbolic link, and runs `lstat` on `verified_contents.json`
+relative to that open directory. It does not verify file type, origin, writer, signature, or contents.
 Preferences-only records set this field to false without a filesystem check.
 
 When `false`, see `verified_contents_note` for the reason and expectedness assessment.
 
-Stat success shows only that the path resolved at that check.
+A symbolic link at `_metadata` or at `verified_contents.json` gives `false`, the note `symbolic_link`, and an `excluded_entry` record. The success shows only that the path was there at that check.
 
 ### `data.verified_contents_note`
 
@@ -561,7 +575,8 @@ records use the same classification without observing a filesystem absence.
 | `"absent_expected"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records; collector expects absence for this install type (`location` 2–10 without `from_webstore=true`) |
 | `"absent_suspicious"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records. Also `from_webstore=true` **or** `location=1` (`INTERNAL`). The collector marks the result for further checks. This does not show deletion or tampering |
 | `"absent"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records; missing or unknown location has no expectedness classification |
-| `"stat_error"` | `os.Stat` returned an error other than `ENOENT` (e.g. permission denied, I/O error). See `verified_contents_stat_error` for the raw OS error message |
+| `"symbolic_link"` | `_metadata`, `verified_contents.json`, or the `Extensions`, extension or version directory above them is a symbolic link. Kangal does not follow it, by design. The link gives an `excluded_entry` record and counts in `symlinks_excluded` |
+| `"stat_error"` | `lstat` returned an error other than `ENOENT` (e.g. permission denied, I/O error), `_metadata` is not a directory, or `_metadata` or a link changed after the `lstat` (the error text starts with `opened_file_mismatch`; a changed `_metadata` or link is also a `read` failure that sets `partial`). See `verified_contents_stat_error` for the raw OS error message |
 
 Note: `from_webstore=true` takes priority over `location` in the suspicion assessment — an extension with `from_webstore=true` and any `location` value emits `"absent_suspicious"`.
 
@@ -569,11 +584,11 @@ Note: `from_webstore=true` takes priority over `location` in the suspicion asses
 
 ### `data.verified_contents_stat_error`
 
-**Source:** Derived — raw OS error from `os.Stat`
+**Source:** Derived — raw OS error from `stat`
 
 **Conditional:** Kangal includes this field only when `verified_contents_note="stat_error"`
 
-The raw OS error string returned by `os.Stat` when checking for `verified_contents.json`. Provided separately from `verified_contents_note` so that programmatic filtering on the note field remains reliable (the note is a closed enum; the error message is freeform).
+The raw error string of the check of `_metadata` or `verified_contents.json`. Provided separately from `verified_contents_note` so that programmatic filtering on the note field remains reliable (the note is a closed enum; the error message is freeform).
 
 ### `data.event_time_reliable`
 
@@ -711,13 +726,16 @@ The parse error text.
 
 ### `data.extension_directory_error`
 
-**Source:** Filesystem — `Extensions/[ID]`
+**Source:** Filesystem — `Extensions/[ID]` or `Extensions/[ID]/[Version]`
 
-**Conditional:** only on an item error record for an extension directory
+**Conditional:** only on an item error record for an extension or version directory
 
-The error text of an extension directory that Kangal could not read. The
-record has `extension_id`, the `Preferences` fields of the extension when they
-exist, and `evidence_partial: true`. `source_path` is the extension directory.
+The error text of an extension or version directory that Kangal could not open
+or read. The record has `extension_id`, the `Preferences` fields of the
+extension when they exist, and `evidence_partial: true`. `source_path` is the
+extension or version directory. A record for a version directory also has
+`version_dir`. A directory that changed after its `Lstat` gives an error text
+that starts with `opened_file_mismatch`.
 The failure counts in `extension_directory_errors` and is an issue of kind
 `extension_directory` in the status record.
 
@@ -781,6 +799,22 @@ One record for each symlinked profile directory. The record does not set
 | `data.path` | Path of the symlinked profile directory |
 | `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
 
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
+| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
+
 ### `collection_status`
 
 The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
@@ -794,6 +828,9 @@ This module adds:
   `Preferences` files.
 - `profiles_excluded`: symlinked profile directories that the module does
   not follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
 - `manifest_errors`: version manifests that are absent or unreadable. A
   value above 0 sets `partial`.
 - `manifest_unparsed_count`: version manifests that did not parse. The
@@ -801,8 +838,8 @@ This module adds:
 - `preferences_unparsed_count`: `Preferences` files that did not parse. The
   `preferences_file` record keeps their bytes, so this count does not set
   `partial`.
-- `extension_directory_errors`: extension directories that Kangal could not
-  read. A value above 0 sets `partial`.
+- `extension_directory_errors`: extension and version directories that Kangal
+  could not open or read. A value above 0 sets `partial`.
 - `source_issues` of kind `manifest` or `extension_directory`: one for each
   item error record.
 ## Example output
@@ -960,6 +997,7 @@ values. One version manifest is absent, so `partial` is `true`.
         "error": "open /Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json: no such file or directory"
       }
     ],
+    "symlinks_excluded": 0,
     "termination": "completed"
   }
 }

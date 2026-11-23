@@ -26,6 +26,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -45,11 +46,36 @@ type fileMetadata struct {
 	OwnerGroup string
 	SHA1       string
 	Symlink    string
-	Hostname   string
+	// SymlinkError is the Readlink error of a symbolic link. Only
+	// buildFileMetadataSame sets it.
+	SymlinkError string
+	Hostname     string
 }
 
+// buildFileMetadata returns the metadata of fi, the Lstat of path. For a
+// symbolic link, Symlink is the target that safefile.ReadlinkSame read.
+// When the Readlink fails, or the path is not the same link after it,
+// Symlink is empty and the debug log keeps the error.
 func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
-	meta := fileMetadata{
+	meta, changed := buildFileMetadataSame(path, fi)
+	if changed != nil {
+		log.Debug().Err(changed).Str("path", path).Msg("system: symbolic link changed after lstat; symlink_target absent in record")
+	}
+	if meta.SymlinkError != "" {
+		log.Debug().Str("error", meta.SymlinkError).Str("path", path).Msg("system: readlink failed; symlink_target absent in record")
+		meta.SymlinkError = ""
+	}
+	return meta
+}
+
+// buildFileMetadataSame returns the metadata of fi, the Lstat of path. For
+// a symbolic link, it reads the target with safefile.ReadlinkSame: Symlink
+// is the target, or SymlinkError is the Readlink error. When the path is
+// not the same symbolic link after the Readlink, changed wraps
+// safefile.ErrLinkChanged and both fields are empty: the caller must record
+// opened_file_mismatch.
+func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, changed error) {
+	meta = fileMetadata{
 		Path:    path,
 		Mode:    fmt.Sprintf("%#o", fi.Mode().Perm()),
 		Size:    fi.Size(),
@@ -78,15 +104,15 @@ func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
 	}
 
 	if fi.Mode()&os.ModeSymlink != 0 {
-		if target, err := os.Readlink(path); err == nil {
-			meta.Symlink = target
-		} else {
-			log.Debug().Err(err).Str("path", path).Msg("system: readlink failed; symlink_target absent in record")
+		var readlinkErr error
+		meta.Symlink, readlinkErr, changed = safefile.ReadlinkSame(path, fi)
+		if readlinkErr != nil {
+			meta.SymlinkError = readlinkErr.Error()
 		}
 	}
 
 	meta.Hostname = cachedHostname()
-	return meta
+	return meta, changed
 }
 
 func (m fileMetadata) eventTime() (time.Time, string) {
@@ -116,6 +142,9 @@ func (m fileMetadata) toMap() map[string]any {
 	}
 	if m.Symlink != "" {
 		out["symlink_target"] = m.Symlink
+	}
+	if m.SymlinkError != "" {
+		out["symlink_target_error"] = m.SymlinkError
 	}
 	return out
 }

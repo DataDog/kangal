@@ -22,6 +22,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 	"github.com/google/uuid"
 	"howett.net/plist"
@@ -1163,8 +1164,10 @@ func assertBTMUnreadStoreRecord(t *testing.T, recs []types.Record, path, wantIss
 	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
 		t.Fatalf("record = %#v, want a file record for %s", data, path)
 	}
-	if data["evidence_partial"] != true {
-		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	// A symbolic link is not followed by design: its metadata is the
+	// evidence, so the record is complete, as in tal_apps_relaunch.
+	if wantPartial := wantIssue != "symbolic_link"; data["evidence_partial"] != wantPartial && (wantPartial || data["evidence_partial"] != nil) {
+		t.Errorf("evidence_partial = %#v, want %v", data["evidence_partial"], wantPartial)
 	}
 	if _, ok := data["file"].(map[string]any); !ok {
 		t.Errorf("file = %#v, want the Lstat metadata", data["file"])
@@ -1234,8 +1237,10 @@ func TestBTMLoginItemsSymlinkStoreNotFollowed(t *testing.T) {
 
 	recs, status := collectBTMWithTimeout(t)
 	assertBTMUnreadStoreRecord(t, recs, path, "symbolic_link")
-	if status.Data["partial"] != true {
-		t.Errorf("status partial = %#v, want true", status.Data["partial"])
+	// The link counts in symlinks_excluded. It is not an issue and does not
+	// set partial.
+	if status.Data["partial"] != false || status.Data["symlinks_excluded"] != 1 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("status = %#v, want partial false, symlinks_excluded 1 and no issue", status.Data)
 	}
 	if _, ok := status.Data["source_errors"]; ok {
 		t.Errorf("source_errors = %#v, want absent", status.Data["source_errors"])
@@ -1331,22 +1336,6 @@ func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
 	}
 }
 
-// fakeModeFileInfo is an os.FileInfo with a different mode.
-type fakeModeFileInfo struct {
-	os.FileInfo
-	mode os.FileMode
-}
-
-func (f fakeModeFileInfo) Mode() os.FileMode { return f.mode }
-
-// setBTMStoreFstat replaces the Fstat step of readBTMStore for one test.
-func setBTMStoreFstat(t *testing.T, fn func(*os.File) (os.FileInfo, error)) {
-	t.Helper()
-	old := btmStoreFstat
-	btmStoreFstat = fn
-	t.Cleanup(func() { btmStoreFstat = old })
-}
-
 // writeBTMStoreFixture writes data to a store file and returns its path and
 // its Lstat baseline.
 func writeBTMStoreFixture(t *testing.T, name string, data []byte) (string, os.FileInfo) {
@@ -1362,39 +1351,6 @@ func writeBTMStoreFixture(t *testing.T, name string, data []byte) (string, os.Fi
 	return path, fi
 }
 
-// A store that grows after the Fstat check is still found above the limit:
-// the read takes one byte more than the limit, so the tail is never lost
-// without an oversize error.
-func TestReadBTMStoreGrowthAfterFstatIsOversize(t *testing.T) {
-	path, lstat := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00 small"))
-	setBTMStoreFstat(t, func(f *os.File) (os.FileInfo, error) {
-		fi, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		grow, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-		if err != nil {
-			return nil, err
-		}
-		defer grow.Close()
-		if _, err := grow.Write(bytes.Repeat([]byte("A"), maxPlistFileBytes)); err != nil {
-			return nil, err
-		}
-		return fi, nil
-	})
-	raw, err := readBTMStore(path, lstat)
-	var oversize *btmStoreOversizeError
-	if !errors.As(err, &oversize) {
-		t.Fatalf("readBTMStore() = %d bytes, %v, want *btmStoreOversizeError", len(raw), err)
-	}
-	if len(oversize.Prefix) != maxPlistFileBytes {
-		t.Errorf("prefix length = %d, want %d", len(oversize.Prefix), maxPlistFileBytes)
-	}
-	if oversize.OriginalSize <= maxPlistFileBytes {
-		t.Errorf("OriginalSize = %d, want above %d", oversize.OriginalSize, maxPlistFileBytes)
-	}
-}
-
 // A stale Lstat baseline of another file gives opened_file_mismatch.
 func TestReadBTMStoreOpenedFileMismatch(t *testing.T) {
 	path, _ := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
@@ -1403,24 +1359,6 @@ func TestReadBTMStoreOpenedFileMismatch(t *testing.T) {
 	var notRead *btmStoreNotReadError
 	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
 		t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
-	}
-}
-
-// A descriptor that Fstat reports as not regular gives non_regular_file, and
-// the content is not read.
-func TestReadBTMStoreNonRegularAfterOpen(t *testing.T) {
-	path, lstat := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
-	setBTMStoreFstat(t, func(f *os.File) (os.FileInfo, error) {
-		fi, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		return fakeModeFileInfo{FileInfo: fi, mode: os.ModeNamedPipe | 0o600}, nil
-	})
-	raw, err := readBTMStore(path, lstat)
-	var notRead *btmStoreNotReadError
-	if !errors.As(err, &notRead) || notRead.Issue != "non_regular_file" || raw != nil {
-		t.Fatalf("readBTMStore() = %q, %v, want no content and non_regular_file", raw, err)
 	}
 }
 
@@ -1524,4 +1462,141 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	if errorRecords != 0 || excludedRecords != 1 {
 		t.Errorf("collection_error records = %d, excluded_entry records = %d, want 0 and 1", errorRecords, excludedRecords)
 	}
+}
+
+// A store that becomes a symbolic link after the caller's Lstat is not a
+// link by design. It gives opened_file_mismatch, so the record keeps
+// evidence_partial (R18).
+func TestReadBTMStoreSymlinkAfterLstatIsMismatch(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	target, _ := writeBTMStoreFixture(t, "target.btm", []byte("bplist00"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readBTMStore(path, baseline)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+	}
+	if raw != nil {
+		t.Fatalf("readBTMStore() raw = %q, want nil", raw)
+	}
+	rec := buildBTMUnreadStoreRecord(btmLoginItemTarget{BTMPath: path}, fileMetadata{}, time.Time{}, "", notRead)
+	if rec.Data["evidence_partial"] != true {
+		t.Fatalf("evidence_partial = %v, want true", rec.Data["evidence_partial"])
+	}
+}
+
+// A read error after some bytes keeps those bytes on the failed source
+// (R16). The error is still a read failure.
+func TestCheckBTMStoreReadKeepsPrefixOnReadError(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	prefix := []byte("bplist")
+	_, err := checkBTMStoreRead(path, baseline, prefix, baseline, &os.PathError{Op: "read", Path: path, Err: syscall.EIO})
+	var readErr *btmStoreReadError
+	if !errors.As(err, &readErr) || !bytes.Equal(readErr.Prefix, prefix) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("checkBTMStoreRead() error = %#v, want *btmStoreReadError with the prefix and EIO", err)
+	}
+	failure := btmStoreFailure(btmLoginItemTarget{BTMPath: path}, "read", err, nil)
+	if got := failure.Fields["raw_btm_prefix_base64"]; got != base64.StdEncoding.EncodeToString(prefix) {
+		t.Fatalf("raw_btm_prefix_base64 = %v", got)
+	}
+	if got := failure.Fields["raw_btm_prefix_sha1"]; got != sha1Sum(prefix) {
+		t.Fatalf("raw_btm_prefix_sha1 = %v", got)
+	}
+	if failure.Fields["raw_btm_truncated"] != true {
+		t.Fatalf("raw_btm_truncated = %v, want true", failure.Fields["raw_btm_truncated"])
+	}
+}
+
+// A store that changes after the caller's Lstat is mapped to an integrity
+// result, not followed and not a plain read failure (R18, BOUNDS).
+func TestReadBTMStoreChangeAfterLstat(t *testing.T) {
+	t.Run("fifo", func(t *testing.T) {
+		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The FIFO is a replacement of the file of the baseline.
+		_, err := readBTMStore(path, baseline)
+		var notRead *btmStoreNotReadError
+		if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+			t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+		}
+	})
+	t.Run("growth past the limit", func(t *testing.T) {
+		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+		if err := os.WriteFile(path, bytes.Repeat([]byte{'a'}, maxPlistFileBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readBTMStore(path, baseline)
+		var oversize *btmStoreOversizeError
+		if !errors.As(err, &oversize) {
+			t.Fatalf("readBTMStore() error = %v, want *btmStoreOversizeError", err)
+		}
+		if len(oversize.Prefix) != maxPlistFileBytes || oversize.OriginalSize <= maxPlistFileBytes {
+			t.Fatalf("prefix = %d bytes, original size = %d", len(oversize.Prefix), oversize.OriginalSize)
+		}
+	})
+}
+
+// A read that failed on a file that is not the file of the baseline keeps
+// no prefix: it is opened_file_mismatch (R16, R18).
+func TestCheckBTMStoreReadMismatchOnReadError(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	_, other := writeBTMStoreFixture(t, "other.btm", []byte("bplist00"))
+	raw, err := checkBTMStoreRead(path, baseline, []byte("bplist"), other, &os.PathError{Op: "read", Path: path, Err: syscall.EIO})
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" || raw != nil {
+		t.Fatalf("checkBTMStoreRead() = %q, %v, want opened_file_mismatch with no bytes", raw, err)
+	}
+}
+
+// A symbolic link that changes during the Readlink of the open is
+// opened_file_mismatch, not a plain read failure.
+func TestCheckBTMStoreReadLinkChangedIsMismatch(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	changed := &os.PathError{Op: "readlink", Path: path, Err: safefile.ErrLinkChanged}
+	_, err := checkBTMStoreRead(path, baseline, nil, nil, changed)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("checkBTMStoreRead() error = %v, want opened_file_mismatch", err)
+	}
+}
+
+// A symbolic link store that another link replaces after the Lstat does not
+// give the target of the new link. The file record is opened_file_mismatch.
+func TestBTMStoreSymlinkReplacedAfterLstat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "BackgroundItems-v4.btm")
+	if err := os.Symlink("first", path); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("second", path); err != nil {
+		t.Fatal(err)
+	}
+	meta := buildFileMetadata(path, baseline)
+	if meta.Symlink != "" {
+		t.Fatalf("buildFileMetadata() symlink target = %q, want none for a replaced link", meta.Symlink)
+	}
+
+	meta, raw, readErr := readBTMStoreWithMetadata(path, baseline)
+	var notRead *btmStoreNotReadError
+	if !errors.As(readErr, &notRead) || notRead.Issue != "opened_file_mismatch" || meta.Symlink != "" || raw != nil {
+		t.Fatalf("readBTMStoreWithMetadata() = %+v, %q, %v, want opened_file_mismatch and no target", meta, raw, readErr)
+	}
+
 }

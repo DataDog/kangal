@@ -606,6 +606,22 @@ func TestNetworkConnectionsProcessPathExecutionCancellationPreservesEnrichmentEr
 	}) {
 		t.Fatalf("source_issues = %#v, want the enrichment error", issues)
 	}
+	// The stderr of the process path run is one stderr issue.
+	stderrIssues := 0
+	for _, issue := range issues {
+		if issue["kind"] == "stderr" {
+			stderrIssues++
+			if issue["path"] != processPathSource || issue["error"] != "11 bytes of stderr are in the status key process_path_stderr" {
+				t.Errorf("stderr issue = %#v, want path %q and a pointer to process_path_stderr", issue, processPathSource)
+			}
+		}
+	}
+	if got := status.Data["process_path_stderr"]; got != "path stderr" {
+		t.Errorf("process_path_stderr = %#v, want the full stderr", got)
+	}
+	if stderrIssues != 1 {
+		t.Errorf("stderr issues = %d, want 1: %#v", stderrIssues, issues)
+	}
 }
 
 func TestNetworkConnectionsSourceError(t *testing.T) {

@@ -32,6 +32,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -40,8 +41,10 @@ const moduleName = "chrome_notifications"
 // maxPrefsFileSize is the maximum size of a Chrome Preferences file we will
 // read into memory. Real files are typically 50-500 KB; this guards against
 // a corrupted or replaced file exhausting process memory.
+// A Preferences file above the limit, or with a failed read, keeps the bytes
+// that Kangal read, up to this limit, as chrome_extensions does (never drop
+// data).
 const maxPrefsFileSize = 32 * 1024 * 1024 // 32 MiB
-const prefsCaptureLimit = 256 * 1024
 
 const maxExactBinaryDataSize = 128 * 1024
 const maxExactTextDataSize = 256 * 1024
@@ -76,7 +79,14 @@ type notificationProfileLocation struct {
 	status      string
 	err         error
 	info        os.FileInfo
-	entryName   string // non-empty when the entry was skipped due to symlink
+	// integrityIssues are the integrity issues of a failed open, for
+	// example opened_file_mismatch.
+	integrityIssues []string
+	entryName       string // non-empty when the entry was skipped due to symlink
+	// prefsLink is set when Preferences is a symbolic link. Kangal does not
+	// follow it, by design, and still reads the Platform Notifications
+	// store of the profile.
+	prefsLink *notificationLink
 }
 
 func (loc *notificationProfileLocation) close() {
@@ -291,11 +301,11 @@ outer:
 
 			if loc.err != nil {
 				path, phase := profileLocationSource(loc)
-				fields := notificationSourceFields(loc.status, loc.info, nil)
+				fields := notificationSourceFields(loc.status, loc.info, loc.integrityIssues)
 				if strings.HasPrefix(phase, "chrome_variant_directory_") {
 					fields["chrome_variant"] = loc.browserName
 				}
-				diagErr := stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, nil), fields)
+				diagErr := stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, loc.integrityIssues), fields)
 				loc.close()
 				if diagErr != nil {
 					streamErr = fmt.Errorf("user %s profile %s profile directory failure: %w", info.username, info.profileName, diagErr)
@@ -307,7 +317,18 @@ outer:
 			}
 
 			// Parse Preferences once per profile; both stream functions share the result.
-			prefs := loadNotificationPrefs(info, loc.dir)
+			var prefs notificationPrefsData
+			if loc.prefsLink != nil {
+				prefs = notificationPrefsData{path: filepath.Join(info.profilePath, "Preferences"), status: prefsLinkStatus}
+				if err := stats.excludeNotificationLink(info, prefs.path, loc.prefsLink); err != nil {
+					streamErr = fmt.Errorf("user %s profile %s excluded Preferences: %w", info.username, info.profileName, err)
+					closeProfileLocations(locations[locIdx:])
+					break outer
+				}
+				recordsEmitted++
+			} else {
+				prefs = loadNotificationPrefs(info, loc.dir)
+			}
 			if err := ctx.Err(); err != nil {
 				streamErr = err
 				closeProfileLocations(locations[locIdx:])
@@ -370,6 +391,7 @@ outer:
 	st.Add("read_errors", stats.unreadable)
 	st.Add("preferences_unparsed_count", stats.preferencesUnparsed)
 	st.Add(profilesExcludedCounter, 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
 	return st.Finish(ctx, streamErr)
 }
 
@@ -455,18 +477,31 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 			if openedProfileDir.err != nil {
 				log.Debug().Str("path", profilePath).Err(openedProfileDir.err).Msg("chrome_notifications: cannot safely open Chrome profile directory; emitting diagnostic")
 				profiles = append(profiles, notificationProfileLocation{
-					path:        profilePath,
-					browserName: variant.name,
-					profileName: profileName,
-					status:      openedProfileDir.status,
-					err:         openedProfileDir.err,
-					info:        openedProfileDir.info,
+					path:            profilePath,
+					browserName:     variant.name,
+					profileName:     profileName,
+					status:          openedProfileDir.status,
+					err:             openedProfileDir.err,
+					info:            openedProfileDir.info,
+					integrityIssues: openedProfileDir.integrityIssues,
 				})
 				continue
 			}
 
 			prefsPath := filepath.Join(profilePath, "Preferences")
 			prefsProbe := openRegularFileAt(openedProfileDir.file, "Preferences", prefsPath)
+			if prefsProbe.link != nil {
+				log.Debug().Str("path", prefsPath).Msg("chrome_notifications: Preferences is a symbolic link; not followed")
+				profiles = append(profiles, notificationProfileLocation{
+					path:        profilePath,
+					browserName: variant.name,
+					profileName: profileName,
+					dir:         openedProfileDir.file,
+					status:      "ok",
+					prefsLink:   prefsProbe.link,
+				})
+				continue
+			}
 			if prefsProbe.err != nil {
 				if errors.Is(prefsProbe.err, os.ErrNotExist) {
 					_ = openedProfileDir.file.Close()
@@ -474,14 +509,15 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 				}
 				log.Debug().Str("path", prefsPath).Err(prefsProbe.err).Msg("chrome_notifications: Preferences probe failed; emitting diagnostic")
 				profiles = append(profiles, notificationProfileLocation{
-					path:        profilePath,
-					browserName: variant.name,
-					profileName: profileName,
-					dir:         openedProfileDir.file,
-					phase:       "preferences_probe",
-					status:      prefsProbe.status,
-					err:         prefsProbe.err,
-					info:        prefsProbe.info,
+					path:            profilePath,
+					browserName:     variant.name,
+					profileName:     profileName,
+					dir:             openedProfileDir.file,
+					phase:           "preferences_probe",
+					status:          prefsProbe.status,
+					err:             prefsProbe.err,
+					info:            prefsProbe.info,
+					integrityIssues: prefsProbe.integrityIssues,
 				})
 				continue
 			}
@@ -541,6 +577,10 @@ type notificationPrefsData struct {
 	interByOrigin map[string]map[string]any
 }
 
+// prefsLinkStatus is the notificationPrefsData status of a Preferences file
+// that is a symbolic link. Kangal does not read it, by design.
+const prefsLinkStatus = "symlink_not_followed"
+
 // loadNotificationPrefs reads and parses the Chrome Preferences file for the given profile.
 // The returned struct's path is always set for logging. On errors, status,
 // errorMessage, metadata, and any recoverable raw prefix are populated for diagnostics.
@@ -558,6 +598,12 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 	if opened.err != nil {
 		log.Debug().Str("path", prefs.path).Err(opened.err).Msg("chrome_notifications: cannot safely open Preferences; profile will emit diagnostic record")
 		prefs.status = opened.status
+		if opened.link != nil {
+			// The probe saw a file that is not a symbolic link. A link now
+			// means that the path changed after the probe.
+			prefs.status = "opened_file_mismatch"
+			opened.integrityIssues = append(opened.integrityIssues, "opened_file_mismatch")
+		}
 		prefs.errorMessage = opened.err.Error()
 		prefs.integrityIssues = opened.integrityIssues
 		if opened.info != nil {
@@ -591,7 +637,7 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 		log.Debug().Str("path", prefs.path).Err(err).Msg("chrome_notifications: failed to read Preferences; profile will emit diagnostic record")
 		prefs.status = "read_failed"
 		prefs.errorMessage = err.Error()
-		prefs.raw = clonePrefix(raw, prefsCaptureLimit)
+		prefs.raw = clonePrefix(raw, maxPrefsFileSize)
 		prefs.rawTotalLength = prefs.size
 		if prefs.rawTotalLength < int64(len(raw)) {
 			prefs.rawTotalLength = int64(len(raw))
@@ -605,7 +651,7 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 		log.Debug().Int64("size", int64(len(raw))).Str("path", prefs.path).Int64("limit", int64(maxPrefsFileSize)).Msg("chrome_notifications: Preferences file grew beyond size limit while reading; emitting diagnostic with captured prefix")
 		prefs.status = "size_limit_exceeded"
 		prefs.errorMessage = "Preferences file exceeds configured size limit"
-		prefs.raw = clonePrefix(raw, prefsCaptureLimit)
+		prefs.raw = clonePrefix(raw, maxPrefsFileSize)
 		prefs.rawTotalLength = int64(len(raw))
 		prefs.rawIncomplete = true
 		prefs.rawCaptureStatus = "captured"
@@ -668,7 +714,7 @@ func (prefs *notificationPrefsData) addDiagnostic(info profileInfo, diag *notifi
 }
 
 func readDiagnosticPrefix(f *os.File, path, profile string) ([]byte, string, string) {
-	prefix := make([]byte, prefsCaptureLimit)
+	prefix := make([]byte, maxPrefsFileSize)
 	n, err := io.ReadFull(f, prefix)
 	switch {
 	case err == nil:
@@ -724,6 +770,7 @@ type notificationOpenedFile struct {
 	status          string
 	err             error
 	integrityIssues []string
+	link            *notificationLink
 }
 
 type notificationOpenedDir struct {
@@ -732,6 +779,85 @@ type notificationOpenedDir struct {
 	status          string
 	err             error
 	integrityIssues []string
+	link            *notificationLink
+}
+
+// notificationLink is a symbolic link at the final path component that an
+// open did not follow. info is the Lstat metadata of the link. target is
+// the link target, or err is the error of Readlink. The open status is then
+// non_regular_file.
+type notificationLink struct {
+	info   os.FileInfo
+	target string
+	err    error
+}
+
+// observeLink returns the link at path when the Lstat of path shows a
+// symbolic link, or nil. The path-based open helpers call it when the open
+// refused the final component. A nil link and a nil changed after a
+// refused open mean that the path is not a symbolic link now. A link that
+// changes between the Lstat and the Readlink (safefile.ReadlinkSame) gives
+// changed, which wraps safefile.ErrLinkChanged: the refused open is then an
+// opened_file_mismatch, not an excluded link.
+func observeLink(path string) (link *notificationLink, changed error) {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return nil, nil
+	}
+	return linkOrChanged(path, fi)(safefile.ReadlinkSame(path, fi))
+}
+
+// readlinkSameAt is safefile.ReadlinkSameAt. Tests replace it to change a
+// link during the Readlink.
+var readlinkSameAt = safefile.ReadlinkSameAt
+
+// observeLinkAt is observeLink for the entry name of the open directory
+// dir. It runs the Lstat and the Readlink relative to dir, as the open
+// did, so the link is the link that the open refused.
+func observeLinkAt(dir *os.File, name, displayPath string) (link *notificationLink, changed error) {
+	fi, err := safefile.LstatAt(dir, name)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return nil, nil
+	}
+	return linkOrChanged(displayPath, fi)(readlinkSameAt(dir, name, fi))
+}
+
+// linkOrChanged returns a function that maps a ReadlinkSame result for the
+// link fi at path to the result of observeLink.
+func linkOrChanged(path string, fi os.FileInfo) func(string, error, error) (*notificationLink, error) {
+	return func(target string, readlinkErr, changed error) (*notificationLink, error) {
+		if changed != nil {
+			log.Debug().Err(changed).Str("path", path).Msg("chrome_notifications: symbolic link changed after lstat")
+			return nil, changed
+		}
+		return &notificationLink{info: fi, target: target, err: readlinkErr}, nil
+	}
+}
+
+// failChangedLink records a path that was a symbolic link at the Lstat but
+// is not the same symbolic link after the Readlink (changed wraps
+// safefile.ErrLinkChanged). The path is not excluded: it is a failed source
+// with the status opened_file_mismatch, which sets partial. It returns only
+// a callback error.
+func (stats *collectionStats) failChangedLink(info profileInfo, path, stage string, link os.FileInfo, changed error) error {
+	issues := []string{"opened_file_mismatch"}
+	return stats.failSource(info, path, stage, notificationSourceError("opened_file_mismatch", changed, link, issues), notificationSourceFields("opened_file_mismatch", link, issues))
+}
+
+// excludeNotificationLink records the symbolic link at path, which Kangal
+// does not follow by design (R6, R18). The excluded_entry record has the
+// account and the chrome_profile of info and counts in symlinks_excluded,
+// which does not set partial. It returns only a callback error, wrapped in
+// errNotificationCallback.
+func (stats *collectionStats) excludeNotificationLink(info profileInfo, path string, link *notificationLink) error {
+	err := browser.ExcludeSymlink(stats.st, browser.SymlinkExclusion{
+		Path: path, Username: info.username, Target: link.target, ReadlinkErr: link.err, Link: link.info,
+		Fields: map[string]any{"chrome_profile": notificationProfileData(info)},
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotificationCallback, err)
+	}
+	return nil
 }
 
 // openRegularFile opens only the final path component without following
@@ -747,10 +873,15 @@ func openRegularFile(path string) notificationOpenedFile {
 		return notificationOpenedFile{info: lfi, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsRegular() {
+		link, changed := observeLink(path)
+		if changed != nil {
+			return notificationOpenedFile{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
+		}
 		return notificationOpenedFile{
 			info:   lfi,
 			status: "non_regular_file",
 			err:    fmt.Errorf("not a regular file: mode %s", lfi.Mode()),
+			link:   link,
 		}
 	}
 
@@ -811,10 +942,15 @@ func openRegularDir(path string) notificationOpenedDir {
 		return notificationOpenedDir{info: lfi, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsDir() {
+		link, changed := observeLink(path)
+		if changed != nil {
+			return notificationOpenedDir{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
+		}
 		return notificationOpenedDir{
 			info:   lfi,
 			status: "non_regular_file",
 			err:    fmt.Errorf("not a directory: mode %s", lfi.Mode()),
+			link:   link,
 		}
 	}
 
@@ -876,7 +1012,11 @@ func openRegularDirAt(parent *os.File, name, displayPath string) notificationOpe
 		case errors.Is(err, os.ErrNotExist):
 			status = "stat_failed"
 		case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
-			status = "non_regular_file"
+			link, changed := observeLinkAt(parent, name, displayPath)
+			if changed != nil {
+				return notificationOpenedDir{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
+			}
+			return notificationOpenedDir{status: "non_regular_file", err: err, link: link}
 		}
 		return notificationOpenedDir{status: status, err: err}
 	}
@@ -914,11 +1054,14 @@ func openRegularFileAt(dir *os.File, name, displayPath string) notificationOpene
 	}
 	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		status := "open_failed"
 		if errors.Is(err, unix.ELOOP) {
-			status = "non_regular_file"
+			link, changed := observeLinkAt(dir, name, displayPath)
+			if changed != nil {
+				return notificationOpenedFile{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
+			}
+			return notificationOpenedFile{status: "non_regular_file", err: err, link: link}
 		}
-		return notificationOpenedFile{status: status, err: err}
+		return notificationOpenedFile{status: "open_failed", err: err}
 	}
 	f := os.NewFile(uintptr(fd), displayPath)
 	if f == nil {
@@ -1046,6 +1189,11 @@ func streamProfileNotifications(
 	rb := newRecordBuilder(moduleName)
 	var count int
 
+	if prefs.status == prefsLinkStatus {
+		// Preferences is a symbolic link, excluded by design. The
+		// excluded_entry record is already written.
+		return count, nil
+	}
 	if prefs.status != "ok" {
 		if err := ctx.Err(); err != nil {
 			return count, err
@@ -1437,6 +1585,12 @@ func streamPlatformNotifications(
 			log.Debug().Str("path", storeDir).Msg("chrome_notifications: Platform Notifications dir not found")
 			return 0, nil
 		}
+		if openedDir.link != nil {
+			if err := stats.excludeNotificationLink(info, storeDir, openedDir.link); err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
 		log.Debug().Str("path", storeDir).Err(openedDir.err).Msg("chrome_notifications: cannot access Platform Notifications dir; recording the failed source")
 		if err := stats.failSource(info, storeDir, "platform_directory_open", notificationSourceError(openedDir.status, openedDir.err, openedDir.info, openedDir.integrityIssues), notificationSourceFields(openedDir.status, openedDir.info, openedDir.integrityIssues)); err != nil {
 			return 0, err
@@ -1569,10 +1723,25 @@ func streamUnsupportedSSTables(
 		if err := ctx.Err(); err != nil {
 			return count, err
 		}
-		fi, err := ldbFile.entry.Info()
+		// The Lstat and the Readlink use the open store directory, as the
+		// open below does.
+		fi, err := safefile.LstatAt(dir, ldbFile.name)
 		if err != nil {
 			log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; recording the failed source")
 			if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", nil, nil)); err != nil {
+				return count, err
+			}
+			count++
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, linkErr, changed := readlinkSameAt(dir, ldbFile.name, fi)
+			if changed != nil {
+				err = stats.failChangedLink(info, ldbFile.path, "sstable_open", fi, changed)
+			} else {
+				err = stats.excludeNotificationLink(info, ldbFile.path, &notificationLink{info: fi, target: target, err: linkErr})
+			}
+			if err != nil {
 				return count, err
 			}
 			count++
@@ -1587,6 +1756,10 @@ func streamUnsupportedSSTables(
 			continue
 		}
 		opened := openRegularFileAt(dir, ldbFile.name, ldbFile.path)
+		if opened.link != nil {
+			// The Lstat saw a regular file: the path changed after it.
+			opened.integrityIssues = append(opened.integrityIssues, "opened_file_mismatch")
+		}
 		if opened.err != nil {
 			log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable metadata; recording the failed source")
 			if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, fi, opened.integrityIssues)); err != nil {
@@ -1637,7 +1810,29 @@ func processPlatformLog(
 	fn func(types.Record) error,
 ) (_ int, retErr error) {
 	logPath := logFile.path
+	if logFile.entry != nil && logFile.entry.Type()&os.ModeSymlink != 0 {
+		// A WAL log that is a symbolic link is excluded by design (R6, R18).
+		// The directory listing can be old, so Kangal runs Lstat again. A
+		// path that is not a symbolic link now goes to the open below.
+		if link, err := safefile.LstatAt(dir, logFile.name); err == nil && link.Mode()&os.ModeSymlink != 0 {
+			target, linkErr, changed := readlinkSameAt(dir, logFile.name, link)
+			if changed != nil {
+				err = stats.failChangedLink(info, logPath, "platform_log_open", link, changed)
+			} else {
+				err = stats.excludeNotificationLink(info, logPath, &notificationLink{info: link, target: target, err: linkErr})
+			}
+			if err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
+	}
 	opened := openRegularFileAt(dir, logFile.name, logPath)
+	if opened.link != nil {
+		// The directory listing saw a file that is not a symbolic link:
+		// the path changed after it.
+		opened.integrityIssues = append(opened.integrityIssues, "opened_file_mismatch")
+	}
 	if opened.err != nil {
 		log.Debug().Str("path", logPath).Err(opened.err).Msg("chrome_notifications: failed to safely open platform log; WAL records will be absent")
 		if fnErr := stats.failSource(info, logPath, "platform_log_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), platformLogFields(opened.status, opened.info, logFile.entry, opened.integrityIssues)); fnErr != nil {

@@ -109,24 +109,54 @@ func TestStartProgressKeepsDebugLogAndShowsVerboseLines(t *testing.T) {
 	}
 }
 
-// While the display runs, log lines do not print on the console; after
-// finish, the console gets them again, so a command error prints below the
-// summary.
+// While the display runs, log lines do not print on the console. Error
+// lines are kept, and finish prints them below the summary, once. After
+// finish, the console gets log lines again, so a command error prints below
+// the summary.
 func TestStartProgressSwapsAndRestoresLogger(t *testing.T) {
 	display, console := useProgressHooks(t)
 	p := startTestProgress(t, "test_progress_swap")
 	log.Error().Msg("live error")
-	p.finish(nil)
-	log.Error().Msg("after the display")
-
+	log.Info().Msg("live info")
 	if strings.Contains(console.String(), "live error") {
 		t.Errorf("console got a live log line while the display ran: %q", console.String())
 	}
-	if !strings.Contains(console.String(), "after the display") {
-		t.Errorf("console did not get log lines after finish: %q", console.String())
+	if strings.Contains(display.String(), "live error") {
+		t.Errorf("the display frame got the live error line: %q", display.String())
+	}
+	p.finish(nil)
+	p.finish(nil) // finish is idempotent: the kept lines print once
+	log.Error().Msg("after the display")
+
+	out := console.String()
+	if strings.Count(out, "live error") != 1 {
+		t.Errorf("console = %q, want the live error line once after finish", out)
+	}
+	if strings.Contains(out, "live info") {
+		t.Errorf("console = %q, want only error lines kept from the display", out)
+	}
+	if !strings.Contains(out, "after the display") || strings.Index(out, "live error") > strings.Index(out, "after the display") {
+		t.Errorf("console = %q, want the kept error line, then the lines after finish", out)
+	}
+	if strings.Count(out, wantKeptErrorsHeading) != 1 || !strings.HasPrefix(out, wantKeptErrorsHeading+"\n") {
+		t.Errorf("console = %q, want one %q heading above the kept error lines", out, wantKeptErrorsHeading)
 	}
 	if !strings.Contains(display.String(), "host       host1") {
 		t.Errorf("display has no header:\n%s", display.String())
+	}
+}
+
+// wantKeptErrorsHeading is the line above the kept error lines.
+const wantKeptErrorsHeading = "Errors during collection:"
+
+// Without a kept error line, finish prints no heading.
+func TestProgressFinishWithoutKeptErrorsPrintsNoHeading(t *testing.T) {
+	_, console := useProgressHooks(t)
+	p := startTestProgress(t, "test_progress_no_errors")
+	log.Warn().Msg("live warning")
+	p.finish(nil)
+	if out := console.String(); strings.Contains(out, wantKeptErrorsHeading) || strings.Contains(out, "live warning") {
+		t.Errorf("console = %q, want no heading and no kept line without an error line", out)
 	}
 }
 

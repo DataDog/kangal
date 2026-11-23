@@ -118,7 +118,7 @@ A command that fails but prints output that Kangal can decode adds only a `sourc
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields, the shared Unified Log fields and the home discovery fields.
+The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields, [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider) for the shared Unified Log fields and [Home discovery](../ARCHITECTURE.md#home-discovery) for the home discovery fields.
 
 This module adds:
 

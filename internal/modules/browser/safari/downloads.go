@@ -92,6 +92,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	r.st.Add("metadata_emitted", 0)
 	r.st.Add(unparsedPlistCounter, 0)
 	r.st.Add("artifacts_excluded", 0)
+	r.st.Add(browser.SymlinksExcludedCounter, 0)
 	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_downloads: built home list")
 
@@ -107,7 +108,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 // record for the file. When the bytes do not decode, the metadata record
 // keeps them (R16). Only sink errors are returned.
 func streamPlistFile(r *safariRun, path, username string) error {
-	fi, ok, err := r.statArtifact(path)
+	fi, ok, err := r.statArtifact(path, username)
 	if !ok {
 		return err
 	}

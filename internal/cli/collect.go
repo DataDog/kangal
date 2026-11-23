@@ -480,8 +480,15 @@ func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
 // drainRecords reads records from recordsCh, writes them to w, and returns
 // delivery counts. Counts reflect records that were successfully written,
 // not merely emitted — a failed write does not increment the count, so the
-// manifest's total_records is a delivered-records figure. Every write error
-// is joined into writeErr so none are silently dropped.
+// manifest's total_records is a delivered-records figure. No write error is
+// silently dropped.
+// A full disk fails every record, so the error log gets the first failure of
+// each module and error text in full, and at the end one line with the count
+// of the later failures. Each later failure also goes to the debug level.
+// writeErr has one entry for each module and error text: the first error,
+// with "(and N more records of <module>)" when the same failure occurred
+// again. Thus the error text and the manifest errors list grow with the
+// number of different failures, not with the number of failed records.
 // onWritten, when not nil, gets each record that the writer accepted.
 func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string, onWritten func(types.Record)) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
 	moduleRecordCounts = make(map[string]int)
@@ -489,6 +496,10 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 	// The drain then stops writing and reports one error with a count.
 	var stalled error
 	notWritten := 0
+	type failureKey struct{ module, err string }
+	var failureOrder []failureKey
+	moreFailures := make(map[failureKey]int)
+	firstErr := make(map[failureKey]error)
 	profileRegion(ctx, "writer", "", func(profileCtx context.Context) {
 		for r := range recordsCh {
 			if stalled != nil {
@@ -497,13 +508,23 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 			}
 			r.CollectionID = collectionID
 			if err := w.Write(profileCtx, r); err != nil {
-				log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				key := failureKey{module: r.Module, err: err.Error()}
+				if n, seen := moreFailures[key]; seen {
+					moreFailures[key] = n + 1
+					log.Debug().Err(err).Str("module", r.Module).Msg("write failed")
+				} else {
+					moreFailures[key] = 0
+					failureOrder = append(failureOrder, key)
+					log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				}
 				if errors.Is(err, output.ErrReceiverStalled) {
 					stalled = err
 					notWritten++
 					continue
 				}
-				writeErr = errors.Join(writeErr, err)
+				if _, seen := firstErr[key]; !seen {
+					firstErr[key] = err
+				}
 				continue
 			}
 			if onWritten != nil {
@@ -513,10 +534,28 @@ func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.W
 			totalRecords++
 		}
 	})
-	if stalled != nil {
-		writeErr = errors.Join(writeErr, fmt.Errorf("%d records not written: %w", notWritten, stalled))
+	errs := make([]error, 0, len(failureOrder)+1)
+	for _, key := range failureOrder {
+		n := moreFailures[key]
+		if n > 0 {
+			log.Error().Str("module", key.module).Int("count", n).
+				Msgf("write failed for %d more records of %s: %s", n, key.module, key.err)
+		}
+		first, ok := firstErr[key]
+		if !ok {
+			// A receiver stall. It goes into writeErr below, with the
+			// number of records that Kangal did not write.
+			continue
+		}
+		if n > 0 {
+			first = fmt.Errorf("%w (and %d more records of %s)", first, n, key.module)
+		}
+		errs = append(errs, first)
 	}
-	return totalRecords, moduleRecordCounts, writeErr
+	if stalled != nil {
+		errs = append(errs, fmt.Errorf("%d records not written: %w", notWritten, stalled))
+	}
+	return totalRecords, moduleRecordCounts, errors.Join(errs...)
 }
 
 // executeCollectionPlan runs the planned modules against the collection

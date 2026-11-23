@@ -565,7 +565,11 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 		// A manifest that does not parse keeps its raw bytes, so the parse
 		// failure does not make its record partial (R4). Its failed
 		// installed_by lookup is enrichment and does not either (R20).
-		wantPartial := record.Data["parse_error"] == nil
+		isMalformed := record.SourcePath == malformed || strings.HasPrefix(record.SourcePath, malformed+string(filepath.Separator))
+		if isMalformed && record.Data["parse_error"] == nil {
+			t.Errorf("malformed manifest record has no parse_error: %#v", record.Data)
+		}
+		wantPartial := !isMalformed
 		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != wantPartial {
 			t.Errorf("record lacks complete provenance or has evidence_partial != %t: %#v", wantPartial, record.Data)
 		}

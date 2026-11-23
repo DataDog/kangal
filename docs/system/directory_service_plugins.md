@@ -58,7 +58,7 @@ This module adds:
 | `loaded_reports_emitted` | `loaded_modules_report` records written. |
 | `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
-| `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. |
+| `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 ### `evidence_chunk`
@@ -212,7 +212,7 @@ External bundle commands require a complete stable plist dictionary and a safely
 
 **Source:** Derived
 
-True only when Kangal observed the original plist and executable, and final bundle, plist and executable generation checks pass.
+True only when Kangal observed the original plist and executable, and final bundle, plist and executable generation checks pass. The checks use the file identity, not the hash: the value can be `true` when `executable_sha1` is null because the hash failed.
 
 This does not prove cryptographic signature validity or full parsing. Raw assessment output after an integrity failure cannot prove a stable association.
 

@@ -3765,7 +3765,7 @@ func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limi
 	// returns, including generated columns that PRAGMA table_info hides.
 	// Only rows within the budget are read; the rest are counted, never
 	// decoded.
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %q LIMIT %d", table, max(limit, 0)))
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoteSQLiteIdentifier(table), max(limit, 0)))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -3844,10 +3844,18 @@ func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limi
 		return emitted, skipped, err
 	}
 	var total int
-	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %q", table)).Scan(&total); err != nil {
+	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", quoteSQLiteIdentifier(table))).Scan(&total); err != nil {
 		return emitted, skipped, fmt.Errorf("count rows past the limit: %w", err)
 	}
 	return emitted, max(total-emitted, 0), nil
+}
+
+// quoteSQLiteIdentifier quotes name as an SQLite identifier: it doubles
+// each double quote and adds a double quote at each end. Go %q escaping is
+// not SQLite quoting. Callers also check the name with
+// isSafeSQLiteIdentifier first.
+func quoteSQLiteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
 // isSafeSQLiteIdentifier accepts only simple identifiers so a hostile schema

@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -44,8 +46,12 @@ const extensionsModuleName = "chrome_extensions"
 // Preferences file that cannot be read becomes a collection_error record and
 // a source_errors entry. An extension directory or a manifest that cannot be
 // read becomes an extension record with an error field and evidence_partial
-// true. Collection continues after each failure (forensic fail-open). The
-// last record is the collection_status record.
+// true. A symbolic link at the Preferences file, at the Extensions
+// directory, at an extension or version directory, at a manifest.json or at
+// _metadata or _metadata/verified_contents.json is not followed, by design: it becomes an excluded_entry record and counts in
+// symlinks_excluded, which does not set partial. Collection continues after
+// each failure (forensic fail-open). The last record is the
+// collection_status record.
 func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("chrome_extensions: starting collection")
 	st := newModuleStatus(extensionsModuleName, run, fn)
@@ -57,6 +63,7 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 	st.Add("manifest_errors", 0)
 	st.Add("manifest_unparsed_count", 0)
 	st.Add("preferences_unparsed_count", 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_extensions: built home list")
@@ -174,25 +181,81 @@ func classifyMissingVerifiedContents(data map[string]any) string {
 	}
 }
 
-// addVerifiedContentsInfo stats the verified_contents.json file for an on-disk extension
-// version and sets has_verified_contents, verified_contents_note, and (on stat error)
-// verified_contents_stat_error in data.
-func addVerifiedContentsInfo(extVersionDir string, data map[string]any) {
-	metaPath := filepath.Join(extVersionDir, "_metadata", "verified_contents.json")
-	_, statErr := os.Stat(metaPath)
-	data["has_verified_contents"] = statErr == nil
-	if statErr == nil {
-		return
-	}
-	if os.IsNotExist(statErr) {
-		data["verified_contents_note"] = classifyMissingVerifiedContents(data)
-	} else {
-		// Stat failed for a reason other than the file not existing (e.g., permission
-		// denied). Keep the note as a closed enum value and surface the raw error
-		// separately so programmatic filtering on verified_contents_note remains reliable.
+// addVerifiedContentsInfo checks the _metadata/verified_contents.json file
+// of the open on-disk extension version directory versionDir. It does not
+// follow a symbolic link (R18): it runs Lstat on _metadata relative to
+// versionDir, opens _metadata relative to versionDir without following a
+// link, and runs Lstat on verified_contents.json relative to that open
+// directory. It sets has_verified_contents, verified_contents_note, and (on
+// a stat error) verified_contents_stat_error in data.
+//
+// A symbolic link at _metadata or at verified_contents.json is excluded by
+// design: it becomes an excluded_entry record that counts in
+// symlinks_excluded, and the note is "symbolic_link". A link that changes
+// during the Readlink, or a _metadata directory that changes after its
+// Lstat, is a failed source (opened_file_mismatch). It returns only a sink
+// error.
+func addVerifiedContentsInfo(st *collection.Status, info profileInfo, versionDir *os.File, data map[string]any) error {
+	data["has_verified_contents"] = false
+	setStatError := func(err error) {
+		// The note stays a closed enum value, and the raw error is in a
+		// separate field, so a filter on verified_contents_note is reliable.
 		data["verified_contents_note"] = "stat_error"
-		data["verified_contents_stat_error"] = statErr.Error()
+		data["verified_contents_stat_error"] = err.Error()
 	}
+	// check runs Lstat on the entry name of dir. It returns the metadata
+	// when the entry exists and is not a symbolic link, and nil when it
+	// set the fields of data.
+	check := func(dir *os.File, name string) (os.FileInfo, error) {
+		fi, err := safefile.LstatAt(dir, name)
+		switch {
+		case os.IsNotExist(err):
+			data["verified_contents_note"] = classifyMissingVerifiedContents(data)
+			return nil, nil
+		case err != nil:
+			setStatError(err)
+			return nil, nil
+		case fi.Mode()&os.ModeSymlink != 0:
+			data["verified_contents_note"] = "symbolic_link"
+			path := filepath.Join(dir.Name(), name)
+			return nil, browser.ExcludeSymlinkAt(st, dir, name, info.username, fi, chromeProfileFields(info), func(err error) error {
+				setStatError(err)
+				return sourceFailure(st, path, "read", err)
+			})
+		}
+		return fi, nil
+	}
+
+	metaInfo, err := check(versionDir, "_metadata")
+	metaPath := filepath.Join(versionDir.Name(), "_metadata")
+	if testAfterDirLstat != nil {
+		testAfterDirLstat(metaPath)
+	}
+	if metaInfo == nil {
+		return err
+	}
+	if !metaInfo.IsDir() {
+		setStatError(&os.PathError{Op: "stat", Path: metaPath, Err: unix.ENOTDIR})
+		return nil
+	}
+	metaDir, err := safefile.OpenDirAt(versionDir, "_metadata", metaInfo)
+	if err != nil {
+		err = browser.ChangedAfterLstat(err)
+		setStatError(err)
+		if errors.Is(err, safefile.ErrFileChanged) {
+			// _metadata changed after its Lstat: a failed source, as for
+			// a changed link.
+			return sourceFailure(st, metaPath, "read", err)
+		}
+		return nil
+	}
+	defer func() { _ = metaDir.Close() }()
+	fi, err := check(metaDir, "verified_contents.json")
+	if fi == nil {
+		return err
+	}
+	data["has_verified_contents"] = true
+	return nil
 }
 
 // populateFromSettings fills data with all forensically relevant fields extracted from
@@ -304,17 +367,27 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 			st.Add("artifacts_excluded", 1)
 			return nil
 		}
-		return sourceFailure(st, path, "read", err)
+		return sourceFailure(st, path, "read", browser.ChangedAfterLstat(err))
+	}
+	// excludeLink records a symbolic link at path, which Kangal does not
+	// follow by design (R6, R18). A link that changes after the Lstat is a
+	// failed source marked opened_file_mismatch.
+	excludeLink := func(path string, link os.FileInfo) error {
+		return browser.ExcludeSymlinkPath(st, path, info.username, link, chromeProfileFields(info), func(err error) error {
+			return sourceFailure(st, path, "read", err)
+		})
 	}
 
 	// M1: read Preferences once; share parsed result across settings extraction and
 	// prefs_manifest comparison to avoid a second parse later.
-	prefs, err := readPreferences(info.profilePath)
+	prefs, prefsInfo, err := readPreferences(info.profilePath)
 	if err != nil {
 		prefsPath := filepath.Join(info.profilePath, "Preferences")
 		var unparsed *browser.UnparsedError
 		var truncated *browser.TruncatedError
 		switch {
+		case browser.LinkAtLstat(err) != nil:
+			err = browser.ExcludeLinkError(st, prefsPath, info.username, prefsInfo, browser.LinkAtLstat(err), chromeProfileFields(info))
 		case errors.As(err, &unparsed):
 			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
 		case errors.As(err, &truncated):
@@ -329,15 +402,53 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 	}
 	settings := extractExtensionSettings(prefs)
 
-	extIDs, err := os.ReadDir(extDir)
-	if err != nil {
-		// Extensions directory may not exist (new profile, or intentionally deleted).
-		// Still run the phantom pass so Preferences-only entries are emitted.
-		log.Debug().Str("path", extDir).Err(err).Msg("chrome_extensions: cannot read Extensions dir; continuing to Preferences-only pass")
-		if err := readFailure(extDir, err); err != nil {
+	// Kangal opens the Extensions directory once, checks it against the
+	// Lstat, and lists and opens every entry below it relative to the open
+	// directory (R18). A directory that changes after its Lstat is not
+	// followed: it is an opened_file_mismatch failure.
+	var extIDs []os.DirEntry
+	var extD *os.File
+	// extDirLinked and linkedIDs show the extensions whose on-disk files
+	// are behind a symbolic link that Kangal excluded. Their Preferences
+	// records do not claim that the extension has no on-disk files.
+	extDirLinked := false
+	linkedIDs := make(map[string]struct{})
+	fi, err := os.Lstat(extDir)
+	if testAfterDirLstat != nil {
+		testAfterDirLstat(extDir)
+	}
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// The Extensions directory is a symbolic link: Kangal does not
+		// read it. The phantom pass still uses Preferences.
+		extDirLinked = true
+		if err := excludeLink(extDir, fi); err != nil {
 			return err
 		}
-		extIDs = nil
+	} else {
+		if err == nil {
+			extD, err = safefile.OpenDirSame(extDir, fi)
+		}
+		if err == nil {
+			defer func() { _ = extD.Close() }()
+			extIDs, err = extD.ReadDir(-1)
+		}
+		if err != nil {
+			// Extensions directory may not exist (new profile, or intentionally deleted).
+			// Still run the phantom pass so Preferences-only entries are emitted.
+			log.Debug().Str("path", extDir).Err(err).Msg("chrome_extensions: cannot read Extensions dir; continuing to Preferences-only pass")
+			if err := readFailure(extDir, err); err != nil {
+				return err
+			}
+			extIDs = nil
+		}
+	}
+	// excludeLinkAt records the symbolic link name of the open directory
+	// dir. It reads the link relative to dir.
+	excludeLinkAt := func(dir *os.File, name string, link os.FileInfo) error {
+		path := filepath.Join(dir.Name(), name)
+		return browser.ExcludeSymlinkAt(st, dir, name, info.username, link, chromeProfileFields(info), func(err error) error {
+			return sourceFailure(st, path, "read", err)
+		})
 	}
 
 	rb := newRecordBuilder(extensionsModuleName)
@@ -347,10 +458,19 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 	emittedIDs := make(map[string]struct{})
 
 	for _, extEntry := range extIDs {
+		extID := extEntry.Name()
+		if extEntry.Type()&os.ModeSymlink != 0 {
+			// Every symbolic link in Extensions is recorded, also one whose
+			// name is not an extension ID.
+			linkedIDs[extID] = struct{}{}
+			if err := excludeDirEntryLink(st, extD, extEntry, excludeLinkAt); err != nil {
+				return err
+			}
+			continue
+		}
 		if !extEntry.IsDir() {
 			continue
 		}
-		extID := extEntry.Name()
 		if !isExtensionID(extID) {
 			log.Debug().Str("path", extDir).Msg("chrome_extensions: skipping non-extension directory")
 			continue
@@ -362,7 +482,14 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		}
 
 		extPath := filepath.Join(extDir, extID)
-		versions, err := os.ReadDir(extPath)
+		extIDDir, err := openListedDir(extD, extID)
+		var versions []os.DirEntry
+		if err == nil {
+			versions, err = extIDDir.ReadDir(-1)
+			if err != nil {
+				_ = extIDDir.Close()
+			}
+		}
 		if err != nil {
 			// H1: an unreadable extension dir is a potential tamper indicator.
 			// The extension is one item: its record keeps the error.
@@ -375,67 +502,18 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 			count++
 			continue
 		}
-
-		for _, versionEntry := range versions {
-			if !versionEntry.IsDir() {
-				continue
-			}
-			manifestPath := filepath.Join(extPath, versionEntry.Name(), "manifest.json")
-			manifest, mtime, err := readExtManifest(manifestPath)
-			var unparsed *browser.UnparsedError
-			var truncated *browser.TruncatedError
-			if errors.As(err, &truncated) {
-				// The record keeps the bytes read (R16). The rest of the
-				// file is not read, so the record is evidence_partial (R11).
-				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest is larger than the read limit; keeping the bytes read")
-				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
-				browser.AddTruncatedBytes(data, "manifest", truncated)
-				if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
-					return err
-				}
-				emittedIDs[extID] = struct{}{}
-				count++
-				continue
-			}
-			if errors.As(err, &unparsed) {
-				// The record keeps the bytes of the manifest (R16), so it
-				// is not partial (R4).
-				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest did not decode; keeping the bytes")
-				st.Add("manifest_unparsed_count", 1)
-				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
-				browser.AddUnparsedBytes(data, "manifest", unparsed.Raw, unparsed.Err)
-				if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
-					return err
-				}
-				emittedIDs[extID] = struct{}{}
-				count++
-				continue
-			}
-			if err != nil {
-				// H1: an unreadable or unparseable manifest is a potential
-				// tamper indicator. An absent manifest is one too, because the
-				// version directory exists.
-				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
-				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
-				if err := emitExtensionItemError(st, rb, info, settings[extID], manifestPath, "manifest", data, err); err != nil {
-					return err
-				}
-				emittedIDs[extID] = struct{}{}
-				count++
-				continue
-			}
-
-			data := map[string]any{
-				"extension_id":      extID,
-				"version_dir":       versionEntry.Name(),
-				"manifest":          manifest,
-				"has_on_disk_files": true,
-			}
-			if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
-				return err
-			}
+		excludeVersionLink := func(dir *os.File, name string, link os.FileInfo) error {
+			linkedIDs[extID] = struct{}{}
+			return excludeLinkAt(dir, name, link)
+		}
+		n, err := streamExtensionVersions(st, rb, info, settings[extID], extIDDir, extID, versions, excludeVersionLink)
+		_ = extIDDir.Close()
+		count += n
+		if n > 0 {
 			emittedIDs[extID] = struct{}{}
-			count++
+		}
+		if err != nil {
+			return err
 		}
 	}
 
@@ -461,6 +539,15 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 			"extension_id":      settingID,
 			"has_on_disk_files": false,
 		}
+		_, linked := linkedIDs[settingID]
+		linked = linked || extDirLinked
+		if linked {
+			// The on-disk files are behind an excluded symbolic link:
+			// Kangal did not read them, so it does not know if they exist.
+			delete(data, "has_on_disk_files")
+			data["manifest_excluded_reason"] = browser.SymlinkExcludedReason
+			eventTimeDesc = "unknown (manifest.json not read)"
+		}
 		// Pass nil for onDiskManifest — no on-disk file to compare against.
 		populateFromSettings(filepath.Join(info.profilePath, "Preferences"), s, nil, data, &eventTime, &eventTimeDesc)
 		data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
@@ -468,6 +555,9 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		// Verified contents is trivially absent (no directory); classify by origin signals.
 		data["has_verified_contents"] = false
 		data["verified_contents_note"] = classifyMissingVerifiedContents(data)
+		if linked {
+			data["verified_contents_note"] = "symbolic_link"
+		}
 
 		// Source path points to the expected (now-absent) extension directory.
 		phantomPath := filepath.Join(extDir, settingID)
@@ -482,14 +572,135 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 	return nil
 }
 
+// streamExtensionVersions emits one record for each version directory in
+// versions, the listing of the open extension directory extIDDir. It opens
+// each version directory relative to extIDDir and reads its manifest.json
+// relative to the open version directory (R18). It returns the number of
+// extension records and only a sink error.
+func streamExtensionVersions(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, extIDDir *os.File, extID string, versions []os.DirEntry, excludeLinkAt func(*os.File, string, os.FileInfo) error) (int, error) {
+	extPath := extIDDir.Name()
+	count := 0
+	for _, versionEntry := range versions {
+		if versionEntry.Type()&os.ModeSymlink != 0 {
+			if err := excludeDirEntryLink(st, extIDDir, versionEntry, excludeLinkAt); err != nil {
+				return count, err
+			}
+			continue
+		}
+		if !versionEntry.IsDir() {
+			continue
+		}
+		versionPath := filepath.Join(extPath, versionEntry.Name())
+		manifestPath := filepath.Join(versionPath, "manifest.json")
+		versionDir, err := openListedDir(extIDDir, versionEntry.Name())
+		if err != nil {
+			// The version directory is part of the extension directory:
+			// the record keeps the error as extension_directory_error.
+			log.Debug().Str("path", versionPath).Err(err).Msg("chrome_extensions: cannot open version dir")
+			data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+			if err := emitExtensionItemError(st, rb, info, settings, versionPath, "extension_directory", data, err); err != nil {
+				return count, err
+			}
+			count++
+			continue
+		}
+		err = emitExtensionVersion(st, rb, info, settings, versionDir, extID, manifestPath)
+		_ = versionDir.Close()
+		if err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+// emitExtensionVersion emits the record of the open version directory
+// versionDir of the extension extID. It returns only a sink error.
+func emitExtensionVersion(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, versionDir *os.File, extID, manifestPath string) error {
+	versionName := filepath.Base(versionDir.Name())
+	manifest, manifestInfo, err := readExtManifest(versionDir)
+	var mtime time.Time
+	if manifestInfo != nil {
+		mtime = manifestInfo.ModTime().UTC()
+	}
+	data := map[string]any{"extension_id": extID, "version_dir": versionName, "has_on_disk_files": true}
+	var unparsed *browser.UnparsedError
+	var truncated *browser.TruncatedError
+	switch notRegular := browser.LinkAtLstat(err); {
+	case notRegular != nil:
+		// The manifest is a symbolic link: Kangal does not follow it, by
+		// design (R6, R18). The extension record keeps the Preferences
+		// fields, without the manifest, and the excluded_entry record names
+		// the link and its target. The link metadata is the Lstat of the
+		// read. The mtime of the link is not the mtime of a manifest, so the
+		// record does not use it as event_time.
+		if err := browser.ExcludeLinkError(st, manifestPath, info.username, manifestInfo, notRegular, chromeProfileFields(info)); err != nil {
+			return err
+		}
+		data["manifest_excluded_reason"] = browser.SymlinkExcludedReason
+		return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, time.Time{}, data)
+	case errors.As(err, &truncated):
+		// The record keeps the bytes read (R16). The rest of the file is
+		// not read, so the record is evidence_partial (R11).
+		log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest is larger than the read limit; keeping the bytes read")
+		browser.AddTruncatedBytes(data, "manifest", truncated)
+		return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, mtime, data)
+	case errors.As(err, &unparsed):
+		// The record keeps the bytes of the manifest (R16), so it is not
+		// partial (R4).
+		log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest did not decode; keeping the bytes")
+		st.Add("manifest_unparsed_count", 1)
+		browser.AddUnparsedBytes(data, "manifest", unparsed.Raw, unparsed.Err)
+		return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, mtime, data)
+	case err != nil:
+		// H1: an unreadable or unparseable manifest is a potential tamper
+		// indicator. An absent manifest is one too, because the version
+		// directory exists.
+		log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
+		return emitExtensionItemError(st, rb, info, settings, manifestPath, "manifest", data, browser.ChangedAfterLstat(err))
+	}
+	data["manifest"] = manifest
+	return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, mtime, data)
+}
+
+// openListedDir opens the entry name of the open directory dir, which the
+// listing showed as a directory. It runs Lstat relative to dir and opens
+// the entry relative to dir without following a symbolic link. The open
+// directory must be the directory of that Lstat. An entry that is not a
+// directory now, or that changes between the Lstat and the open, gives an
+// opened_file_mismatch error.
+func openListedDir(dir *os.File, name string) (*os.File, error) {
+	path := filepath.Join(dir.Name(), name)
+	fi, err := safefile.LstatAt(dir, name)
+	if testAfterDirLstat != nil {
+		testAfterDirLstat(path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, browser.ChangedAfterLstat(&os.PathError{Op: "open", Path: path, Err: fmt.Errorf("%w: the listed directory is now mode %s", safefile.ErrFileChanged, fi.Mode())})
+	}
+	d, err := safefile.OpenDirAt(dir, name, fi)
+	if err != nil {
+		return nil, browser.ChangedAfterLstat(err)
+	}
+	return d, nil
+}
+
 // emitExtensionItem emits the record of one on-disk extension version. It
 // adds the Preferences fields of the extension and the verified_contents
 // fields. data["manifest"] is the decoded manifest, or absent when the
 // manifest did not decode. It returns only a sink error.
-func emitExtensionItem(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, extPath, versionDir, manifestPath string, mtime time.Time, data map[string]any) error {
+func emitExtensionItem(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, versionDir *os.File, manifestPath string, mtime time.Time, data map[string]any) error {
 	// M2: clarify that mtime may reflect a Chrome update, not the original install.
 	eventTime := mtime
 	eventTimeDesc := "manifest.json mtime (may reflect last Chrome update, not install)"
+	if mtime.IsZero() {
+		// Kangal did not read the manifest (a symbolic link is not
+		// followed), so it has no manifest mtime.
+		eventTimeDesc = "unknown (manifest.json not read)"
+	}
 	prefsPath := filepath.Join(info.profilePath, "Preferences")
 	if settings != nil {
 		manifest, _ := data["manifest"].(map[string]any)
@@ -498,7 +709,9 @@ func emitExtensionItem(st *collection.Status, rb recordBuilder, info profileInfo
 		log.Debug().Str("path", prefsPath).Msg("chrome_extensions: extension absent from Preferences settings; state/install_time/from_webstore/location unavailable")
 	}
 	data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
-	addVerifiedContentsInfo(filepath.Join(extPath, versionDir), data)
+	if err := addVerifiedContentsInfo(st, info, versionDir, data); err != nil {
+		return err
+	}
 	return st.Emit(rb.buildRecord(manifestPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
 }
 
@@ -522,29 +735,33 @@ func emitExtensionItemError(st *collection.Status, rb recordBuilder, info profil
 	return st.Emit(rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
 }
 
+// testAfterDirLstat is a test hook. When it is set, streamExtensions and
+// openListedDir call it after the Lstat of the Extensions directory, of an
+// extension directory and of a version directory, before the open.
+// addVerifiedContentsInfo calls it after the Lstat of _metadata.
+// Production leaves it nil.
+var testAfterDirLstat func(path string)
+
 // maxManifestFileBytes is the largest manifest.json that Kangal reads.
 const maxManifestFileBytes = 8 << 20 // BOUNDS: bytes read from one manifest.json
 
-// readExtManifest reads and parses a manifest.json, returning its contents and file mtime.
-// It opens the file without following a symbolic link, checks that it is a
-// regular file, and reads at most maxManifestFileBytes (R18). A larger file
-// is a *browser.TruncatedError that keeps the bytes read. A decode failure
-// is a *browser.UnparsedError that keeps the bytes (R16). The mtime comes
-// from the open descriptor.
-func readExtManifest(path string) (map[string]any, time.Time, error) {
-	raw, fi, err := browser.ReadRegularNoFollow(path, maxManifestFileBytes)
-	var mtime time.Time
-	if fi != nil {
-		mtime = fi.ModTime().UTC()
-	}
+// readExtManifest reads and parses the manifest.json of the open version
+// directory versionDir, returning its contents and file info. It opens the
+// file relative to versionDir without following a symbolic link, checks
+// that it is a regular file, and reads at most maxManifestFileBytes (R18).
+// A larger file is a *browser.TruncatedError that keeps the bytes read. A
+// decode failure is a *browser.UnparsedError that keeps the bytes (R16). The
+// file info comes from the open descriptor.
+func readExtManifest(versionDir *os.File) (map[string]any, os.FileInfo, error) {
+	raw, fi, err := safefile.ReadRegularAt(versionDir, "manifest.json", nil, maxManifestFileBytes)
 	if err != nil {
-		return nil, mtime, err
+		return nil, fi, err
 	}
 	var manifest map[string]any
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, mtime, &browser.UnparsedError{Raw: raw, Err: fmt.Errorf("failed to parse manifest.json: %w", err)}
+		return nil, fi, &browser.UnparsedError{Raw: raw, Err: fmt.Errorf("failed to parse manifest.json: %w", err)}
 	}
-	return manifest, mtime, nil
+	return manifest, fi, nil
 }
 
 // readPreferences reads and parses the profile's Preferences JSON file.
@@ -552,20 +769,38 @@ func readExtManifest(path string) (map[string]any, time.Time, error) {
 // regular file, and reads at most maxPrefsFileSize (R18). It returns nil and
 // the error when the file cannot be read or parsed. A larger file is a
 // *browser.TruncatedError, and a decode failure is a *browser.UnparsedError.
-// Both keep the bytes read (R16).
-func readPreferences(profilePath string) (map[string]any, error) {
+// Both keep the bytes read (R16). The file info is the information of the
+// read, or of the Lstat when the file is not a regular file, or nil.
+func readPreferences(profilePath string) (map[string]any, os.FileInfo, error) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
+	data, fi, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome_extensions: cannot read Preferences")
-		return nil, err
+		return nil, fi, err
 	}
 	var prefs map[string]any
 	if err := json.Unmarshal(data, &prefs); err != nil {
 		log.Debug().Str("path", prefsPath).Msg("chrome_extensions: cannot parse Preferences")
-		return nil, &browser.UnparsedError{Raw: data, Err: fmt.Errorf("failed to parse Preferences: %w", err)}
+		return nil, fi, &browser.UnparsedError{Raw: data, Err: fmt.Errorf("failed to parse Preferences: %w", err)}
 	}
-	return prefs, nil
+	return prefs, fi, nil
+}
+
+// excludeDirEntryLink calls exclude for the entry entry of the open
+// directory dir, which the listing showed as a symbolic link. The link
+// metadata comes from an Lstat relative to dir, which does not follow the
+// link. exclude checks that the entry is still the same link. A failed
+// Lstat is a failed source: the listed entry changed after the listing. Its
+// error text does not match os.ErrNotExist, so the entry does not count as
+// absent.
+func excludeDirEntryLink(st *collection.Status, dir *os.File, entry os.DirEntry, exclude func(dir *os.File, name string, link os.FileInfo) error) error {
+	link, err := safefile.LstatAt(dir, entry.Name())
+	if err != nil {
+		path := filepath.Join(dir.Name(), entry.Name())
+		log.Debug().Err(err).Str("path", path).Msg("chrome_extensions: cannot lstat a listed symbolic link; recording the failed source")
+		return sourceFailure(st, path, "read", fmt.Errorf("opened_file_mismatch: the listed symbolic link changed after the listing: lstat: %v", err))
+	}
+	return exclude(dir, entry.Name(), link)
 }
 
 // emitUnparsedPreferences emits one preferences_file record that keeps the

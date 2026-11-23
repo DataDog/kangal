@@ -1835,7 +1835,7 @@ func TestCronStreamCrontabFailureWithReadTabFileIsEnrichment(t *testing.T) {
 			if job == nil {
 				t.Fatal("no job record from the tab file")
 			}
-			if tc.stdout == "" && job.Data["crontab_command_error"] != tc.wantErr {
+			if job.Data["crontab_command_error"] != tc.wantErr {
 				t.Errorf("job crontab_command_error = %v, want %q", job.Data["crontab_command_error"], tc.wantErr)
 			}
 			if _, ok := job.Data["evidence_partial"]; ok {
@@ -1926,7 +1926,10 @@ func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 				t.Fatalf("Stream: %v", err)
 			}
 			status := cronStatus(t, recs)
-			checkCronCounters(t, status, map[string]any{"partial": true, "crontab_command_errors": 1})
+			// The unreadable tab file sets partial by itself (read_errors),
+			// so crontab_command_errors and source_errors are the checks
+			// of the crontab -l failure.
+			checkCronCounters(t, status, map[string]any{"partial": true, "read_errors": 1, "crontab_command_errors": 1})
 			sourceErrors, _ := status.Data["source_errors"].(map[string]string)
 			errs := cronErrors(recs)
 			outputs := cronRecordsOfKind(recs, cronKindOutput)

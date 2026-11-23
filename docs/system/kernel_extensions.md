@@ -120,7 +120,7 @@ and keeps the file bytes instead. Large records use
 
 **Source:** Bundle-path metadata
 
-Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`. A `loaded_kext` record has the `kmutil` run time.
+Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have the run collection time, the same time as the status record. A `loaded_kext` record has the `kmutil` run time.
 
 ### `event_time_desc`
 
@@ -130,8 +130,8 @@ Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses 
 |---|---|
 | `kext bundle directory creation time` | Bundle record with a birth time. |
 | `kext bundle directory modification time` | Bundle record without a birth time. |
-| `kext bundle directory stat error` | Stat-failure placeholder. |
-| `kext policy anomaly` | Policy anomaly record. |
+| `collection_time (kext bundle directory stat error)` | Stat-failure placeholder. |
+| `collection_time (kext policy anomaly)` | Policy anomaly record. |
 | `kmutil_run_time (loaded kext without bundle)` | `loaded_kext` record. |
 | `collection_time (source error)` | `collection_error` record. |
 | `collection_time (excluded entry)` | `excluded_entry` record. |

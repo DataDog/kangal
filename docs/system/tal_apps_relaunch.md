@@ -27,7 +27,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One source plist, including a failed read or malformed relaunch array. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A record that lost evidence has `data.evidence_partial`.
+One source plist, including a failed read or malformed relaunch array. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A plist larger than 4 MiB keeps its first 4 MiB there. A record that lost evidence has `data.evidence_partial`.
 
 ### `entry`
 
@@ -159,19 +159,31 @@ Stat, integrity, size, read, decode, or array-type diagnostic. Only on failure.
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, in base64. Only `file` records with a decode error have this field. Then no evidence is missing.
+All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A plist larger than the read limit of 4 MiB also has this field: it then holds the first 4 MiB of the plist, which Kangal does not decode. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+
+### `data.plist_raw_sha1`, `data.plist_raw_original_length`, `data.plist_raw_file_size` and `data.plist_raw_truncated`
+
+**Source:** Kangal derivation
+
+Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`.
+
+### `data.skip_reason`
+
+**Source:** Kangal derivation
+
+Why Kangal kept only a prefix of the plist. It gives the read limit of 4 MiB. Only on a `file` record of a plist larger than the read limit. A read that stops after some bytes also sets `plist_raw_truncated`, but it does not set `skip_reason`: `plist_error` then gives the read error.
 
 ### `data.evidence_partial`
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 
 **Source:** ByHost login-window plist or its collection result
 
-`symbolic_link` or `non_regular_file`. Only when the initial integrity gate rejects the path.
+`symbolic_link`, `non_regular_file` or `opened_file_mismatch`. Only when the integrity gate rejects the path. Kangal reads a plist as `btm_login_items` reads a store: it opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, and checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`, so a prefix kept after a read error comes from that file. A replacement after the first `Lstat` gives `opened_file_mismatch`, because the `file` metadata is of the earlier file. A replacement is a plist that becomes a symbolic link or another file, or a symbolic link that another symbolic link replaces, also while Kangal reads the link target. Then the record keeps no bytes.
 
 ### `data.other_top_level`
 
@@ -330,11 +342,11 @@ UTC creation time. Only when available.
 
 SHA-1 of raw plist bytes. Only when Kangal read the bytes: after a successful decode, a decode error, or a later TAL-array type error.
 
-### `data.file.symlink_target`
+### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** Plist-path `Lstat` and owner lookup
 
-Only after a successful, nonempty `Readlink` result. The module does not read symlink content.
+Only for a plist path that is a symbolic link. `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, the record has neither field and has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
 
 ## Retention period
 

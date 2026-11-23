@@ -4,10 +4,14 @@
 package cli
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -37,13 +41,48 @@ type progressRun struct {
 	display      *progress.Display
 	opts         Opts
 	collectionID string
+	held         *heldLines
+}
+
+// heldLines keeps the console text of the error log lines that arrive
+// while the display runs. finish prints them below the summary, so they are
+// not lost and do not go into the frame. Log calls can come from any
+// goroutine.
+type heldLines struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (h *heldLines) Write(p []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.buf.Write(p)
+}
+
+// take returns the kept text and empties the buffer.
+func (h *heldLines) take() []byte {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := bytes.Clone(h.buf.Bytes())
+	h.buf.Reset()
+	return out
+}
+
+// writer returns a log writer that formats the lines at error level and
+// above as the console does after the display, and keeps them in h.
+func (h *heldLines) writer() io.Writer {
+	return &zerolog.FilteredLevelWriter{
+		Writer: zerolog.LevelWriterAdapter{Writer: zerolog.ConsoleWriter{Out: h, TimeFormat: time.RFC3339}},
+		Level:  zerolog.ErrorLevel,
+	}
 }
 
 // startProgress starts the display when --progress is set and stderr is a
 // terminal. Otherwise it returns nil, and collect prints as without
 // --progress. While the display runs, log lines do not print on stderr. With
-// -v, the last lines show in the display. The debug log keeps the lines from
-// before the output closes.
+// -v, the last lines show in the display. The lines at error level and above
+// are also kept, and finish prints them below the summary. The debug log
+// keeps the lines from before the output closes.
 // Call it before debug.Start: it replaces the global logger, and no other
 // goroutine may log at that time.
 func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snapshot, collectionID string, w output.Writer, debug *debugLog) *progressRun {
@@ -67,10 +106,11 @@ func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snap
 	if opts.Verbose {
 		console = d
 	}
-	installLogger(console, opts.Verbose, debug)
+	held := &heldLines{}
+	installLogger(console, opts.Verbose, debug, held.writer())
 	log.Logger = log.Logger.With().Str("collection_id", collectionID).Logger()
 	d.Start()
-	return &progressRun{display: d, opts: opts, collectionID: collectionID}
+	return &progressRun{display: d, opts: opts, collectionID: collectionID, held: held}
 }
 
 // onRecord counts one delivered record. When the record is a
@@ -106,7 +146,19 @@ func (p *progressRun) finish(w output.Writer) {
 	p.display.Finish(summary)
 	installLogger(consoleOut, p.opts.Verbose, nil)
 	log.Logger = log.Logger.With().Str("collection_id", p.collectionID).Logger()
+	// The error lines from the display time print below the summary, under
+	// one heading. Without a kept line, there is no heading.
+	if kept := p.held.take(); len(kept) > 0 {
+		text := append([]byte(keptErrorsHeading+"\n"), kept...)
+		if _, err := consoleOut.Write(text); err != nil {
+			log.Debug().Err(err).Msg("progress: cannot print the kept error log lines")
+		}
+	}
 }
+
+// keptErrorsHeading is the line that finish prints above the error log
+// lines that it kept while the display ran.
+const keptErrorsHeading = "Errors during collection:"
 
 // describeGroup gives a single -m value, such as "triage", for the bar, cut
 // to 20 runes. A list of names gives "": the bar's count then says enough.

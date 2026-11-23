@@ -244,6 +244,7 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextE
 
 			log.Debug().Str("path", kextPath).Msg("kernel_extensions: processing kext")
 			called, err := emitKextRecord(ctx, kextPath, canon, bundleResolutionErr, kextCollectCtx{
+				env:          env,
 				loaded:       loaded,
 				kmutilErr:    kmutilErr,
 				userPolicy:   userPolicy,
@@ -283,10 +284,12 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextE
 				rec := types.Record{
 					Module:        kextModuleName,
 					Category:      kextCategory,
-					Collected:     time.Now().UTC(),
+					Hostname:      env.hostname,
+					Collected:     env.collectedAt,
+					EventTime:     env.collectedAt,
 					Tool:          "kangal",
 					ToolVersion:   types.Version,
-					EventTimeDesc: "kext policy anomaly",
+					EventTimeDesc: kextPolicyAnomalyEventTimeDesc,
 					SourcePath:    kextPolicyDBPath,
 					Data: map[string]any{
 						"bundle_id":         "<kext-policy-anomaly>",
@@ -314,6 +317,15 @@ const loadedKextRecordKind = "loaded_kext"
 // kmutilRunEventTimeDesc is the event_time_desc of a loaded_kext record. Its
 // event time is the time at which kmutil showloaded ran.
 const kmutilRunEventTimeDesc = "kmutil_run_time (loaded kext without bundle)"
+
+// kextPolicyAnomalyEventTimeDesc and kextStatPlaceholderEventTimeDesc label
+// the event time of a KextPolicy anomaly record and of a stat placeholder
+// record. Neither source has a time of its own, so the records use the run
+// collection time, as the status record does (OUT-1).
+const (
+	kextPolicyAnomalyEventTimeDesc   = "collection_time (kext policy anomaly)"
+	kextStatPlaceholderEventTimeDesc = "collection_time (kext bundle directory stat error)"
+)
 
 // emitLoadedWithoutBundle emits one loaded_kext record for each kext that
 // kmutil reports as loaded and that has no bundle record. Such a kext is
@@ -777,6 +789,7 @@ func isKextUUID(s string) bool {
 // kextCollectCtx holds the shared read-only data built once per Stream call and
 // passed unchanged to every emitKextRecord invocation.
 type kextCollectCtx struct {
+	env          kextEnvelope
 	loaded       map[string]kextLoadEntry
 	kmutilErr    error
 	userPolicy   map[string][]map[string]any
@@ -810,11 +823,13 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		placeholder := types.Record{
 			Module:        kextModuleName,
 			Category:      kextCategory,
-			Collected:     time.Now().UTC(),
+			Hostname:      cc.env.hostname,
+			Collected:     cc.env.collectedAt,
+			EventTime:     cc.env.collectedAt,
 			SourcePath:    kextPath,
 			Tool:          "kangal",
 			ToolVersion:   types.Version,
-			EventTimeDesc: "kext bundle directory stat error",
+			EventTimeDesc: kextStatPlaceholderEventTimeDesc,
 			Data: map[string]any{
 				"path":             kextPath,
 				"stat_error":       err.Error(),

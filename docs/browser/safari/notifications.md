@@ -38,6 +38,18 @@ One matching database row selected by the schema heuristic.
 
 File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. A file that is larger than the read limit also gives this record. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
+### `excluded_entry`
+
+One record for each artifact path that is a symbolic link: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db` and the database sidecars. Kangal does not follow a symbolic link, by design, also when its target does not exist. Fields:
+
+- `record_kind`: `excluded_entry`.
+- `path`: the path of the link.
+- `reason`: `symlink not followed`.
+- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
+- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -55,6 +67,7 @@ The module ends with one standard status record. See [Status record](../../ARCHI
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `PushNotifications.plist` and `PerSitePreferences.db` files that do not exist.
+- `symlinks_excluded`: the number of artifact paths that are symbolic links. Each one has an `excluded_entry` record. This count does not set `partial`.
 - `push_notifications_emitted`: the number of plist records.
 - `metadata_emitted`: the number of file metadata records.
 - `preferences_emitted`: the number of preference records.
@@ -83,11 +96,11 @@ A column list or row query failure stops only that table. It adds to `table_erro
 
 Empty output with `partial: false` does not prove that no permissions exist.
 
-Kangal opens `PushNotifications.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link, a FIFO or another file type gives an `open` failure, and Kangal does not read it.
+Kangal does not follow a symbolic link at `PushNotifications.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
 
 Kangal reads at most 8 MiB of `PushNotifications.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -344,6 +357,7 @@ A status record for a home without `PushNotifications.plist` and without `PerSit
     "row_scan_errors": 0,
     "sidecar_copy_errors": 0,
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "table_errors": 0,
     "termination": "completed"
   }

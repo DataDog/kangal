@@ -665,8 +665,15 @@ func TestTCCScopesDeduplicated(t *testing.T) {
 	if status.Data["partial"] == true {
 		t.Error("shared_home issues set partial, want them to keep complete evidence")
 	}
-	if listed, _ := status.Data["source_issues"].([]map[string]any); len(listed) != 3 || listed[0]["account"] != "account-1" {
-		t.Errorf("status source_issues = %v, want the account of each shared_home issue", listed)
+	listed, _ := status.Data["source_issues"].([]map[string]any)
+	if len(listed) != len(want) {
+		t.Fatalf("status source_issues = %v, want %d issues", listed, len(want))
+	}
+	for i, issue := range want {
+		account, _ := listed[i]["account"].(string)
+		if listed[i]["kind"] != issue.kind || listed[i]["path"] != issue.path || listed[i]["error"] != issue.err || account != issue.account {
+			t.Errorf("status source_issues[%d] = %v, want %+v", i, listed[i], issue)
+		}
 	}
 }
 
@@ -2614,5 +2621,15 @@ func TestTCCSudoStagingParentVerified(t *testing.T) {
 				t.Errorf("staging parent holds %d entries, want 0 (no staging directory left behind)", len(entries))
 			}
 		})
+	}
+}
+
+// An SQLite identifier is quoted with double quotes, and a double quote in
+// the name is doubled. Go %q escaping is not SQLite quoting.
+func TestQuoteSQLiteIdentifier(t *testing.T) {
+	for name, want := range map[string]string{"access": `"access"`, `a"b`: `"a""b"`, `a\b`: `"a\b"`} {
+		if got := quoteSQLiteIdentifier(name); got != want {
+			t.Errorf("quoteSQLiteIdentifier(%q) = %s, want %s", name, got, want)
+		}
 	}
 }

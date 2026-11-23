@@ -7,6 +7,7 @@ package safefile
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,5 +88,130 @@ func TestAddUnparsedBytesKeepsRawAndParseError(t *testing.T) {
 	AddUnparsedBytes(data, "manifest", []byte("{x"), errors.New("bad"))
 	if data["manifest_base64"] != "e3g=" || data["manifest_original_length"] != 2 || data["parse_error"] != "bad" || data["manifest_sha1"] == "" {
 		t.Errorf("AddUnparsedBytes data = %v", data)
+	}
+}
+
+// The descriptor that OpenRegularNoFollow opens has FD_CLOEXEC, so a child
+// process of another module does not get it.
+func TestOpenRegularNoFollowSetsCloseOnExec(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := OpenRegularNoFollow(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFD, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags&unix.FD_CLOEXEC == 0 {
+		t.Error("FD_CLOEXEC is not set on the descriptor")
+	}
+}
+
+// swapToRegular replaces the entry at path with a regular file.
+func swapToRegular(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("SWAPPED-IN-FILE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadlinkSameReportsChangedLink(t *testing.T) {
+	cases := []struct {
+		name string
+		swap func(t *testing.T, path string)
+	}{
+		{"same link", func(*testing.T, string) {}},
+		{"regular file", swapToRegular},
+		{"removed", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"other link", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/other/target", path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink("/first/target", path); err != nil {
+				t.Fatal(err)
+			}
+			link, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.swap(t, path)
+			target, readlinkErr, changed := ReadlinkSame(path, link)
+			if tc.name == "same link" {
+				if changed != nil || readlinkErr != nil || target != "/first/target" {
+					t.Fatalf("ReadlinkSame = %q, %v, %v, want the target of the same link", target, readlinkErr, changed)
+				}
+				return
+			}
+			if !errors.Is(changed, ErrLinkChanged) || target != "" || readlinkErr != nil {
+				t.Fatalf("ReadlinkSame = %q, %v, %v, want ErrLinkChanged and no target", target, readlinkErr, changed)
+			}
+			if errors.Is(changed, os.ErrNotExist) {
+				t.Errorf("changed = %v, must not match os.ErrNotExist: the link was there at the Lstat", changed)
+			}
+		})
+	}
+}
+
+func TestOpenRegularNoFollowLinkSwappedAfterLstatIsChanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink("/first/target", path); err != nil {
+		t.Fatal(err)
+	}
+	testAfterLstat = func(p string) { swapToRegular(t, p) }
+	t.Cleanup(func() { testAfterLstat = nil })
+	f, _, err := OpenRegularNoFollow(path)
+	if f != nil {
+		_ = f.Close()
+	}
+	var notRegular *NotRegularError
+	if errors.As(err, &notRegular) {
+		t.Fatalf("OpenRegularNoFollow = %v, want no *NotRegularError: the link changed after the Lstat", err)
+	}
+	if !errors.Is(err, ErrLinkChanged) {
+		t.Fatalf("OpenRegularNoFollow = %v, want ErrLinkChanged", err)
+	}
+}
+
+// A file that the caller's Lstat saw and that is removed after the Lstat
+// of OpenRegularSame, before its open, is a changed file, not an absent
+// file.
+func TestReadRegularSameRemovedBeforeOpenIsChanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testAfterLstat = func(p string) {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { testAfterLstat = nil })
+	raw, fi, err := ReadRegularSame(path, baseline, 1<<20)
+	if !errors.Is(err, ErrFileChanged) || errors.Is(err, fs.ErrNotExist) || raw != nil || fi != nil {
+		t.Fatalf("ReadRegularSame(removed before open) = %q, %v, %v, want ErrFileChanged, not fs.ErrNotExist, and no bytes", raw, fi, err)
 	}
 }

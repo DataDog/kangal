@@ -45,6 +45,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	r := newSafariRun(run, historyModuleName, iter.Hostname, fn)
 	r.st.Add("visits_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
+	r.st.Add(browser.SymlinksExcludedCounter, 0)
 	r.st.Add("row_scan_errors", 0)
 	r.st.Add(browser.SidecarCopyErrorsCounter, 0)
 	r.st.Add("homes_count", len(iter.Homes))
@@ -65,7 +66,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 // collection_error record, and the run continues (forensic fail-open).
 func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username string, appleEpoch time.Time) error {
 	log.Debug().Str("db", srcPath).Str("user", username).Msg("safari_history: checking history db")
-	_, ok, err := r.statArtifact(srcPath)
+	_, ok, err := r.statArtifact(srcPath, username)
 	if !ok {
 		return err
 	}
@@ -75,7 +76,9 @@ func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username strin
 		return r.sourceFailed(srcPath, "stage", err)
 	}
 	defer cleanup()
-	browser.RecordSidecarCopyErrors(r.st, sidecarErrs)
+	if err := browser.RecordSidecarCopyErrors(r.st, username, sidecarErrs, nil); err != nil {
+		return err
+	}
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("safari_history: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)

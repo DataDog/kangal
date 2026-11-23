@@ -67,7 +67,7 @@ This module adds:
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
-| `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. |
+| `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
@@ -257,7 +257,7 @@ Current execute-policy result, not proof of a historical ticket. A policy reject
 
 **Source:** Final generation checks
 
-True when bundle, plist, and executable association checks pass. Not signature verification.
+True when bundle, plist, and executable association checks pass. Not signature verification. The checks use the file identity, not the hash: the value can be `true` when `executable_sha1` is null because the hash failed.
 
 ### `data.enrichment_skipped`
 
