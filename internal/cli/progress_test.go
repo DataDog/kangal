@@ -5,6 +5,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,6 +143,60 @@ func TestProgressMarksPartialModule(t *testing.T) {
 		if !strings.Contains(display.String(), want) {
 			t.Errorf("display has no %q:\n%s", want, display.String())
 		}
+	}
+}
+
+// A standard collection_status record gives the reasons in the summary: the
+// cause, the paths and the fix. As root, the summary does not tell the
+// analyst to use sudo.
+func TestProgressShowsPartialReasonsFromAStatusRecord(t *testing.T) {
+	for _, root := range []bool{false, true} {
+		t.Run(map[bool]string{false: "not root", true: "root"}[root], func(t *testing.T) {
+			display, _ := useProgressHooks(t)
+			original := isRoot
+			isRoot = func() bool { return root }
+			t.Cleanup(func() { isRoot = original })
+			const module = "test_progress_reasons"
+			p := startTestProgress(t, module)
+			p.display.ModuleStarted(module)
+
+			var status types.Record
+			st := collection.NewStatus(collection.StatusEnvelope{Module: module, Category: "test", Hostname: "host1", CollectionID: "id"},
+				func(r types.Record) error { status = r; return nil })
+			st.Issue(collection.Issue{Kind: "read", Path: "/Users/a/Library/Mail/V10", Error: "open /Users/a/Library/Mail/V10: operation not permitted"})
+			st.Issue(collection.Issue{Kind: "read", Path: "/private/var/at/tabs/root", Error: "open /private/var/at/tabs/root: permission denied"})
+			st.Add("read_errors", 2)
+			if err := st.Finish(context.Background(), nil); err != nil {
+				t.Fatal(err)
+			}
+			p.onRecord(status)
+			p.display.ModuleDone(module)
+			p.finish(nil)
+
+			text := display.String()
+			for _, want := range []string{
+				"! test_progress_reasons: partial\n",
+				"macOS privacy (Full Disk Access): 1 path",
+				"/Users/a/Library/Mail/V10",
+				"fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
+				"/private/var/at/tabs/root",
+				"other: read_errors 2",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("display has no %q:\n%s", want, text)
+				}
+			}
+			rootLine, sudo := "needs root: 1 path", true
+			if root {
+				rootLine, sudo = "permission denied as root: 1 path", false
+			}
+			if !strings.Contains(text, rootLine) {
+				t.Errorf("display has no %q:\n%s", rootLine, text)
+			}
+			if got := strings.Contains(text, "fix: run Kangal with sudo"); got != sudo {
+				t.Errorf("sudo hint shown = %v, want %v:\n%s", got, sudo, text)
+			}
+		})
 	}
 }
 

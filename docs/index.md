@@ -287,7 +287,7 @@ colour and the logo.
 - Each row shows a symbol: `○` pending, `◐` running (the circle turns),
   `✓` done, `!` partial and `✗` failed. A module is partial when its
   `collection_status` record has `partial: true`. That record gives the
-  reason.
+  reasons. See [Status record](ARCHITECTURE.md#status-record).
 - A shared source row shows its live count of entries or lines. A module
   row shows the number of records that Kangal wrote for it.
 - While the display runs, Kangal prints no log lines on stderr outside the
@@ -297,6 +297,16 @@ colour and the logo.
 - At the end, a summary gives the counts, each partial or failed module,
   the number of modules that did not finish and the upload result. A
   command error prints below the summary.
+- For each partial module, the summary lists the causes, with up to 3 paths
+  for each cause and a fix hint. The display finds the cause from the
+  error text of the reason. See
+  [Status record](ARCHITECTURE.md#status-record).
+
+| Cause | How Kangal finds it | Fix |
+|---|---|---|
+| Privacy | The error text has `operation not permitted`. | Give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent). |
+| Root | The error text has `permission denied`. | Run Kangal with `sudo`. When Kangal runs as root, the summary gives no fix. |
+| Other | All other reasons. | Read the `collection_status` record. |
 
 ### Debug log
 
@@ -338,7 +348,11 @@ See [large output records](ARCHITECTURE.md#large-output-records) for chunk field
 
 ## Permissions
 
-Some modules (e.g., Safari databases, TCC‑protected locations) may require Full Disk Access. 
+Some modules (for example Safari databases and TCC-protected locations)
+need Full Disk Access. Give Full Disk Access to the app that starts Kangal
+(the terminal app, or the EDR agent). `sudo` alone does not give Full Disk
+Access. When macOS stops a read, the module writes the failure to its
+`collection_status` record. See [Status record](ARCHITECTURE.md#status-record).
 
 ## Learn more
 

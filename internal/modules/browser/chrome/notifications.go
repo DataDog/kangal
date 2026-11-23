@@ -91,9 +91,109 @@ type notificationsModule struct {
 }
 
 // collectionStats accumulates cross-profile counters that are reported in the
-// collection_status summary record at the end of every Stream run.
+// collection_status record at the end of every Stream run.
 type collectionStats struct {
-	unreadable int // artifacts that could not be opened, parsed, or decoded
+	st                  *collection.Status
+	unreadable          int // whole sources that could not be opened, read, or parsed
+	preferencesUnparsed int // Preferences files that did not parse; the raw bytes are kept
+}
+
+// failSource records one whole source that failed (R1, R8, R10): a
+// directory, a Preferences file, a WAL log or an SSTable that Kangal could
+// not open, read or parse. It writes source_errors[path] and a
+// collection_error record, and counts the source in read_errors. The record
+// has the account of info and fields as more keys. It also has
+// chrome_profile, unless fields has chrome_variant (a Chrome variant
+// directory has no profile). fields can be nil. It returns only a callback
+// error, wrapped in errNotificationCallback.
+func (stats *collectionStats) failSource(info profileInfo, path, stage string, err error, fields map[string]any) error {
+	stats.unreadable++
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	if _, variant := fields["chrome_variant"]; !variant {
+		fields["chrome_profile"] = notificationProfileData(info)
+	}
+	if e := stats.st.Fail(collection.Failure{Source: path, Path: path, Stage: stage, Err: err, Username: info.username, Fields: fields}); e != nil {
+		return fmt.Errorf("%w: %w", errNotificationCallback, e)
+	}
+	return nil
+}
+
+// notificationProfileData returns the chrome_profile value of info, with
+// the same keys as the chrome_profile of a data record.
+func notificationProfileData(info profileInfo) map[string]any {
+	profile := map[string]any{"directory": info.profileName, "browser": info.browserName}
+	if info.profileDisplayName != "" {
+		profile["name"] = info.profileDisplayName
+	}
+	if info.profileEmail != "" {
+		profile["email"] = info.profileEmail
+	}
+	if info.profileGaiaID != "" {
+		profile["gaia_id"] = info.profileGaiaID
+	}
+	return profile
+}
+
+// notificationSourceFields returns the descriptive keys of a failed source:
+// the failure status, the file mode, the mtime (mod_time) and, for a regular
+// file, the size. It also has the integrity issues. fi can be nil.
+func notificationSourceFields(status string, fi os.FileInfo, integrityIssues []string) map[string]any {
+	fields := map[string]any{}
+	if status != "" {
+		fields["status"] = status
+	}
+	if fi != nil {
+		fields["mode"] = fi.Mode().String()
+		fields["mod_time"] = fi.ModTime().UTC().Format(time.RFC3339Nano)
+		if fi.Mode().IsRegular() {
+			fields["size_bytes"] = fi.Size()
+		}
+	}
+	if len(integrityIssues) > 0 {
+		fields["integrity_issues"] = integrityIssues
+	}
+	return fields
+}
+
+// platformLogFields returns the descriptive keys of a WAL log that failed.
+// When the open gave no file information, the directory entry gives the
+// mode, mtime and size, or stat_error keeps the error of the entry stat.
+func platformLogFields(status string, fi os.FileInfo, entry os.DirEntry, integrityIssues []string) map[string]any {
+	if fi == nil && entry != nil {
+		var statErr error
+		if fi, statErr = entry.Info(); statErr != nil {
+			fields := notificationSourceFields(status, nil, integrityIssues)
+			fields["stat_error"] = statErr.Error()
+			return fields
+		}
+	}
+	fields := notificationSourceFields(status, fi, integrityIssues)
+	if fi != nil {
+		fields["size_bytes"] = fi.Size()
+	}
+	return fields
+}
+
+// notificationSourceError returns the error of a failed source. The text has
+// the failure status, the error, the file mode and the integrity issues when
+// they are known, because the collection_error record has no other fields.
+func notificationSourceError(status string, err error, info os.FileInfo, integrityIssues []string) error {
+	text := "the source failed without error text"
+	if err != nil && err.Error() != "" {
+		text = err.Error()
+	}
+	if status != "" {
+		text = status + ": " + text
+	}
+	if info != nil && !strings.Contains(text, "mode ") {
+		text += "; mode " + info.Mode().String()
+	}
+	if len(integrityIssues) > 0 {
+		text += "; integrity issues: " + strings.Join(integrityIssues, ", ")
+	}
+	return errors.New(text)
 }
 
 func (m notificationsModule) parser() levelDBParser {
@@ -116,16 +216,22 @@ func init() { registry.Register(notificationsModule{}) }
 // Stream collects Chrome notification permissions from Preferences and platform
 // notification history from LevelDB WAL logs, for each user's Chrome profile.
 // Any error from fn aborts iteration across all remaining profiles (streaming contract).
-func (m notificationsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+// A whole source that fails becomes a collection_error record, and a
+// symlinked profile directory becomes an excluded_entry record. The last
+// record is the collection_status record.
+func (m notificationsModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
 	log.Debug().Msg("chrome_notifications: starting collection")
+	st := newModuleStatus(moduleName, run, sink)
+	// Every record goes through the status. After a sink error, Emit does
+	// not call the sink again, and Finish does not write the status record.
+	fn := st.Emit
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_notifications: built home list")
 
 	var profilesProcessed, recordsEmitted int
-	var stats collectionStats
+	stats := collectionStats{st: st}
 	var streamErr error
-	collectedAt := time.Now().UTC()
 
 outer:
 	for _, home := range iter.Homes {
@@ -156,19 +262,46 @@ outer:
 				profileName: loc.profileName,
 				browserName: loc.browserName,
 			}
+			if loc.entryName != "" {
+				info.profileName = loc.entryName
+			}
+
+			if loc.entryName != "" {
+				// A symlinked profile directory is out of scope by design (R6).
+				fields := map[string]any{"chrome_profile": notificationProfileData(info), "chrome_variant": loc.browserName, "chrome_variant_path": loc.path}
+				if loc.info != nil {
+					fields["chrome_variant_mode"] = loc.info.Mode().String()
+					fields["chrome_variant_mod_time"] = loc.info.ModTime().UTC().Format(time.RFC3339Nano)
+				}
+				excluded := collection.Exclusion{
+					Counter: profilesExcludedCounter, Path: filepath.Join(loc.path, loc.entryName), Reason: symlinkedProfileReason,
+					Username: info.username, Fields: fields,
+				}
+				if err := st.Exclude(excluded); err != nil {
+					streamErr = fmt.Errorf("user %s excluded profile %s: %w", info.username, loc.entryName, err)
+					closeProfileLocations(locations[locIdx+1:])
+					break outer
+				}
+				recordsEmitted++
+				continue
+			}
 
 			profilesProcessed++
 			log.Debug().Str("path", info.profilePath).Msg("chrome_notifications: checking profile")
 
 			if loc.err != nil {
-				diagErr := emitProfileDirDiagnostic(ctx, info, loc, fn)
+				path, phase := profileLocationSource(loc)
+				fields := notificationSourceFields(loc.status, loc.info, nil)
+				if strings.HasPrefix(phase, "chrome_variant_directory_") {
+					fields["chrome_variant"] = loc.browserName
+				}
+				diagErr := stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, nil), fields)
 				loc.close()
 				if diagErr != nil {
-					streamErr = fmt.Errorf("user %s profile %s profile directory diagnostic: %w", info.username, info.profileName, diagErr)
+					streamErr = fmt.Errorf("user %s profile %s profile directory failure: %w", info.username, info.profileName, diagErr)
 					closeProfileLocations(locations[locIdx+1:])
 					break outer
 				}
-				stats.unreadable++
 				recordsEmitted++
 				continue
 			}
@@ -195,12 +328,11 @@ outer:
 					break outer
 				}
 				log.Debug().Str("path", info.profilePath).Msg("chrome_notifications: profile preference parse/IO failed; emitting diagnostic and continuing")
-				if diagErr := emitParseAbort(ctx, info, "preferences", "preference_notifications", prefs.path, err, fn); diagErr != nil {
-					streamErr = fmt.Errorf("%w; emitting diagnostic: %w", wrapped, diagErr)
+				if diagErr := stats.failSource(info, prefs.path, "preference_notifications", err, nil); diagErr != nil {
+					streamErr = fmt.Errorf("%w; recording the failed source: %w", wrapped, diagErr)
 					closeProfileLocations(locations[locIdx:])
 					break outer
 				}
-				stats.unreadable++
 				loc.close()
 				recordsEmitted++
 				continue
@@ -217,12 +349,11 @@ outer:
 					break outer
 				}
 				log.Debug().Str("path", info.profilePath).Msg("chrome_notifications: profile platform parse/IO failed; emitting diagnostic and continuing")
-				if diagErr := emitParseAbort(ctx, info, "platform_notifications", "platform_notifications", filepath.Join(info.profilePath, "Platform Notifications"), err, fn); diagErr != nil {
-					streamErr = fmt.Errorf("%w; emitting diagnostic: %w", wrapped, diagErr)
+				if diagErr := stats.failSource(info, filepath.Join(info.profilePath, "Platform Notifications"), "platform_notifications", err, nil); diagErr != nil {
+					streamErr = fmt.Errorf("%w; recording the failed source: %w", wrapped, diagErr)
 					closeProfileLocations(locations[locIdx+1:])
 					break outer
 				}
-				stats.unreadable++
 				recordsEmitted++
 				continue
 			}
@@ -235,25 +366,11 @@ outer:
 	}
 	log.Debug().Int("profiles_processed", profilesProcessed).Int("records_emitted", recordsEmitted).Msg("chrome_notifications: finished iterating profiles")
 
-	// Emit collection-status record so zero-result runs are visible in JSONL/TCP output.
-	rb := newRecordBuilder(moduleName)
-	statusData := map[string]any{
-		"record_kind":        "collection_status",
-		"profiles_processed": profilesProcessed,
-		"records_emitted":    recordsEmitted,
-		"unreadable":         stats.unreadable,
-		"status":             "ok",
-	}
-	if streamErr != nil {
-		statusData["status"] = "partial"
-		statusData["error"] = streamErr.Error()
-	}
-	statusRec := rb.RecordBuilder.BuildRecord("", iter.Hostname, "", collectedAt, "collection time", statusData)
-	if emitErr := emitNotificationRecord(fn, statusRec); emitErr != nil && streamErr == nil {
-		streamErr = emitErr
-	}
-
-	return streamErr
+	st.Add("profiles_count", profilesProcessed)
+	st.Add("read_errors", stats.unreadable)
+	st.Add("preferences_unparsed_count", stats.preferencesUnparsed)
+	st.Add(profilesExcludedCounter, 0)
+	return st.Finish(ctx, streamErr)
 }
 
 func findNotificationProfiles(ctx context.Context, home string) ([]notificationProfileLocation, error) {
@@ -324,6 +441,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 					phase:       "find_notification_profiles",
 					status:      "symlinked_profile_skipped",
 					err:         fmt.Errorf("symlinked directory entry %q skipped for safe traversal", entry.Name()),
+					info:        openedChromeDir.info,
 					entryName:   entry.Name(),
 				})
 				continue
@@ -932,11 +1050,24 @@ func streamProfileNotifications(
 		if err := ctx.Err(); err != nil {
 			return count, err
 		}
+		if prefs.status == "json_parse_failed" {
+			// The record keeps all raw bytes: a neutral count (R4).
+			stats.preferencesUnparsed++
+		} else {
+			// The Preferences file is the whole source (R2).
+			if err := stats.failSource(info, prefs.path, "preferences", notificationSourceError(prefs.status, errors.New(prefs.errorMessage), nil, prefs.integrityIssues), prefsFailureFields(&prefs)); err != nil {
+				return count, err
+			}
+			count++
+			if !hasRawPreferences(&prefs) {
+				return count, nil
+			}
+		}
+		// The parser_diagnostic record keeps the raw bytes that Kangal read.
 		rec := prefStatusRecord(rb, info, &prefs)
 		if err := emitNotificationRecord(fn, rec); err != nil {
 			return count, err
 		}
-		stats.unreadable++
 		return count + 1, nil
 	}
 
@@ -1136,6 +1267,23 @@ func prefStatusRecord(rb recordBuilder, info profileInfo, prefs *notificationPre
 	return rb.buildRecord(prefs.path, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
 }
 
+// prefsFailureFields returns the descriptive keys of a Preferences file
+// that failed: the status, the size, the size limit for a file above it,
+// the mtime (mod_time) when known and the integrity issues.
+func prefsFailureFields(prefs *notificationPrefsData) map[string]any {
+	fields := map[string]any{"status": prefs.status, "size_bytes": prefs.size}
+	if prefs.status == "size_limit_exceeded" {
+		fields["max_size_bytes"] = int64(maxPrefsFileSize)
+	}
+	if !prefs.mtime.IsZero() {
+		fields["mod_time"] = prefs.mtime.Format(time.RFC3339Nano)
+	}
+	if len(prefs.integrityIssues) > 0 {
+		fields["integrity_issues"] = prefs.integrityIssues
+	}
+	return fields
+}
+
 func hasRawPreferences(prefs *notificationPrefsData) bool {
 	if prefs.status == "json_parse_failed" {
 		return true
@@ -1246,63 +1394,17 @@ func shouldAbortStream(err error) bool {
 		errors.Is(err, errNotificationCallback)
 }
 
-func emitParseAbort(ctx context.Context, info profileInfo, source, phase, path string, cause error, fn func(types.Record) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
+// profileLocationSource returns the source path and the stage of a profile
+// location that failed.
+func profileLocationSource(loc *notificationProfileLocation) (string, string) {
+	switch loc.phase {
+	case "":
+		return loc.path, "profile_directory_open"
+	case "preferences_probe":
+		return filepath.Join(loc.path, "Preferences"), loc.phase
+	default:
+		return loc.path, loc.phase
 	}
-	rb := newRecordBuilder(moduleName)
-	data := map[string]any{
-		"source":      source,
-		"record_kind": "parser_diagnostic",
-		"status":      "profile_parse_aborted",
-		"phase":       phase,
-		"path":        path,
-		"error":       cause.Error(),
-	}
-	rec := rb.buildRecord(path, info.hostname, info.username, info, time.Now().UTC(), "collection time", data)
-	return emitNotificationRecord(fn, rec)
-}
-
-func emitProfileDirDiagnostic(ctx context.Context, info profileInfo, loc *notificationProfileLocation, fn func(types.Record) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	rb := newRecordBuilder(moduleName)
-	phase := loc.phase
-	if phase == "" {
-		phase = "profile_directory_open"
-	}
-	data := map[string]any{
-		"source":      "preferences",
-		"record_kind": "parser_diagnostic",
-		"status":      loc.status,
-		"phase":       phase,
-		"path":        loc.path,
-		"error":       loc.err.Error(),
-	}
-	if loc.entryName != "" {
-		data["entry_name"] = loc.entryName
-	}
-	eventTime := time.Now().UTC()
-	eventTimeDesc := "collection time"
-	isVariantDiagnostic := strings.HasPrefix(phase, "chrome_variant_directory_")
-	if loc.info != nil {
-		eventTime = loc.info.ModTime().UTC()
-		if isVariantDiagnostic {
-			eventTimeDesc = "chrome variant directory mtime"
-		} else {
-			eventTimeDesc = "profile directory mtime"
-		}
-		data["mode"] = loc.info.Mode().String()
-	}
-	var rec types.Record
-	if isVariantDiagnostic {
-		data["chrome_variant"] = loc.browserName
-		rec = rb.RecordBuilder.BuildRecord(loc.path, info.hostname, info.username, eventTime, eventTimeDesc, data)
-	} else {
-		rec = rb.buildRecord(loc.path, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
-	}
-	return emitNotificationRecord(fn, rec)
 }
 
 // streamPlatformNotifications collects notification records from the LevelDB store at
@@ -1335,27 +1437,10 @@ func streamPlatformNotifications(
 			log.Debug().Str("path", storeDir).Msg("chrome_notifications: Platform Notifications dir not found")
 			return 0, nil
 		}
-		log.Debug().Str("path", storeDir).Err(openedDir.err).Msg("chrome_notifications: cannot access Platform Notifications dir; emitting diagnostic")
-		data := map[string]any{
-			"source":      "platform_notifications",
-			"record_kind": "parser_diagnostic",
-			"status":      openedDir.status,
-			"path":        storeDir,
-			"error":       openedDir.err.Error(),
-		}
-		eventTime := time.Now().UTC()
-		eventTimeDesc := "collection time"
-		if openedDir.info != nil {
-			eventTime = openedDir.info.ModTime().UTC()
-			eventTimeDesc = "platform notification dir mtime"
-			data["mode"] = openedDir.info.Mode().String()
-		}
-		addIntegrityIssues(data, openedDir.integrityIssues)
-		rec := rb.buildRecord(storeDir, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
-		if err := emitNotificationRecord(fn, rec); err != nil {
+		log.Debug().Str("path", storeDir).Err(openedDir.err).Msg("chrome_notifications: cannot access Platform Notifications dir; recording the failed source")
+		if err := stats.failSource(info, storeDir, "platform_directory_open", notificationSourceError(openedDir.status, openedDir.err, openedDir.info, openedDir.integrityIssues), notificationSourceFields(openedDir.status, openedDir.info, openedDir.integrityIssues)); err != nil {
 			return 0, err
 		}
-		stats.unreadable++
 		return 1, nil
 	}
 	defer func() {
@@ -1369,20 +1454,10 @@ func streamPlatformNotifications(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, ctxErr
 		}
-		log.Debug().Str("path", storeDir).Err(err).Msg("chrome_notifications: cannot read Platform Notifications dir; emitting diagnostic")
-		data := map[string]any{
-			"source":      "platform_notifications",
-			"record_kind": "parser_diagnostic",
-			"status":      "platform_dir_access_failed",
-			"path":        storeDir,
-			"error":       err.Error(),
-		}
-		addIntegrityIssues(data, openedDir.integrityIssues)
-		rec := rb.buildRecord(storeDir, info.hostname, info.username, info, openedDir.info.ModTime().UTC(), "platform notification dir mtime", data)
-		if err := emitNotificationRecord(fn, rec); err != nil {
+		log.Debug().Str("path", storeDir).Err(err).Msg("chrome_notifications: cannot read Platform Notifications dir; recording the failed source")
+		if err := stats.failSource(info, storeDir, "platform_directory_read", notificationSourceError("platform_dir_access_failed", err, nil, openedDir.integrityIssues), notificationSourceFields("platform_dir_access_failed", openedDir.info, openedDir.integrityIssues)); err != nil {
 			return 0, err
 		}
-		stats.unreadable++
 		return 1, nil
 	}
 
@@ -1426,29 +1501,26 @@ func streamPlatformNotifications(
 			if shouldAbortStream(err) {
 				return total, err
 			}
-			log.Debug().Str("path", logFile.path).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL file failed; emitting diagnostic and continuing")
-			data := map[string]any{
-				"source":                       "platform_notifications",
-				"record_kind":                  "parser_diagnostic",
-				"status":                       "platform_log_parse_aborted",
-				"path":                         logFile.path,
-				"error":                        err.Error(),
-				"records_emitted_before_error": count,
+			log.Debug().Str("path", logFile.path).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL file failed; recording the failed source and continuing")
+			cause := fmt.Errorf("platform_log_parse_aborted: %w; %d records written before the error", err, count)
+			fields := platformLogFields("platform_log_parse_aborted", nil, logFile.entry, nil)
+			fields["records_emitted_before_error"] = count
+			if count > 0 {
+				// The log gave records before the error: the source keeps
+				// them, and source_errors gets the text (R2). A
+				// parser_diagnostic record keeps the count and the file
+				// information.
+				stats.unreadable++
+				stats.st.SourceError(logFile.path, "platform_log: "+cause.Error())
+				if emitErr := emitPlatformLogAbort(info, logFile.path, err, fields, rb, fn); emitErr != nil {
+					return total, emitErr
+				}
+				total++
+				continue
 			}
-			eventTime := time.Now().UTC()
-			eventTimeDesc := "collection time"
-			if fi, statErr := logFile.entry.Info(); statErr == nil {
-				eventTime = fi.ModTime().UTC()
-				eventTimeDesc = "platform notification log mtime"
-				data["size_bytes"] = fi.Size()
-			} else {
-				data["stat_error"] = statErr.Error()
-			}
-			rec := rb.buildRecord(logFile.path, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
-			if emitErr := emitNotificationRecord(fn, rec); emitErr != nil {
+			if emitErr := stats.failSource(info, logFile.path, "platform_log", cause, fields); emitErr != nil {
 				return total, emitErr
 			}
-			stats.unreadable++
 			total++
 			continue
 		}
@@ -1458,9 +1530,31 @@ func streamPlatformNotifications(
 	return total, nil
 }
 
+// emitPlatformLogAbort emits the parser_diagnostic record of a WAL log whose
+// parse stopped after it gave records. fields has the status, the count of
+// records written before the error and the file information. The event time
+// is the log mtime when known. The record has evidence_partial true: the
+// rest of the log is not parsed.
+func emitPlatformLogAbort(info profileInfo, path string, cause error, fields map[string]any, rb recordBuilder, fn func(types.Record) error) error {
+	data := maps.Clone(fields)
+	data["source"] = "platform_notifications"
+	data["record_kind"] = "parser_diagnostic"
+	data["path"] = path
+	data["error"] = cause.Error()
+	data["evidence_partial"] = true
+	eventTime, eventTimeDesc := time.Now().UTC(), "collection time"
+	if text, ok := fields["mod_time"].(string); ok {
+		if mtime, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			eventTime, eventTimeDesc = mtime, "platform notification log mtime"
+		}
+	}
+	return emitNotificationRecord(fn, rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
+}
+
 // streamUnsupportedSSTables intentionally does not parse LevelDB SSTable
 // contents. It emits one surfaced record per .ldb artifact, or a diagnostic
 // when the path cannot be attributed to a regular file without following it.
+// Each unsupported_sstable record has evidence_partial true.
 func streamUnsupportedSSTables(
 	ctx context.Context,
 	dir *os.File,
@@ -1477,62 +1571,27 @@ func streamUnsupportedSSTables(
 		}
 		fi, err := ldbFile.entry.Info()
 		if err != nil {
-			log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; emitting diagnostic")
-			data := map[string]any{
-				"source":      "platform_notifications",
-				"record_kind": "parser_diagnostic",
-				"status":      "sstable_stat_failed",
-				"path":        ldbFile.path,
-				"error":       err.Error(),
-			}
-			rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, time.Now().UTC(), "collection time", data)
-			if err := ctx.Err(); err != nil {
+			log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; recording the failed source")
+			if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", nil, nil)); err != nil {
 				return count, err
 			}
-			if err := emitNotificationRecord(fn, rec); err != nil {
-				return count, err
-			}
-			stats.unreadable++
 			count++
 			continue
 		}
 		if !fi.Mode().IsRegular() {
-			log.Debug().Str("path", ldbFile.path).Msg("chrome_notifications: .ldb SSTable path is not a regular file; emitting diagnostic")
-			data := map[string]any{
-				"source":      "platform_notifications",
-				"record_kind": "parser_diagnostic",
-				"status":      "non_regular_file",
-				"path":        ldbFile.path,
-				"mode":        fi.Mode().String(),
-			}
-			eventTime := fi.ModTime().UTC()
-			rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, eventTime, "artifact file mtime", data)
-			if err := ctx.Err(); err != nil {
+			log.Debug().Str("path", ldbFile.path).Msg("chrome_notifications: .ldb SSTable path is not a regular file; recording the failed source")
+			if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError("non_regular_file", errors.New("not a regular file"), fi, nil), notificationSourceFields("non_regular_file", fi, nil)); err != nil {
 				return count, err
 			}
-			if err := emitNotificationRecord(fn, rec); err != nil {
-				return count, err
-			}
-			stats.unreadable++
 			count++
 			continue
 		}
 		opened := openRegularFileAt(dir, ldbFile.name, ldbFile.path)
 		if opened.err != nil {
-			log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable metadata; emitting diagnostic")
-			data := map[string]any{
-				"source":      "platform_notifications",
-				"record_kind": "parser_diagnostic",
-				"status":      opened.status,
-				"path":        ldbFile.path,
-				"error":       opened.err.Error(),
-			}
-			eventTime := fi.ModTime().UTC()
-			rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, eventTime, "artifact file mtime", data)
-			if err := emitNotificationRecord(fn, rec); err != nil {
+			log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable metadata; recording the failed source")
+			if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, fi, opened.integrityIssues)); err != nil {
 				return count, err
 			}
-			stats.unreadable++
 			count++
 			continue
 		}
@@ -1546,6 +1605,9 @@ func streamUnsupportedSSTables(
 			"reason":      "LevelDB SSTable parsing is not implemented; compacted notification records may be absent from WAL output",
 			"size_bytes":  fi.Size(),
 			"mod_time":    eventTime.Format(time.RFC3339Nano),
+			// Kangal does not parse the SSTable, so its records are
+			// missing. The status counts this record and sets partial.
+			"evidence_partial": true,
 		}
 		rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, eventTime, "artifact file mtime", data)
 		if err := ctx.Err(); err != nil {
@@ -1578,30 +1640,9 @@ func processPlatformLog(
 	opened := openRegularFileAt(dir, logFile.name, logPath)
 	if opened.err != nil {
 		log.Debug().Str("path", logPath).Err(opened.err).Msg("chrome_notifications: failed to safely open platform log; WAL records will be absent")
-		data := map[string]any{
-			"source":      "platform_notifications",
-			"record_kind": "parser_diagnostic",
-			"status":      opened.status,
-			"path":        logPath,
-			"error":       opened.err.Error(),
-		}
-		eventTime := time.Now().UTC()
-		eventTimeDesc := "collection time"
-		if fi, statErr := logFile.entry.Info(); statErr == nil {
-			eventTime = fi.ModTime().UTC()
-			eventTimeDesc = "platform notification log mtime"
-			data["size_bytes"] = fi.Size()
-		} else {
-			data["stat_error"] = statErr.Error()
-		}
-		if len(opened.integrityIssues) > 0 {
-			data["integrity_issues"] = opened.integrityIssues
-		}
-		rec := rb.buildRecord(logPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
-		if fnErr := emitNotificationRecord(fn, rec); fnErr != nil {
+		if fnErr := stats.failSource(info, logPath, "platform_log_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), platformLogFields(opened.status, opened.info, logFile.entry, opened.integrityIssues)); fnErr != nil {
 			return 0, fnErr
 		}
-		stats.unreadable++
 		return 1, nil
 	}
 	src := opened.file

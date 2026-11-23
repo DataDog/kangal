@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: `profiles show -all -output stdout-xml` CLI output (XML plist)<br>
 **Default paths**: N/A — data is read from the `profiles` CLI, not directly from disk<br>
 **Source code**: `internal/modules/system/configuration_profiles.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -17,29 +17,43 @@ Configuration profiles contain device or user policies, including security and p
 
 ### What Kangal collects
 
-Kangal reads XML plist output from `profiles show -all -output stdout-xml`. It emits profiles, malformed-source diagnostics and final counters; command or decode failures do not mean that no profiles exist.
+Kangal reads XML plist output from `profiles show -all -output stdout-xml`. It emits profiles, malformed-source records and final counters. A command or decode failure does not mean that no profiles exist.
 
 ## Record kinds
 
 ### `configuration_profile`
 
-One profile dictionary from a device or user scope. Payload errors can leave some payload data unavailable.
+One profile dictionary from a device or user scope. Payload errors can leave some payload data unavailable. Then the record has `evidence_partial: true`.
 
 ### `collection_error`
 
-The command failed, or Kangal could not decode its output. The record contains `error`.
+The command failed and printed no output that decodes. The record has the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): `source` is `profiles`, `path` is `/usr/bin/profiles`, and `error` starts with `run: `. A cancellation does not give this record. When the command fails but prints a plist, Kangal parses the plist and puts the error only in `source_errors["profiles"]`.
+
+### `unparsed_output`
+
+The command output does not decode as a plist. The record keeps all the output: in `raw_output` when it is valid UTF-8, else in `raw_output_base64`. It also has `raw_output_bytes`, `raw_output_sha1` and `decode_error`. When the command succeeded, this record does not set `partial`; when the command failed, the record comes after a `collection_error` record.
 
 ### `collection_status`
 
-Final counters and errors, including runs with no profiles. A callback failure can prevent this record.
+The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+
+This module adds:
+
+- `invocation`: the command string.
+- `profiles_emitted`, `malformed_scopes_emitted`, `malformed_entries_emitted`, `outputs_unparsed_count`, `payload_entries_skipped`, `payload_types_unparsed_count`, `payload_items_skipped`: always included.
+- `profiles_reported_count`: only when the output has a count comment.
+- `profiles_stderr`: the full stderr of the command, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `profiles_stderr_base64`. Kangal adds this key only when the stderr is not empty.
+- `source_errors["profiles"]`: the command failed.
+- Issue kind `count_mismatch`: the reported count differs from the parsed count.
+- Issue kind `stderr`: one line of stderr from a command that succeeded. This issue does not set `partial`.
 
 ### `malformed_scope`
 
-A source scope value is not an array. Its profiles are unavailable.
+A source scope value is not an array. The record keeps the value in `raw_value`, so it does not set `partial`.
 
 ### `malformed_profile_entry`
 
-A source array member is not a profile dictionary. Its index identifies the skipped entry.
+A source array member is not a profile dictionary. Its index identifies the entry, and the record keeps the value in `raw_value`, so it does not set `partial`.
 
 ## Data formatting
 
@@ -50,9 +64,9 @@ A source array member is not a profile dictionary. Its index identifies the skip
 
 Forensic considerations:
 
-- The source artifact is the `profiles` CLI output, not files on disk. macOS does not expose profile storage files in a publicly documented, stable location — the `profiles` tool is the supported interface and its output is the authoritative source.
+- The source artifact is the `profiles` CLI output, not files on disk. macOS does not document a stable location for profile storage files. The `profiles` tool is the supported interface, and its output is the authoritative source.
 - `ProfileInstallDate` is used as `event_time` when present and parseable. Where this field is missing or unparseable, the record uses collection time as `event_time` and sets `install_date_known: false`.
-- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively so the record remains JSON serializable. If an assembled record would exceed the 920 KiB encoded-size guard, `payload_items` is omitted and the record carries `payload_items_omitted: true` plus `payload_items_bytes`.
+- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively so the record remains JSON serializable. If an assembled record would exceed the 920 KiB encoded-size guard, `payload_items` is omitted and the record carries `payload_items_omitted: true`, `payload_items_bytes` and `evidence_partial: true`.
 - `notable_payload_types` is a pre-filtered subset of `payload_types` highlighting payloads directly relevant to persistence, MDM control, and privilege escalation investigations. It is a convenience field; `payload_types` always contains the complete list of payloads that expose a `PayloadType` string.
 - Per-user profiles (profiles targeting a specific user account) are collected alongside device profiles. The `scope` field distinguishes them: `"device"` for `_computerlevel` profiles, or the username string for user-scoped profiles. The `username` field on the record is set to the username for user-scoped profiles and is empty for device-scoped profiles.
 
@@ -62,13 +76,13 @@ Forensic considerations:
 
 **Source:** profiles command output or Kangal derivation
 
-Parsed `ProfileInstallDate`, in UTC RFC3339. Otherwise collection time, including errors, status, and malformed records.
+Parsed `ProfileInstallDate`, in UTC RFC3339. Otherwise collection time, including `collection_error`, `unparsed_output`, status, and malformed records.
 
 ### `event_time_desc`
 
 **Source:** profiles command output or Kangal derivation
 
-`profile_install_date` for a known install date. `collection_time (install date unknown)` for an unknown profile date. Error/status: `configuration_profiles collection status at collection time`. Malformed scope: `configuration_profiles malformed scope at collection time`. Malformed entry: `configuration_profiles malformed profile entry at collection time`.
+`profile_install_date` for a known install date. `collection_time (install date unknown)` for an unknown profile date. `collection_error`: `collection_time (source error)`. `unparsed_output`: `collection_time (unparsed profiles output)`. Status: `collection_time (status record)`. Malformed scope: `configuration_profiles malformed scope at collection time`. Malformed entry: `configuration_profiles malformed profile entry at collection time`.
 
 ### `data.record_kind`
 
@@ -80,13 +94,9 @@ Derived kind. See Record kinds.
 
 See the status counters.
 
-**collection_error conditions**
-
-A decode failure also gives the output byte count and a text preview.
-
 **collection_status conditions**
 
-Zero `profiles_emitted` alone does not mean no profiles are installed. Check command, decode, context, skip, omission, and count-mismatch fields before you interpret the result.
+Zero `profiles_emitted` alone does not mean no profiles are installed. Check `partial`, `source_errors`, `source_issues`, the `unparsed_output` record and the counters before you interpret the result.
 
 **malformed_scope conditions**
 
@@ -196,9 +206,19 @@ Selected types from `payload_types`. Null when none match. This does not prove t
 
 **Source:** profiles command output or Kangal derivation
 
-True when the original encoded record is more than 920 KiB. Otherwise Kangal does not include this field. Kangal removes `payload_items` in this case.
+True when the original encoded record is more than 920 KiB. Otherwise Kangal does not include this field. Kangal removes `payload_items` in this case and sets `evidence_partial: true`.
 
-Number of profile records with size-based payload omission. Unlike the per-profile field, this is a count.
+### `data.evidence_partial`
+
+**Source:** Kangal derivation
+
+`true` on a `configuration_profile` record when Kangal removed `payload_items` because of the size limit. It is also `true` when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise Kangal does not include this field.
+
+### `data.payload_items_skipped`
+
+**Source:** Kangal derivation
+
+Status counter. Number of profile records without `payload_items` because of the size limit.
 
 ### `data.payload_items_bytes`
 
@@ -210,19 +230,43 @@ Size of the original full encoded record, including all record fields and payloa
 
 **Source:** profiles command output or Kangal derivation
 
-Command/decode failure. Always on `collection_error`, Kangal does not include this field on other kinds.
+The command failure, as `run: <error>`. Only on `collection_error`.
+
+### `data.source`
+
+**Source:** Kangal derivation
+
+The failed source: `profiles`. Only on `collection_error`.
+
+### `data.raw_output`
+
+**Source:** profiles command output
+
+All the command output as text, when it is valid UTF-8. Only on `unparsed_output`.
+
+### `data.raw_output_base64`
+
+**Source:** profiles command output
+
+All the command output bytes in base64, when the output is not valid UTF-8. Only on `unparsed_output`.
 
 ### `data.raw_output_bytes`
 
-**Source:** profiles command output or Kangal derivation
+**Source:** profiles command output
 
-Full stdout byte count. Only on decode failures.
+Full output byte count. Only on `unparsed_output`.
 
-### `data.raw_output_preview`
+### `data.raw_output_sha1`
 
-**Source:** profiles command output or Kangal derivation
+**Source:** profiles command output
 
-UTF-8-safe stdout prefix, up to 512 bytes before invalid UTF-8 replacement. Only on decode failures.
+SHA-1 hex of the output bytes. Only on `unparsed_output`.
+
+### `data.decode_error`
+
+**Source:** Kangal derivation
+
+The plist decode error. Only on `unparsed_output`.
 
 ### `data.parse_error`
 
@@ -235,6 +279,12 @@ Scope conversion error or `profile entry is not a dict`. Always on malformed rec
 **Source:** profiles command output or Kangal derivation
 
 Go type of the malformed source value. Always on malformed records.
+
+### `data.raw_value`
+
+**Source:** profiles command output
+
+The malformed source value. Binary values are base64 strings. Always on malformed records.
 
 ### `data.index`
 
@@ -254,53 +304,42 @@ Command string: `profiles show -all -output stdout-xml`.
 
 Profile records accepted by the output callback.
 
-### `data.scopes_skipped`
+### `data.malformed_scopes_emitted`
 
 **Source:** profiles command output or Kangal derivation
 
-Source scope values that are not arrays.
+`malformed_scope` records: source scope values that are not arrays.
 
-### `data.entries_skipped`
+### `data.malformed_entries_emitted`
 
 **Source:** profiles command output or Kangal derivation
 
-Scope array members that are not profile dictionaries.
+`malformed_profile_entry` records: scope array members that are not profile dictionaries.
+
+### `data.outputs_unparsed_count`
+
+**Source:** Kangal derivation
+
+1 when the command succeeded but its output does not decode. The `unparsed_output` record keeps the output. This count does not set `partial`.
 
 ### `data.payload_entries_skipped`
 
 **Source:** profiles command output or Kangal derivation
 
-Payload errors counted as described below.
+Payload entries that are not in `payload_items`, as described below.
 
-### `data.command_error`
-
-**Source:** profiles command output or Kangal derivation
-
-Command failure. Kangal does not include this field when none occurs.
-
-### `data.decode_error`
+### `data.payload_types_unparsed_count`
 
 **Source:** profiles command output or Kangal derivation
 
-Plist decode failure. Kangal does not include this field when none occurs.
+Payload dictionaries without a non-empty string `PayloadType`. Kangal keeps them in `payload_items`, so this count does not set `partial`.
 
-### `data.context_error`
+### `data.profiles_reported_count`
 
-**Source:** profiles command output or Kangal derivation
-
-Context cancellation/deadline detected during scope/profile iteration. Otherwise Kangal does not include this field.
-
-### `data.profiles_reported`
-
-**Source:** profiles command output or Kangal derivation
+**Source:** profiles command output
 
 Count parsed from the CLI count comment. Kangal does not include this field when unavailable.
-
-### `data.count_mismatch`
-
-**Source:** profiles command output or Kangal derivation
-
-Diagnostic when `profiles_reported` differs from `profiles_emitted + entries_skipped`. Otherwise Kangal does not include this field.
+When it differs from `profiles_emitted + malformed_entries_emitted`, the status has a `count_mismatch` issue.
 
 ### `data`
 
@@ -325,12 +364,12 @@ Kangal converts binary values to base64 strings through nested dictionaries and 
 
 All paths below belong directly to `data` on `collection_status`. There is no nested status object.
 
-The command string and five counters are always included on a status record.
-`payload_entries_skipped` counts each wrong-shape `ProfileItems`, each non-dictionary payload member, and each dictionary without a non-empty string `PayloadType`.
-Kangal keeps the last case in `payload_items`, although it does not enter `payload_types`. A missing `ProfileItems` does not increase the counter.
+The command string and seven counters are always included on a status record.
+`payload_entries_skipped` counts each wrong-shape `ProfileItems` and each non-dictionary payload member. These entries are not in `payload_items`.
+`payload_types_unparsed_count` counts each dictionary without a non-empty string `PayloadType`. Kangal keeps it in `payload_items`, but it does not enter `payload_types`. A missing `ProfileItems` does not increase either counter.
 
-With zero profiles, check all counters and optional error fields. Command/decode failure means profile data is unavailable.
-Skip counts mean some source data could not produce the expected fields. A missing status record leaves run completeness unverified.
+With zero profiles, check `partial`, `source_errors`, `source_issues` and the counters. A command failure means profile data is unavailable. A decode failure keeps the output in an `unparsed_output` record.
+A `_skipped` count above zero means some source data is not in the records, and sets `partial`.
 
 ### `data.payload_items[].payload_type`
 

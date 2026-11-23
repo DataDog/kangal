@@ -1,0 +1,163 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package system
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/DataDog/kangal/internal/collection"
+)
+
+// addHomeDiscovery writes the home discovery outcome to the module status
+// (ACQ-6, OUT-4). It adds accounts_excluded, homes_excluded and one issue
+// for each other discovery issue. A shared_home or home_without_account
+// issue loses no evidence, so it does not set partial. A failed source
+// (dscl, /Users) is not written here: emitHomeDiscoveryFailures writes it
+// to source_errors and emits its collection_error record.
+func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
+	accountsExcluded, homesExcluded := 0, 0
+	for _, issue := range issues {
+		switch issue.Reason {
+		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "users_dir_unreadable":
+			// emitHomeDiscoveryFailures records a failed source.
+		case "missing_home", "var_empty_home", "relative_home", "home_absent":
+			accountsExcluded++
+		case "users_shared", "users_entry_not_directory":
+			homesExcluded++
+		case "shared_home":
+			st.Issue(sharedHomeIssue(issue))
+		default:
+			st.Issue(collection.Issue{Kind: issue.Reason, Path: issue.Home, Error: issue.ParseError, Account: issue.Account})
+		}
+	}
+	st.Add("accounts_excluded", accountsExcluded)
+	st.Add("homes_excluded", homesExcluded)
+}
+
+// emitHomeDiscoveryFailures records each failed discovery source with
+// st.SourceFailure (R1, OUT-7): a source_errors entry and a collection_error
+// record. The source is "dscl" or the users directory path, and the error
+// text is "<stage>: <error>". The record has the status envelope.
+//
+// When ctx is done, it emits no record and returns context.Cause(ctx). A
+// failure that the cancellation caused (collection.CancelledFailure) is not
+// a source failure (R12): it writes nothing, and Finish records the cancel
+// cause. The text of another failure still goes to source_errors, so no
+// failure text is lost.
+func emitHomeDiscoveryFailures(ctx context.Context, st *collection.Status, issues []dsclDiscoveryIssue) error {
+	failures := homeDiscoveryFailures(issues)
+	sources := slices.Sorted(maps.Keys(failures))
+	if ctx.Err() != nil {
+		for _, source := range sources {
+			issue := failures[source]
+			if collection.CancelledFailure(ctx, errors.New(issue.failureError())) {
+				continue
+			}
+			st.SourceError(source, issue.failureText())
+		}
+		return context.Cause(ctx)
+	}
+	for _, source := range sources {
+		issue := failures[source]
+		if err := st.SourceFailure(source, issue.failurePath(), issue.failureStage(), errors.New(issue.ParseError)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dsclFailureKinds maps each failed-dscl reason to its stage name. The
+// stage is the first part of the error text of the failed source.
+var dsclFailureKinds = map[string]string{
+	"dscl_exec_failed":       "exec",
+	"dscl_deadline_exceeded": "deadline",
+	"dscl_decode_failed":     "decode",
+}
+
+// usersDirFailureStage is the stage name of a users directory that cannot
+// be listed.
+const usersDirFailureStage = "list"
+
+// failureStage is the stage name of a failed discovery source.
+func (issue dsclDiscoveryIssue) failureStage() string {
+	if kind := dsclFailureKinds[issue.Reason]; kind != "" {
+		return kind
+	}
+	return usersDirFailureStage
+}
+
+// failurePath is the path of a failed discovery source: the users
+// directory, or "" for dscl.
+func (issue dsclDiscoveryIssue) failurePath() string {
+	if dsclFailureKinds[issue.Reason] != "" {
+		return ""
+	}
+	return issue.Home
+}
+
+// failureText is the source_errors text of a failed discovery source:
+// "<stage>: <error>", as st.SourceFailure writes it.
+func (issue dsclDiscoveryIssue) failureText() string {
+	return issue.failureStage() + ": " + issue.failureError()
+}
+
+// failureError is the error text of a failed discovery source, or the text
+// that st.SourceFailure writes for an empty error.
+func (issue dsclDiscoveryIssue) failureError() string {
+	if issue.ParseError == "" {
+		return "the source failed without error text"
+	}
+	return issue.ParseError
+}
+
+// homeDiscoveryFailures returns each failed discovery source, keyed "dscl"
+// or "/Users". Either one is a failed source (ACQ-6, OUT-7): every consumer
+// emits a collection_error record for it and continues with the union homes.
+func homeDiscoveryFailures(issues []dsclDiscoveryIssue) map[string]dsclDiscoveryIssue {
+	failures := map[string]dsclDiscoveryIssue{}
+	for _, issue := range issues {
+		switch {
+		case dsclFailureKinds[issue.Reason] != "":
+			failures["dscl"] = issue
+		case issue.Reason == "users_dir_unreadable":
+			failures["/Users"] = issue
+		}
+	}
+	return failures
+}
+
+// sharedHomeIssue is the one form of a shared_home issue for every module
+// (ACQ-6). Path is the home as home discovery reports it: the module does
+// not change it to the /private form. Account is the name of the account
+// that Kangal did not collect the home for, when it has one. The error text
+// is never empty and names that account.
+func sharedHomeIssue(issue dsclDiscoveryIssue) collection.Issue {
+	return collection.Issue{
+		Kind:    "shared_home",
+		Path:    issue.Home,
+		Account: issue.Account,
+		Error:   "another account uses this home, so Kangal collects it once, for that account, and not again for " + sharedHomeAccount(issue),
+	}
+}
+
+// sharedHomeAccount names the account that Kangal did not collect a shared
+// home for: the label of the module (in ParseError), the account name, or
+// the raw UID.
+func sharedHomeAccount(issue dsclDiscoveryIssue) string {
+	switch {
+	case issue.ParseError != "":
+		return issue.ParseError
+	case issue.Account != "":
+		return issue.Account
+	case strings.TrimSpace(issue.UIDRaw) != "":
+		return "uid " + issue.UIDRaw
+	}
+	return "an unidentified account"
+}

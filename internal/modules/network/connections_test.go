@@ -8,11 +8,14 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -340,11 +343,11 @@ func assertConnectionsStatus(t *testing.T, recs []types.Record) {
 	if status[0].Data["sockets_emitted"] != 4 {
 		t.Errorf("sockets_emitted = %v, want 4", status[0].Data["sockets_emitted"])
 	}
-	if status[0].Data["malformed_records"] != 0 {
-		t.Errorf("malformed_records = %v, want 0", status[0].Data["malformed_records"])
+	if status[0].Data["malformed_emitted"] != 0 {
+		t.Errorf("malformed_emitted = %v, want 0", status[0].Data["malformed_emitted"])
 	}
-	if status[0].Data["process_paths_cached"] != 2 {
-		t.Errorf("process_paths_cached = %v, want 2", status[0].Data["process_paths_cached"])
+	if status[0].Data["process_paths_cached_count"] != 2 {
+		t.Errorf("process_paths_cached_count = %v, want 2", status[0].Data["process_paths_cached_count"])
 	}
 }
 
@@ -358,10 +361,28 @@ func TestNetworkConnectionsProcessPathErrorIsSoft(t *testing.T) {
 	}
 	socket := requireKindRecord(t, recs, "socket")
 	requireAbsent(t, socket.Data, "process_executable_path")
+	// The process path lookup is enrichment (R20): the socket records are
+	// complete, so its failure is an enrichment issue, not a source failure.
+	if errRecs := recordsByKind(recs, collection.ErrorRecordKind); len(errRecs) != 0 {
+		t.Errorf("collection_error records = %d, want 0", len(errRecs))
+	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[processPathSource] == "" {
-		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
+	requireEnrichmentIssue(t, status, "lsof path lookup failed")
+}
+
+// requireEnrichmentIssue checks that a failed process path lookup is one
+// enrichment issue and that the status is not partial.
+func requireEnrichmentIssue(t *testing.T, status types.Record, text string) {
+	t.Helper()
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want none for a failed enrichment", status.Data["source_errors"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status.Data["partial"])
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "enrichment" || issues[0]["path"] != processPathSource || issues[0]["error"] != "run: "+text {
+		t.Errorf("source_issues = %#v, want one enrichment issue for the process path lookup", issues)
 	}
 }
 
@@ -382,12 +403,9 @@ func TestNetworkConnectionsProcessPathPartialErrorPreservesPaths(t *testing.T) {
 		t.Fatalf("process_executable_path_source = %v, want %s", socket.Data["process_executable_path_source"], processPathSource)
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[processPathSource] == "" {
-		t.Fatalf("source_errors = %#v, want process path source error", status.Data["source_errors"])
-	}
-	if status.Data["process_paths_cached"] != 1 {
-		t.Fatalf("process_paths_cached = %v, want 1", status.Data["process_paths_cached"])
+	requireEnrichmentIssue(t, status, "lsof path lookup failed")
+	if status.Data["process_paths_cached_count"] != 1 {
+		t.Fatalf("process_paths_cached_count = %v, want 1", status.Data["process_paths_cached_count"])
 	}
 }
 
@@ -408,25 +426,30 @@ func TestNetworkConnectionsProcessPathMalformedFragmentsAreSurfaced(t *testing.T
 		t.Fatalf("process_executable_path = %v, want /usr/local/bin/server", socket.Data["process_executable_path"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[processPathSource] != "one or more unparsed process path fragments" {
-		t.Fatalf("source_errors = %#v, want process path parse issue", status.Data["source_errors"])
+	// The records keep the raw fields, so no evidence is missing (R4).
+	if status.Data["partial"] != false {
+		t.Fatalf("partial = %v, want false: the raw fields are kept", status.Data["partial"])
 	}
-	issues, ok := status.Data["process_path_parse_errors"].([]map[string]any)
-	if !ok || len(issues) != 4 {
-		t.Fatalf("process_path_parse_errors = %#v, want four issues", status.Data["process_path_parse_errors"])
+	if status.Data["malformed_process_paths_emitted"] != 4 {
+		t.Fatalf("malformed_process_paths_emitted = %v, want 4", status.Data["malformed_process_paths_emitted"])
 	}
-	if issues[0]["parse_error"] != "process_id_raw is not an integer" {
-		t.Fatalf("first parse_error = %v, want invalid pid", issues[0]["parse_error"])
+	if len(recordsByKind(recs, "collection_error")) != 0 {
+		t.Fatal("a malformed fragment is not a failed source: want no collection_error")
 	}
-	if issues[1]["parse_error"] != "path field without valid process id" {
-		t.Fatalf("second parse_error = %v, want orphaned path", issues[1]["parse_error"])
+	errRecs := recordsByKind(recs, "malformed_process_path")
+	if len(errRecs) != 4 {
+		t.Fatalf("malformed_process_path records = %d, want one per fragment", len(errRecs))
 	}
-	if issues[2]["parse_error"] != "file descriptor without process text path" {
-		t.Fatalf("third parse_error = %v, want pathless fd", issues[2]["parse_error"])
+	want := []string{
+		"process_id_raw is not an integer",
+		"path field without valid process id",
+		"file descriptor without process text path",
+		"path field for non-text file descriptor",
 	}
-	if issues[3]["parse_error"] != "path field for non-text file descriptor" {
-		t.Fatalf("fourth parse_error = %v, want non-text fd", issues[3]["parse_error"])
+	for i, reason := range want {
+		if errRecs[i].Data["parse_error"] != reason || errRecs[i].Data["raw_fields"] == nil || errRecs[i].Data["source"] != processPathSource {
+			t.Fatalf("malformed_process_path %d = %#v, want %q with raw_fields", i, errRecs[i].Data, reason)
+		}
 	}
 }
 
@@ -446,9 +469,15 @@ func TestNetworkConnectionsSourceWarning(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	warnings, ok := status.Data["source_warnings"].(map[string]string)
-	if !ok || warnings[lsofConnectionsSource] != "lsof warning" {
-		t.Fatalf("source_warnings = %#v, want lsof warning", status.Data["source_warnings"])
+	issues := statusIssues(status, "stderr")
+	if len(issues) != 1 || issues[0]["path"] != lsofConnectionsSource || issues[0]["error"] != stderrPointer(len("lsof warning"), "lsof_stderr") {
+		t.Fatalf("stderr issues = %#v, want a pointer to lsof_stderr", status.Data["source_issues"])
+	}
+	if status.Data["lsof_stderr"] != "lsof warning" {
+		t.Fatalf("lsof_stderr = %v, want lsof warning", status.Data["lsof_stderr"])
+	}
+	if status.Data["partial"] != false {
+		t.Fatalf("partial = %v, want false: stderr of a command that succeeded loses no evidence", status.Data["partial"])
 	}
 }
 
@@ -468,7 +497,7 @@ func TestNetworkConnectionsPartialError(t *testing.T) {
 	}
 	status := requireKindRecord(t, recs, "collection_status")
 	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[lsofConnectionsSource] == "" {
+	if !ok || sourceErrors[lsofTool] == "" {
 		t.Fatalf("source_errors = %#v, want lsof error", status.Data["source_errors"])
 	}
 }
@@ -479,14 +508,16 @@ func TestNetworkConnectionsEmitErrorPreservesSourceError(t *testing.T) {
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	m := stubConnections(out, sourceErr)
 
+	calls := 0
 	err := m.Stream(t.Context(), newTestCollectionRun(m), func(types.Record) error {
+		calls++
 		return emitErr
 	})
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
-	}
 	if !errors.Is(err, emitErr) {
 		t.Fatalf("stream error = %v, want emit error %v", err, emitErr)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls = %d, want 1: no record after a callback failure", calls)
 	}
 }
 
@@ -496,7 +527,9 @@ func TestNetworkConnectionsSourceErrorCancellationPreservesSourceError(t *testin
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
+	var recs []types.Record
 	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		if r.Data["record_kind"] == "collection_error" {
 			cancel()
 		}
@@ -505,9 +538,8 @@ func TestNetworkConnectionsSourceErrorCancellationPreservesSourceError(t *testin
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
-	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
 func TestNetworkConnectionsSourceExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -524,19 +556,22 @@ func TestNetworkConnectionsSourceExecutionCancellationPreservesSourceError(t *te
 		},
 	}
 
-	err := m.Stream(ctx, newTestCollectionRun(m), func(types.Record) error {
-		t.Fatal("no records should emit after source execution cancellation")
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want only the status record after source execution cancellation", len(recs))
 	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	requireSourceError(t, status, lsofTool, sourceErr.Error())
 }
 
-func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(t *testing.T) {
+func TestNetworkConnectionsProcessPathExecutionCancellationPreservesEnrichmentError(t *testing.T) {
 	sourceErr := errors.New("path lookup canceled")
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -551,15 +586,25 @@ func TestNetworkConnectionsProcessPathExecutionCancellationPreservesSourceError(
 		},
 	}
 
-	err := m.Stream(ctx, newTestCollectionRun(m), func(types.Record) error {
-		t.Fatal("no records should emit after process path execution cancellation")
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want only the status record after process path execution cancellation", len(recs))
+	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	// The process path lookup is enrichment (R20): its error text stays in
+	// an enrichment issue.
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if !slices.ContainsFunc(issues, func(issue map[string]any) bool {
+		return issue["kind"] == "enrichment" && issue["error"] == "run: "+sourceErr.Error()
+	}) {
+		t.Fatalf("source_issues = %#v, want the enrichment error", issues)
 	}
 }
 
@@ -607,8 +652,8 @@ func TestNetworkConnectionsMalformedRecord(t *testing.T) {
 		t.Errorf("unknown TCP info field XX = %v, want kept", tcpInfo["XX"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["malformed_records"] != 1 {
-		t.Errorf("malformed_records = %v, want 1", status.Data["malformed_records"])
+	if status.Data["malformed_emitted"] != 1 {
+		t.Errorf("malformed_emitted = %v, want 1", status.Data["malformed_emitted"])
 	}
 }
 
@@ -635,8 +680,8 @@ func TestNetworkConnectionsProcessOnlyFragmentEmitsRaw(t *testing.T) {
 		t.Fatalf("raw_fields.process missing: %#v", raw)
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["malformed_records"] != 1 {
-		t.Fatalf("malformed_records = %v, want 1", status.Data["malformed_records"])
+	if status.Data["malformed_emitted"] != 1 {
+		t.Fatalf("malformed_emitted = %v, want 1", status.Data["malformed_emitted"])
 	}
 }
 
@@ -680,8 +725,8 @@ func TestNetworkConnectionsInvalidEndpointPortPreservesRaw(t *testing.T) {
 		t.Fatalf("parse_error = %v, want invalid local port", socket.Data["parse_error"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["malformed_records"] != 1 {
-		t.Fatalf("malformed_records = %v, want 1", status.Data["malformed_records"])
+	if status.Data["malformed_emitted"] != 1 {
+		t.Fatalf("malformed_emitted = %v, want 1", status.Data["malformed_emitted"])
 	}
 }
 
@@ -719,8 +764,8 @@ func TestNetworkConnectionsWildcardPortsAreValid(t *testing.T) {
 			}
 			requireAbsent(t, socket.Data, "parse_error")
 			status := requireKindRecord(t, recs, "collection_status")
-			if status.Data["malformed_records"] != 0 {
-				t.Errorf("malformed_records = %v, want 0", status.Data["malformed_records"])
+			if status.Data["malformed_emitted"] != 0 {
+				t.Errorf("malformed_emitted = %v, want 0", status.Data["malformed_emitted"])
 			}
 		})
 	}
@@ -768,21 +813,25 @@ func TestNetworkConnectionsCancellationDuringEmit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
-	var emitted int
-	err := m.Stream(ctx, newTestCollectionRun(m), func(types.Record) error {
-		emitted++
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		cancel()
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if emitted != 1 {
-		t.Fatalf("emitted records = %d, want 1 before cancellation", emitted)
+	if got := len(recordsByKind(recs, "socket")); got != 1 {
+		t.Fatalf("socket records = %d, want 1 before cancellation", got)
+	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	if status.Data["sockets_emitted"] != 1 {
+		t.Fatalf("sockets_emitted = %v, want 1", status.Data["sockets_emitted"])
 	}
 }
 
-func TestNetworkConnectionsCancellationAfterLastSocketSkipsStatus(t *testing.T) {
+func TestNetworkConnectionsCancellationAfterLastSocketWritesStatus(t *testing.T) {
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	m := stubConnections(out, nil)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -799,7 +848,98 @@ func TestNetworkConnectionsCancellationAfterLastSocketSkipsStatus(t *testing.T) 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if len(kinds) != 1 || kinds[0] != "socket" {
-		t.Fatalf("emitted kinds = %#v, want only socket before cancellation", kinds)
+	if len(kinds) != 2 || kinds[0] != "socket" || kinds[1] != collection.StatusRecordKind {
+		t.Fatalf("emitted kinds = %#v, want socket, then the cancelled status", kinds)
 	}
+}
+
+func TestStatusContractNetworkConnections(t *testing.T) {
+	m := stubConnections(nil, nil)
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "network_connections", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
+}
+
+// TestNetworkConnectionsKeepsStderrAboveStatusLimit checks R17: the status
+// keeps the full stderr of each command in a descriptive key, also when the
+// stderr is larger than the status record limit. Each stderr issue stays in
+// the sample as a short pointer to its key.
+func TestNetworkConnectionsKeepsStderrAboveStatusLimit(t *testing.T) {
+	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
+	lsofStderr := "lsof: " + strings.Repeat("w", 1<<20)
+	pathStderr := "lsof path: " + strings.Repeat("p", 1<<20)
+	m := connectionsModule{
+		lsofRunner: func(_ context.Context, _ time.Duration) (commandResult, error) {
+			return commandResult{stdout: out, stderr: lsofStderr}, nil
+		},
+		pathRunner: func(_ context.Context, _ time.Duration, _ []int) (commandResult, error) {
+			return commandResult{stderr: pathStderr}, nil
+		},
+	}
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	if status.Data["lsof_stderr"] != lsofStderr {
+		t.Errorf("lsof_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["lsof_stderr"])), len(lsofStderr))
+	}
+	if status.Data["process_path_stderr"] != pathStderr {
+		t.Errorf("process_path_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["process_path_stderr"])), len(pathStderr))
+	}
+	for _, key := range []string{"lsof_stderr_base64", "process_path_stderr_base64"} {
+		if v, ok := status.Data[key]; ok {
+			t.Errorf("%s present = %.40v, want absent for valid UTF-8 stderr", key, v)
+		}
+	}
+	if status.Data["source_issue_count"] != 2 {
+		t.Errorf("source_issue_count = %v, want 2", status.Data["source_issue_count"])
+	}
+	requireStderrPointers(t, status, map[string]string{
+		lsofConnectionsSource: stderrPointer(len(lsofStderr), "lsof_stderr"),
+		processPathSource:     stderrPointer(len(pathStderr), "process_path_stderr"),
+	})
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: the status keeps the full stderr", status.Data["partial"])
+	}
+}
+
+// TestNetworkConnectionsKeepsStderrOfFailedCommand checks that a failed
+// command with stderr gets its source_errors entry and its stderr key.
+func TestNetworkConnectionsKeepsStderrOfFailedCommand(t *testing.T) {
+	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
+	lsofStderr := "lsof: WARNING: can't stat() fuse file system\n"
+	pathStderr := "lsof: no such process\n"
+	m := connectionsModule{
+		lsofRunner: func(_ context.Context, _ time.Duration) (commandResult, error) {
+			return commandResult{stdout: out, stderr: lsofStderr}, errors.New("exit status 1")
+		},
+		pathRunner: func(_ context.Context, _ time.Duration, _ []int) (commandResult, error) {
+			return commandResult{stderr: pathStderr}, errors.New("exit status 1")
+		},
+	}
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	requireSourceError(t, status, lsofTool, "run: exit status 1")
+	if status.Data["lsof_stderr"] != lsofStderr {
+		t.Errorf("lsof_stderr = %q, want %q", status.Data["lsof_stderr"], lsofStderr)
+	}
+	if status.Data["process_path_stderr"] != pathStderr {
+		t.Errorf("process_path_stderr = %q, want %q", status.Data["process_path_stderr"], pathStderr)
+	}
+	if got := statusIssues(status, "enrichment"); len(got) != 1 || got[0]["path"] != processPathSource {
+		t.Errorf("enrichment issues = %#v, want one for %s", got, processPathSource)
+	}
+	requireStderrPointers(t, status, map[string]string{
+		lsofConnectionsSource: stderrPointer(len(lsofStderr), "lsof_stderr"),
+		processPathSource:     stderrPointer(len(pathStderr), "process_path_stderr"),
+	})
 }

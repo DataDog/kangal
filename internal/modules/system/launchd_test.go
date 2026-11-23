@@ -24,12 +24,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"howett.net/plist"
-
-	"github.com/DataDog/kangal/internal/collection"
-	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestEmitLaunchdRecordUsesSharedArtifactEnrichment(t *testing.T) {
@@ -1266,8 +1266,9 @@ func TestDiscoverHomesSharedHomeLowestUID(t *testing.T) {
 	if !reflect.DeepEqual(issues, want) {
 		t.Fatalf("issues = %+v, want the other account as %+v", issues, want)
 	}
-	// The status entry carries it as account; error stays error text only.
-	if got := summarizeHomeDiscovery(issues).sourceIssues; !reflect.DeepEqual(got, []map[string]any{{"kind": "shared_home", "path": shared, "error": "", "account": "bob"}}) {
+	// The status entry carries it as account, and the error text is never
+	// empty (one shared_home form for every module).
+	if got := addHomeDiscoveryStatus(t, issues)["source_issues"]; !reflect.DeepEqual(got, []map[string]any{{"kind": "shared_home", "path": shared, "error": "another account uses this home, so Kangal collects it once, for that account, and not again for bob", "account": "bob"}}) {
 		t.Errorf("source_issues = %v, want the account under account", got)
 	}
 }
@@ -1306,7 +1307,17 @@ func TestDiscoverHomesFallbackKeepsUsersDirError(t *testing.T) {
 	}
 }
 
-// Each discovery issue reaches a status record under its ACQ-6 class.
+// addHomeDiscoveryStatus runs addHomeDiscovery on a new status and returns
+// the data of the status record.
+func addHomeDiscoveryStatus(t *testing.T, issues []dsclDiscoveryIssue) map[string]any {
+	t.Helper()
+	var recs []types.Record
+	st := newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
+	addHomeDiscovery(st, issues)
+	return finishTestStatus(t, st, &recs)
+}
+
+// Each discovery issue reaches the status record under its ACQ-6 class.
 func TestHomeDiscoveryStatusClasses(t *testing.T) {
 	var issues []dsclDiscoveryIssue
 	for _, reason := range []string{
@@ -1318,20 +1329,29 @@ func TestHomeDiscoveryStatusClasses(t *testing.T) {
 	} {
 		issues = append(issues, dsclDiscoveryIssue{Home: "/h/" + reason, Reason: reason, ParseError: reason + " error"})
 	}
-	got := summarizeHomeDiscovery(issues)
-	if got.accountsSkipped != 4 || got.homesSkipped != 2 || !got.partial || !got.ran {
-		t.Errorf("summary = %+v, want accounts_skipped 4, homes_skipped 2, partial, ran", got)
+	data := addHomeDiscoveryStatus(t, issues)
+	if data["accounts_excluded"] != 4 || data["homes_excluded"] != 2 || data["partial"] != true {
+		t.Errorf("status = %#v, want accounts_excluded 4, homes_excluded 2, partial", data)
 	}
 	var kinds []string
-	for _, entry := range got.sourceIssues {
+	entries, _ := data["source_issues"].([]map[string]any)
+	for _, entry := range entries {
 		kinds = append(kinds, entry["kind"].(string))
-		if entry["path"] != "/h/"+entry["kind"].(string) || entry["error"] != entry["kind"].(string)+" error" {
+		wantError := entry["kind"].(string) + " error"
+		if entry["kind"] == "shared_home" {
+			wantError = sharedHomeIssue(dsclDiscoveryIssue{ParseError: wantError}).Error
+		}
+		if entry["path"] != "/h/"+entry["kind"].(string) || entry["error"] != wantError {
 			t.Errorf("source issue = %+v, want {kind, path, error}", entry)
 		}
 	}
-	// Both failed sources (dscl, /Users) are source_errors, not source_issues.
+	// Both failed sources (dscl, /Users) go to emitHomeDiscoveryFailures,
+	// not to source_issues.
 	if want := []string{"shared_home", "home_without_account", "unusable_uid", "home_symlink", "home_not_directory", "home_unreadable", "unlisted_home_symlink"}; !reflect.DeepEqual(kinds, want) {
 		t.Errorf("source issue kinds = %v, want %v", kinds, want)
+	}
+	if _, present := data["source_errors"]; present {
+		t.Errorf("source_errors = %#v, want none from addHomeDiscovery", data["source_errors"])
 	}
 	byReason := func(reasons ...string) []dsclDiscoveryIssue {
 		var out []dsclDiscoveryIssue
@@ -1343,60 +1363,20 @@ func TestHomeDiscoveryStatusClasses(t *testing.T) {
 		return out
 	}
 	// Issues that lose no evidence do not set partial (OUT-4).
-	if s := summarizeHomeDiscovery(byReason("missing_home", "var_empty_home", "relative_home", "home_absent", "users_shared", "users_entry_not_directory", "shared_home", "home_without_account")); s.partial {
-		t.Errorf("summary = %+v, want not partial", s)
-	}
-
-	data := map[string]any{}
-	lost := addHomeDiscoveryOutcome(data, byReason("dscl_exec_failed", "users_dir_unreadable"))
-	want := map[string]any{
-		"accounts_skipped": 0,
-		"homes_skipped":    0,
-		"source_errors":    map[string]any{"dscl": "dscl_exec_failed error", "/Users": "users_dir_unreadable error"},
-	}
-	if !reflect.DeepEqual(data, want) || !lost {
-		t.Errorf("status data = %#v lost = %v, want %#v and lost", data, lost, want)
-	}
-	data = map[string]any{}
-	if lost := addHomeDiscoveryOutcome(data, byReason("missing_home")); lost || data["accounts_skipped"] != 1 {
-		t.Errorf("status data = %#v lost = %v, want accounts_skipped 1 and nothing lost", data, lost)
-	}
-	// Counters that were not measured are not written as 0.
-	data = map[string]any{}
-	homeDiscoveryStatus{}.addTo(data)
-	if len(data) != 0 {
-		t.Errorf("status data = %#v, want no counters when discovery did not run", data)
-	}
-
-	failures := homeDiscoveryFailures(issues)
-	for _, tc := range []struct {
-		source string
-		want   map[string]any
-	}{
-		{"dscl", map[string]any{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "dscl_exec_failed error"}},
-		{"/Users", map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/h/users_dir_unreadable", "error": "users_dir_unreadable error"}},
-	} {
-		rec := homeDiscoveryErrorRecord("launch_items", "system", time.Unix(0, 0).UTC(), tc.source, failures[tc.source])
-		if rec.Module != "launch_items" || rec.Category != "system" || !reflect.DeepEqual(rec.Data, tc.want) {
-			t.Errorf("record = %+v, want data %v", rec, tc.want)
-		}
-	}
-	for reason, kind := range map[string]string{"dscl_deadline_exceeded": "deadline", "dscl_decode_failed": "decode"} {
-		issue := dsclDiscoveryIssue{Reason: reason, ParseError: "e"}
-		if got := homeDiscoveryErrorRecord("m", "c", time.Time{}, "dscl", issue).Data["kind"]; got != kind {
-			t.Errorf("%s kind = %v, want %s", reason, got, kind)
-		}
+	if data := addHomeDiscoveryStatus(t, byReason("missing_home", "var_empty_home", "relative_home", "home_absent", "users_shared", "users_entry_not_directory", "shared_home", "home_without_account")); data["partial"] != false {
+		t.Errorf("status = %#v, want not partial", data)
 	}
 }
 
-// launch_items has no status record: each failed discovery source (dscl,
-// /Users) is still surfaced as one collection_error record (OUT-7), and the
-// run continues. A cancelled run reports its cause, never a dscl failure.
+// Each failed discovery source (dscl, /Users) is one collection_error record
+// (OUT-7) and one source_errors entry, and the run continues. A cancelled
+// run reports its cause, never a dscl failure.
 func TestLaunchdSurfacesDsclFailure(t *testing.T) {
-	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs
+	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir
 	t.Cleanup(func() {
-		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs
+		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides
 	})
+	launchdOverridesDir = t.TempDir()
 	activeGUIUserUID = func() uint64 { return 0 }
 	agents := t.TempDir()
 	if err := os.WriteFile(filepath.Join(agents, "com.example.agent.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
@@ -1412,9 +1392,9 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 		cancel bool
 	}{
 		{name: "dscl failure", issue: dsclDiscoveryIssue{Reason: "dscl_exec_failed", ParseError: "exit status 1"},
-			want: map[string]any{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"}},
+			want: map[string]any{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"}},
 		{name: "users directory failure", issue: dsclDiscoveryIssue{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "permission denied"},
-			want: map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"}},
+			want: map[string]any{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"}},
 		{name: "cancellation", issue: dsclDiscoveryIssue{Reason: "dscl_exec_failed", ParseError: "signal: killed"}, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1428,7 +1408,7 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 			launchdUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) {
 				return nil, []dsclDiscoveryIssue{tc.issue}
 			}
-			recs, err := collectSystemTestModule(ctx, launchdModule{}, nil)
+			recs, status, err := collectLaunchd(t, ctx)
 			if tc.cancel {
 				if !errors.Is(err, cause) || len(recs) != 0 {
 					t.Fatalf("collect = %+v, %v; want no record and the cancellation cause", recs, err)
@@ -1444,6 +1424,10 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 			if recs[1].Data["label"] != "com.example.agent" {
 				t.Errorf("second record = %+v, want the agent record", recs[1])
 			}
+			source, _ := tc.want["source"].(string)
+			if want := map[string]string{source: tc.want["error"].(string)}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+				t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
+			}
 		})
 	}
 }
@@ -1452,10 +1436,11 @@ func TestLaunchdSurfacesDsclFailure(t *testing.T) {
 // a home with no account (ACQ-6): never the account that owns the file's UID
 // today. A global agent outside any home falls back to the file owner.
 func TestLaunchdHomeAttribution(t *testing.T) {
-	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs
+	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir
 	t.Cleanup(func() {
-		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs
+		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides
 	})
+	launchdOverridesDir = t.TempDir()
 	writeAgent := func(dir, label string) {
 		t.Helper()
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1478,7 +1463,7 @@ func TestLaunchdHomeAttribution(t *testing.T) {
 	launchdUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) {
 		return []userHome{{Home: departed, UID: ownerUID(t, departed)}, {Home: alice, UID: 501, Username: "alice"}}, nil
 	}
-	recs, err := collectSystemTestModule(t.Context(), launchdModule{}, nil)
+	recs, _, err := collectLaunchd(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
@@ -1527,7 +1512,7 @@ func TestUserHomesCurrentUserFallbackNameWins(t *testing.T) {
 }
 
 func TestHomeDiscoveryStatusIssueLimit(t *testing.T) {
-	for _, count := range []int{255, 256, 257} {
+	for _, count := range []int{collection.MaxStatusIssues - 1, collection.MaxStatusIssues, collection.MaxStatusIssues + 1} {
 		for _, lostAfterLimit := range []bool{false, true} {
 			t.Run(fmt.Sprintf("count_%d_lost_%t", count, lostAfterLimit), func(t *testing.T) {
 				issues := make([]dsclDiscoveryIssue, count)
@@ -1538,16 +1523,20 @@ func TestHomeDiscoveryStatusIssueLimit(t *testing.T) {
 					issues[len(issues)-1].Reason = "home_unreadable"
 				}
 				issues = append(issues, dsclDiscoveryIssue{Reason: "missing_home"}, dsclDiscoveryIssue{Reason: "users_shared"})
-				data := map[string]any{}
-				lost := addHomeDiscoveryOutcome(data, issues)
-				if got := len(data["source_issues"].([]map[string]any)); got != min(count, 256) {
-					t.Errorf("source_issues length = %d, want %d", got, min(count, 256))
+				data := addHomeDiscoveryStatus(t, issues)
+				if got := len(data["source_issues"].([]map[string]any)); got != min(count, collection.MaxStatusIssues) {
+					t.Errorf("source_issues length = %d, want %d", got, min(count, collection.MaxStatusIssues))
 				}
-				if got := data["source_issues_truncated"] == true; got != (count > 256) {
+				if got := data["source_issues_truncated"] == true; got != (count > collection.MaxStatusIssues) {
 					t.Errorf("source_issues_truncated = %v, count = %d", got, count)
 				}
-				if lost != lostAfterLimit || data["accounts_skipped"] != 1 || data["homes_skipped"] != 1 {
-					t.Errorf("lost = %v, status = %#v; want lost %v and both skipped counts 1", lost, data, lostAfterLimit)
+				if data["source_issue_count"] != count {
+					t.Errorf("source_issue_count = %v, want %d", data["source_issue_count"], count)
+				}
+				// An issue that loses evidence sets partial also when it is
+				// not in the sample.
+				if data["partial"] != lostAfterLimit || data["accounts_excluded"] != 1 || data["homes_excluded"] != 1 {
+					t.Errorf("status = %#v; want partial %v and both excluded counts 1", data, lostAfterLimit)
 				}
 			})
 		}
@@ -1566,5 +1555,113 @@ func TestLaunchdDsclDiscoveryLogsWithSharedPrefix(t *testing.T) {
 
 	if !strings.Contains(logs.String(), `"message":"system: cannot decode dscl plist output"`) {
 		t.Errorf("log = %s, want the shared system prefix", logs.String())
+	}
+}
+
+// setLaunchdFixture points launch_items at the given agent and daemon
+// directories and homes, with no overrides directory. Tests that call it
+// must not call t.Parallel().
+func setLaunchdFixture(t *testing.T, agentDirs, daemonDirs []string, homes []userHome, issues []dsclDiscoveryIssue) {
+	t.Helper()
+	oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides := launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir
+	t.Cleanup(func() {
+		launchdUserHomes, activeGUIUserUID, launchdAgentDirs, launchdDaemonDirs, launchdOverridesDir = oldHomes, oldGUIUID, oldAgentDirs, oldDaemonDirs, oldOverrides
+	})
+	activeGUIUserUID = func() uint64 { return 0 }
+	launchdAgentDirs = func() []string { return agentDirs }
+	launchdDaemonDirs = func() []string { return daemonDirs }
+	launchdUserHomes = func(context.Context) ([]userHome, []dsclDiscoveryIssue) { return homes, issues }
+	launchdOverridesDir = t.TempDir()
+}
+
+// Empty directories give one completed status record. A sink failure on the
+// status record stops the run with that error.
+func TestStatusContractLaunchItems(t *testing.T) {
+	setLaunchdFixture(t, []string{t.TempDir()}, []string{t.TempDir()}, nil, nil)
+	statustest.Completed(t, "launch_items", launchdModule{}, newSystemTestRun(launchdModule{}, nil))
+	statustest.SinkFailure(t, launchdModule{}, newSystemTestRun(launchdModule{}, nil), 1)
+}
+
+// collectLaunchd runs the module, checks its status record and returns the
+// records before the status record and the status record.
+func collectLaunchd(t *testing.T, ctx context.Context) ([]types.Record, types.Record, error) {
+	t.Helper()
+	recs, err := collectSystemTestModule(ctx, launchdModule{}, nil)
+	if verr := statustest.Validate(recs); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	return recs[:len(recs)-1], recs[len(recs)-1], err
+}
+
+// The status record counts the directories and the items. An absent
+// directory is excluded (an excluded_entry record, R6). A plist that does
+// not decode keeps its raw bytes, so it counts in plist_unparsed_count and
+// does not set partial (R4). An override file that does not decode is a
+// failed source (OUT-7): a source_errors entry and a collection_error
+// record.
+func TestLaunchItemsStatusCounters(t *testing.T) {
+	agents := t.TempDir()
+	good := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.example.good</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(agents, "com.example.good.plist"), []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(agents, "com.example.bad.plist")
+	if err := os.WriteFile(badPath, []byte("not a plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absent := filepath.Join(t.TempDir(), "absent")
+	setLaunchdFixture(t, []string{agents}, []string{absent}, nil, nil)
+	overridePath := filepath.Join(launchdOverridesDir, "com.apple.launchd", "overrides.plist")
+	if err := os.MkdirAll(filepath.Dir(overridePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overridePath, []byte("not a plist"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, status, err := collectLaunchd(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	want := map[string]any{
+		"directories_count": 2, "directories_excluded": 1, "items_emitted": 2,
+		"plist_errors": 0, "plist_unparsed_count": 1, "plist_truncated_skipped": 0,
+		"partial": true, "termination": "completed",
+	}
+	for key, value := range want {
+		if status.Data[key] != value {
+			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
+		}
+	}
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if len(sourceErrors) != 1 || !strings.HasPrefix(sourceErrors[overridePath], "decode: ") {
+		t.Errorf("status source_errors = %v, want the decode error of %s", sourceErrors, overridePath)
+	}
+	if _, present := status.Data["source_issues"]; present {
+		t.Errorf("source_issues = %v, want none", status.Data["source_issues"])
+	}
+	if len(recs) != 4 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != overridePath ||
+		recs[3].Data["record_kind"] != "excluded_entry" || recs[3].Data["path"] != absent {
+		t.Fatalf("records = %v, want the override collection_error, two items, then the excluded_entry of %s", recs, absent)
+	}
+	for _, rec := range recs[1:3] {
+		if rec.SourcePath == badPath && (rec.Data["plist_raw_base64"] == nil || rec.Data["evidence_partial"] != nil) {
+			t.Errorf("bad plist record = %v, want plist_raw_base64 and no evidence_partial", rec.Data)
+		}
+	}
+}
+
+// A plist that the directory listed but that lstat cannot read is a failed
+// source (OUT-7): emitLaunchdRecord returns a *launchdPlistStatError and
+// emits nothing, and collect records it with st.SourceFailure.
+func TestEmitLaunchdRecordLstatFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gone.plist")
+	var got []types.Record
+	err := emitLaunchdRecord(t.Context(), path, launchdTarget{Kind: launchdAgent, Username: "alice"}, launchdOverrides{}, nil, nil, nil,
+		resolveStatusWithLaunchctl, func(rec types.Record) error { got = append(got, rec); return nil })
+	var statErr *launchdPlistStatError
+	if !errors.As(err, &statErr) || !errors.Is(err, fs.ErrNotExist) || len(got) != 0 {
+		t.Fatalf("emitLaunchdRecord = %v, records %v; want a *launchdPlistStatError and no record", err, got)
 	}
 }

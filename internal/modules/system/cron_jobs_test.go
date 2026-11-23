@@ -25,6 +25,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -967,13 +969,20 @@ func cronStatus(t *testing.T, recs []types.Record) types.Record {
 	if statuses[0] != len(recs)-1 {
 		t.Fatalf("collection_status is record %d of %d, want it last", statuses[0]+1, len(recs))
 	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("status record: %v", err)
+	}
 	return recs[statuses[0]]
 }
 
 func cronErrors(recs []types.Record) []types.Record {
+	return cronRecordsOfKind(recs, collection.ErrorRecordKind)
+}
+
+func cronRecordsOfKind(recs []types.Record, kind string) []types.Record {
 	var out []types.Record
 	for _, r := range recs {
-		if r.Data["record_kind"] == "collection_error" {
+		if r.Data["record_kind"] == kind {
 			out = append(out, r)
 		}
 	}
@@ -1006,19 +1015,19 @@ func TestCronStreamEmitsCollectionStatus(t *testing.T) {
 	}
 	status := cronStatus(t, recs)
 	checkCronCounters(t, status, map[string]any{
-		"termination":                "completed",
-		"partial":                    false,
-		"records_emitted":            len(recs) - 1,
-		"files_emitted":              2, // user tab + cron.allow
-		"jobs_emitted":               3, // active, commented-out, command-only
-		"crontab_commands_attempted": 1,
-		"crontab_commands_succeeded": 1,
-		"crontab_commands_empty":     0,
-		"crontab_commands_failed":    0,
-		"artifacts_skipped":          3, // etc/crontab, etc/cron.d, cron.deny
-		"read_errors":                0,
-		"scan_errors":                0,
-		"error_records_emitted":      0,
+		"termination":                      "completed",
+		"partial":                          false,
+		"records_emitted":                  len(recs) - 1,
+		"files_emitted":                    2, // user tab + cron.allow
+		"jobs_emitted":                     3, // active, commented-out, command-only
+		"crontab_commands_attempted_count": 1,
+		"crontab_commands_succeeded_count": 1,
+		"crontab_commands_empty_count":     0,
+		"crontab_command_errors":           0,
+		"artifacts_excluded":               3, // etc/crontab, etc/cron.d, cron.deny
+		"read_errors":                      0,
+		"scan_unparsed_count":              0,
+		"error_records_emitted":            0,
 	})
 	if _, ok := status.Data["source_errors"]; ok {
 		t.Errorf("source_errors = %v, want absent", status.Data["source_errors"])
@@ -1040,10 +1049,10 @@ func TestCronStreamMissingSourcesAreNotErrors(t *testing.T) {
 		t.Fatalf("collection_error records = %v, want none for absent sources", errs)
 	}
 	checkCronCounters(t, cronStatus(t, recs), map[string]any{
-		"termination":       "completed",
-		"partial":           false,
-		"records_emitted":   0,
-		"artifacts_skipped": 5,
+		"termination":        "completed",
+		"partial":            false,
+		"records_emitted":    0,
+		"artifacts_excluded": 5,
 	})
 }
 
@@ -1069,12 +1078,15 @@ func TestCronStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 		t.Fatalf("collection_error records = %d, want 1", len(errs))
 	}
 	e := errs[0]
-	if e.Data["source"] != tabs || e.Data["path"] != tabs || e.Data["source_type"] != string(cronSourceUserTab) || e.SourcePath != tabs {
-		t.Errorf("collection_error source/path/source_type/SourcePath = %v/%v/%v/%q, want %s/%s/user_tab/%s",
-			e.Data["source"], e.Data["path"], e.Data["source_type"], e.SourcePath, tabs, tabs, tabs)
+	if e.Data["source_type"] != string(cronSourceUserTab) {
+		t.Errorf("collection_error source_type = %v, want %s", e.Data["source_type"], cronSourceUserTab)
+	}
+	if e.Data["source"] != tabs || e.Data["path"] != tabs || e.SourcePath != tabs {
+		t.Errorf("collection_error source/path/SourcePath = %v/%v/%q, want %s/%s/%s",
+			e.Data["source"], e.Data["path"], e.SourcePath, tabs, tabs, tabs)
 	}
 	errText, _ := e.Data["error"].(string)
-	if !strings.Contains(errText, "permission denied") {
+	if !strings.HasPrefix(errText, "read_dir: ") || !strings.Contains(errText, "permission denied") {
 		t.Errorf("error = %q, want the permission error text", errText)
 	}
 	status := cronStatus(t, recs)
@@ -1082,7 +1094,7 @@ func TestCronStreamUnreadableDirectoryEmitsCollectionError(t *testing.T) {
 		"termination":           "completed",
 		"partial":               true,
 		"error_records_emitted": 1,
-		"artifacts_skipped":     4,
+		"artifacts_excluded":    4,
 	})
 	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
 	if sourceErrors[tabs] != errText {
@@ -1095,8 +1107,9 @@ func TestCronStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T
 	username := reconcileUser(t)
 	if os.Geteuid() == 0 {
 		// Root runs crontab -u only for tab owners, so it needs a tab file.
+		// Kangal must not read it: crontab -l is then the only evidence.
 		// A normal user runs crontab -l without one.
-		writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+		unreadableCronTab(t, dir, username)
 	}
 	setCronTargets(t, cronFixtureTargets(dir))
 	withCrontabRunner(t, func(context.Context, string) (string, string, error) {
@@ -1112,24 +1125,30 @@ func TestCronStreamCrontabFailureWithoutTabFileEmitsCollectionError(t *testing.T
 		t.Fatalf("collection_error records = %d, want 1", len(errs))
 	}
 	e := errs[0]
-	want := "exit status 1: crontab: tmp/crontab.x: Operation not permitted"
-	if e.Data["source"] != "crontab -l (test)" || e.Data["crontab_command_invocation"] != "crontab -l (test)" ||
-		e.Data["username"] != username || e.Data["error"] != want || e.Data["source_type"] != "crontab_command" || e.Username != username {
-		t.Errorf("collection_error data = %v (Username %q)", e.Data, e.Username)
+	want := "crontab -l (test): exit status 1: crontab: tmp/crontab.x: Operation not permitted"
+	if e.Data["source"] != "crontab" || e.Data["error"] != want {
+		t.Errorf("collection_error data = %v", e.Data)
+	}
+	// The record names the account whose crontab -l failed (R10).
+	if e.Username != username || e.Data["username"] != username || e.Data["source_type"] != string(cronSourceCrontabCommand) {
+		t.Errorf("collection_error username = %q, data = %v, want %s and source_type %s", e.Username, e.Data, username, cronSourceCrontabCommand)
 	}
 	if _, ok := e.Data["path"]; ok {
 		t.Errorf("command collection_error has path %v, want none", e.Data["path"])
 	}
+	if outputs := cronRecordsOfKind(recs, cronKindOutput); len(outputs) != 0 {
+		t.Errorf("crontab_output records = %d, want none for a run with no output", len(outputs))
+	}
 	status := cronStatus(t, recs)
 	checkCronCounters(t, status, map[string]any{
-		"termination":                "completed",
-		"partial":                    true,
-		"crontab_commands_attempted": 1,
-		"crontab_commands_failed":    1,
-		"error_records_emitted":      1,
+		"termination":                      "completed",
+		"partial":                          true,
+		"crontab_commands_attempted_count": 1,
+		"crontab_command_errors":           1,
+		"error_records_emitted":            1,
 	})
 	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
-	if sourceErrors["crontab -l (test)"] != want {
+	if sourceErrors["crontab"] != want {
 		t.Errorf("source_errors = %v", status.Data["source_errors"])
 	}
 }
@@ -1155,11 +1174,11 @@ func TestCronStreamNoCrontabIsNotAnError(t *testing.T) {
 		t.Fatalf("collection_error records = %v, want none for no crontab", errs)
 	}
 	checkCronCounters(t, cronStatus(t, recs), map[string]any{
-		"termination":                "completed",
-		"partial":                    false,
-		"crontab_commands_attempted": 1,
-		"crontab_commands_empty":     1,
-		"crontab_commands_failed":    0,
+		"termination":                      "completed",
+		"partial":                          false,
+		"crontab_commands_attempted_count": 1,
+		"crontab_commands_empty_count":     1,
+		"crontab_command_errors":           0,
 	})
 	// The file record keeps crontab_command_error as before.
 	var jobErr string
@@ -1231,12 +1250,12 @@ func TestCronStreamCancelledMidCommand(t *testing.T) {
 		t.Errorf("collection_error records = %v, want none for a cancelled command", errs)
 	}
 	checkCronCounters(t, status, map[string]any{
-		"termination":                "cancelled",
-		"partial":                    true,
-		"crontab_commands_attempted": 1,
-		"crontab_commands_succeeded": 0,
-		"crontab_commands_empty":     0,
-		"crontab_commands_failed":    0,
+		"termination":                      "cancelled",
+		"partial":                          true,
+		"crontab_commands_attempted_count": 1,
+		"crontab_commands_succeeded_count": 0,
+		"crontab_commands_empty_count":     0,
+		"crontab_command_errors":           0,
 	})
 	if status.EventTimeDesc != "collection_time (status record)" {
 		t.Errorf("status EventTimeDesc = %q, want %q", status.EventTimeDesc, "collection_time (status record)")
@@ -1255,13 +1274,19 @@ func TestCronStreamSinkFailure(t *testing.T) {
 		wantCalls  int    // 0: any number
 	}{
 		{name: "file record", wantKind: cronKindFile, wantCalls: 1},
-		{name: "collection_error", crontabErr: true, wantKind: cronKindError, wantCalls: 1},
-		{name: "status record", rejectKind: cronKindStatus, wantKind: cronKindStatus},
+		{name: "collection_error", crontabErr: true, wantKind: collection.ErrorRecordKind, wantCalls: 1},
+		{name: "status record", rejectKind: collection.StatusRecordKind, wantKind: collection.StatusRecordKind},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			username := reconcileUser(t)
-			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			if tc.crontabErr {
+				// crontab -l is the only evidence only when Kangal did not
+				// read the tab file.
+				unreadableCronTab(t, dir, username)
+			} else {
+				writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			}
 			setCronTargets(t, cronFixtureTargets(dir))
 			withCrontabRunner(t, func(context.Context, string) (string, string, error) {
 				return "", "crontab -l (test)", errors.New("exit status 1: crontab: Operation not permitted")
@@ -1290,7 +1315,7 @@ func TestCronStreamSinkFailure(t *testing.T) {
 			if tc.wantCalls != 0 && len(calls) != tc.wantCalls {
 				t.Errorf("sink calls = %d, want %d", len(calls), tc.wantCalls)
 			}
-			if tc.wantKind == cronKindError && rejected.EventTimeDesc != "collection_time (collection error record)" {
+			if tc.wantKind == collection.ErrorRecordKind && rejected.EventTimeDesc != collection.ErrorEventTimeDesc {
 				t.Errorf("error EventTimeDesc = %q", rejected.EventTimeDesc)
 			}
 		})
@@ -1338,16 +1363,17 @@ func TestCronStreamLinkedUnreadableDirectoryGivesOneError(t *testing.T) {
 	status := cronStatus(t, recs)
 	checkCronCounters(t, status, map[string]any{
 		"error_records_emitted": 1,
-		"artifacts_skipped":     1, // one absent path, configured twice
+		"artifacts_excluded":    1, // one absent path, configured twice
 	})
 	if sourceErrors, _ := status.Data["source_errors"].(map[string]string); len(sourceErrors) != 1 {
 		t.Errorf("source_errors = %v, want one entry", status.Data["source_errors"])
 	}
 }
 
-// A crontab -l output that Kangal cannot read to the end gives a
-// collection_error with the full output, and the status record counts it in
-// scan_errors. Records from the parsed part carry scan_error.
+// A crontab -l output that Kangal cannot read to the end keeps the full
+// output in its crontab_output record with scan_error, and the status record
+// counts it in scan_unparsed_count (R4). Records from the parsed part carry
+// scan_error. No collection_error: the command did not fail.
 func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	dir := t.TempDir()
 	username := reconcileUser(t)
@@ -1373,17 +1399,19 @@ func TestCronStreamCrontabOutputScanError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	errs := cronErrors(recs)
-	if len(errs) != 1 {
-		t.Fatalf("collection_error records = %d, want 1", len(errs))
+	if errs := cronErrors(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %d, want none", len(errs))
 	}
-	e := errs[0]
-	if e.Data["source_type"] != "crontab_command" || e.Data["source"] != "crontab -l (test)" ||
-		e.Data["crontab_command_invocation"] != "crontab -l (test)" || e.Data["username"] != username ||
-		e.Data["error"] != readErr.Error() {
-		t.Errorf("collection_error data keys = %v", slices.Sorted(maps.Keys(e.Data)))
+	outputs := cronRecordsOfKind(recs, cronKindOutput)
+	if len(outputs) != 1 {
+		t.Fatalf("crontab_output records = %d, want 1", len(outputs))
 	}
-	checkCronOutputFields(t, e.Data, out)
+	o := outputs[0]
+	if o.Data["crontab_command_invocation"] != "crontab -l (test)" || o.Data["username"] != username ||
+		o.Data["scan_error"] != readErr.Error() {
+		t.Errorf("crontab_output data keys = %v", slices.Sorted(maps.Keys(o.Data)))
+	}
+	checkCronOutputFields(t, o.Data, out)
 
 	var commandOnly, fileJob *types.Record
 	for i, r := range recs {
@@ -1404,12 +1432,12 @@ func TestCronStreamCrontabOutputScanError(t *testing.T) {
 		t.Errorf("file job after the stop point: %v, want the incomplete-output reason", fileJob)
 	}
 	checkCronCounters(t, cronStatus(t, recs), map[string]any{
-		"partial":                    true,
-		"crontab_commands_succeeded": 1,
-		"crontab_commands_failed":    0,
-		"scan_errors":                1,
-		"error_records_emitted":      1,
-		"crontab_outputs_emitted":    1,
+		"partial":                          true,
+		"crontab_commands_succeeded_count": 1,
+		"crontab_command_errors":           0,
+		"scan_unparsed_count":              1,
+		"error_records_emitted":            0,
+		"crontab_outputs_emitted":          1,
 	})
 }
 
@@ -1532,23 +1560,21 @@ func TestCronStreamAccountLookupFailure(t *testing.T) {
 			if !slices.Equal(requested, []string{fallback}) {
 				t.Errorf("crontab -l users = %q, want [%s]", requested, fallback)
 			}
-			var lookupErrs []types.Record
-			for _, r := range cronErrors(recs) {
-				if r.Data["source_type"] == "account_lookup" {
-					lookupErrs = append(lookupErrs, r)
-				}
-			}
+			lookupErrs := cronErrors(recs)
 			if len(lookupErrs) != 1 {
-				t.Fatalf("account_lookup collection_error records = %d, want 1", len(lookupErrs))
+				t.Fatalf("collection_error records = %d, want 1", len(lookupErrs))
 			}
 			lookupErr := lookupErrs[0]
-			if lookupErr.Data["source"] != "user.Current" || lookupErr.Data["uid"] != os.Getuid() ||
-				lookupErr.Data["fallback_name"] != fallback || lookupErr.Data["error"] != tc.wantErr {
-				t.Errorf("account_lookup collection_error data = %v", lookupErr.Data)
+			wantText := fmt.Sprintf("lookup: uid %d, fallback name %q: %s", os.Getuid(), fallback, tc.wantErr)
+			if lookupErr.Data["source_type"] != string(cronSourceAccountLookup) || lookupErr.Data["uid"] != os.Getuid() || lookupErr.Data["fallback_name"] != fallback {
+				t.Errorf("account lookup collection_error data = %v, want source_type, uid and fallback_name", lookupErr.Data)
+			}
+			if lookupErr.Data["source"] != "user.Current" || lookupErr.Data["error"] != wantText {
+				t.Errorf("account lookup collection_error data = %v, want error %q", lookupErr.Data, wantText)
 			}
 			status := cronStatus(t, recs)
 			checkCronCounters(t, status, map[string]any{"partial": true, "termination": "completed"})
-			if sourceErrors, _ := status.Data["source_errors"].(map[string]string); sourceErrors["user.Current"] != tc.wantErr {
+			if sourceErrors, _ := status.Data["source_errors"].(map[string]string); sourceErrors["user.Current"] != wantText {
 				t.Errorf("source_errors = %v", status.Data["source_errors"])
 			}
 		})
@@ -1745,8 +1771,133 @@ func checkCronStderrFields(t *testing.T, data map[string]any, stderr string) {
 	}
 }
 
-// A failed or timed-out crontab -l keeps its stdout and stderr on the
-// collection_error record.
+// unreadableCronTab adds a user tab file for username that Kangal cannot
+// read: a link to a file that does not exist. It works as root too.
+func unreadableCronTab(t *testing.T, dir, username string) {
+	t.Helper()
+	tabs := filepath.Join(dir, "user_tabs")
+	if err := os.MkdirAll(tabs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing-tab"), filepath.Join(tabs, username)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// When Kangal read the user's crontab file, a failed crontab -l is an
+// enrichment failure (R20): an issue of kind enrichment and a neutral
+// counter, no source error, no collection_error and no partial. The records
+// keep the error text and the command output.
+func TestCronStreamCrontabFailureWithReadTabFileIsEnrichment(t *testing.T) {
+	for _, tc := range []struct {
+		name, script, stdout, wantErr string
+	}{
+		{name: "with output", script: `printf 'partial stdout\n'; printf 'bad thing\n' >&2; exit 2`,
+			stdout: "partial stdout\n", wantErr: "exit status 2: bad thing"},
+		{name: "stderr only", script: `printf 'bad thing\n' >&2; exit 3`, wantErr: "exit status 3: bad thing"},
+		{name: "no output", script: `exit 3`, wantErr: "exit status 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			username := reconcileUser(t)
+			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			setCronTargets(t, cronFixtureTargets(dir))
+			withCrontabScript(t, tc.script)
+
+			recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			status := cronStatus(t, recs)
+			checkCronCounters(t, status, map[string]any{
+				"partial":                          false,
+				"crontab_commands_attempted_count": 1,
+				"crontab_command_errors":           0,
+				"crontab_enrichment_failed_count":  1,
+				"error_records_emitted":            0,
+			})
+			if errs := cronErrors(recs); len(errs) != 0 {
+				t.Errorf("collection_error records = %d, want none", len(errs))
+			}
+			if se, ok := status.Data["source_errors"].(map[string]string); ok && len(se) > 0 {
+				t.Errorf("source_errors = %v, want none", se)
+			}
+			issues, _ := status.Data["source_issues"].([]map[string]any)
+			if len(issues) != 1 || issues[0]["kind"] != "enrichment" || issues[0]["error"] != tc.wantErr || issues[0]["account"] != username {
+				t.Errorf("source_issues = %v, want one enrichment issue with %q for %s", status.Data["source_issues"], tc.wantErr, username)
+			}
+			var job *types.Record
+			for i, r := range recs {
+				if r.Data["record_kind"] == cronKindJob && r.Data["source_type"] == string(cronSourceUserTab) {
+					job = &recs[i]
+				}
+			}
+			if job == nil {
+				t.Fatal("no job record from the tab file")
+			}
+			if tc.stdout == "" && job.Data["crontab_command_error"] != tc.wantErr {
+				t.Errorf("job crontab_command_error = %v, want %q", job.Data["crontab_command_error"], tc.wantErr)
+			}
+			if _, ok := job.Data["evidence_partial"]; ok {
+				t.Errorf("job record has evidence_partial: %v", job.Data)
+			}
+			outputs := cronRecordsOfKind(recs, cronKindOutput)
+			if tc.name == "no output" {
+				if len(outputs) != 0 {
+					t.Errorf("crontab_output records = %d, want 0", len(outputs))
+				}
+				return
+			}
+			if len(outputs) != 1 || outputs[0].Data["crontab_command_error"] != tc.wantErr {
+				t.Fatalf("crontab_output records = %v, want one with the error %q", outputs, tc.wantErr)
+			}
+			if tc.stdout != "" {
+				checkCronOutputFields(t, outputs[0].Data, tc.stdout)
+			}
+		})
+	}
+}
+
+// A failed crontab -l that printed a job missing from the user's crontab
+// file gives evidence that only the failed run has. The command-only record
+// keeps the run error and evidence_partial, so the status is partial (R5),
+// although the failure itself is an enrichment issue.
+func TestCronStreamCrontabFailureWithExtraJobIsPartial(t *testing.T) {
+	dir := t.TempDir()
+	username := reconcileUser(t)
+	writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+	setCronTargets(t, cronFixtureTargets(dir))
+	withCrontabScript(t, `printf '0 7 * * * /opt/a.sh\n5 5 * * * /opt/b.sh\n'; exit 2`)
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"partial":                         true,
+		"crontab_command_errors":          0,
+		"crontab_enrichment_failed_count": 1,
+	})
+	var cmdOnly []types.Record
+	for _, r := range recs {
+		if r.Data["record_kind"] == cronKindJob && r.Data["source_type"] == string(cronSourceCommandOnly) {
+			cmdOnly = append(cmdOnly, r)
+		}
+	}
+	if len(cmdOnly) != 1 {
+		t.Fatalf("command-only records = %d, want 1", len(cmdOnly))
+	}
+	if cmdOnly[0].Data["crontab_command_error"] != "exit status 2" || cmdOnly[0].Data["evidence_partial"] != true {
+		t.Errorf("command-only record = %v, want crontab_command_error and evidence_partial", cmdOnly[0].Data)
+	}
+}
+
+// A failed or timed-out crontab -l that printed output keeps its stdout and
+// stderr on a crontab_output record, and the failure goes to source_errors
+// only (R2). A failed run with no output is a failed source: one
+// collection_error record. Kangal did not read the user's crontab file, so
+// crontab -l is the only evidence.
 func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, stdout, stderr, wantErr string
@@ -1754,14 +1905,14 @@ func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 	}{
 		{name: "exit status", script: `printf 'partial stdout\n'; printf 'bad thing\n' >&2; exit 2`,
 			stdout: "partial stdout\n", stderr: "bad thing\n", wantErr: "exit status 2: bad thing"},
-		{name: "no stderr", script: `exit 3`, wantErr: "exit status 3"},
+		{name: "no output", script: `exit 3`, wantErr: "exit status 3"},
 		{name: "timeout", script: `printf partial; exec /bin/sleep 5`, stdout: "partial", timeout: true,
 			wantErr: "signal: killed (timed out after 50ms: context deadline exceeded)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			username := reconcileUser(t)
-			writeFile(t, filepath.Join(dir, "user_tabs", username), "0 7 * * * /opt/a.sh\n")
+			unreadableCronTab(t, dir, username)
 			setCronTargets(t, cronFixtureTargets(dir))
 			withCrontabScript(t, tc.script)
 			if tc.timeout {
@@ -1774,15 +1925,35 @@ func TestCronStreamCrontabFailureKeepsOutput(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream: %v", err)
 			}
+			status := cronStatus(t, recs)
+			checkCronCounters(t, status, map[string]any{"partial": true, "crontab_command_errors": 1})
+			sourceErrors, _ := status.Data["source_errors"].(map[string]string)
 			errs := cronErrors(recs)
-			if len(errs) != 1 {
-				t.Fatalf("collection_error records = %d, want 1", len(errs))
+			outputs := cronRecordsOfKind(recs, cronKindOutput)
+			if tc.stdout == "" {
+				if len(errs) != 1 || len(outputs) != 0 {
+					t.Fatalf("collection_error/crontab_output records = %d/%d, want 1/0", len(errs), len(outputs))
+				}
+				text, _ := errs[0].Data["error"].(string)
+				if errs[0].Data["source"] != "crontab" || !strings.HasSuffix(text, ": "+tc.wantErr) || sourceErrors["crontab"] != text {
+					t.Errorf("collection_error = %v, source_errors = %v, want the error %q", errs[0].Data, sourceErrors, tc.wantErr)
+				}
+				return
 			}
-			if errs[0].Data["error"] != tc.wantErr {
-				t.Errorf("error = %q, want %q", errs[0].Data["error"], tc.wantErr)
+			if len(errs) != 0 || len(outputs) != 1 {
+				t.Fatalf("collection_error/crontab_output records = %d/%d, want 0/1", len(errs), len(outputs))
 			}
-			checkCronOutputFields(t, errs[0].Data, tc.stdout)
-			checkCronStderrFields(t, errs[0].Data, tc.stderr)
+			o := outputs[0].Data
+			if o["crontab_command_error"] != tc.wantErr {
+				t.Errorf("crontab_command_error = %q, want %q", o["crontab_command_error"], tc.wantErr)
+			}
+			if want := fmt.Sprintf("%s: %s", o["crontab_command_invocation"], tc.wantErr); sourceErrors["crontab"] != want {
+				t.Errorf("source_errors = %v, want crontab: %q", sourceErrors, want)
+			}
+			checkCronOutputFields(t, o, tc.stdout)
+			if tc.stderr != "" {
+				checkCronStderrFields(t, o, tc.stderr)
+			}
 		})
 	}
 }
@@ -1878,4 +2049,54 @@ func TestCronStreamRecordsShareCollectionTime(t *testing.T) {
 			t.Errorf("%v/%v record Collected = %v, want the run collection time %v", r.Data["record_kind"], r.Data["source_type"], r.Collected, want)
 		}
 	}
+}
+
+// A cron file that Kangal cannot read is one failed item: the file record
+// keeps read_error and evidence_partial, and the status gets a read issue
+// and read_errors (R2). No collection_error.
+func TestCronStreamUnreadableFileIsAnItemError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read a mode 000 file")
+	}
+	dir := t.TempDir()
+	tab := filepath.Join(dir, "user_tabs", "alice")
+	writeFile(t, tab, "0 7 * * * /opt/a.sh\n")
+	if err := os.Chmod(tab, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tab, 0o644) })
+	setCronTargets(t, cronFixtureTargets(dir))
+
+	recs, err := collectSystemTestModule(t.Context(), cronJobsModule{crontabDisabled: true}, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if errs := cronErrors(recs); len(errs) != 0 {
+		t.Errorf("collection_error records = %d, want none", len(errs))
+	}
+	files := cronRecordsOfKind(recs, cronKindFile)
+	if len(files) != 1 || files[0].Data["read_error"] == nil || files[0].Data["evidence_partial"] != true {
+		t.Fatalf("file records = %v, want one with read_error and evidence_partial", files)
+	}
+	status := cronStatus(t, recs)
+	checkCronCounters(t, status, map[string]any{
+		"termination":              "completed",
+		"partial":                  true,
+		"read_errors":              1,
+		"evidence_partial_emitted": 1,
+		"source_issue_count":       1,
+	})
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != tab {
+		t.Errorf("source_issues = %v, want one read issue for %s", status.Data["source_issues"], tab)
+	}
+}
+
+// TestCronJobsStatusContract checks the standard collection_status record on
+// an empty fixture: every source is absent and crontab -l does not run.
+func TestCronJobsStatusContract(t *testing.T) {
+	setCronTargets(t, cronFixtureTargets(t.TempDir()))
+	m := cronJobsModule{crontabDisabled: true}
+	statustest.Completed(t, "cron_jobs", m, newTestCollectionRun(m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

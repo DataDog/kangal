@@ -66,13 +66,9 @@ const (
 	shellStartupSourceUserFile   shellStartupSourceType = "user_startup_file"
 	shellStartupSourceSystemFile shellStartupSourceType = "system_startup_file"
 	shellStartupSourceReferenced shellStartupSourceType = "referenced_file"
-	shellStartupSourceStatus     shellStartupSourceType = "collection_status"
 )
 
-const (
-	shellStartupKindFile   = "file"
-	shellStartupKindStatus = "status"
-)
+const shellStartupKindFile = "file"
 
 // Load phases name where in a shell's startup sequence a file is read, so an
 // analyst can reason about when a payload would fire (env files run for every
@@ -255,8 +251,8 @@ func shellStartupTargetsFor(homes []userHome, issues []dsclDiscoveryIssue) shell
 	return t
 }
 
-// shellStartupStats accumulates collection counters surfaced in the status
-// record so an empty or partial result is still documented evidence.
+// shellStartupStats holds the counters of the status record, so an empty or
+// partial result is still documented evidence.
 type shellStartupStats struct {
 	homesScanned         int
 	homesUnreadable      int
@@ -276,12 +272,39 @@ type shellStartupStats struct {
 	symlinkDirsFollowed  int
 	nonRegularFiles      int
 	truncatedFiles       int
+	readlinkErrors       int
+	depthSkipped         int
+	errorRecords         int
 	refCapReached        bool
-	fileErrors           []map[string]any
 }
 
-func (s *shellStartupStats) addFileError(path, errMsg string) {
-	s.fileErrors = append(s.fileErrors, map[string]any{"path": path, "error": errMsg})
+// addTo writes the counters to the status. A read error, a truncated file,
+// a skipped reference and a directory below the depth limit set partial
+// (U6). The issues of the run also set partial.
+func (s *shellStartupStats) addTo(st *collection.Status) {
+	st.Add("homes_scanned_count", s.homesScanned)
+	st.Add("home_read_errors", s.homesUnreadable)
+	st.Add("system_roots_scanned_count", s.systemRootsScanned)
+	st.Add("user_files_emitted", s.userFiles)
+	st.Add("system_files_emitted", s.systemFiles)
+	st.Add("referenced_files_emitted", s.referencedFiles)
+	st.Add("referenced_files_excluded", s.referencedMissing)
+	st.Add("unresolved_references_count", s.unresolvedReferences)
+	st.Add("references_skipped", s.referencesSkipped)
+	st.Add("dirs_scanned_count", s.dirsScanned)
+	st.Add("dirs_excluded", s.dirsAbsent)
+	st.Add("subdirs_recursed_count", s.subdirsRecursed)
+	st.Add("files_excluded", s.filesAbsent)
+	st.Add("read_errors", s.unreadableFiles)
+	st.Add("symlinks_count", s.symlinks)
+	st.Add("symlink_dirs_followed_count", s.symlinkDirsFollowed)
+	st.Add("non_regular_files_count", s.nonRegularFiles)
+	st.Add("truncated_files_skipped", s.truncatedFiles)
+	st.Add("readlink_errors", s.readlinkErrors)
+	st.Add("depth_limit_skipped", s.depthSkipped)
+	st.Add("symlink_dirs_excluded", 0)
+	st.Add("error_records_emitted", s.errorRecords)
+	st.Set("ref_cap_reached", s.refCapReached)
 }
 
 // shellStartupWalk carries state invariant across a single collection run so
@@ -295,22 +318,39 @@ type shellStartupWalk struct {
 	enqueued    map[string]struct{}
 	stats       *shellStartupStats
 	refQueue    []shellTarget
-	fn          func(types.Record) error
+	st          *collection.Status
 }
 
 func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+	collectedAt := time.Now().UTC()
 	w := &shellStartupWalk{
-		collectedAt: time.Now().UTC(),
+		collectedAt: collectedAt,
 		seen:        map[string]struct{}{},
 		enqueued:    map[string]struct{}{},
 		stats:       &shellStartupStats{},
-		fn:          fn,
+		st: collection.NewStatus(collection.StatusEnvelope{
+			Module:      shellStartupModuleName,
+			Category:    shellStartupCategory,
+			Hostname:    cachedHostname(),
+			CollectedAt: collectedAt,
+		}, fn),
 	}
 	log.Debug().Msg("shell_startup_files: starting collection")
 
 	targets := m.resolveTargets(ctx)
 	w.systemRoots = targets.SystemRoots
-	if err := emitHomeDiscoveryFailures(ctx, fn, shellStartupModuleName, shellStartupCategory, w.collectedAt, targets.HomeIssues); err != nil {
+	w.setTargets(ctx, targets)
+	err := w.collect(ctx, targets)
+	w.stats.addTo(w.st)
+	log.Debug().Int("homes_scanned", w.stats.homesScanned).Int("homes_unreadable", w.stats.homesUnreadable).Int("system_roots_scanned", w.stats.systemRootsScanned).Int("user_files", w.stats.userFiles).Int("system_files", w.stats.systemFiles).Int("referenced_files", w.stats.referencedFiles).Int("referenced_missing", w.stats.referencedMissing).Int("unresolved_references", w.stats.unresolvedReferences).Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("subdirs_recursed", w.stats.subdirsRecursed).Int("files_absent", w.stats.filesAbsent).Int("unreadable_files", w.stats.unreadableFiles).Int("symlinks", w.stats.symlinks).Int("symlink_dirs_followed", w.stats.symlinkDirsFollowed).Int("non_regular_files", w.stats.nonRegularFiles).Int("truncated_files", w.stats.truncatedFiles).Msg("shell_startup_files: finished collection")
+	return w.st.Finish(ctx, err)
+}
+
+// collect emits the home discovery failures, then walks the homes, the
+// system roots and the referenced files. It stops on cancellation or a sink
+// failure.
+func (w *shellStartupWalk) collect(ctx context.Context, targets shellStartupTargets) error {
+	if err := emitHomeDiscoveryFailures(ctx, w.st, targets.HomeIssues); err != nil {
 		return err
 	}
 	log.Debug().Int("homes", len(targets.Homes)).Msg("shell_startup_files: resolved targets")
@@ -338,16 +378,7 @@ func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn fu
 	if err := w.drainReferences(ctx); err != nil {
 		return err
 	}
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := w.emitStatus(targets); err != nil {
-		return fmt.Errorf("shell_startup_files: emitting status record: %w", err)
-	}
-
-	log.Debug().Int("homes_scanned", w.stats.homesScanned).Int("homes_unreadable", w.stats.homesUnreadable).Int("system_roots_scanned", w.stats.systemRootsScanned).Int("user_files", w.stats.userFiles).Int("system_files", w.stats.systemFiles).Int("referenced_files", w.stats.referencedFiles).Int("referenced_missing", w.stats.referencedMissing).Int("unresolved_references", w.stats.unresolvedReferences).Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("subdirs_recursed", w.stats.subdirsRecursed).Int("files_absent", w.stats.filesAbsent).Int("unreadable_files", w.stats.unreadableFiles).Int("symlinks", w.stats.symlinks).Int("symlink_dirs_followed", w.stats.symlinkDirsFollowed).Int("non_regular_files", w.stats.nonRegularFiles).Int("truncated_files", w.stats.truncatedFiles).Msg("shell_startup_files: finished collection")
-	return nil
+	return ctx.Err()
 }
 
 // processHome checks each well-known startup file for a user (zsh files under
@@ -358,11 +389,14 @@ func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn fu
 // record per filename). This is the common signal that the collection needs
 // Full Disk Access or root for another user's home.
 func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
-	zdotdir := w.resolveZDotDir(h.Home)
+	zdotdir, err := w.resolveZDotDir(ctx, h.Home)
+	if err != nil {
+		return err
+	}
 	log.Debug().Msg("shell_startup_files: checking home directory")
 
 	candidates := w.userCandidates(h, zdotdir)
-	for _, t := range candidates {
+	for i, t := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -382,12 +416,14 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 			// readable files directly under the home are still collected.
 			if errors.Is(err, fs.ErrPermission) && filepath.Dir(t.path) == filepath.Clean(h.Home) {
 				w.stats.homesUnreadable++
-				w.stats.addFileError(h.Home, err.Error())
 				log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: home directory not searchable; surfacing once and skipping its candidates (needs Full Disk Access or root)")
-				return w.emitHomeUnreadable(h, err.Error(), candidates)
+				// The home is a whole source (R2). The failure keeps the
+				// account and the candidate paths that the run did not
+				// check (R10).
+				return w.homeFailure(ctx, h, err, candidates[i:])
 			}
 			w.stats.unreadableFiles++
-			w.stats.addFileError(t.path, err.Error())
+			w.readIssue(t, err.Error())
 			log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: candidate unreadable; emitting partial record")
 			if emitErr := w.emitUnreadable(t, err.Error()); emitErr != nil {
 				return emitErr
@@ -467,8 +503,10 @@ func (w *shellStartupWalk) processSystemRoot(ctx context.Context, root string) e
 		pattern := filepath.Join(root, s.name+"_*")
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
-			w.stats.addFileError(pattern, err.Error())
 			log.Debug().Err(err).Msg("shell_startup_files: glob failed; surfacing in status")
+			if err := w.sourceFailure(ctx, pattern, "glob", err); err != nil {
+				return err
+			}
 			continue
 		}
 		for _, m := range matches {
@@ -516,7 +554,7 @@ func (w *shellStartupWalk) processTarget(ctx context.Context, t shellTarget) err
 			return nil
 		}
 		w.stats.unreadableFiles++
-		w.stats.addFileError(t.path, err.Error())
+		w.readIssue(t, err.Error())
 		log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: candidate unreadable; emitting partial record")
 		return w.emitUnreadable(t, err.Error())
 	}
@@ -558,7 +596,12 @@ func (w *shellStartupWalk) drainReferences(ctx context.Context) error {
 			// see exactly which referenced files were not collected, rather than
 			// inferring it from a parent's sourced_references list.
 			for _, skipped := range w.refQueue[i:] {
-				w.stats.addFileError(skipped.path, fmt.Sprintf("not collected: referenced-file cap (%d) reached; referenced_by=%s", maxShellStartupRefFiles, skipped.referencedBy))
+				w.stats.referencesSkipped++
+				msg := fmt.Sprintf("not collected: referenced-file cap (%d) reached; referenced_by=%s", maxShellStartupRefFiles, skipped.referencedBy)
+				w.st.Issue(collection.Issue{Kind: "reference_cap", Path: skipped.path, Error: msg, Account: skipped.username})
+				if err := w.emitUncollected(skipped, "skip_reason", msg); err != nil {
+					return err
+				}
 			}
 			break
 		}
@@ -582,9 +625,15 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 		return err
 	}
 	if depth > maxShellStartupWalkDepth {
-		w.stats.addFileError(dir, "max recursion depth reached")
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: max directory recursion depth reached; not descending further")
-		return nil
+		// A limit leaves the directory out (U5): partial, no collection_error.
+		// The directory has its own item record with skip_reason (R11).
+		w.stats.depthSkipped++
+		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxShellStartupWalkDepth)
+		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg, Account: tmpl.username})
+		skipped := tmpl
+		skipped.path = dir
+		return w.emitUncollected(skipped, "skip_reason", msg)
 	}
 
 	// Lstat (no-follow) before reading so we can detect symlinked directories
@@ -599,21 +648,17 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 				log.Debug().Str("path", dir).Msg("shell_startup_files: directory not present; skipping")
 				return nil
 			}
-			w.stats.addFileError(dir, "subdirectory vanished during walk (TOCTOU): "+err.Error())
 			log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("shell_startup_files: subdirectory disappeared mid-walk (TOCTOU); contents not collected")
-			return nil
+			return w.sourceFailure(ctx, dir, "lstat", fmt.Errorf("subdirectory vanished during walk (TOCTOU): %w", err))
 		}
-		w.stats.addFileError(dir, err.Error())
 		log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("shell_startup_files: directory unreadable; surfacing in status and skipping")
-		return nil
+		return w.sourceFailure(ctx, dir, "lstat", err)
 	}
 	if di.Mode()&os.ModeSymlink != 0 {
 		target, readlinkErr := os.Readlink(dir)
 		if readlinkErr != nil {
-			detail := fmt.Sprintf("directory is a symbolic link (target unreadable: %v); not followed", readlinkErr)
-			w.stats.addFileError(dir, detail)
 			log.Debug().Str("path", dir).Int("depth", depth).Err(readlinkErr).Msg("shell_startup_files: directory is a symbolic link; target unreadable, not followed")
-			return nil
+			return w.sourceFailure(ctx, dir, "readlink", readlinkErr)
 		}
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(filepath.Dir(dir), target)
@@ -621,27 +666,32 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 		target = filepath.Clean(target)
 		// Stat through the link to confirm the target is a directory and get its mode.
 		realDi, statErr := os.Stat(dir)
+		if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			log.Debug().Str("path", dir).Int("depth", depth).Err(statErr).Msg("shell_startup_files: directory is a symbolic link; target unreadable, not followed")
+			return w.sourceFailure(ctx, dir, "stat", statErr)
+		}
 		if statErr != nil || !realDi.IsDir() {
-			detail := fmt.Sprintf("directory is a symbolic link to %q; target is not a directory; not followed", target)
-			w.stats.addFileError(dir, detail)
 			log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: directory is a symbolic link to a non-directory; not followed")
-			return nil
+			// A link to a file or to no file is not a directory that a shell
+			// reads, so the walk leaves it out by design (R6).
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return w.st.Excluded("symlink_dirs_excluded", dir, fmt.Sprintf("directory is a symbolic link to %q; target is not a directory; not followed", target))
 		}
 		w.stats.symlinkDirsFollowed++
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: directory is a symbolic link; following into target")
 		di = realDi
 	}
 	if !di.IsDir() {
-		w.stats.addFileError(dir, "configured path is not a directory")
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: configured path is not a directory; skipping")
-		return nil
+		return w.sourceFailure(ctx, dir, "lstat", errors.New("configured path is not a directory"))
 	}
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		w.stats.addFileError(dir, err.Error())
 		log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("shell_startup_files: directory unreadable; surfacing in status and skipping")
-		return nil
+		return w.sourceFailure(ctx, dir, "read_dir", err)
 	}
 	if depth == 0 {
 		w.stats.dirsScanned++
@@ -658,7 +708,7 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 		fi, err := os.Lstat(path)
 		if err != nil {
 			w.stats.unreadableFiles++
-			w.stats.addFileError(path, err.Error())
+			w.readIssue(t, err.Error())
 			log.Debug().Str("path", path).Err(err).Msg("shell_startup_files: entry unreadable; emitting partial record")
 			if emitErr := w.emitUnreadable(t, err.Error()); emitErr != nil {
 				return emitErr
@@ -727,7 +777,9 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 			// Readlink failed: the target (the code that runs) is unknown. Surface
 			// it rather than silently implying a metadata-only-symlink with no target.
 			data["read_error"] = "entry is a symbolic link; readlink failed — target unresolved and not captured"
-			w.stats.addFileError(t.path, "symlink target unresolved (readlink failed); not captured")
+			data["evidence_partial"] = true
+			w.stats.readlinkErrors++
+			w.st.Issue(collection.Issue{Kind: "readlink", Path: t.path, Error: "symlink target unresolved (readlink failed); not captured", Account: t.username})
 		default:
 			target := meta.Symlink
 			if !filepath.IsAbs(target) {
@@ -758,7 +810,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		} else {
 			log.Debug().Str("path", t.path).Msg("shell_startup_files: entry is a symlink; emitting metadata-only record (target not captured)")
 		}
-		if err := w.fn(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
+		if err := w.st.Emit(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
 			return err
 		}
 		if child != nil {
@@ -772,7 +824,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		data["integrity_issues"] = []string{"non_regular_file"}
 		data["read_error"] = "entry is not a regular file; content not read"
 		log.Debug().Str("path", t.path).Msg("shell_startup_files: entry is not a regular file; emitting metadata-only record")
-		return w.fn(w.record(meta, eventTime, eventDesc, t, data))
+		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
 	content, truncated, openIssues, readErr := readAtOutputSpoolFileNoFollow(t.path, fi, maxShellStartupFileBytes)
@@ -781,15 +833,19 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 	}
 	if readErr != nil {
 		w.stats.unreadableFiles++
-		w.stats.addFileError(t.path, readErr.Error())
+		w.readIssue(t, readErr.Error())
 		data["read_error"] = readErr.Error()
+		data["evidence_partial"] = true
 		log.Debug().Str("path", t.path).Err(readErr).Msg("shell_startup_files: file content unreadable; emitting partial record")
-		return w.fn(w.record(meta, eventTime, eventDesc, t, data))
+		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
 	setShellStartupContent(data, content, truncated)
 	if truncated {
 		w.stats.truncatedFiles++
+		// The record keeps only a prefix of the file (R5).
+		data["evidence_partial"] = true
+		w.st.Issue(collection.Issue{Kind: "file_truncated", Path: t.path, Error: fmt.Sprintf("content truncated at %d bytes of %d; source directives may be incomplete", maxShellStartupFileBytes, fi.Size()), Account: t.username})
 		// A directive (or env assignment) past the cap cannot be seen, so mark
 		// the reference set as possibly incomplete rather than implying it is whole.
 		data["directives_possibly_incomplete"] = true
@@ -815,7 +871,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		log.Debug().Str("path", t.path).Int("content_size", len(content)).Int("sourced_refs", len(children)).Msg("shell_startup_files: read file content; emitting record")
 	}
 
-	if err := w.fn(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
+	if err := w.st.Emit(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
 		return err
 	}
 	for _, c := range children {
@@ -939,25 +995,33 @@ func (w *shellStartupWalk) resolveReferences(parent shellTarget, content []byte)
 // assignment (zsh reads its per-user dotfiles from $ZDOTDIR, defaulting to the
 // home). This catches the evasion where dotfiles are relocated outside $HOME.
 // Best-effort: any read/parse failure falls back to the home directory.
-func (w *shellStartupWalk) resolveZDotDir(home string) string {
+//
+// A read failure other than an absent file is a collection_error record. The
+// returned error is non-nil only on cancellation or a sink failure.
+func (w *shellStartupWalk) resolveZDotDir(ctx context.Context, home string) (string, error) {
 	zdotdir := home
-	probe := func(path string) {
+	probe := func(path string) error {
 		content, err := readShellFileBestEffort(path)
 		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				w.stats.addFileError(path, "ZDOTDIR lookup failed: "+err.Error())
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
 			}
-			return
+			return w.sourceFailure(ctx, path, "zdotdir_lookup", err)
 		}
 		if v, ok := parseZDotDirAssignment(content, home); ok {
 			zdotdir = v
 		}
+		return nil
 	}
 	for _, root := range w.systemRoots {
-		probe(filepath.Join(root, "zshenv"))
+		if err := probe(filepath.Join(root, "zshenv")); err != nil {
+			return home, err
+		}
 	}
-	probe(filepath.Join(home, ".zshenv"))
-	return zdotdir
+	if err := probe(filepath.Join(home, ".zshenv")); err != nil {
+		return home, err
+	}
+	return zdotdir, nil
 }
 
 // shellStartupDedupeKey resolves real files to a canonical path so the same
@@ -1036,13 +1100,22 @@ func (w *shellStartupWalk) record(meta fileMetadata, eventTime time.Time, eventD
 // lstat'd, so the path is preserved even without metadata. No event time exists,
 // and the path is audit evidence.
 func (w *shellStartupWalk) emitUnreadable(t shellTarget, errMsg string) error {
+	return w.emitUncollected(t, "read_error", errMsg)
+}
+
+// emitUncollected emits a partial record for one item that the run does not
+// collect: field (read_error or skip_reason) holds the cause, and
+// evidence_partial is true (R2). The record keeps the path and the labels of
+// t.
+func (w *shellStartupWalk) emitUncollected(t shellTarget, field, msg string) error {
 	data := map[string]any{
-		"source_type": string(t.sourceType),
-		"record_kind": shellStartupKindFile,
-		"scope":       t.scope,
-		"path":        t.path,
-		"filename":    filepath.Base(t.path),
-		"read_error":  errMsg,
+		"source_type":      string(t.sourceType),
+		"record_kind":      shellStartupKindFile,
+		"scope":            t.scope,
+		"path":             t.path,
+		"filename":         filepath.Base(t.path),
+		field:              msg,
+		"evidence_partial": true,
 	}
 	if t.phase != "" {
 		data["load_phase"] = t.phase
@@ -1063,7 +1136,7 @@ func (w *shellStartupWalk) emitUnreadable(t shellTarget, errMsg string) error {
 			data["reference_kind"] = t.refKind
 		}
 	}
-	return w.fn(types.Record{
+	return w.st.Emit(types.Record{
 		Module:        shellStartupModuleName,
 		Category:      shellStartupCategory,
 		Hostname:      cachedHostname(),
@@ -1078,47 +1151,11 @@ func (w *shellStartupWalk) emitUnreadable(t shellTarget, errMsg string) error {
 	})
 }
 
-// emitHomeUnreadable emits a single record for a home directory that is not
-// searchable for the collecting process, so the inaccessible home is surfaced
-// once (with the candidate filenames it would have checked) rather than as one
-// misleading record per filename.
-func (w *shellStartupWalk) emitHomeUnreadable(h shellHome, errMsg string, candidates []shellTarget) error {
-	unchecked := make([]string, len(candidates))
-	for i, c := range candidates {
-		unchecked[i] = c.path
-	}
-	data := map[string]any{
-		"source_type":      string(shellStartupSourceUserFile),
-		"record_kind":      shellStartupKindFile,
-		"scope":            "user",
-		"home":             h.Home,
-		"path":             h.Home,
-		"read_error":       errMsg,
-		"integrity_issues": []string{"home_unreadable"},
-		"unchecked_files":  unchecked,
-	}
-	if h.Username != "" {
-		data["home_user"] = h.Username
-	}
-	return w.fn(types.Record{
-		Module:        shellStartupModuleName,
-		Category:      shellStartupCategory,
-		Hostname:      cachedHostname(),
-		Username:      h.Username,
-		Collected:     w.collectedAt,
-		EventTime:     w.collectedAt,
-		EventTimeDesc: "collection time (home directory not accessible)",
-		SourcePath:    h.Home,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
-}
-
-// emitStatus emits a single status record documenting which homes and system
-// roots were scanned, the candidate sets, and the collection counters, so a
-// negative result is itself recorded evidence.
-func (w *shellStartupWalk) emitStatus(targets shellStartupTargets) error {
+// setTargets writes the scanned homes, system roots and candidate sets to
+// the status, and the home discovery outcome when this run reports it. A
+// negative result is then recorded evidence. A discovery that the context
+// stopped is not a source failure, so its outcome is not written.
+func (w *shellStartupWalk) setTargets(ctx context.Context, targets shellStartupTargets) {
 	homePaths := make([]string, 0, len(targets.Homes))
 	for _, h := range targets.Homes {
 		homePaths = append(homePaths, h.Home)
@@ -1127,57 +1164,64 @@ func (w *shellStartupWalk) emitStatus(targets shellStartupTargets) error {
 	for i, d := range systemShellStartupDirs {
 		systemDirNames[i] = d.name
 	}
-	data := map[string]any{
-		"source_type":               string(shellStartupSourceStatus),
-		"record_kind":               shellStartupKindStatus,
-		"homes":                     homePaths,
-		"system_roots":              targets.SystemRoots,
-		"shell_families":            []string{"zsh", "bash", "sh", "csh", "ksh", "fish"},
-		"user_startup_files":        userCandidateNames(),
-		"system_startup_files":      specNames(systemSpecs),
-		"system_startup_dirs":       systemDirNames,
-		"follows_source_directives": true,
-		"homes_scanned":             w.stats.homesScanned,
-		"homes_unreadable":          w.stats.homesUnreadable,
-		"system_roots_scanned":      w.stats.systemRootsScanned,
-		"user_files":                w.stats.userFiles,
-		"system_files":              w.stats.systemFiles,
-		"referenced_files":          w.stats.referencedFiles,
-		"referenced_missing":        w.stats.referencedMissing,
-		"unresolved_references":     w.stats.unresolvedReferences,
-		"references_skipped":        w.stats.referencesSkipped,
-		"dirs_scanned":              w.stats.dirsScanned,
-		"dirs_absent":               w.stats.dirsAbsent,
-		"subdirs_recursed":          w.stats.subdirsRecursed,
-		"files_absent":              w.stats.filesAbsent,
-		"unreadable_files":          w.stats.unreadableFiles,
-		"symlinks":                  w.stats.symlinks,
-		"symlink_dirs_followed":     w.stats.symlinkDirsFollowed,
-		"non_regular_files":         w.stats.nonRegularFiles,
-		"truncated_files":           w.stats.truncatedFiles,
-		"ref_cap_reached":           w.stats.refCapReached,
+	systemRoots := targets.SystemRoots
+	if systemRoots == nil {
+		systemRoots = []string{}
 	}
-	if len(w.stats.fileErrors) > 0 {
-		data["file_errors"] = w.stats.fileErrors
+	w.st.Set("homes", homePaths)
+	w.st.Set("system_roots", systemRoots)
+	w.st.Set("shell_families", []string{"zsh", "bash", "sh", "csh", "ksh", "fish"})
+	w.st.Set("user_startup_files", userCandidateNames())
+	w.st.Set("system_startup_files", specNames(systemSpecs))
+	w.st.Set("system_startup_dirs", systemDirNames)
+	w.st.Set("follows_source_directives", true)
+	if targets.ReportDiscovery && ctx.Err() == nil {
+		addHomeDiscovery(w.st, targets.HomeIssues)
 	}
-	// partial: any failure surfaced in this run (OUT-4, D4). An unreadable
-	// home is also a file error.
-	lost := false
-	if targets.ReportDiscovery {
-		lost = addHomeDiscoveryOutcome(data, targets.HomeIssues)
+}
+
+// readIssue adds an issue for a file that the run could not read. The file
+// has its own record with read_error, so no collection_error record is
+// needed (A10).
+func (w *shellStartupWalk) readIssue(t shellTarget, errMsg string) {
+	w.st.Issue(collection.Issue{Kind: "read", Path: t.path, Error: errMsg, Account: t.username})
+}
+
+// sourceFailure records a whole source (a home, a directory or a glob
+// pattern) that the run cannot read. st.SourceFailure writes
+// source_errors[path] and one collection_error record (R1, R2).
+func (w *shellStartupWalk) sourceFailure(ctx context.Context, path, stage string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	data["partial"] = lost || len(w.stats.fileErrors) > 0 || w.stats.truncatedFiles > 0 || w.stats.referencesSkipped > 0
-	return w.fn(types.Record{
-		Module:        shellStartupModuleName,
-		Category:      shellStartupCategory,
-		Hostname:      cachedHostname(),
-		Collected:     w.collectedAt,
-		EventTime:     w.collectedAt,
-		EventTimeDesc: "shell startup files collection status at collection time",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
+	if emitErr := w.st.SourceFailure(path, path, stage, err); emitErr != nil {
+		return emitErr
+	}
+	w.stats.errorRecords++
+	return nil
+}
+
+// homeFailure records a home that is not searchable as a whole source
+// (R1, R2). The collection_error record has the home owner as its username
+// and keeps home_user and unchecked_files: the candidate paths (also the
+// $ZDOTDIR paths) that the run did not check (R10).
+func (w *shellStartupWalk) homeFailure(ctx context.Context, h shellHome, err error, unchecked []shellTarget) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	paths := make([]string, len(unchecked))
+	for i, c := range unchecked {
+		paths[i] = c.path
+	}
+	fields := map[string]any{"unchecked_files": paths}
+	if h.Username != "" {
+		fields["home_user"] = h.Username
+	}
+	if emitErr := w.st.Fail(collection.Failure{Source: h.Home, Path: h.Home, Stage: "lstat", Err: err, Username: h.Username, Fields: fields}); emitErr != nil {
+		return emitErr
+	}
+	w.stats.errorRecords++
+	return nil
 }
 
 // specNames returns the name of each spec, used to populate the status record's
@@ -1191,7 +1235,7 @@ func specNames(specs []shellFileSpec) []string {
 }
 
 // userCandidateNames lists every per-user candidate basename (zsh + home specs),
-// used for the status record and the home-unreadable record's unchecked list.
+// used for the status record.
 func userCandidateNames() []string {
 	out := make([]string, 0, 2+len(userZshAfterEnvSpecs)+len(userHomeSpecs))
 	out = append(out, ".zshenv")

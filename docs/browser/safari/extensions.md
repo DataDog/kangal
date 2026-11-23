@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Plist + filesystem<br>
 **Default paths**: `~/Library/Safari/Extensions/Extensions.plist`, `~/Library/Safari/Extensions/`<br>
 **Source code**: `internal/modules/browser/safari/extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -28,17 +28,50 @@ Kangal reads `Installed Extensions` from `Extensions.plist` and lists readable e
 
 ### Plist entry
 
-One item from `Installed Extensions`. The module emits no record-kind discriminator.
+One item from `Installed Extensions`. The record has no `record_kind`.
 
 ### Directory entry
 
-One readable entry in the Extensions directory, including other files and directories.
+One entry in the Extensions directory, including other files and directories. When Kangal cannot read the entry metadata, the record has `name`, `is_dir`, `stat_error` and `evidence_partial: true`. It then uses the collection time with `collection time`.
+
+### File metadata record
+
+One record for an `Extensions.plist` that did not decode, that is larger than the read limit, or whose root is not a dictionary. It has `path`, `size_bytes`, `mod_time` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path. The status record uses the same key in `source_errors`.
+- `path`: the source path.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `read`, `read_dir`.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `artifacts_excluded`: the number of `Extensions.plist` files and Extensions directories that do not exist.
+- `extensions_emitted`: the number of plist entry records.
+- `directory_entries_emitted`: the number of directory entry records.
+- `metadata_emitted`: the number of file metadata records.
+- `plist_unparsed_count`: the number of `Extensions.plist` files that did not decode. The metadata record keeps their bytes, so this count does not set `partial`.
+- `entry_stat_errors`: the number of directory entries whose metadata Kangal could not read. Each entry also gives a `stat` issue.
+
+A plist root that is not a dictionary gives an `unsupported_schema` issue.
 
 ## Data formatting
 
-A dictionary root with an `Installed Extensions` array produces one record per item. Other roots, missing arrays and decode failures produce no plist records. The directory listing produces one record per readable entry, including other files and directories.
+A dictionary root with an `Installed Extensions` array produces one record per item. Other roots, missing arrays and decode failures produce no plist entry records. A decode failure and a root that is not a dictionary produce one file metadata record. The directory listing produces one record per entry, including other files and directories.
 
-Unreadable sources or entries can produce no records. Some failures have debug logs; others have no log. Empty output does not prove that no extensions exist. This module adds no `record_kind`, `collection_status`, `collection_error` or `evidence_chunk`. Plist reads use `Open`, which can follow symbolic links.
+A source that Kangal cannot read produces a `collection_error` record, except for an absent file or directory. A root that is not a dictionary gives an `unsupported_schema` issue. Empty output with `partial: false` does not prove that no extensions exist.
+
+Kangal opens `Extensions.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link, a FIFO or another file type gives an `open` failure, and Kangal does not read it.
+
+Kangal reads at most 8 MiB of `Extensions.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -158,13 +191,67 @@ Directory-entry type; directory records only.
 
 **Source:** Kangal record construction
 
-Entry size from filesystem metadata; directory records only.
+Entry size from filesystem metadata on directory records. File size on file metadata records.
 
 ### `data.mod_time`
 
 **Source:** Kangal record construction
 
-Entry modification time in UTC RFC3339Nano; directory records only.
+Entry or file modification time in UTC RFC3339Nano; directory records and file metadata records.
+
+### `data.path`
+
+**Source:** Kangal record construction
+
+Path of `Extensions.plist`; file metadata records only.
+
+### `data.plist_base64`
+
+**Source:** `Extensions.plist` file bytes
+
+All the file bytes that Kangal read, base64-encoded; file metadata records only.
+
+### `data.plist_sha1`
+
+**Source:** Derived from the file bytes
+
+SHA-1 of the file bytes, as lower-case hex; file metadata records only.
+
+### `data.plist_original_length`
+
+**Source:** Derived from the file bytes
+
+The number of file bytes that Kangal read; file metadata records only.
+
+### `data.plist_file_size`
+
+**Source:** `Extensions.plist` file metadata
+
+The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only.
+
+### `data.plist_truncated`
+
+**Source:** Derived
+
+Always `true`. The file is larger than the read limit of 8 MiB, and Kangal did not read the rest of the file. It is on the metadata record of a file that is larger than the read limit only. `plist_base64` then has the bytes that Kangal read.
+
+### `data.skip_reason`
+
+**Source:** Derived
+
+The reason that Kangal did not read the rest of the file. It is on the same records as `plist_truncated`.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+Always `true`. It is on the metadata record of a file that is larger than the read limit. It is also on a directory entry record when Kangal cannot read the entry metadata. The status record counts these records in `evidence_partial_emitted`.
+
+### `data.parse_error`
+
+**Source:** Plist decoder
+
+The decode error text; file metadata records after a decode failure only.
 
 ### `data.BundleIdentifier`
 
@@ -209,6 +296,40 @@ Source fields or file metadata.
   "collection_id": "",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A status record for a home without `Extensions.plist` and without an Extensions directory:
+
+```json
+{
+  "module": "safari_extensions",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 2,
+    "evidence_partial_emitted": 0,
+    "directory_entries_emitted": 0,
+    "entry_stat_errors": 0,
+    "extensions_emitted": 0,
+    "homes_count": 1,
+    "metadata_emitted": 0,
+    "partial": false,
+    "plist_unparsed_count": 0,
+    "record_kind": "collection_status",
+    "records_emitted": 0,
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

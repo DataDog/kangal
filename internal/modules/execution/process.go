@@ -36,18 +36,28 @@ const (
 	processKindProcess          = "process"
 	descriptorOwnerKind         = "descriptor_owner"
 	descriptorChunkKind         = "file_descriptor_chunk"
-	processKindCollectionError  = "collection_error"
-	processKindCollectionStatus = "collection_status"
+	processKindCollectionError  = collection.ErrorRecordKind
+	processKindCollectionStatus = collection.StatusRecordKind
+	// processKindDiagnostic is a parser or join diagnostic for one item of
+	// ps or lsof output.
+	processKindDiagnostic = "parser_diagnostic"
+	// processKindUnrepresentable is the diagnostic of one record that the
+	// module cannot emit within the record size limit.
+	processKindUnrepresentable = "unrepresentable_record"
 
 	processSourcePS     = "ps"
 	processSourceLSOF   = "lsof"
-	processSourceStatus = "collection_status"
+	processSourceOutput = "output"
+
+	// Stages in the source_errors text of a failed tool.
+	processStagePSStructured = "ps structured"
+	processStagePSArgs       = "ps args"
+	processStageLSOF         = "run"
 
 	// event_time_desc values
 	processEventTimeProcess = "kernel process start time"
 	processEventTimeError   = "process module collection snapshot start time"
 	processEventTimeFD      = "process descriptor snapshot start time (FD/socket creation time unavailable)"
-	processEventTimeStatus  = "process module collection completion time"
 	processEventTimeMinimal = "process start time unavailable (ps args row without structured snapshot context)"
 
 	// association_state values. An lsof source block is folded into a ps
@@ -76,8 +86,8 @@ const (
 	descriptorStorageInline  = "inline"
 	descriptorStorageChunked = "chunked"
 
-	// processMaxRawEvidenceBytes caps bounded raw excerpts and tool stderr
-	// carried as durable evidence (duplicate args rows, lsof warnings).
+	// processMaxRawEvidenceBytes caps bounded raw excerpts (duplicate args
+	// rows) and the tool stderr in Debug logs.
 	processMaxRawEvidenceBytes = 512
 
 	// ps/lsof are read-only OS-vendor tools.
@@ -229,12 +239,11 @@ type processStats struct {
 	workingDirectoriesResolved   int
 	orphanedCWD                  int
 	parseErrors                  int
+	parseUnparsed                int
 	emissionErrors               int
-	termination                  string
-	psError                      string
-	lsofError                    string
-	lsofWarnings                 string // bounded lsof stderr, durable coverage evidence
-	lsofWarningsTruncated        bool   // lsof stderr exceeded the bounded evidence cap
+	lsofStderr                   string // lsof stderr of the run, durable coverage evidence
+	psStderr                     string // structured ps stderr of the run, kept in full
+	psArgsStderr                 string // args ps stderr of the run, kept in full
 	psSnapshotTruncated          bool
 	uidUnavailableDiagEmitted    bool
 	concurrentInvocation         bool
@@ -242,22 +251,14 @@ type processStats struct {
 
 func newProcessStats() *processStats { return &processStats{concurrentInvocation: true} }
 
-func (s *processStats) terminationClass(err error) string {
-	if err == nil {
-		return "completed"
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "cancelled"
-	}
-	return "failed"
-}
-
 // Stream runs ps and lsof concurrently, joins their snapshots by PID, and
-// emits process, descriptor_owner, file_descriptor_chunk, collection_error,
-// and collection_status records. A structured ps failure with no usable row,
-// context cancellation, an unrepresentable record, or a sink callback failure
-// ends the module. Args-ps and lsof failures degrade to salvaged evidence plus
-// collection_error records.
+// emits process, descriptor_owner, file_descriptor_chunk, parser_diagnostic,
+// unrepresentable_record, collection_error, and collection_status records. A
+// structured ps failure with no usable row, context cancellation, an
+// unrepresentable record, or a sink callback failure ends the module.
+// Args-ps and lsof failures degrade to salvaged evidence: a failed tool with
+// usable output gets a source error, and a failed tool without usable output
+// gets a collection_error record.
 func (m processModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
 	log.Debug().Str("module", processModuleName).Msg("process: starting collection")
 
@@ -282,14 +283,23 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		collectionID:  snapshot.CollectionID(),
 		stats:         newProcessStats(),
 	}
+	// The status time is the snapshot start: every data record has it as
+	// its collected time.
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       processModuleName,
+		Category:     processCategory,
+		Hostname:     state.hostname,
+		CollectionID: state.collectionID,
+		CollectedAt:  snapshotStart,
+	}, sink)
+	state.st = st
 
 	emit := func(record types.Record) error {
 		record.CollectionID = state.collectionID
 		if err := validateRecordSize(record); err != nil {
 			return err
 		}
-		if err := sink(record); err != nil {
-			state.callbackFailed = true
+		if err := st.Emit(record); err != nil {
 			return fmt.Errorf("process: emit %v record: %w", record.Data["record_kind"], err)
 		}
 		return nil
@@ -309,25 +319,30 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 	aRes, bRes, lRes := <-aCh, <-bCh, <-lCh
 
 	collectErr := collect(ctx, state, aRes, bRes, lRes, emit)
-	state.stats.termination = state.stats.terminationClass(collectErr)
-	if !state.callbackFailed {
-		if statusErr := emit(newProcessStatusRecord(state)); statusErr != nil {
-			if collectErr != nil {
-				collectErr = errors.Join(collectErr, statusErr)
-			} else {
-				collectErr = statusErr
-			}
-			collectErr = joinSourceErrors(collectErr, aRes, bRes, lRes)
-		}
+	addProcessStatus(ctx, st, state, collectErr)
+	// A fatal ps failure is already in source_errors. Finish gets its text
+	// as the run error, so the text is not added again under lsof.
+	finishErr := collectErr
+	if collectErr != nil && state.fatalSourceText != "" {
+		finishErr = &recordedRunError{text: state.fatalSourceText, err: collectErr}
 	}
-	state.stats.termination = state.stats.terminationClass(collectErr)
+	// Finish returns the cause, the sink error or the status emit error. The
+	// tool failures stay in the returned error for the caller.
+	switch err := st.Finish(ctx, finishErr); {
+	case err == nil:
+		collectErr = nil
+	case finishErr != nil && errors.Is(err, finishErr):
+		// The run error itself: keep the full collect error.
+	default:
+		collectErr = joinSourceErrors(err, aRes, bRes, lRes)
+	}
 	finished := log.Debug().
 		Str("module", processModuleName).
-		Str("termination", state.stats.termination).
 		Int("processes_listed", state.stats.processesListed).
 		Int("processes_emitted", state.stats.processesEmitted).
 		Int("file_descriptors_emitted", state.stats.fileDescriptorsEmitted).
 		Int("parse_errors", state.stats.parseErrors).
+		Int("parse_unparsed", state.stats.parseUnparsed).
 		Int("emission_errors", state.stats.emissionErrors)
 	if collectErr != nil {
 		finished = finished.Err(collectErr)
@@ -337,15 +352,32 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 }
 
 type processRunState struct {
-	snapshotStart  time.Time
-	hostname       string
-	collectionID   string
-	stats          *processStats
-	callbackFailed bool
+	snapshotStart time.Time
+	hostname      string
+	collectionID  string
+	stats         *processStats
+	st            *collection.Status
+	// fatalSourceText is the source_errors text of a failed ps snapshot
+	// that ends the run. Finish gets it as the run error text, so that the
+	// text is not added again under another source.
+	fatalSourceText string
 }
 
-// emitParseErrors surfaces parser failures durably: every occurrence is
-// counted in parse_errors and each failure becomes a collection_error record.
+// recordedRunError is a run error whose text the status already holds in
+// source_errors. Its error text is that text; Unwrap returns the full error.
+type recordedRunError struct {
+	text string
+	err  error
+}
+
+func (e *recordedRunError) Error() string { return e.text }
+func (e *recordedRunError) Unwrap() error { return e.err }
+
+// emitParseErrors surfaces parser failures durably: each failure becomes a
+// parser_diagnostic record. A failure whose raw value stays in a record
+// counts in parse_unparsed_count and does not set partial (R4). A failure
+// whose raw value is cut or not kept counts in parse_errors, has
+// evidence_partial and gets an issue.
 func emitParseErrors(
 	state *processRunState,
 	source string,
@@ -353,19 +385,39 @@ func emitParseErrors(
 	emit func(types.Record) error,
 ) error {
 	for _, e := range errs {
-		state.stats.parseErrors += e.occurrences()
-		logParseError(source, e)
-		if err := emit(newProcessErrorRecord(state, source, e.class, e.message, e.pid, e.data)); err != nil {
+		if err := emitDiagnostic(state, source, e, emit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// emitDiagnostic counts one parser diagnostic and emits its record.
+func emitDiagnostic(state *processRunState, source string, e processParseError, emit func(types.Record) error) error {
+	logParseError(source, e)
+	rec := newProcessDiagnosticRecord(state, source, e.class, e.message, e.pid, e.data)
+	if e.rawKept() {
+		state.stats.parseUnparsed += e.occurrences()
+	} else {
+		state.stats.parseErrors += e.occurrences()
+		rec.Data["evidence_partial"] = true
+		state.st.Issue(collection.Issue{Kind: e.class, Path: processToolPath(source), Error: e.message})
+	}
+	return emit(rec)
+}
+
+// processToolPath returns the tool path of a source.
+func processToolPath(source string) string {
+	if source == processSourceLSOF {
+		return processLSOFPath
+	}
+	return processPSPath
+}
+
 // salvageStdout returns the stdout of a possibly-failed invocation with any
 // unterminated tail segment dropped. A partial line is not whole evidence:
-// when a drop occurs it is surfaced as a bounded collection_error and
-// counted in parse_errors. Stderr never enters this path (it may carry
+// when a drop occurs it is surfaced as a parser_diagnostic with
+// evidence_partial and counted in parse_errors. Stderr never enters this path (it may carry
 // private paths or argv); callers log it truncated at Debug.
 func salvageStdout(
 	state *processRunState,
@@ -380,9 +432,7 @@ func salvageStdout(
 	}
 	out, dropped := dropUnterminatedTail(res.res.stdout, delimiter, trailingFraming)
 	if dropped {
-		state.stats.parseErrors++
-		logParseError(source, processParseError{class: class, message: message})
-		if err := emit(newProcessErrorRecord(state, source, class, message, 0)); err != nil {
+		if err := emitDiagnostic(state, source, processParseError{class: class, message: message}, emit); err != nil {
 			return nil, err
 		}
 	}
@@ -414,9 +464,9 @@ func collect(
 	// Stream has already awaited all three runners, so capture their bounded
 	// status before any cancellation or diagnostic callback can return early.
 	// This keeps the final status honest even when parsing never begins.
-	if lRes.res.stderr != "" {
-		state.stats.lsofWarnings, state.stats.lsofWarningsTruncated = truncateRunes(lRes.res.stderr, processMaxRawEvidenceBytes)
-	}
+	state.stats.lsofStderr = lRes.res.stderr
+	state.stats.psStderr = aRes.res.stderr
+	state.stats.psArgsStderr = bRes.res.stderr
 	if aRes.err != nil {
 		state.stats.psSnapshotTruncated = true
 		logToolFailure("ps structured", aRes.err, aRes.res.stderr)
@@ -425,27 +475,33 @@ func collect(
 		logToolFailure("ps args", bRes.err, bRes.res.stderr)
 	}
 	if lRes.err != nil {
-		state.stats.lsofError = sanitizeErr(lRes.err)
 		logToolFailure(processSourceLSOF, lRes.err, lRes.res.stderr)
-	}
-	switch {
-	case aRes.err != nil && bRes.err != nil:
-		state.stats.psError = sanitizeErr(errors.Join(aRes.err, bRes.err))
-	case aRes.err != nil:
-		state.stats.psError = sanitizeErr(aRes.err)
-	case bRes.err != nil:
-		state.stats.psError = sanitizeErr(bRes.err)
 	}
 
 	if err := ctx.Err(); err != nil {
+		// No record after cancellation: the tool failures go to
+		// source_errors only. A failure that the cancellation caused is
+		// not a source failure (R12): Finish records the cancel cause.
+		for _, failure := range []struct {
+			source, stage string
+			err           error
+		}{
+			{processSourcePS, processStagePSStructured, aRes.err},
+			{processSourcePS, processStagePSArgs, bRes.err},
+			{processSourceLSOF, processStageLSOF, lRes.err},
+		} {
+			if failure.err != nil && !collection.CancelledFailure(ctx, failure.err) {
+				state.st.SourceError(failure.source, failure.stage+": "+sanitizeErr(failure.err))
+			}
+		}
 		return err
 	}
 
 	// A failing tool may still have produced usable stdout; salvage it. A
 	// killed process can also leave an unterminated tail segment, and a
 	// partial line is not whole evidence: drop it and surface the drop.
-	// stderr stays out of these paths (it may carry private paths or argv)
-	// but is logged truncated at Debug for diagnostics.
+	// stderr stays out of these paths; addProcessStatus keeps it in full in
+	// the status record, and it is logged truncated at Debug.
 	aStdout, err := salvageStdout(state, aRes, processSourcePS, "ps_truncated_tail",
 		"ps structured output ended mid-line; the partial tail line was omitted", '\n', "", emit)
 	if err != nil {
@@ -473,28 +529,25 @@ func collect(
 	// run remains fatal, but independently captured ps-args rows and lsof
 	// source blocks are still representable as minimal process records and
 	// unverified descriptor owners, so retain the fatal error and continue.
+	// A structured ps snapshot without a usable row is a whole failed
+	// source (R2). A failed invocation with usable rows is a source error
+	// only, and its rows are parsed.
 	if len(cores) == 0 {
 		state.stats.psSnapshotTruncated = true
-		if aRes.err != nil {
+		failure := aRes.err
+		if failure != nil {
 			retainedFatal = psStructuredErr
-			if emitErr := emit(newProcessErrorRecord(state, processSourcePS, "ps_invocation_failed",
-				"initial ps structured invocation failed; independently captured ps args and lsof evidence salvaged where available", 0)); emitErr != nil {
-				return emitErr
-			}
 		} else {
-			noRowsErr := errors.New("ps structured output contained no usable rows")
-			retainedFatal = newSourceError("ps structured", noRowsErr)
-			state.stats.psError = sanitizeErr(noRowsErr)
-			if emitErr := emit(newProcessErrorRecord(state, processSourcePS, "ps_no_usable_rows",
-				"ps structured output contained no usable rows; independently captured ps args and lsof evidence salvaged where available", 0)); emitErr != nil {
-				return emitErr
-			}
+			failure = errors.New("ps structured output contained no usable rows")
+			retainedFatal = newSourceError("ps structured", failure)
+		}
+		failure = errors.New(sanitizeErr(failure))
+		state.fatalSourceText = processStagePSStructured + ": " + failure.Error()
+		if emitErr := state.st.SourceFailure(processSourcePS, processPSPath, processStagePSStructured, failure); emitErr != nil {
+			return emitErr
 		}
 	} else if aRes.err != nil {
-		if err := emit(newProcessErrorRecord(state, processSourcePS, "ps_invocation_failed",
-			"initial ps structured invocation failed; partial snapshot salvaged", 0)); err != nil {
-			return err
-		}
+		state.st.SourceError(processSourcePS, processStagePSStructured+": "+sanitizeErr(aRes.err))
 	}
 
 	validPIDs := make(map[int]struct{}, len(orderedPIDs))
@@ -517,30 +570,15 @@ func collect(
 	if err := emitParseErrors(state, processSourcePS, argsErrs, emit); err != nil {
 		return err
 	}
-	if bRes.err != nil {
-		if err := emit(newProcessErrorRecord(state, processSourcePS, "ps_invocation_failed",
-			"initial ps args invocation failed; command lines omitted where unsalvaged", 0)); err != nil {
-			return err
-		}
+	if err := toolFailure(state, processSourcePS, processStagePSArgs, bRes.err, len(bStdout) > 0); err != nil {
+		return err
 	}
 
 	// lsof failure is non-fatal: whatever stdout it produced is parsed as
 	// partial evidence and the failure is surfaced.
 	var lsofObservations []lsofProcessObservation
-	if lRes.err != nil {
-		// lsofError was already captured above (before any early return), so
-		// the status record carries it even on a fatal path. The message must
-		// state what actually happened: with empty stdout there is nothing to
-		// salvage and all descriptor evidence is absent; with partial stdout
-		// the salvaged output still emits.
-		failMsg := "lsof invocation failed; partial output salvaged, unsalvaged descriptors absent"
-		if len(lStdout) == 0 {
-			failMsg = "lsof invocation failed; no output to salvage, descriptor evidence absent"
-		}
-		if err := emit(newProcessErrorRecord(state, processSourceLSOF, "lsof_invocation_failed",
-			failMsg, 0)); err != nil {
-			return err
-		}
+	if err := toolFailure(state, processSourceLSOF, processStageLSOF, lRes.err, len(lStdout) > 0); err != nil {
+		return err
 	}
 	if len(lStdout) > 0 {
 		var lsofErrs []processParseError
@@ -566,6 +604,22 @@ func collect(
 	}
 
 	return nil
+}
+
+// toolFailure records a failed tool invocation (R2). A tool that printed
+// usable output gets a source error only, and its output is parsed. A tool
+// without usable output is a whole failed source with a collection_error
+// record.
+func toolFailure(state *processRunState, source, stage string, err error, usableOutput bool) error {
+	if err == nil {
+		return nil
+	}
+	text := sanitizeErr(err)
+	if usableOutput {
+		state.st.SourceError(source, stage+": "+text)
+		return nil
+	}
+	return state.st.SourceFailure(source, processToolPath(source), stage, errors.New(text))
 }
 
 // joinSourceErrors preserves invocation-error provenance when another error
@@ -781,9 +835,10 @@ func classifyLSOFObservations(
 		}
 		if uidUnavailable && !state.stats.uidUnavailableDiagEmitted {
 			state.stats.uidUnavailableDiagEmitted = true
-			state.stats.parseErrors++
-			if err := emit(newProcessErrorRecord(state, processSourceLSOF, "lsof_uid_unavailable",
-				"lsof could not resolve the user id for at least one process; process association remains unverified for that source block", 0)); err != nil {
+			if err := emitDiagnostic(state, processSourceLSOF, processParseError{
+				class:   "lsof_uid_unavailable",
+				message: "lsof could not resolve the user id for at least one process; process association remains unverified for that source block",
+			}, emit); err != nil {
 				return nil, err
 			}
 		}
@@ -845,6 +900,22 @@ type processParseError struct {
 	data    map[string]any
 }
 
+// rawKept reports whether the raw value of the failure stays in a record
+// (R4). The value of these classes stays in the process record or the
+// diagnostic: an unparsed numeric field (<field>_raw), an unparsed or
+// ambiguous lstart (process_start_time_raw), an unparsed args UID
+// (ps_args_effective_uid_raw), and joins that lose no value. Every other
+// class keeps its raw value only as an excerpt that is not truncated.
+func (e processParseError) rawKept() bool {
+	switch e.class {
+	case "ps_unparseable_field", "ps_unparseable_lstart", "ps_ambiguous_lstart",
+		"ps_args_unparseable_uid", "ps_args_unjoinable_pid", "lsof_uid_unavailable":
+		return true
+	}
+	_, hasRaw := e.data["raw"]
+	return hasRaw && e.data["raw_truncated"] != true
+}
+
 // logParseError mirrors a durable parser diagnostic to the debug log without
 // copying raw evidence fields that may contain host data.
 func logParseError(source string, e processParseError) {
@@ -904,9 +975,14 @@ func parsePSStructured(out []byte, snapshotStart time.Time) (map[int]processCore
 	var ordered []int
 	var errs []processParseError
 	fieldDiags := make(map[string]identityFieldDiag)
+	var unparsed map[string]string
 	parseIdentity := func(raw, field string) (int, bool) {
 		v, err := strconv.Atoi(raw)
 		if err != nil {
+			if unparsed == nil {
+				unparsed = make(map[string]string)
+			}
+			unparsed[field] = raw
 			d := fieldDiags[field]
 			d.count++
 			if d.raw == "" {
@@ -959,6 +1035,7 @@ func parsePSStructured(out []byte, snapshotStart time.Time) (map[int]processCore
 				message: "ps structured line does not start with an integer PID", data: lineData})
 			continue
 		}
+		unparsed = nil
 		ppid, ppidOK := parseIdentity(fields[1], "parent_process_id")
 		realUID, realUIDOK := parseIdentity(fields[2], "real_uid")
 		effectiveUID, effectiveUIDOK := parseIdentity(fields[3], "effective_uid")
@@ -1001,6 +1078,7 @@ func parsePSStructured(out []byte, snapshotStart time.Time) (map[int]processCore
 			startTime:          startTime,
 			startTimeOK:        startTimeOK,
 			startTimeAmbiguous: startTimeAmbiguous,
+			unparsedFields:     unparsed,
 		}
 		cores[pid] = core
 		ordered = append(ordered, pid)
@@ -1485,11 +1563,14 @@ type processCore struct {
 	startTime          time.Time
 	startTimeOK        bool
 	startTimeAmbiguous bool
+	// unparsedFields holds the raw token of each numeric identity field
+	// that is not an integer, by field name.
+	unparsedFields map[string]string
 }
 
 // putPSNumericIdentity writes the parsed ps numeric identity fields: a
-// failed conversion omits the field (never a zero that never existed) —
-// the ps_unparseable_field diagnostic carries what was lost.
+// failed conversion omits the field (never a zero that never existed) and
+// writes the raw token to <field>_raw.
 func putPSNumericIdentity(data map[string]any, core processCore) {
 	if core.ppidOK {
 		data["parent_process_id"] = core.ppid
@@ -1511,6 +1592,9 @@ func putPSNumericIdentity(data map[string]any, core processCore) {
 	}
 	if core.savedGIDOK {
 		data["saved_gid"] = core.savedGID
+	}
+	for field, raw := range core.unparsedFields {
+		data[field+"_raw"] = raw
 	}
 }
 
@@ -1938,12 +2022,12 @@ func newDescriptorChunk(
 	}
 }
 
-// newProcessErrorRecord builds a collection_error record. The optional
-// extra data maps are merged in for diagnostics that carry bounded raw
-// evidence; the message itself stays sanitized.
-func newProcessErrorRecord(state *processRunState, source, class, message string, pid int, extra ...map[string]any) types.Record {
+// newProcessDiagnosticRecord builds a parser_diagnostic record. The
+// optional extra data maps are merged in for diagnostics that carry bounded
+// raw evidence; the message itself stays sanitized.
+func newProcessDiagnosticRecord(state *processRunState, source, class, message string, pid int, extra ...map[string]any) types.Record {
 	data := map[string]any{
-		"record_kind": processKindCollectionError,
+		"record_kind": processKindDiagnostic,
 		"source":      source,
 		"class":       class,
 		"message":     message,
@@ -1968,65 +2052,69 @@ func newProcessErrorRecord(state *processRunState, source, class, message string
 	}
 }
 
-func newProcessStatusRecord(state *processRunState) types.Record {
-	eligibleDescriptors := state.stats.fileDescriptorsListed - state.stats.socketFDsExcluded
-	unemittedDescriptors := eligibleDescriptors - state.stats.fileDescriptorsEmitted
-	data := map[string]any{
-		"record_kind":                           processKindCollectionStatus,
-		"termination":                           state.stats.termination,
-		"processes_listed":                      state.stats.processesListed,
-		"processes_emitted":                     state.stats.processesEmitted,
-		"processes_not_in_ps_snapshot":          state.stats.processesNotInPSSnapshot,
-		"ps_args_rows_matched":                  state.stats.psArgsRowsMatched,
-		"ps_args_rows_mismatched":               state.stats.psArgsRowsMismatched,
-		"ps_args_rows_unverified":               state.stats.psArgsRowsUnverified,
-		"file_descriptors_listed":               state.stats.fileDescriptorsListed,
-		"file_descriptors_eligible":             eligibleDescriptors,
-		"file_descriptors_emitted":              state.stats.fileDescriptorsEmitted,
-		"file_descriptors_unemitted":            unemittedDescriptors,
-		"file_descriptors_matched":              state.stats.fileDescriptorsMatched,
-		"file_descriptors_mismatched":           state.stats.fileDescriptorsMismatched,
-		"file_descriptors_unverified":           state.stats.fileDescriptorsUnverified,
-		"file_descriptors_inline":               state.stats.fileDescriptorsInline,
-		"file_descriptors_chunked":              state.stats.fileDescriptorsChunked,
-		"descriptor_chunks_emitted":             state.stats.descriptorChunksEmitted,
-		"descriptor_sets_chunked":               state.stats.descriptorSetsChunked,
-		"descriptor_owner_observations_emitted": state.stats.descriptorOwnersEmitted,
-		"socket_fds_excluded":                   state.stats.socketFDsExcluded,
-		"pseudo_fds_excluded":                   state.stats.pseudoFDsExcluded,
-		"working_directories_resolved":          state.stats.workingDirectoriesResolved,
-		"orphaned_cwd":                          state.stats.orphanedCWD,
-		"parse_errors":                          state.stats.parseErrors,
-		"emission_errors":                       state.stats.emissionErrors,
-		"processes_ps_snapshot_truncated":       state.stats.processesPSSnapshotTruncated,
-		"concurrent_invocation":                 state.stats.concurrentInvocation,
+// addProcessStatus writes the counters of the run to the status. Each lsof
+// stderr line becomes an issue of kind stderr: the line is kept, so it does
+// not set partial. The full stderr of lsof and of the two ps runs is also
+// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources. A record
+// that cannot be emitted puts the run error under source_errors["output"].
+func addProcessStatus(ctx context.Context, st *collection.Status, state *processRunState, collectErr error) {
+	stats := state.stats
+	eligibleDescriptors := stats.fileDescriptorsListed - stats.socketFDsExcluded
+	for _, counter := range []struct {
+		name string
+		n    int
+	}{
+		{"processes_listed_count", stats.processesListed},
+		{"processes_emitted", stats.processesEmitted},
+		{"processes_not_in_ps_snapshot_count", stats.processesNotInPSSnapshot},
+		{"processes_ps_snapshot_truncated_count", stats.processesPSSnapshotTruncated},
+		{"ps_args_rows_matched_count", stats.psArgsRowsMatched},
+		{"ps_args_rows_mismatched_count", stats.psArgsRowsMismatched},
+		{"ps_args_rows_unverified_count", stats.psArgsRowsUnverified},
+		{"file_descriptors_listed_count", stats.fileDescriptorsListed},
+		{"file_descriptors_eligible_count", eligibleDescriptors},
+		{"file_descriptors_emitted", stats.fileDescriptorsEmitted},
+		{"file_descriptors_unemitted_count", eligibleDescriptors - stats.fileDescriptorsEmitted},
+		{"file_descriptors_matched_count", stats.fileDescriptorsMatched},
+		{"file_descriptors_mismatched_count", stats.fileDescriptorsMismatched},
+		{"file_descriptors_unverified_count", stats.fileDescriptorsUnverified},
+		{"file_descriptors_inline_count", stats.fileDescriptorsInline},
+		{"file_descriptors_chunked_count", stats.fileDescriptorsChunked},
+		{"descriptor_chunks_emitted", stats.descriptorChunksEmitted},
+		{"descriptor_sets_chunked_count", stats.descriptorSetsChunked},
+		{"descriptor_owner_observations_emitted", stats.descriptorOwnersEmitted},
+		{"socket_fds_excluded", stats.socketFDsExcluded},
+		{"pseudo_fds_excluded", stats.pseudoFDsExcluded},
+		{"working_directories_resolved_count", stats.workingDirectoriesResolved},
+		{"orphaned_cwd_count", stats.orphanedCWD},
+		{"parse_errors", stats.parseErrors},
+		{"parse_unparsed_count", stats.parseUnparsed},
+		{"emission_errors", stats.emissionErrors},
+	} {
+		st.Add(counter.name, counter.n)
 	}
-	if state.stats.psError != "" {
-		data["ps_error"] = state.stats.psError
+	st.Set("concurrent_invocation", stats.concurrentInvocation)
+	if stats.psSnapshotTruncated {
+		st.Set("ps_snapshot_truncated", true)
 	}
-	if state.stats.lsofError != "" {
-		data["lsof_error"] = state.stats.lsofError
-	}
-	if state.stats.lsofWarnings != "" {
-		data["lsof_warnings"] = state.stats.lsofWarnings
-		if state.stats.lsofWarningsTruncated {
-			data["lsof_warnings_truncated"] = true
+	for _, stderr := range []struct{ key, text string }{
+		{"lsof_stderr", stats.lsofStderr},
+		{"ps_stderr", stats.psStderr},
+		{"ps_args_stderr", stats.psArgsStderr},
+	} {
+		if stderr.text != "" {
+			st.Set(stderr.key, stderr.text)
 		}
 	}
-	if state.stats.psSnapshotTruncated {
-		data["ps_snapshot_truncated"] = true
+	for _, line := range strings.Split(stats.lsofStderr, "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+			st.Issue(collection.Issue{Kind: "stderr", Path: processLSOFPath, Error: line})
+		}
 	}
-	return types.Record{
-		Module:        processModuleName,
-		Category:      processCategory,
-		CollectionID:  state.collectionID,
-		Hostname:      state.hostname,
-		Collected:     state.snapshotStart,
-		EventTime:     time.Now().UTC(),
-		EventTimeDesc: processEventTimeStatus,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
+	var sinkErr *collection.SinkError
+	if stats.emissionErrors > 0 && collectErr != nil && ctx.Err() == nil && !errors.As(collectErr, &sinkErr) {
+		st.SourceError(processSourceOutput, collectErr.Error())
+		state.fatalSourceText = ""
 	}
 }
 
@@ -2086,8 +2174,11 @@ func emitUnrepresentableRecord(
 		message = "record could not be JSON-encoded; collection stopped before emitting the incomplete record set"
 		problem = errors.Join(problem, cause)
 	}
-	emitErr := emit(newProcessErrorRecord(state, processSourceStatus, "record_unrepresentable",
-		message, victimPID(record), data))
+	diag := newProcessDiagnosticRecord(state, processSourceOutput, "record_unrepresentable",
+		message, victimPID(record), data)
+	diag.Data["record_kind"] = processKindUnrepresentable
+	diag.Data["evidence_partial"] = true
+	emitErr := emit(diag)
 	if emitErr != nil {
 		return errors.Join(problem, emitErr)
 	}
@@ -2212,8 +2303,7 @@ func sanitizeErr(err error) string {
 
 // logToolFailure logs every invocation error at Debug, adding bounded stderr
 // when available. This logging path does not add stderr to evidence records;
-// collection separately preserves bounded lsof stderr as status evidence,
-// while ps stderr remains debug-only.
+// addProcessStatus keeps the full lsof and ps stderr in the status record.
 func logToolFailure(tool string, err error, stderr string) {
 	event := log.Debug().Str("tool", tool).Err(err)
 	// Rune-aware so a debug line never ends in a mangled character (the same

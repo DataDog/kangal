@@ -20,10 +20,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 func TestFileOwnershipFromFileInfo(t *testing.T) {
@@ -309,7 +309,7 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	candidate := testIDECandidate(t, path, "", "")
 	summary := collection.FilesystemSummary{
 		Roots: []string{filepath.Dir(path)}, SourceEntries: 4, SourceDirectories: 2,
-		RoutedCandidates: 1, PrunedDirectories: 3, SymlinksNotFollowed: 2,
+		RoutedCandidates: 1, PrunedDirectories: 3, SymlinksExcluded: 2,
 		QueueCapacity: 8, BackpressureEvents: 1, BackpressureDuration: 2 * time.Millisecond,
 	}
 	run := newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}, summary: summary})
@@ -330,13 +330,16 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 	status := records[1]
-	if status.Data["source_type"] != ideAutomationStatusSourceType {
-		t.Fatalf("status source_type = %v", status.Data["source_type"])
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if status.Data["termination"] != collection.TerminationCompleted || status.Data["partial"] != false {
+		t.Fatalf("status = %#v, want a complete status", status.Data)
 	}
 	for key, want := range map[string]any{
 		"source_entries": 4, "routed_candidates": 1, "pruned_directories": 3,
-		"symlinks_not_followed": 2, "backpressure_events": 1,
-		"candidates_processed": 1, "evidence_records": 1,
+		"symlinks_excluded": 2, "backpressure_events": 1,
+		"candidates_count": 1, "evidence_emitted": 1,
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -344,7 +347,8 @@ func TestIDEAutomationStreamEmitsEvidenceAndStatus(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStreamMalformedContentEmitsPartialStatus(t *testing.T) {
+// The raw content is kept, so a parse failure is a neutral count (R4).
+func TestIDEAutomationStreamMalformedContentKeepsRawAndCompletes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hooks.json")
 	const malformed = `{"on_save":`
 	if err := os.WriteFile(path, []byte(malformed), 0o640); err != nil {
@@ -360,7 +364,10 @@ func TestIDEAutomationStreamMalformedContentEmitsPartialStatus(t *testing.T) {
 	if records[0].Data["content_raw"] != malformed || records[0].Data["content_error"] == nil {
 		t.Errorf("malformed evidence = %#v", records[0].Data)
 	}
-	if records[1].Data["parse_errors"] != 1 || records[1].Data["partial"] != true {
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if records[1].Data["content_unparsed_count"] != 1 || records[1].Data["partial"] != false {
 		t.Errorf("malformed status = %#v", records[1].Data)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
@@ -391,6 +398,14 @@ func TestIDEAutomationStreamSymlinkIsNotFollowed(t *testing.T) {
 	if _, ok := evidence["content"]; ok {
 		t.Error("symlink target content was parsed")
 	}
+	// The symlink record has evidence_partial: true, so the status is partial (R5).
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if status := records[1].Data; evidence["evidence_partial"] != true ||
+		status["evidence_partial_emitted"] != 1 || status["partial"] != true {
+		t.Errorf("symlink status = %#v, want a partial status", status)
+	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
 
@@ -411,7 +426,7 @@ func TestIDEAutomationStreamSymlinkObservationErrorKeepsNoFollowEvidence(t *test
 		t.Errorf("symlink observation evidence = %#v", evidence)
 	}
 	status := records[1].Data
-	if status["symlink_records"] != 1 || status["observation_errors"] != 1 {
+	if status["symlinks_emitted"] != 1 || status["observation_errors"] != 1 {
 		t.Errorf("status symlink/observation counters = %#v", status)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
@@ -589,8 +604,11 @@ func TestIDEAutomationStreamBoundsRetainedContentAndHashesFullFile(t *testing.T)
 	if _, ok := evidence["content"]; ok {
 		t.Error("truncated content must not be parsed as complete JSON")
 	}
-	if got := records[1].Data["truncated_files"]; got != 1 {
-		t.Errorf("status.truncated_files = %v, want 1", got)
+	if got := records[1].Data["truncated_files_skipped"]; got != 1 {
+		t.Errorf("status.truncated_files_skipped = %v, want 1", got)
+	}
+	if got := records[1].Data["partial"]; got != true {
+		t.Errorf("status.partial = %v, want true for truncated content", got)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
@@ -708,8 +726,18 @@ func TestIDEAutomationStreamProviderFailureSummaryEmitsStatus(t *testing.T) {
 		summary: collection.FilesystemSummary{WalkError: sourceErr.Error(), IssueCount: 1},
 	}
 	records := streamIDEAutomationTest(t, handle)
-	if len(records) != 1 || records[0].Data["walk_error"] == "" {
-		t.Fatalf("provider-failure records = %#v", records)
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	// R15: the provider owns its failure. The consumer writes no
+	// collection_error record for it.
+	if len(records) != 1 || records[0].Data["record_kind"] == collection.ErrorRecordKind {
+		t.Fatalf("provider-failure records = %#v, want only the status", records)
+	}
+	want := "walk: " + sourceErr.Error()
+	sourceErrors, _ := records[0].Data["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != want || records[0].Data["partial"] != true {
+		t.Errorf("provider-failure status = %#v", records[0].Data)
 	}
 }
 
@@ -729,8 +757,16 @@ func TestIDEAutomationStreamHandleAccessFailureEmitsStatus(t *testing.T) {
 	if err == nil {
 		t.Fatal("Stream() error = nil, want unavailable handle error")
 	}
-	if len(records) != 1 || records[0].Data["acquisition_error"] == "" {
-		t.Fatalf("handle-access records = %#v", records)
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("handle-access records = %#v, want one collection_error and the status", records)
+	}
+	status := records[1].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") || status["termination"] != collection.TerminationFailed {
+		t.Fatalf("handle-access status = %#v", status)
 	}
 }
 
@@ -755,20 +791,47 @@ func TestIDEAutomationStreamCallbackFailureStopsWithoutStatus(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStreamCancellationReturnsWithoutStatus(t *testing.T) {
+func TestIDEAutomationStreamCancellationEmitsOnlyStatus(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	run := newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{})
-	calls := 0
-	err := (ideAutomation{}).Stream(ctx, run, func(types.Record) error {
-		calls++
+	var records []types.Record
+	err := (ideAutomation{}).Stream(ctx, run, func(record types.Record) error {
+		records = append(records, record)
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Stream() error = %v, want context.Canceled", err)
 	}
-	if calls != 0 {
-		t.Errorf("emitter calls = %d, want 0", calls)
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("records = %#v, want one cancelled status", records)
+	}
+}
+
+func TestIDEAutomationStreamConsumeFailureEmitsStatus(t *testing.T) {
+	wantErr := errors.New("filesystem stream stopped")
+	run := newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{err: wantErr})
+	var records []types.Record
+	err := (ideAutomation{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Stream() error = %v, want %v", err, wantErr)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 2 || records[0].Data["error"] != "consume: "+wantErr.Error() {
+		t.Fatalf("records = %#v, want one collection_error and the status", records)
+	}
+	status := records[1].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != "consume: "+wantErr.Error() || status["termination"] != collection.TerminationFailed {
+		t.Errorf("consume-failure status = %#v", status)
 	}
 }
 
@@ -1029,45 +1092,41 @@ func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStatusUsesExactNonPolicyIssueCount(t *testing.T) {
-	const filesystemIssueDetailTestLimit = 256
-
-	symlinkIssues := make([]collection.FilesystemIssue, filesystemIssueDetailTestLimit)
-	for index := range symlinkIssues {
-		symlinkIssues[index] = collection.FilesystemIssue{Kind: collection.FilesystemIssueSymlinkNotFollowed}
-	}
-
+func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
 	tests := []struct {
 		name    string
 		summary collection.FilesystemSummary
 		want    bool
 	}{
 		{
-			name: "only expected symlink details are truncated",
-			summary: collection.FilesystemSummary{
-				IssueCount:          filesystemIssueDetailTestLimit + 1,
-				Issues:              symlinkIssues,
-				IssuesTruncated:     true,
-				SymlinksNotFollowed: filesystemIssueDetailTestLimit + 1,
-			},
-			want: false,
+			name:    "only excluded symlinks",
+			summary: collection.FilesystemSummary{SymlinksExcluded: collection.MaxStatusIssues + 1},
+			want:    false,
 		},
 		{
 			name: "one unretained coverage issue exists",
 			summary: collection.FilesystemSummary{
-				IssueCount:          filesystemIssueDetailTestLimit + 2,
-				Issues:              symlinkIssues,
-				IssuesTruncated:     true,
-				SymlinksNotFollowed: filesystemIssueDetailTestLimit + 1,
+				IssueCount:       1,
+				IssuesTruncated:  true,
+				SymlinksExcluded: collection.MaxStatusIssues + 1,
 			},
 			want: true,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := filesystemSummaryIsPartial(test.summary); got != test.want {
-				t.Errorf("filesystemSummaryIsPartial() = %t, want %t", got, test.want)
+			records := streamIDEAutomationTest(t, &fakeIDEFilesystemHandle{summary: test.summary})
+			if err := statustest.Validate(records); err != nil {
+				t.Fatalf("status record: %v", err)
+			}
+			if got := records[0].Data["partial"]; got != test.want {
+				t.Errorf("status partial = %v, want %t", got, test.want)
 			}
 		})
 	}
+}
+
+func TestIDEAutomationStatusContract(t *testing.T) {
+	statustest.Completed(t, "ide_automation", ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}))
+	statustest.SinkFailure(t, ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}), 1)
 }

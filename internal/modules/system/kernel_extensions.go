@@ -9,15 +9,18 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	_ "modernc.org/sqlite"
@@ -36,6 +39,8 @@ const (
 	// It must match the actual kmutilRunner invocation so forensic records
 	// accurately identify the tool that produced the load-status data.
 	kmutilSource = "kmutil showloaded"
+	// kmutilPath is the kmutil binary that kmutilRunner starts.
+	kmutilPath = "/usr/bin/kmutil"
 )
 
 type kextModule struct{}
@@ -63,7 +68,61 @@ var _ registry.Module = kextModule{}
 // the configured directories, queries kmutil showloaded for load status, and calls fn
 // for each bundle. fn errors abort iteration and are propagated to the caller.
 // kmutil showloaded provides load-status data but no per-kext timestamp.
+// The last record is the collection_status record.
 func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	env := kextEnvelope{hostname: cachedHostname(), collectedAt: time.Now().UTC()}
+	if run != nil {
+		if h := run.Snapshot().Hostname(); h != "" {
+			env.hostname = h
+		}
+	}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      kextModuleName,
+		Category:    kextCategory,
+		Hostname:    env.hostname,
+		CollectedAt: env.collectedAt,
+	}, fn)
+	counts := &kextCounts{}
+	err := km.collect(ctx, run, env, st, counts)
+	counts.addTo(st)
+	return st.Finish(ctx, err)
+}
+
+// kextEnvelope holds the run-level envelope values of the loaded_kext
+// records. The status record has the same hostname and collected time.
+type kextEnvelope struct {
+	hostname    string
+	collectedAt time.Time
+}
+
+// kextCounts holds the status counters of one run.
+type kextCounts struct {
+	kextsEmitted    int
+	policyAnomalies int
+	statErrors      int
+	// loadedWithoutBundle counts the loaded_kext records.
+	loadedWithoutBundle int
+}
+
+// addTo writes the counters. collect writes the _excluded counters, so addTo
+// adds 0 to them only to make sure that the keys are present.
+func (c *kextCounts) addTo(st *collection.Status) {
+	st.Add("kexts_emitted", c.kextsEmitted)
+	st.Add("policy_anomalies_emitted", c.policyAnomalies)
+	st.Add("loaded_without_bundle_emitted", c.loadedWithoutBundle)
+	st.Add("duplicates_excluded", 0)
+	st.Add("directories_excluded", 0)
+	st.Add("policy_databases_excluded", 0)
+	st.Add("stat_errors", c.statErrors)
+}
+
+// collect emits the kext records. It returns a sink error, a context error
+// or an enrichment error. A failed source does not stop the run: collect
+// records it with st.SourceFailure.
+func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextEnvelope, st *collection.Status, counts *kextCounts) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sha1Handle, codeSignHandle, notarizationHandle, err := acquireSHA1CodeSignNotarization(run, km.Name())
 	if err != nil {
 		return fmt.Errorf("kernel_extensions: acquire shared enrichment services: %w", err)
@@ -75,28 +134,79 @@ func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(ty
 	// Only invoke kmutil when there are directories to scan; avoids a
 	// subprocess call when kextScanDirs is empty.
 	var loaded map[string]kextLoadEntry
+	var kmutilOut []byte
 	var kmutilErr error
+	// kmutilRanAt is the event time of the loaded_kext records: the time at
+	// which kmutil reported the kexts as loaded.
+	var kmutilRanAt time.Time
 	if len(dirs) > 0 {
-		loaded, kmutilErr = buildKmutilMap(ctx)
+		kmutilRanAt = time.Now().UTC()
+		loaded, kmutilOut, kmutilErr = buildKmutilMap(ctx)
 	}
-	userPolicy, mdmPolicy := buildKextPolicy(ctx)
+	if kmutilErr != nil {
+		// A cancellation stops kmutil. It is not a failed source.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := st.SourceFailureWith("kmutil", kmutilPath, "showloaded", kmutilErr, kmutilOutputFields(kmutilOut)); err != nil {
+			return err
+		}
+	} else if len(dirs) > 0 {
+		// R17: keep the full output of a successful run on the status.
+		for key, value := range kmutilOutputFields(kmutilOut) {
+			st.Set(key, value)
+		}
+	}
+	userPolicy, mdmPolicy, policyFailures, policyAbsent := buildKextPolicy(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if policyAbsent {
+		st.Add("policy_databases_excluded", 1)
+	}
+	for _, failure := range policyFailures {
+		if err := st.SourceFailure(kextPolicyDBPath, kextPolicyDBPath, failure.stage, failure.err); err != nil {
+			return err
+		}
+	}
 	log.Debug().Int("dir_count", len(dirs)).Int("loaded_kexts", len(loaded)).Int("user_policy_entries", len(userPolicy)).Int("mdm_policy_entries", len(mdmPolicy)).Msg("kernel_extensions: resolved sources")
 
 	seen := make(map[string]struct{})
-	emitted := 0
+	// matched holds the bundle IDs of loaded kexts that have a bundle record.
+	matched := make(map[string]struct{})
+	emit := func(rec types.Record) error {
+		if rec.Data["load_status"] == "loaded" {
+			if id, ok := rec.Data["bundle_id"].(string); ok {
+				matched[id] = struct{}{}
+			}
+		}
+		if _, statFailed := rec.Data["stat_error"]; statFailed {
+			counts.statErrors++
+			st.Issue(collection.Issue{Kind: "stat", Path: rec.SourcePath, Error: fmt.Sprint(rec.Data["stat_error"])})
+		}
+		return st.Emit(rec)
+	}
 
 	for _, dir := range dirs {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				log.Debug().Str("path", dir).Msg("kernel_extensions: kext directory is absent")
+				st.Add("directories_excluded", 1)
+				continue
+			}
 			log.Debug().Str("path", dir).Err(err).Msg("kernel_extensions: cannot read kext directory; all kexts in this directory are uncollected")
+			if err := st.SourceFailure(dir, dir, "read directory", err); err != nil {
+				return err
+			}
 			continue
 		}
 		for _, ent := range entries {
-			if ctx.Err() != nil {
-				return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			entType := ent.Type()
 			isDir := entType.IsDir()
@@ -125,6 +235,9 @@ func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(ty
 			}
 			if _, ok := seen[canon]; ok {
 				log.Debug().Str("path", kextPath).Msg("kernel_extensions: skipping duplicate (symlink to already-seen kext)")
+				if err := st.Excluded("duplicates_excluded", kextPath, "the path resolves to a kext bundle that is already collected: "+canon); err != nil {
+					return err
+				}
 				continue
 			}
 			seen[canon] = struct{}{}
@@ -138,14 +251,18 @@ func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(ty
 				sha1:         sha1Handle,
 				codeSign:     codeSignHandle,
 				notarization: notarizationHandle,
-			}, fn)
+			}, emit)
 			if err != nil {
-				return fmt.Errorf("kernel_extensions: processing kext %s: %w", kextPath, err)
+				return err
 			}
 			if called {
-				emitted++
+				counts.kextsEmitted++
 			}
 		}
+	}
+
+	if err := emitLoadedWithoutBundle(st, env, kmutilRanAt, loaded, matched, counts); err != nil {
+		return err
 	}
 
 	// Emit synthetic records for anomalous KextPolicy rows stored under sentinel
@@ -178,15 +295,72 @@ func (km kextModule) Stream(ctx context.Context, run *collection.Run, fn func(ty
 						"row":               row,
 					},
 				}
-				if err := fn(rec); err != nil {
+				if err := st.Emit(rec); err != nil {
 					return err
 				}
-				emitted++
+				counts.policyAnomalies++
 			}
 		}
 	}
 
-	log.Debug().Int("records_emitted", emitted).Msg("kernel_extensions: finished collection")
+	log.Debug().Int("kexts_emitted", counts.kextsEmitted).Msg("kernel_extensions: finished collection")
+	return nil
+}
+
+// loadedKextRecordKind is the record kind of a loaded kext that has no
+// bundle in the scan directories.
+const loadedKextRecordKind = "loaded_kext"
+
+// kmutilRunEventTimeDesc is the event_time_desc of a loaded_kext record. Its
+// event time is the time at which kmutil showloaded ran.
+const kmutilRunEventTimeDesc = "kmutil_run_time (loaded kext without bundle)"
+
+// emitLoadedWithoutBundle emits one loaded_kext record for each kext that
+// kmutil reports as loaded and that has no bundle record. Such a kext is
+// loaded, but no bundle record has its bundle ID. The bundle can be absent
+// from the scan directories, or its Info.plist can fail to decode, so
+// bundle_record_matched is false and does not say that no bundle exists.
+// kmutil gives no bundle path, so Kangal cannot match by path. The records
+// are in kmutil index order. Each record has the run hostname and collected
+// time, and its event time is the kmutil run time.
+func emitLoadedWithoutBundle(st *collection.Status, env kextEnvelope, kmutilRanAt time.Time, loaded map[string]kextLoadEntry, matched map[string]struct{}, counts *kextCounts) error {
+	ids := make([]string, 0, len(loaded))
+	for id := range loaded {
+		if _, ok := matched[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := loaded[ids[i]], loaded[ids[j]]
+		if a.Index != b.Index {
+			return a.Index < b.Index
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		rec := types.Record{
+			Module:        kextModuleName,
+			Category:      kextCategory,
+			Hostname:      env.hostname,
+			Collected:     env.collectedAt,
+			EventTime:     kmutilRanAt,
+			Tool:          "kangal",
+			ToolVersion:   types.Version,
+			EventTimeDesc: kmutilRunEventTimeDesc,
+			SourcePath:    kmutilPath,
+			Data: map[string]any{
+				"record_kind":           loadedKextRecordKind,
+				"bundle_id":             id,
+				"load_status":           "loaded",
+				"bundle_record_matched": false,
+				"kmutil":                loaded[id].toMap(),
+			},
+		}
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		counts.loadedWithoutBundle++
+	}
 	return nil
 }
 
@@ -240,7 +414,7 @@ var (
 		defer cancel()
 		// CombinedOutput captures both stdout and stderr so diagnostics from
 		// kmutil (e.g. "No variant specified" preamble) appear in error logs.
-		return exec.CommandContext(callCtx, "/usr/bin/kmutil", "showloaded").CombinedOutput()
+		return exec.CommandContext(callCtx, kmutilPath, "showloaded").CombinedOutput()
 	}
 
 	// kextPolicyDBPath is the path to the KextPolicy SQLite database that records
@@ -258,22 +432,34 @@ var kextScanDirs = []string{
 	"/System/Library/Extensions",
 }
 
+// kextPolicyFailure is one failed step on the KextPolicy database. The stage
+// is the step or the table name.
+type kextPolicyFailure struct {
+	stage string
+	err   error
+}
+
 // buildKextPolicy opens the KextPolicy database (via a WAL-safe temp copy)
 // and queries both the user-approval table (kext_policy) and the MDM-approval
 // table (kext_policy_mdm), returning one map per table keyed by bundle_id. A
 // bundle_id may map to multiple rows when different team IDs claim the same
 // identifier. Either map may be nil if its table is absent or unreadable. Both
 // maps are nil when the database itself is inaccessible (expected without root).
+// failures holds each failed step. A cancellation is not a
+// failure. absent is true when the database does not exist.
 //
 // Columns are discovered dynamically so future schema additions are captured
 // automatically. For the modified_time column the raw integer is preserved as
 // modified_time_raw; both a Unix-epoch (modified_time_unix) and a Mac Absolute
 // Time (modified_time_cocoa) interpretation are added. Apple has not publicly
 // documented which epoch is used — emitting both lets analysts verify.
-func buildKextPolicy(ctx context.Context) (userPolicy, mdmPolicy map[string][]map[string]any) {
+func buildKextPolicy(ctx context.Context) (userPolicy, mdmPolicy map[string][]map[string]any, failures []kextPolicyFailure, absent bool) {
 	if _, err := os.Stat(kextPolicyDBPath); err != nil {
 		log.Debug().Str("db", kextPolicyDBPath).Err(err).Msg("kernel_extensions: KextPolicy DB not accessible; user_approval and mdm_approval will be absent")
-		return nil, nil
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, nil, true
+		}
+		return nil, nil, []kextPolicyFailure{{stage: "stat", err: err}}, false
 	}
 
 	// Copy the DB with WAL/SHM sidecars before opening so syspolicyd writes
@@ -293,39 +479,47 @@ func buildKextPolicy(ctx context.Context) (userPolicy, mdmPolicy map[string][]ma
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Debug().Str("db", dbPath).Err(err).Msg("kernel_extensions: KextPolicy DB present but cannot be opened; user_approval and mdm_approval will be absent for all kexts")
-		return nil, nil
+		return nil, nil, []kextPolicyFailure{{stage: "open", err: err}}, false
 	}
 	defer db.Close()
 	log.Debug().Str("db", dbPath).Msg("kernel_extensions: opened KextPolicy DB read-only")
 
-	userPolicy = queryKextPolicy(ctx, db, "kext_policy")
+	userPolicy, err = queryKextPolicy(ctx, db, "kext_policy")
 	if ctx.Err() != nil {
-		return userPolicy, nil
+		return userPolicy, nil, nil, false
 	}
-	mdmPolicy = queryKextPolicy(ctx, db, "kext_policy_mdm")
+	if err != nil {
+		failures = append(failures, kextPolicyFailure{stage: "kext_policy", err: err})
+	}
+	mdmPolicy, err = queryKextPolicy(ctx, db, "kext_policy_mdm")
+	if err != nil && ctx.Err() == nil {
+		failures = append(failures, kextPolicyFailure{stage: "kext_policy_mdm", err: err})
+	}
 	log.Debug().Int("user_policy_entries", len(userPolicy)).Int("mdm_policy_entries", len(mdmPolicy)).Str("db", dbPath).Msg("kernel_extensions: loaded KextPolicy tables")
-	return userPolicy, mdmPolicy
+	return userPolicy, mdmPolicy, failures, false
 }
 
 // queryKextPolicy queries one table from the KextPolicy database using
 // SELECT * so all columns are captured, including any added in future macOS
 // versions. Returns a map keyed by bundle_id; each bundle_id maps to a slice
 // of rows to preserve all entries when multiple team_ids share the same
-// bundle_id. Returns nil on any query error.
-func queryKextPolicy(ctx context.Context, db *sql.DB, table string) map[string][]map[string]any {
+// bundle_id. It returns a nil map and the error when the query fails. When
+// the row iteration stops early, it returns the rows read so far and the
+// error.
+func queryKextPolicy(ctx context.Context, db *sql.DB, table string) (map[string][]map[string]any, error) {
 	// #nosec G202 — table is always a package-internal literal; this unexported
 	// function's only callers pass compile-time string constants.
 	rows, err := db.QueryContext(ctx, "SELECT * FROM "+table)
 	if err != nil {
 		log.Debug().Msg("kernel_extensions: cannot query KextPolicy table; policy data absent for all kexts")
-		return nil
+		return nil, fmt.Errorf("query: %w", err)
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
 	if err != nil {
 		log.Debug().Msg("kernel_extensions: cannot get KextPolicy column names; policy data absent for all kexts")
-		return nil
+		return nil, fmt.Errorf("columns: %w", err)
 	}
 
 	result := make(map[string][]map[string]any)
@@ -418,20 +612,22 @@ func queryKextPolicy(ctx context.Context, db *sql.DB, table string) map[string][
 	}
 	if err := rows.Err(); err != nil {
 		log.Debug().Msg("kernel_extensions: KextPolicy iteration terminated early; policy data may be incomplete")
+		return result, fmt.Errorf("rows: %w", err)
 	}
-	return result
+	return result, nil
 }
 
 // buildKmutilMap runs kmutil showloaded once and returns a bundle-id -> load
 // entry map. It uses a two-pass approach: the first pass collects all entries
 // and builds an index->bundle-id map; the second pass resolves the
 // <Linked Against> index list for each entry into bundle IDs.
-// Returns (nil, err) when kmutil fails so callers can propagate load_status="unknown".
-func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, error) {
+// When kmutil fails, it returns (nil, output, err): callers propagate
+// load_status="unknown" and keep the combined output.
+func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, []byte, error) {
 	out, err := kmutilRunner(ctx)
 	if err != nil {
 		log.Debug().Err(err).Msg("kernel_extensions: kmutil showloaded failed; load_status will be \"unknown\" for ALL kexts in this collection")
-		return nil, err
+		return nil, out, err
 	}
 
 	type rawLine struct {
@@ -470,7 +666,16 @@ func buildKmutilMap(ctx context.Context) (map[string]kextLoadEntry, error) {
 		result[r.bundleID] = r.entry
 	}
 	log.Debug().Int("loaded_kexts", len(result)).Msg("kernel_extensions: parsed kmutil showloaded output")
-	return result, nil
+	return result, out, nil
+}
+
+// kmutilOutputFields keeps the full combined output of a kmutil run:
+// kmutil_output when it is valid UTF-8, else kmutil_output_base64.
+func kmutilOutputFields(out []byte) map[string]any {
+	if utf8.Valid(out) {
+		return map[string]any{"kmutil_output": string(out)}
+	}
+	return map[string]any{"kmutil_output_base64": base64.StdEncoding.EncodeToString(out)}
 }
 
 // parseKmutilLine parses one line from `kmutil showloaded`.
@@ -611,24 +816,25 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 			ToolVersion:   types.Version,
 			EventTimeDesc: "kext bundle directory stat error",
 			Data: map[string]any{
-				"path":           kextPath,
-				"stat_error":     err.Error(),
-				"bundle_id":      "",
-				"bundle_name":    "",
-				"bundle_version": "",
-				"tag":            classifyKextTag(kextPath, ""),
-				"load_status":    "unknown",
-				"kmutil_error":   "stat failed, load status assessment skipped",
-				"kmutil":         nil,
-				"user_approval":  nil,
-				"mdm_approval":   nil,
-				"binary":         nil,
-				"plist":          nil,
-				"plist_sha1":     nil,
-				"plist_error":    nil,
-				"signing":        map[string]any{"error": "stat failed, signing assessment skipped"},
-				"notarization":   map[string]any{"error": "stat failed, notarization assessment skipped"},
-				"file":           nil,
+				"path":             kextPath,
+				"stat_error":       err.Error(),
+				"evidence_partial": true,
+				"bundle_id":        "",
+				"bundle_name":      "",
+				"bundle_version":   "",
+				"tag":              classifyKextTag(kextPath, ""),
+				"load_status":      "unknown",
+				"kmutil_error":     "stat failed, load status assessment skipped",
+				"kmutil":           nil,
+				"user_approval":    nil,
+				"mdm_approval":     nil,
+				"binary":           nil,
+				"plist":            nil,
+				"plist_sha1":       nil,
+				"plist_error":      nil,
+				"signing":          map[string]any{"error": "stat failed, signing assessment skipped"},
+				"notarization":     map[string]any{"error": "stat failed, notarization assessment skipped"},
+				"file":             nil,
 			},
 		}
 		return true, fn(placeholder)

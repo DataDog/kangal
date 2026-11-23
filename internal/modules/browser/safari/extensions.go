@@ -7,6 +7,9 @@ package safari
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -14,13 +17,16 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 type extensionsModule struct{}
 
-func (extensionsModule) Name() string { return "safari_extensions" }
+const extensionsModuleName = "safari_extensions"
+
+func (extensionsModule) Name() string { return extensionsModuleName }
 func (extensionsModule) Description() string {
 	return "Safari extensions (Extensions.plist + directory)"
 }
@@ -30,84 +36,106 @@ func (extensionsModule) Plan() collection.ModulePlan { return collection.ModuleP
 
 func init() { registry.Register(extensionsModule{}) }
 
-// Stream implements the registry.Module streaming contract by calling fn for each record.
-func (extensionsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
-	log.Debug().
-		Msg("safari_extensions: starting collection")
+// Stream implements the registry.Module streaming contract by calling fn for
+// each record. It ends with one collection_status record.
+func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	log.Debug().Msg("safari_extensions: starting collection")
 
 	iter := newUserIterator()
+	r := newSafariRun(run, extensionsModuleName, iter.Hostname, fn)
+	r.st.Add("extensions_emitted", 0)
+	r.st.Add("directory_entries_emitted", 0)
+	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
+	r.st.Add("artifacts_excluded", 0)
+	r.st.Add("entry_stat_errors", 0)
+	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_extensions: built home list")
 
-	usersProcessed := 0
-	streamErr := iter.ForEach(ctx, func(home, username, hostname string) error {
-		usersProcessed++
-		if err := streamExtensionsForUser(home, hostname, username, fn); err != nil {
-			log.Debug().Err(err).Str("home", home).Str("user", username).Msg("safari_extensions: user collection failed")
+	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
+		// 1) Structured data from Extensions.plist.
+		if err := streamExtensionsPlist(r, home, username); err != nil {
 			return err
 		}
-		log.Debug().Str("home", home).Str("user", username).Msg("safari_extensions: processed extensions")
-		return nil
+		// 2) The directory listing as filesystem context.
+		return streamExtensionsDirectory(r, home, username)
 	})
-
-	log.Debug().Int("users_processed", usersProcessed).Msg("safari_extensions: finished iterating users")
-	return streamErr
+	return r.st.Finish(ctx, streamErr)
 }
 
-// streamExtensionsForUser streams extension data for a single user by calling fn for each record.
-func streamExtensionsForUser(home, hostname, username string, fn func(types.Record) error) error {
-	// 1) Prefer structured data from Extensions.plist
-	if err := streamExtensionsPlist(home, hostname, username, fn); err != nil {
-		return err
-	}
-
-	// 2) Also emit directory listing as filesystem context (best-effort)
-	if err := streamExtensionsDirectory(home, hostname, username, fn); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// streamExtensionsPlist processes Extensions.plist file by calling fn for each record.
-func streamExtensionsPlist(home, hostname, username string, fn func(types.Record) error) error {
+// streamExtensionsPlist processes the Extensions.plist file. A stat, open or
+// read failure is a failed source. When the bytes do not decode, or the root
+// is not a dictionary, a metadata record keeps them (R16). Only sink errors
+// are returned.
+func streamExtensionsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "Extensions", "Extensions.plist")
-	root, err := decodePlist(plistPath)
+	fi, ok, err := r.statArtifact(plistPath)
+	if !ok {
+		return err
+	}
+	root, raw, err := decodePlist(plistPath)
 	if err != nil {
-		return nil
+		return r.plistFailure(plistPath, err, func(add func(data map[string]any)) error {
+			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+			add(rec.Data)
+			return r.emitCounted("metadata_emitted", rec)
+		})
 	}
 	log.Debug().Str("plist", plistPath).Msg("safari_extensions: decoded plist successfully")
 
 	dict, ok := root.(map[string]any)
 	if !ok {
-		return nil
+		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want a dictionary", root))
+		rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+		browser.AddUnparsedBytes(rec.Data, "plist", raw, nil)
+		return r.emitCounted("metadata_emitted", rec)
 	}
 
-	proc := newPlistProcessor("safari_extensions", plistPath, hostname, username)
+	proc := newPlistProcessor(extensionsModuleName, plistPath, r.hostname, username)
 
 	timePicker := func(flat map[string]any) (time.Time, string) {
 		return pickBestTime(flat, time.Now().UTC()), "extension metadata time"
 	}
 
-	return proc.streamArrayWithContainer(dict, "Installed Extensions", timePicker, fn)
+	return proc.streamArrayWithContainer(dict, "Installed Extensions", timePicker, r.counted("extensions_emitted"))
 }
 
-// streamExtensionsDirectory processes Extensions directory contents by calling fn for each record.
-func streamExtensionsDirectory(home, hostname, username string, fn func(types.Record) error) error {
+// streamExtensionsDirectory emits one record for each entry of the
+// Extensions directory. A directory read failure is a failed source. An
+// entry whose metadata cannot be read is still emitted, with stat_error and
+// evidence_partial. Only sink errors are returned.
+func streamExtensionsDirectory(r *safariRun, home, username string) error {
 	dir := filepath.Join(home, "Library", "Safari", "Extensions")
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			r.st.Add("artifacts_excluded", 1)
+			return nil
+		}
+		return r.sourceFailed(dir, "read_dir", err)
 	}
 
-	builder := newRecordBuilder("safari_extensions")
+	builder := newRecordBuilder(extensionsModuleName)
 	for _, e := range ents {
+		p := filepath.Join(dir, e.Name())
 		info, err := e.Info()
 		if err != nil {
-			log.Debug().Err(err).Str("path", filepath.Join(dir, e.Name())).Msg("safari_extensions: stat failed")
+			log.Debug().Err(err).Str("path", p).Msg("safari_extensions: stat failed")
+			r.st.Add("entry_stat_errors", 1)
+			r.st.Issue(collection.Issue{Kind: "stat", Path: p, Error: err.Error()})
+			data := map[string]any{
+				"name":             e.Name(),
+				"is_dir":           e.IsDir(),
+				"stat_error":       err.Error(),
+				"evidence_partial": true,
+			}
+			rec := builder.buildRecord(p, r.hostname, username, time.Now().UTC(), "collection time", data)
+			if err := r.emitCounted("directory_entries_emitted", rec); err != nil {
+				return err
+			}
 			continue
 		}
 
-		p := filepath.Join(dir, e.Name())
 		mt := info.ModTime().UTC()
 
 		data := map[string]any{
@@ -117,8 +145,8 @@ func streamExtensionsDirectory(home, hostname, username string, fn func(types.Re
 			"mod_time":   mt.Format(time.RFC3339Nano),
 		}
 
-		rec := builder.buildRecord(p, hostname, username, mt, "artifact file mtime", data)
-		if err := fn(rec); err != nil {
+		rec := builder.buildRecord(p, r.hostname, username, mt, "artifact file mtime", data)
+		if err := r.emitCounted("directory_entries_emitted", rec); err != nil {
 			return err
 		}
 	}

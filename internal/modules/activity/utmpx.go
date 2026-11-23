@@ -93,21 +93,11 @@ func (m utmpxModule) Plan() collection.ModulePlan {
 
 func init() { registry.Register(utmpxModule{}) }
 
+// utmpxStats holds the run state that the status record reports.
 type utmpxStats struct {
-	recordsEmitted   int
-	artifactsSkipped int
-	parseErrors      int
-	entriesSkipped   int
-	signatureValid   *bool
-	fileTruncated    bool
-	partial          bool
-	sourceErrors     map[string]string
+	st             *collection.Status
+	signatureValid *bool
 }
-
-type utmpxCallbackError struct{ err error }
-
-func (e utmpxCallbackError) Error() string { return e.err.Error() }
-func (e utmpxCallbackError) Unwrap() error { return e.err }
 
 type utmpxEnvelope struct {
 	hostname    string
@@ -135,19 +125,25 @@ func newUtmpxRecord(envelope utmpxEnvelope, sourcePath string, eventTime time.Ti
 	}
 }
 
-func emitUtmpx(fn func(types.Record) error, stats *utmpxStats, rec types.Record) error {
-	if err := fn(rec); err != nil {
-		return utmpxCallbackError{err: err}
-	}
-	stats.recordsEmitted++
-	return nil
-}
-
 func (m utmpxModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	envelope := newUtmpxEnvelope(run)
-	stats := &utmpxStats{sourceErrors: map[string]string{}}
-	err := m.collect(ctx, envelope, stats, fn)
-	return finalizeUtmpx(ctx, fn, envelope, stats, err)
+	// The status Collected and EventTime are the snapshot start, the same
+	// Collected value as every other record of the module.
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      utmpxName,
+		Category:    utmpxCategory,
+		Hostname:    envelope.hostname,
+		CollectedAt: envelope.collectedAt,
+	}, fn)
+	st.Add("artifacts_excluded", 0)
+	st.Add("entries_unparsed_count", 0)
+	st.Add("entries_skipped", 0)
+	stats := &utmpxStats{st: st}
+	err := m.collect(ctx, envelope, stats)
+	if stats.signatureValid != nil {
+		st.Set("signature_valid", *stats.signatureValid)
+	}
+	return st.Finish(ctx, err)
 }
 
 func (m utmpxModule) root() string {
@@ -157,69 +153,13 @@ func (m utmpxModule) root() string {
 	return "/"
 }
 
-func finalizeUtmpx(ctx context.Context, fn func(types.Record) error, envelope utmpxEnvelope, stats *utmpxStats, err error) error {
-	var callbackErr utmpxCallbackError
-	if errors.As(err, &callbackErr) {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return callbackErr.err
-	}
-	termination := "completed"
-	switch {
-	case ctx.Err() != nil:
-		termination = "cancelled"
-	case err != nil:
-		termination = "failed"
-	}
-	data := map[string]any{
-		"record_kind":       "collection_status",
-		"termination":       termination,
-		"partial":           stats.partial || termination != "completed",
-		"records_emitted":   stats.recordsEmitted,
-		"artifacts_skipped": stats.artifactsSkipped,
-		"parse_errors":      stats.parseErrors,
-		"entries_skipped":   stats.entriesSkipped,
-	}
-	if stats.signatureValid != nil {
-		data["signature_valid"] = *stats.signatureValid
-	}
-	if stats.fileTruncated {
-		data["file_truncated"] = true
-	}
-	if len(stats.sourceErrors) > 0 {
-		data["source_errors"] = stats.sourceErrors
-	}
-	status := newUtmpxRecord(envelope, "", envelope.collectedAt, "collection_time (status record)", data)
-	if emitErr := fn(status); emitErr != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("write collection status: %w", emitErr)
-	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return err
+// emitUtmpxSourceError records a whole-file failure (R1). The file path is
+// the source_errors key (R3).
+func emitUtmpxSourceError(stats *utmpxStats, path, stage string, err error) error {
+	return stats.st.SourceFailure(path, path, stage, err)
 }
 
-// emitUtmpxSourceError records a whole-file failure (OUT-7).
-func emitUtmpxSourceError(envelope utmpxEnvelope, stats *utmpxStats, fn func(types.Record) error, path string, err error, extra map[string]any) error {
-	stats.partial = true
-	stats.sourceErrors[utmpxName] = err.Error()
-	data := map[string]any{
-		"record_kind": "collection_error",
-		"source":      utmpxName,
-		"path":        path,
-		"error":       err.Error(),
-	}
-	for k, v := range extra {
-		data[k] = v
-	}
-	return emitUtmpx(fn, stats, newUtmpxRecord(envelope, path, envelope.collectedAt, "collection_time (source error)", data))
-}
-
-func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats, fn func(types.Record) error) error {
+func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -229,28 +169,29 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			stats.artifactsSkipped++
+			stats.st.Add("artifacts_excluded", 1)
 			log.Debug().Str("path", path).Msg("utmpx: the file is not there")
 			return nil
 		}
-		var extra map[string]any
 		if errors.Is(err, unix.ELOOP) {
+			// Kangal does not follow the symbolic link. The error text keeps
+			// the link target as evidence.
 			if target, linkErr := os.Readlink(path); linkErr == nil {
-				extra = map[string]any{"symlink_target": target}
+				err = fmt.Errorf("%w (symbolic link to %q)", err, target)
 			}
 		}
-		return emitUtmpxSourceError(envelope, stats, fn, path, fmt.Errorf("open: %w", err), extra)
+		return emitUtmpxSourceError(stats, path, "open", err)
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return emitUtmpxSourceError(envelope, stats, fn, path, fmt.Errorf("fstat: %w", err), nil)
+		return emitUtmpxSourceError(stats, path, "fstat", err)
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
-		return emitUtmpxSourceError(envelope, stats, fn, path,
-			fmt.Errorf("not a regular file (mode %#o)", uint32(st.Mode)), nil)
+		return emitUtmpxSourceError(stats, path, "fstat",
+			fmt.Errorf("not a regular file (mode %#o)", uint32(st.Mode)))
 	}
 
 	readFile := m.readFile
@@ -281,17 +222,18 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	}
 	if total > maxUtmpxFileBytes {
 		fileData["file_truncated"] = true
-		stats.fileTruncated = true
-		stats.partial = true
+		// entries_skipped counts the slots past the limit, so the status
+		// is partial.
+		stats.st.Set("file_truncated", true)
 	}
 
-	if err := m.emitEntries(ctx, envelope, stats, fn, path, content, total, fileData); err != nil {
+	if err := m.emitEntries(ctx, envelope, stats, path, content, total, fileData); err != nil {
 		return err
 	}
 	if readErr != nil {
-		return emitUtmpxSourceError(envelope, stats, fn, path, fmt.Errorf("read: %w", readErr), nil)
+		return emitUtmpxSourceError(stats, path, "read", readErr)
 	}
-	log.Debug().Int("records_emitted", stats.recordsEmitted).Msg("utmpx: collected records")
+	log.Debug().Str("path", path).Msg("utmpx: collected records")
 	return nil
 }
 
@@ -327,14 +269,13 @@ func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, 
 // emitEntries emits each retained slot. total is the whole file length, so
 // entries_skipped counts every slot not emitted, including slots past the
 // retained prefix (BOUNDS).
-func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats, fn func(types.Record) error, path string, content []byte, total int64, fileData map[string]any) error {
+func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats, path string, content []byte, total int64, fileData map[string]any) error {
 	whole := len(content) / utmpxEntryBytes
 	fileSlots := int((total + utmpxEntryBytes - 1) / utmpxEntryBytes)
 	emitted := 0
 	defer func() {
 		if skipped := fileSlots - emitted; skipped > 0 && total > 0 {
-			stats.entriesSkipped += skipped
-			stats.partial = true
+			stats.st.Add("entries_skipped", skipped)
 		}
 	}()
 	for index := 0; index*utmpxEntryBytes < len(content); index++ {
@@ -348,7 +289,7 @@ func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, st
 		end := min(offset+utmpxEntryBytes, len(content))
 		rec := decodeUtmpxEntry(envelope, stats, path, index, offset, content[offset:end], fileData)
 		emitted++
-		if err := emitUtmpx(fn, stats, rec); err != nil {
+		if err := stats.st.Emit(rec); err != nil {
 			return err
 		}
 	}
@@ -373,11 +314,11 @@ func decodeUtmpxEntry(envelope utmpxEnvelope, stats *utmpxStats, path string, in
 	for k, v := range fileData {
 		data[k] = v
 	}
+	// A slot that Kangal cannot decode keeps all its raw bytes in
+	// entry_base64, so it is a neutral count and does not set partial (R4).
 	if len(raw) < utmpxEntryBytes {
-		stats.parseErrors++
-		stats.partial = true
+		stats.st.Add("entries_unparsed_count", 1)
 		data["parse_error"] = fmt.Sprintf("the last %d bytes of the file are less than one %d-byte utmpx entry", len(raw), utmpxEntryBytes)
-		data["evidence_partial"] = true
 		return newUtmpxRecord(envelope, path, envelope.collectedAt, "collection_time (Kangal did not decode this slot because it is not full)", data)
 	}
 
@@ -406,10 +347,8 @@ func decodeUtmpxEntry(envelope utmpxEnvelope, stats *utmpxStats, path string, in
 		valid := utType == 10 && user == utmpxSignature
 		stats.signatureValid = &valid
 		if !valid {
-			stats.parseErrors++
-			stats.partial = true
+			stats.st.Add("entries_unparsed_count", 1)
 			data["parse_error"] = "slot 0 is not the utmpx-1.00 SIGNATURE entry. The decoded fields can be incorrect for this file layout"
-			data["evidence_partial"] = true
 		}
 	}
 

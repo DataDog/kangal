@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
@@ -60,12 +62,15 @@ func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
 		t.Fatalf("info_plist.large_unknown = %T, want the %d-byte fixture value", got, len(want.(string)))
 	}
 	status := prefTestStatus(t, records)
-	if chunks < 2 || status["evidence_chunk_records"] != chunks || status["bundle_records"] != 1 {
-		t.Errorf("chunks = %d, want ≥ 2; evidence_chunk_records = %v, want %d; bundle_records = %v, want 1", chunks, status["evidence_chunk_records"], chunks, status["bundle_records"])
+	if chunks < 2 || status["chunks_emitted"] != chunks || status["bundles_emitted"] != 1 {
+		t.Errorf("chunks = %d, want ≥ 2; chunks_emitted = %v, want %d; bundles_emitted = %v, want 1", chunks, status["chunks_emitted"], chunks, status["bundles_emitted"])
 	}
 }
 
-type prefTestSHA struct{ observed []string }
+type prefTestSHA struct {
+	observed  []string
+	digestErr error
+}
 
 func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
 	h.observed = append(h.observed, path)
@@ -87,7 +92,10 @@ func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.File
 	id, e := pluginDescriptorIdentity(f)
 	return collection.FileReference{Path: path, OriginalPath: path, Identity: id}, e
 }
-func (*prefTestSHA) Digest(ctx context.Context, reference collection.FileReference) (collection.SHA1Result, error) {
+func (h *prefTestSHA) Digest(ctx context.Context, reference collection.FileReference) (collection.SHA1Result, error) {
+	if h.digestErr != nil {
+		return collection.SHA1Result{}, h.digestErr
+	}
 	if err := verifyPluginPath(ctx, reference.Path, reference.Identity, false); err != nil {
 		return collection.SHA1Result{}, err
 	}
@@ -276,8 +284,8 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 				if _, exists := executable["original_path"]; exists {
 					t.Errorf("bundle %s: executable_file.original_path present, want it stripped from the reference", r.SourcePath)
 				}
-				if d["partial"] != false || d["enrichment_integrity_valid"] != true {
-					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["partial"], d["enrichment_integrity_valid"])
+				if d["evidence_partial"] != false || d["enrichment_integrity_valid"] != true {
+					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["evidence_partial"], d["enrichment_integrity_valid"])
 				}
 				source := d["info_plist"].(map[string]any)
 				if !reflect.DeepEqual(source["UnknownFutureKey"], prefTestValues()["UnknownFutureKey"]) {
@@ -302,8 +310,8 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 				}
 			}
 			status := prefTestStatus(t, records)
-			if status["source_roots"] != 3 || status["roots_scanned"] != 3 || status["source_entries"] != 6 || status["matched_entries"] != 3 || status["bundle_records"] != 3 {
-				t.Errorf("collection_status: source_roots = %v, roots_scanned = %v, source_entries = %v, matched_entries = %v, bundle_records = %v; want 3/3/6/3/3", status["source_roots"], status["roots_scanned"], status["source_entries"], status["matched_entries"], status["bundle_records"])
+			if status["roots_count"] != 3 || status["roots_scanned_count"] != 3 || status["entries_count"] != 6 || status["matched_entries_count"] != 3 || status["bundles_emitted"] != 3 {
+				t.Errorf("collection_status: roots_count = %v, roots_scanned_count = %v, entries_count = %v, matched_entries_count = %v, bundles_emitted = %v; want 3/3/6/3/3", status["roots_count"], status["roots_scanned_count"], status["entries_count"], status["matched_entries_count"], status["bundles_emitted"])
 			}
 		})
 	}
@@ -332,7 +340,7 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
-		return []preferencePaneRoot{{Path: root, Scope: "user", Username: "fixture-user"}, {Path: link, Scope: "user"}, {Path: filepath.Join(outside, "absent"), Scope: "user"}}, []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture discovery failure"}}
+		return []preferencePaneRoot{{Path: root, Scope: "user", Username: "fixture-user"}, {Path: link, Scope: "user"}, {Path: filepath.Join(outside, "absent"), Scope: "user"}}, []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture discovery failure", Stage: "run"}, {Path: "/Users/fixture", Error: "user-home symlink not followed"}}
 	}}
 	records, sha, err := prefTestRecords(t, m, &prefTestSign{})
 	if err != nil {
@@ -343,13 +351,21 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Errorf("bundle records = %d, want 3; sha observed = %d, want 0", len(data), len(sha.observed))
 	}
 	for _, r := range data {
-		if r.Data["partial"] != true {
-			t.Errorf("bundle %s: partial = %v, want true", r.SourcePath, r.Data["partial"])
+		if filepath.Base(r.SourcePath) == "linked.prefPane" {
+			// A bundle symlink is excluded by design, not partial.
+			source, _ := r.Data["source_entry"].(map[string]any)
+			if r.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != filepath.Join(outside, "outside.prefPane") {
+				t.Errorf("bundle %s = %v, want no evidence_partial and a symlink source_entry", r.SourcePath, r.Data)
+			}
+			continue
+		}
+		if r.Data["evidence_partial"] != true {
+			t.Errorf("bundle %s: partial = %v, want true", r.SourcePath, r.Data["evidence_partial"])
 		}
 	}
 	rootLinkSeen := false
 	for _, r := range records {
-		if r.SourcePath == link {
+		if r.SourcePath == link && r.Data["record_kind"] == "source_status" {
 			source := r.Data["source_entry"].(map[string]any)
 			rootLinkSeen = source["entry_type"] == "symlink" && source["symlink_target"] == root
 		}
@@ -358,8 +374,48 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		t.Errorf("no source_status for %q carried entry_type = symlink with symlink_target = %q", link, root)
 	}
 	status := prefTestStatus(t, records)
-	if status["source_roots"] != 3 || status["roots_absent"] != 1 || status["source_errors"] != 1 || status["home_discovery_errors"] != 1 || status["partial_records"] != 3 || status["status"] != "partial" {
-		t.Errorf("collection_status: source_roots = %v, roots_absent = %v, source_errors = %v, home_discovery_errors = %v, partial_records = %v, status = %v; want 3/1/1/1/3/partial", status["source_roots"], status["roots_absent"], status["source_errors"], status["home_discovery_errors"], status["partial_records"], status["status"])
+	if status["roots_count"] != 3 || status["roots_excluded"] != 1 || status["source_read_errors"] != 1 || status["home_discovery_errors"] != 2 || status["evidence_partial_emitted"] != 2 || status["symlinks_excluded"] != 1 || status["partial"] != true {
+		t.Errorf("collection_status: roots_count = %v, roots_excluded = %v, source_read_errors = %v, home_discovery_errors = %v, evidence_partial_emitted = %v, symlinks_excluded = %v, partial = %v; want 3/1/1/2/2/1/true", status["roots_count"], status["roots_excluded"], status["source_read_errors"], status["home_discovery_errors"], status["evidence_partial_emitted"], status["symlinks_excluded"], status["partial"])
+	}
+	if errs, _ := status["source_errors"].(map[string]string); errs[link] == "" {
+		t.Errorf("collection_status.source_errors = %v, want an entry for %q", status["source_errors"], link)
+	}
+	failures := map[string]bool{}
+	for _, r := range records {
+		if r.Data["record_kind"] == collection.ErrorRecordKind {
+			failures[r.SourcePath] = true
+		}
+	}
+	if !failures[link] || !failures["directory_service"] || len(failures) != 2 {
+		t.Errorf("collection_error sources = %v, want %q and directory_service", failures, link)
+	}
+	sample, _ := status["source_issues"].([]map[string]any)
+	perAccount := 0
+	for _, issue := range sample {
+		if issue["kind"] == "home_discovery" {
+			perAccount++
+			if issue["path"] != "/Users/fixture" {
+				t.Errorf("home_discovery issue = %v, want the per-account issue only", issue)
+			}
+		}
+	}
+	if perAccount != 1 {
+		t.Errorf("home_discovery issues = %d, want 1 (the per-account issue)", perAccount)
+	}
+	homeSourceStatus := 0
+	for _, r := range records {
+		if r.Data["record_kind"] == "source_status" && r.Data["scope"] == "home_discovery" {
+			homeSourceStatus++
+		}
+	}
+	if homeSourceStatus != 2 {
+		t.Errorf("home_discovery source_status records = %d, want 2", homeSourceStatus)
+	}
+	if errs, _ := status["source_errors"].(map[string]string); errs["home_discovery"] != "run: fixture discovery failure" || !strings.HasPrefix(errs[link], "open: ") {
+		t.Errorf("collection_status.source_errors = %v, want home_discovery and an open stage for %q", status["source_errors"], link)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 func TestPreferencePanesFailuresAndGeneration(t *testing.T) {
@@ -445,8 +501,9 @@ func TestPreferencePanesFailuresAndGeneration(t *testing.T) {
 			data := prefTestData(records)
 			if len(data) != 1 {
 				t.Fatalf("kind %s: bundle records = %d, want 1", kind, len(data))
-			} else if data[0].Data["partial"] != true {
-				t.Errorf("kind %s: partial = %v, want true", kind, data[0].Data["partial"])
+			} else if want := kind != "signing_error" && kind != "policy_error"; data[0].Data["evidence_partial"] != want {
+				// A failed signing or notarization check is enrichment (R20).
+				t.Errorf("kind %s: partial = %v, want %t", kind, data[0].Data["evidence_partial"], want)
 			}
 			switch kind {
 			case "malformed", "non_dictionary", "unsafe_executable", "plist_link", "executable_link":
@@ -474,8 +531,8 @@ func TestPreferencePanesStreamingAndCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := prefTestStatus(t, records)
-	if len(prefTestData(records)) != 70 || status["source_entries"] != 70 || status["partial_records"] != 70 {
-		t.Errorf("bundle records = %d, source_entries = %v, partial_records = %v; want 70/70/70", len(prefTestData(records)), status["source_entries"], status["partial_records"])
+	if len(prefTestData(records)) != 70 || status["entries_count"] != 70 || status["evidence_partial_emitted"] != 70 {
+		t.Errorf("bundle records = %d, entries_count = %v, evidence_partial_emitted = %v; want 70/70/70", len(prefTestData(records)), status["entries_count"], status["evidence_partial_emitted"])
 	}
 	sentinel := errors.New("callback")
 	calls := 0
@@ -512,13 +569,13 @@ func TestPreferencePanesEmptyMissingHandlesAndCancellation(t *testing.T) {
 	calls := 0
 	err = m.Stream(ctx, prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}), func(types.Record) error {
 		calls++
-		// The production callback shape rejects every post-cancel emit, so the
-		// best-effort status attempt is joined into the returned error and no
-		// further callback calls happen after the first failure.
+		// The production callback rejects every emit after a cancellation.
+		// The module tries to emit the status record once. It does not call
+		// the callback again and returns the cancellation cause.
 		return ctx.Err()
 	})
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("Stream after cancellation err = %v, want joined context.Canceled", err)
+		t.Fatalf("Stream after cancellation err = %v, want context.Canceled", err)
 	}
 	if calls > 1 {
 		t.Errorf("callback calls = %d, want at most one best-effort status attempt", calls)
@@ -579,8 +636,8 @@ func TestPreferencePanesDirectoryReadFailureRetainsPrefix(t *testing.T) {
 				t.Errorf("bundle records after read failure = %d, want %d", len(prefTestData(records)), expected)
 			}
 			status := prefTestStatus(t, records)
-			if status["source_entries"] != 1 || status["matched_entries"] != expected || status["bundle_records"] != expected || status["source_errors"] != 1 || status["status"] != "partial" {
-				t.Errorf("collection_status: source_entries = %v, matched_entries = %v, bundle_records = %v, source_errors = %v, status = %v; want 1/%d/%d/1/partial", status["source_entries"], status["matched_entries"], status["bundle_records"], status["source_errors"], status["status"], expected, expected)
+			if status["entries_count"] != 1 || status["matched_entries_count"] != expected || status["bundles_emitted"] != expected || status["source_read_errors"] != 1 || status["partial"] != true {
+				t.Errorf("collection_status: entries_count = %v, matched_entries_count = %v, bundles_emitted = %v, source_read_errors = %v, partial = %v; want 1/%d/%d/1/true", status["entries_count"], status["matched_entries_count"], status["bundles_emitted"], status["source_read_errors"], status["partial"], expected, expected)
 			}
 		})
 	}
@@ -611,8 +668,8 @@ func TestPreferencePanesDirectoryReadFailureStillChecksRoot(t *testing.T) {
 		}
 	}
 	status := prefTestStatus(t, records)
-	if partial != 2 || status["source_errors"] != 2 {
-		t.Errorf("final root identity failure lost: partial = %d, want 2; source_errors = %v, want 2", partial, status["source_errors"])
+	if partial != 2 || status["source_read_errors"] != 2 {
+		t.Errorf("final root identity failure lost: partial = %d, want 2; source_read_errors = %v, want 2", partial, status["source_read_errors"])
 	}
 }
 
@@ -655,8 +712,8 @@ func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream(root=%q) error = %v, want nil", root, err)
 			}
-			if len(records) != 2 {
-				t.Fatalf("Stream(root=%q) records = %d, want 2", root, len(records))
+			if len(records) != 3 || records[1].Data["record_kind"] != collection.ErrorRecordKind {
+				t.Fatalf("Stream(root=%q) records = %d, want 3 (source_status, collection_error, collection_status)", root, len(records))
 			}
 			source := records[0].Data
 			if source["status"] != "unavailable" {
@@ -685,11 +742,57 @@ func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
 				t.Errorf("root %q: observation_error = nil, want link refusal and readlink error", root)
 			}
 			status := prefTestStatus(t, records)
-			for key, want := range map[string]any{"roots_absent": 0, "source_errors": 1, "status": "partial"} {
+			for key, want := range map[string]any{"roots_excluded": 0, "source_read_errors": 1, "partial": true} {
 				if status[key] != want {
 					t.Errorf("root %q: collection_status.%s = %v, want %v", root, key, status[key], want)
 				}
 			}
 		})
+	}
+}
+
+func TestStatusContractPreferencePanes(t *testing.T) {
+	m := prefRoots()
+	status := statustest.Completed(t, "preference_panes", m, prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}))
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
+		if status.Data[key] != 0 {
+			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
+		}
+	}
+}
+
+func TestStatusContractPreferencePanesSinkFailure(t *testing.T) {
+	m := prefRoots()
+	statustest.SinkFailure(t, m, prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}), 1)
+}
+
+// Code signing and notarization are enrichment (R20): when they fail, the
+// bundle evidence is complete and the status is not partial.
+func TestPreferencePanesFailedEnrichmentIsNotPartial(t *testing.T) {
+	root := prefTestRoot(t)
+	prefTestBundle(t, root, "Fixture.prefPane", prefTestValues(), plist.XMLFormat)
+	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
+		return []preferencePaneRoot{{Path: root, Scope: "system"}}, nil
+	}}
+	sign := &prefTestSign{inspect: func(string) (collection.CodeSignResult, error) {
+		return collection.CodeSignResult{}, errors.New("codesign fixture failure")
+	}}
+	records, _, err := prefTestRecords(t, m, sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 1 {
+		t.Fatalf("bundle records = %d, want 1", len(data))
+	}
+	if data[0].Data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false", data[0].Data["evidence_partial"])
+	}
+	if errs, _ := data[0].Data["errors"].([]string); !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "codesign fixture failure") }) {
+		t.Errorf("errors = %q, want the codesign error", errs)
+	}
+	status := prefTestStatus(t, records)
+	if status["enrichment_failed_count"] != 1 || status["partial"] != false {
+		t.Errorf("status = %#v, want enrichment_failed_count 1 and partial false", status)
 	}
 }

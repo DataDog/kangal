@@ -7,6 +7,7 @@ package system
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -183,33 +184,42 @@ func (r *cappedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return pos, nil
 }
 
-func defaultSystemProfilerRunner(ctx context.Context, dataType string, timeout time.Duration) ([]byte, error) {
+// Command paths. Package variables so tests can run a fake command; never a
+// runtime knob.
+var (
+	connectedDevicesSystemProfilerPath = "/usr/sbin/system_profiler"
+	connectedDevicesIoregPath          = "/usr/sbin/ioreg"
+)
+
+func defaultSystemProfilerRunner(ctx context.Context, dataType string, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/system_profiler", "-json", dataType)
+	cmd := exec.CommandContext(ctx, connectedDevicesSystemProfilerPath, "-json", dataType)
 	cmd.WaitDelay = 5 * time.Second
-	stderr := newCappedBuffer(maxInlineErrorRawBytes)
-	cmd.Stderr = stderr
+	// R17: keep the stderr in full. The status keeps it.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return out, commandRunError(ctx, "system_profiler "+dataType, err, stderr)
+		return out, stderr.Bytes(), commandRunError(ctx, "system_profiler "+dataType, err)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
-func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, error) {
+func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l")
+	cmd := exec.CommandContext(ctx, connectedDevicesIoregPath, "-a", "-r", "-c", "IOUSBHostDevice", "-l")
 	cmd.WaitDelay = 5 * time.Second
-	stderr := newCappedBuffer(maxInlineErrorRawBytes)
-	cmd.Stderr = stderr
+	// R17: keep the stderr in full. The status keeps it.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("opening ioreg stdout: %w", err)
+		return nil, nil, fmt.Errorf("opening ioreg stdout: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, commandRunError(ctx, "ioreg", err, stderr)
+		return nil, stderr.Bytes(), commandRunError(ctx, "ioreg", err)
 	}
 	out, readErr := io.ReadAll(io.LimitReader(stdout, maxIoregOutputBytes+1))
 	if len(out) > maxIoregOutputBytes {
@@ -221,52 +231,91 @@ func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, err
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		if waitErr != nil {
-			return out, errors.Join(readErr, commandRunError(ctx, "ioreg", waitErr, stderr))
+			return out, stderr.Bytes(), errors.Join(readErr, commandRunError(ctx, "ioreg", waitErr))
 		}
-		return out, readErr
+		return out, stderr.Bytes(), readErr
 	}
 	if waitErr != nil {
-		return out, commandRunError(ctx, "ioreg", waitErr, stderr)
+		return out, stderr.Bytes(), commandRunError(ctx, "ioreg", waitErr)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
-func commandRunError(ctx context.Context, label string, err error, stderr *cappedBuffer) error {
+// commandRunError labels a command error. The stderr is not in the text:
+// the status keeps it in full (system_profiler_stderr, ioreg_stderr).
+func commandRunError(ctx context.Context, label string, err error) error {
 	base := fmt.Errorf("%s: %w", label, err)
-	if s := commandStderrPreview(stderr); s != "" {
-		base = fmt.Errorf("%w; stderr: %s", base, s)
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(base, ctxErr) {
 		return errors.Join(base, ctxErr)
 	}
 	return base
 }
 
-func commandStderrPreview(stderr *cappedBuffer) string {
-	s := strings.TrimSpace(stderr.String())
-	if s == "" {
-		return ""
+// recordCommandStderr keeps the stderr of one command run for the status
+// (R17). The stderr of a run that succeeded also gives one stderr issue per
+// line (A5); such an issue does not set partial.
+func (stats *connectedDevicesStats) recordCommandStderr(tool, dataType, path string, stderr []byte, runErr error) {
+	if len(stderr) == 0 {
+		return
 	}
-	if stderr.truncated {
-		return fmt.Sprintf("%s [truncated after %d bytes]", s, stderr.max)
+	if tool == "ioreg" {
+		stats.ioregStderr = stderr
+	} else {
+		if stats.systemProfilerStderr == nil {
+			stats.systemProfilerStderr = map[string][]byte{}
+		}
+		stats.systemProfilerStderr[dataType] = stderr
 	}
-	return s
+	if runErr != nil {
+		return
+	}
+	for _, line := range strings.Split(string(stderr), "\n") {
+		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+			stats.st.Issue(collection.Issue{Kind: "stderr", Path: path, Error: line})
+		}
+	}
+}
+
+// addCommandStderr writes the kept stderr to the status: as text when it is
+// valid UTF-8, else as base64 under the _base64 key.
+func addCommandStderr(st *collection.Status, stats *connectedDevicesStats) {
+	if len(stats.ioregStderr) > 0 {
+		if utf8.Valid(stats.ioregStderr) {
+			st.Set("ioreg_stderr", string(stats.ioregStderr))
+		} else {
+			st.Set("ioreg_stderr_base64", base64.StdEncoding.EncodeToString(stats.ioregStderr))
+		}
+	}
+	text, encoded := map[string]string{}, map[string]string{}
+	for dataType, stderr := range stats.systemProfilerStderr {
+		if utf8.Valid(stderr) {
+			text[dataType] = string(stderr)
+		} else {
+			encoded[dataType] = base64.StdEncoding.EncodeToString(stderr)
+		}
+	}
+	if len(text) > 0 {
+		st.Set("system_profiler_stderr", text)
+	}
+	if len(encoded) > 0 {
+		st.Set("system_profiler_stderr_base64", encoded)
+	}
 }
 
 type connectedDevicesModule struct {
-	systemProfilerRunner func(context.Context, string, time.Duration) ([]byte, error)
-	ioregRunner          func(context.Context, time.Duration) ([]byte, error)
+	systemProfilerRunner func(context.Context, string, time.Duration) ([]byte, []byte, error) // stdout, stderr, error
+	ioregRunner          func(context.Context, time.Duration) ([]byte, []byte, error)         // stdout, stderr, error
 	displayHistoryPaths  func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int)
 }
 
-func (m connectedDevicesModule) runSystemProfiler(ctx context.Context, dataType string, timeout time.Duration) ([]byte, error) {
+func (m connectedDevicesModule) runSystemProfiler(ctx context.Context, dataType string, timeout time.Duration) ([]byte, []byte, error) {
 	if m.systemProfilerRunner != nil {
 		return m.systemProfilerRunner(ctx, dataType, timeout)
 	}
 	return defaultSystemProfilerRunner(ctx, dataType, timeout)
 }
 
-func (m connectedDevicesModule) runIoreg(ctx context.Context, timeout time.Duration) ([]byte, error) {
+func (m connectedDevicesModule) runIoreg(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	if m.ioregRunner != nil {
 		return m.ioregRunner(ctx, timeout)
 	}
@@ -310,82 +359,45 @@ type connectedDevicesStats struct {
 	deviceLogEventsReturned    int
 	deviceLogEventsFiltered    int
 	deviceLogTrailers          int
-	deviceLogReportedCount     int
-	deviceLogReportedCountSet  bool
 	deviceLogQuery             collection.UnifiedLogQuery
 	deviceLogSummary           collection.UnifiedLogSummary
-	deviceLogSummarySet        bool // the provider delivered its terminal summary
-	deviceLogSourceFailed      bool // the shared provider reported a failed phase
-	deviceLogAcquisitionError  string
-	entriesSkipped             int
-	homeDiscovery              homeDiscoveryStatus // display-history home discovery (ACQ-6)
-	displayHistoryHomesSkipped int                 // homes not plausibly local, not read (OUT-4 scope exclusion)
-	errors                     map[string]string   // source -> error message
-	recordsEmitted             int                 // records passed to the sink before the status record
-	partialRecordsEmitted      int                 // of those, records with evidence_partial: true
-	termination                string              // "completed", "cancelled" or "failed"
-}
-
-// Exit-path outcomes of one run (OUT-4).
-const (
-	connectedDevicesTerminationCompleted = "completed"
-	connectedDevicesTerminationCancelled = "cancelled"
-	connectedDevicesTerminationFailed    = "failed"
-)
-
-// finalize records how the run ended, immediately before the status record is
-// built. Every exit path that emits a status record calls it.
-func (s *connectedDevicesStats) finalize(termination string) {
-	s.termination = termination
-}
-
-// partial reports whether the run did not get all of its evidence. That
-// occurs when one of these conditions is true:
-//   - a source failed or did not run
-//   - the shared log source failed or is not available
-//   - a record has evidence_partial
-//   - a plist branch had an unexpected shape (entries_skipped)
-//   - the log show stderr is more than its limit
-//   - the run stopped before every source ran
-//   - home discovery lost a home's evidence
-func (s *connectedDevicesStats) partial() bool {
-	return len(s.errors) > 0 || s.homeDiscovery.partial || s.deviceLogSourceFailed || s.deviceLogAcquisitionError != "" ||
-		s.partialRecordsEmitted > 0 || s.entriesSkipped > 0 || s.deviceLogSummary.StderrTruncated ||
-		s.termination != connectedDevicesTerminationCompleted
+	deviceLogSummarySet        bool                 // the provider delivered its terminal summary
+	malformedEmitted           int                  // malformed entries with the complete raw value
+	malformedTruncated         int                  // malformed entries that keep only a preview of the raw value
+	encodeErrors               int                  // items that the module could not write in full
+	homeIssues                 []dsclDiscoveryIssue // display-history home discovery issues (ACQ-6)
+	homeDiscoveryRan           bool                 // home discovery ran, so its counters are written
+	displayHistoryHomesSkipped int                  // homes not plausibly local, not read (OUT-4 scope exclusion)
+	systemProfilerStderr       map[string][]byte    // full stderr per system_profiler data type (R17)
+	ioregStderr                []byte               // full ioreg stderr (R17)
+	// st is the module status. Stream sets it. A failed source goes
+	// through st.SourceFailure, and an item error adds a status issue.
+	st *collection.Status
 }
 
 func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
+	// The live-state records use the time that Stream starts as their
+	// collected time, so the status uses the same time.
 	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      connectedDevicesModuleName,
+		Category:    connectedDevicesCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+		SourcePath:  connectedDevicesModuleName,
+	}, sink)
 	stats := &connectedDevicesStats{
 		audioFilteredByScope: map[string]int{},
-		errors:               map[string]string{},
+		st:                   st,
 	}
-	// Count every record the sink accepts, chunk records included, so the
-	// status record reports records_emitted. A record marked evidence_partial
-	// is also counted, so every surfaced omission sets the status partial.
-	fn := func(rec types.Record) error {
-		if err := sink(rec); err != nil {
-			return err
-		}
-		stats.recordsEmitted++
-		if rec.Data["evidence_partial"] == true {
-			stats.partialRecordsEmitted++
-		}
-		return nil
-	}
+	// The Status counts every record the sink accepts, chunk records
+	// included, and the records with evidence_partial: true.
+	fn := st.Emit
 	deviceLog, err := run.UnifiedLog(connectedDevicesModuleName)
 	if err != nil {
-		accessErr := fmt.Errorf("connected_devices: acquire shared Unified Log stream: %w", err)
-		stats.deviceLogAcquisitionError = err.Error()
-		if ctx.Err() != nil {
-			stats.finalize(connectedDevicesTerminationCancelled)
-		} else {
-			stats.finalize(connectedDevicesTerminationFailed)
-		}
-		if statusErr := fn(m.statusRecord(collectedAt, stats)); statusErr != nil {
-			return errors.Join(accessErr, fmt.Errorf("emit collection status after shared Unified Log handle acquisition failed: %w", statusErr))
-		}
-		return accessErr
+		st.SourceError("unified_log", "acquire: "+err.Error())
+		addConnectedDevicesStatus(st, stats)
+		return st.Finish(ctx, fmt.Errorf("acquire: %w", err))
 	}
 
 	// The retained-log source is timeline corroboration over macOS-retained data,
@@ -395,7 +407,7 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 		Str("host", cachedHostname()).
 		Msg("connected_devices: starting collection")
 
-	interrupted := false
+	var stepErr error
 	for _, step := range []func() error{
 		func() error { return m.collectDisplays(ctx, collectedAt, stats, fn) },
 		func() error { return m.collectDisplayHistory(ctx, collectedAt, stats, fn) },
@@ -405,46 +417,67 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 		func() error { return m.collectDeviceLog(ctx, collectedAt, deviceLog, stats, fn) },
 	} {
 		if ctx.Err() != nil {
-			stats.errors["context"] = ctx.Err().Error()
-			interrupted = true
 			break
 		}
-		if err := step(); err != nil {
-			return err // only a callback failure aborts the run
-		}
-		if ctx.Err() != nil {
-			stats.errors["context"] = ctx.Err().Error()
-			interrupted = true
-			break
+		if stepErr = step(); stepErr != nil {
+			break // only a callback failure stops the run
 		}
 	}
 
 	log.Debug().
 		Int("displays", stats.displays).Int("display_adapters", stats.adapters).
 		Int("display_history", stats.displayHistory).Int("audio", stats.audioDevices).
-		Int("audio_filtered", stats.audioFiltered).
+		Int("audio_excluded", stats.audioFiltered).
 		Int("thunderbolt", stats.thunderboltBus).Int("usb", stats.usbDevices).
 		Int("device_log_events", stats.deviceLogEvents).
-		Int("device_log_filtered", stats.deviceLogEventsFiltered).
-		Int("entries_skipped", stats.entriesSkipped).
-		Int("source_errors", len(stats.errors)).Msg("connected_devices: finished collection")
+		Int("device_log_excluded", stats.deviceLogEventsFiltered).
+		Int("malformed_emitted", stats.malformedEmitted).
+		Int("malformed_truncated_skipped", stats.malformedTruncated).
+		Int("encode_errors", stats.encodeErrors).Msg("connected_devices: finished collection")
 
-	if interrupted {
-		stats.finalize(connectedDevicesTerminationCancelled)
-	} else {
-		stats.finalize(connectedDevicesTerminationCompleted)
-	}
-	if err := fn(m.statusRecord(collectedAt, stats)); err != nil {
-		return err
-	}
-	// Distinguish a complete run from an interrupted one for callers/CI.
-	if interrupted {
-		return fmt.Errorf("connected_devices: collection interrupted: %w", context.Cause(ctx))
-	}
-	return nil
+	addConnectedDevicesStatus(st, stats)
+	return st.Finish(ctx, stepErr)
 }
 
 // --- system_profiler sources -------------------------------------------------
+
+// systemProfilerArray runs system_profiler for one data type and returns
+// its array. ok is false when the source has no usable output: the failure
+// is then recorded (R1), and err is not nil only when the callback failed. A
+// run that failed but printed output that decodes gets only a source_errors
+// entry (R2), and the module parses the output.
+func (m connectedDevicesModule) systemProfilerArray(ctx context.Context, dataType string, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (items []any, ok bool, err error) {
+	out, stderr, runErr := m.runSystemProfiler(ctx, dataType, systemProfilerTimeout)
+	stats.recordCommandStderr("system_profiler", dataType, "system_profiler -json "+dataType, stderr, runErr)
+	items, decodeErr := spArray(out, dataType)
+	if decodeErr != nil {
+		return nil, false, m.commandFailure(ctx, "system_profiler", dataType, runErr, decodeErr, out, at, stats, fn)
+	}
+	if runErr != nil && !collection.CancelledFailure(ctx, runErr) {
+		stats.st.SourceError("system_profiler", dataType+" run: "+runErr.Error())
+	}
+	return items, true, nil
+}
+
+// commandFailure records one command source without usable output (R1,
+// R2). runErr is the error of the command and decodeErr the error of its
+// output. The error text names the command error when there is one. The raw
+// output goes to a source_evidence record. A run that the cancellation
+// stopped is not a source failure (R12): commandFailure records nothing, and
+// Finish records the cancel cause.
+func (m connectedDevicesModule) commandFailure(ctx context.Context, tool, dataType string, runErr, decodeErr error, out []byte, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+	if collection.CancelledFailure(ctx, runErr) {
+		return nil
+	}
+	stage, cause := "run", runErr
+	if runErr == nil {
+		stage, cause = "decode", decodeErr
+	}
+	if dataType != "" {
+		stage = dataType + " " + stage
+	}
+	return m.sourceFailure(tool, "", stage, cause, out, nil, at, stats, fn)
+}
 
 func spArray(out []byte, dataType string) ([]any, error) {
 	root, err := decodeJSONObject(out)
@@ -473,13 +506,9 @@ func decodeJSONObject(raw []byte) (map[string]any, error) {
 }
 
 func (m connectedDevicesModule) collectDisplays(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	out, err := m.runSystemProfiler(ctx, spDisplaysType, systemProfilerTimeout)
-	if err != nil {
-		return m.sourceErrorRaw(spDisplaysType, err, out, at, stats, fn)
-	}
-	gpus, err := spArray(out, spDisplaysType)
-	if err != nil {
-		return m.sourceErrorRaw(spDisplaysType, err, out, at, stats, fn)
+	gpus, ok, err := m.systemProfilerArray(ctx, spDisplaysType, at, stats, fn)
+	if !ok {
+		return err
 	}
 	src := "system_profiler -json " + spDisplaysType
 	for _, raw := range gpus {
@@ -759,17 +788,23 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 	if ctx.Err() != nil {
 		return nil // a cancellation, never a source failure; Stream reports it
 	}
-	stats.homeDiscovery = summarizeHomeDiscovery(issues)
+	stats.homeIssues = issues
+	stats.homeDiscoveryRan = true
 	stats.displayHistoryHomesSkipped = homesSkipped
 	failures := homeDiscoveryFailures(issues)
 	for _, source := range slices.Sorted(maps.Keys(failures)) {
 		issue := failures[source]
-		if e := m.sourceErrorWithData(source, errors.New(issue.ParseError), at, stats, fn, issue.failureFields()); e != nil {
+		stage := dsclFailureKinds[issue.Reason]
+		path := ""
+		if source == "/Users" {
+			path = cmp.Or(issue.Home, source)
+		}
+		if e := stats.st.SourceFailure(source, path, stage, errors.New(issue.ParseError)); e != nil {
 			return e
 		}
 	}
-	for dir, derr := range dirErrs {
-		if e := m.sourceError(dir, derr, at, stats, fn); e != nil {
+	for _, dir := range slices.Sorted(maps.Keys(dirErrs)) {
+		if e := m.sourceFailure(dir, dir, "read_dir", dirErrs[dir], nil, nil, at, stats, fn); e != nil {
 			return e
 		}
 	}
@@ -794,7 +829,7 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 			if len(integrityIssues) > 0 {
 				fields["integrity_issues"] = integrityIssues
 			}
-			if e := m.sourceErrorWithData(path, err, at, stats, fn, fields); e != nil {
+			if e := m.sourceFailure(path, path, "open", err, nil, fields, at, stats, fn); e != nil {
 				return e
 			}
 			continue
@@ -809,7 +844,7 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 			}
 			addFileRawPreviewFields(f, fields, fi.Size())
 			err := fmt.Errorf("display-history plist is %d bytes, above %d byte read cap", fi.Size(), maxDisplayHistoryBytes)
-			if e := m.sourceErrorWithData(path, err, at, stats, fn, fields); e != nil {
+			if e := m.sourceFailure(path, path, "read", err, nil, fields, at, stats, fn); e != nil {
 				closeDisplayHistoryFile(f, path)
 				return e
 			}
@@ -829,7 +864,7 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 				fields["integrity_issues"] = []string{"source_exceeds_size_cap"}
 			}
 			addFileRawPreviewFields(f, fields, fi.Size())
-			if e := m.sourceErrorWithData(path, decodeErr, at, stats, fn, fields); e != nil {
+			if e := m.sourceFailure(path, path, "decode", decodeErr, nil, fields, at, stats, fn); e != nil {
 				closeDisplayHistoryFile(f, path)
 				return e
 			}
@@ -1243,7 +1278,7 @@ func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, 
 	if err != nil {
 		fields := boundedHistoryFallbackErrorFields(data, 0)
 		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
-		return m.sourceErrorWithData(path, fmt.Errorf("encoding %s record: %w", data["record_kind"], err), at, stats, fn, fields)
+		return m.itemErrorWithData(path, fmt.Errorf("encoding %s record: %w", data["record_kind"], err), at, stats, fn, fields)
 	}
 	if len(encoded) <= maxRecordEncodedBytes {
 		if err := fn(rec); err != nil {
@@ -1258,12 +1293,12 @@ func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, 
 	if boundedErr != nil {
 		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
 		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
-		return m.sourceErrorWithData(path, fmt.Errorf("encoding bounded %s record: %w", data["record_kind"], boundedErr), at, stats, fn, fields)
+		return m.itemErrorWithData(path, fmt.Errorf("encoding bounded %s record: %w", data["record_kind"], boundedErr), at, stats, fn, fields)
 	}
 	if len(boundedEncoded) > maxRecordEncodedBytes {
 		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
 		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
-		return m.sourceErrorWithData(path, fmt.Errorf("encoded bounded %s record remains %d bytes, above %d byte record cap", data["record_kind"], len(boundedEncoded), maxRecordEncodedBytes), at, stats, fn, fields)
+		return m.itemErrorWithData(path, fmt.Errorf("encoded bounded %s record remains %d bytes, above %d byte record cap", data["record_kind"], len(boundedEncoded), maxRecordEncodedBytes), at, stats, fn, fields)
 	}
 	if err := fn(rec); err != nil {
 		return err
@@ -1329,13 +1364,9 @@ func (connectedDevicesModule) historyRecord(collectedAt, eventTime time.Time, so
 }
 
 func (m connectedDevicesModule) collectAudio(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	out, err := m.runSystemProfiler(ctx, spAudioType, systemProfilerTimeout)
-	if err != nil {
-		return m.sourceErrorRaw(spAudioType, err, out, at, stats, fn)
-	}
-	elements, err := spArray(out, spAudioType)
-	if err != nil {
-		return m.sourceErrorRaw(spAudioType, err, out, at, stats, fn)
+	elements, ok, err := m.systemProfilerArray(ctx, spAudioType, at, stats, fn)
+	if !ok {
+		return err
 	}
 	src := "system_profiler -json " + spAudioType
 	for _, raw := range elements {
@@ -1411,13 +1442,9 @@ func (m connectedDevicesModule) emitAudioDevice(src string, at time.Time, raw ma
 }
 
 func (m connectedDevicesModule) collectThunderbolt(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	out, err := m.runSystemProfiler(ctx, spThunderboltType, systemProfilerTimeout)
-	if err != nil {
-		return m.sourceErrorRaw(spThunderboltType, err, out, at, stats, fn)
-	}
-	buses, err := spArray(out, spThunderboltType)
-	if err != nil {
-		return m.sourceErrorRaw(spThunderboltType, err, out, at, stats, fn)
+	buses, ok, err := m.systemProfilerArray(ctx, spThunderboltType, at, stats, fn)
+	if !ok {
+		return err
 	}
 	src := "system_profiler -json " + spThunderboltType
 	for _, raw := range buses {
@@ -1443,13 +1470,15 @@ func (m connectedDevicesModule) collectThunderbolt(ctx context.Context, at time.
 }
 
 func (m connectedDevicesModule) collectUSB(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	out, err := m.runIoreg(ctx, ioregTimeout)
-	if err != nil {
-		return m.sourceErrorRaw(usbSource, err, out, at, stats, fn)
-	}
+	out, stderr, runErr := m.runIoreg(ctx, ioregTimeout)
+	stats.recordCommandStderr("ioreg", "", connectedDevicesIoregPath, stderr, runErr)
 	var entries []map[string]any
-	if err := plist.NewDecoder(bytes.NewReader(out)).Decode(&entries); err != nil {
-		return m.sourceErrorRaw(usbSource, err, out, at, stats, fn)
+	if decodeErr := plist.NewDecoder(bytes.NewReader(out)).Decode(&entries); decodeErr != nil {
+		return m.commandFailure(ctx, "ioreg", "", runErr, decodeErr, out, at, stats, fn)
+	}
+	if runErr != nil && !collection.CancelledFailure(ctx, runErr) {
+		// The command failed but printed output that decodes (R2).
+		stats.st.SourceError("ioreg", "run: "+runErr.Error())
 	}
 	for _, entry := range entries {
 		if err := m.emitUSBEntry(entry, at, stats, fn); err != nil {
@@ -1471,7 +1500,7 @@ func (m connectedDevicesModule) emitUSBEntry(entry map[string]any, at time.Time,
 	rec := m.item("usb_device", usbSource, at, data)
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(usbSource, fmt.Errorf("encoding usb record %q: %w", name, err), at, stats, fn)
+		return m.itemError(usbSource, fmt.Errorf("encoding usb record %q: %w", name, err), at, stats, fn)
 	}
 	if len(encoded) > maxRecordEncodedBytes {
 		return m.emitOversizedUSBEntry(name, rec, data, parentID, len(encoded), at, stats, fn)
@@ -1543,7 +1572,7 @@ func (m connectedDevicesModule) reencodeSplitUSBEntry(name string, rec *types.Re
 	if err == nil {
 		return len(encoded), true, nil
 	}
-	if e := m.sourceError(usbSource, fmt.Errorf("encoding %s usb record %q: %w", label, name, err), at, stats, fn); e != nil {
+	if e := m.itemError(usbSource, fmt.Errorf("encoding %s usb record %q: %w", label, name, err), at, stats, fn); e != nil {
 		return 0, false, e
 	}
 	return 0, false, nil
@@ -1553,11 +1582,11 @@ func (m connectedDevicesModule) emitBoundedUSBEntry(rec types.Record, data, pare
 	rec.Data = boundedUSBParentData(data, rec.Data["device_fields"], originalBytes, splitBytes)
 	boundedEncoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceErrorWithData(usbSource, fmt.Errorf("encoding bounded usb record: %w", err), at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
+		return m.itemErrorWithData(usbSource, fmt.Errorf("encoding bounded usb record: %w", err), at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
 	}
 	if len(boundedEncoded) > maxRecordEncodedBytes {
 		err := fmt.Errorf("encoded bounded usb record remains %d bytes, above %d byte record cap", len(boundedEncoded), maxRecordEncodedBytes)
-		return m.sourceErrorWithData(usbSource, err, at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
+		return m.itemErrorWithData(usbSource, err, at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
 	}
 	return emitUSBRecord(rec, stats, fn)
 }
@@ -1676,7 +1705,7 @@ func (m connectedDevicesModule) emitSizedUSBLinkedRecord(kind, subtree string, d
 	rec := m.item(kind, usbSource, at, data)
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(usbSource, fmt.Errorf("encoding %s record for subtree %q: %w", kind, subtree, err), at, stats, fn)
+		return m.itemError(usbSource, fmt.Errorf("encoding %s record for subtree %q: %w", kind, subtree, err), at, stats, fn)
 	}
 	if len(encoded) > maxRecordEncodedBytes {
 		parent, _ := data["parent"].(map[string]any)
@@ -1695,7 +1724,7 @@ func (m connectedDevicesModule) emitSizedUSBFieldRecord(parent map[string]any, p
 	rec := m.item("usb_device_field", usbSource, at, data)
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(usbSource, fmt.Errorf("encoding usb field record for path %q: %w", path, err), at, stats, fn)
+		return m.itemError(usbSource, fmt.Errorf("encoding usb field record for path %q: %w", path, err), at, stats, fn)
 	}
 	if len(encoded) <= maxRecordEncodedBytes {
 		return fn(rec)
@@ -1741,7 +1770,7 @@ func joinUSBFieldPath(parentPath, key string) string {
 func (m connectedDevicesModule) emitBoundedUSBScalarRecord(kind, path string, parent map[string]any, value any, originalRecordBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	preview, err := jsonPreviewFor(encodePayloadValue(value))
 	if err != nil {
-		return m.sourceError(usbSource, fmt.Errorf("encoding oversized usb value at path %q: %w", path, err), at, stats, fn)
+		return m.itemError(usbSource, fmt.Errorf("encoding oversized usb value at path %q: %w", path, err), at, stats, fn)
 	}
 	boundedParent := boundedUSBParentIdentity(parent)
 	data := map[string]any{
@@ -1769,10 +1798,10 @@ func (m connectedDevicesModule) emitBoundedUSBScalarRecord(kind, path string, pa
 	rec := m.item(kind, usbSource, at, data)
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(usbSource, fmt.Errorf("encoding bounded %s record for path %q: %w", kind, path, err), at, stats, fn)
+		return m.itemError(usbSource, fmt.Errorf("encoding bounded %s record for path %q: %w", kind, path, err), at, stats, fn)
 	}
 	if len(encoded) > maxRecordEncodedBytes {
-		return m.sourceErrorWithData(usbSource, fmt.Errorf("encoded bounded %s record for path %q is %d bytes, above %d byte record cap", kind, path, len(encoded), maxRecordEncodedBytes), at, stats, fn, boundedUSBValueFallbackErrorFields(parent, kind, path, preview, originalRecordBytes))
+		return m.itemErrorWithData(usbSource, fmt.Errorf("encoded bounded %s record for path %q is %d bytes, above %d byte record cap", kind, path, len(encoded), maxRecordEncodedBytes), at, stats, fn, boundedUSBValueFallbackErrorFields(parent, kind, path, preview, originalRecordBytes))
 	}
 	return fn(rec)
 }
@@ -1815,10 +1844,6 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 	stats.deviceLogSummary = summary
 	// Consume returns a zero summary with every error; it is not a count.
 	stats.deviceLogSummarySet = consumeErr == nil
-	if stats.deviceLogQuery.Scope == collection.UnifiedLogInterestConnectedDevices && summary.SourceCountSet && summary.SourceReportedCount >= 0 && summary.SourceReportedCount <= int64(math.MaxInt) {
-		stats.deviceLogReportedCount = int(summary.SourceReportedCount)
-		stats.deviceLogReportedCountSet = true
-	}
 	// Reconcile the local item count with the provider's terminal routed count.
 	if summary.RoutedLines > stats.deviceLogLines {
 		stats.deviceLogLines = summary.RoutedLines
@@ -1832,16 +1857,15 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 	}
 	if consumeErr != nil {
 		// A handle error is this module's own source failure.
-		return m.sourceError(src, consumeErr, at, stats, fn)
+		return m.sourceFailure("unified_log", "", "consume", consumeErr, nil, nil, at, stats, fn)
 	}
 	failure := sharedLogFailure(summary, nil)
 	if failure == nil {
 		return nil
 	}
 	// The shared provider reports its own failure to the scheduler, so the
-	// module records it only in its status (OUT-7). Routed evidence is kept.
-	stats.errors["unified_log"] = failure.Error()
-	stats.deviceLogSourceFailed = true
+	// module records it only in its status (OUT-7): AddUnifiedLogSummary
+	// writes source_errors["unified_log"]. Routed evidence is kept.
 	log.Debug().Err(failure).Str("source", src).
 		Int("device_log_lines_read", stats.deviceLogLines).
 		Int("device_log_events_emitted", stats.deviceLogEvents).
@@ -1906,8 +1930,6 @@ func (m connectedDevicesModule) handleDeviceLogItem(source string, scope collect
 
 func (m connectedDevicesModule) emitDeviceLogTrailer(source string, entry map[string]any, rawLine []byte, count int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	stats.deviceLogTrailers++
-	stats.deviceLogReportedCount = count
-	stats.deviceLogReportedCountSet = true
 	data := map[string]any{
 		"record_kind":    "device_log_stream_trailer",
 		"event_fields":   encodePayloadValue(entry),
@@ -1944,7 +1966,7 @@ func (m connectedDevicesModule) emitDeviceLogEvent(source string, entry map[stri
 func (m connectedDevicesModule) emitSizedDeviceLogRecord(rec types.Record, rawLine []byte, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(rec.SourcePath, fmt.Errorf("encoding %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
+		return m.itemError(rec.SourcePath, fmt.Errorf("encoding %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
 	}
 	if len(encoded) <= maxRecordEncodedBytes {
 		return fn(rec)
@@ -1965,33 +1987,35 @@ func (m connectedDevicesModule) emitSizedDeviceLogRecord(rec types.Record, rawLi
 
 	truncatedEncoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(rec.SourcePath, fmt.Errorf("encoding truncated %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
+		return m.itemError(rec.SourcePath, fmt.Errorf("encoding truncated %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
 	}
 	if len(truncatedEncoded) > maxRecordEncodedBytes {
-		return m.sourceError(rec.SourcePath, fmt.Errorf("encoded truncated %s record is %d bytes, above %d byte record cap", rec.Data["record_kind"], len(truncatedEncoded), maxRecordEncodedBytes), rec.Collected, stats, fn)
+		return m.itemError(rec.SourcePath, fmt.Errorf("encoded truncated %s record is %d bytes, above %d byte record cap", rec.Data["record_kind"], len(truncatedEncoded), maxRecordEncodedBytes), rec.Collected, stats, fn)
 	}
 	return fn(rec)
 }
 
 func (m connectedDevicesModule) malformedDeviceLogItem(source string, item collection.UnifiedLogItem, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	stats.entriesSkipped++
 	log.Debug().Str("source", source).Str("context", "device_log.line").Str("got_type", "invalid_ndjson").Msg("connected_devices: malformed entry emitted")
 	raw := item.Raw()
 	data := map[string]any{
-		"record_kind":      "malformed_entry",
-		"context":          "device_log.line",
-		"got_type":         "invalid_ndjson",
-		"parse_error":      item.ParseError(),
-		"evidence_partial": true,
+		"record_kind": "malformed_entry",
+		"context":     "device_log.line",
+		"got_type":    "invalid_ndjson",
+		"parse_error": item.ParseError(),
 	}
 	if rawInfo := item.RawEvidence(); rawInfo.Truncated {
 		// The provider kept a prefix. The complete line's length and SHA-1
 		// come from the provider; the retained prefix has its own hash.
+		// Only a cut line is partial evidence (R4).
+		stats.malformedTruncated++
+		data["evidence_partial"] = true
 		data["raw_truncated"] = true
 		data["raw_original_length"] = rawInfo.OriginalLength
 		data["raw_sha1"] = rawInfo.OriginalSHA1
 		data["raw_prefix_sha1"] = sha1Hex(raw)
 	} else {
+		stats.malformedEmitted++
 		data["raw_original_length"] = len(raw)
 		data["raw_sha1"] = sha1Hex(raw)
 	}
@@ -2015,7 +2039,7 @@ func (m connectedDevicesModule) malformedDeviceLogItem(source string, item colle
 	rec := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at, desc, source, cachedHostname(), "", inline)
 	encoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(source, fmt.Errorf("encoding malformed_entry record: %w", err), at, stats, fn)
+		return m.itemError(source, fmt.Errorf("encoding malformed_entry record: %w", err), at, stats, fn)
 	}
 	if len(encoded) <= maxRecordEncodedBytes {
 		return fn(rec)
@@ -2024,7 +2048,7 @@ func (m connectedDevicesModule) malformedDeviceLogItem(source string, item colle
 	// The line does not fit one record: keep every retained byte in linked
 	// chunks and leave the parent without the raw bytes.
 	count := (len(raw) + deviceLogRawChunkBytes - 1) / deviceLogRawChunkBytes
-	evidenceID := sha1Hex([]byte(fmt.Sprintf("%s|%s|%d|%s", source, at.Format(time.RFC3339Nano), stats.entriesSkipped, sha1Hex(raw))))
+	evidenceID := sha1Hex([]byte(fmt.Sprintf("%s|%s|%d|%s", source, at.Format(time.RFC3339Nano), stats.malformedEmitted+stats.malformedTruncated, sha1Hex(raw))))
 	data["evidence_chunked"] = true
 	data["evidence_id"] = evidenceID
 	data["raw_chunk_count"] = count
@@ -2357,7 +2381,6 @@ func (connectedDevicesModule) item(kind, source string, at time.Time, data map[s
 // shape) so evidence is never silently dropped, and counts it. Follows the
 // no-silent-loss invariant (cf. configuration_profiles' malformed records).
 func (m connectedDevicesModule) malformed(source, context string, raw any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	stats.entriesSkipped++
 	gotType := fmt.Sprintf("%T", raw)
 	log.Debug().Str("source", source).Str("context", context).Str("got_type", gotType).Msg("connected_devices: malformed entry emitted")
 	data := map[string]any{
@@ -2371,9 +2394,13 @@ func (m connectedDevicesModule) malformed(source, context string, raw any, at ti
 		"malformed entry at collection time", source, cachedHostname(), "", data)
 	encoded, err := rec.JSONLine()
 	if err == nil && len(encoded) <= maxRecordEncodedBytes {
+		// The record keeps the complete raw value, so it is not partial
+		// evidence (R4).
+		stats.malformedEmitted++
 		return fn(rec)
 	}
 
+	stats.malformedTruncated++
 	delete(data, "raw")
 	addJSONPreview(data, "raw", encodePayloadValue(raw))
 	data["raw_truncated"] = true
@@ -2386,21 +2413,12 @@ func (m connectedDevicesModule) malformed(source, context string, raw any, at ti
 	rec.Data = data
 	truncatedEncoded, err := rec.JSONLine()
 	if err != nil {
-		return m.sourceError(source, fmt.Errorf("encoding bounded malformed %s record: %w", context, err), at, stats, fn)
+		return m.itemError(source, fmt.Errorf("encoding bounded malformed %s record: %w", context, err), at, stats, fn)
 	}
 	if len(truncatedEncoded) > maxRecordEncodedBytes {
-		return m.sourceError(source, fmt.Errorf("encoded bounded malformed %s record is %d bytes, above %d byte record cap", context, len(truncatedEncoded), maxRecordEncodedBytes), at, stats, fn)
+		return m.itemError(source, fmt.Errorf("encoded bounded malformed %s record is %d bytes, above %d byte record cap", context, len(truncatedEncoded), maxRecordEncodedBytes), at, stats, fn)
 	}
 	return fn(rec)
-}
-
-// sourceError records a per-source failure with no raw payload available.
-func (m connectedDevicesModule) sourceError(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	return m.sourceErrorRaw(source, cause, nil, at, stats, fn)
-}
-
-func (m connectedDevicesModule) sourceErrorWithData(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error, fields map[string]any) error {
-	return m.sourceErrorRawWithData(source, cause, nil, at, stats, fn, fields)
 }
 
 const maxInlineErrorRawBytes = 64 << 10
@@ -2408,128 +2426,138 @@ const maxInlineErrorRawBytes = 64 << 10
 // deviceLogRawChunkBytes is the raw-byte size of one evidence_chunk record.
 const deviceLogRawChunkBytes = 192 << 10
 
-// sourceErrorRaw records a per-source failure (command or decode) as a
-// collection_error record and in stats, then returns nil so sibling sources
-// still run. Small raw outputs are preserved inline as base64. Larger raw
-// outputs are represented with length, sha1, and a bounded base64 prefix so the
-// record shape stays predictable and the omission is explicit. Only propagates
-// an error if the fn callback itself fails.
-func (m connectedDevicesModule) sourceErrorRaw(source string, cause error, raw []byte, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	return m.sourceErrorRawWithData(source, cause, raw, at, stats, fn, nil)
+// sourceFailure records one whole source that failed (R1) and returns nil so
+// that the other sources still run. It returns an error only when the
+// callback fails. When the module holds evidence of the source (raw output
+// or file fields), it first emits a source_evidence record that keeps them,
+// so no data is lost. Small raw outputs are kept inline as base64. A larger
+// raw output keeps its length, its SHA-1 and a base64 prefix, and the record
+// then has evidence_partial: true. Then st.SourceFailure writes
+// source_errors[source] and the collection_error record.
+func (connectedDevicesModule) sourceFailure(source, path, stage string, cause error, raw []byte, fields map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: source collection failed")
+	if len(raw) > 0 || len(fields) > 0 {
+		data := map[string]any{"record_kind": "source_evidence", "source": source}
+		if stage != "" {
+			data["stage"] = stage
+		}
+		for k, v := range fields {
+			data[k] = encodePayloadValue(v)
+		}
+		classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
+		if len(raw) > 0 {
+			data["raw_length"] = len(raw)
+			data["raw_sha1"] = sha1Hex(raw)
+			if len(raw) <= maxInlineErrorRawBytes {
+				data["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
+			} else {
+				data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(raw[:maxInlineErrorRawBytes])
+				data["raw_preview_length"] = maxInlineErrorRawBytes
+				data["raw_inline_truncated"] = true
+			}
+		}
+		if data["raw_inline_truncated"] == true {
+			data["evidence_partial"] = true
+		}
+		if err := fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
+			"collection_time (source evidence)", cmp.Or(path, source), cachedHostname(), "", data)); err != nil {
+			return err
+		}
+	}
+	return stats.st.SourceFailure(source, path, stage, cause)
 }
 
-func (connectedDevicesModule) sourceErrorRawWithData(source string, cause error, raw []byte, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error, fields map[string]any) error {
-	stats.errors[source] = cause.Error()
-	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: source collection failed")
-	data := map[string]any{"record_kind": "collection_error", "source": source, "error": cause.Error()}
+// itemError records one item that the module could not write (R2). It is
+// not a whole source: the module emits an item_error record with the error
+// text in encode_error and evidence_partial: true, counts it in
+// encode_errors and adds a status issue. It returns nil so that the source
+// continues, and an error only when the callback fails.
+func (m connectedDevicesModule) itemError(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+	return m.itemErrorWithData(source, cause, at, stats, fn, nil)
+}
+
+// itemErrorWithData is itemError with the bounded fields that describe the
+// item, for example a preview of the record that did not fit.
+func (connectedDevicesModule) itemErrorWithData(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error, fields map[string]any) error {
+	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: an item could not be written")
+	stats.encodeErrors++
+	stats.st.Issue(collection.Issue{Kind: "encode", Path: source, Error: cause.Error()})
+	data := map[string]any{}
 	for k, v := range fields {
 		data[k] = encodePayloadValue(v)
 	}
+	data["record_kind"] = "item_error"
+	data["encode_error"] = cause.Error()
+	data["evidence_partial"] = true
 	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-	if len(raw) > 0 {
-		data["raw_length"] = len(raw)
-		sum := sha1.Sum(raw)
-		data["raw_sha1"] = fmt.Sprintf("%x", sum)
-		if len(raw) <= maxInlineErrorRawBytes {
-			data["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
-			return fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-				"collection status at collection time", source, cachedHostname(), "", data))
-		}
-		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(raw[:maxInlineErrorRawBytes])
-		data["raw_preview_length"] = maxInlineErrorRawBytes
-		data["raw_inline_truncated"] = true
-	}
 	return fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-		"collection status at collection time", source, cachedHostname(), "", data))
+		"collection_time (item error)", source, cachedHostname(), "", data))
 }
 
-func (connectedDevicesModule) statusRecord(at time.Time, stats *connectedDevicesStats) types.Record {
-	data := map[string]any{
-		"record_kind":                "collection_status",
-		"displays_emitted":           stats.displays,
-		"display_adapters_emitted":   stats.adapters,
-		"display_history_emitted":    stats.displayHistory,
-		"audio_emitted":              stats.audioDevices,
-		"audio_filtered":             stats.audioFiltered,
-		"thunderbolt_emitted":        stats.thunderboltBus,
-		"usb_emitted":                stats.usbDevices,
-		"device_log_events_emitted":  stats.deviceLogEvents,
-		"device_log_lines_read":      stats.deviceLogLines,
-		"device_log_events_returned": stats.deviceLogEventsReturned,
-		"device_log_events_filtered": stats.deviceLogEventsFiltered,
-		"device_log_trailers":        stats.deviceLogTrailers,
-		"device_log_filter_version":  deviceLogFilterVersion,
-		"entries_skipped":            stats.entriesSkipped,
+// addConnectedDevicesStatus writes the module counters, the home discovery
+// outcome, the shared Unified Log summary and the failed sources to st.
+func addConnectedDevicesStatus(st *collection.Status, stats *connectedDevicesStats) {
+	addCommandStderr(st, stats)
+	for counter, n := range map[string]int{
+		"displays_emitted":            stats.displays,
+		"display_adapters_emitted":    stats.adapters,
+		"display_history_emitted":     stats.displayHistory,
+		"audio_emitted":               stats.audioDevices,
+		"audio_excluded":              stats.audioFiltered,
+		"thunderbolt_emitted":         stats.thunderboltBus,
+		"usb_emitted":                 stats.usbDevices,
+		"device_log_events_emitted":   stats.deviceLogEvents,
+		"lines_read_count":            stats.deviceLogLines,
+		"events_returned_count":       stats.deviceLogEventsReturned,
+		"events_excluded":             stats.deviceLogEventsFiltered,
+		"trailers_emitted":            stats.deviceLogTrailers,
+		"malformed_emitted":           stats.malformedEmitted,
+		"malformed_truncated_skipped": stats.malformedTruncated,
+		"encode_errors":               stats.encodeErrors,
+	} {
+		st.Add(counter, n)
 	}
-	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-	if stats.deviceLogQuery.Scope != 0 {
-		data["device_log_query_scope"] = stats.deviceLogQuery.Scope.String()
+	st.Set("device_log_filter_version", deviceLogFilterVersion)
+	st.Set("evidence_scope", evidenceScopeDiagnostic)
+	st.Set("connection_scope", connectionScopeDiagnostic)
+	st.Set("physical_external", false)
+	st.Set("plugged_external", false)
+	if len(stats.audioFilteredByScope) > 0 {
+		st.Set("audio_excluded_by_scope", maps.Clone(stats.audioFilteredByScope))
 	}
-	if stats.deviceLogQuery.Invocation != "" {
-		data["device_log_invocation"] = stats.deviceLogQuery.Invocation
+
+	// A home discovery failure already has its collection_error record
+	// and its source_errors entry from st.SourceFailure, so
+	// addHomeDiscovery gets only the other issues.
+	if stats.homeDiscoveryRan {
+		addHomeDiscovery(st, slices.DeleteFunc(slices.Clone(stats.homeIssues), func(issue dsclDiscoveryIssue) bool {
+			return dsclFailureKinds[issue.Reason] != "" || issue.Reason == "users_dir_unreadable"
+		}))
+		st.Add("display_history_homes_excluded", stats.displayHistoryHomesSkipped)
 	}
-	if stats.deviceLogAcquisitionError != "" {
-		data["device_log_acquisition_error"] = stats.deviceLogAcquisitionError
-	}
-	data["termination"] = stats.termination
-	data["records_emitted"] = stats.recordsEmitted
-	data["partial_records_emitted"] = stats.partialRecordsEmitted
-	data["partial"] = stats.partial()
-	stats.homeDiscovery.addTo(data)
-	if stats.homeDiscovery.ran {
-		data["display_history_homes_skipped"] = stats.displayHistoryHomesSkipped
-	}
-	summary := stats.deviceLogSummary
+
+	query, summary := stats.deviceLogQuery, stats.deviceLogSummary
 	if stats.deviceLogSummarySet {
-		data["device_log_queue_capacity"] = summary.QueueCapacity
-		data["device_log_backpressure_events"] = summary.BackpressureEvents
-		data["device_log_backpressure_duration_ms"] = summary.BackpressureDuration.Milliseconds()
-	}
-	// This key and partial() use the same condition.
-	if summary.StderrTruncated {
-		data["device_log_stderr_truncated"] = true
-	}
-	if summary.Stderr != "" {
-		data["device_log_stderr"] = summary.Stderr
-		if summary.SourceEntries == 0 {
-			data["device_log_warning"] = "no Unified Log entries collected; the local log store may be inaccessible — run as root or grant the binary Full Disk Access"
+		st.AddUnifiedLogSummary(query, summary)
+	} else {
+		// Consume returned an error, so the summary is not a count. The
+		// query still tells the analyst what the module asked for.
+		if query.Scope != 0 {
+			st.Set("query_scope", query.Scope.String())
+		}
+		if query.Invocation != "" {
+			st.Set("invocation", query.Invocation)
 		}
 	}
-	if stats.deviceLogQuery.Scope == collection.UnifiedLogInterestConnectedDevices && stats.deviceLogReportedCountSet {
-		data["device_log_reported_count"] = stats.deviceLogReportedCount
+	if summary.Stderr != "" && summary.SourceEntries == 0 {
+		st.Set("note", "No Unified Log entries were collected. The local log store can be inaccessible. Run as root or give the binary Full Disk Access.")
 	}
 	// A combined focused source shares its command with another interest.
-	// Its source counters, like a broad source's, therefore describe the whole
-	// command rather than device findings.
-	deviceLogCombined := len(stats.deviceLogQuery.Scopes) > 1
-	if deviceLogCombined {
-		data["device_log_source_combined"] = true
+	// Its source counters, like a broad source's, therefore describe the
+	// whole command and not only device findings.
+	if len(query.Scopes) > 1 {
+		st.Set("device_log_source_combined", true)
 	}
-	if stats.deviceLogSummarySet && (stats.deviceLogQuery.Scope == collection.UnifiedLogInterestAll || deviceLogCombined) {
-		data["device_log_source_lines_read"] = summary.SourceLines
-		data["device_log_source_entries"] = summary.SourceEntries
-		data["device_log_source_malformed"] = summary.SourceMalformed
-		data["device_log_source_trailers"] = summary.SourceTrailers
-		data["device_log_routed_lines"] = summary.RoutedLines
-		data["device_log_routed_entries"] = summary.RoutedEntries
-		data["device_log_routed_malformed"] = summary.RoutedMalformed
-		data["device_log_routed_trailers"] = summary.RoutedTrailers
-		data["device_log_unroutable_malformed"] = summary.UnroutableMalformed
-		if summary.SourceCountSet {
-			data["device_log_source_reported_count"] = summary.SourceReportedCount
-		}
-		if summary.SourceCountRaw != "" {
-			data["device_log_source_count_raw"] = summary.SourceCountRaw
-		}
-	}
-	if len(stats.audioFilteredByScope) > 0 {
-		data["audio_filtered_by_scope"] = maps.Clone(stats.audioFilteredByScope)
-	}
-	if len(stats.errors) > 0 {
-		data["source_errors"] = stats.errors
-	}
-	return newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-		"collection status at collection time", "connected_devices", cachedHostname(), "", data)
 }
 
 // promoteString copies a non-empty string field to the top level of data.

@@ -16,9 +16,9 @@ func (m exampleModule) Stream(
 	fn func(types.Record) error,
 ) error {
 	envelope := newExampleEnvelope(run)
-	stats := &exampleStats{sourceErrors: map[string]string{}}
-	err := m.collect(ctx, envelope, stats, fn)
-	return finalizeExample(ctx, fn, envelope, stats, nil, err)
+	st := newExampleStatus(envelope, fn)
+	err := m.collect(ctx, envelope, st)
+	return st.Finish(ctx, err)
 }
 
 // root is the ACQ-8 seam: tests set fixtureRoot, production reads "/".
@@ -33,28 +33,28 @@ func (m exampleModule) root() string {
 func (m exampleModule) collect(
 	ctx context.Context,
 	envelope exampleEnvelope,
-	stats *exampleStats,
-	fn func(types.Record) error,
+	st *collection.Status,
 ) error {
 	path := filepath.Join(m.root(), "<artifact path>")
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
 	// Open and parse path here (ACQ-2), adding its fields to data; record a
-	// failure inline, as <stage>_error with evidence_partial, and in stats (OUT-7).
+	// failure per the step 3 outcome table (OUT-7).
 	data := map[string]any{
 		"record_kind": "<record_kind>",
 		"source_path": path,
 	}
 	eventTime, eventTimeDesc := envelope.collectedAt, "collection_time (<reason>)" // OUT-2, OUT-8
 	rec := newExampleRecord(envelope, "", path, eventTime, eventTimeDesc, data)
-	return emitExample(fn, stats, rec)
+	return st.Emit(rec)
 }
 ```
 
 The author completes `collect`: it loops over every artifact, checks
 `ctx` in loops (ACQ-8), and sends every record, including partial and error
 records ([OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)),
-through `emitExample`. Every item it does not emit is counted in `stats`.
+through `st.Emit`, and returns an `st.Emit` error at once. Every item it
+does not emit is counted in the status (`st.Add`, `st.Issue`).
 Every artifact path starts at `m.root()`. This variant also uses
 `path/filepath`.

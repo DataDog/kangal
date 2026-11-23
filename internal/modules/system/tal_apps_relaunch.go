@@ -8,11 +8,15 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +69,21 @@ func init() { registry.Register(talModule{}) }
 
 func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      talModuleName,
+		Category:    talCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
+	return st.Finish(ctx, talCollect(ctx, st, collectedAt))
+}
+
+// talCollect emits the records of every home through st and writes the
+// counters to st.
+func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
+	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count", "symlinks_excluded"} {
+		st.Add(counter, 0)
+	}
 	log.Debug().
 		Msg("tal_apps_relaunch: starting collection")
 
@@ -72,17 +91,18 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 		return err
 	}
 	homes, homeIssues := resolveTALHomes(ctx)
-	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailures(ctx, fn, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
+	addHomeDiscovery(st, homeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
+	st.Add("homes_count", len(homes))
 	log.Debug().Int("candidate_homes", len(homes)).Msg("tal_apps_relaunch: built home list")
 
 	for _, uh := range homes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := collectTALFromHome(ctx, uh, collectedAt, fn); err != nil {
+		if err := collectTALFromHome(ctx, st, uh, collectedAt); err != nil {
 			return err
 		}
 	}
@@ -112,12 +132,25 @@ func resolveTALHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	return userHomes(ctx)
 }
 
-func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time, fn func(types.Record) error) error {
-	globPattern := filepath.Join(uh.Home, talByHostDir, talGlobPattern)
-	matches, err := filepath.Glob(globPattern)
+func collectTALFromHome(ctx context.Context, st *collection.Status, uh userHome, collectedAt time.Time) error {
+	byHostDir := filepath.Join(uh.Home, talByHostDir)
+	entries, err := os.ReadDir(byHostDir)
 	if err != nil {
-		log.Debug().Err(err).Str("home", uh.Home).Str("glob", globPattern).Msg("tal_apps_relaunch: glob failed; skipping home")
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost directory; skipping")
+			return st.Excluded("byhost_directories_excluded", byHostDir, "absent")
+		}
+		// A failed source (R2, OUT-7): source_errors and a collection_error
+		// record.
+		log.Debug().Err(err).Str("home", uh.Home).Str("dir", byHostDir).Msg("tal_apps_relaunch: cannot list ByHost directory; skipping home")
+		return st.SourceFailure(byHostDir, byHostDir, "list", err)
+	}
+	var matches []string
+	for _, entry := range entries {
+		// talGlobPattern is a valid pattern, so Match returns no error.
+		if ok, _ := filepath.Match(talGlobPattern, entry.Name()); ok {
+			matches = append(matches, filepath.Join(byHostDir, entry.Name()))
+		}
 	}
 	if len(matches) == 0 {
 		log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost loginwindow plist; skipping")
@@ -128,17 +161,17 @@ func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := processTALPlist(ctx, p, uh.Username, collectedAt, fn); err != nil {
+		if err := processTALPlist(ctx, st, p, uh.Username, collectedAt); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// processTALPlist emits the records of one ByHost plist in a home. username
-// is the home's directory-service account, "" for a home with no account
-// (ACQ-6): never an account from the file owner's UID.
-func processTALPlist(ctx context.Context, plistPath, username string, collectedAt time.Time, fn func(types.Record) error) error {
+// processTALPlist emits the records of one ByHost plist in a home through
+// st. username is the home's directory-service account, "" for a home with
+// no account (ACQ-6): never an account from the file owner's UID.
+func processTALPlist(ctx context.Context, st *collection.Status, plistPath, username string, collectedAt time.Time) error {
 	log.Debug().Str("path", plistPath).Msg("tal_apps_relaunch: checking plist")
 
 	fi, err := os.Lstat(plistPath)
@@ -160,10 +193,11 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 				"path":     plistPath,
 				"hostname": cachedHostname(),
 			},
-			"entry_count": 0,
-			"plist_error": fmt.Sprintf("lstat %s: %v", plistPath, err),
+			"entry_count":      0,
+			"plist_error":      fmt.Sprintf("lstat %s: %v", plistPath, err),
+			"evidence_partial": true,
 		}
-		return fn(newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData))
+		return talEmitFile(st, newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData), nil)
 	}
 
 	meta := buildFileMetadata(plistPath, fi)
@@ -206,13 +240,14 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 	default:
 		parsed, raw, parseErr = readTALPlist(plistPath, fi)
 		if parseErr != nil {
-			log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: failed to read/decode plist; entries dropped")
+			log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: failed to read/decode plist")
 		}
 	}
 
 	// Hash the source plist when its bytes were actually read. The integrity-gated
 	// (symlink/non-regular) and oversize paths never read bytes, so sha1 is
-	// correctly absent there; toMap emits sha1 only when meta.SHA1 is set.
+	// correctly absent there; toMap emits sha1 only when meta.SHA1 is set. A
+	// plist that does not decode also returns its bytes.
 	if raw != nil {
 		meta.SHA1 = sha1Sum(raw)
 	}
@@ -277,8 +312,19 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 	}
 	if parseErr != nil {
 		fileData["plist_error"] = parseErr.Error()
+		switch {
+		case parsed == nil && raw != nil:
+			// The plist does not decode, but the record keeps all of its
+			// bytes: no evidence is lost (R4).
+			fileData["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
+		case slices.Contains(integrityIssues, "symbolic_link"):
+			// A symbolic link is not followed by design. Its metadata is the
+			// evidence, so the record is complete.
+		default:
+			fileData["evidence_partial"] = true
+		}
 	}
-	if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData)); err != nil {
+	if err := talEmitFile(st, newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData), integrityIssues); err != nil {
 		return err
 	}
 
@@ -310,15 +356,18 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 				"entry_parse_error": fmt.Sprintf("entry at index %d is %T, want map[string]any", i, rawEntry),
 				"entry_raw":         rawEntry,
 			}
-			if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+			if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 				return err
 			}
+			st.Add("entries_emitted", 1)
+			st.Add("malformed_entries_emitted", 1)
 			continue
 		}
 		data := buildTALEntry(entryMap, uuid, plistPath, keyName, i, fileMeta)
-		if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+		if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 			return err
 		}
+		st.Add("entries_emitted", 1)
 	}
 
 	log.Debug().
@@ -327,6 +376,32 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 		Int("entries", len(entries)).
 		Msg("tal_apps_relaunch: collected records")
 
+	return nil
+}
+
+// talEmitFile emits one file record through st and counts it. A file record
+// with plist_error and plist_raw_base64 keeps all bytes of a plist that does
+// not decode: it counts in plist_unparsed_count (R4). Any other file record
+// with plist_error lost the entries of that plist (evidence_partial): it
+// counts in plist_errors and adds an issue. Kangal does not follow a
+// symbolic link, by design. The link counts in symlinks_excluded. It is not
+// an issue and does not set partial.
+func talEmitFile(st *collection.Status, rec types.Record, integrityIssues []string) error {
+	if err := st.Emit(rec); err != nil {
+		return err
+	}
+	st.Add("files_emitted", 1)
+	plistErr, _ := rec.Data["plist_error"].(string)
+	switch {
+	case plistErr == "":
+	case slices.Contains(integrityIssues, "symbolic_link"):
+		st.Add("symlinks_excluded", 1)
+	case rec.Data["plist_raw_base64"] != nil:
+		st.Add("plist_unparsed_count", 1)
+	default:
+		st.Add("plist_errors", 1)
+		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: plistErr, Account: rec.Username})
+	}
 	return nil
 }
 
@@ -401,8 +476,9 @@ var testHookReadTALPlistFD func(fd int)
 
 // readTALPlist decodes the plist at path into a map and returns the raw bytes
 // alongside it (so the caller can hash the source artifact). It returns
-// (map, raw, nil) on success or (nil, nil, err) on any failure; the map and err
-// are never both non-nil.
+// (map, raw, nil) on success, (nil, raw, err) when the bytes do not decode
+// (the caller keeps them, R8), or (nil, nil, err) on any other failure; the
+// map and err are never both non-nil.
 //
 // fi is the caller's lstat result. The caller's switch already gates symlinks,
 // non-regular files, and oversize files using fi; the O_NOFOLLOW open below is
@@ -457,7 +533,7 @@ func readTALPlist(path string, fi os.FileInfo) (map[string]any, []byte, error) {
 	}
 	var parsed map[string]any
 	if err := plist.NewDecoder(bytes.NewReader(raw)).Decode(&parsed); err != nil {
-		return nil, nil, fmt.Errorf("decode %s: %w", path, err)
+		return nil, raw, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return parsed, raw, nil
 }

@@ -527,15 +527,12 @@ const (
 	FilesystemIssueStat FilesystemIssueKind = "stat"
 	// FilesystemIssueReadlink means symlink text could not be read.
 	FilesystemIssueReadlink FilesystemIssueKind = "readlink"
-	// FilesystemIssueSymlinkNotFollowed records a symlink that the shared walk
-	// surfaced as evidence without traversing its target.
-	FilesystemIssueSymlinkNotFollowed FilesystemIssueKind = "symlink_not_followed"
 )
 
 // FilesystemIssue describes one retained source issue. A summary keeps only a
-// bounded set of issue details and reports the exact total separately. The
-// provider can prefer coverage or observation failures over expected no-follow
-// symlink details when the set is full.
+// bounded set of issue details and reports the exact total separately. A
+// symlink that the walker does not follow is not an issue. SymlinksExcluded
+// counts it.
 type FilesystemIssue struct {
 	Kind  FilesystemIssueKind
 	Path  string
@@ -584,7 +581,7 @@ type FilesystemSummary struct {
 	SourceDirectories              int
 	RoutedCandidates               int
 	PrunedDirectories              int
-	SymlinksNotFollowed            int
+	SymlinksExcluded               int
 	MountBoundariesNotDescended    int
 	FirmlinkDuplicatesNotDescended int
 	QueueCapacity                  int

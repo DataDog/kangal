@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"howett.net/plist"
 )
 
@@ -47,4 +48,14 @@ func TestQuicklookBundleContract(t *testing.T) {
 	if !reflect.DeepEqual(m.Plan(), want) {
 		t.Fatalf("plan %#v", m.Plan())
 	}
+}
+
+func TestStatusContractQuicklookPlugins(t *testing.T) {
+	m := emptyDocumentPluginModule(newQuicklookPluginsModule())
+	statustest.Completed(t, "quicklook_plugins", m, newSystemTestRun(m, newDocumentPluginTestHandles()))
+}
+
+func TestStatusContractQuicklookPluginsSinkFailure(t *testing.T) {
+	m := emptyDocumentPluginModule(newQuicklookPluginsModule())
+	statustest.SinkFailure(t, m, newSystemTestRun(m, newDocumentPluginTestHandles()), 1)
 }

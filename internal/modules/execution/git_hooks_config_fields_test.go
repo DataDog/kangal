@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -206,7 +208,8 @@ func TestStream_gitHooksConfigSymlinkTarget(t *testing.T) {
 }
 
 // TestStream_gitHooksStatusDefaultInstall checks the status record fields for the default Apple Git:
-// default_git_install, and xcode_select_link_error when the link path cannot be read as a link.
+// default_git_install, and source_errors["xcode-select"] with a collection_error record when the
+// link path cannot be read as a link.
 func TestStream_gitHooksStatusDefaultInstall(t *testing.T) {
 	scan := setupGitHooksHooklessRepo(t, t.TempDir())
 	useSearchRoots(t, scan)
@@ -215,15 +218,25 @@ func TestStream_gitHooksStatusDefaultInstall(t *testing.T) {
 	writeGitHooksTestFile(t, p.xcodeSelectLink, "not a link\n")
 	useGitHooksSystemPaths(t, p)
 
-	status := findRecordByType(t, runGitHooksStreamRecords(t), "collection_status")
+	records := runGitHooksStreamRecords(t)
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	status := findRecordByType(t, records, "collection_status")
 	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
 		t.Fatalf("default_git_install = %v, want %q", got, gitHooksInstallAppleCLT)
 	}
-	if got, _ := status.Data["xcode_select_link_error"].(string); got == "" {
-		t.Fatalf("xcode_select_link_error = %q, want the readlink error; status=%v", got, status.Data)
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if sourceErrors["xcode-select"] == "" {
+		t.Fatalf("source_errors = %v, want the readlink error under xcode-select", status.Data["source_errors"])
 	}
 	if status.Data["partial"] != true {
-		t.Fatalf("partial = %v, want true with xcode_select_link_error", status.Data["partial"])
+		t.Fatalf("partial = %v, want true with the xcode-select error", status.Data["partial"])
+	}
+	collectionErrors := recordsByType(records, collection.ErrorRecordKind)
+	if len(collectionErrors) != 1 || collectionErrors[0].Data["source"] != "xcode-select" ||
+		collectionErrors[0].Data["path"] != p.xcodeSelectLink || collectionErrors[0].Data["error"] != sourceErrors["xcode-select"] {
+		t.Fatalf("collection_error records = %#v, want one for xcode-select", collectionErrors)
 	}
 }
 

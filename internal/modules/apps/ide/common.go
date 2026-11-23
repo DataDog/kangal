@@ -9,6 +9,7 @@ package ide
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"os/user"
@@ -18,26 +19,39 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rs/zerolog/log"
-
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
+// maxExtensionJSONBytes is the read limit (BOUNDS) for one package.json or
+// extensions.json file. Tests change it.
+var maxExtensionJSONBytes int64 = 8 << 20
+
+// readExtensionJSON reads a package.json or extensions.json file. A user can
+// write these files, so the module reads them through safefile (R18, R19):
+// it does not follow a symbolic link, it does not open a file that is not a
+// regular file, and it reads at most maxExtensionJSONBytes bytes. For a file
+// above the limit, it returns the first bytes and a *safefile.TruncatedError.
+func readExtensionJSON(path string) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularNoFollow(path, maxExtensionJSONBytes)
+}
+
 // loadExtensionsIndex reads an extensions.json file (VS Code/Cursor format) and returns a map
-// keyed by identifier.id to the raw metadata object.
-func loadExtensionsIndex(indexPath string) map[string]map[string]any {
-	b, err := os.ReadFile(indexPath)
+// keyed by identifier.id to the raw metadata object. It also returns the
+// bytes that it read and the file info, so that the caller can keep them
+// when the file fails. It returns the read or parse error. An empty file
+// gives a nil map and no error.
+func loadExtensionsIndex(indexPath string) (map[string]map[string]any, []byte, os.FileInfo, error) {
+	b, fi, err := readExtensionJSON(indexPath)
 	if err != nil {
-		log.Debug().Str("path", indexPath).Err(err).Msg("ide: failed to read file")
-		return nil
+		return nil, b, fi, err
 	}
 	if len(b) == 0 {
-		return nil
+		return nil, b, fi, nil
 	}
 	var arr []map[string]any
 	if err := json.Unmarshal(b, &arr); err != nil {
-		log.Debug().Str("path", indexPath).Msg("ide: failed to parse JSON")
-		return nil
+		return nil, b, fi, fmt.Errorf("parse: %w", err)
 	}
 	index := make(map[string]map[string]any, len(arr))
 	for _, item := range arr {
@@ -49,7 +63,7 @@ func loadExtensionsIndex(indexPath string) map[string]map[string]any {
 			index[id] = item
 		}
 	}
-	return index
+	return index, b, fi, nil
 }
 
 // computeExtensionID attempts to determine the identifier in the form "publisher.name".
@@ -104,26 +118,21 @@ func parseInstalledTimestamp(meta map[string]any) time.Time {
 	return time.Time{}
 }
 
-// buildExtensionRecord creates a types.Record from an extension directory.
-// It merges all package.json keys and augments with filesystem and extensions.json metadata.
+// buildExtensionRecord creates a types.Record from an extension directory
+// and the bytes of its package.json. It merges all package.json keys and
+// augments with filesystem and extensions.json metadata. It returns the
+// manifest parse error.
 func buildExtensionRecord(
 	moduleName string,
 	dir string,
 	hostname string,
+	manifest []byte,
 	index map[string]map[string]any,
 	metadataKeyPrefix string, // e.g., "vscode" or "cursor"
-) (types.Record, bool) {
-	manifestPath := filepath.Join(dir, "package.json")
-	b, err := os.ReadFile(manifestPath)
-	if err != nil {
-		log.Debug().Str("path", manifestPath).Err(err).Msg("ide: failed to read package.json")
-		return types.Record{}, false
-	}
-
+) (types.Record, error) {
 	var raw map[string]any
-	if err := json.Unmarshal(b, &raw); err != nil {
-		log.Debug().Str("path", manifestPath).Msg("ide: failed to parse package.json")
-		return types.Record{}, false
+	if err := json.Unmarshal(manifest, &raw); err != nil {
+		return types.Record{}, fmt.Errorf("parse: %w", err)
 	}
 
 	// Extract common fields.
@@ -196,7 +205,7 @@ func buildExtensionRecord(
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
-	}, true
+	}, nil
 }
 
 // FileTimes returns both creation time and modification time for a directory.
@@ -265,65 +274,33 @@ func FileOwnershipFromFileInfo(fi os.FileInfo) FileOwnership {
 	return own
 }
 
-// CandidateHomes returns a list of user home directories to search.
-func CandidateHomes() []string {
+// CandidateHomes returns a list of user home directories to search. It also
+// returns the error of a failed home discovery source: the /Users listing
+// for root, or the current user's home directory otherwise.
+func CandidateHomes() ([]string, error) {
 	// If running as root, include all user homes under /Users plus root's home when present.
 	if os.Geteuid() == 0 {
 		var homes []string
 		entries, err := os.ReadDir("/Users")
-		if err != nil {
-			log.Debug().Str("path", "/Users").Err(err).Msg("ide: failed to read /Users directory, user home enumeration incomplete")
-		} else {
-			for _, e := range entries {
-				if !e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if name == "Shared" || name == "Guest" {
-					continue
-				}
-				homes = append(homes, filepath.Join("/Users", name))
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
 			}
+			name := e.Name()
+			if name == "Shared" || name == "Guest" {
+				continue
+			}
+			homes = append(homes, filepath.Join("/Users", name))
 		}
 		// Append root's own home directory if present.
-		if fi, err := os.Stat("/var/root"); err == nil && fi.IsDir() {
+		if fi, statErr := os.Stat("/var/root"); statErr == nil && fi.IsDir() {
 			homes = append(homes, "/var/root")
 		}
-		return homes
+		return homes, err
 	}
 	h, err := os.UserHomeDir()
 	if err != nil {
-		log.Debug().Err(err).Msg("ide: failed to determine user home directory")
-		return nil
+		return nil, err
 	}
-	return []string{h}
-}
-
-// dedupeExisting returns a deduplicated list of existing directories from the input paths.
-func dedupeExisting(paths []string) []string {
-	if len(paths) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(paths))
-	out := make([]string, 0, len(paths))
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		abs := p
-		if !filepath.IsAbs(abs) {
-			if a, err := filepath.Abs(p); err == nil {
-				abs = a
-			}
-		}
-		if _, ok := seen[abs]; ok {
-			continue
-		}
-		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
-			continue
-		}
-		seen[abs] = struct{}{}
-		out = append(out, abs)
-	}
-	return out
+	return []string{h}, nil
 }

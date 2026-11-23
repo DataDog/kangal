@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
@@ -67,7 +69,7 @@ func TestFrameShowsRowsAndBar(t *testing.T) {
 	d.ModuleStarted("cron_jobs")
 	d.RecordWritten("cron_jobs")
 	d.ModuleDone("cron_jobs")
-	d.ModulePartial("launch_items")
+	d.ModulePartial("launch_items", nil)
 	d.ModuleDone("launch_items") // partial shows when the module is done
 	d.ModuleFailed("tcc_sudo")
 	d.ModuleDone("tcc_sudo") // a failed module stays failed
@@ -146,7 +148,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 	d, out := newTestDisplay(t, plainTerminal(100, 40), false)
 	d.Start()
 	d.ModuleDone("cron_jobs")
-	d.ModulePartial("launch_items")
+	d.ModulePartial("launch_items", nil)
 	d.ModuleDone("launch_items")
 	d.ModuleFailed("tcc_sudo")
 	d.Finish(Summary{Results: []string{"uploaded: x.tar (sha1 abc, verified; local file deleted)"}})
@@ -201,16 +203,33 @@ func TestImageFromAnswer(t *testing.T) {
 		name, answer string
 		want         ImageProtocol
 	}{
-		{"kitty", "\x1b_Gi=31;OK\x1b\\\x1bP>|kitty(0.39.1)\x1b\\" + da1, ImageKitty},
-		{"ghostty", "\x1b_Gi=31;OK\x1b\\\x1bP>|ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"kitty", "\x1bP>|kitty(0.39.1)\x1b\\" + da1, ImageKitty},
+		{"ghostty", "\x1bP>|ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"Ghostty in capitals", "\x1bP>|Ghostty 1.2.0\x1b\\" + da1, ImageKitty},
+		{"WezTerm", "\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\" + da1, ImageKitty},
 		{"iTerm2", "\x1bP>|iTerm2 3.5.14\x1b\\" + da1, ImageITerm2},
-		{"Terminal.app", da1, ImageNone},
+		{"unknown name", "\x1bP>|XTerm(390)\x1b\\" + da1, ImageNone},
+		{"Terminal.app: DA1 only", da1, ImageNone},
+		// Kangal sends no Kitty graphics query, so a Kitty answer alone
+		// does not decide.
+		{"Kitty answer only", "\x1b_Gi=31;OK\x1b\\" + da1, ImageNone},
 		{"no answer", "", ImageNone},
 	}
 	for _, test := range tests {
 		if got := imageFromAnswer([]byte(test.answer)); got != test.want {
 			t.Errorf("%s: imageFromAnswer() = %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+// Terminal.app does not know APC sequences and prints their payload. Thus
+// the query must not contain a Kitty graphics query.
+func TestImageQueryHasNoAPC(t *testing.T) {
+	if strings.Contains(imageQuery, "\x1b_") {
+		t.Errorf("imageQuery %q contains an APC sequence", imageQuery)
+	}
+	if imageQuery != "\x1b[>q\x1b[c" {
+		t.Errorf("imageQuery = %q, want XTVERSION and DA1 only", imageQuery)
 	}
 }
 
@@ -475,7 +494,7 @@ func TestTwoColumnsKeepATreeTogether(t *testing.T) {
 	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, []string{"filesystem"}, modules, false)
 	d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"git_hooks", "ide_automation"}})
 	d.ModuleStarted("git_hooks")
-	d.ModulePartial("git_hooks")
+	d.ModulePartial("git_hooks", nil)
 	d.ModuleDone("git_hooks")
 	lines := d.fullListLines()
 	if len(lines) != 8 {
@@ -604,7 +623,7 @@ func TestOneColumnRowKeepsTheCountWhole(t *testing.T) {
 		d.SetConsumers([]string{"filesystem"}, map[string][]string{"filesystem": {"authorization_plugins"}})
 		for _, name := range modules {
 			d.ModuleStarted(name)
-			d.ModulePartial(name)
+			d.ModulePartial(name, nil)
 			d.ModuleDone(name)
 			d.byName[name].count = 12_345_678
 		}
@@ -717,7 +736,7 @@ var stateNames = map[state]string{statePending: "pending", stateRunning: "runnin
 func TestPartialWhileRunningKeepsTheModuleRunning(t *testing.T) {
 	d, _ := newTestDisplay(t, plainTerminal(100, 40), false)
 	d.ModuleStarted("cron_jobs")
-	d.ModulePartial("cron_jobs")
+	d.ModulePartial("cron_jobs", nil)
 	if got := visible(d.barLine()); !strings.Contains(got, "0/3") {
 		t.Errorf("bar = %q, want 0/3 while cron_jobs runs", got)
 	}
@@ -730,12 +749,12 @@ func TestPartialWhileRunningKeepsTheModuleRunning(t *testing.T) {
 	}
 	d.ModuleStarted("launch_items")
 	d.ModuleDone("launch_items")
-	d.ModulePartial("launch_items") // the record comes after ModuleDone
+	d.ModulePartial("launch_items", nil) // the record comes after ModuleDone
 	if r := d.byName["launch_items"]; r.state != statePartial {
 		t.Errorf("launch_items state = %s, want partial", stateNames[r.state])
 	}
 	d.ModuleStarted("tcc_sudo")
-	d.ModulePartial("tcc_sudo")
+	d.ModulePartial("tcc_sudo", nil)
 	d.ModuleFailed("tcc_sudo")
 	if r := d.byName["tcc_sudo"]; r.state != stateFailed {
 		t.Errorf("tcc_sudo state = %s, want failed", stateNames[r.state])
@@ -816,5 +835,195 @@ func TestWrapDetail(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// partialSummary finishes module as partial with reasons and returns the
+// summary lines of the display as plain text.
+func partialSummary(t *testing.T, root bool, module string, reasons collection.Reasons) []string {
+	t.Helper()
+	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{Root: root}, nil, []string{module}, false)
+	d.ModuleStarted(module)
+	d.ModulePartial(module, reasons)
+	d.ModuleDone(module)
+	var lines []string
+	for _, line := range d.summaryLines(Summary{}) {
+		lines = append(lines, visible(line))
+	}
+	return lines
+}
+
+// moduleBlock returns the summary lines from the module line to the end.
+func moduleBlock(t *testing.T, lines []string, module string) []string {
+	t.Helper()
+	for i, line := range lines {
+		if strings.HasPrefix(line, "  ! "+module+":") {
+			return lines[i:]
+		}
+	}
+	t.Fatalf("no line for %s in:\n%s", module, strings.Join(lines, "\n"))
+	return nil
+}
+
+// The summary groups the reasons by cause: privacy, then root, then other.
+// Each cause gives its count, its sample paths and its fix.
+func TestPartialSummaryGroupsReasonsByCause(t *testing.T) {
+	reasons := collection.Reasons{
+		{Cause: collection.CausePrivacy, Source: "read", Path: "/Users/a/Library/Mail", Text: "open: operation not permitted"},
+		{Cause: collection.CausePrivacy, Source: "read", Path: "/Users/a/Library/Safari", Text: "open: operation not permitted"},
+		{Cause: collection.CauseRoot, Source: "read", Path: "/private/var/at/tabs/root", Text: "open: permission denied"},
+		{Cause: collection.CauseOther, Source: "crontab", Text: "exit status 1"},
+		{Cause: collection.CauseOther, Source: "read_errors", Text: "3"},
+	}
+	got := moduleBlock(t, partialSummary(t, false, "cron_jobs", reasons), "cron_jobs")
+	want := []string{
+		"  ! cron_jobs: partial",
+		"      macOS privacy (Full Disk Access): 2 paths",
+		"        /Users/a/Library/Mail",
+		"        /Users/a/Library/Safari",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
+		"      needs root: 1 path",
+		"        /private/var/at/tabs/root",
+		"      fix: run Kangal with sudo",
+		"      other: crontab exit status 1; read_errors 3",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A cause with more than 3 paths shows 3 and the number of the others. The
+// paths stay whole.
+func TestPartialSummaryShowsThreePathsAndTheRest(t *testing.T) {
+	long := "/Users/a/Library/" + strings.Repeat("deep/", 40) + "file.db"
+	var reasons collection.Reasons
+	for _, path := range []string{long, "/b", "/c", "/d", "/e"} {
+		reasons = append(reasons, collection.Reason{Cause: collection.CausePrivacy, Source: "read", Path: path, Text: "operation not permitted"})
+	}
+	got := moduleBlock(t, partialSummary(t, false, "cron_jobs", reasons), "cron_jobs")
+	want := []string{
+		"  ! cron_jobs: partial",
+		"      macOS privacy (Full Disk Access): 5 paths",
+		"        " + long,
+		"        /b",
+		"        /c",
+		"        and 2 more",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// The root fix shows only when the run is not root. As root, the line says
+// that root also got "permission denied". The privacy fix always shows.
+func TestPartialSummaryRootHintOnlyWithoutRoot(t *testing.T) {
+	reasons := collection.Reasons{
+		{Cause: collection.CausePrivacy, Source: "read", Path: "/p", Text: "operation not permitted"},
+		{Cause: collection.CauseRoot, Source: "read", Path: "/r", Text: "permission denied"},
+	}
+	asRoot := moduleBlock(t, partialSummary(t, true, "cron_jobs", reasons), "cron_jobs")
+	want := []string{
+		"  ! cron_jobs: partial",
+		"      macOS privacy (Full Disk Access): 1 path",
+		"        /p",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
+		"      permission denied as root: 1 path",
+		"        /r",
+	}
+	if !slices.Equal(asRoot, want) {
+		t.Errorf("as root =\n%s\nwant\n%s", strings.Join(asRoot, "\n"), strings.Join(want, "\n"))
+	}
+	notRoot := strings.Join(partialSummary(t, false, "cron_jobs", reasons), "\n")
+	for _, line := range []string{"needs root: 1 path", "fix: run Kangal with sudo"} {
+		if !strings.Contains(notRoot, line) {
+			t.Errorf("without root, the summary has no %q:\n%s", line, notRoot)
+		}
+	}
+}
+
+// Control characters in a reason cannot move the cursor or change the
+// terminal.
+func TestPartialSummaryDropsControlCharacters(t *testing.T) {
+	reasons := collection.Reasons{
+		{Cause: collection.CausePrivacy, Source: "read", Path: "/Users/a/\x1b[2Jevil\nname", Text: "operation not permitted"},
+		{Cause: collection.CauseOther, Source: "ps\x1b]0;x\a", Text: "exit\r status 1"},
+	}
+	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, nil, []string{"process"}, false)
+	d.ModulePartial("process", reasons)
+	d.ModuleDone("process")
+	text := strings.Join(d.summaryLines(Summary{}), "\n")
+	for _, bad := range []string{"\x1b", "\r", "\a", "evil\n"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("summary holds %q:\n%q", bad, text)
+		}
+	}
+	for _, want := range []string{"/Users/a/[2Jevilname", "other: ps]0;x exit status 1"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("summary has no %q:\n%q", want, text)
+		}
+	}
+}
+
+// A partial module with no reasons keeps the short line.
+func TestPartialSummaryWithoutReasons(t *testing.T) {
+	got := moduleBlock(t, partialSummary(t, false, "cron_jobs", nil), "cron_jobs")
+	want := []string{"  ! cron_jobs: partial (see its collection_status record)"}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+}
+
+// Other issues with a path show the path with the issue kind and text. A
+// reason without a path names its source. A second status record adds to
+// the first.
+func TestPartialSummaryOtherPathsAndSecondRecord(t *testing.T) {
+	d := New(&bytes.Buffer{}, plainTerminal(100, 40), Header{}, nil, []string{"git_hooks"}, false)
+	d.ModulePartial("git_hooks", collection.Reasons{{Cause: collection.CauseOther, Source: "walk", Path: "/repo", Text: "loop"}})
+	d.ModulePartial("git_hooks", collection.Reasons{{Cause: collection.CausePrivacy, Source: "dscl", Text: "operation not permitted"}})
+	d.ModuleDone("git_hooks")
+	var got []string
+	for _, line := range d.summaryLines(Summary{}) {
+		got = append(got, visible(line))
+	}
+	got = moduleBlock(t, got, "git_hooks")
+	want := []string{
+		"  ! git_hooks: partial",
+		"      macOS privacy (Full Disk Access): 1 path",
+		"        dscl",
+		"      fix: give Full Disk Access to the app that starts Kangal (the terminal app, or the EDR agent), then run Kangal again",
+		"      other issues: 1 path",
+		"        /repo (walk: loop)",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A source_errors entry for a file or directory source is a path. The
+// summary groups such entries under "other issues" with three sample paths
+// and the number of the others, not in one long "other" line.
+func TestPartialSummaryGroupsSourceErrorPaths(t *testing.T) {
+	data := map[string]any{
+		"termination": "completed",
+		"source_errors": map[string]string{
+			"/a": "read: input/output error",
+			"/b": "read: input/output error",
+			"/c": "read: input/output error",
+			"/d": "read: input/output error",
+			"/e": "read: input/output error",
+		},
+	}
+	got := moduleBlock(t, partialSummary(t, false, "cron_jobs", collection.PartialReasons(data)), "cron_jobs")
+	want := []string{
+		"  ! cron_jobs: partial",
+		"      other issues: 5 paths",
+		"        /a (read: input/output error)",
+		"        /b (read: input/output error)",
+		"        /c (read: input/output error)",
+		"        and 2 more",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("summary =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

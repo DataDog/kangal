@@ -12,10 +12,12 @@ import (
 	"io/fs"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -139,7 +141,7 @@ func TestFilesystemTimelineStreamEmitsCompleteEntryAndStatus(t *testing.T) {
 	}
 
 	status := records[1]
-	if status.Data["record_kind"] != filesystemTimelineStatusRecord {
+	if status.Data["record_kind"] != collection.StatusRecordKind {
 		t.Fatalf("last record kind = %#v, want collection_status", status.Data["record_kind"])
 	}
 	wantStatus := map[string]any{
@@ -152,9 +154,9 @@ func TestFilesystemTimelineStreamEmitsCompleteEntryAndStatus(t *testing.T) {
 		"queue_capacity":                    64,
 		"backpressure_events":               2,
 		"backpressure_duration_ms":          int64(3),
-		"filesystem_entry_records":          1,
-		"coverage_error_records":            0,
-		"event_time_fallback_records":       0,
+		"entries_emitted":                   1,
+		"coverage_errors":                   0,
+		"event_time_fallback_emitted":       0,
 		"partial":                           false,
 	}
 	for key, want := range wantStatus {
@@ -165,8 +167,11 @@ func TestFilesystemTimelineStreamEmitsCompleteEntryAndStatus(t *testing.T) {
 	if got := status.Data["source_roots"]; !reflect.DeepEqual(got, summary.Roots) {
 		t.Errorf("status source_roots = %#v, want %#v", got, summary.Roots)
 	}
-	if !status.EventTime.Equal(status.Collected) || status.EventTimeDesc != "collection completion time" {
-		t.Errorf("status event = %s %q, want collection completion time", status.EventTime, status.EventTimeDesc)
+	if !status.EventTime.Equal(status.Collected) || status.EventTimeDesc != collection.StatusEventTimeDesc {
+		t.Errorf("status event = %s %q, want %q", status.EventTime, status.EventTimeDesc, collection.StatusEventTimeDesc)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("status record: %v", err)
 	}
 }
 
@@ -175,20 +180,19 @@ func TestFilesystemTimelineEmptyStreamEmitsCompleteStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
-	if len(records) != 1 || records[0].Data["record_kind"] != filesystemTimelineStatusRecord {
+	if len(records) != 1 || records[0].Data["record_kind"] != collection.StatusRecordKind {
 		t.Fatalf("records = %#v, want one collection_status", records)
 	}
 	status := records[0]
 	for key, want := range map[string]any{
-		"source_entries":            0,
-		"routed_candidates":         0,
-		"source_issue_count":        0,
-		"filesystem_entry_records":  0,
-		"coverage_error_records":    0,
-		"observation_error_records": 0,
-		"acquisition_error":         "",
-		"consume_error":             "",
-		"partial":                   false,
+		"source_entries":     0,
+		"routed_candidates":  0,
+		"source_issue_count": 0,
+		"entries_emitted":    0,
+		"coverage_errors":    0,
+		"observation_errors": 0,
+		"termination":        collection.TerminationCompleted,
+		"partial":            false,
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status[%q] = %#v, want %#v", key, got, want)
@@ -248,7 +252,7 @@ func TestFilesystemTimelineEmitsEveryCandidateType(t *testing.T) {
 		}
 	}
 	status := records[len(records)-1]
-	if status.Data["filesystem_entry_records"] != len(candidates) || status.Data["symlink_records"] != 1 {
+	if status.Data["entries_emitted"] != len(candidates) || status.Data["symlinks_emitted"] != 1 {
 		t.Errorf("candidate-type status = %#v", status.Data)
 	}
 }
@@ -283,8 +287,8 @@ func TestFilesystemTimelinePreservesAvailableZeroAndUnavailableValues(t *testing
 	if want := time.Unix(0, 0).UTC(); !records[0].EventTime.Equal(want) {
 		t.Errorf("EventTime = %s, want available Unix epoch %s", records[0].EventTime, want)
 	}
-	if records[1].Data["event_time_fallback_records"] != 0 {
-		t.Errorf("event_time_fallback_records = %#v, want 0", records[1].Data["event_time_fallback_records"])
+	if records[1].Data["event_time_fallback_emitted"] != 0 {
+		t.Errorf("event_time_fallback_emitted = %#v, want 0", records[1].Data["event_time_fallback_emitted"])
 	}
 }
 
@@ -330,12 +334,12 @@ func TestFilesystemTimelineCountersAndCollectionTimeFallback(t *testing.T) {
 	}
 	status := records[2]
 	for key, want := range map[string]any{
-		"filesystem_entry_records":        2,
-		"observation_error_records":       1,
-		"symlink_records":                 1,
-		"getattrlistbulk_fstatat_records": 1,
-		"object_type_unavailable_records": 1,
-		"event_time_fallback_records":     1,
+		"entries_emitted":                 2,
+		"observation_errors":              1,
+		"symlinks_emitted":                1,
+		"getattrlistbulk_fstatat_emitted": 1,
+		"object_type_unavailable_emitted": 1,
+		"event_time_fallback_emitted":     1,
 		"partial":                         true,
 	} {
 		if got := status.Data[key]; got != want {
@@ -407,22 +411,18 @@ func TestFilesystemTimelineStreamsCoverageErrorsWithOptionalObservation(t *testi
 		}
 	}
 	status := emitted[3]
-	if status.Data["coverage_error_records"] != 2 || status.Data["partial"] != true {
+	if status.Data["coverage_errors"] != 2 || status.Data["partial"] != true {
 		t.Errorf("coverage status = %#v", status.Data)
 	}
 }
 
-func TestFilesystemTimelineExpectedSymlinkIssueDoesNotMakeStatusPartial(t *testing.T) {
+func TestFilesystemTimelineExcludedSymlinkDoesNotMakeStatusPartial(t *testing.T) {
 	metadata := newTimelineTestMetadata(t, "getattrlistbulk", timelineTestIdentity(), 5, 7, timelineTestAllBulkFields())
 	candidate := newTimelineTestCandidate(t, "/link", fs.ModeSymlink, metadata, "target", "")
 	summary := collection.FilesystemSummary{
-		IssueCount:          1,
-		SymlinksNotFollowed: 1,
-		RoutedCandidates:    1,
-		QueueCapacity:       64,
-		Issues: []collection.FilesystemIssue{{
-			Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: candidate.Path(), Error: "symlink target was not followed",
-		}},
+		SymlinksExcluded: 1,
+		RoutedCandidates: 1,
+		QueueCapacity:    64,
 	}
 	records, err := streamTimelineTest(t.Context(), newTimelineTestRun(t, &fakeTimelineFilesystemHandle{
 		deliveries: []timelineTestDelivery{{candidate: &candidate}}, summary: summary,
@@ -431,7 +431,7 @@ func TestFilesystemTimelineExpectedSymlinkIssueDoesNotMakeStatusPartial(t *testi
 		t.Fatalf("Stream() error = %v", err)
 	}
 	status := records[1]
-	if status.Data["symlink_records"] != 1 || status.Data["coverage_error_records"] != 0 || status.Data["partial"] != false {
+	if status.Data["symlinks_emitted"] != 1 || status.Data["coverage_errors"] != 0 || status.Data["partial"] != false {
 		t.Errorf("symlink-only status = %#v", status.Data)
 	}
 }
@@ -459,7 +459,9 @@ func TestFilesystemTimelineTerminalSourceFailuresBecomeCoverageRecords(t *testin
 		}
 	}
 	status := records[2]
-	if status.Data["coverage_error_records"] != 2 || status.Data["partial"] != true {
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if status.Data["coverage_errors"] != 2 || status.Data["partial"] != true ||
+		sourceErrors["filesystem"] != "prepare: prepare failed; walk: walk failed" {
 		t.Errorf("terminal failure status = %#v", status.Data)
 	}
 }
@@ -480,11 +482,20 @@ func TestFilesystemTimelineHandleFailureEmitsStatus(t *testing.T) {
 	if err == nil {
 		t.Fatal("Stream() error = nil, want unavailable-handle error")
 	}
-	if len(records) != 1 || records[0].Data["record_kind"] != filesystemTimelineStatusRecord {
-		t.Fatalf("records = %#v, want one status", records)
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
 	}
-	if records[0].Data["acquisition_error"] == "" || records[0].Data["partial"] != true {
-		t.Errorf("acquisition status = %#v", records[0].Data)
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("records = %#v, want one collection_error and the status", records)
+	}
+	if records[0].Data["source"] != "filesystem" || !strings.HasPrefix(records[0].Data["error"].(string), "acquire: ") {
+		t.Errorf("collection_error = %#v", records[0].Data)
+	}
+	status := records[1].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") ||
+		status["termination"] != collection.TerminationFailed || status["partial"] != true {
+		t.Errorf("acquisition status = %#v", status)
 	}
 }
 
@@ -537,33 +548,40 @@ func TestFilesystemTimelineConsumeFailureEmitsStatusAndReturnsError(t *testing.T
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("Stream() error = %v, want %v", err, wantErr)
 	}
-	if len(records) != 1 || records[0].Data["record_kind"] != filesystemTimelineStatusRecord {
-		t.Fatalf("records = %#v, want one status", records)
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
 	}
-	if records[0].Data["acquisition_error"] != "" ||
-		records[0].Data["consume_error"] != wantErr.Error() ||
-		records[0].Data["partial"] != true {
-		t.Errorf("consume-failure status = %#v", records[0].Data)
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("records = %#v, want one collection_error and the status", records)
 	}
-	if records[0].Data["source_entries"] != 3 || records[0].Data["routed_candidates"] != 1 {
-		t.Errorf("consume-failure summary was lost: %#v", records[0].Data)
+	if records[0].Data["error"] != "consume: "+wantErr.Error() {
+		t.Errorf("collection_error = %#v", records[0].Data)
+	}
+	status := records[1].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != "consume: "+wantErr.Error() ||
+		status["termination"] != collection.TerminationFailed ||
+		status["partial"] != true {
+		t.Errorf("consume-failure status = %#v", status)
+	}
+	if status["source_entries"] != 3 || status["routed_candidates"] != 1 {
+		t.Errorf("consume-failure summary was lost: %#v", status)
 	}
 }
 
-func TestFilesystemTimelineCancellationStopsWithoutStatus(t *testing.T) {
+func TestFilesystemTimelineCancellationEmitsOnlyStatus(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	handle := &fakeTimelineFilesystemHandle{}
-	calls := 0
-	err := module{}.Stream(ctx, newTimelineTestRun(t, handle), func(types.Record) error {
-		calls++
-		return nil
-	})
+	records, err := streamTimelineTest(ctx, newTimelineTestRun(t, handle))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Stream() error = %v, want context.Canceled", err)
 	}
-	if calls != 0 {
-		t.Errorf("emitter calls = %d, want 0", calls)
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("records = %#v, want one cancelled status", records)
 	}
 	if handle.consumeCalls != 0 {
 		t.Errorf("filesystem Consume calls = %d, want 0 after pre-cancellation", handle.consumeCalls)
@@ -688,4 +706,9 @@ func timelineTestAllBulkFields() collection.FilesystemMetadataField {
 		collection.FilesystemMetadataModificationTime |
 		collection.FilesystemMetadataChangeTime |
 		collection.FilesystemMetadataBirthTime
+}
+
+func TestFilesystemTimelineStatusContract(t *testing.T) {
+	statustest.Completed(t, "filesystem_timeline", module{}, newTimelineTestRun(t, &fakeTimelineFilesystemHandle{}))
+	statustest.SinkFailure(t, module{}, newTimelineTestRun(t, &fakeTimelineFilesystemHandle{}), 1)
 }

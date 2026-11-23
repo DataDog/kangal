@@ -21,7 +21,7 @@ Kangal reads fixed Bash and zsh history paths and Apple Terminal session files.[
 
 ## Record kinds
 
-The module emits exactly four `data.record_kind` values:
+The module emits exactly six `data.record_kind` values:
 
 ### `history_file`
 
@@ -35,9 +35,32 @@ one parsed entry in on-disk order; oversized text fields become bounded previews
 
 one exact base64 segment of an oversized command's captured source bytes.
 
-### `status`
+### `excluded_entry`
 
-one terminal record describing collection scope, gaps, counters, and termination, unless the output callback itself has failed and cannot accept another record.
+One record for each path that the module does not read by design. The path is a symbolic link, a source without the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
+
+### `collection_error`
+
+one record for each failed source. `source` is the source key in `source_errors` and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that Kangal cannot read has its path as `source` and `path`, and also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When the run finds no home, it ends with `termination: failed`.
+
+### `collection_status`
+
+The module writes one standard [status record](../ARCHITECTURE.md#status-record) as its last record, also when the run stops early.
+
+This module adds:
+
+- [`discovery_source`](#datadiscovery_source)
+- [`homes_scanned_count`](#datahomes_scanned_count)
+- [`history_files_emitted`](#datahistory_files_emitted)
+- [`commands_emitted`](#datacommands_emitted)
+- [`command_chunks_emitted`](#datacommand_chunks_emitted)
+- [`read_errors`](#dataread_errors)
+- [`integrity_errors`](#dataintegrity_errors)
+- [`symlinks_excluded`](#datasymlinks_excluded)
+- [`non_regular_excluded`](#datanon_regular_excluded)
+- [`homes_excluded`](#datahomes_excluded)
+
+`source_errors` has an entry under `home_discovery` when home discovery fails. It also has an entry under the path of each home or session directory that Kangal cannot read. A history file that Kangal cannot read is one item: its anchor has `evidence_partial: true`, and `source_issues` has an entry with the path.
 
 ## Data formatting
 
@@ -79,13 +102,13 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 **Source:** Directory Services account name
 
-Account associated with the home being inspected. It is empty when multiple accounts share one home, because selecting one would be false attribution, and on the terminal status record.
+Account that has the home that Kangal inspects. On the `excluded_entry` record of a home that does not exist, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
 
 ### `data.account_names`
 
 **Source:** Directory Services account names
 
-Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records. Use this field when `username` is empty because a home is shared.
+Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records, and on the `excluded_entry` record of a home that does not exist. Use this field when `username` is empty because a home is shared.
 
 ### `collected`
 
@@ -97,7 +120,7 @@ UTC time captured once for the module run and shared by its records.
 
 **Source:** Derived — record-specific source
 
-For a readable `history_file`, this is birth time when available, otherwise modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command` or linked `command_raw_chunk`, it is the source file modification time as a file-level timeline anchor rather than a command execution time. Metadata-only anchors and `status` records use collection time.
+For a readable `history_file`, this is birth time when available, otherwise modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command` or linked `command_raw_chunk`, it is the source file modification time as a file-level timeline anchor rather than a command execution time. Metadata-only anchors, `excluded_entry`, `collection_error`, and `collection_status` records use collection time.
 
 ### `event_time_desc`
 
@@ -109,7 +132,7 @@ States exactly how `event_time` was selected. Untimed commands and chunks use `h
 
 **Source:** Filesystem — source path
 
-Path represented by the record. Empty on the terminal status record.
+Path represented by the record. Empty on the `collection_status` record and on the `collection_error` record of a failed home discovery.
 
 ### `tool`
 
@@ -127,13 +150,13 @@ Kangal binary version string.
 
 **Source:** Derived — record discriminator
 
-One of `history_file`, `command`, `command_raw_chunk`, or `status`.
+One of `history_file`, `command`, `command_raw_chunk`, `excluded_entry`, `collection_error`, or `collection_status`.
 
 ### `data.source_type`
 
 **Source:** Derived — fixed source classification
 
-`history` identifies `~/.bash_history` or `~/.zsh_history`; `session_history` identifies finalized `*.history`; `session_history_active` identifies live `*.historynew`; `session_directory` and `home_directory` identify diagnostic anchors; `collection_status` identifies the terminal status.
+`history` identifies `~/.bash_history` or `~/.zsh_history`; `session_history` identifies finalised `*.history`; `session_history_active` identifies live `*.historynew`; `session_directory` and `home_directory` identify diagnostic anchors. The `collection_status` record has no `source_type`.
 
 ### `data.shell`
 
@@ -241,7 +264,7 @@ SHA-1 of the captured source bytes. Omitted when no bytes could be trusted as a 
 
 **Source:** Derived — parsed entries
 
-Number of parsed entries associated with this anchor. Present when source bytes were captured, including zero for a clean empty file. If cancellation interrupts streaming after the anchor, fewer `command` records may be delivered; use the terminal `status.commands_emitted` count to measure delivered output.
+Number of parsed entries associated with this anchor. Present when Kangal captured source bytes, including zero for a clean empty file. If cancellation interrupts streaming after the anchor, Kangal can deliver fewer `command` records. Use the `commands_emitted` count of the `collection_status` record to measure delivered output.
 
 ### `data.timestamped_count`
 
@@ -311,9 +334,13 @@ An array of device, inode, UID, GID, type, or size differences between the pre-o
 The post-open check occurs before the file read. A regular file with these differences is read.
 A close error also adds an entry. These checks do not prove stability during or after the read, or prove tampering.
 
-**`status`**
+The `collection_status` record counts these sources in [`integrity_errors`](#dataintegrity_errors).
 
-Count of sources with one or more pre-open/post-open or close integrity issues.
+### `data.evidence_partial`
+
+**Source:** Derived — acquisition result
+
+`true` on a `history_file` anchor whose content is missing or incomplete because of an open, stat, directory-read, or file-read error. The status counts these records in `evidence_partial_emitted`. Symbolic links and sources of a different file type do not have this field.
 
 ### `data.content_not_read`
 
@@ -499,11 +526,9 @@ Decoded byte length of this chunk, at most 384 KiB.
 
 Exact source bytes for this chunk. After ordered base64 decoding and concatenation, verify the result against `raw_source_bytes` and `raw_source_sha1`.
 
-### `data.termination`
+**Collection status**
 
-**Source:** Derived — stream result
-
-`complete`, `cancelled`, or `error`. `complete` can still include handled source gaps; inspect the counters.
+The fields below are on the `collection_status` record.
 
 ### `data.discovery_source`
 
@@ -511,7 +536,7 @@ Exact source bytes for this chunk. After ordered base64 decoding and concatenati
 
 Normally `dscl` or `filesystem_fallback`. It can be `cancelled` or empty when cancellation occurs before discovery completes.
 
-### `data.homes_scanned`
+### `data.homes_scanned_count`
 
 **Source:** Derived — discovered account homes
 
@@ -535,29 +560,35 @@ Number of `command` records delivered before termination.
 
 Number of `command_raw_chunk` records delivered before termination. `commands_emitted` counts only parent semantic command records.
 
-### `data.unreadable`
+### `data.read_errors`
 
 **Source:** Derived — acquisition failures
 
-Count of sources with open, stat, directory-read, or file-read errors. Symlink and non-regular policy skips have separate counters.
+Count of sources with open, stat, directory-read, or file-read errors. A value above 0 sets `partial`. Symlink and non-regular policy decisions have separate counters. The module counts a home directory that does not exist in [`homes_excluded`](#datahomes_excluded).
 
-### `data.symlinks_not_read`
+### `data.integrity_errors`
+
+**Source:** Derived — pre-open/post-open stat comparison
+
+Count of sources with one or more pre-open/post-open or close integrity issues. A value above 0 sets `partial`. Inspect `integrity_issues` on each anchor. Each source also gets an entry in `source_issues`.
+
+### `data.symlinks_excluded`
 
 **Source:** Derived — safe-acquisition decisions
 
-Count of symlink sources surfaced as metadata but not followed.
+Count of symlink sources surfaced as metadata but not followed. Each one also has an `excluded_entry` record.
 
-### `data.non_regular_not_read`
+### `data.non_regular_excluded`
 
 **Source:** Derived — safe-acquisition decisions
 
-Count of non-regular sources surfaced as metadata but not read.
+Count of non-regular sources surfaced as metadata but not read. Each one also has an `excluded_entry` record.
 
-### `data.collection_error`
+### `data.homes_excluded`
 
-**Source:** Derived — terminal error
+**Source:** Derived — discovered account homes
 
-Error that cancelled or aborted streaming. Omitted on a complete run.
+Count of account homes, or their parent directories, that do not exist. Directory Services can list a home path that does not exist on disk. Each one has an `excluded_entry` record. It does not set `partial`.
 
 ### `data`
 
@@ -618,23 +649,30 @@ This anonymized `history_file` record came from a live non-privileged macOS coll
 }
 ```
 
-The same run ended with this status shape. Its 35 unreadable anchors mix permission-denied homes with Directory Services paths that were absent at collection time; inspect each anchor's `skip_reason` and `read_error` to distinguish them. The three readable source files matched their captured hashes, command counts, indexes, and join keys.
+A run of the same shape ends with this status record. The example does not show the envelope. The Directory Services home paths that do not exist are in `homes_excluded`, each with an `excluded_entry` record. Each home that the account cannot read has a `collection_error` record and an entry in `source_errors`. The example shows one such home.
 
 ```json
 {
   "data": {
-    "commands_emitted": 2023,
     "command_chunks_emitted": 0,
+    "commands_emitted": 2023,
     "discovery_source": "dscl",
-    "history_files_emitted": 38,
-    "homes_scanned": 54,
-    "integrity_issues": 0,
-    "non_regular_not_read": 0,
-    "record_kind": "status",
-    "source_type": "collection_status",
-    "symlinks_not_read": 0,
-    "termination": "complete",
-    "unreadable": 35
+    "evidence_partial_emitted": 1,
+    "history_files_emitted": 4,
+    "homes_excluded": 34,
+    "homes_scanned_count": 54,
+    "integrity_errors": 0,
+    "non_regular_excluded": 0,
+    "partial": true,
+    "read_errors": 1,
+    "record_kind": "collection_status",
+    "records_emitted": 2062,
+    "source_errors": {
+      "/Users/other": "open_error: permission denied"
+    },
+    "source_issue_count": 0,
+    "symlinks_excluded": 0,
+    "termination": "completed"
   }
 }
 ```

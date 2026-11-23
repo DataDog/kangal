@@ -112,19 +112,16 @@ in this runtime review reference.
 ## A. Kangal collection contracts
 
 **A1 - Missing collection status / counter record** - *Critical*
-- **Smell:** a missing, extra or log-only status record: an exit path where
-  the callback remains usable has no `collection_status`, an exit path emits
-  more than one, or counters live only in a log line.
+- **Smell:** a missing, extra, hand-built or log-only status record: an exit
+  path where the callback remains usable does not end in `st.Finish`, a
+  record bypasses `st.Emit`, a hand-built status or helper record (CHK-7,
+  CHK-8), or counters only in a log line.
 - **Why:** "ran and found nothing" is indistinguishable from "never ran."
-- **Fix:** emit exactly one `collection_status` on every exit where the callback
-  remains usable, with counters named per OUT-4 (`*_emitted`, `*_skipped`,
-  `*_errors`). Cancellation and callback-rejection behaviour is not A1: a
-  defect there is an
-  [OUT-4](kangal-module-conventions.md#out-4-terminal-status-record) finding
-  (Major with a concrete scenario). Use `process.go` only for
-  status on every exit and `terminationClass`, not cancellation handling.
-  `emitStatus` in `unifiedlogs.go` is a known deviation; OUT-4 lists the
-  Unified Log summary keys.
+- **Fix:** use the status helper as
+  [OUT-4](kangal-module-conventions.md#out-4-terminal-status-record) says;
+  `statustest` finds most of these defects. Cancellation and
+  callback-rejection behaviour is not A1: a defect there is an OUT-4 finding
+  (Major with a concrete scenario).
 
 **A2 - Shared-helper return value discarded** - *Major*
 - **Smell:** a package helper returns `[]types.Record`, but the caller relies only
@@ -216,7 +213,7 @@ in this runtime review reference.
   consumer that emits the provider-owned `FilesystemSourceError` as a
   `collection_error` or returns it again after it emitted terminal status
   (OUT-7). Dropped symlink, permission or coverage-failure records (including
-  failures past the 256-detail status sample) are OUT-7, rated in
+  failures past the 1,024-detail status sample) are OUT-7, rated in
   `kangal-reviewer` pass 1; a walker issue missing from `source_issues` is
   OUT-4.
 - **Why:** the disk is walked more than once, memory can grow with disk size,
@@ -238,21 +235,20 @@ in this runtime review reference.
   handling that retains the original observation. Attempt only its target
   manifest. Mark every routed package link partial with
   `target_packages_unexpanded=true`, and count it in
-  `unexpanded_package_link_records`; do not privately walk the target subtree.
+  `unexpanded_package_links_emitted`; do not privately walk the target subtree.
   Match npm local
   `node_modules` anchors and structural package slots without parsing manifests
   in the provider. Route a non-directory direct scope container once, but do not
   enter or resolve it. The npm module must retain its complete observation in a
   partial record, report that child package names are unavailable, and count it
-  in `scope_container_records`. Any later scope expansion belongs in explicit
+  in `scope_containers_emitted`. Any later scope expansion belongs in explicit
   central-provider policy, not a private module walk. Include undeclared nested
   installed packages on real traversed paths, classify from root/path without
   arrival-order dependence, and use bounded context or a safe on-demand lookup
   for `installed_by`. Keep
   the complete decoded object in
-  `data.manifest`. npm's existing top-level mirror and its npm-only counters
-  are preserved deviations (`kangal-module-conventions.md`); do not reuse
-  them in another module. Emit exact
+  `data.manifest`. npm's existing top-level mirror is a preserved deviation
+  (`kangal-module-conventions.md`); do not reuse it in another module. Emit exact
   source/routed totals with a bounded diagnostic prefix. Keep root discovery
   and the queued Darwin bulk walk in the source `Run`; `Plan` and `Prepare`
   perform no disk I/O. For the timeline route, derive mount and firmlink scope
@@ -373,7 +369,8 @@ their mitigations, and the accepted residuals. The bounds policy in
 - **Smell:** `os.Open` or `os.ReadFile` on a user-writable path; a read that
   misses an ACQ-2 safety step (`O_NOFOLLOW`, the ancestor walk when an
   ancestor is user-writable, or the post-open `Fstat` type and baseline
-  check); or
+  check); a user-writable file read as root with no read size limit
+  (BOUNDS); or
   ACQ-3 staging without a no-follow open, an `O_EXCL` copy, or a surfaced
   sidecar-copy failure. Missing `O_CLOEXEC` or `O_NONBLOCK` is B2.
 - **Why:** an attacker can swap a directory or file between enumeration and read,

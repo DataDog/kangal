@@ -33,9 +33,14 @@ const (
 	// resolver hang on addresses with no PTR (VPN/utun neighbours), and is the
 	// forensically-correct primary read. Hostnames are derived in a separate,
 	// bounded pass and never replace these raw addresses.
-	arpSource                 = "arp -a -n"
-	arpReachabilitySource     = "arp -a -n -l"
-	ndpSource                 = "ndp -a -n"
+	arpSource             = "arp -a -n"
+	arpReachabilitySource = "arp -a -n -l"
+	ndpSource             = "ndp -a -n"
+	// arpTool, ndpTool and routeTool are the source_errors keys of the
+	// commands (R3).
+	arpTool                   = "arp"
+	ndpTool                   = "ndp"
+	routeTool                 = "route"
 	ndpReachabilitySource     = "ndp -a -n -l"
 	defaultRouteSource        = "route -n get default"
 	neighborTimeout           = 15 * time.Second
@@ -232,10 +237,8 @@ type neighborStats struct {
 	contextEnrichers        int
 	unmatchedContext        int
 	defaultRoutes           int
-	sourceErrors            map[string]string
-	sourceWarnings          map[string]string
 	unparsedContext         map[string][]string
-	sourceFailures          []error
+	defaultRouteUnparsed    int
 	hostnameCandidates      int
 	hostnameAttempted       int
 	hostnameCompleted       int
@@ -250,7 +253,49 @@ type neighborStats struct {
 	hostnameAbandoned       int
 	hostnameDuration        time.Duration
 	hostnameBudgetExhausted bool
-	interrupted             string
+}
+
+// neighborBuffers holds the records that Stream writes after the hostname
+// pass: the ARP records, then the NDP records. next holds the first record
+// of each list that is not written yet.
+type neighborBuffers struct {
+	lists [2][]types.Record
+	next  [2]int
+}
+
+const (
+	neighborARPList = iota
+	neighborNDPList
+)
+
+// emit writes the records of one list that are not written yet. It counts
+// the arp_entry and ndp_entry records in stats.
+func (b *neighborBuffers) emit(list int, st *collection.Status, stats *neighborStats) error {
+	records := b.lists[list]
+	for b.next[list] < len(records) {
+		record := records[b.next[list]]
+		if err := st.Emit(record); err != nil {
+			return err
+		}
+		b.next[list]++
+		switch record.Data["record_kind"] {
+		case "arp_entry":
+			stats.arpEmitted++
+		case "ndp_entry":
+			stats.ndpEmitted++
+		}
+	}
+	return nil
+}
+
+// emitAll writes every record that is not written yet.
+func (b *neighborBuffers) emitAll(st *collection.Status, stats *neighborStats) error {
+	for list := range b.lists {
+		if err := b.emit(list, st, stats); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type neighborEnrichment struct {
@@ -278,75 +323,59 @@ func (m neighborCacheModule) Stream(ctx context.Context, _ *collection.Run, fn f
 	collectedAt := time.Now().UTC()
 	stats := &neighborStats{}
 	hostname := cachedHostname()
+	st := newNetworkStatus(neighborCacheName, neighborCacheName, collectedAt, fn)
+	var buffers neighborBuffers
+
+	// finish writes the status record. When ctx stopped the run, it first
+	// writes the buffered records, so that no collected entry is lost.
+	finish := func(err error) error {
+		if ctx.Err() != nil {
+			// A sink error stays in st. Finish then returns it.
+			_ = buffers.emitAll(st, stats)
+		}
+		m.addStatus(st, stats)
+		return st.Finish(ctx, err)
+	}
 
 	log.Debug().Str("hostname", hostname).Msg("neighbor_cache: starting collection")
 
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
-		return err
+		return finish(err)
 	}
-	enrichment, err := m.collectEnrichment(ctx, stats)
+	enrichment, err := m.collectEnrichment(ctx, st, stats)
 	if err != nil {
-		return stats.withSourceFailures(err)
+		return finish(err)
 	}
 
 	// Keep the numeric primary read independent from name resolution. Records
 	// are buffered only so successful hostname lookups can update the original
 	// arp_entry/ndp_entry before the output callback sees it.
-	var arpRecords, ndpRecords []types.Record
 	usedARPReachability := map[neighborKey]struct{}{}
-	if err := m.collectARP(ctx, collectedAt, hostname, stats, &enrichment, usedARPReachability, appendNeighborRecord(&arpRecords)); err != nil {
-		return m.finishInterrupted(collectedAt, stats, arpRecords, 0, ndpRecords, 0, err, fn)
+	if err := m.collectARP(ctx, collectedAt, hostname, st, stats, &enrichment, usedARPReachability, appendNeighborRecord(&buffers.lists[neighborARPList])); err != nil {
+		return finish(err)
 	}
 	usedNDPReachability := map[neighborKey]struct{}{}
-	if err := m.collectNDP(ctx, collectedAt, hostname, stats, &enrichment, usedNDPReachability, appendNeighborRecord(&ndpRecords)); err != nil {
-		return m.finishInterrupted(collectedAt, stats, arpRecords, 0, ndpRecords, 0, err, fn)
+	if err := m.collectNDP(ctx, collectedAt, hostname, st, stats, &enrichment, usedNDPReachability, appendNeighborRecord(&buffers.lists[neighborNDPList])); err != nil {
+		return finish(err)
 	}
-	m.enrichNeighborHostnames(ctx, stats, arpRecords, ndpRecords)
+	m.enrichNeighborHostnames(ctx, stats, buffers.lists[neighborARPList], buffers.lists[neighborNDPList])
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
-		return m.finishInterrupted(collectedAt, stats, arpRecords, 0, ndpRecords, 0, err, fn)
+		return finish(err)
 	}
-	arpNext, emitted, err := emitNeighborRecords(arpRecords, 0, "arp_entry", fn)
-	stats.arpEmitted += emitted
-	if err != nil {
-		return stats.withSourceFailures(err)
+	if err := buffers.emit(neighborARPList, st, stats); err != nil {
+		return finish(err)
 	}
-	if err := m.emitUnmatchedReachability(ctx, collectedAt, hostname, "ipv4", arpReachabilitySource, "arp_reachability_entry", enrichment.arpReachability, usedARPReachability, stats, fn); err != nil {
-		var emitErr *neighborEmitError
-		if errors.As(err, &emitErr) {
-			return stats.withSourceFailures(err)
-		}
-		if ctx.Err() != nil {
-			return m.finishInterrupted(collectedAt, stats, arpRecords, arpNext, ndpRecords, 0, err, fn)
-		}
-		return stats.withSourceFailures(err)
+	if err := m.emitUnmatchedReachability(ctx, collectedAt, hostname, "ipv4", arpReachabilitySource, "arp_reachability_entry", enrichment.arpReachability, usedARPReachability, stats, st); err != nil {
+		return finish(err)
 	}
-	ndpNext, emitted, err := emitNeighborRecords(ndpRecords, 0, "ndp_entry", fn)
-	stats.ndpEmitted += emitted
-	if err != nil {
-		return stats.withSourceFailures(err)
+	if err := buffers.emit(neighborNDPList, st, stats); err != nil {
+		return finish(err)
 	}
-	if err := m.emitUnmatchedReachability(ctx, collectedAt, hostname, "ipv6", ndpReachabilitySource, "ndp_reachability_entry", enrichment.ndpReachability, usedNDPReachability, stats, fn); err != nil {
-		var emitErr *neighborEmitError
-		if errors.As(err, &emitErr) {
-			return stats.withSourceFailures(err)
-		}
-		if ctx.Err() != nil {
-			return m.finishInterrupted(collectedAt, stats, arpRecords, arpNext, ndpRecords, ndpNext, err, fn)
-		}
-		return stats.withSourceFailures(err)
+	if err := m.emitUnmatchedReachability(ctx, collectedAt, hostname, "ipv6", ndpReachabilitySource, "ndp_reachability_entry", enrichment.ndpReachability, usedNDPReachability, stats, st); err != nil {
+		return finish(err)
 	}
-	if err := m.emitDefaultRoute(ctx, collectedAt, hostname, enrichment.defaultIPv4, stats, fn); err != nil {
-		var emitErr *neighborEmitError
-		if errors.As(err, &emitErr) {
-			return stats.withSourceFailures(err)
-		}
-		if ctx.Err() != nil {
-			return m.finishInterrupted(collectedAt, stats, arpRecords, arpNext, ndpRecords, ndpNext, err, fn)
-		}
-		return stats.withSourceFailures(err)
-	}
-	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
-		return m.finishInterrupted(collectedAt, stats, arpRecords, arpNext, ndpRecords, ndpNext, err, fn)
+	if err := m.emitDefaultRoute(ctx, collectedAt, hostname, enrichment.defaultIPv4, stats, st); err != nil {
+		return finish(err)
 	}
 	log.Debug().
 		Int("arp_emitted", stats.arpEmitted).
@@ -357,8 +386,6 @@ func (m neighborCacheModule) Stream(ctx context.Context, _ *collection.Run, fn f
 		Int("context_enrichers", stats.contextEnrichers).
 		Int("unmatched_context", stats.unmatchedContext).
 		Int("default_routes", stats.defaultRoutes).
-		Int("source_errors", len(stats.sourceErrors)).
-		Int("source_warnings", len(stats.sourceWarnings)).
 		Int("hostname_candidates", stats.hostnameCandidates).
 		Int("hostname_attempted", stats.hostnameAttempted).
 		Int("hostname_resolved", stats.hostnameResolved).
@@ -369,10 +396,7 @@ func (m neighborCacheModule) Stream(ctx context.Context, _ *collection.Run, fn f
 		Int64("hostname_duration_ms", stats.hostnameDuration.Milliseconds()).
 		Bool("hostname_budget_exhausted", stats.hostnameBudgetExhausted).
 		Msg("neighbor_cache: finished collection")
-	if err := fn(m.statusRecord(collectedAt, stats)); err != nil {
-		return stats.withSourceFailures(fmt.Errorf("neighbor_cache: emit collection_status: %w", err))
-	}
-	return stats.withSourceFailures(checkInterrupted(ctx, neighborCacheName))
+	return finish(checkInterrupted(ctx, neighborCacheName))
 }
 
 func appendNeighborRecord(records *[]types.Record) func(types.Record) error {
@@ -382,43 +406,10 @@ func appendNeighborRecord(records *[]types.Record) func(types.Record) error {
 	}
 }
 
-func emitNeighborRecords(records []types.Record, start int, primaryKind string, fn func(types.Record) error) (next, primaryEmitted int, err error) {
-	for i := start; i < len(records); i++ {
-		record := records[i]
-		if err := fn(record); err != nil {
-			kind, _ := record.Data["record_kind"].(string)
-			return i, primaryEmitted, fmt.Errorf("neighbor_cache: emit buffered %s from %s: %w", kind, record.SourcePath, err)
-		}
-		if record.Data["record_kind"] == primaryKind {
-			primaryEmitted++
-		}
-	}
-	return len(records), primaryEmitted, nil
-}
-
-func (m neighborCacheModule) finishInterrupted(at time.Time, stats *neighborStats, arpRecords []types.Record, arpNext int, ndpRecords []types.Record, ndpNext int, cause error, fn func(types.Record) error) error {
-	if len(arpRecords) == 0 && len(ndpRecords) == 0 {
-		return stats.withSourceFailures(cause)
-	}
-	stats.interrupted = cause.Error()
-
-	_, emitted, err := emitNeighborRecords(arpRecords, arpNext, "arp_entry", fn)
-	stats.arpEmitted += emitted
-	if err != nil {
-		return stats.withSourceFailures(errors.Join(cause, err))
-	}
-	_, emitted, err = emitNeighborRecords(ndpRecords, ndpNext, "ndp_entry", fn)
-	stats.ndpEmitted += emitted
-	if err != nil {
-		return stats.withSourceFailures(errors.Join(cause, err))
-	}
-	if err := fn(m.statusRecord(at, stats)); err != nil {
-		return stats.withSourceFailures(errors.Join(cause, fmt.Errorf("neighbor_cache: emit interrupted collection_status: %w", err)))
-	}
-	return stats.withSourceFailures(cause)
-}
-
-func (m neighborCacheModule) collectEnrichment(ctx context.Context, stats *neighborStats) (neighborEnrichment, error) {
+// collectEnrichment runs the context sources in parallel. Each goroutine has
+// its own stats. The goroutines write to st only through its methods, which
+// are safe for concurrent use.
+func (m neighborCacheModule) collectEnrichment(ctx context.Context, st *collection.Status, stats *neighborStats) (neighborEnrichment, error) {
 	var out neighborEnrichment
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return out, err
@@ -426,19 +417,20 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, stats *neigh
 	var arpReachability, ndpReachability map[neighborKey][]map[string]any
 	var defaultIPv4 defaultRouteInfo
 	var arpStats, ndpStats, routeStats neighborStats
+	var arpErr, ndpErr, routeErr error
 	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		arpReachability = m.collectARPReachability(ctx, &arpStats)
+		arpReachability, arpErr = m.collectARPReachability(ctx, st, &arpStats)
 	}()
 	go func() {
 		defer wg.Done()
-		ndpReachability = m.collectNDPReachability(ctx, &ndpStats)
+		ndpReachability, ndpErr = m.collectNDPReachability(ctx, st, &ndpStats)
 	}()
 	go func() {
 		defer wg.Done()
-		defaultIPv4 = m.collectDefaultRoute(ctx, &routeStats)
+		defaultIPv4, routeErr = m.collectDefaultRoute(ctx, st, &routeStats)
 	}()
 	wg.Wait()
 	out.arpReachability = arpReachability
@@ -447,6 +439,9 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, stats *neigh
 	mergeNeighborStats(stats, &arpStats)
 	mergeNeighborStats(stats, &ndpStats)
 	mergeNeighborStats(stats, &routeStats)
+	if err := errors.Join(arpErr, ndpErr, routeErr); err != nil {
+		return out, err
+	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return out, err
 	}
@@ -455,21 +450,20 @@ func (m neighborCacheModule) collectEnrichment(ctx context.Context, stats *neigh
 
 // --- ARP (IPv4) --------------------------------------------------------------
 
-func (m neighborCacheModule) collectARP(ctx context.Context, at time.Time, hostname string, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
+func (m neighborCacheModule) collectARP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runARP(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(arpSource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(arpSource, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpSource, "arp_stderr", result, err)
+	if emitErr != nil {
+		return emitErr
 	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return err
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
-		return m.sourceError(ctx, arpSource, err, at, hostname, stats, fn)
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
+		log.Debug().Err(err).Str("source", arpSource).Msg("neighbor_cache: source collection failed")
+		return nil
 	}
-	if err != nil {
+	if failed {
 		// Some BSD neighbor tools print a usable table to stdout while exiting
 		// non-zero (e.g. a per-interface ioctl failure). Never discard present
 		// output: parse it and record the error softly in the status record.
@@ -508,9 +502,6 @@ func (m neighborCacheModule) collectARP(ctx context.Context, at time.Time, hostn
 			data:        data,
 		})
 		if err := fn(record); err != nil {
-			return fmt.Errorf("neighbor_cache: emit arp_entry from %s: %w", arpSource, err)
-		}
-		if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 			return err
 		}
 	}
@@ -599,21 +590,20 @@ func bracketValue(s string) string {
 
 // --- NDP (IPv6) --------------------------------------------------------------
 
-func (m neighborCacheModule) collectNDP(ctx context.Context, at time.Time, hostname string, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
+func (m neighborCacheModule) collectNDP(ctx context.Context, at time.Time, hostname string, st *collection.Status, stats *neighborStats, enrichment *neighborEnrichment, usedReachability map[neighborKey]struct{}, fn func(types.Record) error) error {
 	result, err := m.runNDP(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(ndpSource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(ndpSource, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpSource, "ndp_stderr", result, err)
+	if emitErr != nil {
+		return emitErr
 	}
 	if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 		return err
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
-		return m.sourceError(ctx, ndpSource, err, at, hostname, stats, fn)
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
+		log.Debug().Err(err).Str("source", ndpSource).Msg("neighbor_cache: source collection failed")
+		return nil
 	}
-	if err != nil {
+	if failed {
 		// `ndp -a` commonly prints its table to stdout while emitting a
 		// per-interface ioctl error to stderr and exiting non-zero. Parse the
 		// table anyway; record the error softly in the status record.
@@ -654,9 +644,6 @@ func (m neighborCacheModule) collectNDP(ctx context.Context, at time.Time, hostn
 			data:        data,
 		})
 		if err := fn(record); err != nil {
-			return fmt.Errorf("neighbor_cache: emit ndp_entry from %s: %w", ndpSource, err)
-		}
-		if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 			return err
 		}
 	}
@@ -950,29 +937,27 @@ func normalizeResolvedHostnames(names []string) []string {
 
 // --- passive context enrichment ---------------------------------------------
 
-func (m neighborCacheModule) collectARPReachability(ctx context.Context, stats *neighborStats) map[neighborKey][]map[string]any {
+func (m neighborCacheModule) collectARPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runARPReachability(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(arpReachabilitySource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(arpReachabilitySource, err)
+	failed, emitErr := recordCommand(ctx, st, arpTool, arpReachabilitySource, "arp_reachability_stderr", result, err)
+	if emitErr != nil {
+		return nil, emitErr
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", arpReachabilitySource).Msg("neighbor_cache: arp reachability enrichment failed")
-		return nil
+		return nil, nil
 	}
-	if err != nil {
+	if failed {
 		log.Debug().Err(err).Str("source", arpReachabilitySource).Msg("neighbor_cache: arp reachability errored but produced output; parsing anyway")
 	}
 
 	entries := make(map[neighborKey][]map[string]any)
 	for rawBytes := range bytes.Lines(result.stdout) {
 		if ctx.Err() != nil {
-			return entries
+			return entries, nil
 		}
 		line := strings.TrimSpace(string(rawBytes))
 		if line == "" || isNeighborHeader(line) {
@@ -1036,32 +1021,30 @@ func (m neighborCacheModule) collectARPReachability(ctx context.Context, stats *
 	if len(entries) > 0 {
 		stats.contextEnrichers++
 	}
-	return entries
+	return entries, nil
 }
 
-func (m neighborCacheModule) collectNDPReachability(ctx context.Context, stats *neighborStats) map[neighborKey][]map[string]any {
+func (m neighborCacheModule) collectNDPReachability(ctx context.Context, st *collection.Status, stats *neighborStats) (map[neighborKey][]map[string]any, error) {
 	result, err := m.runNDPReachability(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(ndpReachabilitySource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(ndpReachabilitySource, err)
+	failed, emitErr := recordCommand(ctx, st, ndpTool, ndpReachabilitySource, "ndp_reachability_stderr", result, err)
+	if emitErr != nil {
+		return nil, emitErr
 	}
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", ndpReachabilitySource).Msg("neighbor_cache: ndp reachability enrichment failed")
-		return nil
+		return nil, nil
 	}
-	if err != nil {
+	if failed {
 		log.Debug().Err(err).Str("source", ndpReachabilitySource).Msg("neighbor_cache: ndp reachability errored but produced output; parsing anyway")
 	}
 
 	entries := make(map[neighborKey][]map[string]any)
 	for rawBytes := range bytes.Lines(result.stdout) {
 		if ctx.Err() != nil {
-			return entries
+			return entries, nil
 		}
 		line := strings.TrimSpace(string(rawBytes))
 		if line == "" || isNeighborHeader(line) {
@@ -1116,25 +1099,23 @@ func (m neighborCacheModule) collectNDPReachability(ctx context.Context, stats *
 	if len(entries) > 0 {
 		stats.contextEnrichers++
 	}
-	return entries
+	return entries, nil
 }
 
-func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, stats *neighborStats) defaultRouteInfo {
+func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, st *collection.Status, stats *neighborStats) (defaultRouteInfo, error) {
 	result, err := m.runRoute(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(defaultRouteSource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(defaultRouteSource, err)
+	failed, emitErr := recordCommand(ctx, st, routeTool, defaultRouteSource, "route_stderr", result, err)
+	if emitErr != nil {
+		return defaultRouteInfo{}, emitErr
 	}
 	if ctx.Err() != nil {
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", defaultRouteSource).Msg("neighbor_cache: default route enrichment failed")
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
-	if err != nil {
+	if failed {
 		log.Debug().Err(err).Str("source", defaultRouteSource).Msg("neighbor_cache: default route errored but produced output; parsing anyway")
 	}
 
@@ -1157,20 +1138,22 @@ func (m neighborCacheModule) collectDefaultRoute(ctx context.Context, stats *nei
 		}
 	}
 	if info.gateway == "" {
-		if err == nil && routeRaw != "" {
-			stats.addSourceMessage(defaultRouteSource, "route output did not include a gateway")
+		if !failed && routeRaw != "" {
+			// The default_route record keeps the raw output, so no evidence
+			// is missing (R4).
+			stats.defaultRouteUnparsed++
 			log.Debug().Str("source", defaultRouteSource).Str("output", info.raw).Msg("neighbor_cache: route output missing gateway")
 		}
 		info.available = false
 		if len(info.fields) > 0 || info.raw != "" {
 			stats.contextEnrichers++
-			return info
+			return info, nil
 		}
-		return defaultRouteInfo{}
+		return defaultRouteInfo{}, nil
 	}
 	info.available = true
 	stats.contextEnrichers++
-	return info
+	return info, nil
 }
 
 func normalizeRouteKey(key string) string {
@@ -1180,7 +1163,7 @@ func normalizeRouteKey(key string) string {
 	return key
 }
 
-func (m neighborCacheModule) emitUnmatchedReachability(ctx context.Context, at time.Time, hostname, protocol, source, recordKind string, entries map[neighborKey][]map[string]any, used map[neighborKey]struct{}, stats *neighborStats, fn func(types.Record) error) error {
+func (m neighborCacheModule) emitUnmatchedReachability(ctx context.Context, at time.Time, hostname, protocol, source, recordKind string, entries map[neighborKey][]map[string]any, used map[neighborKey]struct{}, stats *neighborStats, st *collection.Status) error {
 	for key, rows := range entries {
 		if err := checkInterrupted(ctx, neighborCacheName); err != nil {
 			return err
@@ -1202,7 +1185,6 @@ func (m neighborCacheModule) emitUnmatchedReachability(ctx context.Context, at t
 			if len(rows) > 1 {
 				data["reachability_row_count"] = len(rows)
 			}
-			stats.unmatchedContext++
 			record := newRecord(recordSpec{
 				module:      neighborCacheName,
 				tool:        "kangal",
@@ -1213,18 +1195,16 @@ func (m neighborCacheModule) emitUnmatchedReachability(ctx context.Context, at t
 				hostname:    hostname,
 				data:        data,
 			})
-			if err := fn(record); err != nil {
-				return &neighborEmitError{err: fmt.Errorf("neighbor_cache: emit %s from %s: %w", recordKind, source, err)}
-			}
-			if err := checkInterrupted(ctx, neighborCacheName); err != nil {
+			if err := st.Emit(record); err != nil {
 				return err
 			}
+			stats.unmatchedContext++
 		}
 	}
 	return nil
 }
 
-func (m neighborCacheModule) emitDefaultRoute(ctx context.Context, at time.Time, hostname string, route defaultRouteInfo, stats *neighborStats, fn func(types.Record) error) error {
+func (m neighborCacheModule) emitDefaultRoute(ctx context.Context, at time.Time, hostname string, route defaultRouteInfo, stats *neighborStats, st *collection.Status) error {
 	if route.raw == "" && len(route.fields) == 0 {
 		return nil
 	}
@@ -1254,7 +1234,6 @@ func (m neighborCacheModule) emitDefaultRoute(ctx context.Context, at time.Time,
 	if route.gateway == "" {
 		addParseError(data, "route output did not include a gateway")
 	}
-	stats.defaultRoutes++
 	record := newRecord(recordSpec{
 		module:      neighborCacheName,
 		tool:        "kangal",
@@ -1265,20 +1244,12 @@ func (m neighborCacheModule) emitDefaultRoute(ctx context.Context, at time.Time,
 		hostname:    hostname,
 		data:        data,
 	})
-	if err := fn(record); err != nil {
-		return &neighborEmitError{err: fmt.Errorf("neighbor_cache: emit default_route from %s: %w", defaultRouteSource, err)}
+	if err := st.Emit(record); err != nil {
+		return err
 	}
-	return checkInterrupted(ctx, neighborCacheName)
+	stats.defaultRoutes++
+	return nil
 }
-
-// neighborEmitError marks a callback failure. Stream must not call the
-// callback again after this error, even if the callback also canceled ctx.
-type neighborEmitError struct {
-	err error
-}
-
-func (e *neighborEmitError) Error() string { return e.err.Error() }
-func (e *neighborEmitError) Unwrap() error { return e.err }
 
 func cloneAnyMap(in map[string]any) map[string]any {
 	return maps.Clone(in)
@@ -1292,8 +1263,9 @@ func isNeighborHeader(line string) bool {
 	return strings.HasPrefix(line, "Neighbor") && strings.Contains(line, "Linklayer")
 }
 
+// noteParseError keeps one context line that did not parse. The status
+// record keeps the raw line in unparsed_context_lines.
 func noteParseError(stats *neighborStats, source, line string) {
-	stats.addSourceMessage(source, "one or more unparsed context lines")
 	if stats.unparsedContext == nil {
 		stats.unparsedContext = make(map[string][]string, 2)
 	}
@@ -1435,72 +1407,16 @@ func logParseFailure(source, recordKind, parseErr, line, msg string) {
 		Msg(msg)
 }
 
-func (s *neighborStats) addSourceError(source string, cause error) {
-	if cause == nil {
-		return
-	}
-	s.addSourceFailure(source, cause.Error(), cause)
-}
-
-func (s *neighborStats) addSourceMessage(source, msg string) {
-	if msg == "" {
-		return
-	}
-	s.addSourceFailure(source, msg, errors.New(msg))
-}
-
-func (s *neighborStats) addSourceFailure(source, msg string, cause error) {
-	if s.sourceErrors == nil {
-		s.sourceErrors = make(map[string]string, 2)
-	}
-	existing := s.sourceErrors[source]
-	merged := mergeSourceMessage(existing, msg)
-	s.sourceErrors[source] = merged
-	if merged == existing {
-		return
-	}
-	s.sourceFailures = append(s.sourceFailures, fmt.Errorf("%s: %w", source, cause))
-}
-
-func (s *neighborStats) addSourceWarning(source, msg string) {
-	if msg == "" {
-		return
-	}
-	if s.sourceWarnings == nil {
-		s.sourceWarnings = make(map[string]string, 2)
-	}
-	s.sourceWarnings[source] = mergeSourceMessage(s.sourceWarnings[source], msg)
-}
-
-func (s *neighborStats) withSourceFailures(err error) error {
-	if err == nil || len(s.sourceFailures) == 0 {
-		return err
-	}
-	errs := make([]error, 0, len(s.sourceFailures)+1)
-	errs = append(errs, err)
-	errs = append(errs, s.sourceFailures...)
-	return errors.Join(errs...)
-}
-
 func mergeNeighborStats(dst, src *neighborStats) {
 	dst.unparsed += src.unparsed
 	dst.contextEnrichers += src.contextEnrichers
-	if len(src.sourceErrors) > 0 && dst.sourceErrors == nil {
-		dst.sourceErrors = make(map[string]string, len(src.sourceErrors))
-	}
-	for source, msg := range src.sourceErrors {
-		dst.sourceErrors[source] = mergeSourceMessage(dst.sourceErrors[source], msg)
-	}
-	for source, msg := range src.sourceWarnings {
-		dst.addSourceWarning(source, msg)
-	}
 	if len(src.unparsedContext) > 0 && dst.unparsedContext == nil {
 		dst.unparsedContext = make(map[string][]string, len(src.unparsedContext))
 	}
 	for source, lines := range src.unparsedContext {
 		dst.unparsedContext[source] = append(dst.unparsedContext[source], lines...)
 	}
-	dst.sourceFailures = append(dst.sourceFailures, src.sourceFailures...)
+	dst.defaultRouteUnparsed += src.defaultRouteUnparsed
 }
 
 func annotateNeighbor(data map[string]any, protocol string, parsed net.IP, ip, iface string, enrichment *neighborEnrichment) {
@@ -1653,78 +1569,42 @@ func addContextLabel(data map[string]any, label string) {
 
 // --- status / error ----------------------------------------------------------
 
-func (neighborCacheModule) sourceError(ctx context.Context, source string, cause error, at time.Time, hostname string, stats *neighborStats, fn func(types.Record) error) error {
-	stats.addSourceError(source, cause)
-	log.Debug().Err(cause).Str("source", source).Msg("neighbor_cache: source collection failed")
-	record := newRecord(recordSpec{
-		module:      neighborCacheName,
-		tool:        "kangal",
-		collectedAt: at,
-		eventTime:   at,
-		eventDesc:   "collection status at collection time",
-		sourcePath:  source,
-		hostname:    hostname,
-		data:        map[string]any{"record_kind": "collection_error", "source": source, "error": cause.Error()},
-	})
-	if err := fn(record); err != nil {
-		return errors.Join(
-			fmt.Errorf("neighbor_cache: source collection failed for %s: %w", source, cause),
-			fmt.Errorf("neighbor_cache: emit collection_error for %s: %w", source, err),
-		)
+// addStatus writes the module fields to the status record. The hostname
+// counters describe a bounded reverse DNS pass. They do not count evidence,
+// so they use the _count suffix and do not set partial.
+func (neighborCacheModule) addStatus(st *collection.Status, stats *neighborStats) {
+	for key, n := range map[string]int{
+		"arp_captured_count":                            stats.arpCaptured,
+		"arp_emitted":                                   stats.arpEmitted,
+		"arp_parsed_count":                              stats.arpParsed,
+		"ndp_captured_count":                            stats.ndpCaptured,
+		"ndp_emitted":                                   stats.ndpEmitted,
+		"ndp_parsed_count":                              stats.ndpParsed,
+		"unparsed_lines_count":                          stats.unparsed,
+		"context_enrichers_count":                       stats.contextEnrichers,
+		"unmatched_context_emitted":                     stats.unmatchedContext,
+		"default_routes_emitted":                        stats.defaultRoutes,
+		"default_route_unparsed_count":                  stats.defaultRouteUnparsed,
+		"hostname_enrichment_candidates_count":          stats.hostnameCandidates,
+		"hostname_enrichment_attempted_count":           stats.hostnameAttempted,
+		"hostname_enrichment_completed_count":           stats.hostnameCompleted,
+		"hostname_enrichment_resolved_count":            stats.hostnameResolved,
+		"hostname_records_enriched_count":               stats.hostnameRecordsEnriched,
+		"hostname_ineligible_records_excluded":          stats.hostnameIneligible,
+		"hostname_enrichment_unresolved_count":          stats.hostnameAttempted - stats.hostnameResolved,
+		"hostname_enrichment_timeout_count":             stats.hostnameTimeouts,
+		"hostname_enrichment_canceled_count":            stats.hostnameCanceled,
+		"hostname_enrichment_capacity_limited_count":    stats.hostnameCapacityLimited,
+		"hostname_enrichment_error_count":               stats.hostnameErrors,
+		"hostname_enrichment_skipped_count":             stats.hostnameSkipped,
+		"hostname_enrichment_abandoned_in_flight_count": stats.hostnameAbandoned,
+	} {
+		st.Add(key, n)
 	}
-	return checkInterrupted(ctx, neighborCacheName)
-}
-
-func (neighborCacheModule) statusRecord(at time.Time, stats *neighborStats) types.Record {
-	data := map[string]any{
-		"record_kind":                             "collection_status",
-		"arp_captured":                            stats.arpCaptured,
-		"arp_emitted":                             stats.arpEmitted,
-		"arp_parsed":                              stats.arpParsed,
-		"ndp_captured":                            stats.ndpCaptured,
-		"ndp_emitted":                             stats.ndpEmitted,
-		"ndp_parsed":                              stats.ndpParsed,
-		"unparsed_lines":                          stats.unparsed,
-		"context_enrichers":                       stats.contextEnrichers,
-		"unmatched_context_emitted":               stats.unmatchedContext,
-		"default_route_records_emitted":           stats.defaultRoutes,
-		"hostname_enrichment_enabled":             true,
-		"hostname_enrichment_candidates":          stats.hostnameCandidates,
-		"hostname_enrichment_attempted":           stats.hostnameAttempted,
-		"hostname_enrichment_completed":           stats.hostnameCompleted,
-		"hostname_enrichment_resolved":            stats.hostnameResolved,
-		"hostname_records_enriched":               stats.hostnameRecordsEnriched,
-		"hostname_ineligible_records":             stats.hostnameIneligible,
-		"hostname_enrichment_unresolved":          stats.hostnameAttempted - stats.hostnameResolved,
-		"hostname_enrichment_timeouts":            stats.hostnameTimeouts,
-		"hostname_enrichment_canceled":            stats.hostnameCanceled,
-		"hostname_enrichment_capacity_limited":    stats.hostnameCapacityLimited,
-		"hostname_enrichment_errors":              stats.hostnameErrors,
-		"hostname_enrichment_skipped":             stats.hostnameSkipped,
-		"hostname_enrichment_abandoned_in_flight": stats.hostnameAbandoned,
-		"hostname_enrichment_duration_ms":         stats.hostnameDuration.Milliseconds(),
-		"hostname_enrichment_budget_exhausted":    stats.hostnameBudgetExhausted,
-	}
-	if len(stats.sourceErrors) > 0 {
-		data["source_errors"] = stats.sourceErrors
-	}
-	if len(stats.sourceWarnings) > 0 {
-		data["source_warnings"] = stats.sourceWarnings
-	}
+	st.Add("hostname_enrichment_duration_ms", int(stats.hostnameDuration.Milliseconds()))
+	st.Set("hostname_enrichment_enabled", true)
+	st.Set("hostname_enrichment_budget_exhausted", stats.hostnameBudgetExhausted)
 	if len(stats.unparsedContext) > 0 {
-		data["unparsed_context_lines"] = stats.unparsedContext
+		st.Set("unparsed_context_lines", stats.unparsedContext)
 	}
-	if stats.interrupted != "" {
-		data["collection_interrupted"] = stats.interrupted
-	}
-	return newRecord(recordSpec{
-		module:      neighborCacheName,
-		tool:        "kangal",
-		collectedAt: at,
-		eventTime:   at,
-		eventDesc:   "collection status at collection time",
-		sourcePath:  neighborCacheName,
-		hostname:    cachedHostname(),
-		data:        data,
-	})
 }

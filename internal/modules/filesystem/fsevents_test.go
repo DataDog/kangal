@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,11 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-
-	"github.com/DataDog/kangal/internal/collection"
-	"github.com/DataDog/kangal/internal/types"
 )
 
 func TestDefaultStores(t *testing.T) {
@@ -71,8 +72,7 @@ func TestAnchorFailure(t *testing.T) {
 			sentinel := errors.New("sink closed")
 			source := &transientReader{source: bytes.NewReader(content)}
 			var records []types.Record
-			c := &collector{snapshot: newTestRun(t).Snapshot(), collectedAt: time.Now().UTC()}
-			c.emit = func(record types.Record) error {
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
 				records = append(records, record)
 				if outcome == "reject callback" {
 					return sentinel
@@ -81,7 +81,7 @@ func TestAnchorFailure(t *testing.T) {
 					cancel()
 				}
 				return nil
-			}
+			})
 			journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
 			store := storeInfo{}
 			_, err := c.parseJournal(ctx, &store, &journal, nil, source)
@@ -90,15 +90,16 @@ func TestAnchorFailure(t *testing.T) {
 				if outcome == "cancel context" {
 					want = context.Canceled
 				}
-				if !errors.Is(err, want) || source.calls != 1 || len(records) != 1 {
-					t.Fatalf("error/reads/records = %v/%d/%d, want %v/1/1", err, source.calls, len(records), want)
+				// The second read keeps the whole journal on the diagnostic.
+				if !errors.Is(err, want) || source.calls != 2 || len(records) != 1 {
+					t.Fatalf("error/reads/records = %v/%d/%d, want %v/2/1", err, source.calls, len(records), want)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := c.emitStatus(nil); err != nil {
+			if err := c.finish(t.Context(), nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			status, byKind := splitModuleRecords(t, records)
@@ -106,12 +107,12 @@ func TestAnchorFailure(t *testing.T) {
 				t.Fatalf("record counts = %d/%d/%d, want one diagnostic, two events, one page", len(byKind["malformed_record"]), len(byKind["fsevent"]), len(byKind["journal_page"]))
 			}
 			diagnostic := byKind["malformed_record"][0].Data
-			sum := sha256.Sum256(content[:8])
-			if diagnostic["parser_pass"] != "anchor_discovery" || diagnostic["raw_length"] != int64(8) ||
-				diagnostic["raw_b64"] != base64.StdEncoding.EncodeToString(content[:8]) || diagnostic["raw_sha256"] != hex.EncodeToString(sum[:]) {
-				t.Errorf("diagnostic = %#v, want first-pass evidence", diagnostic)
+			sum := sha256.Sum256(content)
+			if diagnostic["parser_pass"] != "anchor_discovery" || diagnostic["raw_length"] != int64(len(content)) ||
+				diagnostic["raw_b64"] != base64.StdEncoding.EncodeToString(content) || diagnostic["raw_sha256"] != hex.EncodeToString(sum[:]) {
+				t.Errorf("diagnostic = %#v, want first-pass evidence of the whole journal", diagnostic)
 			}
-			for key, want := range map[string]int{"malformed_records": 1, "pages": 1, "events": 2} {
+			for key, want := range map[string]int{"malformed_emitted": 1, "pages_emitted": 1, "events_emitted": 2} {
 				if status.Data[key] != want {
 					t.Errorf("status %s = %v, want %d", key, status.Data[key], want)
 				}
@@ -158,14 +159,14 @@ func TestSymlinkFailure(t *testing.T) {
 				t.Fatalf("metadata = %+v, want symlink mode and read error", meta)
 			}
 			var records []types.Record
-			c := &collector{snapshot: newTestRun(t).Snapshot(), emit: func(record types.Record) error {
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
 				records = append(records, record)
 				return nil
-			}}
+			})
 			if err := c.emitStoreEntry(path, storeInfo{}, "no_log", &meta, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.emitStatus(nil); err != nil {
+			if err := c.finish(t.Context(), nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			status, byKind := splitModuleRecords(t, records)
@@ -241,9 +242,9 @@ func TestEmptyJournals(t *testing.T) {
 			}
 			status, byKind := splitModuleRecords(t, records)
 			for key, want := range map[string]int{
-				"journals_found": 1, "journals_opened": 1, "pages": test.wantPages,
-				"events": 0, "discovery_errors": 0, "store_errors": 0, "journal_errors": 0,
-				"malformed_records": 0, "unsupported_pages": 0, "gzip_members": 1,
+				"journals_found_count": 1, "journals_opened_count": 1, "pages_emitted": test.wantPages,
+				"events_emitted": 0, "discovery_errors": 0, "store_errors": 0, "journal_errors": 0,
+				"malformed_emitted": 0, "unsupported_pages_emitted": 0, "gzip_members_emitted": 1,
 			} {
 				if got := status.Data[key]; got != want {
 					t.Errorf("status %s = %v, want %d", key, got, want)
@@ -257,8 +258,8 @@ func TestEmptyJournals(t *testing.T) {
 					t.Errorf("%s records = %d, want %d", kind, got, want)
 				}
 			}
-			if warning, ok := status.Data["warning"]; ok {
-				t.Errorf("warning = %v, want absent for a valid empty journal", warning)
+			if note, ok := status.Data["note"]; ok {
+				t.Errorf("note = %v, want absent for a valid empty journal", note)
 			}
 		})
 	}
@@ -299,7 +300,7 @@ func TestMultiMemberJournalRecords(t *testing.T) {
 			t.Errorf("member %d = %#v, want source and exact source-member boundaries", index, data)
 		}
 	}
-	if status.Data["gzip_members"] != len(members) || len(byKind["journal_page"]) != 2 || len(byKind["fsevent"]) != 2 {
+	if status.Data["gzip_members_emitted"] != len(members) || len(byKind["journal_page"]) != 2 || len(byKind["fsevent"]) != 2 {
 		t.Errorf("status/pages/events = %#v/%d/%d, want two members, pages, and events",
 			status.Data, len(byKind["journal_page"]), len(byKind["fsevent"]))
 	}
@@ -459,7 +460,7 @@ func TestStoreMetadata(t *testing.T) {
 	if approx["start_date"] != "2026-09-08" || approx["end_date"] != "2026-09-08" || approx["exact"] != false {
 		t.Errorf("approximate_time = %#v, want same-day inexact 2026-09-08 bounds", approx)
 	}
-	if status.Data["events"] != 1 || status.Data["journals_opened"] != 1 || status.Data["stores_found"] != 1 {
+	if status.Data["events_emitted"] != 1 || status.Data["journals_opened_count"] != 1 || status.Data["stores_found_count"] != 1 {
 		t.Errorf("status counters = %#v, want events/journals_opened/stores_found = 1/1/1", status.Data)
 	}
 	member := byKind["gzip_member"][0]
@@ -484,8 +485,8 @@ func TestStoreMetadata(t *testing.T) {
 			t.Errorf("gzip_member contains duplicate provenance key %q", key)
 		}
 	}
-	if status.Data["gzip_members"] != len(byKind["gzip_member"]) {
-		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members"], len(byKind["gzip_member"]))
+	if status.Data["gzip_members_emitted"] != len(byKind["gzip_member"]) {
+		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members_emitted"], len(byKind["gzip_member"]))
 	}
 	if event.Data["no_log"] != true {
 		t.Errorf("no_log = %v, want true", event.Data["no_log"])
@@ -521,9 +522,17 @@ func TestUnknownEntry(t *testing.T) {
 	if !found {
 		t.Fatal("want a volume_store record with entry_kind=unrecognized_entry")
 	}
-	if status.Data["store_unknown_entries"] != 1 {
-		t.Errorf("store_unknown_entries = %v, want 1", status.Data["store_unknown_entries"])
+	if status.Data["store_unknown_entries_count"] != 1 {
+		t.Errorf("store_unknown_entries = %v, want 1", status.Data["store_unknown_entries_count"])
 	}
+}
+
+// errorStage returns the stage of a collection_error record: the error text
+// before the first ": ".
+func errorStage(record types.Record) string {
+	text, _ := record.Data["error"].(string)
+	stage, _, _ := strings.Cut(text, ": ")
+	return stage
 }
 
 func TestMissingStore(t *testing.T) {
@@ -537,10 +546,13 @@ func TestMissingStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, byKind := splitModuleRecords(t, records)
-	if len(records) != 1 {
-		t.Fatalf("records = %d, want only status", len(records))
+	if len(records) != 2 || len(byKind[collection.ExcludedRecordKind]) != 1 || byKind[collection.ExcludedRecordKind][0].Data["path"] != missing {
+		t.Fatalf("records = %#v, want one excluded_entry for the missing store and the status", records)
 	}
-	if status.Data["stores_absent"] != 1 || len(byKind["fsevent"]) != 0 {
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for an absent store", status.Data["partial"])
+	}
+	if status.Data["stores_absent_excluded"] != 1 || len(byKind["fsevent"]) != 0 {
 		t.Fatalf("status = %#v, fsevents = %d, want stores_absent=1 and fsevents=0", status.Data, len(byKind["fsevent"]))
 	}
 }
@@ -559,17 +571,23 @@ func TestDiscoveryError(t *testing.T) {
 	if len(byKind["collection_error"]) != 1 {
 		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
 	}
-	if got := byKind["collection_error"][0].Data["stage"]; got != "mount_enumeration" {
-		t.Errorf("stage = %v, want mount_enumeration", got)
+	if got := errorStage(byKind["collection_error"][0]); got != "getfsstat" {
+		t.Errorf("stage = %v, want getfsstat", got)
 	}
-	if status.Data["events"] != 0 {
-		t.Errorf("status events = %v, want 0", status.Data["events"])
+	if got := byKind["collection_error"][0].Data["source"]; got != "mount_enumeration" {
+		t.Errorf("source = %v, want mount_enumeration", got)
+	}
+	if status.Data["events_emitted"] != 0 {
+		t.Errorf("status events = %v, want 0", status.Data["events_emitted"])
 	}
 	if got := status.Data["discovery_errors"]; got != 1 {
 		t.Errorf("discovery_errors = %v, want 1", got)
 	}
-	if warning, ok := status.Data["warning"].(string); !ok || warning == "" {
-		t.Errorf("warning = %v, want a nonempty warning for incomplete discovery", status.Data["warning"])
+	if note, ok := status.Data["note"].(string); !ok || note == "" {
+		t.Errorf("note = %v, want a nonempty note for incomplete discovery", status.Data["note"])
+	}
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["mount_enumeration"] == "" || status.Data["partial"] != true {
+		t.Errorf("source_errors/partial = %v/%v, want a mount_enumeration error and partial", status.Data["source_errors"], status.Data["partial"])
 	}
 }
 
@@ -589,17 +607,17 @@ func TestPartialDiscovery(t *testing.T) {
 	if len(byKind["collection_error"]) != 1 {
 		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
 	}
-	if status.Data["store_candidates"] != 1 || status.Data["stores_found"] != 1 {
-		t.Fatalf("status candidates/found = %v/%v, want 1/1", status.Data["store_candidates"], status.Data["stores_found"])
+	if status.Data["store_candidates_count"] != 1 || status.Data["stores_found_count"] != 1 {
+		t.Fatalf("status candidates/found = %v/%v, want 1/1", status.Data["store_candidates_count"], status.Data["stores_found_count"])
 	}
 	if got := status.Data["discovery_errors"]; got != 1 {
 		t.Errorf("discovery_errors = %v, want 1", got)
 	}
-	if status.Data["events"] != 1 || len(byKind["fsevent"]) != 1 {
-		t.Errorf("events/records = %v/%d, want 1/1 despite incomplete discovery", status.Data["events"], len(byKind["fsevent"]))
+	if status.Data["events_emitted"] != 1 || len(byKind["fsevent"]) != 1 {
+		t.Errorf("events/records = %v/%d, want 1/1 despite incomplete discovery", status.Data["events_emitted"], len(byKind["fsevent"]))
 	}
-	if warning, ok := status.Data["warning"]; ok {
-		t.Errorf("warning = %v, want no zero-event warning when events were collected", warning)
+	if note, ok := status.Data["note"]; ok {
+		t.Errorf("note = %v, want no zero-event note when events were collected", note)
 	}
 }
 
@@ -617,11 +635,8 @@ func TestInvalidUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, byKind := splitModuleRecords(t, records)
-	if len(byKind["collection_error"]) != 1 {
-		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
-	}
-	if byKind["collection_error"][0].Data["stage"] != "uuid_read" {
-		t.Errorf("diagnostic = %#v, want uuid_read stage", byKind["collection_error"][0].Data)
+	if len(byKind["collection_error"]) != 0 {
+		t.Fatalf("collection_error records = %d, want 0: the raw bytes are kept", len(byKind["collection_error"]))
 	}
 	var uuidRecord types.Record
 	for _, record := range byKind["volume_store"] {
@@ -636,8 +651,11 @@ func TestInvalidUUID(t *testing.T) {
 	if uuidRecord.Data["valid"] != false || !hasDigest || digest == "" {
 		t.Fatalf("UUID record = %#v, want invalid record with raw SHA-256", uuidRecord.Data)
 	}
-	if status.Data["store_errors"] != 1 {
-		t.Errorf("store_errors = %v, want 1", status.Data["store_errors"])
+	if uuidRecord.Data["parse_error"] == nil || uuidRecord.Data["raw_preview_b64"] == nil || uuidRecord.Data["evidence_partial"] != nil {
+		t.Errorf("UUID record = %#v, want parse_error and raw_preview_b64 without evidence_partial", uuidRecord.Data)
+	}
+	if status.Data["store_errors"] != 0 || status.Data["uuid_unparsed_count"] != 1 || status.Data["partial"] != false {
+		t.Errorf("status = %#v, want store_errors 0, uuid_unparsed_count 1 and partial false", status.Data)
 	}
 }
 
@@ -663,7 +681,7 @@ func TestStoreSymlink(t *testing.T) {
 	if len(byKind["collection_error"]) != 1 {
 		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
 	}
-	if byKind["collection_error"][0].Data["stage"] != "store_symlink" {
+	if errorStage(byKind["collection_error"][0]) != "store_symlink" {
 		t.Errorf("diagnostic = %#v, want store_symlink stage", byKind["collection_error"][0].Data)
 	}
 	if status.Data["store_errors"] != 1 {
@@ -693,7 +711,7 @@ func TestUnreadableStore(t *testing.T) {
 	if len(byKind["collection_error"]) != 1 {
 		t.Fatalf("collection_error records = %d, want 1", len(byKind["collection_error"]))
 	}
-	if byKind["collection_error"][0].Data["stage"] != "store_open" {
+	if errorStage(byKind["collection_error"][0]) != "store_open" {
 		t.Errorf("diagnostic = %#v, want store_open stage", byKind["collection_error"][0].Data)
 	}
 	if len(byKind["volume_store"]) != 1 || byKind["volume_store"][0].Data["entry_kind"] != "store_open_error" {
@@ -701,7 +719,7 @@ func TestUnreadableStore(t *testing.T) {
 	} else if _, present := byKind["volume_store"][0].Data["volume_uuid"]; present {
 		t.Errorf("store_open_error volume_uuid is present, want absent before directory access")
 	}
-	if status.Data["store_errors"] != 1 || status.Data["events"] != 0 {
+	if status.Data["store_errors"] != 1 || status.Data["events_emitted"] != 0 {
 		t.Errorf("status = %#v, want store_errors=1 and events=0", status.Data)
 	}
 }
@@ -725,7 +743,7 @@ func TestJournalSymlink(t *testing.T) {
 	if len(byKind["fsevent"]) != 0 || len(byKind["collection_error"]) != 1 {
 		t.Fatalf("fsevents/errors = %d/%d, want 0/1", len(byKind["fsevent"]), len(byKind["collection_error"]))
 	}
-	if byKind["collection_error"][0].Data["stage"] != "journal_type" {
+	if errorStage(byKind["collection_error"][0]) != "journal_type" {
 		t.Errorf("diagnostic = %#v, want journal_type stage", byKind["collection_error"][0].Data)
 	}
 	if status.Data["journal_errors"] != 1 {
@@ -756,14 +774,14 @@ func TestUnsupportedPage(t *testing.T) {
 			t.Errorf("issue %d parser_pass = %v, want %s", i, got, pass)
 		}
 	}
-	if status.Data["unsupported_pages"] != 2 {
-		t.Errorf("unsupported_pages = %v, want 2", status.Data["unsupported_pages"])
+	if status.Data["unsupported_pages_emitted"] != 2 {
+		t.Errorf("unsupported_pages = %v, want 2", status.Data["unsupported_pages_emitted"])
 	}
 	if got := byKind["journal_page"][0].Data["malformed_records"]; got != 0 {
 		t.Errorf("journal_page malformed_records = %v, want 0 (already counted as unsupported_pages)", got)
 	}
-	if status.Data["malformed_records"] != 0 {
-		t.Errorf("status malformed_records = %v, want 0", status.Data["malformed_records"])
+	if status.Data["malformed_emitted"] != 0 {
+		t.Errorf("status malformed_records = %v, want 0", status.Data["malformed_emitted"])
 	}
 }
 
@@ -782,14 +800,14 @@ func TestTruncatedJournal(t *testing.T) {
 	if len(byKind["fsevent"]) != 1 || len(byKind["malformed_record"]) == 0 {
 		t.Fatalf("fsevents/malformed = %d/%d, want 1/at least 1", len(byKind["fsevent"]), len(byKind["malformed_record"]))
 	}
-	if count, ok := status.Data["malformed_records"].(int); !ok || count != len(byKind["malformed_record"]) {
-		t.Errorf("status malformed_records = %v, want integer %d", status.Data["malformed_records"], len(byKind["malformed_record"]))
+	if count, ok := status.Data["malformed_emitted"].(int); !ok || count != len(byKind["malformed_record"]) {
+		t.Errorf("status malformed_records = %v, want integer %d", status.Data["malformed_emitted"], len(byKind["malformed_record"]))
 	}
 	if len(byKind["gzip_member"]) != 1 || byKind["gzip_member"][0].Data["complete"] != false {
 		t.Errorf("gzip members = %#v, want one incomplete member", byKind["gzip_member"])
 	}
-	if status.Data["gzip_members"] != len(byKind["gzip_member"]) {
-		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members"], len(byKind["gzip_member"]))
+	if status.Data["gzip_members_emitted"] != len(byKind["gzip_member"]) {
+		t.Errorf("status gzip_members = %v, want emitted count %d", status.Data["gzip_members_emitted"], len(byKind["gzip_member"]))
 	}
 }
 
@@ -815,7 +833,7 @@ func TestStoreDeduplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, _ := splitModuleRecords(t, records)
-	if status.Data["stores_found"] != 1 || status.Data["stores_deduplicated"] != 1 {
+	if status.Data["stores_found_count"] != 1 || status.Data["stores_deduplicated_excluded"] != 1 {
 		t.Errorf("status = %#v, want stores_found=1 and stores_deduplicated=1", status.Data)
 	}
 }
@@ -844,36 +862,37 @@ func TestIncompleteDeduplication(t *testing.T) {
 	id := fileID{dev: meta.Dev, ino: meta.Ino}
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-		seenStores: map[fileID]seenStore{
-			id: {path: store, incomplete: true},
-		},
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	c.seenStores[id] = seenStore{path: store, incomplete: true}
 	if err := c.collectStore(t.Context(), aliasStore); err != nil {
 		t.Fatalf("collectStore() error = %v", err)
 	}
 
-	var found bool
+	if err := c.finish(t.Context(), []string{aliasStore}, nil); err != nil {
+		t.Fatalf("finish() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	var excluded int
 	for _, record := range records {
-		if record.Data["record_kind"] != "collection_error" {
-			continue
-		}
-		found = true
-		if record.Data["stage"] != "store_deduplicated_incomplete" {
-			t.Errorf("stage = %v, want store_deduplicated_incomplete", record.Data["stage"])
+		if record.Data["record_kind"] == collection.ExcludedRecordKind && record.Data["path"] == aliasStore {
+			excluded++
 		}
 	}
-	if !found {
-		t.Fatal("want a collection_error record noting the deduplicated alias may be incomplete")
+	if excluded != 1 {
+		t.Fatalf("excluded_entry records for the alias = %d, want 1", excluded)
 	}
-	if c.stats.storesDeduplicated != 1 {
-		t.Errorf("storesDeduplicated = %d, want 1", c.stats.storesDeduplicated)
+	status := records[len(records)-1]
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "store_deduplicated_incomplete" || issues[0]["path"] != aliasStore {
+		t.Fatalf("source_issues = %#v, want one store_deduplicated_incomplete issue for the alias", status.Data["source_issues"])
+	}
+	if status.Data["stores_deduplicated_excluded"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want stores_deduplicated_excluded 1 and partial", status.Data)
 	}
 }
 
@@ -904,15 +923,10 @@ func TestAliasRetry(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(store, 0o700) })
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-		seenStores: make(map[fileID]seenStore),
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	if err := c.collectStore(t.Context(), store); err != nil {
 		t.Fatalf("collectStore(store) error = %v", err)
 	}
@@ -936,8 +950,10 @@ func TestAliasRetry(t *testing.T) {
 	if c.stats.storesFound != 1 {
 		t.Errorf("storesFound = %d, want 1 (only the alias that actually opened)", c.stats.storesFound)
 	}
-	if c.stats.storesDeduplicated != 0 {
-		t.Errorf("storesDeduplicated = %d, want 0 (the failed alias never succeeded, so there was nothing to deduplicate against)", c.stats.storesDeduplicated)
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ExcludedRecordKind {
+			t.Errorf("excluded_entry %#v, want none (the failed alias never succeeded, so there was nothing to deduplicate against)", record.Data)
+		}
 	}
 }
 
@@ -996,8 +1012,10 @@ func TestStreamCancellation(t *testing.T) {
 		return []string{store}, nil
 	}}
 	events, afterCancel := 0, 0
+	var last types.Record
 	err := m.Stream(ctx, newTestRun(t), func(record types.Record) error {
-		if ctx.Err() != nil {
+		last = record
+		if ctx.Err() != nil && record.Data["record_kind"] != collection.StatusRecordKind {
 			afterCancel++
 		}
 		if record.Data["record_kind"] == "fsevent" {
@@ -1010,7 +1028,10 @@ func TestStreamCancellation(t *testing.T) {
 		t.Errorf("error = %v, want context.Canceled", err)
 	}
 	if events != 1 || afterCancel != 0 {
-		t.Errorf("events/callbacks after cancellation = %d/%d, want 1/0", events, afterCancel)
+		t.Errorf("events/data callbacks after cancellation = %d/%d, want 1/0", events, afterCancel)
+	}
+	if last.Data["record_kind"] != collection.StatusRecordKind || last.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("last record = %#v, want a cancelled collection_status", last.Data)
 	}
 }
 
@@ -1030,8 +1051,8 @@ func TestStreamCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
 	}
-	if resolverCalls != 0 || callbackCalls != 0 {
-		t.Fatalf("resolver/callback calls = %d/%d, want 0/0", resolverCalls, callbackCalls)
+	if resolverCalls != 0 || callbackCalls != 1 {
+		t.Fatalf("resolver/callback calls = %d/%d, want 0/1 (the status record only)", resolverCalls, callbackCalls)
 	}
 }
 
@@ -1118,8 +1139,8 @@ func TestJournalDates(t *testing.T) {
 				t.Errorf("next journal estimate = %#v, want accepted previous date %s through %s", estimate, accepted.Format(time.DateOnly), last.Format(time.DateOnly))
 			}
 			for key, want := range map[string]int{
-				"journals_opened": 2, "events": 2, "journal_errors": 0, "journal_changes": 0,
-				"malformed_records": 0, "unsupported_pages": 0,
+				"journals_opened_count": 2, "events_emitted": 2, "journal_errors": 0, "journal_changes_count": 0,
+				"malformed_emitted": 0, "unsupported_pages_emitted": 0,
 			} {
 				if got := status.Data[key]; got != want {
 					t.Errorf("status %s = %v, want %d", key, got, want)
@@ -1174,8 +1195,8 @@ func TestDatedEvents(t *testing.T) {
 			}
 			status, byKind := splitModuleRecords(t, records)
 			events := byKind["fsevent"]
-			if len(events) != 3 || status.Data["date_anchors"] != 2 || status.Data["events"] != 3 {
-				t.Fatalf("events/anchors = %d/%v, want 3/2; status = %#v", len(events), status.Data["date_anchors"], status.Data)
+			if len(events) != 3 || status.Data["date_anchors_count"] != 2 || status.Data["events_emitted"] != 3 {
+				t.Fatalf("events/anchors = %d/%v, want 3/2; status = %#v", len(events), status.Data["date_anchors_count"], status.Data)
 			}
 			for i, event := range events {
 				wantPath, wantID := "file", uint64(15)
@@ -1577,10 +1598,11 @@ func TestJournalSubstitution(t *testing.T) {
 		Dir:  dir,
 	}
 
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-	}
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	journal, ok, err := c.inspectJournal(&store, journalName)
 	if err != nil || !ok {
 		t.Fatalf("inspectJournal() = %+v, %v, %v, want a valid queued journal", journal, ok, err)
@@ -1593,11 +1615,6 @@ func TestJournalSubstitution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var records []types.Record
-	c.emit = func(record types.Record) error {
-		records = append(records, record)
-		return nil
-	}
 	if anchorOK, err := c.collectJournal(t.Context(), &store, &journal, nil); err != nil || anchorOK {
 		t.Fatalf("collectJournal() = %t, %v, want false, nil", anchorOK, err)
 	}
@@ -1611,7 +1628,7 @@ func TestJournalSubstitution(t *testing.T) {
 	if len(errs) != 1 {
 		t.Fatalf("collection_error records = %d, want 1: %+v", len(errs), records)
 	}
-	if got := errs[0].Data["stage"]; got != "journal_integrity" {
+	if got := errorStage(errs[0]); got != "journal_integrity" {
 		t.Errorf("stage = %v, want journal_integrity", got)
 	}
 	if got, _ := errs[0].Data["error"].(string); !strings.Contains(got, "inode_changed") {
@@ -1653,14 +1670,10 @@ func TestJournalPinning(t *testing.T) {
 	prepareAncestorSwap(t, root, realParent, journalName, "dls3_single.gz")
 
 	var records []types.Record
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
 	journal, ok, err := c.inspectJournal(&store, journalName)
 	if err != nil || !ok {
 		t.Fatalf("inspectJournal() = %+v, %v, %v, want a valid journal read through the pinned directory", journal, ok, err)
@@ -1728,11 +1741,7 @@ func TestUUIDPinning(t *testing.T) {
 	}
 	replaceAncestor(t, realParent, attackerParent, storePath, attackerStore)
 
-	c := &collector{
-		snapshot:    newTestRun(t).Snapshot(),
-		collectedAt: time.Now().UTC(),
-		emit:        func(types.Record) error { return nil },
-	}
+	c := newCollector(newTestRun(t).Snapshot(), func(types.Record) error { return nil })
 	got, err := c.collectUUID(t.Context(), store, fseventsUUIDName)
 	if err != nil {
 		t.Fatalf("collectUUID() error = %v", err)
@@ -1873,5 +1882,250 @@ func closeTestFile(t *testing.T, file *os.File) {
 	}
 	if err := file.Close(); err != nil {
 		t.Errorf("close %s: %v", file.Name(), err)
+	}
+}
+
+// TestParseIssueRawKeptOrCut checks R4: a malformed record that keeps all of
+// its raw bytes is a neutral count, and a record whose raw bytes are cut is
+// partial evidence.
+func TestParseIssueRawKeptOrCut(t *testing.T) {
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	store := &storeInfo{Path: "/Volumes/X/.fseventsd", VolumeRoot: "/Volumes/X"}
+	journal := &journalInfo{Path: "/Volumes/X/.fseventsd/0000000000000001", Name: "0000000000000001"}
+	kept := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 3}
+	cut := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 9000, RawTruncated: true}
+	for _, issue := range []parseIssue{kept, cut} {
+		if err := c.recordParseIssue(store, journal, issue, "event_collection", nil); err != nil {
+			t.Fatalf("recordParseIssue() error = %v", err)
+		}
+	}
+	if err := c.finish(t.Context(), []string{store.Path}, nil); err != nil {
+		t.Fatalf("finish() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if records[0].Data["evidence_partial"] != nil || records[0].Data["raw_b64"] == nil {
+		t.Errorf("kept record = %#v, want raw_b64 and no evidence_partial", records[0].Data)
+	}
+	if records[1].Data["evidence_partial"] != true {
+		t.Errorf("cut record = %#v, want evidence_partial", records[1].Data)
+	}
+	status := records[len(records)-1]
+	if status.Data["malformed_emitted"] != 1 || status.Data["malformed_truncated_skipped"] != 1 ||
+		status.Data["evidence_partial_emitted"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want malformed_emitted 1, malformed_truncated_skipped 1, evidence_partial_emitted 1 and partial", status.Data)
+	}
+}
+
+// emptyFSEventsModule finds no store, so the run emits only its status.
+func emptyFSEventsModule() fseventsModule {
+	return fseventsModule{storesResolver: func(context.Context) ([]string, error) { return nil, nil }}
+}
+
+func TestStatusContractFSEvents(t *testing.T) {
+	rec := statustest.Completed(t, "fsevents", emptyFSEventsModule(), newTestRun(t))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false for a run without stores", rec.Data["partial"])
+	}
+}
+
+func TestStatusContractFSEventsSinkFailure(t *testing.T) {
+	statustest.SinkFailure(t, emptyFSEventsModule(), newTestRun(t), 1)
+}
+
+// tailFailReader serves bytes before limit and fails any read past it.
+type tailFailReader struct {
+	source io.ReaderAt
+	limit  int64
+}
+
+func (r tailFailReader) ReadAt(p []byte, offset int64) (int, error) {
+	if offset+int64(len(p)) <= r.limit {
+		return r.source.ReadAt(p, offset)
+	}
+	n := 0
+	if offset < r.limit {
+		n, _ = r.source.ReadAt(p[:r.limit-offset], offset)
+	}
+	return n, errors.New("tail read failure")
+}
+
+// gzipFailureJournals returns journals of more than minSize bytes that fail
+// at gzip_header and at gzip_stream.
+func gzipFailureJournals(t *testing.T, minSize int) map[string][]byte {
+	t.Helper()
+	line := []byte("not a gzip journal ")
+	invalidHeader := bytes.Repeat(line, minSize/len(line)+1)
+	var payload []byte
+	var truncatedStream []byte
+	for i := 0; len(truncatedStream) <= minSize; i++ {
+		for j := range 400 {
+			sum := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, uint64(i*400+j)))
+			payload = appendTestEvent(payload, "/private/tmp/"+hex.EncodeToString(sum[:]), uint64(i*400+j+1))
+		}
+		compressed := gzipForTest(t, makeTestPage("1SLD", payload))
+		// Remove the gzip trailer. All pages decode, then the stream ends early.
+		truncatedStream = compressed[:len(compressed)-8]
+	}
+	return map[string][]byte{"gzip_header": invalidHeader, "gzip_stream": truncatedStream}
+}
+
+// largeGZIPFailureJournals returns journals larger than the parser's first
+// buffered read and smaller than the raw diagnostic excerpt limit.
+func largeGZIPFailureJournals(t *testing.T) map[string][]byte {
+	t.Helper()
+	journals := gzipFailureJournals(t, 2*fseventsPreviewLimit)
+	for name, content := range journals {
+		if len(content) >= fseventsRawExcerptLimit {
+			t.Fatalf("%s journal is %d bytes, want less than %d", name, len(content), fseventsRawExcerptLimit)
+		}
+	}
+	return journals
+}
+
+// collectGZIPFailure parses one journal and returns the status and the
+// diagnostics of stage.
+func collectGZIPFailure(t *testing.T, stage string, size int64, source io.ReaderAt) (types.Record, []types.Record) {
+	t.Helper()
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: size}}
+	store := storeInfo{}
+	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, byKind := splitModuleRecords(t, records)
+	var diagnostics []types.Record
+	for _, record := range byKind["malformed_record"] {
+		if record.Data["stage"] == stage {
+			diagnostics = append(diagnostics, record)
+		}
+	}
+	if len(diagnostics) != 2 {
+		t.Fatalf("%s diagnostics = %d, want one per pass", stage, len(diagnostics))
+	}
+	return status, diagnostics
+}
+
+// TestGZIPFailureKeepsWholeJournal checks that a gzip_header or gzip_stream
+// diagnostic keeps every byte of a journal larger than the first parser read
+// and within the raw diagnostic excerpt limit, so the record is complete
+// evidence and partial stays false (R4).
+func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
+	for stage, content := range largeGZIPFailureJournals(t) {
+		t.Run(stage, func(t *testing.T) {
+			status, diagnostics := collectGZIPFailure(t, stage, int64(len(content)), bytes.NewReader(content))
+			sum := sha256.Sum256(content)
+			for _, record := range diagnostics {
+				data := record.Data
+				if data["raw_length"] != int64(len(content)) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+					data["raw_b64"] != base64.StdEncoding.EncodeToString(content) {
+					t.Errorf("diagnostic raw_length = %v, want journal size %d with whole-journal raw_b64 and raw_sha256", data["raw_length"], len(content))
+				}
+				if data["raw_preview_length"] != fseventsPreviewLimit || data["raw_preview_truncated"] != true {
+					t.Errorf("preview length/truncated = %v/%v, want %d/true", data["raw_preview_length"], data["raw_preview_truncated"], fseventsPreviewLimit)
+				}
+				if data["evidence_partial"] != nil {
+					t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
+				}
+			}
+			if status.Data["partial"] != false || status.Data["malformed_truncated_skipped"] != 0 {
+				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want false/0", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+			}
+		})
+	}
+}
+
+// TestGZIPFailureKeepsBoundedExcerpt checks that a gzip_header or gzip_stream
+// diagnostic of a journal larger than the raw diagnostic excerpt limit keeps
+// the first fseventsRawExcerptLimit bytes and is partial, with an issue that
+// names the unread byte count.
+func TestGZIPFailureKeepsBoundedExcerpt(t *testing.T) {
+	for stage, content := range gzipFailureJournals(t, fseventsRawExcerptLimit+1000) {
+		t.Run(stage, func(t *testing.T) {
+			status, diagnostics := collectGZIPFailure(t, stage, int64(len(content)), bytes.NewReader(content))
+			excerpt := content[:fseventsRawExcerptLimit]
+			sum := sha256.Sum256(excerpt)
+			for _, record := range diagnostics {
+				data := record.Data
+				if data["raw_length"] != int64(fseventsRawExcerptLimit) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+					data["raw_b64"] != base64.StdEncoding.EncodeToString(excerpt) || data["journal_size"] != int64(len(content)) {
+					t.Errorf("diagnostic raw_length/journal_size = %v/%v, want the first %d bytes of %d", data["raw_length"], data["journal_size"], fseventsRawExcerptLimit, len(content))
+				}
+				if data["evidence_partial"] != true || data["raw_preview_truncated"] != true {
+					t.Errorf("evidence_partial/raw_preview_truncated = %v/%v, want true/true", data["evidence_partial"], data["raw_preview_truncated"])
+				}
+			}
+			if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
+				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+			}
+			unread := fmt.Sprintf("%d bytes are not read", len(content)-fseventsRawExcerptLimit)
+			if issues := fmt.Sprint(status.Data["source_issues"]); !strings.Contains(issues, unread) || !strings.Contains(issues, "malformed_record_raw_truncated") {
+				t.Errorf("source_issues = %v, want malformed_record_raw_truncated with %q", issues, unread)
+			}
+		})
+	}
+}
+
+// TestGZIPFailureExcerptReadIsBounded checks that the diagnostic of a large
+// journal never reads past the raw diagnostic excerpt limit: the source fails
+// any read past it, and the record still keeps the excerpt without that error.
+func TestGZIPFailureExcerptReadIsBounded(t *testing.T) {
+	content := bytes.Repeat([]byte("not a gzip journal "), 4*fseventsRawExcerptLimit/19)
+	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsRawExcerptLimit}
+	status, diagnostics := collectGZIPFailure(t, "gzip_header", int64(len(content)), source)
+	for _, record := range diagnostics {
+		if record.Data["raw_length"] != int64(fseventsRawExcerptLimit) || record.Data["evidence_partial"] != true {
+			t.Errorf("raw_length/evidence_partial = %v/%v, want %d/true", record.Data["raw_length"], record.Data["evidence_partial"], fseventsRawExcerptLimit)
+		}
+	}
+	if issues := fmt.Sprint(status.Data["source_issues"]); strings.Contains(issues, "tail read failure") {
+		t.Errorf("source_issues = %v, want no read past the excerpt limit", issues)
+	}
+}
+
+// TestGZIPFailureTailReadError checks that a failed read of the rest of the
+// journal is lost evidence: the diagnostic is partial and so is the status.
+func TestGZIPFailureTailReadError(t *testing.T) {
+	content := largeGZIPFailureJournals(t)["gzip_header"]
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
+	store := storeInfo{}
+	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsPreviewLimit}
+	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, byKind := splitModuleRecords(t, records)
+	if len(byKind["malformed_record"]) != 2 {
+		t.Fatalf("malformed records = %d, want one per pass", len(byKind["malformed_record"]))
+	}
+	for _, record := range byKind["malformed_record"] {
+		if record.Data["evidence_partial"] != true || record.Data["raw_b64"] != nil {
+			t.Errorf("evidence_partial/raw_b64 present = %v/%t, want true/false", record.Data["evidence_partial"], record.Data["raw_b64"] != nil)
+		}
+	}
+	if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
+		t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+	}
+	if !strings.Contains(fmt.Sprint(status.Data["source_issues"]), "tail read failure") {
+		t.Errorf("source_issues = %v, want the tail read error", status.Data["source_issues"])
 	}
 }

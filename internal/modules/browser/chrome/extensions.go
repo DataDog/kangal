@@ -9,8 +9,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,13 +19,14 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 type extensionsModule struct{}
 
-func (extensionsModule) Name() string { return "chrome_extensions" }
+func (extensionsModule) Name() string { return extensionsModuleName }
 func (extensionsModule) Description() string {
 	return "Chrome extensions (manifest.json metadata + install time, state, and origin from Preferences)"
 }
@@ -35,23 +36,44 @@ func (extensionsModule) Plan() collection.ModulePlan { return collection.ModuleP
 
 func init() { registry.Register(extensionsModule{}) }
 
+const extensionsModuleName = "chrome_extensions"
+
 // Stream implements the registry.Module streaming contract by calling fn for each record.
-func (extensionsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+// If fn returns an error, collection stops. An absent Extensions directory or
+// Preferences file counts in artifacts_excluded. An Extensions directory or a
+// Preferences file that cannot be read becomes a collection_error record and
+// a source_errors entry. An extension directory or a manifest that cannot be
+// read becomes an extension record with an error field and evidence_partial
+// true. Collection continues after each failure (forensic fail-open). The
+// last record is the collection_status record.
+func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("chrome_extensions: starting collection")
+	st := newModuleStatus(extensionsModuleName, run, fn)
+	st.Add("profiles_count", 0)
+	st.Add("extensions_emitted", 0)
+	st.Add("artifacts_excluded", 0)
+	st.Add(profilesExcludedCounter, 0)
+	st.Add("extension_directory_errors", 0)
+	st.Add("manifest_errors", 0)
+	st.Add("manifest_unparsed_count", 0)
+	st.Add("preferences_unparsed_count", 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_extensions: built home list")
 
-	return forEachProfile(ctx, iter, func(info profileInfo) error {
-		// streamExtensions only returns ctx.Err() or a callback error — both require
-		// halting collection rather than continuing to the next profile.
+	report := profileFailureReporter(st)
+	err := forEachProfileReport(ctx, iter, report, func(info profileInfo) error {
+		st.Add("profiles_count", 1)
+		// streamExtensions only returns ctx.Err() or a sink error. Both
+		// stop collection rather than continuing to the next profile.
 		extDir := filepath.Join(info.profilePath, "Extensions")
-		if err := streamExtensions(ctx, extDir, info, fn); err != nil {
+		if err := streamExtensions(ctx, st, extDir, info); err != nil {
 			log.Debug().Str("path", extDir).Msg("chrome_extensions: profile collection failed")
 			return err
 		}
 		return nil
 	})
+	return st.Finish(ctx, err)
 }
 
 // locationNames maps Chrome's ManifestLocation enum values to readable names.
@@ -272,10 +294,39 @@ func populateFromSettings(
 
 // streamExtensions emits one record per extension version found under extDir,
 // plus one phantom record per extension present only in Preferences (on-disk files deleted).
-func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn func(types.Record) error) error {
+// It returns only a context error or a sink error.
+func streamExtensions(ctx context.Context, st *collection.Status, extDir string, info profileInfo) error {
+	fn := st.Emit
+	// readFailure records a failed read of a whole source. An absent file or
+	// directory counts in artifacts_excluded.
+	readFailure := func(path string, err error) error {
+		if errors.Is(err, os.ErrNotExist) {
+			st.Add("artifacts_excluded", 1)
+			return nil
+		}
+		return sourceFailure(st, path, "read", err)
+	}
+
 	// M1: read Preferences once; share parsed result across settings extraction and
 	// prefs_manifest comparison to avoid a second parse later.
-	prefs := readPreferences(info.profilePath)
+	prefs, err := readPreferences(info.profilePath)
+	if err != nil {
+		prefsPath := filepath.Join(info.profilePath, "Preferences")
+		var unparsed *browser.UnparsedError
+		var truncated *browser.TruncatedError
+		switch {
+		case errors.As(err, &unparsed):
+			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
+		case errors.As(err, &truncated):
+			log.Debug().Str("path", prefsPath).Msg("chrome_extensions: Preferences is larger than the read limit; keeping the bytes read")
+			err = emitTruncatedPreferences(st, info, prefsPath, truncated)
+		default:
+			err = readFailure(prefsPath, err)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	settings := extractExtensionSettings(prefs)
 
 	extIDs, err := os.ReadDir(extDir)
@@ -283,11 +334,15 @@ func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn f
 		// Extensions directory may not exist (new profile, or intentionally deleted).
 		// Still run the phantom pass so Preferences-only entries are emitted.
 		log.Debug().Str("path", extDir).Err(err).Msg("chrome_extensions: cannot read Extensions dir; continuing to Preferences-only pass")
+		if err := readFailure(extDir, err); err != nil {
+			return err
+		}
 		extIDs = nil
 	}
 
-	rb := newRecordBuilder("chrome_extensions")
+	rb := newRecordBuilder(extensionsModuleName)
 	count := 0
+	defer func() { st.Add("extensions_emitted", count) }()
 	// Track extension IDs with on-disk records to identify phantom entries afterwards (C1).
 	emittedIDs := make(map[string]struct{})
 
@@ -309,8 +364,15 @@ func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn f
 		extPath := filepath.Join(extDir, extID)
 		versions, err := os.ReadDir(extPath)
 		if err != nil {
-			// H1: unreadable extension dir is a potential tamper indicator; log at Warn.
-			log.Debug().Str("path", filepath.Join(extDir, extID)).Err(err).Msg("chrome_extensions: cannot read extension dir")
+			// H1: an unreadable extension dir is a potential tamper indicator.
+			// The extension is one item: its record keeps the error.
+			log.Debug().Str("path", extPath).Err(err).Msg("chrome_extensions: cannot read extension dir")
+			data := map[string]any{"extension_id": extID, "has_on_disk_files": true}
+			if err := emitExtensionItemError(st, rb, info, settings[extID], extPath, "extension_directory", data, err); err != nil {
+				return err
+			}
+			emittedIDs[extID] = struct{}{}
+			count++
 			continue
 		}
 
@@ -320,15 +382,48 @@ func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn f
 			}
 			manifestPath := filepath.Join(extPath, versionEntry.Name(), "manifest.json")
 			manifest, mtime, err := readExtManifest(manifestPath)
-			if err != nil {
-				// H1: unreadable or unparseable manifest is a potential tamper indicator.
-				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
+			var unparsed *browser.UnparsedError
+			var truncated *browser.TruncatedError
+			if errors.As(err, &truncated) {
+				// The record keeps the bytes read (R16). The rest of the
+				// file is not read, so the record is evidence_partial (R11).
+				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest is larger than the read limit; keeping the bytes read")
+				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+				browser.AddTruncatedBytes(data, "manifest", truncated)
+				if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
+					return err
+				}
+				emittedIDs[extID] = struct{}{}
+				count++
 				continue
 			}
-
-			// M2: clarify that mtime may reflect a Chrome update, not the original install.
-			eventTime := mtime
-			eventTimeDesc := "manifest.json mtime (may reflect last Chrome update, not install)"
+			if errors.As(err, &unparsed) {
+				// The record keeps the bytes of the manifest (R16), so it
+				// is not partial (R4).
+				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest did not decode; keeping the bytes")
+				st.Add("manifest_unparsed_count", 1)
+				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+				browser.AddUnparsedBytes(data, "manifest", unparsed.Raw, unparsed.Err)
+				if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
+					return err
+				}
+				emittedIDs[extID] = struct{}{}
+				count++
+				continue
+			}
+			if err != nil {
+				// H1: an unreadable or unparseable manifest is a potential
+				// tamper indicator. An absent manifest is one too, because the
+				// version directory exists.
+				log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
+				data := map[string]any{"extension_id": extID, "version_dir": versionEntry.Name(), "has_on_disk_files": true}
+				if err := emitExtensionItemError(st, rb, info, settings[extID], manifestPath, "manifest", data, err); err != nil {
+					return err
+				}
+				emittedIDs[extID] = struct{}{}
+				count++
+				continue
+			}
 
 			data := map[string]any{
 				"extension_id":      extID,
@@ -336,22 +431,10 @@ func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn f
 				"manifest":          manifest,
 				"has_on_disk_files": true,
 			}
-
-			if s := settings[extID]; s != nil {
-				populateFromSettings(filepath.Join(info.profilePath, "Preferences"), s, manifest, data, &eventTime, &eventTimeDesc)
-			} else {
-				log.Debug().Str("path", filepath.Join(info.profilePath, "Preferences")).Msg("chrome_extensions: extension absent from Preferences settings; state/install_time/from_webstore/location unavailable")
-			}
-			emittedIDs[extID] = struct{}{}
-
-			data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
-
-			addVerifiedContentsInfo(filepath.Join(extPath, versionEntry.Name()), data)
-
-			rec := rb.buildRecord(manifestPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
-			if err := fn(rec); err != nil {
+			if err := emitExtensionItem(st, rb, info, settings[extID], extPath, versionEntry.Name(), manifestPath, mtime, data); err != nil {
 				return err
 			}
+			emittedIDs[extID] = struct{}{}
 			count++
 		}
 	}
@@ -399,45 +482,118 @@ func streamExtensions(ctx context.Context, extDir string, info profileInfo, fn f
 	return nil
 }
 
+// emitExtensionItem emits the record of one on-disk extension version. It
+// adds the Preferences fields of the extension and the verified_contents
+// fields. data["manifest"] is the decoded manifest, or absent when the
+// manifest did not decode. It returns only a sink error.
+func emitExtensionItem(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, extPath, versionDir, manifestPath string, mtime time.Time, data map[string]any) error {
+	// M2: clarify that mtime may reflect a Chrome update, not the original install.
+	eventTime := mtime
+	eventTimeDesc := "manifest.json mtime (may reflect last Chrome update, not install)"
+	prefsPath := filepath.Join(info.profilePath, "Preferences")
+	if settings != nil {
+		manifest, _ := data["manifest"].(map[string]any)
+		populateFromSettings(prefsPath, settings, manifest, data, &eventTime, &eventTimeDesc)
+	} else {
+		log.Debug().Str("path", prefsPath).Msg("chrome_extensions: extension absent from Preferences settings; state/install_time/from_webstore/location unavailable")
+	}
+	data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
+	addVerifiedContentsInfo(filepath.Join(extPath, versionDir), data)
+	return st.Emit(rb.buildRecord(manifestPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
+}
+
+// emitExtensionItemError emits the record of one extension item that
+// failed (R2): an extension directory or a manifest that Kangal could not
+// read. The record keeps the Preferences fields of the extension, the
+// "<stage>_error" text and evidence_partial true. The failure also counts
+// in "<stage>_errors" and becomes an issue of kind stage. It returns only a
+// sink error.
+func emitExtensionItemError(st *collection.Status, rb recordBuilder, info profileInfo, settings map[string]any, path, stage string, data map[string]any, err error) error {
+	st.Add(stage+"_errors", 1)
+	st.Issue(collection.Issue{Kind: stage, Path: path, Error: err.Error()})
+	eventTime := time.Time{}
+	eventTimeDesc := "unknown (" + stage + " not readable)"
+	if settings != nil {
+		populateFromSettings(filepath.Join(info.profilePath, "Preferences"), settings, nil, data, &eventTime, &eventTimeDesc)
+	}
+	data["event_time_reliable"] = eventTimeDesc == "extension install_time from Preferences"
+	data[stage+"_error"] = err.Error()
+	data["evidence_partial"] = true
+	return st.Emit(rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
+}
+
+// maxManifestFileBytes is the largest manifest.json that Kangal reads.
+const maxManifestFileBytes = 8 << 20 // BOUNDS: bytes read from one manifest.json
+
 // readExtManifest reads and parses a manifest.json, returning its contents and file mtime.
-// It opens the file once and uses the same descriptor for both Stat and Read to avoid
-// TOCTOU races between the mtime capture and the content read.
+// It opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxManifestFileBytes (R18). A larger file
+// is a *browser.TruncatedError that keeps the bytes read. A decode failure
+// is a *browser.UnparsedError that keeps the bytes (R16). The mtime comes
+// from the open descriptor.
 func readExtManifest(path string) (map[string]any, time.Time, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, time.Time{}, err
+	raw, fi, err := browser.ReadRegularNoFollow(path, maxManifestFileBytes)
+	var mtime time.Time
+	if fi != nil {
+		mtime = fi.ModTime().UTC()
 	}
-	defer f.Close()
-	fi, err := f.Stat()
 	if err != nil {
-		return nil, time.Time{}, err
-	}
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return nil, time.Time{}, err
+		return nil, mtime, err
 	}
 	var manifest map[string]any
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, time.Time{}, fmt.Errorf("failed to parse manifest.json: %w", err)
+		return nil, mtime, &browser.UnparsedError{Raw: raw, Err: fmt.Errorf("failed to parse manifest.json: %w", err)}
 	}
-	return manifest, fi.ModTime().UTC(), nil
+	return manifest, mtime, nil
 }
 
 // readPreferences reads and parses the profile's Preferences JSON file.
-// Returns nil on error (already logged by callers or here).
-func readPreferences(profilePath string) map[string]any {
+// It opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPrefsFileSize (R18). It returns nil and
+// the error when the file cannot be read or parsed. A larger file is a
+// *browser.TruncatedError, and a decode failure is a *browser.UnparsedError.
+// Both keep the bytes read (R16).
+func readPreferences(profilePath string) (map[string]any, error) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, err := os.ReadFile(prefsPath)
+	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome_extensions: cannot read Preferences")
-		return nil
+		return nil, err
 	}
 	var prefs map[string]any
 	if err := json.Unmarshal(data, &prefs); err != nil {
 		log.Debug().Str("path", prefsPath).Msg("chrome_extensions: cannot parse Preferences")
-		return nil
+		return nil, &browser.UnparsedError{Raw: data, Err: fmt.Errorf("failed to parse Preferences: %w", err)}
 	}
-	return prefs
+	return prefs, nil
+}
+
+// emitUnparsedPreferences emits one preferences_file record that keeps the
+// bytes of a Preferences file that did not decode (R16). The file counts in
+// preferences_unparsed_count, which does not set partial (R4). It returns
+// only a sink error.
+func emitUnparsedPreferences(st *collection.Status, info profileInfo, prefsPath string, unparsed *browser.UnparsedError) error {
+	st.Add("preferences_unparsed_count", 1)
+	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
+	browser.AddUnparsedBytes(data, "preferences", unparsed.Raw, unparsed.Err)
+	return emitPreferencesFile(st, info, prefsPath, data)
+}
+
+// emitTruncatedPreferences emits one preferences_file record that keeps the
+// first maxPrefsFileSize bytes of a Preferences file that is larger than
+// the read limit (R16, R11). The record has evidence_partial true, so the
+// status is partial. It returns only a sink error.
+func emitTruncatedPreferences(st *collection.Status, info profileInfo, prefsPath string, truncated *browser.TruncatedError) error {
+	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
+	browser.AddTruncatedBytes(data, "preferences", truncated)
+	return emitPreferencesFile(st, info, prefsPath, data)
+}
+
+// emitPreferencesFile emits one preferences_file record with data. It
+// returns only a sink error.
+func emitPreferencesFile(st *collection.Status, info profileInfo, prefsPath string, data map[string]any) error {
+	rec := newRecordBuilder(extensionsModuleName).buildRecord(prefsPath, info.hostname, info.username, info, time.Now().UTC(), "collection time", data)
+	return st.Emit(rec)
 }
 
 // extractExtensionSettings pulls the extensions.settings map out of an already-parsed

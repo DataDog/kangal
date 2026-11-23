@@ -56,11 +56,11 @@ func TestAuthPlugins_AnomaliesDoNotCountAsInstalled(t *testing.T) {
 			}
 			records := collectAuthPlugins(t)
 			status := statusRecord(t, records)
-			if status.Data["plugins"] != wantBundles || status.Data["plugins_present"] != withBundle {
-				t.Errorf("plugins = %v, plugins_present = %v, want %d/%t", status.Data["plugins"], status.Data["plugins_present"], wantBundles, withBundle)
+			if status.Data["plugins_count"] != wantBundles || status.Data["plugins_present"] != withBundle {
+				t.Errorf("plugins_count = %v, plugins_present = %v, want %d/%t", status.Data["plugins_count"], status.Data["plugins_present"], wantBundles, withBundle)
 			}
-			if status.Data["entries"] != wantEntries || len(pluginRecords(records)) != wantEntries {
-				t.Errorf("entries = %v, evidence records = %d, want %d (anomalies remain evidence)", status.Data["entries"], len(pluginRecords(records)), wantEntries)
+			if status.Data["entries_emitted"] != wantEntries || len(pluginRecords(records)) != wantEntries {
+				t.Errorf("entries_emitted = %v, evidence records = %d, want %d (anomalies remain evidence)", status.Data["entries_emitted"], len(pluginRecords(records)), wantEntries)
 			}
 			for _, entry := range pluginRecords(records) {
 				if entry.Data["entry_type"] != "bundle" && (entry.Data["join_state"] != nil || entry.Data["mechanism_refs"] != nil) {
@@ -77,21 +77,16 @@ func TestAuthPlugins_UnreadableEntriesMakeAbsenceUnknown(t *testing.T) {
 		collectedAt: time.Now().UTC(),
 		coverage:    coverageStandard,
 		stats:       &authPluginsStats{dirsScanned: len(authPluginsDirs)},
-		fn: func(record types.Record) error {
-			records = append(records, record)
-			return nil
-		},
 	}
+	useAuthTestStatus(w, &records)
 	dir := authPluginsDirs[0]
 	entry := authPluginEntry{path: filepath.Join(dir.path, "Unreadable.bundle"), err: os.ErrPermission}
 	if err := w.processEntry(t.Context(), dir, entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.emitStatus(); err != nil {
-		t.Fatal(err)
-	}
+	finishAuthTestStatus(t, w)
 	status := statusRecord(t, records)
-	if status.Data["plugins"] != 0 || status.Data["entries"] != 1 || status.Data["unreadable"] != 1 {
+	if status.Data["plugins_count"] != 0 || status.Data["entries_emitted"] != 1 || status.Data["entry_read_errors"] != 1 {
 		t.Errorf("counts = %v, want zero proven bundles and one unreadable evidence entry", status.Data)
 	}
 	if present, ok := status.Data["plugins_present"]; !ok || present != nil {
@@ -100,6 +95,12 @@ func TestAuthPlugins_UnreadableEntriesMakeAbsenceUnknown(t *testing.T) {
 	plugins := pluginRecords(records)
 	if len(plugins) != 1 || plugins[0].Data["read_error"] == nil {
 		t.Error("unreadable entry must remain durable evidence")
+	}
+	if plugins[0].Data["evidence_partial"] != true || status.Data["evidence_partial_emitted"] != 1 {
+		t.Errorf("evidence_partial/evidence_partial_emitted = %v/%v, want true/1", plugins[0].Data["evidence_partial"], status.Data["evidence_partial_emitted"])
+	}
+	if issues, _ := status.Data["source_issues"].([]map[string]any); len(issues) != 1 || issues[0]["kind"] != "entry_read" {
+		t.Errorf("source_issues = %v, want one entry_read issue", status.Data["source_issues"])
 	}
 }
 
@@ -116,11 +117,11 @@ func TestAuthPlugins_AbsenceRequiresCompleteEnumeration(t *testing.T) {
 		{name: "known bundle despite uncertainty", stats: authPluginsStats{plugins: 1, unreadable: 1}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var record types.Record
-			w := &authPluginsWalk{stats: &tc.stats, fn: func(r types.Record) error { record = r; return nil }}
-			if err := w.emitStatus(); err != nil {
-				t.Fatal(err)
-			}
+			var records []types.Record
+			w := &authPluginsWalk{stats: &tc.stats}
+			useAuthTestStatus(w, &records)
+			finishAuthTestStatus(t, w)
+			record := statusRecord(t, records)
 			if present, ok := record.Data["plugins_present"]; !ok || present != tc.want {
 				t.Errorf("plugins_present = %v, want %v", present, tc.want)
 			}
@@ -157,14 +158,19 @@ func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
 				return exec.CommandContext(ctx, "/bin/cat", path)
 			}
 			t.Cleanup(func() { securityCommand = old })
-			status := statusRecord(t, collectAuthPlugins(t))
-			failures, ok := status.Data["read_errors"].([]map[string]any)
-			if !ok || len(failures) != 1 {
-				t.Fatalf("read_errors = %v, want one failed right", status.Data["read_errors"])
+			records := collectAuthPlugins(t)
+			status := statusRecord(t, records)
+			failures := recordsOfKind(records, authUnreadableRightKind)
+			if len(failures) != 1 || failures[0].Data["right"] != "broken.right" || failures[0].Data["read_error"] == nil || failures[0].Data["evidence_partial"] != true {
+				t.Fatalf("unreadable_right records = %v, want one failed right with read_error and evidence_partial", failures)
 			}
-			raw, ok := failures[0]["raw_output"].(map[string]any)
+			issues, _ := status.Data["source_issues"].([]map[string]any)
+			if len(issues) != 1 || issues[0]["kind"] != "right_read" || issues[0]["path"] != "broken.right" {
+				t.Errorf("source_issues = %v, want one right_read issue", status.Data["source_issues"])
+			}
+			raw, ok := failures[0].Data["raw_output"].(map[string]any)
 			if !ok {
-				t.Fatalf("raw_output = %v, want bounded lossless bytes", failures[0]["raw_output"])
+				t.Fatalf("raw_output = %v, want bounded lossless bytes", failures[0].Data["raw_output"])
 			}
 			encoded, ok := raw["base64"].(string)
 			if !ok {
@@ -178,8 +184,8 @@ func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
 			if !bytes.Equal(decoded, tc.out[:wantCaptured]) || raw["length"] != len(tc.out) || raw["captured_length"] != wantCaptured || raw["truncated"] != (len(tc.out) > wantCaptured) {
 				t.Errorf("raw output metadata/prefix mismatch: length=%v captured=%v truncated=%v", raw["length"], raw["captured_length"], raw["truncated"])
 			}
-			if _, err := json.Marshal(status); err != nil {
-				t.Errorf("status with arbitrary raw bytes must encode as JSON: %v", err)
+			if _, err := json.Marshal(failures[0]); err != nil {
+				t.Errorf("unreadable_right with arbitrary raw bytes must encode as JSON: %v", err)
 			}
 		})
 	}
@@ -249,7 +255,7 @@ func TestAuthPlugins_LookupUncertaintySuppressesNegativeConclusions(t *testing.T
 		t.Errorf("join_state = %v, want absent when negative correlation is uncertain", plugin.Data["join_state"])
 	}
 	status := statusRecord(t, records)
-	if status.Data["correlation_lookup_errors"] == nil || status.Data["read_errors"] == nil {
+	if n, _ := status.Data["correlation_lookup_errors"].(int); n == 0 || len(recordsOfKind(records, authPluginLookupKind)) == 0 {
 		t.Error("lookup uncertainty must be durable in status counters and diagnostics")
 	}
 }

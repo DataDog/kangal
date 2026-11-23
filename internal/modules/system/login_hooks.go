@@ -106,7 +106,7 @@ const (
 type loginHookSourceType string
 
 const (
-	sourceCollectionStatus loginHookSourceType = "collection_status"
+	sourceProfilesOutput   loginHookSourceType = "profiles_output"
 	sourceLoginwindowPrefs loginHookSourceType = "loginwindow_preferences"
 	sourceManagedPrefs     loginHookSourceType = "managed_preferences"
 	sourceLoginHook        loginHookSourceType = "login_hook"
@@ -119,7 +119,8 @@ const (
 type loginHookKind string
 
 const (
-	kindStatus        loginHookKind = "status"
+	kindStatus        loginHookKind = collection.StatusRecordKind
+	kindProfiles      loginHookKind = "profiles_output"
 	kindFile          loginHookKind = "file"
 	kindHook          loginHookKind = "hook"
 	kindManagedScript loginHookKind = "managed_script"
@@ -180,7 +181,7 @@ type profilesCommandResult struct {
 
 type hooksStats struct {
 	targetsConsidered      int
-	pathsSkipped           int // absent preference paths
+	pathsExcluded          int // absent preference paths
 	pathErrors             int // preference paths whose Lstat failed otherwise
 	filesSeen              int
 	filesParsed            int
@@ -189,15 +190,16 @@ type hooksStats struct {
 	profilePayloadsEmitted int
 }
 
-func (s hooksStats) populateStatus(data map[string]any) {
-	data["targets_considered"] = s.targetsConsidered
-	data["paths_skipped"] = s.pathsSkipped
-	data["path_errors"] = s.pathErrors
-	data["files_seen"] = s.filesSeen
-	data["files_parsed"] = s.filesParsed
-	data["hooks_emitted"] = s.hooksEmitted
-	data["managed_scripts_emitted"] = s.managedScriptsEmitted
-	data["profile_payloads_emitted"] = s.profilePayloadsEmitted
+// addTo writes the counters to the status record.
+func (s hooksStats) addTo(st *collection.Status) {
+	st.Add("targets_count", s.targetsConsidered)
+	st.Add("paths_excluded", s.pathsExcluded)
+	st.Add("path_errors", s.pathErrors)
+	st.Add("files_count", s.filesSeen)
+	st.Add("files_parsed_count", s.filesParsed)
+	st.Add("hooks_emitted", s.hooksEmitted)
+	st.Add("managed_scripts_emitted", s.managedScriptsEmitted)
+	st.Add("profile_payloads_emitted", s.profilePayloadsEmitted)
 }
 
 type hooksState struct {
@@ -207,50 +209,71 @@ type hooksState struct {
 	profilesParseErr  string
 	deduper           hooksDeduper
 	collectedAt       time.Time
-	homeIssues        []dsclDiscoveryIssue
 	itemFailures      int // emitted records that carry an item failure (D7)
+	plistUnparsed     int // file records whose plist does not decode, bytes kept
 }
 
-// itemFailed reports whether a record carries a surfaced item failure: an
-// acquisition or decode error, or a capped field (D7). Below the top level it
-// walks only the Kangal-built decoded containers (plist, extracted, payload),
-// including their arrays, for example payload.loginscripts[i].filedata_truncated.
-func itemFailed(data map[string]any) bool {
-	for k, v := range data {
+// itemFailure returns the first item failure of a record, in key order: an
+// acquisition error, a value of an unexpected shape, or a capped field (D7).
+// Below the top level it walks only the Kangal-built decoded containers
+// (plist, extracted, payload), including their arrays, for example
+// payload.loginscripts[i].filedata_truncated. A plist_error is not a failure
+// when the record keeps the plist bytes (R4); a cut plist_raw is a failure
+// through plist_raw_truncated.
+func itemFailure(data map[string]any) (key string, value any, ok bool) {
+	for _, k := range slices.Sorted(maps.Keys(data)) {
+		v := data[k]
 		if failureKey(k, v) {
-			return true
+			return k, v, true
 		}
-		if (k == "plist" || k == "extracted" || k == "payload") && containerFailed(v) {
-			return true
+		if k == "plist" || k == "extracted" || k == "payload" {
+			if ck, cv, found := containerFailure(v); found {
+				return ck, cv, true
+			}
 		}
 	}
-	return false
+	return "", nil, false
 }
 
 func failureKey(k string, v any) bool {
 	switch k {
-	case "read_error", "plist_error", "target_read_error", "stat_error", "scripts_parse_error", "filedata_type_issue":
+	case "read_error", "target_read_error", "stat_error", "scripts_parse_error", "filedata_type_issue":
 		return true
 	}
 	return strings.HasSuffix(k, "_truncated") && v == true
 }
 
-func containerFailed(v any) bool {
+func containerFailure(v any) (string, any, bool) {
 	switch n := v.(type) {
 	case map[string]any:
-		for k, child := range n {
-			if failureKey(k, child) || containerFailed(child) {
-				return true
+		for _, k := range slices.Sorted(maps.Keys(n)) {
+			child := n[k]
+			if failureKey(k, child) {
+				return k, child, true
+			}
+			if ck, cv, ok := containerFailure(child); ok {
+				return ck, cv, true
 			}
 		}
 	case []any:
 		for _, child := range n {
-			if containerFailed(child) {
-				return true
+			if ck, cv, ok := containerFailure(child); ok {
+				return ck, cv, true
 			}
 		}
 	}
-	return false
+	return "", nil, false
+}
+
+// itemIssue returns the status issue for one item failure. The kind is the
+// failure key without its _error or _issue suffix; a capped field has the
+// kind field_truncated.
+func itemIssue(path, key string, value any) collection.Issue {
+	if strings.HasSuffix(key, "_truncated") {
+		return collection.Issue{Kind: "field_truncated", Path: path, Error: key + " is true; the record keeps a prefix of the value"}
+	}
+	kind := strings.TrimSuffix(strings.TrimSuffix(key, "_error"), "_issue")
+	return collection.Issue{Kind: kind, Path: path, Error: fmt.Sprint(value)}
 }
 
 type hooksDeduper map[string]struct{}
@@ -272,26 +295,59 @@ func (d hooksDeduper) shouldProcess(path string, fi os.FileInfo) bool {
 	return true
 }
 
+// Stream emits the login hook records, the profiles_output record and one
+// collection_status record. The status record comes from st.Finish on every
+// exit path.
 func (m hooksModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
-	log.Debug().Msg("login_hooks: starting collection")
-
-	targets := m.resolveTargets(ctx)
-	if err := emitHomeDiscoveryFailures(ctx, fn, hooksModuleName, hooksCategory, collectedAt, targets.HomeIssues); err != nil {
-		return err
-	}
-
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      hooksModuleName,
+		Category:    hooksCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
 	state := &hooksState{
 		enableMCXObserved: make(map[string]any),
 		deduper:           newHooksDeduper(),
 		collectedAt:       collectedAt,
-		homeIssues:        targets.HomeIssues,
 	}
+	err := m.stream(ctx, st, state)
+	state.stats.addTo(st)
+	st.Add("item_errors", state.itemFailures)
+	st.Add("plist_unparsed_count", state.plistUnparsed)
+	return st.Finish(ctx, err)
+}
+
+func (m hooksModule) stream(ctx context.Context, st *collection.Status, state *hooksState) error {
+	log.Debug().Msg("login_hooks: starting collection")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	targets := m.resolveTargets(ctx)
+	addHomeDiscovery(st, targets.HomeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, targets.HomeIssues); err != nil {
+		return err
+	}
+
+	// emit marks a record with an item failure as evidence_partial and
+	// records the failure in item_errors and as an issue (R2).
 	emit := func(rec types.Record) error {
-		if itemFailed(rec.Data) {
-			state.itemFailures++
+		key, value, failed := itemFailure(rec.Data)
+		if failed {
+			rec.Data["evidence_partial"] = true
 		}
-		return fn(rec)
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		if failed {
+			state.itemFailures++
+			st.Issue(itemIssue(rec.SourcePath, key, value))
+		}
+		if _, ok := rec.Data["plist_error"]; ok && rec.Data["plist_raw_truncated"] != true {
+			state.plistUnparsed++
+		}
+		return nil
 	}
 
 	allTargets := len(targets.PreferencePaths) + len(targets.ManagedPaths)
@@ -332,13 +388,13 @@ func (m hooksModule) Stream(ctx context.Context, _ *collection.Run, fn func(type
 		return err
 	}
 
-	if err := emitStatusRecord(state, m.profilesDisabled, fn); err != nil {
+	if err := emitProfilesOutput(st, state, m.profilesDisabled); err != nil {
 		return err
 	}
 
 	log.Debug().
 		Int("targets_considered", state.stats.targetsConsidered).
-		Int("paths_skipped", state.stats.pathsSkipped).
+		Int("paths_excluded", state.stats.pathsExcluded).
 		Int("path_errors", state.stats.pathErrors).
 		Int("files_seen", state.stats.filesSeen).
 		Int("files_parsed", state.stats.filesParsed).
@@ -430,7 +486,7 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 	targetDebugEvent(target.Path, target.Scope).Msg("login_hooks: checking preference path")
 	fi, err := os.Lstat(target.Path)
 	if errors.Is(err, fs.ErrNotExist) {
-		state.stats.pathsSkipped++
+		state.stats.pathsExcluded++
 		targetDebugEvent(target.Path, target.Scope).Msg("login_hooks: preference path absent; skipping")
 		return nil
 	}
@@ -966,8 +1022,11 @@ func profilesShowArgs(runAsRoot bool) []string {
 	return args
 }
 
+// profilesBinaryPath is the path of the profiles command.
+const profilesBinaryPath = "/usr/bin/profiles"
+
 func profilesInvocation(args []string) string {
-	return "/usr/bin/profiles " + strings.Join(args, " ")
+	return profilesBinaryPath + " " + strings.Join(args, " ")
 }
 
 // defaultProfilesRunner invokes /usr/bin/profiles, appending -all when running as root.
@@ -977,7 +1036,7 @@ func defaultProfilesRunner(ctx context.Context) profilesCommandResult {
 	invocation := profilesInvocation(args)
 	callCtx, cancel := context.WithTimeout(ctx, hooksCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(callCtx, "/usr/bin/profiles", args...)
+	cmd := exec.CommandContext(callCtx, profilesBinaryPath, args...)
 	cmd.WaitDelay = hooksCmdTimeout / 5
 	stdoutBuf := newCappedBuffer(profilesMaxBytes)
 	stderrBuf := newCappedBuffer(profilesMaxBytes)
@@ -1157,7 +1216,7 @@ func payloadProfileRecord(payload map[string]any, payloadType, walkPath string, 
 	if !state.profilesRes.InvokedAt.IsZero() {
 		data["profiles_invoked_at"] = state.profilesRes.InvokedAt.UTC().Format(time.RFC3339Nano)
 	}
-	return systemRecord(state.collectedAt, state.collectedAt, "profiles command collection time", "/usr/bin/profiles", data)
+	return systemRecord(state.collectedAt, state.collectedAt, "profiles command collection time", profilesBinaryPath, data)
 }
 
 func sanitizeProfilePayload(payload map[string]any) map[string]any {
@@ -1207,21 +1266,55 @@ func sanitizeScriptItem(item map[string]any) map[string]any {
 	return out
 }
 
-func emitStatusRecord(state *hooksState, commandDisabled bool, fn func(types.Record) error) error {
-	data := map[string]any{
-		"source_type": string(sourceCollectionStatus),
-		"record_kind": string(kindStatus),
+// emitProfilesOutput emits the profiles_output evidence record and writes
+// the profiles outcome to the status (U2). A failed command goes to
+// source_errors["profiles"]. When the command printed no usable output, it
+// also gets a collection_error record (R2). A cut output is an issue, and the
+// record gets evidence_partial. An output that does not decode as a plist
+// counts in profiles_output_unparsed_count, because the record keeps the
+// output (R4).
+func emitProfilesOutput(st *collection.Status, state *hooksState, commandDisabled bool) error {
+	res := state.profilesRes
+	if !commandDisabled && res.Attempted {
+		invocation := cmp.Or(res.Invocation, "profiles")
+		if res.StdoutTruncated {
+			st.Issue(collection.Issue{Kind: "output_truncated", Path: invocation,
+				Error: fmt.Sprintf("profiles stdout is larger than %d bytes; the profiles_output record keeps the first %d bytes", profilesMaxBytes, profilesMaxBytes)})
+		}
+		if res.StderrTruncated {
+			st.Issue(collection.Issue{Kind: "output_truncated", Path: invocation,
+				Error: fmt.Sprintf("profiles stderr is larger than %d bytes; the profiles_output record keeps the first %d bytes", profilesMaxBytes, profilesMaxBytes)})
+		}
+		unparsed := 0
+		if state.profilesParseErr != "" && !res.StdoutTruncated {
+			unparsed = 1
+		}
+		st.Add("profiles_output_unparsed_count", unparsed)
+		if res.err != nil {
+			usable := strings.TrimSpace(res.Stdout) != "" && state.profilesParseErr == ""
+			if usable {
+				st.SourceError("profiles", "run: "+res.err.Error())
+			} else if err := st.SourceFailure("profiles", profilesBinaryPath, "run", res.err); err != nil {
+				return err
+			}
+		} else if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
+			// A5: stderr of a command that succeeded loses no evidence.
+			st.Issue(collection.Issue{Kind: "stderr", Path: invocation, Error: stderr})
+		}
 	}
-	state.stats.populateStatus(data)
-	addProfilesStatus(data, commandDisabled, state.profilesRes)
+
+	data := map[string]any{
+		"source_type": string(sourceProfilesOutput),
+		"record_kind": string(kindProfiles),
+	}
+	addProfilesStatus(data, commandDisabled, res)
 	if state.profilesParseErr != "" {
 		data["profiles_output_plist_error"] = state.profilesParseErr
 	}
-	// partial: any failure surfaced in this run (OUT-4, D4).
-	lost := addHomeDiscoveryOutcome(data, state.homeIssues)
-	data["partial"] = lost || state.itemFailures > 0 || state.profilesParseErr != "" ||
-		(!commandDisabled && (state.profilesRes.err != nil || state.profilesRes.StdoutTruncated || state.profilesRes.StderrTruncated))
-	return fn(systemRecord(state.collectedAt, state.collectedAt, "login hooks collection status", "", data))
+	if data["profiles_output_truncated"] == true || data["profiles_command_stderr_truncated"] == true {
+		data["evidence_partial"] = true
+	}
+	return st.Emit(systemRecord(state.collectedAt, state.collectedAt, "profiles command collection time", profilesBinaryPath, data))
 }
 
 func addProfilesStatus(data map[string]any, commandDisabled bool, res profilesCommandResult) {

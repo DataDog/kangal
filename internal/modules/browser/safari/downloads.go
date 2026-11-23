@@ -7,6 +7,7 @@ package safari
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,13 +16,16 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 type downloadsModule struct{}
 
-func (downloadsModule) Name() string        { return "safari_downloads" }
+const downloadsModuleName = "safari_downloads"
+
+func (downloadsModule) Name() string        { return downloadsModuleName }
 func (downloadsModule) Description() string { return "Safari Downloads history (Downloads.plist)" }
 func (downloadsModule) Category() string    { return "browser" }
 
@@ -77,101 +81,103 @@ func hasKeySuffix(key, suffix string) bool {
 	return false
 }
 
-// Stream implements the registry.Module streaming contract by calling fn for each record.
-func (downloadsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
-	log.Debug().
-		Msg("safari_downloads: starting collection")
+// Stream implements the registry.Module streaming contract by calling fn for
+// each record. It ends with one collection_status record.
+func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	log.Debug().Msg("safari_downloads: starting collection")
 
 	iter := newUserIterator()
+	r := newSafariRun(run, downloadsModuleName, iter.Hostname, fn)
+	r.st.Add("downloads_emitted", 0)
+	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
+	r.st.Add("artifacts_excluded", 0)
+	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_downloads: built home list")
 
-	usersProcessed := 0
-	streamErr := iter.ForEach(ctx, func(home, username, hostname string) error {
-		usersProcessed++
+	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
 		p := filepath.Join(home, "Library", "Safari", "Downloads.plist")
-		if err := streamPlistFile(p, hostname, username, fn); err != nil {
-			log.Debug().Err(err).Str("plist", p).Str("user", username).Msg("safari_downloads: user collection failed")
-			return err
-		}
-		log.Debug().Str("plist", p).Str("user", username).Msg("safari_downloads: processed downloads plist")
-		return nil
+		return streamPlistFile(r, p, username)
 	})
-
-	log.Debug().Int("users_processed", usersProcessed).Msg("safari_downloads: finished iterating users")
-	return streamErr
+	return r.st.Finish(ctx, streamErr)
 }
 
-// streamPlistFile processes a single Downloads.plist file by calling fn for each record.
-func streamPlistFile(path, hostname, username string, fn func(types.Record) error) error {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil
+// streamPlistFile processes a single Downloads.plist file. A stat, open or
+// read failure is a failed source, and the module still emits a metadata
+// record for the file. When the bytes do not decode, the metadata record
+// keeps them (R16). Only sink errors are returned.
+func streamPlistFile(r *safariRun, path, username string) error {
+	fi, ok, err := r.statArtifact(path)
+	if !ok {
+		return err
 	}
 
-	builder := newRecordBuilder("safari_downloads")
-	root, err := decodePlist(path)
+	builder := newRecordBuilder(downloadsModuleName)
+	metadata := func(add func(data map[string]any)) error {
+		rec := builder.buildMetadataRecord(path, r.hostname, username, fi)
+		if add != nil {
+			add(rec.Data)
+		}
+		return r.emitCounted("metadata_emitted", rec)
+	}
+	root, raw, err := decodePlist(path)
 	if err != nil {
-		log.Debug().Err(err).Str("plist", path).Msg("safari_downloads: decode failed; emitting metadata only")
-		return fn(builder.buildMetadataRecord(path, hostname, username, fi))
+		if !plistKeepsBytes(err) {
+			if err := r.sourceFailed(path, plistStage(err), err); err != nil {
+				return err
+			}
+			return metadata(nil)
+		}
+		return r.plistFailure(path, err, metadata)
 	}
 	log.Debug().Str("plist", path).Msg("safari_downloads: decoded plist successfully")
 
+	emit := r.counted("downloads_emitted")
 	switch rv := root.(type) {
 	case []any:
-		return streamArrayItems(rv, path, hostname, username, fi, fn)
+		return streamArrayItems(rv, path, r.hostname, username, fi, emit)
 	case map[string]any:
-		return streamDictItems(rv, path, hostname, username, fi, fn)
+		return streamDictItems(r, rv, path, username, fi, emit)
 	default:
-		return fn(builder.buildMetadataRecord(path, hostname, username, fi))
+		r.unsupportedSchema(path, fmt.Sprintf("the plist root is %T, want an array or a dictionary", root))
+		return metadata(func(data map[string]any) { browser.AddUnparsedBytes(data, "plist", raw, nil) })
 	}
 }
 
 // streamArrayItems processes plist array items by calling fn for each record.
 func streamArrayItems(items []any, path, hostname, username string, fi os.FileInfo, fn func(types.Record) error) error {
-	proc := newPlistProcessor("safari_downloads", path, hostname, username)
+	proc := newPlistProcessor(downloadsModuleName, path, hostname, username)
 	timePicker := func(flat map[string]any) (time.Time, string) {
 		return pickDownloadTime(flat, fi.ModTime().UTC())
 	}
 	return proc.streamArray(items, timePicker, fn)
 }
 
-// streamDictItems processes plist dictionary items by calling fn for each record.
-func streamDictItems(dict map[string]any, path, hostname, username string, fi os.FileInfo, fn func(types.Record) error) error {
+// streamDictItems processes plist dictionary items by calling fn for each
+// record. It uses the first known container key. A container that is not an
+// array gives an unsupported_schema issue, and the module then emits the
+// whole dictionary as one flat record.
+func streamDictItems(r *safariRun, dict map[string]any, path, username string, fi os.FileInfo, fn func(types.Record) error) error {
 	candidates := []string{"DownloadHistory", "History", "Root"}
+	proc := newPlistProcessor(downloadsModuleName, path, r.hostname, username)
+	timePicker := func(flat map[string]any) (time.Time, string) {
+		return pickDownloadTime(flat, fi.ModTime().UTC())
+	}
 
 	for _, containerKey := range candidates {
-		if err := tryStreamContainer(dict, containerKey, path, hostname, username, fi, fn); err != nil {
-			return err
+		value, ok := dict[containerKey]
+		if !ok {
+			continue
 		}
-		// If container was found and processed, we're done
-		if _, ok := dict[containerKey]; ok {
-			return nil
+		if _, isArray := value.([]any); !isArray {
+			r.unsupportedSchema(path, fmt.Sprintf("the %s value is %T, want an array", containerKey, value))
+			break
 		}
+		return proc.streamArrayWithContainer(dict, containerKey, timePicker, fn)
 	}
 
-	// No container found; flatten the entire dict as one record
-	return streamFlatDict(dict, path, hostname, username, fi, fn)
-}
-
-// tryStreamContainer attempts to process items from a container key by calling fn for each record.
-func tryStreamContainer(dict map[string]any, containerKey, path, hostname, username string, fi os.FileInfo, fn func(types.Record) error) error {
-	proc := newPlistProcessor("safari_downloads", path, hostname, username)
-	timePicker := func(flat map[string]any) (time.Time, string) {
-		return pickDownloadTime(flat, fi.ModTime().UTC())
-	}
-	return proc.streamArrayWithContainer(dict, containerKey, timePicker, fn)
-}
-
-// streamFlatDict processes a flat dictionary by calling fn for the single record.
-func streamFlatDict(dict map[string]any, path, hostname, username string, fi os.FileInfo, fn func(types.Record) error) error {
+	// No usable container; flatten the entire dict as one record.
 	flat := map[string]any{}
 	flattenAny("", dict, flat)
-
-	proc := newPlistProcessor("safari_downloads", path, hostname, username)
-	timePicker := func(flat map[string]any) (time.Time, string) {
-		return pickDownloadTime(flat, fi.ModTime().UTC())
-	}
-
-	rec := proc.processFlattened(flat, timePicker)
-	return fn(rec)
+	return fn(proc.processFlattened(flat, timePicker))
 }

@@ -26,7 +26,7 @@ import (
 
 const (
 	filesystemQueueCapacity = 64
-	filesystemIssueLimit    = 256
+	filesystemIssueLimit    = collection.MaxStatusIssues
 )
 
 var (
@@ -80,7 +80,7 @@ type filesystemDelivery struct {
 type filesystemConsumerStats struct {
 	routedCandidates     int
 	prunedDirectories    int
-	symlinksNotFollowed  int
+	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
 	backpressureEvents   int
@@ -337,7 +337,16 @@ func (s *filesystemSource) Prepare(ctx context.Context) error {
 	s.prepared = true
 	s.mu.Unlock()
 
-	if err := errors.Join(context.Cause(ctx), context.Cause(s.ctx)); err != nil {
+	// A Prepare that fails only because the caller or the collection context
+	// is cancelled is not a source failure (R12). Return the cancellation,
+	// not a PrepareError.
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, errFilesystemLastRelease) {
+		return cause
+	}
+	if err := context.Cause(s.ctx); err != nil {
 		summary := collection.FilesystemSummary{
 			QueueCapacity: cap(s.consumers[0].queue),
 			PrepareError:  err.Error(),
@@ -832,12 +841,10 @@ func (s *filesystemSource) captureSymlinkNotFollowed(root, path string, rootInte
 			!s.filesystemAnyInterestObservesEntry(root, path, false, consumer.interests, rootInterestMask) {
 			continue
 		}
-		consumer.stats.symlinksNotFollowed++
-		s.addIssue(consumer, collection.FilesystemIssue{
-			Kind:  collection.FilesystemIssueSymlinkNotFollowed,
-			Path:  path,
-			Error: "symlink target was not followed",
-		}, nil, false)
+		// Kangal does not follow a symlink, by design. The link stays a
+		// candidate or timeline event. The walker only counts it. It is not
+		// an issue.
+		consumer.stats.symlinksExcluded++
 	}
 }
 
@@ -1500,8 +1507,7 @@ func (s *filesystemSource) addIssue(
 	streamCoverage bool,
 ) {
 	consumer.stats.issueCount++
-	if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed &&
-		streamCoverage &&
+	if streamCoverage &&
 		slices.Contains(consumer.interests, collection.FilesystemInterestTimeline) {
 		coverageError := collection.NewFilesystemCoverageError(issue, candidate)
 		// A detached consumer or canceled collection cannot accept more durable
@@ -1510,19 +1516,6 @@ func (s *filesystemSource) addIssue(
 	}
 	if len(consumer.stats.issues) < s.issueLimit {
 		consumer.stats.issues = append(consumer.stats.issues, issue)
-		return
-	}
-	if issue.Kind == collection.FilesystemIssueSymlinkNotFollowed {
-		return
-	}
-	// Expected no-follow signals can be numerous during a broad walk. Let a
-	// later coverage or observation failure displace one of those details while
-	// the exact total and symlink counts remain unchanged.
-	for index, retained := range consumer.stats.issues {
-		if retained.Kind == collection.FilesystemIssueSymlinkNotFollowed {
-			consumer.stats.issues[index] = issue
-			return
-		}
 	}
 }
 
@@ -1543,7 +1536,7 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary := base.Clone()
 		summary.RoutedCandidates = stats.routedCandidates
 		summary.PrunedDirectories = stats.prunedDirectories
-		summary.SymlinksNotFollowed = stats.symlinksNotFollowed
+		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
 		summary.QueueCapacity = cap(consumer.queue)

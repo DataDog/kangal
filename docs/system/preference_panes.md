@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Bundle files, property lists, file identity, and reported code-signing metadata<br>
 **Default paths**: `/System/Library/PreferencePanes/`, `/Library/PreferencePanes/`, and each discovered local user's `~/Library/PreferencePanes/`<br>
 **Source code**: `internal/modules/system/preference_panes.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -33,9 +33,41 @@ One matching immediate directory entry. For a link, an observation failure, or a
 
 One source-scope result, including an empty, missing, or unreadable root.
 
+### `collection_error`
+
+One failed source: a root that Kangal could not open or read completely, or a failed home discovery source. `data.source` names the source (the root path or `home_discovery`). `data.path` gives the path, and `data.error` gives the error text.
+
+The error text starts with the stage that failed:
+
+- For a root: `open`, `stat`, `read`, `verify` or `close`, for example `open: …`.
+- For home discovery: `run` or `decode` for `dscl` (path `directory_service`), and `read directory`, `identity`, `verify` or `close` for `/Users`.
+
+An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
+
+The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record keeps the observation.
+
 ### `collection_status`
 
-Final counters and coverage state. Acquisition, cancellation, encoding, or output failure can prevent it.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
+
+This module adds:
+
+| Field | Meaning |
+|---|---|
+| `roots_count` | Selected roots: the fixed roots and one root for each discovered home. |
+| `roots_scanned_count` | Roots that Kangal opened safely. |
+| `roots_excluded` | Roots that do not exist. An absent root does not set `partial`. |
+| `entries_count` | All immediate entries in the scanned roots. |
+| `matched_entries_count` | Entries with the `.prefPane` suffix. |
+| `bundles_emitted` | `bundle` records written. |
+| `evidence_partial_emitted` | `bundle` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
+| `source_read_errors` | Root open, integrity, read or close failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
+| `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
+| `chunks_emitted` | `evidence_chunk` records written for large records. |
+| `enrichment_failed_count` | `bundle` records whose executable hash, code signing or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+
+A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
 ### `evidence_chunk`
 
@@ -84,7 +116,7 @@ Host name; can be empty without a run.
 
 **Source:** Record construction
 
-Account for a user root, or observed owner for a bundle in another root. This is not actor attribution. Final status uses an empty string.
+Account for a user root, or observed owner for a bundle in another root. This is not actor attribution. The `collection_status` record has no username.
 
 ### `collected`
 
@@ -96,19 +128,19 @@ Time when Kangal builds the record.
 
 **Source:** Record construction
 
-Bundle entry modification time when available, otherwise collection time. Source-root status uses time of collection; final and home-discovery status use collection start time. Chunks and summaries copy the parent time. These times do not prove installation or execution.
+Bundle entry modification time when available, otherwise collection time. Source-root status records use collection time. Home-discovery status uses collection start time. The `collection_error` record uses the time the module started. The `collection_status` record uses the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
 
 ### `event_time_desc`
 
 **Source:** Record construction
 
-`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Status uses `collection start time` or `collection time` according to its scope.
+`bundle entry modification time; not installation or execution time` or `collection time; source modification time unavailable` for bundles. Source status uses `collection start time` or `collection time` according to its scope. The `collection_error` record uses `collection_time (source error)`. The `collection_status` record uses `collection_time (status record)`.
 
 ### `source_path`
 
 **Source:** Record construction
 
-Unresolved source path; not included when empty, including final status.
+Unresolved source path; not included when empty, as in the `collection_status` record.
 
 ### `tool`
 
@@ -132,13 +164,13 @@ Record fields described below.
 
 **Source:** Record role
 
-`bundle`, `source_status`, `collection_status`, or `evidence_chunk`.
+`bundle`, `source_status`, `collection_error`, `collection_status`, or `evidence_chunk`.
 
 ### `data.scope`
 
 **Source:** Selected root
 
-`builtin`, `system`, `user`, `home_discovery`, or final `collection`.
+`builtin`, `system`, `user`, or `home_discovery`.
 
 ### `data.source_entry`
 
@@ -146,11 +178,11 @@ Record fields described below.
 
 Bundle entry; also included on some root failures.
 
-### `data.partial`
+### `data.evidence_partial`
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition, parsing, or assessment is not full.
+Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, or a bundle symbolic link that Kangal does not follow does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.errors`
 
@@ -204,7 +236,7 @@ Optional diagnostic object for an ancestor link. Kangal does not observe the exe
 
 **Source:** Shared SHA-1 service
 
-Full-stream digest after safe observation and hashing. Null until a digest is available.
+Full-stream digest after safe observation and hashing. Null until a digest is available. A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.code_signing`
 
@@ -1338,73 +1370,25 @@ Always `execute` when assessment runs.
 
 **Source:** Acquisition result
 
-Source: `empty`, `absent`, `unavailable`, or `partial`. Final: `complete` or `partial`. A final result without errors and with zero bundles means no matching entry was found in the selected roots. Missing roots alone do not make collection partial. Without final status, coverage is unknown.
+The outcome of one source in a `source_status` record: `empty`, `absent`, `unavailable`, or `partial`.
 
 ### `data.error`
 
 **Source:** Acquisition failure
 
-Optional on source or final status; absent without a failure.
+The error text in a `source_status` or `collection_error` record. A `source_status` record without a failure has no `error`.
 
-### `data.source_roots`
+### `data.source`
 
-**Source:** Final collection counters
+**Source:** Acquisition failure
 
-Selected roots.
+The failed source in a `collection_error` record: the root path, or `home_discovery`.
 
-### `data.roots_scanned`
+### `data.path`
 
-**Source:** Final collection counters
+**Source:** Acquisition failure
 
-Safely opened roots.
-
-### `data.roots_absent`
-
-**Source:** Final collection counters
-
-Absent roots.
-
-### `data.source_entries`
-
-**Source:** Final collection counters
-
-All immediate entries.
-
-### `data.matched_entries`
-
-**Source:** Final collection counters
-
-Suffix-matched entries.
-
-### `data.bundle_records`
-
-**Source:** Final collection counters
-
-Successfully delivered bundles.
-
-### `data.partial_records`
-
-**Source:** Final collection counters
-
-Bundles with evidence gaps.
-
-### `data.source_errors`
-
-**Source:** Final collection counters
-
-Root open, integrity, read, or close failures.
-
-### `data.home_discovery_errors`
-
-**Source:** Final collection counters
-
-Account or home-discovery errors.
-
-### `data.evidence_chunk_records`
-
-**Source:** Final collection counters
-
-Successfully delivered child chunks.
+The path of the failed source in a `collection_error` record.
 
 ### `data.evidence_chunked`
 
@@ -1537,6 +1521,7 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "spctl assessment for \"/System/Library/PreferencePanes/Security.prefPane\": exit status 3: /System/Library/PreferencePanes/Security.prefPane: rejected (the code is valid but does not seem to be an app)"
     ],
+    "evidence_partial": true,
     "executable_file": {
       "integrity_issues": null,
       "metadata": {
@@ -1639,7 +1624,6 @@ These are selected-field excerpts from existing examples. No current same-run pr
       "assessment_status": "unsupported_target",
       "assessment_target": "/System/Library/PreferencePanes/Security.prefPane"
     },
-    "partial": true,
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
@@ -1699,13 +1683,13 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "open plugin path component \"Contents\": no such file or directory"
     ],
+    "evidence_partial": true,
     "executable_file": null,
     "executable_sha1": null,
     "info_plist": null,
     "info_plist_file": null,
     "info_plist_sha1": null,
     "notarization": null,
-    "partial": true,
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
@@ -1747,30 +1731,37 @@ These are selected-field excerpts from existing examples. No current same-run pr
 
 ### Collection status
 
+The example paths are placeholders.
+
 ```json
 {
   "module": "preference_panes",
   "category": "system",
-  "username": "",
-  "collected": "2026-10-06T14:01:07.230994Z",
+  "collected": "2026-10-06T14:01:05.450561Z",
   "event_time": "2026-10-06T14:01:05.450561Z",
-  "event_time_desc": "collection start time",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "bundle_records": 40,
-    "evidence_chunk_records": 0,
+    "bundles_emitted": 40,
+    "chunks_emitted": 0,
+    "entries_count": 40,
+    "evidence_partial_emitted": 40,
     "home_discovery_errors": 0,
-    "matched_entries": 40,
-    "partial_records": 40,
+    "matched_entries_count": 40,
+    "partial": true,
     "record_kind": "collection_status",
-    "roots_absent": 0,
-    "roots_scanned": 3,
-    "scope": "collection",
-    "source_entries": 40,
-    "source_errors": 2,
-    "source_roots": 5,
-    "status": "partial"
+    "records_emitted": 44,
+    "roots_count": 5,
+    "roots_excluded": 0,
+    "roots_scanned_count": 3,
+    "source_errors": {
+      "/Users/example/Library/PreferencePanes": "open: open plugin path component \"Library\": operation not permitted",
+      "/Users/other/Library/PreferencePanes": "open: open plugin path component \"Library\": operation not permitted"
+    },
+    "source_issue_count": 0,
+    "source_read_errors": 2,
+    "termination": "completed"
   }
 }
 ```

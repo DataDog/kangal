@@ -31,11 +31,10 @@ import (
 type ideAutomation struct{}
 
 const (
-	ideAutomationModuleName       = "ide_automation"
-	ideAutomationCategory         = "apps"
-	ideArtifactRetainedBytes      = 8 << 20
-	ideArtifactReadBufferBytes    = 64 << 10
-	ideAutomationStatusSourceType = "collection_status"
+	ideAutomationModuleName    = "ide_automation"
+	ideAutomationCategory      = "apps"
+	ideArtifactRetainedBytes   = 8 << 20
+	ideArtifactReadBufferBytes = 64 << 10
 
 	idePartialObservationRequiredMetadata = collection.FilesystemMetadataDevice |
 		collection.FilesystemMetadataInode
@@ -66,33 +65,36 @@ type ideAutomationStats struct {
 	symlinks            int
 	nonRegular          int
 	readErrors          int
-	parseErrors         int
+	contentUnparsed     int
 	truncatedFiles      int
 	integrityIssueCount int
 }
 
-type ideAutomationCallbackError struct{ err error }
-
-func (e ideAutomationCallbackError) Error() string { return e.err.Error() }
-func (e ideAutomationCallbackError) Unwrap() error { return e.err }
-
 // Stream consumes the module's pre-registered IDE candidate route. Discovery
 // belongs to the shared Darwin filesystem provider; this module only reads,
-// parses, and emits the candidates it receives.
+// parses, and emits the candidates it receives. The last record is always the
+// collection_status record, except after a sink failure.
 func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("ide_automation: starting collection")
 
 	stats := &ideAutomationStats{}
-	hostname := ""
+	snapshot := collection.Snapshot{}
 	if run != nil {
-		hostname = run.Snapshot().Hostname()
+		snapshot = run.Snapshot()
+	}
+	hostname := snapshot.Hostname()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       ideAutomationModuleName,
+		Category:     ideAutomationCategory,
+		Hostname:     hostname,
+		CollectionID: snapshot.CollectionID(),
+	}, fn)
+	if ctx.Err() != nil {
+		return finishIDEAutomation(ctx, st, stats, nil)
 	}
 	handle, err := run.Filesystem(ia.Name())
 	if err != nil {
-		if statusErr := emitIDEAutomationStatus(fn, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
-			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
-		}
-		return err
+		return ideAutomationSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	summary, consumeErr := handle.Consume(ctx, collection.FilesystemCallbacks{Candidate: func(candidate collection.FilesystemCandidate) error {
@@ -106,41 +108,70 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 			return err
 		}
 		stats.apply(outcome)
-		if err := fn(outcome.record); err != nil {
-			return ideAutomationCallbackError{err: err}
+		if err := st.Emit(outcome.record); err != nil {
+			return err
 		}
 		stats.evidenceRecords++
 		return nil
 	}})
-	var callbackErr ideAutomationCallbackError
-	if errors.As(consumeErr, &callbackErr) || errors.Is(consumeErr, context.Canceled) || errors.Is(consumeErr, context.DeadlineExceeded) {
-		return consumeErr
+	// A walker prepare or walk failure goes only to
+	// source_errors["filesystem"]. The provider owns it, so this module
+	// writes no collection_error record for it.
+	st.AddFilesystemSummary(summary)
+	var sinkErr *collection.SinkError
+	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		return finishIDEAutomation(ctx, st, stats, consumeErr)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
 	if consumeErr != nil {
-		return consumeErr
-	}
-	if err := emitIDEAutomationStatus(fn, hostname, summary, stats, ""); err != nil {
-		return fmt.Errorf("emit collection status: %w", err)
+		return ideAutomationSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
 
 	log.Debug().
-		Int("candidates", stats.candidates).
-		Int("evidence_records", stats.evidenceRecords).
+		Int("candidates_count", stats.candidates).
+		Int("evidence_emitted", stats.evidenceRecords).
 		Int("observation_errors", stats.observationErrors).
-		Int("symlink_records", stats.symlinks).
-		Int("non_regular_records", stats.nonRegular).
+		Int("symlinks_emitted", stats.symlinks).
+		Int("non_regular_emitted", stats.nonRegular).
 		Int("read_errors", stats.readErrors).
-		Int("parse_errors", stats.parseErrors).
-		Int("truncated_files", stats.truncatedFiles).
-		Int("integrity_issue_count", stats.integrityIssueCount).
+		Int("content_unparsed_count", stats.contentUnparsed).
+		Int("truncated_files_skipped", stats.truncatedFiles).
+		Int("integrity_errors", stats.integrityIssueCount).
 		Int("source_issue_count", summary.IssueCount).
 		Int("backpressure_events", summary.BackpressureEvents).
 		Msg("ide_automation: collection complete")
-	return nil
+	return finishIDEAutomation(ctx, st, stats, nil)
+}
+
+// ideAutomationSourceFailure records a failed stage of the shared filesystem
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is sourceErr.
+func ideAutomationSourceFailure(
+	ctx context.Context,
+	st *collection.Status,
+	stats *ideAutomationStats,
+	stage string,
+	sourceErr error,
+) error {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("ide_automation: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
+		return finishIDEAutomation(ctx, st, stats, err)
+	}
+	return finishIDEAutomation(ctx, st, stats, sourceErr)
+}
+
+// finishIDEAutomation adds the module counters and writes the status record.
+func finishIDEAutomation(ctx context.Context, st *collection.Status, stats *ideAutomationStats, err error) error {
+	st.Add("candidates_count", stats.candidates)
+	st.Add("evidence_emitted", stats.evidenceRecords)
+	st.Add("observation_errors", stats.observationErrors)
+	st.Add("symlinks_emitted", stats.symlinks)
+	st.Add("non_regular_emitted", stats.nonRegular)
+	st.Add("read_errors", stats.readErrors)
+	st.Add("content_unparsed_count", stats.contentUnparsed)
+	st.Add("truncated_files_skipped", stats.truncatedFiles)
+	st.Add("integrity_errors", stats.integrityIssueCount)
+	return st.Finish(ctx, err)
 }
 
 type ideCandidateOutcome struct {
@@ -168,7 +199,7 @@ func (s *ideAutomationStats) apply(outcome ideCandidateOutcome) {
 		s.readErrors++
 	}
 	if outcome.parseError {
-		s.parseErrors++
+		s.contentUnparsed++
 	}
 	if outcome.truncated {
 		s.truncatedFiles++
@@ -700,76 +731,6 @@ func ideIdentityMap(identity collection.FileIdentity) map[string]any {
 		"ctime_sec": identity.CTimeSec, "ctime_nsec": identity.CTimeNsec,
 		"btime_sec": identity.BTimeSec, "btime_nsec": identity.BTimeNsec,
 	}
-}
-
-func filesystemSummaryHasSourceFailure(summary collection.FilesystemSummary) bool {
-	return summary.PrepareError != "" || summary.WalkError != ""
-}
-
-func filesystemSummaryIsPartial(summary collection.FilesystemSummary) bool {
-	if filesystemSummaryHasSourceFailure(summary) || summary.IssueCount > summary.SymlinksNotFollowed {
-		return true
-	}
-	for _, issue := range summary.Issues {
-		if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed {
-			return true
-		}
-	}
-	return false
-}
-
-func emitIDEAutomationStatus(fn func(types.Record) error, hostname string, summary collection.FilesystemSummary, stats *ideAutomationStats, acquisitionError string) error {
-	now := time.Now().UTC()
-	issues := make([]map[string]any, 0, len(summary.Issues))
-	for _, issue := range summary.Issues {
-		issues = append(issues, map[string]any{
-			"kind":  issue.Kind,
-			"path":  issue.Path,
-			"error": issue.Error,
-		})
-	}
-	data := map[string]any{
-		"record_kind":              ideAutomationStatusSourceType,
-		"source_type":              ideAutomationStatusSourceType,
-		"source_roots":             summary.Roots,
-		"source_entries":           summary.SourceEntries,
-		"source_directories":       summary.SourceDirectories,
-		"routed_candidates":        summary.RoutedCandidates,
-		"pruned_directories":       summary.PrunedDirectories,
-		"symlinks_not_followed":    summary.SymlinksNotFollowed,
-		"source_issue_count":       summary.IssueCount,
-		"source_issues":            issues,
-		"source_issues_truncated":  summary.IssuesTruncated,
-		"queue_capacity":           summary.QueueCapacity,
-		"backpressure_events":      summary.BackpressureEvents,
-		"backpressure_duration_ms": summary.BackpressureDuration.Milliseconds(),
-		"prepare_error":            summary.PrepareError,
-		"walk_error":               summary.WalkError,
-		"acquisition_error":        acquisitionError,
-		"candidates_processed":     stats.candidates,
-		"evidence_records":         stats.evidenceRecords,
-		"observation_errors":       stats.observationErrors,
-		"symlink_records":          stats.symlinks,
-		"non_regular_records":      stats.nonRegular,
-		"read_errors":              stats.readErrors,
-		"parse_errors":             stats.parseErrors,
-		"truncated_files":          stats.truncatedFiles,
-		"integrity_issue_count":    stats.integrityIssueCount,
-		"partial": acquisitionError != "" || summary.PrepareError != "" || summary.WalkError != "" ||
-			filesystemSummaryIsPartial(summary) || stats.observationErrors > 0 || stats.nonRegular > 0 || stats.readErrors > 0 ||
-			stats.parseErrors > 0 || stats.truncatedFiles > 0 || stats.integrityIssueCount > 0,
-	}
-	return fn(types.Record{
-		Module:        ideAutomationModuleName,
-		Category:      ideAutomationCategory,
-		Hostname:      hostname,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time (status record)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
 }
 
 // stripJSONCComments returns a copy of b with JavaScript-style comments

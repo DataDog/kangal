@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,13 +45,9 @@ type emondSourceType string
 const (
 	emondSourceRuleFile     emondSourceType = "rule_file"
 	emondSourceClientMarker emondSourceType = "client_marker"
-	emondSourceStatus       emondSourceType = "collection_status"
 )
 
-const (
-	emondKindFile   = "file"
-	emondKindStatus = "status"
-)
+const emondKindFile = "file"
 
 type emondModule struct{}
 
@@ -85,22 +82,37 @@ var emondTargetsResolver = func() emondTargets {
 	}
 }
 
-// emondStats accumulates collection counters surfaced in the status record so
-// an empty result (the common, expected case for emond) is still documented.
+// emondStats holds the provenance counters of the status record. They show
+// that a run checked each source, so an empty result (the common case for
+// emond) is a clean result and not a gap.
 type emondStats struct {
-	dirsScanned      int
-	dirsAbsent       int
-	ruleFiles        int
-	clientMarkers    int
-	subdirsRecursed  int
-	unreadableFiles  int
-	plistParseErrors int
-	symlinks         int
-	dirErrors        []map[string]any
+	dirsScanned     int
+	dirsAbsent      int
+	ruleFiles       int
+	clientMarkers   int
+	subdirsRecursed int
+	unreadableFiles int
+	plistUnparsed   int
+	symlinks        int
+	dirErrors       int
+	depthSkipped    int
 }
 
-func (s *emondStats) addDirError(dir, errMsg string) {
-	s.dirErrors = append(s.dirErrors, map[string]any{"dir": dir, "error": errMsg})
+// addTo writes the counters to the status. A read error or a directory left
+// out by the depth limit sets partial (U6). An unparsed rule plist keeps its
+// raw content, so it does not set partial (R4).
+func (s *emondStats) addTo(st *collection.Status) {
+	st.Add("dirs_scanned_count", s.dirsScanned)
+	st.Add("dirs_excluded", s.dirsAbsent)
+	st.Add("subdirs_recursed_count", s.subdirsRecursed)
+	st.Add("rule_files_emitted", s.ruleFiles)
+	st.Add("client_markers_emitted", s.clientMarkers)
+	st.Add("symlinks_count", s.symlinks)
+	st.Add("read_errors", s.unreadableFiles)
+	st.Add("error_records_emitted", s.dirErrors)
+	st.Add("plist_unparsed_count", s.plistUnparsed)
+	st.Add("depth_limit_skipped", s.depthSkipped)
+	st.Add("symlink_dirs_excluded", 0)
 }
 
 // emondWalk carries the state that is invariant across a single collection run.
@@ -110,21 +122,38 @@ type emondWalk struct {
 	collectedAt time.Time
 	seen        map[string]struct{}
 	stats       *emondStats
-	fn          func(types.Record) error
+	st          *collection.Status
 }
 
 func (m emondModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+	collectedAt := time.Now().UTC()
 	w := &emondWalk{
-		collectedAt: time.Now().UTC(),
+		collectedAt: collectedAt,
 		seen:        map[string]struct{}{},
 		stats:       &emondStats{},
-		fn:          fn,
+		st: collection.NewStatus(collection.StatusEnvelope{
+			Module:      emondModuleName,
+			Category:    emondCategory,
+			Hostname:    cachedHostname(),
+			CollectedAt: collectedAt,
+		}, fn),
 	}
 	log.Debug().Msg("emond: starting collection")
 
 	targets := emondTargetsResolver()
 	log.Debug().Msg("emond: resolved sources")
+	w.st.Set("rules_dirs", targets.RulesDirs)
+	w.st.Set("clients_dirs", targets.ClientsDirs)
 
+	err := w.walkTargets(ctx, targets)
+	w.stats.addTo(w.st)
+	log.Debug().Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("rule_files", w.stats.ruleFiles).Int("client_markers", w.stats.clientMarkers).Int("unreadable_files", w.stats.unreadableFiles).Int("plist_unparsed", w.stats.plistUnparsed).Int("symlinks", w.stats.symlinks).Msg("emond: finished collection")
+	return w.st.Finish(ctx, err)
+}
+
+// walkTargets walks every configured directory. It stops on cancellation or
+// a sink failure.
+func (w *emondWalk) walkTargets(ctx context.Context, targets emondTargets) error {
 	for _, dir := range targets.RulesDirs {
 		if err := w.walkDir(ctx, dir, emondSourceRuleFile, 0); err != nil {
 			return err
@@ -135,15 +164,20 @@ func (m emondModule) Stream(ctx context.Context, _ *collection.Run, fn func(type
 			return err
 		}
 	}
+	return ctx.Err()
+}
 
-	if err := ctx.Err(); err != nil {
-		return err
+// dirFailure records a directory that the walk cannot read. The directory
+// is a whole source, so st.SourceFailure writes source_errors[dir] and one
+// collection_error record (R1, R2).
+func (w *emondWalk) dirFailure(ctx context.Context, dir, stage string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if err := w.emitStatus(targets); err != nil {
-		return fmt.Errorf("emond: emitting status record: %w", err)
+	if emitErr := w.st.SourceFailure(dir, dir, stage, err); emitErr != nil {
+		return emitErr
 	}
-
-	log.Debug().Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("rule_files", w.stats.ruleFiles).Int("client_markers", w.stats.clientMarkers).Int("unreadable_files", w.stats.unreadableFiles).Int("plist_parse_errors", w.stats.plistParseErrors).Int("symlinks", w.stats.symlinks).Msg("emond: finished collection")
+	w.stats.dirErrors++
 	return nil
 }
 
@@ -156,8 +190,12 @@ func (w *emondWalk) walkDir(ctx context.Context, dir string, sourceType emondSou
 	}
 	if depth > maxEmondWalkDepth {
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("emond: max directory recursion depth reached; not descending further")
-		w.stats.addDirError(dir, "max recursion depth reached")
-		return nil
+		// A limit leaves the directory out (U5): partial, no collection_error.
+		// The directory has its own item record with skip_reason (R11).
+		w.stats.depthSkipped++
+		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxEmondWalkDepth)
+		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg})
+		return w.emitUncollected(dir, sourceType, "skip_reason", msg)
 	}
 
 	// Lstat (no-follow) before reading so a symlinked directory is never
@@ -177,29 +215,26 @@ func (w *emondWalk) walkDir(ctx context.Context, dir string, sourceType emondSou
 			log.Debug().Str("path", dir).Err(err).Msg("emond: directory not present; skipping")
 			return nil
 		}
-		w.stats.addDirError(dir, err.Error())
 		log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("emond: directory unreadable; surfacing in status and skipping")
-		return nil
+		return w.dirFailure(ctx, dir, "lstat", err)
 	}
 	if di.Mode()&os.ModeSymlink != 0 {
 		target, _ := os.Readlink(dir)
-		w.stats.addDirError(dir, fmt.Sprintf("directory is a symbolic link to %q; not followed", target))
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("emond: directory is a symbolic link; not followed")
-		return nil
+		// By design, the walk does not follow a symbolic link (R6).
+		return w.st.Excluded("symlink_dirs_excluded", dir, fmt.Sprintf("directory is a symbolic link to %q; not followed", target))
 	}
 	if !di.IsDir() {
-		w.stats.addDirError(dir, "configured path is not a directory")
 		log.Debug().Str("path", dir).Int("depth", depth).Msg("emond: configured path is not a directory; skipping")
-		return nil
+		return w.dirFailure(ctx, dir, "lstat", errors.New("configured path is not a directory"))
 	}
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		// Path exists and is a real directory, so a read failure here is a surfaced
 		// error (e.g. permissions, or a TOCTOU removal between lstat and read).
-		w.stats.addDirError(dir, err.Error())
 		log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("emond: directory unreadable; surfacing in status and skipping")
-		return nil
+		return w.dirFailure(ctx, dir, "read_dir", err)
 	}
 	// dirs_scanned counts configured target roots only, so it stays consistent with
 	// dirs_absent; descent into subdirectories is tracked by subdirs_recursed.
@@ -218,6 +253,7 @@ func (w *emondWalk) walkDir(ctx context.Context, dir string, sourceType emondSou
 			// A directory entry we just listed but cannot lstat is a surfaced
 			// failure; emit a partial record so the path is never lost.
 			w.stats.unreadableFiles++
+			w.st.Issue(collection.Issue{Kind: "read", Path: path, Error: err.Error()})
 			log.Debug().Str("path", path).Err(err).Msg("emond: entry unreadable; emitting partial record")
 			if emitErr := w.emitUnreadable(path, sourceType, err.Error()); emitErr != nil {
 				return emitErr
@@ -277,14 +313,14 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		data["integrity_issues"] = []string{"symbolic_link"}
 		data["read_error"] = "entry is a symbolic link; content not read"
 		log.Debug().Str("path", path).Msg("emond: entry is a symlink; emitting metadata-only record")
-		return w.fn(w.record(meta, eventTime, eventDesc, path, data))
+		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
 	if !fi.Mode().IsRegular() {
 		data["read_error"] = "entry is not a regular file; content not read"
 		data["integrity_issues"] = []string{"non_regular_file"}
 		log.Debug().Str("path", path).Msg("emond: entry is not a regular file; emitting metadata-only record")
-		return w.fn(w.record(meta, eventTime, eventDesc, path, data))
+		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
 	content, truncated, openIssues, readErr := readAtOutputSpoolFileNoFollow(path, fi, maxEmondFileBytes)
@@ -294,12 +330,17 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 	if readErr != nil {
 		w.stats.unreadableFiles++
 		data["read_error"] = readErr.Error()
+		data["evidence_partial"] = true
+		w.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 		log.Debug().Str("path", path).Err(readErr).Msg("emond: file content unreadable; emitting partial record")
-		return w.fn(w.record(meta, eventTime, eventDesc, path, data))
+		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
 	setEmondContent(data, content, truncated)
 	if truncated {
+		// The record keeps only a prefix of the file (R5).
+		data["evidence_partial"] = true
+		w.st.Issue(collection.Issue{Kind: "file_truncated", Path: path, Error: fmt.Sprintf("file is larger than the read limit of %d bytes; content is a prefix", maxEmondFileBytes)})
 		log.Debug().Str("path", path).Int("cap", maxEmondFileBytes).Int64("file_size", fi.Size()).Msg("emond: file exceeded read cap; captured truncated content")
 	}
 
@@ -307,7 +348,7 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 	if sourceType == emondSourceRuleFile {
 		decoded, decErr := decodeEmondPlist(content)
 		if decErr != nil {
-			w.stats.plistParseErrors++
+			w.stats.plistUnparsed++
 			data["plist_error"] = decErr.Error()
 			log.Debug().Str("path", path).Msg("emond: rule plist decode failed; raw content captured, parsed structure unavailable")
 		} else {
@@ -316,7 +357,7 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		}
 	}
 
-	return w.fn(w.record(meta, eventTime, eventDesc, path, data))
+	return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 }
 
 // setEmondRuleCount records how many rules a decoded rule plist holds. emond
@@ -445,13 +486,21 @@ func (w *emondWalk) record(meta fileMetadata, eventTime time.Time, eventDesc, so
 // lstat'd, so the path is preserved even without metadata. The path is audit
 // evidence that must not be lost.
 func (w *emondWalk) emitUnreadable(path string, sourceType emondSourceType, errMsg string) error {
+	return w.emitUncollected(path, sourceType, "read_error", errMsg)
+}
+
+// emitUncollected emits a partial record for one path that the run does not
+// collect: field (read_error or skip_reason) holds the cause, and
+// evidence_partial is true (R2, R11).
+func (w *emondWalk) emitUncollected(path string, sourceType emondSourceType, field, msg string) error {
 	data := map[string]any{
-		"source_type": string(sourceType),
-		"record_kind": emondKindFile,
-		"path":        path,
-		"read_error":  errMsg,
+		"source_type":      string(sourceType),
+		"record_kind":      emondKindFile,
+		"path":             path,
+		field:              msg,
+		"evidence_partial": true,
 	}
-	return w.fn(types.Record{
+	return w.st.Emit(types.Record{
 		Module:        emondModuleName,
 		Category:      emondCategory,
 		Hostname:      cachedHostname(),
@@ -459,40 +508,6 @@ func (w *emondWalk) emitUnreadable(path string, sourceType emondSourceType, errM
 		EventTime:     w.collectedAt,
 		EventTimeDesc: "collection time (entry metadata unavailable)",
 		SourcePath:    path,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
-}
-
-// emitStatus emits a single status record documenting which directories were
-// scanned and the collection counters, so a negative result (no emond rules —
-// the common case) is itself recorded evidence.
-func (w *emondWalk) emitStatus(targets emondTargets) error {
-	data := map[string]any{
-		"source_type":        string(emondSourceStatus),
-		"record_kind":        emondKindStatus,
-		"rules_dirs":         targets.RulesDirs,
-		"clients_dirs":       targets.ClientsDirs,
-		"dirs_scanned":       w.stats.dirsScanned,
-		"dirs_absent":        w.stats.dirsAbsent,
-		"subdirs_recursed":   w.stats.subdirsRecursed,
-		"rule_files":         w.stats.ruleFiles,
-		"client_markers":     w.stats.clientMarkers,
-		"unreadable_files":   w.stats.unreadableFiles,
-		"plist_parse_errors": w.stats.plistParseErrors,
-		"symlinks":           w.stats.symlinks,
-	}
-	if len(w.stats.dirErrors) > 0 {
-		data["dir_errors"] = w.stats.dirErrors
-	}
-	return w.fn(types.Record{
-		Module:        emondModuleName,
-		Category:      emondCategory,
-		Hostname:      cachedHostname(),
-		Collected:     w.collectedAt,
-		EventTime:     w.collectedAt,
-		EventTimeDesc: "emond collection status at collection time",
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,

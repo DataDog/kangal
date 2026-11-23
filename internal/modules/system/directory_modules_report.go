@@ -67,7 +67,7 @@ func readDirectoryReport(ctx context.Context) map[string]any {
 func collectDirectoryReport(ctx context.Context, command directoryReportCommand) map[string]any {
 	const path = "/usr/bin/odutil"
 	started := time.Now().UTC()
-	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_metadata": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "partial": false, "errors": []string{}}
+	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_metadata": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
 	defer func() { data["finished_at"] = time.Now().UTC().Format(time.RFC3339Nano) }()
 	observed, err := openPluginPath(ctx, path, false)
 	if err != nil {
@@ -124,7 +124,7 @@ func directoryReportError(data map[string]any, err error) {
 	if err == nil {
 		return
 	}
-	data["partial"] = true
+	data["evidence_partial"] = true
 	data["errors"] = append(data["errors"].([]string), err.Error())
 	log.Debug().Err(err).Str("module", directoryPluginsName).Str("source_path", "/usr/bin/odutil").Msg(directoryPluginsName + ": loaded module report evidence is partial")
 }

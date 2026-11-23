@@ -97,7 +97,7 @@ func TestRejectedJournalDates(t *testing.T) {
 				t.Fatal(err)
 			}
 			status, kinds := splitModuleRecords(t, records)
-			if !changed || len(kinds["collection_error"]) != 1 || kinds["collection_error"][0].Data["stage"] != test.stage {
+			if !changed || len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != test.stage {
 				t.Fatalf("changed/errors = %t/%#v, want one %s rejection", changed, kinds["collection_error"], test.stage)
 			}
 			if status.Data["journal_errors"] != 1 {
@@ -110,8 +110,8 @@ func TestRejectedJournalDates(t *testing.T) {
 			if test.stage == "journal_changed_during_read" {
 				wantEvents = 3
 			}
-			if status.Data["journals_found"] != wantCandidates || status.Data["journals_opened"] != wantEvents {
-				t.Errorf("found/opened = %v/%v, want %d/%d", status.Data["journals_found"], status.Data["journals_opened"], wantCandidates, wantEvents)
+			if status.Data["journals_found_count"] != wantCandidates || status.Data["journals_opened_count"] != wantEvents {
+				t.Errorf("found/opened = %v/%v, want %d/%d", status.Data["journals_found_count"], status.Data["journals_opened_count"], wantCandidates, wantEvents)
 			}
 			for _, record := range kinds["volume_store"] {
 				if record.Data["entry_kind"] == "store_summary" && record.Data["journal_candidates"] != wantCandidates {
@@ -238,7 +238,7 @@ func TestOversizedUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, kinds := splitModuleRecords(t, records)
-	if status.Data["store_errors"] != 1 || len(kinds["collection_error"]) != 1 || kinds["collection_error"][0].Data["stage"] != "uuid_read" {
+	if status.Data["store_errors"] != 1 || len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != "uuid_read" {
 		t.Fatalf("status/errors = %#v/%#v, want one uuid_read failure", status.Data, kinds["collection_error"])
 	}
 	found := false

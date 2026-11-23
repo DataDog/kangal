@@ -27,11 +27,9 @@ named per NAME ([TEST-1](../../references/kangal-module-conventions.md#test-1-st
 function names are exempt from its three-word preference). The templates below use the `example`/`Example` stem placeholder
 and the `exampleName`/`exampleCategory` constants from the `kangal-implement-module`
 scaffold; replace them with the module's own. Status expectations match that
-skill's `finalizeExample` (`termination`, `partial`, `records_emitted` (always
-present), `chunks_emitted`, `artifacts_skipped`, `parse_errors`, the ACQ-6
-`accounts_skipped` and `homes_skipped`, `source_errors`, `source_issues`,
-`source_issues_truncated`), and envelope checks match its record constructor
-built from `newExampleEnvelope(run)`.
+skill's `newExampleStatus` counters, and envelope checks match its record
+constructor built from `newExampleEnvelope(run)`. `statustest` checks the
+standard status fields; do not write your own checks for them.
 
 ## Templates by Module Variant
 
@@ -40,7 +38,7 @@ helper is used:
 
 | Variant | Templates |
 |---|---|
-| Every variant | Run helpers, `exampleCollect`, `exampleVerifyRecord`, tests 1 and 3 to 7 (this file), and [`templates/stand-in.md`](templates/stand-in.md) when the module decodes plist or SQLite values |
+| Every variant | Run helpers, `exampleCollect`, `exampleVerifyRecord`, the status contract test, tests 1 and 3 to 7 (this file), and [`templates/stand-in.md`](templates/stand-in.md) when the module decodes plist or SQLite values |
 | Zero-plan (sets `fixtureRoot`) | `exampleTempDir`, and the data-source template for each format the module reads: [SQLite](templates/sqlite.md), [plist](templates/plist.md), [JSON](templates/json.md) or [directory](templates/directory.md) |
 | Filesystem consumer | `exampleTempDir` and [`templates/filesystem-consumer.md`](templates/filesystem-consumer.md): filesystem fake, `newExampleFilesystemRun`, its happy path; the missing-handle test |
 | Unified Log consumer | [`templates/unified-log-consumer.md`](templates/unified-log-consumer.md): Unified Log fake, `newExampleUnifiedLogRun`, the malformed-item and oversized-line tests; the missing-handle test |
@@ -51,8 +49,8 @@ Tests 3 to 7 are written for the zero-plan variant. A consumer never sets
 `fixtureRoot`: it replaces the lines from `dir := exampleTempDir(t)` to
 `run := newExampleRun(t, m)` with `m := exampleModule{}` and
 `run := newExampleFilesystemRun(t, m, fake)` (or `newExampleUnifiedLogRun`).
-The fake carries no candidates or items for test 3 (`artifacts_skipped` is
-then 0: nothing was absent), at least three for tests 4 to 6, and one per
+The fake carries no candidates or items for the status contract test and
+test 3 (`artifacts_excluded` is then 0), at least three for tests 4 to 6, and one per
 `exampleWriteEntries` value for test 7.
 
 ## Test File Location
@@ -83,10 +81,13 @@ for the module's own `write*` fixture helpers (TEST-1), which fail `t` on error:
 ### Run Helpers
 
 Every variant uses these helpers. Imports: `testing`, `time`,
-`github.com/DataDog/kangal/internal/collection`, `github.com/DataDog/kangal/internal/types`.
+`github.com/DataDog/kangal/internal/collection`,
+`github.com/DataDog/kangal/internal/collection/statustest`,
+`github.com/DataDog/kangal/internal/types`.
 
 ```go
-// exampleStartedAt is the run snapshot time. Every record's Collected equals it (OUT-1).
+// exampleStartedAt is the run snapshot time. Every data record's Collected
+// equals it (OUT-1); statustest checks the status time (OUT-4).
 var exampleStartedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
 // newExampleRun builds the run from the module's exact m.Plan() (TEST-2,
@@ -114,7 +115,7 @@ func exampleStreamRecords(t *testing.T, m exampleModule, run *collection.Run) ([
 }
 
 func exampleIsStatus(rec types.Record) bool {
-	return rec.Data["record_kind"] == "collection_status" // OUT-3
+	return rec.Data["record_kind"] == collection.StatusRecordKind // OUT-3
 }
 
 // exampleKinds lists each record_kind for failure messages.
@@ -150,13 +151,17 @@ func exampleTempDir(t *testing.T) string {
 Every variant uses this helper for tests 3 and 7.
 
 ```go
-// exampleCollect streams m on run, fails t on a Stream error, and separates
-// data records from status records.
+// exampleCollect streams m on run, fails t on a Stream error or a status
+// record that breaks the standard (statustest.Validate), and separates data
+// records from status records.
 func exampleCollect(t *testing.T, m exampleModule, run *collection.Run) (data, status []types.Record) {
 	t.Helper()
 	recs, err := exampleStreamRecords(t, m, run)
 	if err != nil {
 		t.Fatalf("Stream(%s) error = %v", m.Name(), err)
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("Stream(%s) status record: %v", m.Name(), err)
 	}
 	for _, rec := range recs {
 		switch {
@@ -169,10 +174,14 @@ func exampleCollect(t *testing.T, m exampleModule, run *collection.Run) (data, s
 	return data, status
 }
 
-// exampleIsDataRecord excludes status, collection_error and evidence_chunk records (OUT-3, OUT-6, OUT-7).
+// exampleIsDataRecord excludes status, collection_error, excluded_entry and
+// evidence_chunk records (OUT-3, OUT-6, OUT-7).
 func exampleIsDataRecord(rec types.Record) bool {
-	kind := rec.Data["record_kind"]
-	return kind != "collection_status" && kind != "collection_error" && kind != "evidence_chunk"
+	switch rec.Data["record_kind"] {
+	case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind, "evidence_chunk":
+		return false
+	}
+	return true
 }
 ```
 
@@ -207,6 +216,25 @@ Template: [`templates/directory.md`](templates/directory.md).
 Every module covers the TEST-3 list
 ([TEST-3](../../references/kangal-module-conventions.md#test-3-what-tests-must-prove)). The
 callback and cancellation templates add the `errors` import (and `context`).
+
+### Status contract (required)
+
+Every module has this test in the module's test file (for example
+`cron_jobs_test.go`). Write it first and watch it fail.
+The registry contract test looks for the `statustest.Completed(t,
+"<module_name>"` call, and runs `Cancelled` and `RejectAfterCancel` on every
+module ([TEST-3](../../references/kangal-module-conventions.md#test-3-what-tests-must-prove)).
+Use an empty fixture through the module's existing seam (a consumer passes a
+fake with no candidates or items). Add an unexported seam only when none
+exists.
+
+```go
+func TestExampleStatusContract(t *testing.T) {
+	m := exampleModule{fixtureRoot: exampleTempDir(t)} // empty: no artifact; an ACQ-6 module also sets its fake dscl runner
+	statustest.Completed(t, "<module_name>", m, newExampleRun(t, m))
+	statustest.SinkFailure(t, m, newExampleRun(t, m), 1)
+}
+```
 
 ### 1. Declarative Plan
 
@@ -328,11 +356,12 @@ func TestExampleStreamMissingArtifactCompletes(t *testing.T) {
 		t.Fatalf("Stream(missing artifact) status records = %d, want 1", len(status))
 	}
 	for key, want := range map[string]any{
-		"termination":       "completed",
-		"partial":           false,
-		"records_emitted":   0,
-		"artifacts_skipped": 1, // one per absent artifact (0 for a consumer); not partial
-		"parse_errors":      0,
+		"termination":        "completed",
+		"partial":            false,
+		"records_emitted":    0,
+		"artifacts_excluded": 1, // one per absent artifact (0 for a consumer); not partial
+		"unparsed_count":     0,
+		"parse_errors":       0,
 	} {
 		if got := status[0].Data[key]; got != want {
 			t.Errorf("Stream(missing artifact) status %s = %v, want %v", key, got, want)
@@ -358,8 +387,8 @@ func TestExampleStreamStopsOnFirstCallbackError(t *testing.T) {
 		}
 		return stopErr
 	})
-	if !errors.Is(err, stopErr) || errors.As(err, new(exampleCallbackError)) {
-		t.Errorf("Stream(3 artifacts) error = %v, want %v unwrapped (ACQ-8)", err, stopErr)
+	if !errors.Is(err, stopErr) || !errors.As(err, new(*collection.SinkError)) {
+		t.Errorf("Stream(3 artifacts) error = %v, want the *collection.SinkError of %v (ACQ-8)", err, stopErr)
 	}
 	if calls != 1 {
 		t.Errorf("Stream(3 artifacts) callback calls = %d, want 1", calls)
@@ -432,8 +461,8 @@ check the context first.
 
 Reject the second record of a fixture with at least three artifacts, with and
 without cancellation: no callback, including status, follows the rejection, and
-`Stream` returns the callback's own error, unwrapped, without cancellation and
-`context.Cause(ctx)` with it
+`Stream` returns the `*collection.SinkError` of the callback's own error
+without cancellation, and `context.Cause(ctx)` with it
 ([ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration)).
 The variants are subtests of one scenario
 ([TEST-1](../../references/kangal-module-conventions.md#test-1-structure)).
@@ -474,8 +503,8 @@ func TestExampleStreamStopsAfterMidstreamRejection(t *testing.T) {
 				}
 				return reject()
 			})
-			if !errors.Is(err, stopErr) || errors.As(err, new(exampleCallbackError)) {
-				t.Errorf("Stream(%s) error = %v, want %v unwrapped (ACQ-8)", tt.name, err, stopErr)
+			if !errors.Is(err, stopErr) {
+				t.Errorf("Stream(%s) error = %v, want %v (ACQ-8)", tt.name, err, stopErr)
 			}
 			if calls != 2 {
 				t.Errorf("Stream(%s) callback attempts = %d, want 2", tt.name, calls)
@@ -582,13 +611,15 @@ func TestExampleStreamKeepsEntriesAfterCorruptEntry(t *testing.T) {
 		t.Fatalf("Stream(corrupt middle entry) data, status records = %d, %d, want 3, 1", len(data), len(status))
 	}
 	for i, want := range []bool{false, true, false} {
-		for _, key := range []string{"parse_error", "evidence_partial"} { // OUT-7
-			if _, got := data[i].Data[key]; got != want {
-				t.Errorf("Stream(corrupt middle entry) record %d %s present = %t, want %t", i, key, got, want)
-			}
+		if _, got := data[i].Data["parse_error"]; got != want {
+			t.Errorf("Stream(corrupt middle entry) record %d parse_error present = %t, want %t", i, got, want)
+		}
+		// OUT-7: the raw bytes of the corrupt entry are kept in full, so no record has evidence_partial.
+		if _, got := data[i].Data["evidence_partial"]; got {
+			t.Errorf("Stream(corrupt middle entry) record %d evidence_partial present, want absent", i)
 		}
 	}
-	for key, want := range map[string]any{"parse_errors": 1, "partial": true} {
+	for key, want := range map[string]any{"unparsed_count": 1, "parse_errors": 0, "partial": false} {
 		if got := status[0].Data[key]; got != want {
 			t.Errorf("Stream(corrupt middle entry) status %s = %v, want %v", key, got, want)
 		}
@@ -659,12 +690,12 @@ record and status evidence:
   - a multi-valued `NFSHomeDirectory` and a `/var`/`/private/var` pair
     deduplicated, and a shared home kept once with a `shared_home` issue;
   - the first `RecordName` value as `Username`;
-  - each `accounts_skipped` case, and `/Users/Shared` and a regular file under
-    `/Users` (`.localized`) in `homes_skipped`;
+  - each `accounts_excluded` case, and `/Users/Shared` and a regular file under
+    `/Users` (`.localized`) in `homes_excluded`;
   - a symlinked `/Users` entry, and a directory-service home that is a symlink
     or not a directory, as `source_issues` entries;
-  - each failing mode: a `collection_error` with the error text and no stdout
-    bytes, a
+  - each failing mode: a `collection_error` with `source: "dscl"`, the
+    error text as `<stage>: <error>` and no stdout bytes, a
     `source_errors["dscl"]` entry, and the `/Users` homes collected with
     `Username: ""` and no `home_without_account` issue;
   - `partial` set or not as OUT-4 lists for each case.
@@ -694,9 +725,10 @@ Before proceeding to live testing (kangal-live-test-module skill):
 - [ ] Every test run is built from the module's exact `m.Plan()` with one option per declared handle (TEST-2, pitfall C4); the missing-handle test leaves out exactly one
 - [ ] Fakes follow the real provider contract; missing or undeclared resources have no direct-acquisition fallback
 - [ ] Provider, planner and scheduler behavior is left to the orchestration [Required validation](../../references/kangal-collection-orchestration/validation.md#required-validation)
+- [ ] `TestExampleStatusContract` failed first, and `go test ./internal/registry/ -run StatusContract` passes for the module
 - [ ] Happy path and record envelope verified through `exampleVerifyRecord`
 - [ ] Missing/empty artifact: no error, zero data records, one status with `termination: completed`, `partial: false`, counters
-- [ ] First-call and midstream callback rejection with exact attempt counts and the callback's own error returned unwrapped
+- [ ] First-call and midstream callback rejection with exact attempt counts; `errors.Is` finds the callback's own error
 - [ ] Both cancellation sinks (permissive and production-like) preserve the cancellation cause
 - [ ] Limit edges, OUT-8 vectors, out-of-range and NaN timestamps, unknown columns/keys, and records after a corrupt entry, for every variant
 - [ ] Each test fails if the behavior it names is removed; tests for a fix failed before the fix

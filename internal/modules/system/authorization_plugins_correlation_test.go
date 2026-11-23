@@ -70,7 +70,7 @@ func TestAuthPlugins_SymlinkAliasIsNotAnInstalledBundle(t *testing.T) {
 	if link.Data["entry_type"] != "symlink" || link.Data["join_state"] != nil || link.Data["signing_status"] != nil {
 		t.Errorf("symlink gained installed-plugin properties: %v", link.Data)
 	}
-	if len(handles.CodeSign.BundleCalls) != 2 || statusRecord(t, records).Data["plugins"] != 2 {
+	if len(handles.CodeSign.BundleCalls) != 2 || statusRecord(t, records).Data["plugins_count"] != 2 {
 		t.Error("only Real and CryptoTokenKit are bundles eligible for signing/counting")
 	}
 	if len(orphanRecords(records)) != 2 {
@@ -101,7 +101,7 @@ func TestAuthPlugins_UnenumeratedLookupIdentityIsUncertain(t *testing.T) {
 		t.Error("an unenumerated/replaced identity must not generate unsupported negative conclusions")
 	}
 	status := statusRecord(t, records)
-	if !strings.Contains(status.Data["correlation_note"].(string), "orphan evaluation skipped") {
+	if !strings.Contains(status.Data["note"].(string), "orphan evaluation skipped") {
 		t.Error("uncertain lookup must have a durable explanation")
 	}
 }

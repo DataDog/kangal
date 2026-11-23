@@ -14,11 +14,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
@@ -81,7 +83,7 @@ func TestSpotlightInventoryPreservesCompletePlist(t *testing.T) {
 			if _, duplicated := data["document_types"]; duplicated {
 				t.Fatal("document types duplicated outside the complete plist")
 			}
-			if data["partial"] != false || data["enrichment_integrity_valid"] != true || data["system_location_anomaly"] != true {
+			if data["evidence_partial"] != false || data["enrichment_integrity_valid"] != true || data["system_location_anomaly"] != true {
 				t.Fatalf("unexpected evidence: %#v", data)
 			}
 			if !reflect.DeepEqual(data["supported_utis"], []string{"public.example", "public.data"}) {
@@ -94,7 +96,7 @@ func TestSpotlightInventoryPreservesCompletePlist(t *testing.T) {
 				t.Fatal("missing assessments")
 			}
 			status := records[len(records)-1].Data
-			if status["record_kind"] != "collection_status" || status["bundle_records"] != 1 || status["partial_records"] != 0 {
+			if status["record_kind"] != "collection_status" || status["bundles_emitted"] != 1 || status["evidence_partial_emitted"] != 0 {
 				t.Fatalf("status %#v", status)
 			}
 		})
@@ -164,7 +166,13 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 	}
 	for _, rec := range bundles {
 		name := filepath.Base(rec.SourcePath)
-		if name != "Good.mdimporter" && rec.Data["partial"] != true {
+		if name == "Linked.mdimporter" {
+			// A bundle symlink is excluded by design, not partial.
+			source, _ := rec.Data["source_entry"].(map[string]any)
+			if rec.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != target {
+				t.Fatalf("linked record = %v, want no evidence_partial and a symlink source_entry", rec.Data)
+			}
+		} else if name != "Good.mdimporter" && rec.Data["evidence_partial"] != true {
 			t.Fatalf("missing partial: %s", name)
 		}
 		if name == "Linked.mdimporter" || name == "Regular.mdimporter" {
@@ -180,7 +188,7 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 		}
 	}
 	status := records[len(records)-1].Data
-	if status["partial_records"] != 5 || status["candidate_entries"] != 6 || status["source_entries"] != 7 {
+	if status["evidence_partial_emitted"] != 4 || status["symlinks_excluded"] != 1 || status["candidate_entries_count"] != 6 || status["entries_count"] != 7 {
 		t.Fatalf("status %#v", status)
 	}
 }
@@ -192,7 +200,7 @@ func TestSpotlightStreamBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 2 || records[0].Data["status"] != "missing" || records[1].Data["missing_roots"] != 1 {
+	if len(records) != 2 || records[0].Data["status"] != "missing" || records[1].Data["roots_excluded"] != 1 || records[1].Data["partial"] != false {
 		t.Fatalf("missing source records %#v", records)
 	}
 	sentinel := errors.New("callback stopped")
@@ -209,8 +217,8 @@ func TestSpotlightStreamBoundaries(t *testing.T) {
 	}
 	records = nil
 	err = m.Stream(t.Context(), nil, func(rec types.Record) error { records = append(records, rec); return nil })
-	if err == nil || len(records) != 1 || records[0].Data["status"] != "partial" {
-		t.Fatal("missing resource did not emit partial status")
+	if err == nil || len(records) != 1 || records[0].Data["termination"] != "failed" || records[0].Data["partial"] != true {
+		t.Fatal("missing resource did not emit a failed status")
 	}
 }
 
@@ -330,7 +338,7 @@ func TestSpotlightRetainsUnassociatedVerification(t *testing.T) {
 	data := documentPluginBundles(records)[0].Data
 	effective := data["apple_signature"].(map[string]any)
 	observed := effective["observed_verification"].(map[string]any)
-	if effective["status"] != "unknown" || effective["association_valid"] != false || effective["apple_anchor"] != nil || data["system_location_anomaly"] != nil || data["partial"] != true {
+	if effective["status"] != "unknown" || effective["association_valid"] != false || effective["apple_anchor"] != nil || data["system_location_anomaly"] != nil || data["evidence_partial"] != true {
 		t.Fatalf("effective evidence %#v", effective)
 	}
 	if observed["status"] != "apple" || observed["diagnostic"] != "retained verification report" || observed["source"] != "fixture verification" {
@@ -385,7 +393,7 @@ func TestDocumentPluginLargeDataPreservesSourceAndCounts(t *testing.T) {
 		t.Fatalf("bundle/chunk count: bundles=%d chunks=%d", len(documentPluginBundles(records)), chunks)
 	}
 	status := records[len(records)-1].Data
-	if status["bundle_records"] != 1 || status["evidence_chunk_records"] != chunks {
+	if status["bundles_emitted"] != 1 || status["chunks_emitted"] != chunks {
 		t.Fatalf("status counts=%v, want one bundle and %d chunks", status, chunks)
 	}
 	sentinel := errors.New("chunk output failed")
@@ -408,7 +416,11 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 	for _, root := range roots {
 		writeDocumentPluginFixture(t, root.path, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
 	}
-	issues := []pluginDiscoveryIssue{{Path: "directory_service", Error: "fixture dscl error"}, {Path: "/Users", Error: "fixture home-directory error"}, {Path: "/Users/fixture", Error: "fixture account boundary"}}
+	issues := []pluginDiscoveryIssue{
+		{Path: "directory_service", Error: "fixture dscl error", Stage: "run"},
+		{Path: "/Users", Error: "fixture home-directory error", Stage: "read directory"},
+		{Path: "/Users/fixture", Error: "fixture account boundary"},
+	}
 	m := newSpotlightImportersModule()
 	m.fixtureRoots, m.fixtureIssues = roots, issues
 	records, err := collectSystemTestModule(t.Context(), m, newDocumentPluginTestHandles())
@@ -425,12 +437,48 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 		}
 		seen = append(seen, pluginDiscoveryIssue{Path: record.SourcePath, Error: record.Data["error"].(string)})
 	}
-	if !reflect.DeepEqual(seen, issues) {
-		t.Fatalf("discovery evidence=%v, want %v", seen, issues)
+	want := make([]pluginDiscoveryIssue, 0, len(issues))
+	for _, issue := range issues {
+		want = append(want, pluginDiscoveryIssue{Path: issue.Path, Error: issue.Error})
+	}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("discovery evidence=%v, want %v", seen, want)
 	}
 	status := records[len(records)-1].Data
-	if len(documentPluginBundles(records)) != len(roots) || status["source_errors"] != len(issues) || status["source_directories"] != len(roots) {
+	// Only the per-account issue is a status issue. The two whole-source
+	// failures are in source_errors with their collection_error records.
+	if len(documentPluginBundles(records)) != len(roots) || status["home_discovery_errors"] != len(issues) || status["source_issue_count"] != 1 || status["roots_scanned_count"] != len(roots) || status["partial"] != true {
 		t.Fatalf("root or failure counts=%v, issues=%v", status, seen)
+	}
+	sample, _ := status["source_issues"].([]map[string]any)
+	if len(sample) != 1 || sample[0]["kind"] != "home_discovery" || sample[0]["path"] != "/Users/fixture" {
+		t.Fatalf("source_issues=%v, want the per-account issue only", status["source_issues"])
+	}
+	var failureTexts []string
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind && record.Data["source"] == "home_discovery" {
+			failureTexts = append(failureTexts, record.Data["error"].(string))
+		}
+	}
+	if !reflect.DeepEqual(failureTexts, []string{"run: fixture dscl error", "read directory: fixture home-directory error"}) {
+		t.Fatalf("collection_error texts=%q, want the two whole-source failures with their stages", failureTexts)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+// TestPluginHomeDiscoveryStages checks the stage of each whole-source
+// failure and that a per-account issue has no stage.
+func TestPluginHomeDiscoveryStages(t *testing.T) {
+	_, issues := parseAccountHomes([]byte("not a plist"))
+	if len(issues) != 1 || issues[0].Stage != "decode" || issues[0].Path != "directory_service" {
+		t.Fatalf("decode issues=%v, want one decode stage", issues)
+	}
+	raw := []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array><dict><key>dsAttrTypeStandard:UniqueID</key><array><string>abc</string></array></dict></array></plist>`)
+	_, issues = parseAccountHomes(raw)
+	if len(issues) != 1 || issues[0].Stage != "" {
+		t.Fatalf("per-account issues=%v, want one issue with no stage", issues)
 	}
 }
 
@@ -456,8 +504,11 @@ func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			partial := 0
+			partial, failures := 0, 0
 			for _, record := range records {
+				if record.Data["record_kind"] == collection.ErrorRecordKind && record.SourcePath == root {
+					failures++
+				}
 				if record.Data["record_kind"] == "source_status" {
 					if record.Data["status"] == "empty" {
 						t.Fatal("failed scan must not claim empty")
@@ -472,9 +523,69 @@ func TestDocumentPluginFailedScanRetainsPrefixWithoutEmptyClaim(t *testing.T) {
 				expectedBundles = 1
 			}
 			status := records[len(records)-1].Data
-			if partial != 1 || len(documentPluginBundles(records)) != expectedBundles || status["source_errors"] != 1 || status["source_entries"] != 1 {
+			if partial != 1 || failures != 1 || len(documentPluginBundles(records)) != expectedBundles || status["source_read_errors"] != 1 || status["entries_count"] != 1 || status["source_errors"].(map[string]string)[root] == "" {
 				t.Fatalf("prefix/scan counts incorrect: %v", status)
 			}
 		})
+	}
+}
+
+func emptyDocumentPluginModule(m documentPluginModule) documentPluginModule {
+	m.fixtureRoots = []documentPluginRoot{}
+	return m
+}
+
+func TestStatusContractSpotlightImporters(t *testing.T) {
+	m := emptyDocumentPluginModule(newSpotlightImportersModule())
+	status := statustest.Completed(t, "spotlight_importers", m, newSystemTestRun(m, newDocumentPluginTestHandles()))
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
+		if status.Data[key] != 0 {
+			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
+		}
+	}
+	if status.Data["scope"] != "installed_bundles_in_declared_roots" || status.Data["home_scope"] != "discovered_local_accounts" {
+		t.Errorf("collection_status scope = %v, home_scope = %v", status.Data["scope"], status.Data["home_scope"])
+	}
+}
+
+func TestStatusContractSpotlightImportersSinkFailure(t *testing.T) {
+	m := emptyDocumentPluginModule(newSpotlightImportersModule())
+	statustest.SinkFailure(t, m, newSystemTestRun(m, newDocumentPluginTestHandles()), 1)
+}
+
+// Code signing, Apple signature verification and notarization are
+// enrichment (R20): when they fail, the bundle evidence is complete. The
+// record keeps the error texts in errors, the status counts the bundle in
+// enrichment_failed_count, and nothing sets partial.
+func TestSpotlightFailedEnrichmentIsNotPartial(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	writeDocumentPluginFixture(t, root, "Example.mdimporter", plist.XMLFormat, documentPluginFixtureValues())
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "system"}}
+	handles := newDocumentPluginTestHandles()
+	handles.CodeSign.BundleErr = errors.New("codesign fixture failure")
+	handles.CodeSign.AppleErr = errors.New("verify fixture failure")
+	handles.Notarization.BundleErr = errors.New("spctl fixture failure")
+	records, err := collectSystemTestModule(t.Context(), m, handles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundles := documentPluginBundles(records)
+	if len(bundles) != 1 {
+		t.Fatalf("bundle records %d", len(bundles))
+	}
+	data := bundles[0].Data
+	if data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false", data["evidence_partial"])
+	}
+	errs, _ := data["errors"].([]string)
+	for _, want := range []string{"codesign fixture failure", "verify fixture failure", "spctl fixture failure"} {
+		if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
+			t.Errorf("errors = %q, want an entry with %q", errs, want)
+		}
+	}
+	status := records[len(records)-1].Data
+	if status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 || status["partial"] != false {
+		t.Errorf("status = %#v, want enrichment_failed_count 1 and partial false", status)
 	}
 }

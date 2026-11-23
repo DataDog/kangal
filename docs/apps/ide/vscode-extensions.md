@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
 **Default paths**: `~/.vscode/extensions` (and user-specific equivalents)<br>
 **Source code**: `internal/modules/apps/ide/vscode.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -21,12 +21,44 @@ Kangal reads manifests, matching index entries and directory metadata from fixed
 
 ## Record kinds
 
-The module emits one extension record for each manifest that it can read and decode.
-It does not emit status, error, partial, or chunk records.
-Unreadable directories and unreadable or invalid manifests produce debug logs but no records.
-If the index cannot be read or decoded, extension records have no index enrichment.
-An empty result does not prove that no extensions exist.
-The module can read extension directories and manifests through symbolic links.
+### Extension record
+
+The module emits one extension record for each extension directory. The record has no `record_kind`.
+When Kangal cannot read or parse the manifest, the record has `manifest_error` and the directory fields only. See [`data.manifest_error`](#datamanifest_error).
+An unreadable extensions root gives a `collection_error` record.
+If Kangal cannot read or decode the index, a `collection_error` record shows it, and extension records have no index enrichment.
+An empty result with `partial: false` does not prove that no extensions exist.
+The module follows a symbolic link to an extension directory. It does not follow a `package.json` or an `extensions.json` that is a symbolic link.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.vscode/extensions` root and each `extensions.json`. An absent root or an absent `extensions.json` is not a failure. A failed `package.json` is not a failed source: the extension record shows it. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
+- `path`: the source path. It is not present for `home_discovery`.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `discover`, `stat`, `read`, `parse`, `read_dir`.
+- `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure or for a file above the read limit.
+- `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
+- `content_original_length`: the number of bytes in `content_base64`.
+- `content_file_size`: the file size in bytes. It is present only when `extensions.json` is larger than the read limit of 8 MiB.
+- `content_truncated`: `true` when `extensions.json` is larger than the read limit. `content_base64` then holds the first 8 MiB only.
+- `file_mode`: the entry mode, such as `Lrwxr-xr-x`. It is present only when `extensions.json` is a symbolic link or another entry that is not a regular file. Kangal does not read such an entry.
+- `link_target`: the target of a symbolic link `extensions.json`. Kangal does not read the target.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `extensions_emitted`: the number of extension records.
+- `artifacts_excluded`: the number of extensions roots and `extensions.json` files that do not exist. A root that is not a directory also counts here.
+- `manifest_errors`: the number of `package.json` files that Kangal cannot read. Each one also gives an issue of kind `manifest` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
+- `manifest_unparsed_count`: the number of `package.json` files that Kangal reads but cannot parse. The extension record keeps the raw bytes, so these files do not set `partial`.
+- `manifest_not_regular_skipped`: the number of `package.json` entries that are a symbolic link or another entry that is not a regular file. Kangal does not read them. Each one gives an issue of kind `manifest_not_regular` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
+- `manifest_truncated_skipped`: the number of `package.json` files that are larger than the read limit of 8 MiB. Each one gives an issue of kind `manifest_truncated` and an extension record that keeps the first 8 MiB. A value above 0 sets `partial`.
 
 ## Data formatting
 
@@ -76,6 +108,8 @@ Describes which timestamp was used for `event_time`. One of:
 - "vscode installed timestamp"
 - "directory creation time"
 - "directory modification time"
+
+For a record with `manifest_error`, unavailable directory timestamps are omitted. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
 
 ### `data.path_installed`
 
@@ -130,6 +164,48 @@ With a matching index entry, this is an object identical to `vscode_metadata`. I
 **Source:** extensions.json - full entry
 
 The full matching index object. Kangal keeps other source keys unchanged. Known keys include `identifier`, `relativeLocation`, and `metadata` (e.g., `source`, `publisherDisplayName`).
+
+### `data.manifest_error`
+
+**Source:** Derived
+
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `dir_created`, `dir_modified`, `extension_id`) and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`. The failure record omits unavailable `dir_created` and `dir_modified` fields.
+
+### `data.manifest_raw`
+
+**Source:** package.json - the full file
+
+Present only when `package.json` does not parse. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
+
+### `data.manifest_base64`
+
+**Source:** package.json - the first 8 MiB
+
+Present only when `package.json` is larger than the read limit of 8 MiB. The first 8 MiB of the file, as standard base64. The record also has these fields:
+
+- `manifest_sha1`: the SHA-1 hex digest of the bytes that Kangal kept.
+- `manifest_original_length`: the number of bytes that Kangal kept.
+- `manifest_file_size`: the file size in bytes.
+- `manifest_truncated`: `true`.
+- `skip_reason`: a sentence that gives the read limit.
+
+### `data.manifest_file_mode`
+
+**Source:** Derived — filesystem metadata
+
+Present only when `package.json` is a symbolic link or another entry that is not a regular file, such as a FIFO. Kangal does not read it. The value is the entry mode, such as `Lrwxr-xr-x` for a link.
+
+### `data.manifest_link_target`
+
+**Source:** Derived — symbolic link
+
+Present only when `package.json` is a symbolic link. The value is the link target as the link stores it. Kangal does not read the target.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+`true` when Kangal cannot read all of `package.json`. This includes an entry that is not a regular file and a file above the read limit. The record then has no parsed manifest data.
 
 ### `data.publisher`
 
@@ -282,6 +358,70 @@ This illustrative record corrects the earlier example structure. Its live proven
   "tool": "kangal",
   "tool_version": "0.1.0",
   "collection_id": "00000000-0000-4000-8000-000000000001"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A `collection_error` record for an `extensions.json` that Kangal cannot parse:
+
+```json
+{
+  "module": "vscode_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (source error)",
+  "source_path": "/Users/john.doe/.vscode/extensions/extensions.json",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "content_base64": "e25vdCBqc29u",
+    "content_original_length": 9,
+    "content_sha1": "99ffcc7492ed2d680241c50826f969576126fea6",
+    "error": "parse: invalid character 'n' looking for beginning of object key string",
+    "path": "/Users/john.doe/.vscode/extensions/extensions.json",
+    "record_kind": "collection_error",
+    "source": "/Users/john.doe/.vscode/extensions/extensions.json"
+  }
+}
+```
+
+The status record of the same run:
+
+```json
+{
+  "module": "vscode_extensions",
+  "category": "apps",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 0,
+    "evidence_partial_emitted": 0,
+    "extensions_emitted": 1,
+    "homes_count": 1,
+    "manifest_errors": 0,
+    "manifest_not_regular_skipped": 0,
+    "manifest_truncated_skipped": 0,
+    "manifest_unparsed_count": 0,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 2,
+    "source_errors": {
+      "/Users/john.doe/.vscode/extensions/extensions.json": "parse: invalid character 'n' looking for beginning of object key string"
+    },
+    "source_issue_count": 0,
+    "termination": "completed"
+  }
 }
 ```
 

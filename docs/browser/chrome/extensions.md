@@ -12,7 +12,7 @@ alpha: true
 - Same layout under `Google/Chrome Canary`, `Google/Chrome Beta`, and `Chromium`
 
 **Source code**: `internal/modules/browser/chrome/extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -23,6 +23,10 @@ Chrome extension manifests contain extension identity and function information.[
 ### What Kangal collects
 
 Kangal reads version manifests and per-extension settings from Chrome-family profiles at the default paths. It also emits settings-only records when no version record was written for an extension ID.
+
+Kangal opens `Preferences` and each `manifest.json` without following a symbolic link. The open file must be a regular file. Kangal does not read a symbolic link, a FIFO or another file type. The error text names the file type, and for a link it also names the link target.
+
+Kangal reads at most 8 MiB of a `manifest.json` and 32 MiB of a `Preferences` file. A larger file gives a record that keeps the bytes read, with `evidence_partial: true`.
 
 ## Artifacts used
 
@@ -43,6 +47,53 @@ Kangal reads version manifests and per-extension settings from Chrome-family pro
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields.
 
+### Unparsed manifest records
+
+A version manifest that Kangal read but could not parse as JSON gives an
+extension record with `has_on_disk_files=true`. The record keeps all the
+manifest bytes and the parse error, so it is not partial. Refer to
+[`data.manifest_base64`](#datamanifest_base64).
+
+### Truncated manifest records
+
+A version manifest that is larger than the read limit gives an extension
+record with `has_on_disk_files=true`. The record keeps the bytes read and has
+`manifest_truncated: true` and `evidence_partial: true`. Refer to
+[`data.manifest_truncated`](#datamanifest_truncated).
+
+### Item error records
+
+An extension directory that Kangal could not read gives an item error record.
+A version manifest that is absent, unreadable or not a regular file also gives
+one. A symbolic link at the manifest path is not a regular file. The record has
+`has_on_disk_files=true`, an error field and `evidence_partial: true`. Refer
+to [`data.manifest_error`](#datamanifest_error) and
+[`data.extension_directory_error`](#dataextension_directory_error).
+
+### `preferences_file`
+
+One record for a `Preferences` file that Kangal read but could not parse as
+JSON. The record keeps all the file bytes and the parse error. A
+`Preferences` file that is larger than the read limit also gives one record,
+which keeps the bytes read. Refer to
+[`preferences_file` records](#preferences_file-records).
+
+### `collection_error`
+
+One record for each whole source that failed: a Chrome directory, a
+`Preferences` file or an `Extensions` directory that Kangal could not read.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. Kangal does not follow
+profile symlinks, so the profile is out of scope by design. Refer to
+[`excluded_entry` records](#excluded_entry-records) in the field reference.
+
+### `collection_status`
+
+The last record of the module. Refer to
+[`collection_status`](#collection_status_1) in the field reference.
+
 ## Data formatting
 
 The collector parses JSON objects. Source objects named `manifest`,
@@ -56,12 +107,13 @@ string; `formatted` is RFC3339Nano UTC. Numeric JSON `state`, `location`, and
 separate from those integers. Unknown location codes have no `location_name`.
 The collector does not include other settings with the wrong source type.
 
-Fields from `Preferences` are absent when the file is unreadable, unparseable, or does not contain an entry for the extension ID. When this occurs, a debug log is emitted identifying the affected extension ID.
+Fields from `Preferences` are absent when the file is unreadable, unparseable, or does not contain an entry for the extension ID. An unreadable file also gives a `collection_error` record. An unparseable file gives a `preferences_file` record that keeps its bytes.
 
-The reads are live and non-atomic. The module can skip unreadable directories,
-invalid extension IDs, non-directory entries, and unreadable or invalid manifests.
-An on-disk record does not prove that every version was parsed. Inspect logs for
-available diagnostics. No current live-test field inventory is available; the
+The reads are live and non-atomic. The module skips invalid extension IDs and
+non-directory entries. An unreadable `Extensions` directory gives a
+`collection_error` record. An unreadable extension directory and an absent or
+unreadable manifest give an item error record. An invalid manifest gives an
+unparsed manifest record. No current live-test field inventory is available; the
 reference uses source and tests. No current live provenance record is available for these examples.
 
 **Parsed manifest records collection conditions**
@@ -73,13 +125,14 @@ coverage. The module does not add a `record_kind` field.
 **Preferences-only records collection conditions**
 
 `has_on_disk_files=false` means the collector wrote no version record for this ID in this run. The saved settings supply the available fields. These
-records have no `manifest` or `version_dir`. Missing directories, read failures,
-and invalid manifests can all lead to this shape. It does not prove deletion.
+records have no `manifest` or `version_dir`. A missing extension directory or
+an unreadable `Extensions` directory can lead to this shape. It does not prove
+deletion.
 `source_path` is the expected ID directory, not a recorded version path.
 
-The module writes no status or error records. Empty output does not show
-that no extensions existed or that collection covered all sources. A return without an error
-does not show full coverage.
+When evidence is missing, the status record has `partial: true`. Empty output
+with `partial: false` does not show that no extensions existed: a profile
+outside the search paths is not read.
 
 ## Field reference
 
@@ -189,7 +242,8 @@ Nonempty saved Google account ID
 
 **Source:** Derived — filesystem
 
-`true` identifies a record from a parsed manifest. `false` identifies a
+`true` identifies a record from a version directory: a parsed manifest, or an
+item error record. `false` identifies a
 Preferences-only record with no written version for that ID in this run. It does
 not prove deletion. Such records have no `manifest` or `version_dir`, but include
 `has_verified_contents=false` and a classification note without a filesystem check.
@@ -208,7 +262,7 @@ The 32-character Chrome extension ID. Each character encodes 4 bits of the SHA-2
 
 The version directory name under the extension ID directory (e.g. `1.54.0_0`). The `_N` suffix is appended by Chrome during CRX unpacking to avoid directory name collisions.[^2] Chrome may keep multiple versions on disk across an update cycle; each version emits a separate record.
 
-> **Needs more research:** The claim that `_N` is appended specifically to avoid collisions during concurrent installs or in-place updates is plausible and consistent with observable on-disk behaviour, but the authoritative source ([`extensions/browser/updater/extension_installer.cc`](https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/updater/extension_installer.cc)) could not be directly verified during this review.
+> **Needs more research:** Chrome possibly appends `_N` to prevent collisions during concurrent installs or in-place updates. This agrees with the on-disk behaviour. This review could not verify the authoritative source ([`extensions/browser/updater/extension_installer.cc`](https://source.chromium.org/chromium/chromium/src/+/main:extensions/browser/updater/extension_installer.cc)).
 
 ### `data.manifest`
 
@@ -285,7 +339,7 @@ any string that parses as a signed 64-bit integer, including zero and negative
 values. Successful parsing selects `event_time` from this value. Missing,
 wrong-type, invalid, or overflowing values cause the collector to exclude the timestamp object.
 
-> **Tamper note:** `Preferences` fields are protected by a per-machine HMAC-SHA256 (Chrome's "Secure Preferences")[^9]. A modification without recalculating the HMAC will cause Chrome to warn and may reset the value on next launch. However, the HMAC seed is derivable from Chrome's binary, and the check is advisory rather than blocking — a sophisticated attacker with filesystem access can forge consistent modifications. A Secure Preferences HMAC mismatch is itself a forensic indicator.
+> **Tamper note:** `Preferences` fields are protected by a per-machine HMAC-SHA256 (Chrome's "Secure Preferences")[^9]. A modification without recalculating the HMAC will cause Chrome to warn and may reset the value on next launch. However, an attacker can get the HMAC seed from Chrome's binary, and the check only warns. An attacker with filesystem access can thus forge consistent modifications. A Secure Preferences HMAC mismatch is itself a forensic indicator.
 
 ### `data.install_time.value`
 
@@ -396,7 +450,7 @@ Raw bitmask integer encoding the reason(s) Chrome disabled this extension. See `
 Array of strings naming recognised set bits in the low 32 bits of `disable_reasons`.
 Zero gives an empty array; a nonzero integer with no low-32-bit flags can give null. Values are derived directly from `extensions/browser/disable_reason.h`.[^10]
 
-**Note:** The enum has non-consecutive bit positions. Several values were removed from the source over time, leaving gaps at bits 6, 7, 12, 17, and 18. Artifacts from older Chrome versions may have those bits set; the collector decodes them by their former names (suffixed `_removed`) rather than emitting a generic `"bitN"` string.
+**Note:** The enum has non-consecutive bit positions. Several values were removed from the source over time, leaving gaps at bits 6, 7, 12, 17, and 18. Artifacts from older Chrome versions can have those bits set. The collector decodes them by their former names (suffixed `_removed`), not as a generic `"bitN"` string.
 
 **Current values:**
 
@@ -505,7 +559,7 @@ records use the same classification without observing a filesystem absence.
 | Value | Meaning |
 |-------|---------|
 | `"absent_expected"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records; collector expects absence for this install type (`location` 2–10 without `from_webstore=true`) |
-| `"absent_suspicious"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records; `from_webstore=true` **or** `location=1` (`INTERNAL`); the collector marks the result for further checks; this does not show deletion or tampering |
+| `"absent_suspicious"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records. Also `from_webstore=true` **or** `location=1` (`INTERNAL`). The collector marks the result for further checks. This does not show deletion or tampering |
 | `"absent"` | Recorded `ENOENT` on on-disk records, or no stat on Preferences-only records; missing or unknown location has no expectedness classification |
 | `"stat_error"` | `os.Stat` returned an error other than `ENOENT` (e.g. permission denied, I/O error). See `verified_contents_stat_error` for the raw OS error message |
 
@@ -558,6 +612,8 @@ show deletion.
 | `"extension install_time from Preferences"` | `install_time` string parsed successfully |
 | `"manifest.json mtime (may reflect last Chrome update, not install)"` | No parsed install time; manifest mtime used |
 | `"unknown (no on-disk files)"` | Preferences-only record with no parsed `install_time` in `Preferences` |
+| `"unknown (manifest not readable)"` | Item error record for a manifest, with no parsed `install_time` |
+| `"unknown (extension_directory not readable)"` | Item error record for an extension directory, with no parsed `install_time` |
 
 ### `data.last_update_time.value`
 
@@ -571,6 +627,184 @@ Original decimal timestamp string
 
 Converted saved update time
 
+### `data.manifest_error`
+
+**Source:** Filesystem — `manifest.json`
+
+**Conditional:** only on an item error record for a version manifest
+
+The error text of a version manifest that is absent, unreadable or not a
+regular file.
+The record has `extension_id`, `version_dir`, the `Preferences` fields of the
+extension when they exist, and `evidence_partial: true`. `source_path` is the
+manifest path. The failure counts in `manifest_errors` and is an issue of
+kind `manifest` in the status record. An absent manifest in a version
+directory is a possible sign of tampering.
+
+### `data.manifest_base64`
+
+**Source:** Filesystem — `manifest.json`
+
+**Conditional:** only on an unparsed or a truncated manifest record
+
+All the bytes of a version manifest that Kangal could not parse as JSON,
+base64-encoded. On a truncated manifest record, it has the bytes that Kangal
+read before the read limit. The record also has `manifest_sha1`,
+`manifest_original_length` and `parse_error`. The record has no `manifest`
+field and no `manifest_prefs_match` field. The manifest counts in
+`manifest_unparsed_count`, which does not set `partial`. An invalid manifest
+is a possible sign of tampering.
+
+### `data.manifest_sha1`
+
+**Source:** Derived from the manifest bytes
+
+**Conditional:** only on an unparsed or a truncated manifest record
+
+SHA-1 of the manifest bytes in `manifest_base64`, as lower-case hex.
+
+### `data.manifest_original_length`
+
+**Source:** Derived from the manifest bytes
+
+**Conditional:** only on an unparsed or a truncated manifest record
+
+The number of manifest bytes that Kangal read.
+
+### `data.manifest_file_size`
+
+**Source:** Filesystem — `manifest.json`
+
+**Conditional:** only on a truncated manifest record
+
+The size of the manifest file in bytes. When the file grew during the read,
+it is the number of bytes that Kangal saw.
+
+### `data.manifest_truncated`
+
+**Source:** Derived
+
+**Conditional:** only on a truncated manifest record, always `true`
+
+The manifest is larger than the read limit of 8 MiB. Kangal did not read the
+rest of the file. The record has no `manifest` field and has
+`evidence_partial: true`.
+
+### `data.skip_reason`
+
+**Source:** Derived
+
+**Conditional:** only on a truncated manifest record or a truncated
+`preferences_file` record
+
+The reason that Kangal did not read the rest of the file, for example
+`the file is larger than the read limit of 8388608 bytes`.
+
+### `data.parse_error`
+
+**Source:** JSON decoder
+
+**Conditional:** only on an unparsed manifest record or a `preferences_file`
+record
+
+The parse error text.
+
+### `data.extension_directory_error`
+
+**Source:** Filesystem — `Extensions/[ID]`
+
+**Conditional:** only on an item error record for an extension directory
+
+The error text of an extension directory that Kangal could not read. The
+record has `extension_id`, the `Preferences` fields of the extension when they
+exist, and `evidence_partial: true`. `source_path` is the extension directory.
+The failure counts in `extension_directory_errors` and is an issue of kind
+`extension_directory` in the status record.
+
+### `data.evidence_partial`
+
+**Source:** Derived
+
+**Conditional:** only on an item error record or a truncated record, always
+`true`
+
+The record does not have all the evidence of the item. The status record
+counts these records in `evidence_partial_emitted` and has `partial: true`.
+
+### `collection_error` records
+
+One record for each whole source that failed. The record has the shape of the
+shared [`collection_error` record](../../ARCHITECTURE.md#status-record).
+`source_path`, `data.source` and `data.path` are the path of the failed
+source. The status record has a `source_errors` entry under the same path.
+The record has no `username` and no `chrome_profile`: the path identifies the
+profile.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | Path of the failed source |
+| `data.path` | Path of the failed source |
+| `data.error` | `<stage>: <error text>`. The stage is `profile_discovery` (a Chrome directory or a `Preferences` file that discovery could not read) or `read` (a `Preferences` file or an `Extensions` directory) |
+
+### `preferences_file` records
+
+One record for a `Preferences` file that Kangal read but could not parse as
+JSON. The record does not set `partial`, and it counts in
+`preferences_unparsed_count`. A `Preferences` file that is larger than the
+read limit of 32 MiB also gives one record. That record keeps the bytes read
+and has `evidence_partial: true`, so it sets `partial`. The extension records
+of the profile then have no `Preferences` fields. The record uses the
+collection time with `collection time`.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `preferences_file` |
+| `data.path` | Path of the `Preferences` file |
+| `data.preferences_base64` | All the file bytes that Kangal read, base64-encoded |
+| `data.preferences_sha1` | SHA-1 of the bytes in `preferences_base64`, as lower-case hex |
+| `data.preferences_original_length` | The number of file bytes that Kangal read |
+| `data.parse_error` | The parse error text; only when the file did not parse |
+| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit |
+| `data.preferences_truncated` | `true`; only when the file is larger than the read limit |
+| `data.skip_reason` | The read limit text; only when the file is larger than the read limit |
+| `data.evidence_partial` | `true`; only when the file is larger than the read limit |
+
+### `excluded_entry` records
+
+One record for each symlinked profile directory. The record does not set
+`partial`, and it counts in `profiles_excluded`.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symlinked profile directory |
+| `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
+
+### `collection_status`
+
+The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
+
+This module adds:
+
+- `profiles_count`: profiles that the module processed.
+- `extensions_emitted`: written extension records, on-disk and
+  Preferences-only.
+- `artifacts_excluded`: absent `Extensions` directories and absent
+  `Preferences` files.
+- `profiles_excluded`: symlinked profile directories that the module does
+  not follow. Each one has an `excluded_entry` record.
+- `manifest_errors`: version manifests that are absent or unreadable. A
+  value above 0 sets `partial`.
+- `manifest_unparsed_count`: version manifests that did not parse. The
+  record keeps their bytes, so this count does not set `partial`.
+- `preferences_unparsed_count`: `Preferences` files that did not parse. The
+  `preferences_file` record keeps their bytes, so this count does not set
+  `partial`.
+- `extension_directory_errors`: extension directories that Kangal could not
+  read. A value above 0 sets `partial`.
+- `source_issues` of kind `manifest` or `extension_directory`: one for each
+  item error record.
 ## Example output
 
 These illustrative examples use anonymised account and collection values.
@@ -688,6 +922,46 @@ where they explain the format.
   "collected": "2026-03-11T10:00:00Z",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+values. One version manifest is absent, so `partial` is `true`.
+
+```json
+{
+  "module": "chrome_extensions",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T16:11:26.723815Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 1,
+    "evidence_partial_emitted": 1,
+    "extension_directory_errors": 0,
+    "extensions_emitted": 42,
+    "manifest_errors": 1,
+    "manifest_unparsed_count": 0,
+    "preferences_unparsed_count": 0,
+    "profiles_count": 3,
+    "profiles_excluded": 0,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 42,
+    "source_issue_count": 1,
+    "source_issues": [
+      {
+        "kind": "manifest",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json",
+        "error": "open /Users/john.doe/Library/Application Support/Google/Chrome/Default/Extensions/aapocclcgogkmnckokdopfmhonfmgoek/0.10_0/manifest.json: no such file or directory"
+      }
+    ],
+    "termination": "completed"
+  }
 }
 ```
 

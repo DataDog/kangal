@@ -7,7 +7,7 @@ alpha: true
 **Evidence type**: Unified Logging System (`.tracev3` via `/usr/bin/log`)<br>
 **Default paths**: `/var/db/diagnostics` (with format/string data in `/var/db/uuidtext`)<br>
 **Source code**: `internal/modules/logs/unifiedlogs.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -23,7 +23,7 @@ For a source line larger than 8 MiB, Kangal keeps bounded raw evidence. It does 
 
 ## Record kinds
 
-Every record carries `data.record_kind`, which takes one of three values. Consumers filter on it.
+Every record carries `data.record_kind`. Consumers filter on it.
 
 ### `log_entry`
 
@@ -33,9 +33,38 @@ One unified-log entry with all fields from `log show`. A line that does not pars
 
 The source end-of-stream summary from `log show`, with `finished` and `count`. Use this summary for the completeness cross-check, not as a log event.
 
+### `collection_error`
+
+The module could not get the shared Unified Log stream. The record gives `source` (`unified_log`), `path` (`/var/db/diagnostics`), and `error` (`acquire: <error>`).
+
 ### `collection_status`
 
-One run summary, including handle acquisition failure or zero entries. An output failure can prevent it.
+The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
+
+- `log_store`: the on-disk unified-log location (`/var/db/diagnostics`).
+- `lines_read_count`: source items, including blank and malformed lines.
+- `entries_emitted`: `log_entry` records written for decoded entries. This count does not include malformed lines, although their records also use `log_entry`.
+- `malformed_emitted`: malformed source lines that Kangal kept in full. Each one has a `log_entry` record with `raw_line`, `raw_line_b64` and `parse_error`. No evidence is missing, so this count does not set `partial`.
+- `malformed_truncated_skipped`: malformed source lines that are larger than the retention limit. Each one has a `log_entry` record that keeps only a prefix, with `raw_line_truncated: true` and `evidence_partial: true`. Evidence is missing, so a value above zero sets `partial`.
+- `timestamp_unparsed_count`: decoded entries without a usable timestamp. The original value stays in `data.timestamp`, so this count does not set `partial`.
+- `trailers_emitted`: `stream_trailer` records written.
+- `note`: a sentence that tells you what to do when the run collected zero entries because the stream or the log store was not available.
+
+The status record also has the shared Unified Log key set:
+
+- `invocation`: a human-readable flattened form of the shared `log` command, including its effective fixed `--end` boundary. Arguments that contain spaces are not shell quoted, so this field is not a replayable command line.
+- `query_scope`: the planned source scope, `all`.
+- `query_end`: the UTC whole-second query boundary. It identifies the same instant as `--end` in `invocation`.
+- `source_lines_read`, `source_entries`, `source_malformed`, `source_trailers`: source items, decoded entries, malformed items, and trailer objects from the one command. For this full-log route, each source counter usually equals its routed counter.
+- `routed_lines`, `routed_entries`, `routed_malformed`, `routed_trailers`: the same counts for the items offered to this module.
+- `unroutable_malformed`: malformed broad-query items that cannot go to a focused route. Usually zero for this full route.
+- `source_reported_count`: the `count` that `log show` reported in its trailer. This field is absent when the trailer has no integer count.
+- `queue_capacity`: the fixed item capacity of this module queue.
+- `backpressure_events`: the number of times the provider waited for capacity.
+- `backpressure_duration_ms`: the time that the provider waited for capacity, in milliseconds.
+- `stderr`, `stderr_truncated`: the captured command stderr, and true when stderr is larger than the capture limit. A permission error can show here.
+
+A failed stream phase goes to `source_errors["unified_log"]` as `<phase>: <error>` (`acquire`, `prepare`, `start`, `read`, `wait`, or `consume`). When the parsed entry count differs from `source_reported_count`, `source_issues` has an entry of kind `count_mismatch`; entries can be lost or counted twice. A trailer count that is not an integer becomes an entry of kind `reported_count_unparsed` with the raw value and type.
 
 ## Data formatting
 
@@ -58,13 +87,13 @@ The instant the log entry was recorded, parsed from the entry's `timestamp` fiel
 
 **Source:** Derived
 
-Label for `event_time`: `"log entry timestamp"` for parsed entries, a `"collection time (…)"` variant when the timestamp is missing/unparseable, or `"log show stream trailer (collection time)"` / `"unifiedlogs collection status at collection time"` for the non-event record kinds.
+Label for `event_time`. Parsed entries use `"log entry timestamp"`. An entry with a missing or unparseable timestamp uses a `"collection time (…)"` variant. The trailer uses `"log show stream trailer (collection time)"`. A `collection_error` record uses `"collection_time (source error)"`, and the status record uses `"collection_time (status record)"`.
 
 ### `data.record_kind`
 
 **Source:** Derived
 
-`log_entry`, `stream_trailer`, or `collection_status` (see [Record kinds](#record-kinds)).
+`log_entry`, `stream_trailer`, `collection_error`, or `collection_status` (see [Record kinds](#record-kinds)).
 
 ### `data.timestamp`
 
@@ -241,6 +270,12 @@ Full oversized source-line length in bytes, including the bytes not kept in the 
 
 SHA-1 of the full oversized source line, not only its captured prefix.
 
+### `data.evidence_partial`
+
+**Source:** Derived — bounded source line
+
+True when the record keeps only a prefix of the source line. Present only together with `raw_line_truncated`.
+
 ### `data.parse_error`
 
 **Source:** Derived
@@ -259,218 +294,7 @@ Flag from the end-of-stream summary indicating the log query completed.
 
 **Source:** `log show` — `count`
 
-The number of entries `log show` reports it emitted. Cross-checked against kangal's parsed entry count.
-
-### `data.invocation`
-
-**Source:** Derived
-
-A human-readable flattened form of the shared `log` command, including its
-effective fixed `--end` boundary. Arguments that contain spaces are not shell
-quoted, so this field is not a replayable command line. Use `query_end` for the
-exact effective boundary.
-
-### `data.query_scope`
-
-**Source:** Derived
-
-Planned source scope: `all`.
-
-### `data.query_end`
-
-**Source:** Derived
-
-UTC whole-second query boundary. It identifies the same instant as `--end` in `invocation`.
-
-### `data.log_store`
-
-**Source:** Derived
-
-The on-disk unified-log location (`/var/db/diagnostics`), recorded for provenance.
-
-### `data.lines_read`
-
-**Source:** Derived — counters
-
-Source items, including blank and malformed lines. Counts are updated before the output callback and do not prove saved output.
-
-### `data.entries`
-
-**Source:** Derived — counters
-
-Decoded entries other than trailers. Excludes malformed lines, even though their records also use `log_entry`. This is not a saved-record count.
-
-### `data.stream_trailers`
-
-**Source:** Derived — counters
-
-Number of trailer objects, counted before output.
-
-### `data.parse_errors`
-
-**Source:** Derived — counters
-
-Malformed source items, including oversized lines, counted before output.
-
-### `data.timestamp_unparsed`
-
-**Source:** Derived — counters
-
-Decoded entries without a usable timestamp.
-
-### `data.source_lines_read`
-
-**Source:** Shared-provider counters
-
-Source items from the one command.
-
-For this full-log route, each source counter usually equals its routed counter: `source_lines_read`/`routed_lines`, `source_entries`/`routed_entries`, `source_malformed`/`routed_malformed`, and `source_trailers`/`routed_trailers`.
-
-### `data.source_entries`
-
-**Source:** Shared-provider counters
-
-Decoded entries from the one command.
-
-### `data.source_malformed`
-
-**Source:** Shared-provider counters
-
-Malformed source items from the one command.
-
-### `data.source_trailers`
-
-**Source:** Shared-provider counters
-
-Source trailer objects from the one command.
-
-### `data.routed_lines`
-
-**Source:** Shared-provider counters
-
-Items offered to this module.
-
-### `data.routed_entries`
-
-**Source:** Shared-provider counters
-
-Decoded entries offered to this module.
-
-### `data.routed_malformed`
-
-**Source:** Shared-provider counters
-
-Malformed items offered to this module.
-
-### `data.routed_trailers`
-
-**Source:** Shared-provider counters
-
-Trailer objects offered to this module.
-
-### `data.source_reported_count`
-
-**Source:** Shared-provider counters
-
-Provider interpretation of the source trailer count.
-
-### `data.source_count_raw`
-
-**Source:** Shared-provider counters
-
-Source trailer count text kept by the provider.
-
-### `data.unroutable_malformed`
-
-**Source:** Shared-provider counters
-
-Malformed broad-query items that cannot be assigned to a focused route. Always included; usually zero for this full route.
-
-### `data.queue_capacity`
-
-**Source:** Derived — bounded stream
-
-Fixed item capacity of this module queue.
-
-### `data.backpressure_events`
-
-**Source:** Derived — bounded stream
-
-Number of times the provider waited for queue capacity. Waiting delays the source without adding an unbounded buffer.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Derived — bounded stream
-
-Time spent waiting for queue capacity, in milliseconds.
-
-### `data.log_reported_count`
-
-**Source:** Derived — from `stream_trailer`
-
-The `count` log reported in its trailer. Compared against `data.entries`.
-
-### `data.count_mismatch`
-
-**Source:** Derived
-
-Present only when `log_reported_count` differs from the parsed `entries` count, describing the discrepancy — a signal that entries may have been lost or double-counted.
-
-### `data.trailer_count_parse_error`
-
-**Source:** Derived
-
-Present when a completed trailer has a `count` value that is not an integer.
-It preserves the value and type that Kangal could not use for the completeness
-check.
-
-### `data.stderr`
-
-**Source:** Derived
-
-Captured command stderr. A permission error can be reported here.
-
-### `data.stderr_truncated`
-
-**Source:** Derived
-
-True when stderr is larger than the capture cap.
-
-### `data.acquisition_error`
-
-**Source:** Derived
-
-Module-bound handle acquisition failure. The module tries to emit status before returning this error.
-
-### `data.prepare_error`
-
-**Source:** Derived
-
-Shared-source preparation failure.
-
-### `data.start_error`
-
-**Source:** Derived
-
-Failure to start the query command.
-
-### `data.read_error`
-
-**Source:** Derived
-
-Failure while reading command output.
-
-### `data.wait_error`
-
-**Source:** Derived
-
-Failure while waiting for the query process.
-
-### `data.warning`
-
-**Source:** Derived
-
-Present when zero entries were collected together with an error/stderr — typically advising that the local log store was inaccessible and the binary needs root or Full Disk Access.
+The number of entries `log show` reports it emitted. Kangal compares it with the parsed entry count.
 
 ## Retention period
 
@@ -540,22 +364,26 @@ The matching `collection_status` record for the run:
   "username": "",
   "collected": "2026-06-11T09:34:26.196912Z",
   "event_time": "2026-06-11T09:34:26.196912Z",
-  "event_time_desc": "unifiedlogs collection status at collection time",
+  "event_time_desc": "collection_time (status record)",
   "source_path": "/var/db/diagnostics",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": false,
+    "records_emitted": 8621,
+    "source_issue_count": 0,
+    "log_store": "/var/db/diagnostics",
+    "lines_read_count": 8621,
+    "entries_emitted": 8620,
+    "malformed_emitted": 0,
+    "malformed_truncated_skipped": 0,
+    "timestamp_unparsed_count": 0,
+    "trailers_emitted": 1,
     "invocation": "/usr/bin/log show --style ndjson --info --debug --end 2026-06-11 09:34:27+0000",
     "query_scope": "all",
     "query_end": "2026-06-11T09:34:27Z",
-    "log_store": "/var/db/diagnostics",
-    "lines_read": 8621,
-    "entries": 8620,
-    "stream_trailers": 1,
-    "parse_errors": 0,
-    "timestamp_unparsed": 0,
-    "log_reported_count": 8620,
     "source_lines_read": 8621,
     "source_entries": 8620,
     "source_malformed": 0,

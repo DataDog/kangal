@@ -19,10 +19,11 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
+	"howett.net/plist"
 )
 
 type dyldTestSHA1Handle struct{}
@@ -158,12 +159,20 @@ func TestDyldEnvironmentRequiresDeclaredSHA1HandleBeforeScanning(t *testing.T) {
 				options...,
 			)
 
-			err = (dyldEnvironmentModule{}).Stream(t.Context(), run, func(types.Record) error {
-				t.Fatal("callback called without declared, available SHA-1 access")
+			var recs []types.Record
+			err = (dyldEnvironmentModule{}).Stream(t.Context(), run, func(r types.Record) error {
+				recs = append(recs, r)
 				return nil
 			})
 			if err == nil || err.Error() != tt.want {
 				t.Fatalf("Stream() error = %v, want %q", err, tt.want)
+			}
+			// Only the failed status record: no source is scanned.
+			if len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationFailed {
+				t.Fatalf("records = %#v, want only the failed status record", recs)
+			}
+			if got := recs[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"enrichment_services": tt.want}) {
+				t.Fatalf("source_errors = %#v, want the acquire error", got)
 			}
 		})
 	}
@@ -266,6 +275,62 @@ func TestDyldEnvironmentNotarizationAssessesContainingBundle(t *testing.T) {
 	}
 }
 
+// dyldCancellingSHA1Handle cancels the run in Digest, like a checksum that
+// the cancellation stops.
+type dyldCancellingSHA1Handle struct {
+	dyldRecordingSHA1Handle
+	cancel context.CancelFunc
+}
+
+func (h *dyldCancellingSHA1Handle) Digest(ctx context.Context, _ collection.FileReference) (collection.SHA1Result, error) {
+	h.cancel()
+	return collection.SHA1Result{}, context.Cause(ctx)
+}
+
+// TestDyldEnvironmentCancelledChecksumIsNotIssue checks that a checksum
+// that the cancellation stopped is not a failure (R12): no
+// checksum_failed_count count and no issue.
+func TestDyldEnvironmentCancelledChecksumIsNotIssue(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	dylibPath := writeDyldDylib(t, root, "cancel.dylib", []byte("cancel evidence"))
+	plistPath := filepath.Join(root, "com.example.cancel.plist")
+	writeDyldPlist(t, plistPath, map[string]any{
+		"Label":                "com.example.cancel",
+		"EnvironmentVariables": map[string]any{"DYLD_INSERT_LIBRARIES": dylibPath},
+	})
+	overrides.launchdPlists = []string{plistPath}
+	stubDyldSigning(&overrides, signedInfo{Signed: true}, notarizationInfo{Notarized: true})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reference := collection.FileReference{Path: "/sentinel/reference", Identity: collection.FileIdentity{Device: 1, Inode: 2, Size: 3}}
+	handle := &dyldCancellingSHA1Handle{dyldRecordingSHA1Handle: dyldRecordingSHA1Handle{reference: reference}, cancel: cancel}
+
+	var recs []types.Record
+	err := (dyldEnvironmentModule{overrides: overrides}).Stream(ctx, newDyldTestCollectionRun(t, handle), func(record types.Record) error {
+		recs = append(recs, record)
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
+	}
+	var status *types.Record
+	for i := range recs {
+		if recs[i].Data["record_kind"] == collection.StatusRecordKind {
+			status = &recs[i]
+		}
+	}
+	if status == nil {
+		t.Fatal("missing status record")
+	}
+	if status.Data["checksum_failed_count"] != 0 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("checksum_failed_count = %v, source_issue_count = %v, want 0 and 0 for a cancelled checksum",
+			status.Data["checksum_failed_count"], status.Data["source_issue_count"])
+	}
+}
+
+// A failed SHA-1 of an inserted dylib is enrichment (R20): the dylib keeps
+// checksum_error, the status counts it in checksum_failed_count with an
+// enrichment issue, and neither the record nor the status is partial.
 func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -308,12 +373,27 @@ func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 
 			recs := collectDyldEnvironmentWithSHA1(t, overrides, handle)
 			status := dyldStatusRecord(t, recs)
-			if status.Data["partial"] != true || status.Data["checksum_errors"] != 1 {
-				t.Errorf("status = %#v, want partial true and checksum_errors 1", status.Data)
+			if status.Data["partial"] != false || status.Data["checksum_failed_count"] != 1 {
+				t.Errorf("status = %#v, want partial false and checksum_failed_count 1", status.Data)
+			}
+			if _, ok := status.Data["checksum_errors"]; ok {
+				t.Errorf("status has checksum_errors: %#v", status.Data)
+			}
+			var enrichment []map[string]any
+			for _, issue := range dyldIssues(status) {
+				if issue["kind"] == "enrichment" {
+					enrichment = append(enrichment, issue)
+				}
+			}
+			if len(enrichment) != 1 || len(dyldLossyIssues(status)) != 0 {
+				t.Errorf("source_issues = %v, want one enrichment issue and no lossy issue", dyldIssues(status))
 			}
 			variables := dyldVariableRecords(recs)
 			if len(variables) != 1 {
 				t.Fatalf("variables = %d, want 1: %#v", len(variables), variables)
+			}
+			if _, ok := variables[0].Data["evidence_partial"]; ok {
+				t.Errorf("variable record has evidence_partial after a checksum failure: %#v", variables[0].Data)
 			}
 			dylibs := mapSliceData(t, variables[0], "dylibs")
 			if len(dylibs) != 1 {
@@ -421,11 +501,11 @@ func TestDyldEnvironmentEmitsNonPathDyldVariable(t *testing.T) {
 		t.Errorf("path_separator present for non-path DYLD variable: %#v", rec.Data["path_separator"])
 	}
 	status := dyldStatusRecord(t, recs)
-	if status.Data["dyld_variables_found"] != 1 {
-		t.Fatalf("status variables = %v, want 1", status.Data["dyld_variables_found"])
+	if status.Data["dyld_variables_emitted"] != 1 {
+		t.Fatalf("status variables = %v, want 1", status.Data["dyld_variables_emitted"])
 	}
-	if status.Data["file_errors"] != nil {
-		t.Fatalf("file_errors = %#v, want nil", status.Data["file_errors"])
+	if issues := dyldLossyIssues(status); len(issues) != 0 {
+		t.Fatalf("source_issues = %#v, want none that loses evidence", issues)
 	}
 }
 
@@ -487,16 +567,182 @@ func TestDyldEnvironmentDeepAppEntrySurfaced(t *testing.T) {
 
 	recs := collectDyldEnvironment(t, overrides)
 	status := dyldStatusRecord(t, recs)
-	fileErrors, ok := status.Data["file_errors"].([]map[string]any)
-	if !ok {
-		t.Fatalf("file_errors = %T, want []map[string]any", status.Data["file_errors"])
-	}
-	for _, entry := range fileErrors {
-		if entry["path"] == appEntry {
-			return
+	issues := dyldIssues(status)
+	found := false
+	for _, entry := range issues {
+		if entry["path"] == appEntry && entry["kind"] == "max_depth" {
+			found = true
 		}
 	}
-	t.Fatalf("file_errors = %#v, want entry for %s", fileErrors, appEntry)
+	if !found {
+		t.Fatalf("source_issues = %#v, want a max_depth entry for %s", issues, appEntry)
+	}
+	// A limit leaves the entry out: no collection_error (U5).
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %#v, want none", errs)
+	}
+	if status.Data["app_depth_limit_skipped"] != 1 || status.Data["partial"] != true {
+		t.Fatalf("app_depth_limit_skipped/partial = %v/%v, want 1 and true", status.Data["app_depth_limit_skipped"], status.Data["partial"])
+	}
+	// The skipped entry has its own item record (R11).
+	skipped := dyldRecordData(recs, dyldRecordKindSkipped)
+	if len(skipped) != 1 || skipped[0]["path"] != appEntry || skipped[0]["evidence_partial"] != true || skipped[0]["source_type"] != dyldSourceAppLSEnvironment ||
+		!strings.Contains(fmt.Sprint(skipped[0]["skip_reason"]), "max app walk depth") {
+		t.Fatalf("skipped_path records = %#v, want one for %s with skip_reason and evidence_partial", skipped, appEntry)
+	}
+}
+
+// findDyldSkipped returns the skipped_path record for path.
+func findDyldSkipped(t *testing.T, recs []types.Record, path string) types.Record {
+	t.Helper()
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == dyldRecordKindSkipped && rec.Data["path"] == path {
+			return rec
+		}
+	}
+	t.Fatalf("no skipped_path record for %s in %#v", path, recs)
+	return types.Record{}
+}
+
+// A truncated shell startup file and a shell directory below the nested
+// depth limit each have a skipped_path item record that keeps the shell
+// labels and the account (R11).
+func TestDyldEnvironmentShellSkippedPathsHaveRecords(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	writeShellFile(t, zshrc, bytes.Repeat([]byte("A"), maxShellStartupFileBytes+1))
+	deep := filepath.Join(home, userFishConfDir)
+	for range maxShellStartupWalkDepth + 1 {
+		deep = filepath.Join(deep, "d")
+	}
+	writeShellFile(t, filepath.Join(deep, "deep.fish"), []byte("set -x DYLD_INSERT_LIBRARIES /x\n"))
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	recs := collectDyldEnvironment(t, overrides)
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	truncated := findDyldSkipped(t, recs, zshrc)
+	if truncated.Username != "alice" || truncated.Data["evidence_partial"] != true || truncated.Data["content_truncated"] != true ||
+		truncated.Data["shell_scope"] != "user" || truncated.Data["shell_family"] != "zsh" || truncated.Data["home_user"] != "alice" ||
+		!strings.Contains(fmt.Sprint(truncated.Data["skip_reason"]), "truncated") {
+		t.Errorf("truncated file record = %s %#v, want the shell labels, skip_reason and evidence_partial", truncated.Username, truncated.Data)
+	}
+	dir := findDyldSkipped(t, recs, deep)
+	if dir.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(dir.Data["skip_reason"]), "max recursion depth") {
+		t.Errorf("depth-limited dir record = %#v, want skip_reason and evidence_partial", dir.Data)
+	}
+	status := dyldStatusRecord(t, recs)
+	if status.Data["shell_truncated_files_skipped"] != 1 || status.Data["shell_limit_skipped"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want shell_truncated_files_skipped 1, shell_limit_skipped 1 and partial", status.Data)
+	}
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
+		t.Errorf("collection_error records = %#v, want none", errs)
+	}
+}
+
+// A shell startup file whose content the DYLD check cannot read is a failed
+// source; its collection_error record keeps the account and the shell
+// labels (R10).
+func TestDyldEnvironmentShellFileFailureKeepsLabels(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	writeShellFile(t, zshrc, []byte("export DYLD_INSERT_LIBRARIES=/x\n"))
+	if err := os.Chmod(zshrc, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(zshrc, 0o644) })
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	recs := collectDyldEnvironment(t, overrides)
+	var failure *types.Record
+	for i, rec := range dyldErrorRecords(recs) {
+		if rec.Data["source"] == zshrc {
+			failure = &dyldErrorRecords(recs)[i]
+		}
+	}
+	if failure == nil {
+		t.Fatalf("collection_error records = %#v, want one for %s", dyldErrorRecords(recs), zshrc)
+	}
+	want := map[string]any{
+		"source_type":       dyldSourceShell,
+		"shell_source_type": string(shellStartupSourceUserFile),
+		"shell_record_kind": shellStartupKindFile,
+		"shell_scope":       "user",
+		"shell_family":      "zsh",
+		"shell_load_phase":  phaseRC,
+		"home":              home,
+		"home_user":         "alice",
+	}
+	for key, value := range want {
+		if failure.Data[key] != value {
+			t.Errorf("%s = %v, want %v", key, failure.Data[key], value)
+		}
+	}
+	if failure.Username != "alice" {
+		t.Errorf("username = %q, want alice", failure.Username)
+	}
+	if _, ok := failure.Data["file"].(map[string]any); !ok {
+		t.Errorf("file = %#v, want the file metadata", failure.Data["file"])
+	}
+}
+
+// A nested record of a kind the DYLD check does not know is a failed source
+// that keeps the nested source_type and record_kind (R10).
+func TestDyldEnvironmentUnknownShellKindKeepsSourceType(t *testing.T) {
+	var recs []types.Record
+	w := &dyldEnvironmentWalk{
+		stats: &dyldEnvironmentStats{},
+		st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error {
+			recs = append(recs, r)
+			return nil
+		}),
+	}
+	r := types.Record{SourcePath: "/etc/zshrc", Username: "alice", Data: map[string]any{"record_kind": "future_kind", "source_type": "future_source", "scope": "system"}}
+	if err := w.shellFileFailure(t.Context(), r, "inspect", errors.New("not inspected")); err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 || recs[0].Username != "alice" || recs[0].Data["shell_source_type"] != "future_source" || recs[0].Data["shell_record_kind"] != "future_kind" || recs[0].Data["shell_scope"] != "system" {
+		t.Errorf("records = %#v, want one collection_error with the nested labels", recs)
+	}
+}
+
+// A forwarded home failure of the nested shell startup scan keeps the
+// account and unchecked_files (R10).
+func TestDyldEnvironmentForwardedHomeFailureKeepsFields(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	if err := os.Chmod(home, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, 0o755) })
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	var forwarded *types.Record
+	errs := dyldErrorRecords(collectDyldEnvironment(t, overrides))
+	for i := range errs {
+		if errs[i].Data["source"] == home {
+			forwarded = &errs[i]
+		}
+	}
+	if forwarded == nil {
+		t.Fatalf("collection_error records = %#v, want one for %s", errs, home)
+	}
+	unchecked, _ := forwarded.Data["unchecked_files"].([]string)
+	if forwarded.Username != "alice" || forwarded.Data["home_user"] != "alice" || !slices.Contains(unchecked, filepath.Join(home, ".zshrc")) {
+		t.Errorf("forwarded home failure = %s %#v, want the account and unchecked_files", forwarded.Username, forwarded.Data)
+	}
 }
 
 func TestDyldEnvironmentEmptyValueIsEmitted(t *testing.T) {
@@ -604,14 +850,14 @@ func TestDyldEnvironmentMissingArtifactsEmitStatusOnly(t *testing.T) {
 		t.Fatalf("variables = %d, want 0", len(variables))
 	}
 	status := dyldStatusRecord(t, recs)
-	if status.Data["source_type"] != dyldSourceStatus {
-		t.Fatalf("status source_type = %v, want %s", status.Data["source_type"], dyldSourceStatus)
+	if _, ok := status.Data["source_type"]; ok {
+		t.Fatalf("status source_type = %v, want absent", status.Data["source_type"])
 	}
-	if status.Data["dyld_variables_found"] != 0 {
-		t.Fatalf("status variables = %v, want 0", status.Data["dyld_variables_found"])
+	if status.Data["dyld_variables_emitted"] != 0 {
+		t.Fatalf("status variables = %v, want 0", status.Data["dyld_variables_emitted"])
 	}
-	if status.Data["launchctl_variables_checked"] != 1 {
-		t.Fatalf("launchctl_variables_checked = %v, want 1", status.Data["launchctl_variables_checked"])
+	if status.Data["launchctl_variables_checked_count"] != 1 {
+		t.Fatalf("launchctl_variables_checked = %v, want 1", status.Data["launchctl_variables_checked_count"])
 	}
 }
 
@@ -657,13 +903,13 @@ func TestDyldEnvironmentLaunchctlGUIScope(t *testing.T) {
 		t.Errorf("carrier.home_user = %v, want alice", carrier["home_user"])
 	}
 	status := dyldStatusRecord(t, recs)
-	if got := intData(t, status, "launchctl_variables_checked"); got != 1 {
+	if got := intData(t, status, "launchctl_variables_checked_count"); got != 1 {
 		t.Errorf("launchctl_variables_checked = %d, want 1", got)
 	}
-	if got := intData(t, status, "launchctl_scopes_checked"); got != 2 {
+	if got := intData(t, status, "launchctl_scopes_checked_count"); got != 2 {
 		t.Errorf("launchctl_scopes_checked = %d, want 2", got)
 	}
-	if got := intData(t, status, "launchctl_getenv_calls"); got != 2 {
+	if got := intData(t, status, "launchctl_getenv_calls_count"); got != 2 {
 		t.Errorf("launchctl_getenv_calls = %d, want 2", got)
 	}
 	scopes := stringSliceData(t, status, "launchctl_scopes")
@@ -691,20 +937,20 @@ func TestDyldEnvironmentLaunchctlUnavailableGUIScope(t *testing.T) {
 		t.Fatalf("variables = %d, want 0: %#v", len(variables), variables)
 	}
 	status := dyldStatusRecord(t, recs)
-	if got := intData(t, status, "launchctl_variables_checked"); got != 2 {
+	if got := intData(t, status, "launchctl_variables_checked_count"); got != 2 {
 		t.Errorf("launchctl_variables_checked = %d, want 2", got)
 	}
-	if got := intData(t, status, "launchctl_scopes_checked"); got != 2 {
+	if got := intData(t, status, "launchctl_scopes_checked_count"); got != 2 {
 		t.Errorf("launchctl_scopes_checked = %d, want 2", got)
 	}
-	if got := intData(t, status, "launchctl_getenv_calls"); got != 3 {
+	if got := intData(t, status, "launchctl_getenv_calls_count"); got != 3 {
 		t.Errorf("launchctl_getenv_calls = %d, want 3", got)
 	}
-	if got := intData(t, status, "launchctl_gui_scopes_unavailable"); got != 1 {
+	if got := intData(t, status, "launchctl_gui_scopes_excluded"); got != 1 {
 		t.Errorf("launchctl_gui_scopes_unavailable = %d, want 1", got)
 	}
-	if status.Data["file_errors"] != nil {
-		t.Fatalf("file_errors = %#v, want nil", status.Data["file_errors"])
+	if issues := dyldLossyIssues(status); len(issues) != 0 {
+		t.Fatalf("source_issues = %#v, want none that loses evidence", issues)
 	}
 }
 
@@ -721,10 +967,21 @@ func TestDyldEnvironmentMalformedPlistSurfacedWithRaw(t *testing.T) {
 	if variables := dyldVariableRecords(recs); len(variables) != 0 {
 		t.Fatalf("variables = %d, want 0", len(variables))
 	}
+	// The plist_error record keeps every byte, so the plist is a neutral
+	// count, not partial (R4).
 	status := dyldStatusRecord(t, recs)
-	fileErrors, ok := status.Data["file_errors"].([]map[string]any)
-	if !ok || len(fileErrors) == 0 {
-		t.Fatalf("file_errors = %#v, want non-empty []map[string]any", status.Data["file_errors"])
+	if issues := dyldLossyIssues(status); len(issues) != 0 {
+		t.Fatalf("source_issues = %#v, want none", issues)
+	}
+	if status.Data["plist_unparsed_count"] != 1 || status.Data["partial"] != false {
+		t.Fatalf("plist_unparsed_count/partial = %v/%v, want 1 and false", status.Data["plist_unparsed_count"], status.Data["partial"])
+	}
+	fileErrors := dyldRecordData(recs, "plist_error")
+	if len(fileErrors) == 0 {
+		t.Fatal("plist_error records = 0, want one for the malformed plist")
+	}
+	if fileErrors[0]["evidence_partial"] != nil {
+		t.Fatalf("plist_error evidence_partial = %v, want absent", fileErrors[0]["evidence_partial"])
 	}
 	if fileErrors[0]["path"] != plistPath {
 		t.Fatalf("file error path = %v, want %s", fileErrors[0]["path"], plistPath)
@@ -750,10 +1007,13 @@ func TestDyldEnvironmentMalformedEnvironmentRawEmptyValuePreserved(t *testing.T)
 	overrides.launchdPlists = []string{plistPath}
 
 	recs := collectDyldEnvironment(t, overrides)
-	status := dyldStatusRecord(t, recs)
-	fileErrors, ok := status.Data["file_errors"].([]map[string]any)
-	if !ok || len(fileErrors) == 0 {
-		t.Fatalf("file_errors = %#v, want non-empty []map[string]any", status.Data["file_errors"])
+	// The malformed_environment record keeps the raw value: not partial (R4).
+	if status := dyldStatusRecord(t, recs); status.Data["malformed_environment_emitted"] != 1 || status.Data["partial"] != false {
+		t.Fatalf("malformed_environment_emitted/partial = %v/%v, want 1 and false", status.Data["malformed_environment_emitted"], status.Data["partial"])
+	}
+	fileErrors := dyldRecordData(recs, "malformed_environment")
+	if len(fileErrors) == 0 {
+		t.Fatal("malformed_environment records = 0, want one for the malformed environment")
 	}
 	if got, ok := fileErrors[0]["environment_variables_raw"]; !ok || got != "" {
 		t.Fatalf("environment_variables_raw = %#v (present=%v), want present empty string", got, ok)
@@ -794,8 +1054,8 @@ func TestDyldEnvironmentToleratesRelaxedAppleXMLPlist(t *testing.T) {
 		t.Fatalf("variable = %v, want DYLD_LIBRARY_PATH", rec.Data["variable"])
 	}
 	status := dyldStatusRecord(t, recs)
-	if status.Data["file_errors"] != nil {
-		t.Fatalf("file_errors = %#v, want nil", status.Data["file_errors"])
+	if issues := dyldLossyIssues(status); len(issues) != 0 {
+		t.Fatalf("source_issues = %#v, want none that loses evidence", issues)
 	}
 }
 
@@ -831,8 +1091,8 @@ func TestDyldEnvironmentContextCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Collect error = %v, want context.Canceled", err)
 	}
-	if len(recs) != 0 {
-		t.Fatalf("records = %d, want 0", len(recs))
+	if len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationCancelled {
+		t.Fatalf("records = %#v, want only the cancelled status record", recs)
 	}
 }
 
@@ -970,13 +1230,61 @@ func dyldVariableRecords(recs []types.Record) []types.Record {
 
 func dyldStatusRecord(t *testing.T, recs []types.Record) types.Record {
 	t.Helper()
+	if err := statustest.Validate(recs); err != nil {
+		t.Errorf("status record: %v", err)
+	}
 	for _, rec := range recs {
-		if rec.Data != nil && rec.Data["record_kind"] == dyldRecordKindStatus {
+		if rec.Data != nil && rec.Data["record_kind"] == collection.StatusRecordKind {
 			return rec
 		}
 	}
 	t.Fatalf("status record not found in %#v", recs)
 	return types.Record{}
+}
+
+// dyldErrorRecords returns the collection_error records.
+func dyldErrorRecords(recs []types.Record) []types.Record {
+	var out []types.Record
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ErrorRecordKind {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// dyldErrorData returns the data of each collection_error record.
+func dyldErrorData(recs []types.Record) []map[string]any {
+	return dyldRecordData(recs, collection.ErrorRecordKind)
+}
+
+// dyldRecordData returns the data of each record of kind.
+func dyldRecordData(recs []types.Record, kind string) []map[string]any {
+	var out []map[string]any
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == kind {
+			out = append(out, rec.Data)
+		}
+	}
+	return out
+}
+
+// dyldLossyIssues returns the source_issues entries that lose evidence. The
+// host's home discovery can add shared_home entries, which lose none.
+func dyldLossyIssues(status types.Record) []map[string]any {
+	var out []map[string]any
+	for _, issue := range dyldIssues(status) {
+		if kind, _ := issue["kind"].(string); !collection.IssueKeepsEvidence(kind) {
+			out = append(out, issue)
+		}
+	}
+	return out
+}
+
+// dyldIssues returns the source_issues sample of a status record.
+func dyldIssues(status types.Record) []map[string]any {
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	return issues
 }
 
 func findDyldVariable(t *testing.T, recs []types.Record, variable string) types.Record {
@@ -1067,7 +1375,7 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 		recs := collectDyldEnvironment(t, overrides)
 		var dsclErrors int
 		for _, r := range recs {
-			if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "exit status 1" {
+			if r.Data["record_kind"] == "collection_error" && r.Data["source"] == "dscl" && r.Data["error"] == "exec: exit status 1" {
 				dsclErrors++
 			}
 		}
@@ -1083,7 +1391,7 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 			t.Errorf("carrier = %v, Username = %q, want the home and no user name", carrier, variables[0].Username)
 		}
 		status := dyldStatusRecord(t, recs)
-		if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]any{"dscl": "exit status 1"}) {
+		if status.Data["partial"] != true || !reflect.DeepEqual(status.Data["source_errors"], map[string]string{"dscl": "exec: exit status 1"}) {
 			t.Errorf("status partial/source_errors = %v/%v, want true and the dscl error", status.Data["partial"], status.Data["source_errors"])
 		}
 	})
@@ -1122,7 +1430,7 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 			return nil, nil
 		}
 		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		for _, key := range []string{"accounts_skipped", "homes_skipped"} {
+		for _, key := range []string{"accounts_excluded", "homes_excluded"} {
 			if got, ok := status.Data[key]; ok {
 				t.Errorf("%s = %v, want absent: discovery did not run", key, got)
 			}
@@ -1133,14 +1441,14 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 		overrides.shellStartupTargets = nil
 		setHomeDiscoveryFixture(t, nil, []dsclDiscoveryIssue{{UIDRaw: "1002", Reason: "missing_home"}}, nil)
 		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		if status.Data["accounts_skipped"] != 1 {
-			t.Errorf("accounts_skipped = %v, want 1", status.Data["accounts_skipped"])
+		if status.Data["accounts_excluded"] != 1 {
+			t.Errorf("accounts_excluded = %v, want 1", status.Data["accounts_excluded"])
 		}
 		shell, ok := status.Data["shell_startup_status"].(map[string]any)
 		if !ok {
 			t.Fatalf("shell_startup_status = %v, want the nested status", status.Data["shell_startup_status"])
 		}
-		for _, key := range []string{"accounts_skipped", "homes_skipped"} {
+		for _, key := range []string{"accounts_excluded", "homes_excluded"} {
 			if got, ok := shell[key]; ok {
 				t.Errorf("shell_startup_status %s = %v, want absent: dyld reports discovery", key, got)
 			}
@@ -1148,15 +1456,18 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 	})
 	t.Run("file error sets partial", func(t *testing.T) {
 		root, overrides := prepareDyldEnvironmentTest(t)
-		malformed := filepath.Join(root, "malformed.plist")
-		if err := os.WriteFile(malformed, []byte("not a plist"), 0o600); err != nil {
+		// A plist that is not a regular file gives no bytes: a failed
+		// source.
+		fifo := filepath.Join(root, "fifo.plist")
+		if err := unix.Mkfifo(fifo, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		overrides.launchdPlists = []string{malformed}
+		overrides.launchdPlists = []string{fifo}
 		overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
 		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		if status.Data["file_errors"] == nil || status.Data["partial"] != true {
-			t.Errorf("file_errors/partial = %v/%v, want a file error and partial true", status.Data["file_errors"], status.Data["partial"])
+		sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+		if sourceErrors[fifo] == "" || status.Data["partial"] != true {
+			t.Errorf("source_errors/partial = %v/%v, want an entry for %s and partial true", status.Data["source_errors"], status.Data["partial"], fifo)
 		}
 	})
 	t.Run("cancellation", func(t *testing.T) {
@@ -1174,15 +1485,19 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 			recs = append(recs, r)
 			return nil
 		})
-		if !errors.Is(err, cause) || len(recs) != 0 {
-			t.Fatalf("Stream = %+v, %v; want no record and the cause", recs, err)
+		if !errors.Is(err, cause) || len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationCancelled {
+			t.Fatalf("Stream = %+v, %v; want only the cancelled status record and the cause", recs, err)
+		}
+		// R12: a cancelled dscl is not a source failure. Finish keeps the
+		// custom cause under source_errors["context"].
+		if got := recs[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": cause.Error()}) {
+			t.Errorf("source_errors = %v, want only the cancel cause: a cancelled dscl is not a source failure", got)
 		}
 	})
 }
 
-// dyld's partial covers the failures it does not record as file errors: a
-// capped dylib enrichment and a nested shell scan that truncated a file
-// (OUT-4, D4).
+// A capped dylib enrichment is not partial (R20): it is a neutral count. A
+// nested shell scan that truncated a file sets partial (OUT-4, D4).
 func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 	t.Run("dylib enrichment cap", func(t *testing.T) {
 		root, overrides := prepareDyldEnvironmentTest(t)
@@ -1197,10 +1512,24 @@ func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 		})
 		overrides.launchdPlists = []string{plistPath}
 		overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
-		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		if status.Data["dylib_enrichments_skipped"] != 1 || status.Data["file_errors"] != nil || status.Data["partial"] != true {
-			t.Errorf("dylib_enrichments_skipped/file_errors/partial = %v/%v/%v, want 1, none and partial true",
-				status.Data["dylib_enrichments_skipped"], status.Data["file_errors"], status.Data["partial"])
+		recs := collectDyldEnvironment(t, overrides)
+		status := dyldStatusRecord(t, recs)
+		if status.Data["dylib_enrichments_capped_count"] != 1 || len(dyldLossyIssues(status)) != 0 || status.Data["partial"] != false {
+			t.Errorf("dylib_enrichments_capped_count/source_issues/partial = %v/%v/%v, want 1, none and partial false",
+				status.Data["dylib_enrichments_capped_count"], status.Data["source_issues"], status.Data["partial"])
+		}
+		if _, ok := status.Data["dylib_enrichments_skipped"]; ok {
+			t.Errorf("status has dylib_enrichments_skipped: %#v", status.Data)
+		}
+		variables := dyldVariableRecords(recs)
+		if len(variables) != 1 {
+			t.Fatalf("variables = %d, want 1", len(variables))
+		}
+		if _, ok := variables[0].Data["evidence_partial"]; ok || variables[0].Data["dylib_enrichment_truncated"] != true {
+			t.Errorf("variable record = %#v, want dylib_enrichment_truncated and no evidence_partial", variables[0].Data)
+		}
+		if got := len(mapSliceData(t, variables[0], "dylibs")); got != maxDyldDylibEnrichments {
+			t.Errorf("dylibs = %d, want the cap %d", got, maxDyldDylibEnrichments)
 		}
 	})
 	t.Run("nested shell scan truncates a file", func(t *testing.T) {
@@ -1212,26 +1541,54 @@ func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 		setHomeDiscoveryFixture(t, []userHome{{Home: home, UID: 501, Username: "alice"}}, nil, nil)
 		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
 		shell, ok := status.Data["shell_startup_status"].(map[string]any)
-		if !ok || shell["truncated_files"] != 1 || shell["partial"] != true {
+		if !ok || shell["truncated_files_skipped"] != 1 || shell["partial"] != true {
 			t.Fatalf("shell_startup_status = %v, want one truncated file and partial true", status.Data["shell_startup_status"])
 		}
 		if status.Data["partial"] != true {
 			t.Errorf("partial = %v, want true", status.Data["partial"])
 		}
 	})
-	// dyld records today's shell failures as file errors itself; the nested
+	// dyld records the shell failures it sees as its own issues; the nested
 	// status's partial still covers a shell failure that leaves no record.
 	t.Run("nested shell status partial alone", func(t *testing.T) {
 		var status types.Record
 		w := &dyldEnvironmentWalk{
-			stats: &dyldEnvironmentStats{shellStartupStatus: map[string]any{"partial": true}},
-			fn:    func(r types.Record) error { status = r; return nil },
+			stats: &dyldEnvironmentStats{shellStartupStatus: map[string]any{"partial": true, "references_skipped": 1}},
+			st:    collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error { status = r; return nil }),
 		}
-		if err := w.emitStatus(); err != nil {
+		w.addShellStartupPartial()
+		w.addStatus()
+		if err := w.st.Finish(t.Context(), nil); err != nil {
 			t.Fatal(err)
 		}
-		if status.Data["partial"] != true {
-			t.Errorf("partial = %v, want true", status.Data["partial"])
+		issues := dyldIssues(status)
+		if status.Data["partial"] != true || len(issues) != 1 || issues[0]["kind"] != "shell_startup_partial" {
+			t.Errorf("partial = %v, source_issues = %v, want true and one shell_startup_partial issue", status.Data["partial"], issues)
+		}
+	})
+	// A path-keyed source error names the path once in the issue text.
+	t.Run("nested shell source error names the path once", func(t *testing.T) {
+		var status types.Record
+		const path = "/Users/alice/.zshrc"
+		w := &dyldEnvironmentWalk{
+			stats: &dyldEnvironmentStats{shellStartupStatus: map[string]any{
+				"partial":       true,
+				"source_errors": map[string]string{path: "read: permission denied"},
+			}},
+			st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error { status = r; return nil }),
+		}
+		w.addShellStartupPartial()
+		w.addStatus()
+		if err := w.st.Finish(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		issues := dyldIssues(status)
+		if len(issues) != 1 {
+			t.Fatalf("source_issues = %v, want one", issues)
+		}
+		text, _ := issues[0]["error"].(string)
+		if strings.Count(text, path) != 1 {
+			t.Errorf("issue error = %q, want the path %s once", text, path)
 		}
 	})
 }
@@ -1279,6 +1636,54 @@ func TestDyldEnvironmentHomeAttribution(t *testing.T) {
 	}
 }
 
+// A collection_error record of the nested shell startup scan becomes a
+// collection_error record of this module, with the same source and error
+// (R1).
+func TestDyldEnvironmentForwardsShellStartupErrors(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home := t.TempDir()
+	zshenv := filepath.Join(home, ".zshenv")
+	// An oversized .zshenv fails the ZDOTDIR lookup and is truncated.
+	writeShellFile(t, zshenv, bytes.Repeat([]byte("A"), maxZDotDirResolveBytes+maxShellStartupFileBytes+1))
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+	recs := collectDyldEnvironment(t, overrides)
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	errs := dyldErrorRecords(recs)
+	var forwarded *types.Record
+	for i := range errs {
+		if text, _ := errs[i].Data["error"].(string); strings.HasPrefix(text, "zdotdir_lookup: ") {
+			forwarded = &errs[i]
+		}
+	}
+	if forwarded == nil {
+		t.Fatalf("collection_error records = %#v, want a forwarded zdotdir_lookup record", errs)
+	}
+	if forwarded.Module != dyldEnvironmentModuleName || forwarded.Data["source"] != zshenv || forwarded.Data["path"] != zshenv {
+		t.Errorf("forwarded record = %s %#v, want a dyld_environment record for %q", forwarded.Module, forwarded.Data, zshenv)
+	}
+	status := dyldStatusRecord(t, recs)
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if sourceErrors[zshenv] != forwarded.Data["error"] {
+		t.Errorf("source_errors = %v, want the forwarded error under %s", sourceErrors, zshenv)
+	}
+	kinds := map[string]bool{}
+	for _, issue := range dyldIssues(status) {
+		kinds[issue["kind"].(string)] = true
+	}
+	for _, kind := range []string{"file_truncated", "shell_startup_partial"} {
+		if !kinds[kind] {
+			t.Errorf("source_issues = %v, want a %s entry", status.Data["source_issues"], kind)
+		}
+	}
+	if status.Data["partial"] != true || status.Data["error_records_emitted"] != len(errs) {
+		t.Errorf("partial = %v, error_records_emitted = %v, want true and %d", status.Data["partial"], status.Data["error_records_emitted"], len(errs))
+	}
+}
+
 func TestDyldEnvironmentShellReferenceDepthStatus(t *testing.T) {
 	root, overrides := prepareDyldEnvironmentTest(t)
 	home, err := filepath.EvalSymlinks(root)
@@ -1300,7 +1705,96 @@ func TestDyldEnvironmentShellReferenceDepthStatus(t *testing.T) {
 	if !ok || shell["references_skipped"] != 1 || shell["partial"] != true || status.Data["partial"] != true {
 		t.Errorf("status = %#v, want one skipped reference and both partial flags true", status.Data)
 	}
-	if status.Data["file_errors"] != nil {
-		t.Errorf("file_errors = %#v, want none", status.Data["file_errors"])
+	if errs := dyldErrorRecords(collectDyldEnvironment(t, overrides)); len(errs) != 0 {
+		t.Errorf("collection_error records = %#v, want none", errs)
 	}
+}
+
+// A failed launchctl getenv call is a failed command source: one
+// collection_error record under source_errors["launchctl"] (R1, R3).
+func TestDyldEnvironmentLaunchctlFailureIsSourceFailure(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "gui/501", UID: 501, Home: "/Users/alice", User: "alice"}}
+	overrides.launchctlGetenv = func(context.Context, dyldLaunchctlScope, string) (string, error) {
+		return "", errors.New("exit status 1")
+	}
+
+	recs := collectDyldEnvironment(t, overrides)
+	errs := dyldErrorData(recs)
+	want := "launchctl gui/501 getenv DYLD_INSERT_LIBRARIES: exit status 1"
+	if len(errs) != 1 || errs[0]["source"] != "launchctl" || errs[0]["error"] != want {
+		t.Fatalf("collection_error records = %#v, want one launchctl record with %q", errs, want)
+	}
+	status := dyldStatusRecord(t, recs)
+	if sourceErrors, _ := status.Data["source_errors"].(map[string]string); sourceErrors["launchctl"] != want || status.Data["partial"] != true {
+		t.Errorf("source_errors/partial = %v/%v, want launchctl: %q and partial", status.Data["source_errors"], status.Data["partial"], want)
+	}
+}
+
+// A path that the nested shell startup scan leaves out by design is an
+// excluded_entry record of this module too (R6). It does not set partial.
+func TestDyldEnvironmentForwardsShellStartupExclusions(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	etc := t.TempDir()
+	if err := os.Symlink(filepath.Join(etc, "missing"), filepath.Join(etc, "profile.d")); err != nil {
+		t.Fatal(err)
+	}
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{SystemRoots: []string{etc}}
+	}
+
+	recs := collectDyldEnvironment(t, overrides)
+	excluded := dyldRecordData(recs, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0]["path"] != filepath.Join(etc, "profile.d") {
+		t.Fatalf("excluded_entry records = %#v, want one for profile.d", excluded)
+	}
+	status := dyldStatusRecord(t, recs)
+	if status.Data["shell_entries_excluded"] != 1 || status.Data["partial"] != false {
+		t.Errorf("shell_entries_excluded/partial = %v/%v, want 1 and false", status.Data["shell_entries_excluded"], status.Data["partial"])
+	}
+}
+
+// A shell startup file that is a symbolic link or not a regular file is not
+// read by design. The nested record is complete, so it is not a failed
+// source: a neutral counter, no collection_error and no partial. The target
+// of the link is queued and checked.
+func TestDyldEnvironmentShellSymlinkAndNonRegularAreNotFailures(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	home, other := t.TempDir(), t.TempDir()
+	target := filepath.Join(other, "rc")
+	writeShellFile(t, target, []byte("export DYLD_INSERT_LIBRARIES=/tmp/x.dylib\n"))
+	if err := os.Symlink(target, filepath.Join(home, ".zshrc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(home, ".zprofile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+	}
+
+	recs := collectDyldEnvironment(t, overrides)
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
+		t.Fatalf("collection_error records = %#v, want none", errs)
+	}
+	if inserted := findDyldVariable(t, dyldVariableRecords(recs), "DYLD_INSERT_LIBRARIES"); inserted.SourcePath != target {
+		t.Errorf("DYLD_INSERT_LIBRARIES source = %s, want the link target %s", inserted.SourcePath, target)
+	}
+	status := dyldStatusRecord(t, recs)
+	if status.Data["shell_symlinks_count"] != 1 || status.Data["shell_non_regular_files_count"] != 1 {
+		t.Errorf("shell_symlinks_count/shell_non_regular_files_count = %v/%v, want 1 and 1", status.Data["shell_symlinks_count"], status.Data["shell_non_regular_files_count"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: %#v", status.Data["partial"], status.Data)
+	}
+}
+
+// TestDyldEnvironmentStatusContract checks the standard collection_status
+// record on an empty fixture: no launchd plist, an empty app root, no shell
+// startup target and no launchctl value.
+func TestDyldEnvironmentStatusContract(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	m := dyldEnvironmentModule{overrides: overrides}
+	statustest.Completed(t, "dyld_environment", m, newDyldTestCollectionRun(t))
+	statustest.SinkFailure(t, m, newDyldTestCollectionRun(t), 1)
 }

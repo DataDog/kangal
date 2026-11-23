@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
@@ -133,7 +134,9 @@ func pluginTestStatus(t *testing.T, records []types.Record) map[string]any {
 	return status
 }
 func pluginFixtureModule(root string) directoryPluginsModule {
-	return directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any { return map[string]any{"partial": false, "fixture": true} }}
+	return directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any {
+		return map[string]any{"evidence_partial": false, "fixture": true}
+	}}
 }
 func TestDirectoryPluginsPlan(t *testing.T) {
 	want := collection.ModulePlan{Lazy: []collection.LazyService{collection.LazyServiceSHA1, collection.LazyServiceCodeSign}}
@@ -159,7 +162,7 @@ func TestDirectoryPluginsPreservePlistAndMetadata(t *testing.T) {
 			if data[0].CollectionID != "fixture" {
 				t.Fatal("collection ID missing")
 			}
-			if d["partial"] != false {
+			if d["evidence_partial"] != false {
 				t.Fatalf("partial=%v", d)
 			}
 			values := d["info_plist"].(map[string]any)
@@ -189,7 +192,7 @@ func TestDirectoryPluginsPreservePlistAndMetadata(t *testing.T) {
 			if !strings.Contains(data[0].EventTimeDesc, "not installation") {
 				t.Fatal("timestamp semantics missing")
 			}
-			if pluginTestStatus(t, records)["bundle_records"] != 1 {
+			if pluginTestStatus(t, records)["bundles_emitted"] != 1 {
 				t.Fatal("counter mismatch")
 			}
 		})
@@ -220,15 +223,25 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 		t.Fatalf("records=%v", records)
 	}
 	for _, r := range pluginTestData(records) {
-		if r.Data["partial"] != true {
+		// A bundle symlink is excluded by design: its record tells the
+		// analyst that the bundle is a symlink, without evidence_partial.
+		if filepath.Base(r.SourcePath) == "linked" {
+			source, _ := r.Data["source_entry"].(map[string]any)
+			if r.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != filepath.Join(outside, "outside") {
+				t.Errorf("linked record = %v, want no evidence_partial and a symlink source_entry", r.Data)
+			}
+			continue
+		}
+		if r.Data["evidence_partial"] != true {
 			t.Fatal("unsafe source not partial")
 		}
 	}
 	if len(sign.calls) > 0 || len(sha.observed) > 0 {
 		t.Fatal("unsafe target enriched")
 	}
-	if pluginTestStatus(t, records)["partial_records"] != 2 {
-		t.Fatal("partial counter mismatch")
+	status := pluginTestStatus(t, records)
+	if status["evidence_partial_emitted"] != 1 || status["symlinks_excluded"] != 1 {
+		t.Fatalf("evidence_partial_emitted/symlinks_excluded = %v/%v, want 1/1", status["evidence_partial_emitted"], status["symlinks_excluded"])
 	}
 }
 func TestDirectoryPluginsFailures(t *testing.T) {
@@ -300,7 +313,8 @@ func TestDirectoryPluginsFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := pluginTestData(records)
-			if len(data) != 1 || data[0].Data["partial"] != true {
+			// A failed signing check is enrichment (R20): no evidence_partial.
+			if len(data) != 1 || data[0].Data["evidence_partial"] != (kind != "signing_error") {
 				t.Fatalf("records=%v", records)
 			}
 			if len(data[0].Data["errors"].([]string)) == 0 {
@@ -332,7 +346,7 @@ func TestDirectoryPluginsEmptyMissingAndRootSymlink(t *testing.T) {
 				t.Fatal("source unexpectedly parsed")
 			}
 			status := pluginTestStatus(t, records)
-			if kind == "empty" && status["status"] != "complete" {
+			if kind == "empty" && (status["termination"] != "completed" || status["partial"] != false) {
 				t.Fatal(status)
 			}
 			if kind == "linked" {
@@ -340,7 +354,7 @@ func TestDirectoryPluginsEmptyMissingAndRootSymlink(t *testing.T) {
 					t.Fatal("root link evidence lost")
 				}
 			}
-			if kind == "linked" && status["source_errors"] != 1 {
+			if kind == "linked" && (status["source_read_errors"] != 1 || status["partial"] != true || len(status["source_errors"].(map[string]string)) != 1) {
 				t.Fatal(status)
 			}
 		})
@@ -410,7 +424,7 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 	reportCalls := 0
 	m := directoryPluginsModule{roots: roots, report: func(context.Context) map[string]any {
 		reportCalls++
-		return map[string]any{"partial": true, "errors": []string{"fixture diagnostic failure"}}
+		return map[string]any{"evidence_partial": true, "errors": []string{"fixture diagnostic failure"}}
 	}}
 	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
 	if err != nil {
@@ -435,8 +449,46 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 		}
 	}
 	status := pluginTestStatus(t, records)
-	if reports != 1 || status["source_roots"] != 3 || status["source_directories"] != 3 || status["command_errors"] != 1 || status["loaded_reports"] != 1 || status["status"] != "partial" {
+	if reports != 1 || status["roots_count"] != 3 || status["roots_scanned_count"] != 3 || status["command_errors"] != 1 || status["loaded_reports_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] != "run: fixture diagnostic failure" {
 		t.Fatalf("status=%v", status)
+	}
+	// The report has no output, so the whole source failed.
+	failures := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind && record.Data["source"] == "odutil" {
+			failures++
+		}
+	}
+	if failures != 1 {
+		t.Fatalf("odutil collection_error records = %d, want 1", failures)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+}
+
+// A failed odutil run that kept output is a source error only. The report
+// record keeps the output and there is no collection_error record.
+func TestDirectoryPluginsReportWithOutputIsSourceErrorOnly(t *testing.T) {
+	root := pluginTestRoot(t)
+	m := directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any {
+		return map[string]any{"evidence_partial": true, "errors": []string{"exit status 1"}, "stdout": map[string]any{"text": "module\n", "retained_length": 7}}
+	}}
+	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ErrorRecordKind {
+			t.Fatalf("collection_error record %v, want none", record.Data)
+		}
+	}
+	status := pluginTestStatus(t, records)
+	if status["command_errors"] != 1 || status["evidence_partial_emitted"] != 1 || status["partial"] != true || status["source_errors"].(map[string]string)["odutil"] != "run: exit status 1" {
+		t.Fatalf("status=%v", status)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
 	}
 }
 func TestDirectoryPluginsCallbackSkipsReport(t *testing.T) {
@@ -467,7 +519,7 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 	m := pluginFixtureModule(root)
 	raw := strings.Repeat("complete raw diagnostic line\n", 40000)
 	m.report = func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "unknown_raw_output": raw}
+		return map[string]any{"evidence_partial": false, "unknown_raw_output": raw}
 	}
 	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
 	if err != nil {
@@ -521,13 +573,13 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 		}
 	}
 	status := pluginTestStatus(t, records)
-	if status["bundle_records"] != 1 || status["loaded_reports"] != 1 || status["evidence_chunk_records"] != delivered {
+	if status["bundles_emitted"] != 1 || status["loaded_reports_emitted"] != 1 || status["chunks_emitted"] != delivered {
 		t.Fatalf("chunk counters=%v", status)
 	}
 }
 func TestDirectoryPluginsChunkCallbackFailureStops(t *testing.T) {
 	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "raw": strings.Repeat("x", 1100000)}
+		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
 	}}
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	sentinel := errors.New("chunk callback failure")
@@ -550,7 +602,7 @@ func TestDirectoryPluginsChunkCallbackFailureStops(t *testing.T) {
 
 func TestDirectoryPluginsChunkCancellationStatus(t *testing.T) {
 	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"partial": false, "raw": strings.Repeat("x", 1100000)}
+		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
 	}}
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	ctx, cancel := context.WithCancel(t.Context())
@@ -567,7 +619,7 @@ func TestDirectoryPluginsChunkCancellationStatus(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	status := pluginTestStatus(t, records)
-	if status["evidence_chunk_records"] != 1 || status["status"] != "partial" || len(records) != 3 {
+	if status["chunks_emitted"] != 1 || status["termination"] != "cancelled" || status["partial"] != true || len(records) != 3 {
 		t.Fatalf("records=%d status=%v", len(records), status)
 	}
 }
@@ -601,8 +653,11 @@ func TestDirectoryPluginsFailedScanDoesNotReportEmpty(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			partial := 0
+			partial, failures := 0, 0
 			for _, r := range records {
+				if r.Data["record_kind"] == collection.ErrorRecordKind && r.SourcePath == root && r.Data["error"] != "" {
+					failures++
+				}
 				if r.Data["record_kind"] != "source_status" {
 					continue
 				}
@@ -617,13 +672,41 @@ func TestDirectoryPluginsFailedScanDoesNotReportEmpty(t *testing.T) {
 			if kind == "root_mutation_after_read_failure" {
 				expectedErrors = 2
 			}
-			if partial != expectedErrors || len(pluginTestData(records)) != expectedEntries {
-				t.Fatalf("partial=%d entries=%d", partial, len(pluginTestData(records)))
+			if partial != expectedErrors || failures != expectedErrors || len(pluginTestData(records)) != expectedEntries {
+				t.Fatalf("partial=%d collection_error=%d entries=%d", partial, failures, len(pluginTestData(records)))
 			}
 			status := pluginTestStatus(t, records)
-			if status["source_errors"] != expectedErrors || status["source_entries"] != expectedEntries || status["bundle_records"] != expectedEntries || status["status"] != "partial" || status["loaded_reports"] != 1 {
+			if status["source_read_errors"] != expectedErrors || status["entries_count"] != expectedEntries || status["bundles_emitted"] != expectedEntries || status["partial"] != true || status["loaded_reports_emitted"] != 1 {
 				t.Fatalf("status=%v", status)
 			}
 		})
 	}
+}
+
+func emptyDirectoryPluginsModule() directoryPluginsModule {
+	return directoryPluginsModule{
+		roots: []directoryPluginRoot{},
+		report: func(context.Context) map[string]any {
+			return map[string]any{"evidence_partial": false, "errors": []string{}}
+		},
+	}
+}
+
+func TestStatusContractDirectoryServicePlugins(t *testing.T) {
+	m := emptyDirectoryPluginsModule()
+	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
+	status := statustest.Completed(t, "directory_service_plugins", m, run)
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "command_errors"} {
+		if status.Data[key] != 0 {
+			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
+		}
+	}
+	if status.Data["loaded_reports_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("collection_status = %#v, want loaded_reports_emitted 1 and partial false", status.Data)
+	}
+}
+
+func TestStatusContractDirectoryServicePluginsSinkFailure(t *testing.T) {
+	m := emptyDirectoryPluginsModule()
+	statustest.SinkFailure(t, m, pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), 1)
 }

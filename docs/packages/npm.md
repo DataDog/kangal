@@ -7,7 +7,7 @@ new: true
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-17
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -64,9 +64,9 @@ treats a nested root as a partition boundary, so the subtree is walked once and
 its candidates retain the explicit npm root. A missing optional common or NVM
 path is normal. Other command, lookup, read, or type failures appear as
 root-discovery issues for the npm route. They do not make an IDE-only route
-partial. Each admitted root is read with Darwin
-`getattrlistbulk(2)`[^apple-getattrlistbulk] with four directory readers, each
-with a 64 KiB buffer, and a cache of up to 16 parent directory descriptors. A
+partial. The source reads each admitted root with Darwin
+`getattrlistbulk(2)`[^apple-getattrlistbulk]. It uses four directory readers,
+each with a 64 KiB buffer. It caches up to 16 parent directory descriptors. A
 queue holds at most 64 npm candidates. The source routes each match as it finds
 it and keeps no complete path catalog or disk spool.
 
@@ -80,9 +80,9 @@ The npm interest identifies layout entries instead of matching every file named
 
 The same package-slot rule applies below nested `node_modules` directories on
 real traversed paths. The
-provider uses a real scope directory only for traversal. If a direct `@scope`
-entry is a symlink, file, or other non-directory, the provider routes that scope
-container once but does not enter or resolve it. The child package names are
+provider uses a real scope directory only for traversal. A direct `@scope`
+entry can be a symlink, file, or other non-directory. Then the provider routes
+that scope container once, but does not enter or resolve it. The child package names are
 therefore unavailable. A future expansion must be an explicit central-provider
 policy, not a private module walk.
 
@@ -110,8 +110,8 @@ The shared provider supplies directory metadata only. For a normal directory
 package slot, the module opens the directory without following a link and reads
 its `package.json` relative to that directory. For a local `node_modules`
 anchor, it opens the parent project directory and reads the sibling project manifest. It
-checks stable device and inode identity before it trusts the candidate, reads
-the manifest with a 64 KiB buffer, and retains at most 8 MiB. It computes
+checks stable device and inode identity before it trusts the candidate. It reads
+the manifest with a 64 KiB buffer and retains at most 8 MiB. It computes
 lowercase SHA-1 across the complete byte stream and checks the open descriptors
 again after the read.
 
@@ -142,10 +142,11 @@ Collector-owned top-level keys always win. Thus, a manifest key such as
 the collector's evidence. If the collector has no value for a reserved
 diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
-buffer, its complete byte length and SHA-1 remain available, and the module does
+buffer, its complete byte length and SHA-1 remain available. The module does
 not parse an incomplete JSON prefix. Missing, unreadable, non-regular,
-malformed, changed, or truncated manifests produce partial records with the
-available raw and metadata evidence. When retained manifest bytes are valid
+changed, or truncated manifests produce partial records with the
+available raw and metadata evidence. A malformed manifest keeps its full raw
+bytes, so the parse failure alone does not make the record partial. When retained manifest bytes are valid
 UTF-8, `manifest_raw` contains readable text and `manifest_raw_encoding` is
 `utf-8`. When they are not valid UTF-8, `manifest_raw` contains base64 and the
 encoding field is `base64`. When present, `manifest_retained_bytes` counts the
@@ -158,10 +159,10 @@ parent manifest. The parser keeps at most 1,024 parent-name cache entries. A
 decoded parent name can use at most 4 KiB in that attribution cache. If it is
 larger, the parent record still keeps the complete source value in
 `data.manifest`. A child record uses the path-derived parent name, adds
-`installed_by_lookup_error`, and becomes partial. The cache reuses both
+`installed_by_lookup_error`. The cache reuses both
 successful attribution and diagnostics without another parent read until an
-entry is replaced or evicted. Any parent-attribution diagnostic makes each
-affected child partial. The module does not keep a complete package graph, wait
+entry is replaced or evicted. The parent attribution is enrichment, so a
+diagnostic does not make the child partial. The module does not keep a complete package graph, wait
 for the walk to finish, or perform a private recursive scan.
 
 Every candidate evidence record includes the complete shared observation at
@@ -177,17 +178,44 @@ filesystem did not return the value; numeric zero remains a valid value.
 Each candidate produces one `package` record. The `discovery_role` identifies
 a package slot, a local project anchor, or a blocked scope container.
 
+### `collection_error`
+
+One failed stage of the filesystem stream of this module. `data.source` is `filesystem`. `data.error` starts with the stage. `acquire:` shows that the module cannot get its filesystem stream. `consume:` shows that the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+
+A prepare or walk failure of the shared walker has no `collection_error` record. The shared walker owns that failure. The status record has it in `source_errors["filesystem"]`, with the `prepare:` or `walk:` prefix, and `partial` is `true`.
+
 ### `collection_status`
 
-When consumption ends without an error, the module emits one terminal `collection_status` record. A provider
-failure in the returned summary can also produce this record.
+The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
+
+This module adds:
+
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- `candidates_count`: candidates that the module inspected.
+- `evidence_emitted`: `package` records written, partial records included.
+- `packages_emitted`: manifests with a non-empty string name and version. Valid local project manifests are included.
+- `anchors_emitted`: candidates with the local anchor discovery role.
+- `scope_containers_emitted`: direct scope entries that are not directories. The module does not expand them.
+- `unexpanded_package_links_emitted`: package-slot links. The parser does not list the target packages, also when it can read the target manifest.
+- `symlinks_emitted`: candidates observed as symlinks.
+- `non_regular_emitted`: candidates that the module cannot use as directories.
+- `observation_errors`: candidates with a shared-observation error.
+- `open_errors`: candidates with a directory-open error.
+- `read_errors`: candidates with a manifest-read or close error.
+- `manifest_unparsed_count`: manifests that are not valid JSON. The full raw manifest is in `manifest_raw`, so this count does not make the status partial.
+- `validation_errors`: manifests without a non-empty string name or version.
+- `integrity_errors`: candidates with an integrity diagnostic.
+- `truncated_manifests_skipped`: manifests larger than the 8 MiB retained-content limit.
+- `installed_by_lookup_failed_count`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads. The attribution is enrichment, so this counter does not set `partial`.
+
+Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
 
 ## Data formatting
 
 Package timestamps use UTC RFC3339Nano. The `event_time` field uses available
-birth time, then modification time, then collection time. Status records use
-collection completion time. An available zero filesystem timestamp means the
-Unix epoch.
+birth time, then modification time, then collection time. Diagnostic records
+use collection time. An available zero filesystem timestamp means the Unix
+epoch.
 
 The module keeps source JSON types. It does not enforce the npm schema on
 mirrored manifest values. Raw manifest bytes use UTF-8 text when valid, or
@@ -242,10 +270,6 @@ Tool version.
 **Source:** Module
 
 Fields for the indicated record kind.
-
-These fields use the `data` prefix and occur only on `collection_status`.
-All keys occur on each status record. `source_roots` can be `null` after a failure with no
-summary. `source_issues` is an array, including when empty.
 
 
 fields are grouped where they share one lifecycle. The `data.name` and similar
@@ -508,7 +532,7 @@ read did not reach end-of-file.
 
 `package` for each candidate evidence record.
 
-`collection_status` identifies the terminal record.
+`collection_error` and `collection_status` identify the diagnostic records.
 
 Every package record has `record_kind`, `discovery_role`, `path_installed`,
 `filesystem_observation`, and `evidence_partial`. Other fields occur only
@@ -519,16 +543,25 @@ An opened directory supplies `directory_identity`,
 
 **package conditions**
 
-A candidate can produce partial evidence when the walker observation is
-incomplete, a package-slot link target subtree is not expanded, a package-slot
-link is unsafe, a candidate is not a directory, a direct scope container cannot
-be expanded, the package or manifest cannot be opened safely, the manifest
-changes during collection, the read fails, JSON is malformed, required package
-identity is absent, a parent name exceeds the 4 KiB attribution limit, another
-parent-attribution read, parse, validation, integrity, or storage diagnostic
-occurs, or the manifest exceeds the 8 MiB retained-content limit. The record keeps the complete walker observation, the original path, available
-raw or parsed data, the whole-stream SHA-1 when the read completes, and the
-applicable diagnostic. A truncated JSON prefix is not parsed as a complete
+A candidate can produce partial evidence for these conditions:
+
+- the walker observation is incomplete;
+- a package-slot link target subtree is not expanded;
+- a package-slot link is unsafe;
+- a candidate is not a directory;
+- a direct scope container cannot be expanded;
+- the package or manifest cannot be opened safely;
+- the manifest changes during collection;
+- the read fails;
+- required package identity is absent;
+- a parent name exceeds the 4 KiB attribution limit;
+- another parent-attribution read, parse, validation, integrity, or storage
+  diagnostic occurs; or
+- the manifest exceeds the 8 MiB retained-content limit.
+
+The record keeps the complete walker observation, the original path and the
+available raw or parsed data. It also keeps the applicable diagnostic. It keeps
+the whole-stream SHA-1 when the read completes. A truncated JSON prefix is not parsed as a complete
 manifest. Invalid UTF-8 retained bytes use base64 so JSON output does not
 replace or lose the original byte values. A blocked scope-container record has no manifest or child package names. It
 sets `evidence_partial=true` and `scope_packages_unexpanded=true`. This is a
@@ -539,11 +572,10 @@ explicit coverage boundary.
 
 **collection_status conditions**
 
-A handle
-acquisition failure attempts to emit it with `acquisition_error`. Cancellation, output failure, or another `Consume` error can stop collection
-without status. Without status, full coverage is not known. Previously
-emitted records contain evidence. The status separates shared-source values from npm parser values. Use this status to distinguish a clean empty result from incomplete discovery
-or parsing.
+Cancellation and a failed source stage still write the status record. Only an
+output failure stops collection without status. Without status, full coverage
+is not known. Previously emitted records contain evidence. Use this status to
+distinguish a clean empty result from incomplete discovery or parsing.
 
 ### `data.discovery_role`
 
@@ -721,7 +753,7 @@ The module could not read, resolve, or safely validate a package-slot link.
 
 **Source:** Module candidate processing
 
-The kept full manifest was not valid JSON.
+The kept full manifest was not valid JSON. The full raw manifest is in `manifest_raw`, so this field alone does not set `evidence_partial`.
 
 ### `data.validation_errors`
 
@@ -735,7 +767,7 @@ Candidates with invalid source name or version.
 
 **Source:** Module candidate processing
 
-Parent attribution diagnostic. The child is partial. If a valid parent name is not available, `installed_by` uses the path-derived name.
+Parent attribution diagnostic. The child is not partial because of it: the attribution is enrichment. If a valid parent name is not available, `installed_by` uses the path-derived name.
 
 ### `data.integrity_error`
 
@@ -873,7 +905,7 @@ available modification time and then collection time. Directory timestamps are
 approximate and can change after a clean install, reinstall, copy, or move. Use
 them for relative sequence analysis, not as exact installation times.
 
-For `collection_status`, `event_time` is the status emission time.
+For `collection_error`, `event_time` is collection time.
 
 ### `event_time_desc`
 
@@ -884,8 +916,8 @@ directory reports directory creation time or directory modification time. A
 placeholder record reports observed filesystem entry creation time or observed
 filesystem entry modification time. This neutral label does not claim that the
 observed entry is a directory. The label reports collection time when no
-filesystem timestamp is available. On `collection_status`, the label is
-`collection completion time`.
+filesystem timestamp is available. On `collection_error`, the label is
+`collection_time (source error)`.
 
 ### `data.name`
 
@@ -1019,222 +1051,6 @@ JSON types too.[^npm-package-json]
 **Source:** package.json - `directories`
 
 Source directory hints. Kangal keeps the source value without a type check.
-
-### `data.source_type`
-
-**Source:** Module candidate processing
-
-`collection_status` identifies the terminal record source.
-
-### `data.source_roots`
-
-**Source:** Shared provider summary
-
-Sorted roots used by the shared walk. `null` when no summary exists.
-
-### `data.source_entries`
-
-**Source:** Shared provider summary
-
-Entries observed by the shared provider.
-
-### `data.source_directories`
-
-**Source:** Shared provider summary
-
-Directories observed by the shared provider.
-
-### `data.routed_candidates`
-
-**Source:** npm route summary
-
-Candidates sent to the npm route.
-
-### `data.pruned_directories`
-
-**Source:** npm route summary
-
-Directory boundaries pruned by the npm route.
-
-### `data.symlinks_not_followed`
-
-**Source:** npm route summary
-
-Reachable links the provider did not enter, including links outside package slots.
-
-### `data.source_issue_count`
-
-**Source:** npm route summary
-
-Total source issues, including details excluded from the sample.
-
-### `data.source_issues`
-
-**Source:** npm route summary
-
-Up to 256 issue objects. Non-symlink failures have priority over routine symlink details.
-
-### `data.source_issues_truncated`
-
-**Source:** npm route summary
-
-`true` when the issue count exceeds the kept issue sample.
-
-### `data.queue_capacity`
-
-**Source:** Shared provider summary
-
-Maximum number of pending npm candidates.
-
-### `data.backpressure_events`
-
-**Source:** npm route summary
-
-Times the route waited for its full queue.
-
-### `data.backpressure_duration_ms`
-
-**Source:** npm route summary
-
-Total queue wait time in milliseconds.
-
-### `data.prepare_error`
-
-**Source:** Shared provider summary
-
-Provider preparation error, or an empty string.
-
-### `data.walk_error`
-
-**Source:** Shared provider summary
-
-Fatal walk error, or an empty string.
-
-### `data.acquisition_error`
-
-**Source:** Module candidate processing
-
-Filesystem-handle acquisition error, or an empty string.
-
-### `data.candidates_processed`
-
-**Source:** Module candidate processing
-
-Candidates inspected by this module.
-
-### `data.evidence_records`
-
-**Source:** Module candidate processing
-
-Candidate evidence records sent to output without a callback error, including partial records.
-
-### `data.package_records`
-
-**Source:** Module candidate processing
-
-Manifests decoded with non-empty string name and version. This includes valid local project manifests.
-
-### `data.anchor_records`
-
-**Source:** Module candidate processing
-
-Candidates with a local anchor discovery role.
-
-### `data.scope_container_records`
-
-**Source:** Module candidate processing
-
-Direct scope entries that could not be expanded because they were not directories.
-
-### `data.unexpanded_package_link_records`
-
-**Source:** Module candidate processing
-
-Routed package-slot links. The parser does not list target packages, even if target-manifest access succeeds.
-
-### `data.partial_records`
-
-**Source:** Module candidate processing
-
-Candidates with partial evidence.
-
-### `data.observation_errors`
-
-**Source:** Module candidate processing
-
-Candidates with shared-observation errors.
-
-### `data.symlink_records`
-
-**Source:** Module candidate processing
-
-Candidates observed as symlinks.
-
-### `data.non_regular_records`
-
-**Source:** Module candidate processing
-
-Candidates that could not be used as directories.
-
-### `data.open_errors`
-
-**Source:** Module candidate processing
-
-Candidates with directory-open errors.
-
-### `data.read_errors`
-
-**Source:** Module candidate processing
-
-Candidates with manifest-read errors.
-
-### `data.parse_errors`
-
-**Source:** Module candidate processing
-
-Candidates with manifest JSON errors.
-
-### `data.integrity_errors`
-
-**Source:** Module candidate processing
-
-Candidates with an integrity diagnostic.
-
-### `data.truncated_manifests`
-
-**Source:** Module candidate processing
-
-Manifests larger than the 8 MiB kept-content limit.
-
-### `data.installed_by_lookup_errors`
-
-**Source:** Module candidate processing
-
-Child records with parent-attribution errors, including cache hits. This is not a count of unique parents or reads.
-
-### `data.partial`
-
-**Source:** Module candidate processing
-
-`true` when discovery, coverage, or parser evidence is not full. Expected provider no-follow issues alone do not set it. Package-slot links do.
-
-### `data.source_issues[].kind`
-
-**Source:** Shared provider issue
-
-Failure class, including `root_discovery`, `walk`, `stat`, `readlink`, or `symlink_not_followed`.
-
-### `data.source_issues[].path`
-
-**Source:** Shared provider issue
-
-Affected path. Can be empty for a provider-wide failure.
-
-### `data.source_issues[].error`
-
-**Source:** Shared provider issue
-
-Source diagnostic text.
 
 ## Example output
 

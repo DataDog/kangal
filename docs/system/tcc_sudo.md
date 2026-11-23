@@ -7,7 +7,7 @@ new: true
 **Evidence type**: SQLite + Unified Log<br>
 **Default paths**: `/Library/Application Support/com.apple.TCC/TCC.db`, `<user home>/Library/Application Support/com.apple.TCC/TCC.db`<br>
 **Source code**: `internal/modules/system/tcc_sudo.go`<br>
-**Last updated**: 2026-10-24
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -41,7 +41,7 @@ The module does not copy a component file larger than 8 MiB, and the scope is `m
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status uses `record_type` and errors and chunks use `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind, except status, errors and chunks use `record_kind`. Run-level `collection_meta` records are separate.
 
 ### `tcc_grant`
 
@@ -57,11 +57,62 @@ The result for one scope. Once per scope, after its rows.
 
 ### `collection_error`
 
-A source that failed as a whole: a database, `dscl` or the `/Users` listing. The Unified Log is not one of these sources. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope.
+A source that failed as a whole: a database, `dscl` or the `/Users` listing. The Unified Log is not one of these sources. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`. For a user database, `username` is the scope account name.
 
 ### `collection_status`
 
-The terminal summary of the run. Once, unless the output rejected an earlier record.
+The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields and the shared Unified Log fields.
+
+This module adds:
+
+- the scope counts: `scope_count`, `scopes_read_count`, `scopes_partial_errors`, `scopes_blocked_errors`, `scopes_malformed_errors`, `scopes_symlink_refused_skipped`, `scopes_non_regular_refused_skipped`, `scopes_integrity_refused_skipped`, `scopes_interrupted_skipped` and `artifacts_excluded`
+- the row counts: `grants_emitted`, `table_rows_emitted` and `rows_skipped`
+- the home discovery counts: `accounts_excluded` and `homes_excluded`
+- the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, `sudo_unparsed_count`, `sudo_malformed_emitted`, `sudo_malformed_truncated_skipped`, `sudo_gap_errors`, `sudo_notices_emitted`, `sudo_exits_emitted`, `sudo_attached_count`, `sudo_orphaned_count`, `sudo_reassembled_count` and `sudo_pending_bound_count`
+- the join counts: `joins_by_path_count`, `joins_by_resolved_count`, `joins_by_user_count`, `sudo_index_entries_skipped`, `sudo_index_long_keys_excluded` and `sudo_unverified_image_excluded`
+
+The Field reference describes each counter. A scope that is neither `read` nor `absent` adds to an `_errors` or `_skipped` counter, so it sets `partial`.
+
+Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists, and it read the log source. If `partial` is `true`, check the `scopes_*` counters, `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
+
+The keys of `source_errors` are:
+
+- `unified_log`: `<phase>: <error>` for each failed phase of the shared `log show`. The phase is `prepare`, `start`, `read` or `wait`. The text is `acquire: <error>` when the module cannot acquire the shared log handle, and `consume: <error>` for a `Consume` handle error.
+- `dscl`: the `dscl` failure text.
+- `/Users`: the `/Users` listing failure text.
+- A database path: the failure text of that scope.
+- `context`: the cancel cause, when the run was cancelled with a cause that is not the plain cancellation or deadline error.
+
+Named sources come before database paths. Each entry keeps its full text.
+
+An acquire or `Consume` handle error sets `termination` to `failed`. The module then reads no TCC database and returns the error to Kangal. The log summary keys are absent in both cases. After an acquire error, the `query_scope`, `query_end` and `invocation` keys are absent too, and `scope_count` is 0.
+
+Each `source_issues` entry is one home discovery issue. A record with `evidence_partial: true` sets `partial` through the standard `evidence_partial_emitted` counter. The kinds are:
+
+| `kind` | Meaning | Sets `partial` |
+|---|---|---|
+| `home_without_account` | A `/Users` folder that no directory-service account publishes. The module still collects its database. | No |
+| `shared_home` | Several accounts share one home. Each other account has one issue. The `path` is the home as discovery gives it. The `account` gives the account name when it is known. The `error` text names the account. | No |
+| `home_symlink` | A directory-service home that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
+| `home_not_directory` | A directory-service home that is not a directory, for example `/dev/null`. The module does not collect its database. | Yes |
+| `home_unreadable` | A directory-service home that the no-follow walk could not read. The `error` text holds the walk error. The module does not collect its database. | Yes |
+| `unlisted_home_symlink` | A `/Users` folder that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
+
+The module counts `/Users/Shared` and entries that are neither a directory nor a symbolic link only in `homes_excluded`. It counts an account without a usable home only in `accounts_excluded`.
+
+With `query_scope` `sudo_commands` alone, a completed run with no sudo records shows `routed_trailers` of 1 and `routed_entries` of 0. That is a recorded empty window. A broad or combined query routes no trailer to this module, so zero sudo records alone do not show an empty window.
+
+The shared provider cannot always tell whether an undecodable line was sudo evidence. A gap control is a signal that the provider sends instead of the line. It carries no data and produces no record. Only a consumer with the `sudo_commands` interest gets a gap control. A consumer with only the `all` or `connected_devices` interest gets none. The line reaches this module as the table shows, according to `query_scope`.
+
+| Query | Undecodable line | Who keeps the raw line |
+|---|---|---|
+| `sudo_commands` alone | Delivered to this module. | This module emits `sudo_log_line`. |
+| `all` (broad) | This module gets a gap control. | The `all` consumer keeps the line. The status counts it in `unroutable_malformed`. |
+| `sudo_commands` with another focused interest (combined) | The provider sends the line to every focused consumer that is reading. | Each consumer keeps an unclassified copy. This module emits `sudo_log_line`. |
+
+A combined query sends no gap controls and counts no line in `unroutable_malformed`. Each consumer counts the malformed lines that it receives in `routed_malformed`.
+
+A gap control and a malformed line that arrives in place have the same effect. Each notice that the module holds at that moment gets `parse_ambiguous: true`, does not join by path, and can still join by acting user. The module counts each gap control in `sudo_gap_errors`. The provider contract is in [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider).
 
 ### `sudo_command`
 
@@ -91,8 +142,8 @@ One part of a raw line that is too large for its sudo record. Right after that r
 
 - **Blobs and invalid UTF-8 text**: a cell becomes `{value, hex, base64, length, truncated, sha256}`. The retained forms stop at 4096 bytes. `length` and `sha256` cover the complete bytes. Example: the `csreq` column.[^7]
 - **Long text**: a text cell over 4096 bytes becomes `{value, length, truncated, sha256}`.
-- **Column names**: the module replaces a column name that has more than 4096 bytes, or that is not valid UTF-8, with the key `<prefix>…[<n> bytes, sha256:<hex>]`. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
-- **Column names with ` [<k>]`**: the key shows that a column name in the database is the same as a key that the module made. Examine the schema. This key is not sufficient to show that a person changed the database.
+- **Column names**: the module replaces some column names with the key `<prefix>…[<n> bytes, sha256:<hex>]`. This applies to a name that has more than 4096 bytes or that is not valid UTF-8. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
+- **Column names with ` [<k>]`**: the key shows a column name in the database that is the same as a key from the module. Examine the schema. This key is not sufficient to show that a person changed the database.
 - **Non-finite numbers and out-of-range dates**: a `REAL` that is NaN or infinite becomes the string `"NaN"`, `"+Inf"` or `"-Inf"`. A date outside years 0 to 9999 becomes an RFC 3339 string. `columns_values` describes each such cell with an RFC 6901 pointer into `columns`.
 - **Timestamps**: `last_modified` is Unix seconds. `event_time` is its UTC conversion, and `last_modified_raw` keeps the original value. `last_modified_time` repeats the conversion as a string when the value is an integer. The integer must fall between the first second of year 0 and the last second of year 9999.
 - **Timestamp edge values**: a value of 0 gives `1970-01-01T00:00:00Z`. A missing or null value gives the collection time. A value that is not an integer in that range also gives the collection time, and sets `last_modified_error: "out of range"`.
@@ -109,11 +160,11 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Rows from one database | 4096, across all tables | The module counts later rows in `rows_skipped` and does not read them. The scope is `partial`. |
 | Staged component size | 8 MiB for the database and for each sidecar | The module stops staging, and the scope is `malformed`. A computed value past 8 MiB fails its table read. |
 | Simple SQLite table name | 128 bytes | The module does not read the table. The scope outcome records that the table name is not a simple SQLite identifier, and the scope is `partial`. |
-| Retained cell, column name, table name in an error, envelope value, `sudo_join` value, and issue or source-error value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
-| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. The status record sets `partial` instead. A raw line moves to `evidence_chunk` records first. |
+| Retained cell, column name, table name in an error, envelope value and `sudo_join` value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
+| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
-| Listed source issues and source errors | 256 entries each, and the size budget | `source_issues_truncated` is `true`, or `size_capped_fields["source_errors"]` counts the omitted source errors. The module still processed each omitted home or source. |
-| Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | A key past the cap is not stored. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_skipped`, with no `partial`. |
+| Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
+| Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | The module does not store a key past the cap. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_excluded`, with no `partial`. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
@@ -156,7 +207,7 @@ Standard Kangal envelope.
 
 **Source:** Derived
 
-Start time of the collection run. Every record of one run has the same value.
+Start time of the collection run. Every record of one run has the same value. The status and `collection_error` records also use this time as `event_time`.
 
 ### `hostname`
 
@@ -168,13 +219,13 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 **Source:** Directory services, or the sudo message
 
-Scope account name for grant, row, outcome and database `collection_error` records. Empty for the system scope, an unresolved account and an unlisted home. The acting user for sudo records and their `evidence_chunk` records. Empty for the status record, for `sudo_log_line` and its `evidence_chunk` records, and for a `dscl` or `/Users` failure. Cut to 4096 bytes.
+Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The acting user for sudo records and their `evidence_chunk` records. The scope account name on the `collection_error` record of a user database. Empty for the status record, for the other `collection_error` records, and for `sudo_log_line` and its `evidence_chunk` records. Cut to 4096 bytes.
 
 ### `source_path`
 
 **Source:** Derived
 
-Scope database path. The system database path on the status record. `unified_log` on sudo and `evidence_chunk` records. `/usr/bin/dscl` or `/Users` on a discovery `collection_error`. Cut to 4096 bytes.
+Scope database path. The system database path on the status record. `unified_log` on sudo and `evidence_chunk` records. The failed path on a `collection_error`: the database path, `/usr/bin/dscl` or `/Users`. Cut to 4096 bytes, except on a `collection_error`.
 
 ### `event_time`
 
@@ -187,7 +238,7 @@ Time of the evidence. See the table below.
 | `tcc_grant`, `tcc_table_row` | `last_modified` as UTC. This is the last row change, not grant creation. | `TCC <table> row last_modified (last row change, not grant creation)` |
 | Same, no usable value | Collection time. | `collection_time (no last_modified value in this row)` or `collection_time (last_modified is not integer Unix seconds in the encodable range, raw value kept in last_modified_raw)` |
 | `tcc_scope_outcome` | Collection time. | `collection_time (scope outcome)` |
-| `collection_error` | Collection time. | `collection_time (collection error)` |
+| `collection_error` | Collection time. | `collection_time (source error)` |
 | `collection_status` | Collection time. | `collection_time (status record)` |
 | `sudo_command` | Unified Log entry timestamp. | `unified log entry timestamp (sudo command execution)`, or `unified log entry timestamp (unparsed sudo log entry)` when the message did not parse |
 | `sudo_notice` | Unified Log entry timestamp. | `unified log entry timestamp (sudo rejection or error notice, not an execution)` |
@@ -342,7 +393,7 @@ TCC rows: `true` when a cell was truncated, a column name was replaced, or the s
 
 Scope outcome: Only when the size guard acted.
 
-Sudo records: `true` when the message did not parse or the size guard cut a value. Also `true` for the last four causes under `data.parse_ambiguous`.
+Sudo records: `true` when the size guard cut a value, or the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
 
 ### `data.size_capped_fields`
 
@@ -351,8 +402,6 @@ Sudo records: `true` when the message did not parse or the size guard cut a valu
 TCC rows: Present only when the size guard cut a value. See the related field sections.
 
 Scope outcome: Only when the size guard acted.
-
-Status: Present when the size guard acted on the status record, or when `source_errors` has a cut value or omits an entry. When the guard acted, `partial` is `true`, and the status record has no `evidence_partial`.
 
 Sudo records: Only when the size guard acted.
 
@@ -369,8 +418,6 @@ The guard cuts top-level fields and some nested maps. On rows, the maps are `col
 | `cells_omitted` | Under a container name, such as `columns`. Count of cells that became digest objects inside that map. |
 | `length`, `sha256` | Under a container name, such as `columns`. The whole map became `{omitted_for_size, key_count, keys}`. `sha256` covers the JSON form of the map. |
 | `length`, `sha256` under `envelope_username` or `envelope_source_path` | The envelope value was over 4096 bytes. |
-| `length`, `sha256` under `source_errors.<key>` | Status record only. The error text of that source was over 4096 bytes. `source_errors` keeps the preview. |
-| `entries_omitted` under `source_errors` | Status record only. Count of failed sources that `source_errors` does not list. |
 
 ### `data.source_metadata`
 
@@ -597,7 +644,7 @@ TCC grants only: Legacy column. `not_allowed` (0), `allowed` (1), `unmapped (com
 
 **Source:** `columns.auth_reason`
 
-TCC grants only: `none`, `error`, `user_consent`, `user_set`, `system_set`, `service_policy`, `mdm_policy`, `service_override_policy`, `missing_usage_string`, `prompt_timeout`, `preflight_unknown`, `entitled`, `app_type_policy` or `prompt_cancel` (0 to 13), or `unmapped (auth_reason <n>)` for another integer. `unmapped (non-integer auth_reason)` when the cell is not an integer. `unavailable (no auth_reason column in this schema)` when the cell is absent or NULL.
+TCC grants only. The values 0 to 13 map to `none`, `error`, `user_consent`, `user_set`, `system_set`, `service_policy`, `mdm_policy`, `service_override_policy`, `missing_usage_string`, `prompt_timeout`, `preflight_unknown`, `entitled`, `app_type_policy` and `prompt_cancel`. Another integer gives `unmapped (auth_reason <n>)`. `unmapped (non-integer auth_reason)` when the cell is not an integer. `unavailable (no auth_reason column in this schema)` when the cell is absent or NULL.
 
 The `auth_value` labels come from the Fleet mapping. The `auth_reason` labels come from Apple's `es_tcc_authorization_reason_t`. Apple publishes that enum for EndpointSecurity events. Its match to `TCC.db` integers is community-correlated.[^2][^3]
 
@@ -753,7 +800,7 @@ Number of `tcc_table_row` rows emitted. A scope outcome gives its scope count. S
 
 **Source:** Derived
 
-Rows past the 4096-row limit for one database. A scope outcome gives its scope count. Status gives the total. These rows are not read, and the scope is `partial`.
+Rows past the 4096-row limit for one database. A scope outcome gives its scope count. Status gives the total. The module does not read these rows, and the scope is `partial`. On the status record, a value above 0 sets `partial`.
 
 ### `data.tables_read_count`
 
@@ -773,7 +820,7 @@ Accounts with a UID from 1 to 499 use `directory_services`, like other named acc
 - `unusable_uid`: an account with a home and a UID that does not parse.
 - `unlisted_home`: a `/Users` folder that directory services does not list.
 
-The module walks to each directory-service home before it opens a database, and it does not follow links. It does not follow a home that is a symbolic link. It asks `os/user` for a name to find the directory owner of an unlisted or unusable-UID home, and for the `owner_user` and `owner_group` of each database file. It deduplicates databases by cleaned path text in the `/private` form, so `/var/root` and `/private/var/root` are one scope. Case variants of one folder can still appear as two scopes.
+The module walks to each directory-service home before it opens a database, and it does not follow links. It does not follow a home that is a symbolic link. It asks `os/user` for a name to find the directory owner of an unlisted or unusable-UID home. It also asks `os/user` for the `owner_user` and `owner_group` of each database file. It deduplicates databases by cleaned path text in the `/private` form, so `/var/root` and `/private/var/root` are one scope. Case variants of one folder can still appear as two scopes.
 
 In the filesystem fallback, the module uses the home of the current user, `/var/root`, and every folder in `/Users` except `Shared`. It includes names that start with a dot. The current user’s fallback home keeps its account-database name and UID, and uses `directory_services`. Other unnamed fallback homes use `unlisted_home`. When `dscl` fails, the module records no `home_without_account` issue. An empty decoded `dscl` result is not a failure.
 
@@ -819,74 +866,25 @@ Scope outcome: Present only when the database file itself is a symbolic link. Th
 
 **Source:** Derived
 
-Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>`, `<n> rows past the 4096-row limit were not emitted` and `a component changed during staging, so the staged copy may be torn`.
+Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>` and `<n> rows past the 4096-row limit were not emitted`. Another example is `a component changed during staging, so the staged copy may be torn`.
 
 ### `data.record_kind`
 
 **Source:** Derived
 
-`collection_error` or `evidence_chunk`.
+`collection_status`, `collection_error` or `evidence_chunk`.
 
 ### `data.source`
 
 **Source:** Derived
 
-Collection error: The failed source: `tcc_database`, `dscl` or `users_directory`.
+Collection error: The failed source, which is also its `source_errors` key: the database path, `dscl` or `/Users`.
 
 ### `data.error`
 
 **Source:** Derived
 
 Collection error: Error text. For a database it repeats the scope failure from `errors`, and `source_errors` holds the same text. When every table failed, `. ` separates the table errors in the text.
-
-### `data.record_type`
-
-**Source:** Derived
-
-Status: `collection_status`.
-
-### `data.termination`
-
-**Source:** Derived
-
-Status: `completed`, `cancelled` or `failed`. Always present. `failed` means the module stopped on an error that was not a cancellation. Examples are a failure to acquire the shared log handle and a `Consume` handle error.
-
-Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, every scope was read or absent, and the log source was read. If `partial` is `true`, check the `scopes_*_count` keys, `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
-
-The log summary keys are absent when `Consume` returned an error. A `Consume` error that is not a cancellation is a handle error, for example a released handle. Then `termination` is `failed`, the module reads no TCC database, and the module returns the error to Kangal. The status record has no `source_errors` entry for it.
-
-The log summary keys are also absent when the module cannot acquire the shared log handle. In that case `termination` is `failed`, the module reads no TCC database, and `scope_count` is 0. The `query_scope`, `query_end` and `invocation` keys are absent too. Only `source_errors["unified_log"]` shows the failure.
-
-### `data.partial`
-
-**Source:** Derived
-
-Status: Always present. `true` when evidence is missing or incomplete. See the lists below.
-
-Conditions that set `partial` to `true`:
-
-- A scope that is neither `read` nor `absent`. This includes a scope with rows past the 4096-row limit.
-- Any `source_errors` entry.
-- Cancellation, or a `termination` other than `completed`.
-- Any record with `evidence_partial: true`.
-- A malformed sudo line, an unparseable notice, or a gap control.
-- A join key dropped at the 4096-key cap.
-- Truncated `stderr` from the provider.
-- A source issue that loses evidence.
-- A value that the size guard cut on the status record itself.
-
-Conditions that do not set `partial`:
-
-- A truncated issue list. An omitted issue that loses evidence still sets `partial`.
-- A `home_without_account` or `shared_home` issue.
-- The `accounts_skipped`, `homes_skipped`, `artifacts_skipped`, `sudo_index_long_keys_skipped` and `sudo_unverified_image_skipped` counters.
-- A `last_modified_error` value, because the raw value stays in the record.
-
-### `data.records_emitted`
-
-**Source:** Derived
-
-Status: Always present. Records that the output accepted before this one, `evidence_chunk` records included.
 
 ### `data.scope_count`
 
@@ -900,65 +898,65 @@ Status: Scopes attempted.
 
 Status only. Number of scopes in the `read` state.
 
-### `data.scopes_partial_count`
+### `data.scopes_partial_errors`
 
 **Source:** Derived
 
-Status only. Number of scopes in the `partial` state.
+Status only. Number of scopes in the `partial` state. A value above 0 sets `partial`.
 
-### `data.scopes_blocked_count`
-
-**Source:** Derived
-
-Status only. Number of scopes in the `blocked` state.
-
-### `data.scopes_malformed_count`
+### `data.scopes_blocked_errors`
 
 **Source:** Derived
 
-Status only. Number of scopes in the `malformed` state.
+Status only. Number of scopes in the `blocked` state. A value above 0 sets `partial`.
 
-### `data.scopes_symlink_refused_count`
-
-**Source:** Derived
-
-Status only. Number of scopes in the `symlink_refused` state.
-
-### `data.scopes_non_regular_refused_count`
+### `data.scopes_malformed_errors`
 
 **Source:** Derived
 
-Status only. Number of scopes in the `non_regular_refused` state.
+Status only. Number of scopes in the `malformed` state. A value above 0 sets `partial`.
 
-### `data.scopes_integrity_refused_count`
-
-**Source:** Derived
-
-Status only. Number of scopes in the `integrity_refused` state.
-
-### `data.scopes_interrupted_count`
+### `data.scopes_symlink_refused_skipped`
 
 **Source:** Derived
 
-Status only. Number of scopes in the `interrupted` state.
+Status only. Number of scopes in the `symlink_refused` state. A value above 0 sets `partial`.
 
-### `data.artifacts_skipped`
+### `data.scopes_non_regular_refused_skipped`
 
 **Source:** Derived
 
-Status: Scopes with no database (`absent`).
+Status only. Number of scopes in the `non_regular_refused` state. A value above 0 sets `partial`.
 
-### `data.accounts_skipped`
+### `data.scopes_integrity_refused_skipped`
+
+**Source:** Derived
+
+Status only. Number of scopes in the `integrity_refused` state. A value above 0 sets `partial`.
+
+### `data.scopes_interrupted_skipped`
+
+**Source:** Derived
+
+Status only. Number of scopes in the `interrupted` state. A value above 0 sets `partial`.
+
+### `data.artifacts_excluded`
+
+**Source:** Derived
+
+Status: Scopes with no database (`absent`). It does not set `partial`.
+
+### `data.accounts_excluded`
 
 **Source:** Directory services
 
-Status: Accounts that are not homes. These accounts have no home value, a `/var/empty` home in either spelling, a relative home, or a home that does not exist.
+Status: Accounts that are not homes. These accounts have no home value, a `/var/empty` home in either spelling, a relative home, or a home that does not exist. It does not set `partial`.
 
-### `data.homes_skipped`
+### `data.homes_excluded`
 
 **Source:** `/Users` listing
 
-Status: `/Users/Shared` and `/Users` entries that are neither a directory nor a symbolic link. Always present.
+Status: `/Users/Shared` and `/Users` entries that are neither a directory nor a symbolic link. Always present. It does not set `partial`.
 
 ### `data.sudo_routed_count`
 
@@ -972,17 +970,23 @@ Status: Items routed to this module: entries, trailers and malformed lines. Gap 
 
 Status: Executions emitted, including unparsed ones.
 
-### `data.sudo_parse_errors`
+### `data.sudo_unparsed_count`
 
 **Source:** Derived
 
-Status: Executions that did not parse.
+Status: Executions that did not parse. Each record keeps the raw message, so this count does not set `partial`.
 
-### `data.sudo_line_errors`
+### `data.sudo_malformed_emitted`
 
 **Source:** Derived
 
-Status: `sudo_log_line` records.
+Status: `sudo_log_line` records that keep the complete raw line. It does not set `partial`.
+
+### `data.sudo_malformed_truncated_skipped`
+
+**Source:** Derived
+
+Status: `sudo_log_line` records that keep only a prefix of the raw line, because the provider cut the line. A value above 0 sets `partial`.
 
 ### `data.sudo_gap_errors`
 
@@ -1050,211 +1054,17 @@ Status only. Grants joined by acting user.
 
 Status: Join keys not stored because of the 4096-key cap. Always present. It sets `partial`. The `sudo_command` record is still emitted.
 
-### `data.sudo_index_long_keys_skipped`
+### `data.sudo_index_long_keys_excluded`
 
 **Source:** Derived
 
 Status: Join keys over the length limits, which can never match a grant. Always present. It does not set `partial`.
 
-### `data.sudo_unverified_image_skipped`
+### `data.sudo_unverified_image_excluded`
 
 **Source:** Derived
 
 Status: Executions from a process image that is not `/usr/bin/sudo`. The module emits them but keeps their join keys out of the index. Always present. It does not set `partial`.
-
-### `data.query_scope`
-
-**Source:** Unified Log provider
-
-Status: Interests of the shared query, separated by `,`, for example `sudo_commands` or `all`. Present once the log handle is acquired.
-
-With `query_scope` `sudo_commands` alone, a completed run with no sudo records shows `routed_trailers` of 1 and `routed_entries` of 0. That is a recorded empty window. A broad or combined query routes no trailer to this module, so zero sudo records alone do not show an empty window.
-
-The shared provider cannot always tell whether an undecodable line was sudo evidence. A gap control is a signal that the provider sends instead of the line. It carries no data and produces no record. Only a consumer with the `sudo_commands` interest gets a gap control. A consumer with only the `all` or `connected_devices` interest gets none. The line reaches this module as the table shows, according to `query_scope`.
-
-| Query | Undecodable line | Who keeps the raw line |
-|---|---|---|
-| `sudo_commands` alone | Delivered to this module. | This module emits `sudo_log_line`. |
-| `all` (broad) | This module gets a gap control. | The `all` consumer keeps the line. This module counts it in `unroutable_malformed`. |
-| `sudo_commands` with another focused interest (combined) | The provider sends the line to every focused consumer that is reading. | Each consumer keeps an unclassified copy. This module emits `sudo_log_line`. |
-
-A combined query sends no gap controls and counts no line in `unroutable_malformed`. Each consumer counts the malformed lines that it receives in `routed_malformed`.
-
-A gap control and a malformed line that arrives in place have the same effect. Each notice that the module holds at that moment gets `parse_ambiguous: true`, does not join by path, and can still join by acting user. The module counts each gap control in `sudo_gap_errors`. The provider contract is in [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider).
-
-### `data.query_end`
-
-**Source:** Unified Log provider
-
-Status: End of the query, UTC. Present once the log handle is acquired.
-
-### `data.invocation`
-
-**Source:** Unified Log provider
-
-Status: The exact `log show` command. Present once the log handle is acquired.
-
-### `data.source_lines_read`
-
-**Source:** Unified Log provider
-
-Status only. Items counted for the complete shared source.
-
-### `data.source_entries`
-
-**Source:** Unified Log provider
-
-Status only. Decoded entries counted for the complete shared source.
-
-### `data.source_malformed`
-
-**Source:** Unified Log provider
-
-Status only. Malformed lines counted for the complete shared source.
-
-### `data.source_trailers`
-
-**Source:** Unified Log provider
-
-Status only. Summary trailers counted for the complete shared source.
-
-### `data.routed_lines`
-
-**Source:** Unified Log provider
-
-Status only. Items counted for the items routed to this module.
-
-### `data.routed_entries`
-
-**Source:** Unified Log provider
-
-Status only. Decoded entries counted for the items routed to this module.
-
-### `data.routed_malformed`
-
-**Source:** Unified Log provider
-
-Status only. Malformed lines counted for the items routed to this module.
-
-### `data.routed_trailers`
-
-**Source:** Unified Log provider
-
-Status only. Summary trailers counted for the items routed to this module.
-
-### `data.unroutable_malformed`
-
-**Source:** Unified Log provider
-
-Status: Malformed lines that the provider did not route to this module.
-
-### `data.queue_capacity`
-
-**Source:** Unified Log provider
-
-Status only. Number of items the consumer queue can hold.
-
-### `data.backpressure_events`
-
-**Source:** Unified Log provider
-
-Status only. Number of times the provider waited for this consumer queue.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Unified Log provider
-
-Status only. Total provider wait for this consumer queue, in milliseconds.
-
-### `data.source_reported_count`
-
-**Source:** Unified Log provider
-
-Status: Count that the log source reported. Present when it reported one.
-
-### `data.stderr`
-
-**Source:** Unified Log provider
-
-Status only. Standard error from `log show`. Included when available.
-
-### `data.stderr_truncated`
-
-**Source:** Unified Log provider
-
-Status only. `true` when the provider cut standard error. Included when set.
-
-### `data.cancelled`
-
-**Source:** Derived
-
-Status only. `true` when the run was cancelled. Included when set.
-
-### `data.cancellation_reason`
-
-**Source:** Derived
-
-Status only. Reason the run was cancelled. Included when cancellation occurs.
-
-### `data.source_errors`
-
-**Source:** Derived
-
-Status: Present when a source failed. See the related field sections.
-
-`source_errors` maps a source to its error text, and holds no other keys. The map holds at most 256 entries, and fewer when the size budget ends it. Named sources come before database paths. A key or a value over 4096 bytes keeps a 4 KiB preview. The length and digest of a cut value are in `size_capped_fields` under `source_errors.<key>`. `size_capped_fields["source_errors"]` counts the omitted entries in `entries_omitted`.
-
-The keys of `source_errors` are:
-
-- `unified_log`: `<phase>: <error>` for each failed phase, with one line for each phase, or the error alone when the module cannot acquire the handle.
-- `dscl`: the `dscl` failure text.
-- `users_directory`: the `/Users` listing failure text.
-- A database path: the failure text of that scope.
-
-A source failure that the provider reports keeps the summary keys. It adds `source_errors["unified_log"]` as `<phase>: <error>`, with one line for each failed phase. The phase is `prepare`, `start`, `read` or `wait`.
-
-### `data.source_issues`
-
-**Source:** Derived
-
-Status: Present when discovery found issues. See `data.source_issues[].kind`.
-
-Each entry describes one discovery issue. The list holds at most 256 entries, and fewer when the size budget ends it. A value over 4096 bytes is cut and adds `<key>_truncated`, `<key>_length` and `<key>_sha256`.
-
-### `data.source_issues[].kind`
-
-**Source:** Derived
-
-The issue kind. The table below gives its meaning.
-
-| `kind` | Meaning | Sets `partial` |
-|---|---|---|
-| `home_without_account` | A `/Users` folder that no directory-service account publishes. The module still collects its database. | No |
-| `shared_home` | Several accounts share one home. The `path` is in the `/private` form, and the `error` text is `these accounts also use this home: <names>`. | No |
-| `home_symlink` | A directory-service home that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
-| `home_not_directory` | A directory-service home that is not a directory, for example `/dev/null`. The module does not collect its database. | Yes |
-| `home_unreadable` | A directory-service home that the no-follow walk could not read. The `error` text holds the walk error. The module does not collect its database. | Yes |
-| `unlisted_home_symlink` | A `/Users` folder that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
-
-The module lists `/Users/Shared` and entries that are neither a directory nor a symbolic link only in `homes_skipped`. It lists an account without a usable home only in `accounts_skipped`.
-
-### `data.source_issues[].path`
-
-**Source:** Directory services or `/Users`
-
-The home path.
-
-### `data.source_issues[].error`
-
-**Source:** Derived
-
-What happened, the discovery error, and the UID when known, separated by `, `. The UID text is `directory owner uid <n>` for an unlisted home and `uid_raw "<n>"` otherwise.
-
-### `data.source_issues_truncated`
-
-**Source:** Derived
-
-Status: Present and `true` only when entries are not listed. Each omitted home was still processed.
 
 ### `data.acting_user`
 
@@ -1352,7 +1162,7 @@ Sudo records: Present, and `true`, when `process_image_path` is absent or is not
 
 Sudo records: The retained raw line. Present only when the retained bytes are valid UTF-8 and the line is not chunked.
 
-`sudo_log_line` records keep the raw-line fields, `evidence_kind`, `evidence_partial: true` and `parse_error`. A chunked parent omits `raw_line` and `raw_line_base64`.
+`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They have `evidence_partial: true` only when the provider cut the raw line. A chunked parent omits `raw_line` and `raw_line_base64`.
 
 ### `data.raw_line_base64`
 
@@ -1842,12 +1652,13 @@ The records below are anonymised live output. They come from a root run with Ful
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "accounts_skipped": 86,
-    "artifacts_skipped": 50,
+    "accounts_excluded": 86,
+    "artifacts_excluded": 50,
     "backpressure_duration_ms": 0,
     "backpressure_events": 0,
+    "evidence_partial_emitted": 0,
     "grants_emitted": 170,
-    "homes_skipped": 2,
+    "homes_excluded": 2,
     "invocation": "/usr/bin/log show --style ndjson --info --debug --end 2026-10-24 09:42:46+0000 --predicate eventType == \"logEvent\" AND process == \"sudo\" AND (eventMessage CONTAINS \"COMMAND=\" OR eventMessage CONTAINS \" : TTY=\" OR eventMessage CONTAINS \" ; TTY=\" OR eventMessage CONTAINS \" : PWD=\" OR eventMessage CONTAINS \" ; PWD=\" OR eventMessage CONTAINS \"(command continued)\")",
     "joins_by_path_count": 0,
     "joins_by_resolved_count": 0,
@@ -1856,7 +1667,7 @@ The records below are anonymised live output. They come from a root run with Ful
     "query_end": "2026-10-24T09:42:46Z",
     "query_scope": "sudo_commands",
     "queue_capacity": 16,
-    "record_type": "collection_status",
+    "record_kind": "collection_status",
     "records_emitted": 226,
     "routed_entries": 0,
     "routed_lines": 1,
@@ -1864,15 +1675,16 @@ The records below are anonymised live output. They come from a root run with Ful
     "routed_trailers": 1,
     "rows_skipped": 0,
     "scope_count": 52,
-    "scopes_blocked_count": 0,
-    "scopes_integrity_refused_count": 0,
-    "scopes_interrupted_count": 0,
-    "scopes_malformed_count": 0,
-    "scopes_non_regular_refused_count": 0,
-    "scopes_partial_count": 0,
+    "scopes_blocked_errors": 0,
+    "scopes_integrity_refused_skipped": 0,
+    "scopes_interrupted_skipped": 0,
+    "scopes_malformed_errors": 0,
+    "scopes_non_regular_refused_skipped": 0,
+    "scopes_partial_errors": 0,
     "scopes_read_count": 2,
-    "scopes_symlink_refused_count": 0,
+    "scopes_symlink_refused_skipped": 0,
     "source_entries": 0,
+    "source_issue_count": 2,
     "source_issues": [
       {
         "error": "no directory-service account publishes this home, directory owner uid 0",
@@ -1880,9 +1692,10 @@ The records below are anonymised live output. They come from a root run with Ful
         "path": "/Users/_mbsetupuser"
       },
       {
-        "error": "these accounts also use this home: daemon",
+        "account": "daemon",
+        "error": "another account uses this home, so Kangal collects it once, for that account, and not again for daemon",
         "kind": "shared_home",
-        "path": "/private/var/root"
+        "path": "/var/root"
       }
     ],
     "source_lines_read": 1,
@@ -1894,15 +1707,16 @@ The records below are anonymised live output. They come from a root run with Ful
     "sudo_exits_emitted": 0,
     "sudo_gap_errors": 0,
     "sudo_index_entries_skipped": 0,
-    "sudo_index_long_keys_skipped": 0,
-    "sudo_line_errors": 0,
+    "sudo_index_long_keys_excluded": 0,
+    "sudo_malformed_emitted": 0,
+    "sudo_malformed_truncated_skipped": 0,
     "sudo_notices_emitted": 0,
     "sudo_orphaned_count": 0,
-    "sudo_parse_errors": 0,
     "sudo_pending_bound_count": 0,
     "sudo_reassembled_count": 0,
     "sudo_routed_count": 1,
-    "sudo_unverified_image_skipped": 0,
+    "sudo_unparsed_count": 0,
+    "sudo_unverified_image_excluded": 0,
     "table_rows_emitted": 4,
     "termination": "completed",
     "unroutable_malformed": 0

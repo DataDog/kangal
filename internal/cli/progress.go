@@ -27,6 +27,8 @@ var (
 	terminalSize           = func() (int, int) { return progress.Size(os.Stderr) }
 	progressOut  io.Writer = os.Stderr
 	consoleOut   io.Writer = os.Stderr
+	// isRoot tells the display whether the run has root rights.
+	isRoot = func() bool { return os.Geteuid() == 0 }
 )
 
 // progressRun is the --progress display of one collect run. A nil
@@ -55,6 +57,7 @@ func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snap
 		CollectionID: collectionID,
 		Group:        describeGroup(opts.Modules),
 		Output:       describeOutput(opts, w),
+		Root:         isRoot(),
 	}
 	d := progress.New(progressOut, term, header, plan.SourceNames(), plan.ModuleNames(), opts.Verbose)
 	d.WatchSize(terminalSize)
@@ -70,15 +73,16 @@ func startProgress(opts Opts, plan *orchestration.Plan, snapshot collection.Snap
 	return &progressRun{display: d, opts: opts, collectionID: collectionID}
 }
 
-// onRecord counts one delivered record, and marks its module as partial
-// when the record is a collection_status record with partial: true.
+// onRecord counts one delivered record. When the record is a
+// collection_status record with partial: true, it marks its module as
+// partial and gives the display the reasons from the standard fields.
 func (p *progressRun) onRecord(r types.Record) {
 	if p == nil {
 		return
 	}
 	p.display.RecordWritten(r.Module)
-	if r.Data["record_kind"] == "collection_status" && r.Data["partial"] == true {
-		p.display.ModulePartial(r.Module)
+	if r.Data["record_kind"] == collection.StatusRecordKind && r.Data["partial"] == true {
+		p.display.ModulePartial(r.Module, collection.PartialReasons(r.Data))
 	}
 }
 

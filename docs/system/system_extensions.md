@@ -4,7 +4,7 @@
 **Evidence type**: System extensions database (`db.plist`) + staged bundles + codesign/notarization<br>
 **Default paths**: `/Library/SystemExtensions/db.plist` and staged bundles under `/Library/SystemExtensions/<uniqueID>/<identifier>.systemextension`<br>
 **Source code**: `internal/modules/system/system_extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -30,14 +30,35 @@ One disk bundle with no matching collected database entry. Database collection f
 
 ### `database_file`
 
-A database access, parse, or scan error, or the final summary. Source and output failures can prevent final status.
+A database that Kangal read but cannot decode. The record keeps all the database bytes in `raw_db`, so it does not set `partial`.
+
+### `collection_error`
+
+One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage:
+
+- `stat`: Kangal cannot stat the database, or the database is not a regular file.
+- `read`: Kangal cannot read the database.
+- `read directory`: Kangal cannot list a directory under the root.
+
+### `collection_status`
+
+The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+
+This module adds:
+
+- `extensions_in_db_count`: database entries parsed across roots, malformed members included.
+- `extensions_emitted`: database extension records.
+- `orphans_emitted`: orphan records, stat-failure orphans included.
+- `build_errors`: database stat and read errors, and directory scan errors. Each one is also in `source_errors` under its path and gives a `collection_error` record.
+- `databases_unparsed_count`: databases that do not decode. Each one gives a `database_file` record with the raw bytes. This count does not set `partial`.
+- `stat_errors`: orphan bundles that Kangal cannot stat. Each one also gives an issue of kind `stat`, and its orphan record has `evidence_partial: true`.
 
 ## Data formatting
 
 - **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. Maps and slices are walked in full.
 - **Signing:** `binary.signing` exposes `signed`, `authorities`, `identifier`, `team_id`, and `source`. `binary.notarization` exposes `assessment_status`, `assessment_target`, `source`, `error`, and `notarized` only for a determinate assessment.
 - **Categories:** the raw Apple category strings are kept in `categories`; `extension_types` holds the friendly suffixes (e.g. `network_extension`) with the `com.apple.system_extension.` prefix stripped.
-- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Following kangal's sparse-record convention, a derived field is emitted only when the state determines it — `enabled` is omitted (not set to `false`) for a state with no enabled/disabled disposition (e.g. a terminated extension), and `pending` appears only when true.
+- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Kangal writes a derived field only when the state determines it (the sparse-record convention). For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`. Kangal writes `pending` only when it is true.
 
 ## Field reference
 
@@ -49,12 +70,12 @@ UTC RFC3339Nano time. No rule proves extension installation or execution.
 
 | Record shape | Time rule |
 |---|---|
-| Database entries and parse errors | Database birth time, else modification time. `file creation time` or `file modification time`. |
+| Database entries and `database_file` | Database birth time, else modification time. `file creation time` or `file modification time`. |
 | Orphan with successful `Lstat` | Bundle's own birth time, else modification time. The same two file-time descriptions. |
-| Orphan stat failure and directory scan error | Database birth time, else modification time. The same two file-time descriptions. |
+| Orphan stat failure | Database birth time, else modification time. The same two file-time descriptions. |
 | No database metadata for that fallback | Collection-time placeholder in `noDBMeta.ModTime`. The value of `event_time_desc` is `file modification time`. This is not an observed file time. |
-| Database access error | Collection time. `collection time (db.plist could not be stat'd)`. This label also applies to the non-regular-file gate. |
-| Final status | Collection time. `collection time (status record)`. |
+| `collection_error` | Collection time. `collection_time (source error)`. |
+| Final status | Collection time. `collection_time (status record)`. |
 
 ### `event_time_desc`
 
@@ -66,7 +87,7 @@ Time-source label from the `event_time` table.
 
 **Source:** Database entry or staged bundle observation
 
-`system_extension`, `staged_bundle_orphan`, or `database_file`. Always.
+`system_extension`, `staged_bundle_orphan`, `database_file`, `collection_error`, or `collection_status`. Always.
 
 ### `data.bundle_identifier`
 
@@ -204,7 +225,7 @@ Executable observation, hash, signing, and bundle assessment. Only when an execu
 
 **Source:** Database entry or staged bundle observation
 
-Heuristic result on extension/orphan records and `true` on scan errors.
+Heuristic result on extension and orphan records.
 
 ### `data.anomaly_reasons`
 
@@ -218,7 +239,6 @@ Heuristic reasons, included when non-empty. They do not prove maliciousness, exe
 | `unsigned` | Resolved bundle path, no signing error, and no reported certificate authority. |
 | `signature_check_failed` | Resolved bundle path and a signing-display or executable-resolution error. |
 | `staged_bundle_not_in_database` | Disk bundle has no matching collected database entry. Always on an orphan. |
-| `staged_bundle_dir_unreadable` | Directory scan error. Emitted on a `database_file` record. |
 
 Apple suppression compares every reported signing authority with
 `Apple Mac OS Application Signing` and `Software Signing`. An exact match
@@ -264,13 +284,19 @@ Orphan path contains a `.staging` component. Only orphans.
 
 **Source:** Database entry or staged bundle observation
 
-Orphan bundle stat failure. Only on that branch.
+Orphan bundle stat failure. Only on that branch. The record then also has `evidence_partial: true`.
+
+### `data.evidence_partial`
+
+**Source:** Staged bundle observation
+
+`true` on an orphan record whose bundle Kangal cannot stat. Kangal omits it on other records.
 
 ### `data.file`
 
 **Source:** Database entry or staged bundle observation
 
-Orphan bundle metadata, or database metadata on parse errors. An orphan stat placeholder has default metadata values.
+Orphan bundle metadata, or database metadata on a `database_file` record. An orphan stat placeholder has default metadata values.
 
 ### `data.owning_application.bundle_path`
 
@@ -690,67 +716,25 @@ Kangal includes this field for `notarized`, `not_notarized`, or an empty legacy 
 
 **Source:** Database or directory collection result
 
-Scan root on access, parse, or scan errors.
+Scan root. Only `database_file` records.
 
 ### `data.path`
 
 **Source:** Database or directory collection result
 
-Affected path on access, parse, or scan errors.
-
-### `data.access_error`
-
-**Source:** Database or directory collection result
-
-Database stat/access or non-regular-file diagnostic. Only access-error records.
+Database path. Only `database_file` records. On `collection_error`, it is the failed path.
 
 ### `data.parse_error`
 
 **Source:** Database or directory collection result
 
-Database read/decode diagnostic. Only parse-error records.
+Database decode diagnostic. Only `database_file` records.
 
 ### `data.raw_db`
 
 **Source:** Database or directory collection result
 
-Nonempty database bytes on decode error. Kangal does not include this field on read failure. See Binary values.
-
-### `data.scan_error`
-
-**Source:** Database or directory collection result
-
-Directory traversal diagnostic. Only scan errors.
-
-### `data.source_type`
-
-**Source:** Database or directory collection result
-
-`collection_status`. Only final status.
-
-### `data.extensions_in_db`
-
-**Source:** Database or directory collection result
-
-Database entries parsed across roots. Includes malformed members. Only status.
-
-### `data.records_emitted`
-
-**Source:** Database or directory collection result
-
-Database extension records emitted. Excludes orphans, errors, and status itself. Only status.
-
-### `data.orphans_found`
-
-**Source:** Database or directory collection result
-
-Orphan records, with stat-failure orphans. Only status.
-
-### `data.errors`
-
-**Source:** Database or directory collection result
-
-Database access/parse and directory scan errors. Excludes signing and orphan-stat failures. Only status.
+All database bytes on a decode error. Only `database_file` records; a read failure gives a `collection_error` record. See Binary values.
 
 ### `data.raw_db.sha1`
 

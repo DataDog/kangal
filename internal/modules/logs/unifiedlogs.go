@@ -15,7 +15,6 @@ package logs
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -38,12 +37,10 @@ const (
 	// record's source_path for provenance.
 	logStore = "/var/db/diagnostics"
 
-	// recordKindEntry tags per-log-line records; recordKindStatus tags the single
-	// collection-status record; recordKindTrailer tags the summary object that
-	// `log show --style ndjson` emits as its final line. Consumers filter on
-	// data.record_kind.
+	// recordKindEntry tags per-log-line records; recordKindTrailer tags the
+	// summary object that `log show --style ndjson` emits as its final line.
+	// Consumers filter on data.record_kind.
 	recordKindEntry   = "log_entry"
-	recordKindStatus  = "collection_status"
 	recordKindTrailer = "stream_trailer"
 )
 
@@ -78,125 +75,130 @@ func init() { registry.Register(module{}) }
 // Compile-time verification that module satisfies registry.Module.
 var _ registry.Module = module{}
 
-// streamStats accumulates counters surfaced in the status record so a run that
-// returns zero entries (e.g. the log store was inaccessible) is still
-// documented evidence.
+// streamStats holds the module counters for the status record. A run that
+// returns zero entries (for example, the log store was not accessible) is
+// still documented evidence.
 type streamStats struct {
-	linesRead         int
-	entries           int
-	parseErrors       int
-	timestampUnparsed int
-	trailers          int
-	reportedCount     *int64 // count claimed by log's stream trailer, if present
-	trailerCountRaw   string // raw "count" value when present but not parseable as int64
-	prepareError      string
-	acquisitionError  string
-	startError        string
-	readError         string
-	waitError         string
-	summary           collection.UnifiedLogSummary
+	linesRead int
+	entries   int
+	// malformed counts the malformed lines that the raw record keeps in
+	// full. malformedTruncated counts the malformed lines that the raw
+	// record keeps only as a prefix.
+	malformed          int
+	malformedTruncated int
+	timestampUnparsed  int
+	trailers           int
 }
-
-type callbackError struct {
-	err error
-}
-
-func (e callbackError) Error() string { return e.err.Error() }
-func (e callbackError) Unwrap() error { return e.err }
 
 func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
 	stats := &streamStats{}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      moduleName,
+		Category:    category,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+		SourcePath:  logStore,
+	}, fn)
+	st.Set("log_store", logStore)
 
 	handle, err := run.UnifiedLog(moduleName)
 	if err != nil {
-		stats.acquisitionError = err.Error()
-		if statusErr := emitStatus(fn, collectedAt, collection.UnifiedLogQuery{}, "", false, stats); statusErr != nil {
-			return errors.Join(err, fmt.Errorf("emitting collection status record after shared Unified Log handle acquisition failed: %w", statusErr))
+		addStreamStats(st, stats)
+		st.Set("note", "No log entries were collected because the shared Unified Log stream was not available. source_errors gives the cause.")
+		if collection.CancelledFailure(ctx, err) {
+			// A cancellation is not a source failure (R12). Finish records
+			// the cancel cause.
+			return st.Finish(ctx, err)
 		}
-		return err
+		if ctx.Err() != nil {
+			// The writer rejects new records after ctx stopped the run. Then
+			// only source_errors keeps the failure.
+			st.SourceError("unified_log", "acquire: "+err.Error())
+			return st.Finish(ctx, err)
+		}
+		if emitErr := st.SourceFailure("unified_log", logStore, "acquire", err); emitErr != nil {
+			return st.Finish(ctx, emitErr)
+		}
+		return st.Finish(ctx, err)
 	}
 	query := handle.Query()
 	log.Debug().Msg("unifiedlogs: starting collection")
 
 	summary, consumeErr := handle.Consume(ctx, func(item collection.UnifiedLogItem) error {
-		return handleItem(item, collectedAt, stats, fn)
+		return handleItem(item, collectedAt, stats, st)
 	})
-	applySummary(stats, summary)
+	summary.Stderr = strings.TrimSpace(summary.Stderr)
+	st.AddUnifiedLogSummary(query, summary)
+	addStreamStats(st, stats)
+	addReportedCountCheck(st, summary, stats)
 	sourceFailed := summaryHasSourceFailure(summary)
+	if stats.entries == 0 && (summary.Stderr != "" || sourceFailed) {
+		st.Set("note", "No log entries were collected. The local log store may not be accessible. Run as root or give the binary Full Disk Access.")
+	}
+
+	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("malformed", stats.malformed).Int("malformed_truncated", stats.malformedTruncated).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
+
 	var sourceErr *collection.UnifiedLogSourceError
-	providerOwnedFailure := sourceFailed && (consumeErr == nil || errors.As(consumeErr, &sourceErr))
-
-	var cbErr callbackError
-	callbackFailed := errors.As(consumeErr, &cbErr)
-
-	if !callbackFailed {
-		if statusErr := emitStatus(fn, collectedAt, query, strings.TrimSpace(summary.Stderr), summary.StderrTruncated, stats); statusErr != nil {
-			if consumeErr != nil && !providerOwnedFailure {
-				return errors.Join(consumeErr, fmt.Errorf("emitting collection status record: %w", statusErr))
-			}
-			return fmt.Errorf("emitting collection status record: %w", statusErr)
-		}
+	var sinkErr *collection.SinkError
+	switch {
+	case consumeErr == nil:
+	case errors.As(consumeErr, &sinkErr), ctx.Err() != nil:
+	case sourceFailed && errors.As(consumeErr, &sourceErr):
+		// The shared source worker returns its terminal error once. The
+		// status record keeps the same failure in source_errors. The module
+		// does not return it a second time.
+		consumeErr = nil
+	default:
+		st.SourceError("unified_log", "consume: "+consumeErr.Error())
 	}
-
-	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("parse_errors", stats.parseErrors).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
-
-	// Surface parse anomalies once, loudly, in aggregate — per-entry warnings
-	// would flood the log, but a silent run would hide a systemic problem.
-	if stats.parseErrors > 0 || stats.timestampUnparsed > 0 {
-		log.Debug().Int("parse_errors", stats.parseErrors).Int("timestamp_unparsed", stats.timestampUnparsed).Int("entries", stats.entries).Msg("unifiedlogs: some log lines were not fully parseable; raw content and counts preserved in records and status")
-	}
-
-	if callbackFailed {
-		return cbErr.err
-	}
-	if providerOwnedFailure {
-		// The orchestration-owned source worker returns its terminal error once.
-		// This module records the same failure as durable status evidence without
-		// adding a duplicate module error to the collection result.
-		return nil
-	}
-	return consumeErr
+	return st.Finish(ctx, consumeErr)
 }
 
-func applySummary(stats *streamStats, summary collection.UnifiedLogSummary) {
-	stats.summary = summary
-	stats.prepareError = summary.PrepareError
-	stats.startError = summary.StartError
-	stats.readError = summary.ReadError
-	stats.waitError = summary.WaitError
-	stats.linesRead = max(stats.linesRead, summary.RoutedLines)
-	stats.entries = max(stats.entries, summary.RoutedEntries)
-	stats.parseErrors = max(stats.parseErrors, summary.RoutedMalformed)
-	stats.trailers = max(stats.trailers, summary.RoutedTrailers)
-	if stats.reportedCount == nil && summary.SourceCountSet {
-		count := summary.SourceReportedCount
-		stats.reportedCount = &count
+// addStreamStats writes the module counters to the status record.
+func addStreamStats(st *collection.Status, stats *streamStats) {
+	st.Add("lines_read_count", stats.linesRead)
+	st.Add("entries_emitted", stats.entries)
+	st.Add("malformed_emitted", stats.malformed)
+	st.Add("malformed_truncated_skipped", stats.malformedTruncated)
+	st.Add("timestamp_unparsed_count", stats.timestampUnparsed)
+	st.Add("trailers_emitted", stats.trailers)
+}
+
+// addReportedCountCheck compares the parsed entry count with the count that
+// log reported in its stream trailer. A difference means that entries were
+// lost or counted twice. The status record then has a count_mismatch issue.
+func addReportedCountCheck(st *collection.Status, summary collection.UnifiedLogSummary, stats *streamStats) {
+	if !summary.SourceCountSet || summary.SourceReportedCount == int64(stats.entries) {
+		return
 	}
-	if stats.trailerCountRaw == "" {
-		stats.trailerCountRaw = summary.SourceCountRaw
-	}
+	log.Debug().Int("parsed_entries", stats.entries).Int64("reported_count", summary.SourceReportedCount).Msg("unifiedlogs: parsed entry count differs from log's reported count")
+	st.Issue(collection.Issue{
+		Kind:  "count_mismatch",
+		Path:  logStore,
+		Error: fmt.Sprintf("parsed %d entries but log reported %d", stats.entries, summary.SourceReportedCount),
+	})
 }
 
 func summaryHasSourceFailure(summary collection.UnifiedLogSummary) bool {
 	return summary.PrepareError != "" || summary.StartError != "" || summary.ReadError != "" || summary.WaitError != ""
 }
 
-func handleItem(item collection.UnifiedLogItem, collectedAt time.Time, stats *streamStats, fn func(types.Record) error) error {
+func handleItem(item collection.UnifiedLogItem, collectedAt time.Time, stats *streamStats, st *collection.Status) error {
 	stats.linesRead++
 	switch item.Kind() {
 	case collection.UnifiedLogItemMalformed:
-		return emitRawLine(item.Raw(), collectedAt, stats, fn, item.ParseError(), item.RawEvidence())
+		return emitRawLine(item.Raw(), collectedAt, stats, st, item.ParseError(), item.RawEvidence())
 	case collection.UnifiedLogItemTrailer:
-		return handleTrailer(item.Fields(), collectedAt, stats, fn)
+		return handleTrailer(item.Fields(), collectedAt, stats, st)
 	case collection.UnifiedLogItemEntry:
-		return handleEntry(item.Fields(), collectedAt, stats, fn)
+		return handleEntry(item.Fields(), collectedAt, stats, st)
 	default:
 		return fmt.Errorf("unsupported shared Unified Log item kind %s", item.Kind())
 	}
 }
 
-func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats, fn func(types.Record) error) error {
+func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats, st *collection.Status) error {
 	eventTime, eventDesc, parsed := entryEventTime(entry, collectedAt)
 	if !parsed {
 		stats.timestampUnparsed++
@@ -208,7 +210,7 @@ func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats
 	// /usr/bin/log fields are camelCase and never collide with record_kind.
 	entry["record_kind"] = recordKindEntry
 
-	return emitRecord(fn, "emitting unified log entry record", types.Record{
+	return st.Emit(types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -222,8 +224,12 @@ func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats
 	})
 }
 
-func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, fn func(types.Record) error, parseError string, rawInfo collection.UnifiedLogRawEvidence) error {
-	stats.parseErrors++
+// emitRawLine writes one line that did not decode. When the record keeps
+// all the bytes of the line, the line counts in malformed_emitted and no
+// evidence is missing (R4). When the record keeps only a prefix, the line
+// counts in malformed_truncated_skipped, and the record has
+// evidence_partial true.
+func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *collection.Status, parseError string, rawInfo collection.UnifiedLogRawEvidence) error {
 	log.Debug().Int("bytes", len(line)).Msg("unifiedlogs: NDJSON line parse failed; emitting raw record")
 	// raw_line is best-effort printable text; raw_line_b64 is a lossless record
 	// of the retained bytes, since JSON serialization replaces any invalid UTF-8
@@ -240,8 +246,9 @@ func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, fn func
 		data["raw_line_cap"] = len(line)
 		data["raw_original_length"] = rawInfo.OriginalLength
 		data["raw_original_sha1"] = rawInfo.OriginalSHA1
+		data["evidence_partial"] = true
 	}
-	return emitRecord(fn, "emitting raw unified log line record", types.Record{
+	err := st.Emit(types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -253,11 +260,13 @@ func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, fn func
 		ToolVersion:   types.Version,
 		Data:          data,
 	})
-}
-
-func emitRecord(fn func(types.Record) error, desc string, rec types.Record) error {
-	if err := fn(rec); err != nil {
-		return callbackError{err: fmt.Errorf("%s: %w", desc, err)}
+	if err != nil {
+		return err
+	}
+	if rawInfo.Truncated {
+		stats.malformedTruncated++
+	} else {
+		stats.malformed++
 	}
 	return nil
 }
@@ -273,30 +282,17 @@ func isStreamTrailer(entry map[string]any) bool {
 	return hasFinished
 }
 
-// handleTrailer emits the stream-summary object as its own record (preserving
-// every field) and records log's self-reported entry count for the
-// completeness cross-check surfaced in the status record.
-func handleTrailer(entry map[string]any, collectedAt time.Time, stats *streamStats, fn func(types.Record) error) error {
+// handleTrailer emits the stream summary object as its own record. The
+// record keeps every field. The status record uses the provider copy of the
+// trailer count (source_reported_count) for the completeness check.
+func handleTrailer(entry map[string]any, collectedAt time.Time, stats *streamStats, st *collection.Status) error {
 	stats.trailers++
-	finished, finishedOK := trailerCount(entry["finished"])
-	if raw, present := entry["count"]; present && finishedOK && finished == 1 {
-		if c, ok := trailerCount(raw); ok {
-			stats.reportedCount = &c
-			log.Debug().Msg("unifiedlogs: stream trailer reported entry count")
-		} else {
-			// The trailer's count is present but not an int64 (e.g. a future macOS
-			// emits it as a float or string). Preserve the raw value and warn rather
-			// than silently suppressing the completeness cross-check.
-			stats.trailerCountRaw = fmt.Sprintf("%v (%T)", raw, raw)
-			log.Debug().Msg("unifiedlogs: stream trailer 'count' present but not parseable as int64; completeness cross-check unavailable")
-		}
-	}
 
 	// Fields returns a caller-owned top-level map, so tagging it does not change
 	// the provider-owned item shared with other consumers.
 	entry["record_kind"] = recordKindTrailer
 
-	return emitRecord(fn, "emitting unified log trailer record", types.Record{
+	return st.Emit(types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -308,17 +304,6 @@ func handleTrailer(entry map[string]any, collectedAt time.Time, stats *streamSta
 		ToolVersion:   types.Version,
 		Data:          entry,
 	})
-}
-
-// trailerCount extracts the trailer's "count" as an int64, tolerating the
-// json.Number that UseNumber yields.
-func trailerCount(v any) (int64, bool) {
-	if n, ok := v.(json.Number); ok {
-		if i, err := n.Int64(); err == nil {
-			return i, true
-		}
-	}
-	return 0, false
 }
 
 // entryEventTime extracts the event time from a log entry's "timestamp" field,
@@ -341,101 +326,6 @@ func entryEventTime(entry map[string]any, fallback time.Time) (time.Time, string
 	// surfaced once at finish and in the status record instead.
 	log.Debug().Msg("unifiedlogs: could not parse entry timestamp; original preserved, event_time set to collection time")
 	return fallback, "collection time (unparseable log timestamp)", false
-}
-
-// emitStatus emits the single collection-status record. It is collection
-// provenance, not an event, so it is always emitted regardless of the time
-// window: reviewers must always learn what was run and what failed — especially
-// the common no-permission case, where the local log store is inaccessible
-// (run as root or grant Full Disk Access) and zero entries are returned.
-func emitStatus(fn func(types.Record) error, collectedAt time.Time, query collection.UnifiedLogQuery, stderr string, stderrTruncated bool, stats *streamStats) error {
-	summary := stats.summary
-	data := map[string]any{
-		"record_kind":              recordKindStatus,
-		"invocation":               query.Invocation,
-		"log_store":                logStore,
-		"lines_read":               stats.linesRead,
-		"entries":                  stats.entries,
-		"parse_errors":             stats.parseErrors,
-		"timestamp_unparsed":       stats.timestampUnparsed,
-		"stream_trailers":          stats.trailers,
-		"source_lines_read":        summary.SourceLines,
-		"source_entries":           summary.SourceEntries,
-		"source_malformed":         summary.SourceMalformed,
-		"source_trailers":          summary.SourceTrailers,
-		"routed_lines":             summary.RoutedLines,
-		"routed_entries":           summary.RoutedEntries,
-		"routed_malformed":         summary.RoutedMalformed,
-		"routed_trailers":          summary.RoutedTrailers,
-		"unroutable_malformed":     summary.UnroutableMalformed,
-		"queue_capacity":           summary.QueueCapacity,
-		"backpressure_events":      summary.BackpressureEvents,
-		"backpressure_duration_ms": summary.BackpressureDuration.Milliseconds(),
-	}
-	if query.Scope != 0 {
-		data["query_scope"] = query.Scope.String()
-	}
-	if !query.End.IsZero() {
-		data["query_end"] = query.End.UTC().Format(time.RFC3339Nano)
-	}
-	if summary.SourceCountSet {
-		data["source_reported_count"] = summary.SourceReportedCount
-	}
-	if summary.SourceCountRaw != "" {
-		data["source_count_raw"] = summary.SourceCountRaw
-	}
-	// Cross-check our parsed entry count against the count log itself reported in
-	// its stream trailer. A mismatch means entries were lost or double-counted —
-	// a completeness signal reviewers must see.
-	if stats.reportedCount != nil {
-		data["log_reported_count"] = *stats.reportedCount
-		if *stats.reportedCount != int64(stats.entries) {
-			data["count_mismatch"] = fmt.Sprintf("parsed %d entries but log reported %d", stats.entries, *stats.reportedCount)
-			log.Debug().Int("parsed_entries", stats.entries).Msg("unifiedlogs: parsed entry count differs from log's reported count")
-		}
-	}
-	if stats.trailerCountRaw != "" {
-		data["trailer_count_parse_error"] = stats.trailerCountRaw
-	}
-	if stats.prepareError != "" {
-		data["prepare_error"] = stats.prepareError
-	}
-	if stats.acquisitionError != "" {
-		data["acquisition_error"] = stats.acquisitionError
-	}
-	if stats.startError != "" {
-		data["start_error"] = stats.startError
-	}
-	if stats.readError != "" {
-		data["read_error"] = stats.readError
-	}
-	if stats.waitError != "" {
-		data["wait_error"] = stats.waitError
-	}
-	if stderr != "" {
-		data["stderr"] = stderr
-		if stderrTruncated {
-			data["stderr_truncated"] = true
-		}
-	}
-	if stats.entries == 0 && stats.acquisitionError != "" {
-		data["warning"] = "no log entries collected because the planned shared Unified Log handle was unavailable"
-	} else if stats.entries == 0 && (stderr != "" || stats.prepareError != "" || stats.waitError != "" || stats.startError != "" || stats.readError != "") {
-		data["warning"] = "no log entries collected; the local log store may be inaccessible — run as root or grant the binary Full Disk Access"
-	}
-
-	return fn(types.Record{
-		Module:        moduleName,
-		Category:      category,
-		Hostname:      cachedHostname(),
-		Collected:     collectedAt,
-		EventTime:     collectedAt,
-		EventTimeDesc: "unifiedlogs collection status at collection time",
-		SourcePath:    logStore,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
 }
 
 var cachedHostname = sync.OnceValue(func() string {

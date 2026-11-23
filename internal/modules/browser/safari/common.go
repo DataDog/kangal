@@ -20,20 +20,31 @@ import (
 
 // --- Plist Utilities (Safari-specific) ---
 
-// decodePlist reads a plist file and decodes it into a generic Go value.
-func decodePlist(path string) (any, error) {
-	f, err := os.Open(path)
+// maxPlistFileBytes is the largest plist file that Kangal reads.
+const maxPlistFileBytes = 8 << 20 // BOUNDS: bytes read from one plist file
+
+// decodePlist reads a plist file and decodes it into a generic Go value. It
+// opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPlistFileBytes (R18). It also returns
+// the bytes it read. A larger file is a *browser.TruncatedError that keeps
+// the bytes read. A decode failure is a *browser.UnparsedError that keeps
+// the bytes (R16).
+func decodePlist(path string) (any, []byte, error) {
+	raw, _, err := browser.ReadRegularNoFollow(path, maxPlistFileBytes)
 	if err != nil {
-		return nil, err
+		return nil, raw, err
 	}
-	defer f.Close()
 	var v any
-	dec := plist.NewDecoder(f)
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
+	if _, err := plist.Unmarshal(raw, &v); err != nil {
+		return nil, raw, &browser.UnparsedError{Raw: raw, Err: err}
 	}
-	return v, nil
+	return v, raw, nil
 }
+
+// unparsedPlistCounter counts the plist files that did not decode. The
+// record of the file keeps all the bytes, so the count does not set partial
+// (R4).
+const unparsedPlistCounter = "plist_unparsed_count"
 
 // flattenAny flattens arbitrarily nested plist structures into dot-notated keys.
 func flattenAny(prefix string, v any, out map[string]any) {

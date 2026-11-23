@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + `kmutil showloaded` + KextPolicy SQLite + codesign/notarization<br>
 **Default paths**: `/Library/Extensions`, `/Library/StagedExtensions`, `/System/Library/Extensions`<br>
 **Source code**: `internal/modules/system/kernel_extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -16,7 +16,7 @@ Kernel extensions add code to the kernel. Installed bundles, reported load state
 
 Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. The collection uses canonical bundle targets; path and assessment checks do not prove benign code.[^source]
 
-There is no terminal status record. Directory failures, policy iteration errors, and malformed load lines can leave gaps without evidence records. Empty output does not prove that no extensions exist.
+The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. A loaded kext with no matching bundle record gives a `loaded_kext` record. Malformed load lines give no load record, but the status keeps the full `kmutil` output. Empty output does not prove that no extensions exist.
 
 ## Tables used
 
@@ -26,7 +26,7 @@ These are implementation details, not a public Apple schema.[^source]
 
 ## Record kinds
 
-This module emits no record discriminator.
+Bundle, placeholder and policy anomaly records have no `record_kind`. The other four kinds have one.
 
 ### Bundle record
 
@@ -34,11 +34,57 @@ One extension bundle with file, plist, load, policy, and assessment evidence.
 
 ### Stat-failure placeholder
 
-One bundle whose metadata could not be read. The record keeps the failure and null source fields.
+One bundle whose metadata could not be read. The record keeps the failure and null source fields, and has `evidence_partial: true`.
 
 ### Policy anomaly record
 
 One policy row with a scan error or unusable bundle identifier. Its data contains policy evidence instead of bundle data.
+
+### `collection_error`
+
+One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
+
+`data.error` starts with the stage:
+
+- `showloaded` for `kmutil`.
+- `read directory` for a scan directory.
+- `stat`, `open`, `kext_policy` or `kext_policy_mdm` for the KextPolicy database.
+
+Each failed KextPolicy table gives one record. A cancellation does not give this record.
+
+The `kmutil` record also keeps the full combined output (stdout and stderr) of the failed run. The output is in `data.kmutil_output` when it is valid UTF-8. Otherwise, the bytes are in `data.kmutil_output_base64`.
+
+### `loaded_kext`
+
+One kext that `kmutil showloaded` reports as loaded, with no bundle record that has its identifier. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. A bundle whose `Info.plist` does not decode has no identifier, so its loaded kext also gets this record. `kmutil` gives no bundle path, so Kangal cannot match by path. Do not read it as malicious without other evidence.
+
+- `data.bundle_id`: the identifier from the `kmutil` row.
+- `data.load_status`: always `loaded`.
+- `data.bundle_record_matched`: always `false`. No bundle record has this identifier. This does not prove that the bundle is absent from disk.
+- `data.kmutil`: the parsed load record. See Load record.
+
+`source_path` is `/usr/bin/kmutil`. `hostname` and `collected` are the same as on the status record. `event_time` is the time at which `kmutil showloaded` ran, because macOS exposes no load time. `event_time_desc` is `kmutil_run_time (loaded kext without bundle)`. The records are in `kmutil` index order.
+
+### `excluded_entry`
+
+One bundle path that Kangal does not collect, because it resolves to a bundle that Kangal already collected. An example is a symlink to a bundle in another scan directory. `data.path` is the bundle path, and `data.reason` gives the bundle that Kangal collected. This record does not set `partial`.
+
+### `collection_status`
+
+The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+
+This module adds:
+
+- `kexts_emitted`: bundle and stat-failure placeholder records.
+- `policy_anomalies_emitted`: policy anomaly records.
+- `loaded_without_bundle_emitted`: `loaded_kext` records.
+- `kmutil_output`: the full combined output (stdout and stderr) of a successful `kmutil` run, when it is valid UTF-8.
+- `kmutil_output_base64`: the same output as base64, when it is not valid UTF-8.
+- `duplicates_excluded`: bundle paths that resolve to a bundle already collected. Each one gives an `excluded_entry` record.
+- `directories_excluded`: scan directories that do not exist.
+- `policy_databases_excluded`: 1 when the KextPolicy database does not exist.
+- `stat_errors`: stat-failure placeholders. Each one also gives an issue of kind `stat`. The placeholders also count in `evidence_partial_emitted`.
+- `source_errors` keys: `kmutil`, a scan directory path, or the KextPolicy database path.
 
 ## Data formatting
 
@@ -74,13 +120,22 @@ and keeps the file bytes instead. Large records use
 
 **Source:** Bundle-path metadata
 
-Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`.
+Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have `0001-01-01T00:00:00Z`. A `loaded_kext` record has the `kmutil` run time.
 
 ### `event_time_desc`
 
 **Source:** Bundle-path metadata
 
-`kext bundle directory creation time`, `kext bundle directory modification time`, `kext bundle directory stat error`, or `kext policy anomaly`, for that shape.
+| Value | Record |
+|---|---|
+| `kext bundle directory creation time` | Bundle record with a birth time. |
+| `kext bundle directory modification time` | Bundle record without a birth time. |
+| `kext bundle directory stat error` | Stat-failure placeholder. |
+| `kext policy anomaly` | Policy anomaly record. |
+| `kmutil_run_time (loaded kext without bundle)` | `loaded_kext` record. |
+| `collection_time (source error)` | `collection_error` record. |
+| `collection_time (excluded entry)` | `excluded_entry` record. |
+| `collection_time (status record)` | Status record. |
 
 ### `data.bundle_id`
 
@@ -572,9 +627,9 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 ### `data.evidence_partial`
 
-**Source:** Plist read or parse error
+**Source:** Plist read or parse error, or bundle-path `Lstat`
 
-`true` when Kangal cannot read or parse the full plist.
+`true` when Kangal cannot read or parse the full plist, and on a stat-failure placeholder.
 Splitting a full record into chunks does not set this field.
 
 ### `data.plist_truncated`

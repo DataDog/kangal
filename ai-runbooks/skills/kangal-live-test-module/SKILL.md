@@ -57,8 +57,9 @@ Confirm the new module appears with correct name, category, and description.
 
 ### Single Module Collection
 
-Kangal runs as root with Full Disk Access. The validation run is root from a
-terminal that has Full Disk Access (`sudo` alone does not bypass TCC).
+Kangal runs as root, and the app that starts Kangal (the terminal app, or
+the EDR agent) has Full Disk Access. The validation run is root from a
+terminal app that has Full Disk Access (`sudo` alone does not bypass TCC).
 
 Every privileged run and every output path follows
 [Live Evidence and Privileged Runs](../kangal-build-module/SKILL.md#live-evidence-and-privileged-runs):
@@ -155,10 +156,25 @@ Verify from the output records, not from logs (logs are optional diagnostics,
 - [ ] Every error or skip is durable in a record or the `collection_status` counters ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
 - [ ] The count of records other than `collection_status` matches the status `records_emitted` counter (which includes `evidence_chunk` records; `chunks_emitted` is a subset)
 - [ ] No permission-denied errors in the root + Full Disk Access run
+- [ ] Each module has exactly one `collection_status` record, and it is the module's last record
+- [ ] `partial` is `true` only when evidence is missing, and the reason is correct: each `collection_error` is a whole source that failed, each `_errors` or `_skipped` count lost evidence, and each `_excluded` or `_count` count lost none ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record), [OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
+
+The module's `statustest` checks (TEST-3) cover the shape of the status,
+`collection_error` and `excluded_entry` records. This `jq` check
+(`/usr/bin/jq` ships with macOS 15 and later) prints nothing when each module
+has one status record, as its last record:
+
+```bash
+/usr/bin/gzip -dc <output_file>.json.gz | /usr/bin/jq -s -r '
+  map(select(.module != "kangal_debug")) | group_by(.module)[]
+  | select(([.[] | select(.data.record_kind == "collection_status")] | length) != 1
+           or (.[-1].data.record_kind != "collection_status"))
+  | "status problem: \(.[0].module)"'
+```
 
 Record the record count per `record_kind` in "Data records observed". Record
 the `collection_status` `termination`, `partial`, and counters, and each
-`collection_error`, partial, or `evidence_chunk` record kind, in
+`collection_error`, `excluded_entry`, partial, or `evidence_chunk` record kind, in
 "Status/error records observed". The Step 3d script prints these summaries.
 
 ### 3b. Validate JSON Structure

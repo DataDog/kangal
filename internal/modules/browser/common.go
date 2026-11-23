@@ -10,8 +10,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -20,19 +22,53 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 // --- File Operations ---
 
-// CopyFile copies a file from src to dst with fsync for forensic integrity.
+// OpenRegularNoFollow opens path without following a final symbolic link.
+// It is a wrapper for safefile.OpenRegularNoFollow (R19).
+func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
+	return safefile.OpenRegularNoFollow(path)
+}
+
+// TruncatedError reports a file that is larger than the read limit. It is
+// safefile.TruncatedError (R19).
+type TruncatedError = safefile.TruncatedError
+
+// ReadRegularNoFollow reads at most limit bytes of the regular file at path.
+// It is a wrapper for safefile.ReadRegularNoFollow (R19).
+func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularNoFollow(path, limit)
+}
+
+// AddTruncatedBytes keeps the bytes of a file that is larger than the read
+// limit on data. It is a wrapper for safefile.AddTruncatedBytes (R19).
+func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
+	safefile.AddTruncatedBytes(data, field, te)
+}
+
+// QuoteIdentifier quotes name as a SQLite identifier. It puts name in
+// double quotes and doubles each double quote in it. Use it for every
+// table or column name in SQL text, also for names that come from the
+// database.
+func QuoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// CopyFile copies the regular file src to the new file dst and syncs dst.
+// It does not follow a symbolic link at src, and it does not overwrite an
+// existing dst (R18).
 func CopyFile(src, dst string) error {
-	in, err := os.Open(src)
+	in, _, err := OpenRegularNoFollow(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -43,40 +79,85 @@ func CopyFile(src, dst string) error {
 	return out.Sync()
 }
 
-// CopyDBWithSidecars creates a temporary copy of a SQLite DB and its WAL/SHM/journal sidecars if present.
-// The prefix is used in the temp file name (e.g., "kangal_chrome_history").
-// Returns the temp path and a cleanup function to remove temp files.
-func CopyDBWithSidecars(srcPath, prefix string) (string, func(), error) {
-	tmpFile, err := os.CreateTemp("", prefix+"_*.db")
-	if err != nil {
-		return "", func() {}, err
-	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
+// SidecarCopyError is one SQLite sidecar file (-wal, -shm or -journal)
+// that Kangal could not copy. Without it, SQLite can miss rows.
+type SidecarCopyError struct {
+	Path string
+	Err  error
+}
 
-	cleanup := func() {
-		_ = os.Remove(tmpPath)
-		_ = os.Remove(tmpPath + "-wal")
-		_ = os.Remove(tmpPath + "-shm")
-		_ = os.Remove(tmpPath + "-journal")
+func (e SidecarCopyError) Error() string { return e.Path + ": " + e.Err.Error() }
+
+// CopyDBWithSidecars copies a SQLite database and its -wal, -shm and
+// -journal sidecars into a new temporary directory. The prefix names the
+// directory (for example "kangal_chrome_history"). It returns the path of
+// the copy, a cleanup function that removes the directory, and one
+// SidecarCopyError for each sidecar that exists but did not copy. An absent
+// sidecar is not an error.
+func CopyDBWithSidecars(srcPath, prefix string) (string, func(), []SidecarCopyError, error) {
+	tmpDir, err := os.MkdirTemp("", prefix+"_*")
+	if err != nil {
+		return "", func() {}, nil, err
 	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	tmpPath := filepath.Join(tmpDir, "copy.db")
 
 	if err := CopyFile(srcPath, tmpPath); err != nil {
 		cleanup()
-		return "", func() {}, err
+		return "", func() {}, nil, err
 	}
 
+	var sidecarErrs []SidecarCopyError
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sidecarSrc := srcPath + suffix
-		if _, err := os.Stat(sidecarSrc); err == nil {
-			if err := CopyFile(sidecarSrc, tmpPath+suffix); err != nil {
-				log.Debug().Err(err).Str("file", sidecarSrc).Msg("browser: failed copying sidecar")
-			} else {
-				log.Debug().Str("file", sidecarSrc).Msg("browser: copied sidecar")
+		if _, err := os.Lstat(sidecarSrc); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
 			}
+			continue
 		}
+		if err := CopyFile(sidecarSrc, tmpPath+suffix); err != nil {
+			log.Debug().Err(err).Str("file", sidecarSrc).Msg("browser: failed copying sidecar")
+			_ = os.Remove(tmpPath + suffix)
+			sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
+			continue
+		}
+		log.Debug().Str("file", sidecarSrc).Msg("browser: copied sidecar")
 	}
-	return tmpPath, cleanup, nil
+	return tmpPath, cleanup, sidecarErrs, nil
+}
+
+// SidecarCopyErrorsCounter counts the SQLite sidecar files that did not
+// copy. Each one also becomes an issue of kind sidecar_copy.
+const SidecarCopyErrorsCounter = "sidecar_copy_errors"
+
+// RecordSidecarCopyErrors adds each sidecar that did not copy to the
+// sidecar_copy_errors counter and to the issues (kind sidecar_copy). Both
+// set partial, because SQLite can miss rows without the sidecar.
+func RecordSidecarCopyErrors(st *collection.Status, errs []SidecarCopyError) {
+	for _, e := range errs {
+		st.Add(SidecarCopyErrorsCounter, 1)
+		st.Issue(collection.Issue{Kind: "sidecar_copy", Path: e.Path, Error: e.Err.Error()})
+	}
+}
+
+// --- Raw Bytes ---
+
+// UnparsedError reports bytes that Kangal read but could not decode. Raw
+// keeps all the bytes, so that the caller can keep them on the item record
+// (R16).
+type UnparsedError struct {
+	Raw []byte
+	Err error
+}
+
+func (e *UnparsedError) Error() string { return e.Err.Error() }
+func (e *UnparsedError) Unwrap() error { return e.Err }
+
+// AddUnparsedBytes keeps raw and the decode error on data. It is a wrapper
+// for safefile.AddUnparsedBytes (R19).
+func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr error) {
+	safefile.AddUnparsedBytes(data, field, raw, parseErr)
 }
 
 // --- SQLite Utilities ---
@@ -89,7 +170,7 @@ type ColumnInfo struct {
 
 // GetTableColumns uses PRAGMA table_info to get all column metadata for a table.
 func GetTableColumns(ctx context.Context, db *sql.DB, tableName string) ([]ColumnInfo, error) {
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+QuoteIdentifier(tableName)+")")
 	if err != nil {
 		return nil, err
 	}
@@ -254,14 +335,6 @@ func (ui UserIterator) ForEach(ctx context.Context, fn func(home, username, host
 	}
 	return nil
 }
-
-// CallbackError wraps an error returned by a module's record callback so that
-// per-artifact fail-open handling can stop collection instead of skipping it.
-type CallbackError struct{ Err error }
-
-func (e CallbackError) Error() string { return e.Err.Error() }
-
-func (e CallbackError) Unwrap() error { return e.Err }
 
 // --- Record Building ---
 

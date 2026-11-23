@@ -7,7 +7,7 @@ new: true
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Safari/History.db`<br>
 **Source code**: `internal/modules/browser/safari/history.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -28,11 +28,36 @@ Kangal reads joined rows from `history_items` and `history_visits` in `History.d
 
 ### Joined visit record
 
-One visit joined to its URL row. The module emits no record-kind discriminator or terminal status.
+One visit joined to its URL row. The record has no `record_kind`.
+
+### `collection_error`
+
+One record for each failed source. The run continues with the next source. Fields:
+
+- `record_kind`: `collection_error`.
+- `source`: the source path. The status record uses the same key in `source_errors`.
+- `path`: the source path.
+- `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `stage`, `open`, `query`.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
+
+### `collection_status`
+
+The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+
+- `homes_count`: the number of candidate home directories.
+- `artifacts_excluded`: the number of `History.db` files that do not exist.
+- `visits_emitted`: the number of joined visit records.
+- `row_scan_errors`: the number of rows that Kangal could not scan. Each row also gives a `row_scan` issue.
+- `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
+
+A `History.db` without the `history_items` or `history_visits` table gives an `unsupported_schema` issue and no visit records.
 
 ## Data formatting
 
-Each inner-joined row produces one record. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. Stat, staging, open, query and scan failures can leave gaps or no records. This module adds no `record_kind`, `collection_status`, `collection_error` or `evidence_chunk`. Empty output does not prove missing browsing history.
+Each inner-joined row produces one record. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. A stat failure other than an absent file, and a staging, open or query failure, give a `collection_error` record and a `source_errors` entry. A scan failure gives a `row_scan` issue. Empty output with `partial: false` does not prove missing browsing history.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 Every discovered visit column becomes `data.hv_<column>`; every item column becomes `data.hi_<column>`.[^parser] Columns missing from the schema have no output key. SQL NULL stays null except for a declared `BLOB`.
 
@@ -388,6 +413,38 @@ Byte count; zero for NULL or empty bytes.
   "collection_id": "",
   "tool": "kangal",
   "tool_version": "dev"
+}
+```
+
+**Status example provenance:** Built from a test fixture run, with the host name, paths and times replaced. It is not a collection result from a live host.
+
+A status record after one joined visit:
+
+```json
+{
+  "module": "safari_history",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-20T17:15:05.69311Z",
+  "event_time": "2026-11-20T17:15:05.69311Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 0,
+    "evidence_partial_emitted": 0,
+    "homes_count": 1,
+    "partial": false,
+    "record_kind": "collection_status",
+    "records_emitted": 1,
+    "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
+    "source_issue_count": 0,
+    "termination": "completed",
+    "visits_emitted": 1
+  }
 }
 ```
 

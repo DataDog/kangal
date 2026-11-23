@@ -9,13 +9,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"howett.net/plist"
@@ -32,8 +32,8 @@ const (
 	configProfilesSource     = "profiles show -all -output stdout-xml"
 
 	recordKindConfigProfile            = "configuration_profile"
-	recordKindConfigProfilesStatus     = "collection_status"
-	recordKindConfigProfilesError      = "collection_error"
+	recordKindConfigProfilesStatus     = collection.StatusRecordKind
+	recordKindUnparsedOutput           = "unparsed_output"
 	recordKindMalformedScope           = "malformed_scope"
 	recordKindMalformedProfileEntry    = "malformed_profile_entry"
 	maxConfigProfileRecordEncodedBytes = 920 << 10 // 920 KiB, mirrors git_hooks maxHookRecordEncodedBytes.
@@ -71,24 +71,27 @@ var standardPayloadKeys = map[string]string{
 	"PayloadEnabled":      "payload_enabled",
 }
 
+// configProfilesPath is the profiles binary that profilesRunner starts.
+const configProfilesPath = "/usr/bin/profiles"
+
 // profilesRunner is the function used to invoke the profiles CLI. It is a
 // package-level var so unit tests can substitute a fake implementation without
-// spawning a real subprocess.
-var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, error) {
+// spawning a real subprocess. It returns stdout and stderr in full.
+var profilesRunner = func(ctx context.Context, timeout time.Duration) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/profiles", "show", "-all", "-output", "stdout-xml")
+	cmd := exec.CommandContext(ctx, configProfilesPath, "show", "-all", "-output", "stdout-xml")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
 		stderrText := strings.TrimSpace(stderr.String())
 		if stderrText != "" {
-			return out, fmt.Errorf("configuration_profiles: %w; stderr: %s", err, stderrText)
+			return out, stderr.Bytes(), fmt.Errorf("configuration_profiles: %w; stderr: %s", err, stderrText)
 		}
-		return out, fmt.Errorf("configuration_profiles: %w", err)
+		return out, stderr.Bytes(), fmt.Errorf("configuration_profiles: %w", err)
 	}
-	return out, nil
+	return out, stderr.Bytes(), nil
 }
 
 type configProfilesModule struct{}
@@ -107,52 +110,94 @@ func init() { registry.Register(configProfilesModule{}) }
 
 type configProfilesStats struct {
 	profilesEmitted       int
-	scopesSkipped         int
-	entriesSkipped        int
+	malformedScopes       int
+	malformedEntries      int
+	outputsUnparsed       int
 	payloadEntriesSkipped int
-	payloadItemsOmitted   int
-	commandError          string
-	decodeError           string
-	contextError          string
+	payloadTypesUnparsed  int
+	payloadItemsSkipped   int
 	profilesReported      *int
 }
 
 func (m configProfilesModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
 	stats := &configProfilesStats{}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      configProfilesModuleName,
+		Category:    configProfilesCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+		SourcePath:  configProfilesSource,
+	}, fn)
+	err := m.collect(ctx, st, collectedAt, stats)
+	addConfigProfilesStats(st, stats)
+	return st.Finish(ctx, err)
+}
 
+// collect runs the profiles command and emits one record for each profile.
+// It returns a sink error or the context error. A cancellation is never a
+// failed source. A command that fails with no output that decodes is a
+// failed source (st.SourceFailure); collect then returns nil. A command that
+// fails but prints a plist is a source error only, and collect parses the
+// plist. Output that does not decode is kept in full in an unparsed_output
+// record.
+func (m configProfilesModule) collect(ctx context.Context, st *collection.Status, collectedAt time.Time, stats *configProfilesStats) error {
 	log.Debug().Msg("configuration_profiles: starting collection")
-
-	out, err := profilesRunner(ctx, configProfilesTimeout)
-	if err != nil {
-		stats.commandError = err.Error()
-		log.Debug().Msg("configuration_profiles: profiles command failed")
-		rec := m.errorRecord(err.Error(), collectedAt)
-		if err := fn(rec); err != nil {
-			return err
-		}
-		return m.emitStatus(fn, collectedAt, stats)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command succeeded")
+	out, stderr, runErr := profilesRunner(ctx, configProfilesTimeout)
+	// R17: keep the stderr in full on success and failure.
+	if len(stderr) > 0 {
+		if utf8.Valid(stderr) {
+			st.Set("profiles_stderr", string(stderr))
+		} else {
+			st.Set("profiles_stderr_base64", base64.StdEncoding.EncodeToString(stderr))
+		}
+	}
+	// A cancellation stops the command. It is not a failed source.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runErr != nil {
+		log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command failed")
+	} else {
+		log.Debug().Int("output_bytes", len(out)).Msg("configuration_profiles: profiles command succeeded")
+		// A5: stderr of a command that succeeded loses no evidence.
+		for _, line := range strings.Split(string(stderr), "\n") {
+			if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
+				st.Issue(collection.Issue{Kind: "stderr", Path: configProfilesPath, Error: line})
+			}
+		}
+	}
 	stats.profilesReported = reportedConfigProfilesCount(out)
 
 	// The profiles CLI emits a plist whose top-level value is a dict. Device
 	// profiles are under the "_computerlevel" key; per-user profiles are under
 	// their respective username keys.
 	var root map[string]any
-	if err := plist.NewDecoder(bytes.NewReader(out)).Decode(&root); err != nil {
-		stats.decodeError = err.Error()
-		log.Debug().Int("raw_bytes", len(out)).Msg("configuration_profiles: failed to decode profiles plist output")
-		rec := m.errorRecord(err.Error(), collectedAt)
-		rec.Data["raw_output_bytes"] = len(out)
-		// Include a prefix of the raw output so analysts can see whether profiles
-		// emitted a plain-text error message (e.g. "you must be root") rather than plist.
-		rec.Data["raw_output_preview"] = rawOutputPreview(out)
-		if err := fn(rec); err != nil {
+	var decodeErr error
+	if runErr == nil || len(out) > 0 {
+		decodeErr = plist.NewDecoder(bytes.NewReader(out)).Decode(&root)
+	}
+	switch {
+	case runErr != nil && (len(out) == 0 || decodeErr != nil):
+		if err := st.SourceFailure("profiles", configProfilesPath, "run", runErr); err != nil {
 			return err
 		}
-		return m.emitStatus(fn, collectedAt, stats)
+		if len(out) == 0 {
+			return nil
+		}
+		// Keep the output in full. It can be an error message from profiles.
+		return st.Emit(m.unparsedOutputRecord(out, decodeErr, collectedAt))
+	case runErr != nil:
+		// The command failed but its output decodes, so the profiles are parsed.
+		st.SourceError("profiles", "run: "+runErr.Error())
+	case decodeErr != nil:
+		log.Debug().Int("raw_bytes", len(out)).Msg("configuration_profiles: failed to decode profiles plist output; keeping the raw output")
+		stats.outputsUnparsed++
+		return st.Emit(m.unparsedOutputRecord(out, decodeErr, collectedAt))
 	}
 
 	hostname := cachedHostname()
@@ -160,16 +205,15 @@ func (m configProfilesModule) Stream(ctx context.Context, _ *collection.Run, fn 
 	// Iterate all scopes. "_computerlevel" holds device profiles; all other
 	// keys are usernames and hold that user's profiles.
 	for scope, rawProfiles := range root {
-		if ctx.Err() != nil {
-			stats.contextError = ctx.Err().Error()
-			return m.emitStatusThenReturn(fn, collectedAt, stats, ctx.Err())
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		profiles, err := anySlice(rawProfiles)
 		if err != nil {
-			stats.scopesSkipped++
+			stats.malformedScopes++
 			log.Debug().Err(err).Msg("configuration_profiles: scope value is not an array; skipping")
-			if err := fn(m.malformedScopeRecord(scope, rawProfiles, err, collectedAt)); err != nil {
+			if err := st.Emit(m.malformedScopeRecord(scope, rawProfiles, err, collectedAt)); err != nil {
 				return err
 			}
 			continue
@@ -191,16 +235,15 @@ func (m configProfilesModule) Stream(ctx context.Context, _ *collection.Run, fn 
 		log.Debug().Int("profile_count", len(profiles)).Msg("configuration_profiles: processing scope")
 
 		for i, raw := range profiles {
-			if ctx.Err() != nil {
-				stats.contextError = ctx.Err().Error()
-				return m.emitStatusThenReturn(fn, collectedAt, stats, ctx.Err())
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 
 			profile, ok := raw.(map[string]any)
 			if !ok {
-				stats.entriesSkipped++
+				stats.malformedEntries++
 				log.Debug().Msg("configuration_profiles: profile entry is not a dict; skipping")
-				if err := fn(m.malformedProfileEntryRecord(recordScope, username, i, raw, collectedAt)); err != nil {
+				if err := st.Emit(m.malformedProfileEntryRecord(recordScope, username, i, raw, collectedAt)); err != nil {
 					return err
 				}
 				continue
@@ -208,15 +251,42 @@ func (m configProfilesModule) Stream(ctx context.Context, _ *collection.Run, fn 
 
 			rec := m.buildRecord(profile, recordScope, hostname, username, collectedAt, stats)
 
-			if err := fn(rec); err != nil {
+			if err := st.Emit(rec); err != nil {
 				return err
 			}
 			stats.profilesEmitted++
 		}
 	}
 
+	if stats.profilesReported != nil {
+		seen := stats.profilesEmitted + stats.malformedEntries
+		if *stats.profilesReported != seen {
+			st.Issue(collection.Issue{
+				Kind:  "count_mismatch",
+				Path:  configProfilesSource,
+				Error: fmt.Sprintf("parsed %d profiles but profiles reported %d", seen, *stats.profilesReported),
+			})
+			log.Debug().Int("parsed_profiles", seen).Msg("configuration_profiles: parsed profile count differs from profiles reported count")
+		}
+	}
+
 	log.Debug().Int("emitted", stats.profilesEmitted).Msg("configuration_profiles: collection complete")
-	return m.emitStatus(fn, collectedAt, stats)
+	return nil
+}
+
+// addConfigProfilesStats writes the module counters to the status.
+func addConfigProfilesStats(st *collection.Status, stats *configProfilesStats) {
+	st.Set("invocation", configProfilesSource)
+	st.Add("profiles_emitted", stats.profilesEmitted)
+	st.Add("malformed_scopes_emitted", stats.malformedScopes)
+	st.Add("malformed_entries_emitted", stats.malformedEntries)
+	st.Add("outputs_unparsed_count", stats.outputsUnparsed)
+	st.Add("payload_entries_skipped", stats.payloadEntriesSkipped)
+	st.Add("payload_types_unparsed_count", stats.payloadTypesUnparsed)
+	st.Add("payload_items_skipped", stats.payloadItemsSkipped)
+	if stats.profilesReported != nil {
+		st.Add("profiles_reported_count", *stats.profilesReported)
+	}
 }
 
 // buildRecord converts a single profile dict from the profiles plist into a
@@ -267,7 +337,7 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 		}
 	}
 
-	payloadTypes, payloadItems := extractPayloadItems(profile, stats)
+	payloadTypes, payloadItems, payloadEntriesLost := extractPayloadItems(profile, stats)
 	notable := filterNotablePayloadTypes(payloadTypes)
 
 	// Capture any profile-level keys not explicitly extracted above so that
@@ -313,6 +383,9 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 	if len(extra) > 0 {
 		data["profile_extra_fields"] = extra
 	}
+	if payloadEntriesLost {
+		data["evidence_partial"] = true
+	}
 
 	rec := newRecord(
 		configProfilesModuleName,
@@ -332,7 +405,8 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 		delete(data, "payload_items")
 		data["payload_items_omitted"] = true
 		data["payload_items_bytes"] = len(encoded)
-		stats.payloadItemsOmitted++
+		data["evidence_partial"] = true
+		stats.payloadItemsSkipped++
 		rec.Data = data
 	}
 	return rec
@@ -341,11 +415,12 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 // extractPayloadItems walks the ProfileItems array of a profile dict and
 // returns the deduplicated PayloadType strings plus each full payload dict. The
 // profiles CLI uses ProfileItems (not PayloadContent) as the top-level array
-// key in its XML plist output.
-func extractPayloadItems(profile map[string]any, stats *configProfilesStats) ([]string, []any) {
+// key in its XML plist output. lost is true when a payload entry is not in
+// payloadItems.
+func extractPayloadItems(profile map[string]any, stats *configProfilesStats) (payloadTypes []string, payloadItems []any, lost bool) {
 	raw, ok := profile["ProfileItems"]
 	if !ok {
-		return nil, nil
+		return nil, nil, false
 	}
 	payloads, err := anySlice(raw)
 	if err != nil {
@@ -354,17 +429,17 @@ func extractPayloadItems(profile map[string]any, stats *configProfilesStats) ([]
 		}
 
 		log.Debug().Err(err).Msg("configuration_profiles: ProfileItems is not an array; payload_types will be empty")
-		return nil, nil
+		return nil, nil, true
 	}
 	seen := make(map[string]struct{}, len(payloads))
-	var result []string
-	payloadItems := make([]any, 0, len(payloads))
+	payloadItems = make([]any, 0, len(payloads))
 	for _, p := range payloads {
 		entry, ok := p.(map[string]any)
 		if !ok {
 			if stats != nil {
 				stats.payloadEntriesSkipped++
 			}
+			lost = true
 
 			log.Debug().Msg("configuration_profiles: payload entry is not a dict; skipping")
 			continue
@@ -372,19 +447,20 @@ func extractPayloadItems(profile map[string]any, stats *configProfilesStats) ([]
 		payloadItems = append(payloadItems, normalizePayloadEntry(entry))
 		pt, _ := entry["PayloadType"].(string)
 		if pt == "" {
+			// The entry is in payloadItems, so no evidence is lost.
 			if stats != nil {
-				stats.payloadEntriesSkipped++
+				stats.payloadTypesUnparsed++
 			}
 
-			log.Debug().Msg("configuration_profiles: payload entry has no PayloadType; skipping")
+			log.Debug().Msg("configuration_profiles: payload entry has no PayloadType; it is in payload_items only")
 			continue
 		}
 		if _, dup := seen[pt]; !dup {
 			seen[pt] = struct{}{}
-			result = append(result, pt)
+			payloadTypes = append(payloadTypes, pt)
 		}
 	}
-	return result, payloadItems
+	return payloadTypes, payloadItems, lost
 }
 
 func encodePayloadValue(v any) any {
@@ -456,23 +532,34 @@ func filterNotablePayloadTypes(payloadTypes []string) []string {
 	return out
 }
 
-// errorRecord returns a synthetic record capturing a collection-level failure
-// so that the absence of profile data is always surfaced to the analyst.
-func (m configProfilesModule) errorRecord(errMsg string, collectedAt time.Time) types.Record {
+// unparsedOutputRecord keeps the full output of the profiles command when it
+// does not decode. The text is in raw_output when it is valid UTF-8, else the
+// bytes are in raw_output_base64.
+func (m configProfilesModule) unparsedOutputRecord(out []byte, decodeErr error, collectedAt time.Time) types.Record {
+	data := map[string]any{
+		"record_kind":      recordKindUnparsedOutput,
+		"raw_output_bytes": len(out),
+		"raw_output_sha1":  sha1Sum(out),
+	}
+	if decodeErr != nil {
+		data["decode_error"] = decodeErr.Error()
+	}
+	if utf8.Valid(out) {
+		data["raw_output"] = string(out)
+	} else {
+		data["raw_output_base64"] = base64.StdEncoding.EncodeToString(out)
+	}
 	return newRecord(
 		configProfilesModuleName,
 		configProfilesCategory,
 		"kangal",
 		collectedAt,
 		collectedAt,
-		"configuration_profiles collection status at collection time",
+		"collection_time (unparsed profiles output)",
 		configProfilesSource,
 		cachedHostname(),
 		"",
-		map[string]any{
-			"record_kind": recordKindConfigProfilesError,
-			"error":       errMsg,
-		},
+		data,
 	)
 }
 
@@ -492,6 +579,7 @@ func (m configProfilesModule) malformedScopeRecord(scope string, raw any, parseE
 			"scope":       scope,
 			"parse_error": parseErr.Error(),
 			"got_type":    fmt.Sprintf("%T", raw),
+			"raw_value":   encodePayloadValue(raw),
 		},
 	)
 }
@@ -513,56 +601,9 @@ func (m configProfilesModule) malformedProfileEntryRecord(scope, username string
 			"index":       index,
 			"parse_error": "profile entry is not a dict",
 			"got_type":    fmt.Sprintf("%T", raw),
+			"raw_value":   encodePayloadValue(raw),
 		},
 	)
-}
-
-func (m configProfilesModule) emitStatusThenReturn(fn func(types.Record) error, collectedAt time.Time, stats *configProfilesStats, retErr error) error {
-	if err := m.emitStatus(fn, collectedAt, stats); err != nil {
-		return errors.Join(retErr, fmt.Errorf("emitting collection status record: %w", err))
-	}
-	return retErr
-}
-
-func (m configProfilesModule) emitStatus(fn func(types.Record) error, collectedAt time.Time, stats *configProfilesStats) error {
-	data := map[string]any{
-		"record_kind":             recordKindConfigProfilesStatus,
-		"invocation":              configProfilesSource,
-		"profiles_emitted":        stats.profilesEmitted,
-		"scopes_skipped":          stats.scopesSkipped,
-		"entries_skipped":         stats.entriesSkipped,
-		"payload_entries_skipped": stats.payloadEntriesSkipped,
-		"payload_items_omitted":   stats.payloadItemsOmitted,
-	}
-	if stats.commandError != "" {
-		data["command_error"] = stats.commandError
-	}
-	if stats.decodeError != "" {
-		data["decode_error"] = stats.decodeError
-	}
-	if stats.contextError != "" {
-		data["context_error"] = stats.contextError
-	}
-	if stats.profilesReported != nil {
-		data["profiles_reported"] = *stats.profilesReported
-		seen := stats.profilesEmitted + stats.entriesSkipped
-		if *stats.profilesReported != seen {
-			data["count_mismatch"] = fmt.Sprintf("parsed %d profiles but profiles reported %d", seen, *stats.profilesReported)
-			log.Debug().Int("parsed_profiles", seen).Msg("configuration_profiles: parsed profile count differs from profiles reported count")
-		}
-	}
-	return fn(newRecord(
-		configProfilesModuleName,
-		configProfilesCategory,
-		"kangal",
-		collectedAt,
-		collectedAt,
-		"configuration_profiles collection status at collection time",
-		configProfilesSource,
-		cachedHostname(),
-		"",
-		data,
-	))
 }
 
 func reportedConfigProfilesCount(out []byte) *int {
@@ -575,13 +616,4 @@ func reportedConfigProfilesCount(out []byte) *int {
 		return nil
 	}
 	return &n
-}
-
-func rawOutputPreview(out []byte) string {
-	const maxPreview = 512
-	preview := out
-	if len(preview) > maxPreview {
-		preview = preview[:maxPreview]
-	}
-	return strings.ToValidUTF8(string(preview), "\uFFFD")
 }

@@ -166,10 +166,13 @@ For module docs, verify the page matches the code behavior:
   and its known source keys, with a statement that other source keys are kept
   verbatim (a nested source key needs no entry of its own)
 - documented fields the module cannot emit are removed
+- the status-related sections follow
+  [Status record fields](../../skills/kangal-document-module/SKILL.md#status-record-fields),
+  and each status counter's meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
-  partial and `evidence_chunk` records included), and its binary, timestamp,
-  enum and raw values, are documented
+  `excluded_entry`, partial and `evidence_chunk` records included), and its
+  binary, timestamp, enum and raw values, are documented
 - example output is valid JSON, anonymized, and structurally consistent with the
   module's records
 - caveats and "Further research needed" notes match known parser limitations
@@ -287,8 +290,8 @@ points:
   retains no private walk or full package graph, preserves complete
   observations and the complete manifest, prevents source keys from replacing
   collector evidence, uses lowercase SHA-1, and documents both coverage
-  boundaries with `scope_container_records` and
-  `unexpanded_package_link_records`;
+  boundaries with `scope_containers_emitted` and
+  `unexpanded_package_links_emitted`;
 - the Unified Log view matches the concrete planned handle and shows one command
   with a fixed whole-second boundary derived from the snapshot, one bounded line
   read and decode, interest routing,

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -160,8 +161,8 @@ func TestAuthPlugins_EmptyDirsEmitStatusOnly(t *testing.T) {
 	if status.Data["plugins_present"] != false {
 		t.Errorf("plugins_present = %v, want false", status.Data["plugins_present"])
 	}
-	if status.Data["dirs_scanned"] != 2 {
-		t.Errorf("dirs_scanned = %v, want 2", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 2 {
+		t.Errorf("dirs_scanned_count = %v, want 2", status.Data["dirs_scanned_count"])
 	}
 }
 
@@ -174,11 +175,11 @@ func TestAuthPlugins_AbsentDirsCounted(t *testing.T) {
 	t.Cleanup(func() { authPluginsDirs = old })
 
 	status := statusRecord(t, collectAuthPlugins(t))
-	if status.Data["dirs_absent"] != 1 {
-		t.Errorf("dirs_absent = %v, want 1", status.Data["dirs_absent"])
+	if status.Data["dirs_excluded"] != 1 {
+		t.Errorf("dirs_excluded = %v, want 1", status.Data["dirs_excluded"])
 	}
-	if status.Data["dirs_scanned"] != 0 {
-		t.Errorf("dirs_scanned = %v, want 0", status.Data["dirs_scanned"])
+	if status.Data["dirs_scanned_count"] != 0 {
+		t.Errorf("dirs_scanned_count = %v, want 0", status.Data["dirs_scanned_count"])
 	}
 }
 
@@ -477,16 +478,18 @@ func TestAuthPlugins_DirErrorSkipsOrphanConclusions(t *testing.T) {
 		t.Errorf("expected 0 orphan records (directory enumeration incomplete), got %d", len(orphans))
 	}
 	status := statusRecord(t, records)
-	if status.Data["orphans"] != 0 {
-		t.Errorf("status orphans = %v, want 0", status.Data["orphans"])
+	if status.Data["orphans_emitted"] != 0 {
+		t.Errorf("status orphans_emitted = %v, want 0", status.Data["orphans_emitted"])
 	}
-	dirErrors := fmt.Sprint(status.Data["dir_errors"])
-	if !strings.Contains(dirErrors, "not-a-dir") {
-		t.Errorf("status dir_errors = %v, want the failed first-party directory named", status.Data["dir_errors"])
+	if cerr := authSourceError(status, sabotage); cerr != "check: configured path is not a directory" {
+		t.Errorf("status source_errors[%s] = %q, want the check failure of the first-party directory", sabotage, cerr)
 	}
-	note, _ := status.Data["correlation_note"].(string)
+	if errRecs := recordsOfKind(records, collection.ErrorRecordKind); len(errRecs) != 1 || errRecs[0].Data["path"] != sabotage || errRecs[0].Data["source"] != sabotage {
+		t.Errorf("collection_error records = %v, want one for the failed directory", errRecs)
+	}
+	note, _ := status.Data["note"].(string)
 	if !strings.Contains(note, "orphan evaluation skipped") {
-		t.Errorf("status correlation_note = %q, want the orphan-evaluation-skipped caveat", note)
+		t.Errorf("status note = %q, want the orphan-evaluation-skipped caveat", note)
 	}
 	// The scanned directory still produces its plugin record with join state.
 	if evil := pluginByName(t, records, "EvilAuth.bundle"); evil.Data["join_state"] != joinReferenced {
@@ -722,14 +725,14 @@ func TestAuthPlugins_RootCorrelation(t *testing.T) {
 	if status.Data["coverage_mode"] != coverageFull {
 		t.Errorf("status coverage_mode = %v, want %v", status.Data["coverage_mode"], coverageFull)
 	}
-	if status.Data["mechanisms"] != 4 {
-		t.Errorf("status mechanisms = %v, want 4", status.Data["mechanisms"])
+	if status.Data["mechanisms_count"] != 4 {
+		t.Errorf("status mechanisms_count = %v, want 4", status.Data["mechanisms_count"])
 	}
-	if status.Data["non_bundle_provider_refs"] != 1 {
-		t.Errorf("status non_bundle_provider_refs = %v, want 1 (builtin:prelogin)", status.Data["non_bundle_provider_refs"])
+	if status.Data["non_bundle_provider_refs_count"] != 1 {
+		t.Errorf("status non_bundle_provider_refs_count = %v, want 1 (builtin:prelogin)", status.Data["non_bundle_provider_refs_count"])
 	}
-	if status.Data["orphans"] != 1 {
-		t.Errorf("status orphans = %v, want 1", status.Data["orphans"])
+	if status.Data["orphans_emitted"] != 1 {
+		t.Errorf("status orphans_emitted = %v, want 1", status.Data["orphans_emitted"])
 	}
 	checked, ok := status.Data["rights_checked"].([]string)
 	if !ok || len(checked) != 2 {
@@ -935,20 +938,26 @@ func TestAuthPlugins_FallbackReadsMechanismRules(t *testing.T) {
 	}
 
 	if got := orphanSummary(orphanRecords(records)); !slices.Equal(got, []string{"RuleGhost@authenticate"}) {
-		t.Errorf("orphans = %v, want [RuleGhost@authenticate]", got)
+		t.Errorf("orphans_emitted = %v, want [RuleGhost@authenticate]", got)
 	}
 
 	status := statusRecord(t, records)
 	if checked, _ := status.Data["rights_checked"].([]string); !slices.Equal(checked, []string{"authenticate", "system.login.console"}) {
 		t.Errorf("status rights_checked = %v, want both evaluate-mechanisms labels", status.Data["rights_checked"])
 	}
-	if status.Data["mechanisms"] != 3 {
-		t.Errorf("status mechanisms = %v, want 3 (refs from the right and the rule combined)", status.Data["mechanisms"])
+	if status.Data["mechanisms_count"] != 3 {
+		t.Errorf("status mechanisms_count = %v, want 3 (refs from the right and the rule combined)", status.Data["mechanisms_count"])
 	}
-	for _, key := range []string{"read_errors", "correlation_error", "correlation_note", "rights_failed"} {
+	for _, key := range []string{"source_errors", "source_issues", "note"} {
 		if status.Data[key] != nil {
 			t.Errorf("status %s = %v, want none (every label read succeeded)", key, status.Data[key])
 		}
+	}
+	if status.Data["right_read_errors"] != 0 || status.Data["partial"] != false {
+		t.Errorf("status right_read_errors/partial = %v/%v, want 0/false", status.Data["right_read_errors"], status.Data["partial"])
+	}
+	if errRecs := recordsOfKind(records, collection.ErrorRecordKind); len(errRecs) != 0 {
+		t.Errorf("collection_error records = %v, want none", errRecs)
 	}
 }
 
@@ -979,26 +988,32 @@ func TestAuthPlugins_FallbackLabelFailureWithholdsDormant(t *testing.T) {
 		t.Errorf("RuleAuth coverage_mode = %v, want %v", rulePlugin.Data["coverage_mode"], coverageStandard)
 	}
 	if got := orphanSummary(orphanRecords(records)); !slices.Equal(got, []string{"RuleGhost@system.login.console"}) {
-		t.Errorf("orphans = %v, want [RuleGhost@system.login.console] (readable label still evaluated)", got)
+		t.Errorf("orphans_emitted = %v, want [RuleGhost@system.login.console] (readable label still evaluated)", got)
 	}
 
 	status := statusRecord(t, records)
-	if status.Data["rights_failed"] != 1 {
-		t.Errorf("status rights_failed = %v, want 1", status.Data["rights_failed"])
+	if status.Data["right_read_errors"] != 1 {
+		t.Errorf("status right_read_errors = %v, want 1", status.Data["right_read_errors"])
 	}
 	if checked, _ := status.Data["rights_checked"].([]string); !slices.Equal(checked, []string{"system.login.console"}) {
 		t.Errorf("status rights_checked = %v, want [system.login.console]", status.Data["rights_checked"])
 	}
-	readErrors, _ := status.Data["read_errors"].([]map[string]any)
-	if len(readErrors) != 1 || readErrors[0]["right"] != "authenticate" || readErrors[0]["raw_output"] == nil {
-		t.Errorf("status read_errors = %v, want one authenticate failure with raw_output", status.Data["read_errors"])
+	readErrors := recordsOfKind(records, authUnreadableRightKind)
+	if len(readErrors) != 1 || readErrors[0].Data["right"] != "authenticate" || readErrors[0].Data["raw_output"] == nil || readErrors[0].Data["evidence_partial"] != true {
+		t.Errorf("unreadable_right records = %v, want one authenticate failure with raw_output and evidence_partial", readErrors)
 	}
-	note, _ := status.Data["correlation_note"].(string)
+	if n := len(recordsOfKind(records, collection.ErrorRecordKind)); n != 0 {
+		t.Errorf("collection_error records = %d, want none for an item failure", n)
+	}
+	if status.Data["source_issue_count"] != 1 || status.Data["partial"] != true {
+		t.Errorf("status source_issue_count/partial = %v/%v, want 1/true", status.Data["source_issue_count"], status.Data["partial"])
+	}
+	note, _ := status.Data["note"].(string)
 	if !strings.Contains(note, "1 of 2 default mechanism-bearing rights or rules") || !strings.Contains(note, "dormant join_state withheld") {
-		t.Errorf("status correlation_note = %q, want the withheld-dormant caveat with counts", note)
+		t.Errorf("status note = %q, want the withheld-dormant caveat with counts", note)
 	}
-	if status.Data["correlation_error"] != nil {
-		t.Errorf("status correlation_error = %v, want none (one label was readable)", status.Data["correlation_error"])
+	if status.Data["source_errors"] != nil {
+		t.Errorf("status source_errors = %v, want none (one label was readable)", status.Data["source_errors"])
 	}
 }
 
@@ -1021,14 +1036,17 @@ func TestAuthPlugins_FallbackAllLabelsFailKeepsStatusEvidence(t *testing.T) {
 	if status.Data["coverage_mode"] != coverageUnavailable {
 		t.Errorf("status coverage_mode = %v, want %v", status.Data["coverage_mode"], coverageUnavailable)
 	}
-	if status.Data["rights_failed"] != 2 {
-		t.Errorf("status rights_failed = %v, want 2", status.Data["rights_failed"])
+	if status.Data["right_read_errors"] != 2 {
+		t.Errorf("status right_read_errors = %v, want 2", status.Data["right_read_errors"])
 	}
-	if readErrors, _ := status.Data["read_errors"].([]map[string]any); len(readErrors) != 2 {
-		t.Errorf("status read_errors = %v, want one entry per failed label", status.Data["read_errors"])
+	if rightFailures := len(recordsOfKind(records, authUnreadableRightKind)); rightFailures != 2 {
+		t.Errorf("unreadable_right records = %d, want one for each failed label", rightFailures)
 	}
-	if cerr, _ := status.Data["correlation_error"].(string); !strings.Contains(cerr, "no rights or rules readable (2 of 2 failed)") {
-		t.Errorf("status correlation_error = %q, want the all-labels-failed cause", cerr)
+	if errRecs := recordsOfKind(records, collection.ErrorRecordKind); len(errRecs) != 1 || errRecs[0].Data["source"] != "security" {
+		t.Errorf("collection_error records = %v, want one for the security source", errRecs)
+	}
+	if cerr := authSourceError(status, "security"); !strings.Contains(cerr, "no rights or rules readable (2 of 2 failed)") {
+		t.Errorf("status source_errors[security] = %q, want the all-labels-failed cause", cerr)
 	}
 	if status.Data["rights_checked"] != nil {
 		t.Errorf("status rights_checked = %v, want absent", status.Data["rights_checked"])
@@ -1062,15 +1080,15 @@ func TestAuthPlugins_AuthDBFailureThenPartialLabelFailure(t *testing.T) {
 		t.Errorf("ConsoleAuth join_state = %v, want %v", p.Data["join_state"], joinReferenced)
 	}
 	status := statusRecord(t, records)
-	if status.Data["coverage_mode"] != coverageStandard || status.Data["skipped_rows"] != 4 || status.Data["rights_failed"] != 1 {
+	if status.Data["coverage_mode"] != coverageStandard || status.Data["rows_skipped"] != 4 || status.Data["right_read_errors"] != 1 {
 		t.Errorf("status coverage/skipped_rows/rights_failed = %v/%v/%v, want standard/4/1",
-			status.Data["coverage_mode"], status.Data["skipped_rows"], status.Data["rights_failed"])
+			status.Data["coverage_mode"], status.Data["rows_skipped"], status.Data["right_read_errors"])
 	}
-	if cerr, _ := status.Data["correlation_error"].(string); !strings.Contains(cerr, "auth.db read failed") {
-		t.Errorf("status correlation_error = %q, want the auth.db failure kept after fallback", cerr)
+	if cerr := authSourceError(status, authDBPath); !strings.HasPrefix(cerr, "read: ") {
+		t.Errorf("status source_errors[auth.db] = %q, want the auth.db failure kept after fallback", cerr)
 	}
-	if note, _ := status.Data["correlation_note"].(string); !strings.Contains(note, "dormant join_state withheld") {
-		t.Errorf("status correlation_note = %q, want the withheld-dormant caveat", note)
+	if note, _ := status.Data["note"].(string); !strings.Contains(note, "dormant join_state withheld") {
+		t.Errorf("status note = %q, want the withheld-dormant caveat", note)
 	}
 }
 
@@ -1102,13 +1120,13 @@ func TestAuthPlugins_LoginwindowIsABundlePlugin(t *testing.T) {
 					t.Errorf("loginwindow referenced_by_rights = %v, want [system.login.console]", p.Data["referenced_by_rights"])
 				}
 				if len(orphans) != 0 {
-					t.Errorf("orphans = %v, want none", orphans)
+					t.Errorf("orphans_emitted = %v, want none", orphans)
 				}
 			} else if !slices.Equal(orphans, []string{"loginwindow@system.login.console"}) {
-				t.Errorf("orphans = %v, want [loginwindow@system.login.console] (deleted loginwindow.bundle)", orphans)
+				t.Errorf("orphans_emitted = %v, want [loginwindow@system.login.console] (deleted loginwindow.bundle)", orphans)
 			}
-			if status := statusRecord(t, records); status.Data["non_bundle_provider_refs"] != 2 {
-				t.Errorf("status non_bundle_provider_refs = %v, want 2 (builtin only)", status.Data["non_bundle_provider_refs"])
+			if status := statusRecord(t, records); status.Data["non_bundle_provider_refs_count"] != 2 {
+				t.Errorf("status non_bundle_provider_refs_count = %v, want 2 (builtin only)", status.Data["non_bundle_provider_refs_count"])
 			}
 		})
 	}
@@ -1135,11 +1153,11 @@ func TestAuthPlugins_CorrelationUnavailable(t *testing.T) {
 	}
 
 	status := statusRecord(t, records)
-	if status.Data["correlation_error"] == nil {
-		t.Error("status must surface correlation_error when both paths fail")
+	if authSourceError(status, authDBPath) == "" || authSourceError(status, "security") == "" {
+		t.Errorf("status source_errors = %v, want both failed paths", status.Data["source_errors"])
 	}
-	if status.Data["correlation_note"] == nil {
-		t.Error("status must surface correlation_note when the auth.db snapshot copy failed")
+	if status.Data["note"] == nil {
+		t.Error("status must surface note when the auth.db snapshot copy failed")
 	}
 }
 
@@ -1162,12 +1180,12 @@ func TestAuthPlugins_NoMechanismRightsIsStandardCoverage(t *testing.T) {
 		t.Errorf("join_state = %v, want %v (no rights or rules exist to reference it)", solo.Data["join_state"], joinDormant)
 	}
 	status := statusRecord(t, records)
-	note, _ := status.Data["correlation_note"].(string)
+	note, _ := status.Data["note"].(string)
 	if !strings.Contains(note, "no evaluate-mechanisms rights or rules") {
-		t.Errorf("status correlation_note = %q, want the zero-mechanism-entries caveat", note)
+		t.Errorf("status note = %q, want the zero-mechanism-entries caveat", note)
 	}
-	if status.Data["correlation_error"] != nil {
-		t.Errorf("status correlation_error = %v, want none (the plist read succeeded)", status.Data["correlation_error"])
+	if status.Data["source_errors"] != nil {
+		t.Errorf("status source_errors = %v, want none (the plist read succeeded)", status.Data["source_errors"])
 	}
 }
 
@@ -1224,12 +1242,12 @@ YES (0)`)
 	}
 
 	status := statusRecord(t, records)
-	readErrors := fmt.Sprint(status.Data["read_errors"])
+	readErrors := fmt.Sprint(recordsOfKind(records, collection.ErrorRecordKind), status.Data["source_issues"])
 	if !strings.Contains(readErrors, "timed out") || !strings.Contains(readErrors, "slow.right") {
-		t.Errorf("read_errors must name the timed-out right, got %v", status.Data["read_errors"])
+		t.Errorf("collection_error records and issues must name the timed-out right, got %v", readErrors)
 	}
-	if status.Data["rights_failed"] != 1 {
-		t.Errorf("status rights_failed = %v, want 1 (the timed-out right)", status.Data["rights_failed"])
+	if status.Data["right_read_errors"] != 1 {
+		t.Errorf("status right_read_errors = %v, want 1 (the timed-out right)", status.Data["right_read_errors"])
 	}
 }
 
@@ -1252,6 +1270,17 @@ func TestAuthPlugins_CodesignCheckFailed(t *testing.T) {
 	detail, _ := p.Data["signing_detail"].(string)
 	if !strings.Contains(detail, "deadline exceeded") {
 		t.Errorf("signing_detail = %q, want the service error surfaced", detail)
+	}
+	// Code signing is enrichment (R20): its failure loses no plugin evidence.
+	if p.Data["evidence_partial"] == true {
+		t.Errorf("evidence_partial = true, want no partial for a failed signing check")
+	}
+	status := statusRecord(t, records).Data
+	if status["signing_failed_count"] != 1 || status["partial"] != false {
+		t.Errorf("status = %#v, want signing_failed_count 1 and partial false", status)
+	}
+	if _, ok := status["signing_errors"]; ok {
+		t.Errorf("status has signing_errors, want signing_failed_count")
 	}
 }
 
@@ -1367,7 +1396,7 @@ func TestAuthPlugins_CopyFailureNeverOpensLiveDB(t *testing.T) {
 
 // Damaged and dangling mechanisms_map rows must not vanish behind the
 // join: every readable selected field, the mapping IDs, and the per-field
-// errors survive as status partial_rows, and damaged rows are never
+// errors survive as partial_mapping_row records, and damaged rows are never
 // classified as proven orphans.
 func TestAuthPlugins_PartialRowsPreserveReadableFields(t *testing.T) {
 	_, firstParty := useFixtureDirs(t) // only CryptoTokenKit installed: every recovered ref must stay accounted for
@@ -1393,18 +1422,26 @@ func TestAuthPlugins_PartialRowsPreserveReadableFields(t *testing.T) {
 
 	records := collectAuthPlugins(t)
 	status := statusRecord(t, records)
-	if status.Data["skipped_rows"] != 2 || status.Data["dangling_rows"] != 2 {
-		t.Errorf("counters = skipped %v dangling %v, want 2/2 (mapping multiplicity preserved)", status.Data["skipped_rows"], status.Data["dangling_rows"])
+	if status.Data["rows_skipped"] != 2 || status.Data["dangling_rows_count"] != 2 {
+		t.Errorf("counters = skipped %v dangling %v, want 2/2 (mapping multiplicity preserved)", status.Data["rows_skipped"], status.Data["dangling_rows_count"])
 	}
-	if status.Data["orphans"] != 0 || len(orphanRecords(records)) != 0 {
-		t.Errorf("damaged or dangling rows must not become proven orphans: %v", status.Data["orphans"])
+	if status.Data["orphans_emitted"] != 0 || len(orphanRecords(records)) != 0 {
+		t.Errorf("damaged or dangling rows must not become proven orphans: %v", status.Data["orphans_emitted"])
 	}
-	partial, ok := status.Data["partial_rows"].([]map[string]any)
+	partial, ok := authPartialRows(records)
 	if !ok || len(partial) != 4 {
-		t.Fatalf("partial_rows = %v, want four preserved damaged rows (two dangling multiplicity rows, two registrations of the corrupt right)", status.Data["partial_rows"])
+		t.Fatalf("partial_rows = %v, want four preserved damaged rows (two dangling multiplicity rows, two registrations of the corrupt right)", partial)
 	}
 	if _, err := json.Marshal(status); err != nil {
 		t.Fatalf("status with partial rows must encode as JSON: %v", err)
+	}
+	// Only the two rows with unreadable values lose evidence. The two
+	// dangling rows keep all of their values, so they are not issues.
+	if issues, _ := status.Data["source_issues"].([]map[string]any); len(issues) != 2 || issues[0]["kind"] != "partial_row" || status.Data["partial"] != true {
+		t.Errorf("source_issues = %v partial = %v, want two partial_row issues and partial true", status.Data["source_issues"], status.Data["partial"])
+	}
+	if status.Data["evidence_partial_emitted"] != 2 {
+		t.Errorf("evidence_partial_emitted = %v, want 2 (the rows with unreadable values)", status.Data["evidence_partial_emitted"])
 	}
 
 	var ghostRows []map[string]any
@@ -1707,12 +1744,12 @@ func TestAuthPlugins_AuthDBDanglingMappings(t *testing.T) {
 			useAuthDB(t, path)
 			records := collectAuthPlugins(t)
 			status := statusRecord(t, records)
-			if status.Data["dangling_rows"] != tc.want {
-				t.Errorf("dangling_rows = %v, want %d", status.Data["dangling_rows"], tc.want)
+			if status.Data["dangling_rows_count"] != tc.want {
+				t.Errorf("dangling_rows_count = %v, want %d", status.Data["dangling_rows_count"], tc.want)
 			}
-			partial, _ := status.Data["partial_rows"].([]map[string]any)
+			partial, _ := authPartialRows(records)
 			if len(partial) != tc.want {
-				t.Errorf("partial_rows = %v, want %d preserved damaged mapping(s)", status.Data["partial_rows"], tc.want)
+				t.Errorf("partial_rows = %v, want %d preserved damaged mapping(s)", partial, tc.want)
 			}
 			if tc.want > 0 {
 				missing := map[string]bool{}
@@ -1737,12 +1774,12 @@ func TestAuthPlugins_AuthDBDanglingMappings(t *testing.T) {
 			coverage := coverageFull
 			if tc.want > 0 {
 				coverage = coveragePartial
-				note := fmt.Sprint(status.Data["correlation_note"])
+				note := fmt.Sprint(status.Data["note"])
 				if !strings.Contains(note, "dangling mechanism mapping") {
 					t.Errorf("correlation_note = %q, want dangling mapping diagnostic", note)
 				}
 			}
-			if status.Data["coverage_mode"] != coverage || status.Data["mechanisms"] != 4 {
+			if status.Data["coverage_mode"] != coverage || status.Data["mechanisms_count"] != 4 {
 				t.Errorf("status = %v, want coverage %q and four preserved valid mechanisms", status.Data, coverage)
 			}
 			evil := pluginByName(t, records, "EvilAuth.bundle")
@@ -1751,7 +1788,7 @@ func TestAuthPlugins_AuthDBDanglingMappings(t *testing.T) {
 			}
 			orphans := orphanRecords(records)
 			if len(orphans) != 1 || orphans[0].SourcePath != path {
-				t.Errorf("orphans = %v, want Missing with auth.db source path in either full or partial mode", orphans)
+				t.Errorf("orphans_emitted = %v, want Missing with auth.db source path in either full or partial mode", orphans)
 			}
 		})
 	}
@@ -1770,13 +1807,14 @@ func TestAuthPlugins_AuthDBAllCorruptRowsKeepDiagnosticsOnFallback(t *testing.T)
 	}
 	stubEUID(t, 0)
 	useAuthDB(t, path)
-	status := statusRecord(t, collectAuthPlugins(t))
-	if status.Data["coverage_mode"] != coverageStandard || status.Data["skipped_rows"] != 4 {
+	records := collectAuthPlugins(t)
+	status := statusRecord(t, records)
+	if status.Data["coverage_mode"] != coverageStandard || status.Data["rows_skipped"] != 4 {
 		t.Errorf("status = %v, want CLI fallback with four counted corrupt auth.db rows", status.Data)
 	}
-	partial, ok := status.Data["partial_rows"].([]map[string]any)
+	partial, ok := authPartialRows(records)
 	if !ok || len(partial) != 4 {
-		t.Fatalf("partial_rows = %v, want four preserved row projections even after fallback", status.Data["partial_rows"])
+		t.Fatalf("partial_rows = %v, want four preserved row projections even after fallback", partial)
 	}
 	for _, row := range partial {
 		if row["source"] != path {
@@ -1842,16 +1880,16 @@ func TestAuthPlugins_AuthDBCorruptRowSkipped(t *testing.T) {
 		t.Errorf("GoodAuth referenced_by_rights = %v, want [aaa.good zzz.good] (the corrupt row must not hide the later right)", good.Data["referenced_by_rights"])
 	}
 	status := statusRecord(t, records)
-	if status.Data["skipped_rows"] != 1 {
-		t.Errorf("status skipped_rows = %v, want 1 (the corrupt row must be counted)", status.Data["skipped_rows"])
+	if status.Data["rows_skipped"] != 1 {
+		t.Errorf("status rows_skipped = %v, want 1 (the corrupt row must be counted)", status.Data["rows_skipped"])
 	}
-	note, _ := status.Data["correlation_note"].(string)
+	note, _ := status.Data["note"].(string)
 	if !strings.Contains(note, "skipped 1 corrupt row") {
-		t.Errorf("status correlation_note = %q, want the skipped-corrupt-row caveat", note)
+		t.Errorf("status note = %q, want the skipped-corrupt-row caveat", note)
 	}
-	partial, ok := status.Data["partial_rows"].([]map[string]any)
+	partial, ok := authPartialRows(records)
 	if !ok || len(partial) != 1 {
-		t.Fatalf("status partial_rows = %v, want one preserved corrupt-row projection", status.Data["partial_rows"])
+		t.Fatalf("status partial_rows = %v, want one preserved corrupt-row projection", partial)
 	}
 	row := partial[0]
 	if row["right"] != "mmm.corrupt" || row["plugin"] != "BadRow" || row["mechanism"] != "login" || row["ord"] != int64(0) {
@@ -1864,4 +1902,58 @@ func TestAuthPlugins_AuthDBCorruptRowSkipped(t *testing.T) {
 	if !ok || len(errs) != 1 || !strings.Contains(errs[0], "corrupt") {
 		t.Errorf("partial field_errors = %v, want the underlying conversion failure", row["field_errors"])
 	}
+}
+
+func TestStatusContract_AuthorizationPlugins(t *testing.T) {
+	m := authPluginsModule{}
+	t.Run("completed", func(t *testing.T) {
+		useFixtureDirs(t)
+		st := statustest.Completed(t, "authorization_plugins", m, newSystemTestRun(m, defaultAuthHandles()))
+		if st.Data["partial"] != false {
+			t.Errorf("partial = %v, want false on an empty run", st.Data["partial"])
+		}
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		useFixtureDirs(t)
+		statustest.SinkFailure(t, m, newSystemTestRun(m, defaultAuthHandles()), 1)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		useFixtureDirs(t)
+		statustest.Cancelled(t, m, newSystemTestRun(m, defaultAuthHandles()))
+		statustest.RejectAfterCancel(t, m, newSystemTestRun(m, defaultAuthHandles()))
+	})
+}
+
+// useAuthTestStatus gives w a status whose callback appends to records.
+func useAuthTestStatus(w *authPluginsWalk, records *[]types.Record) {
+	w.st = collection.NewStatus(collection.StatusEnvelope{Module: authModuleName, Category: authPluginsCategory},
+		func(r types.Record) error {
+			*records = append(*records, r)
+			return nil
+		})
+	w.fn = w.st.Emit
+}
+
+// finishAuthTestStatus writes the module fields and the status record of w.
+func finishAuthTestStatus(t *testing.T, w *authPluginsWalk) {
+	t.Helper()
+	w.addStatus()
+	if err := w.st.Finish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// authSourceError returns the source_errors text of source.
+func authSourceError(status types.Record, source string) string {
+	errs, _ := status.Data["source_errors"].(map[string]string)
+	return errs[source]
+}
+
+// authPartialRows returns the data of each partial_mapping_row record. ok is
+// true when there is at least one.
+func authPartialRows(records []types.Record) (rows []map[string]any, ok bool) {
+	for _, rec := range recordsOfKind(records, authPartialRowKind) {
+		rows = append(rows, rec.Data)
+	}
+	return rows, len(rows) > 0
 }

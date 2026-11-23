@@ -10,8 +10,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -36,73 +36,78 @@ func (module) Plan() collection.ModulePlan { return collection.ModulePlan{} }
 
 func init() { registry.Register(module{}) }
 
-// Stream implements the registry.Module streaming contract by calling fn for each record.
-func (module) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
-	log.Debug().
-		Msg("safari_history: starting collection")
+// Stream implements the registry.Module streaming contract by calling fn for
+// each record. It ends with one collection_status record.
+func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	log.Debug().Msg("safari_history: starting collection")
 
 	iter := newUserIterator()
+	r := newSafariRun(run, historyModuleName, iter.Hostname, fn)
+	r.st.Add("visits_emitted", 0)
+	r.st.Add("artifacts_excluded", 0)
+	r.st.Add("row_scan_errors", 0)
+	r.st.Add(browser.SidecarCopyErrorsCounter, 0)
+	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_history: built home list")
 
 	appleEpoch := time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)
 
-	usersProcessed := 0
-	streamErr := iter.ForEach(ctx, func(home, username, hostname string) error {
-		usersProcessed++
+	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
 		srcPath := filepath.Join(home, "Library", "Safari", "History.db")
-		if err := streamUserSafari(ctx, srcPath, username, hostname, appleEpoch, fn); err != nil {
-			log.Debug().Err(err).Str("db", srcPath).Str("user", username).Msg("safari_history: user collection failed")
-			return err
-		}
-		return nil
+		return streamUserSafari(ctx, r, srcPath, username, appleEpoch)
 	})
-
-	log.Debug().Int("users_processed", usersProcessed).Msg("safari_history: finished iterating users")
-	return streamErr
+	return r.st.Finish(ctx, streamErr)
 }
 
-// streamUserSafari streams Safari history for a single user db path via callback.
-// Only context and callback errors are returned; per-user stat, staging, open,
-// and query failures are logged at Debug and skipped (forensic fail-open).
-func streamUserSafari(ctx context.Context, srcPath, username, hostname string, appleEpoch time.Time, fn func(types.Record) error) error {
+// streamUserSafari streams Safari history for a single user db path. Only
+// context and sink errors are returned. A stat, staging, open or query
+// failure is a failed source: it goes to source_errors and a
+// collection_error record, and the run continues (forensic fail-open).
+func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username string, appleEpoch time.Time) error {
 	log.Debug().Str("db", srcPath).Str("user", username).Msg("safari_history: checking history db")
-	if _, err := os.Stat(srcPath); err != nil {
-		log.Debug().Err(err).Str("db", srcPath).Msg("safari_history: cannot stat history db; skipping user")
-		return nil
+	_, ok, err := r.statArtifact(srcPath)
+	if !ok {
+		return err
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_safari_history")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_safari_history")
 	if err != nil {
-		log.Debug().Err(err).Str("db", srcPath).Msg("safari_history: failed to stage temp db")
-		return nil
+		return r.sourceFailed(srcPath, "stage", err)
 	}
 	defer cleanup()
+	browser.RecordSidecarCopyErrors(r.st, sidecarErrs)
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("safari_history: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		log.Debug().Err(err).Str("db", tmpPath).Str("src_path", srcPath).Msg("safari_history: failed to open temp db")
-		return nil
+		return r.sourceFailed(srcPath, "open", err)
 	}
 	defer db.Close()
 	log.Debug().Str("db", tmpPath).Str("src_path", srcPath).Msg("safari_history: opened temp db")
 
-	count, err := streamQueryAllColumns(ctx, db, appleEpoch, hostname, username, srcPath, fn)
+	count, err := streamQueryAllColumns(ctx, r, db, appleEpoch, username, srcPath)
 	if err != nil {
-		var fnErr browser.CallbackError
-		if errors.As(err, &fnErr) {
-			return fnErr.Err
+		if stop := stopErr(ctx, err); stop != nil {
+			return stop
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+		var schemaErr unsupportedSchemaError
+		if errors.As(err, &schemaErr) {
+			r.unsupportedSchema(srcPath, schemaErr.Error())
+			return nil
 		}
-		log.Debug().Err(err).Str("db", tmpPath).Str("src_path", srcPath).Int("records_emitted", count).Msg("safari_history: query failed; skipping user")
-		return nil
+		log.Debug().Err(err).Str("src_path", srcPath).Int("records_emitted", count).Msg("safari_history: query failed")
+		return r.sourceFailed(srcPath, "query", err)
 	}
 	log.Debug().Str("user", username).Int("records", count).Msg("safari_history: collected records")
 	return nil
 }
+
+// unsupportedSchemaError reports a History.db without the tables that the
+// module reads.
+type unsupportedSchemaError struct{ text string }
+
+func (e unsupportedSchemaError) Error() string { return e.text }
 
 // buildDynamicQuery constructs a SELECT query with all columns from both tables.
 func buildDynamicQuery(ctx context.Context, db *sql.DB) (string, []string, map[string]string, error) {
@@ -114,6 +119,17 @@ func buildDynamicQuery(ctx context.Context, db *sql.DB) (string, []string, map[s
 	hvCols, err := browser.GetTableColumns(ctx, db, "history_visits")
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("failed to get history_visits columns: %w", err)
+	}
+
+	var missing []string
+	if len(hiCols) == 0 {
+		missing = append(missing, "history_items")
+	}
+	if len(hvCols) == 0 {
+		missing = append(missing, "history_visits")
+	}
+	if len(missing) > 0 {
+		return "", nil, nil, unsupportedSchemaError{text: "the database has no table " + strings.Join(missing, " and no table ")}
 	}
 
 	var selectParts []string
@@ -145,7 +161,7 @@ func buildDynamicQuery(ctx context.Context, db *sql.DB) (string, []string, map[s
 }
 
 // streamQueryAllColumns runs the query and calls fn for each record.
-func streamQueryAllColumns(ctx context.Context, db *sql.DB, appleEpoch time.Time, hostname, username, srcPath string, fn func(types.Record) error) (int, error) {
+func streamQueryAllColumns(ctx context.Context, r *safariRun, db *sql.DB, appleEpoch time.Time, username, srcPath string) (int, error) {
 	query, columnNames, columnTypes, err := buildDynamicQuery(ctx, db)
 	if err != nil {
 		return 0, err
@@ -177,6 +193,8 @@ func streamQueryAllColumns(ctx context.Context, db *sql.DB, appleEpoch time.Time
 
 		if err := rows.Scan(valuePtrs...); err != nil {
 			log.Debug().Err(err).Str("src_path", srcPath).Int("records_emitted", count).Msg("safari_history: scan failed")
+			r.st.Add("row_scan_errors", 1)
+			r.st.Issue(collection.Issue{Kind: "row_scan", Path: srcPath, Error: err.Error()})
 			continue
 		}
 		scanned++
@@ -235,10 +253,10 @@ func streamQueryAllColumns(ctx context.Context, db *sql.DB, appleEpoch time.Time
 			}
 		}
 
-		rec := rb.buildRecord(srcPath, hostname, username, t.UTC(), "browser visit time", data)
+		rec := rb.buildRecord(srcPath, r.hostname, username, t.UTC(), "browser visit time", data)
 
-		if err := fn(rec); err != nil {
-			return count, browser.CallbackError{Err: err}
+		if err := r.emitCounted("visits_emitted", rec); err != nil {
+			return count, err
 		}
 		count++
 	}

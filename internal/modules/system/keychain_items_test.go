@@ -9,19 +9,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-	"howett.net/plist"
-
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
+	"howett.net/plist"
 )
 
 func keychainTestModule(t *testing.T, stores []keychainStore, issues []keychainDiscoveryIssue, query func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error)) keychainItemsModule {
@@ -87,7 +90,7 @@ func TestKeychainItemsVerticalSliceAllModernClasses(t *testing.T) {
 	if got := status.Data["items_emitted"]; got != 5 {
 		t.Errorf("items_emitted = %#v, want 5", got)
 	}
-	if got := status.Data["class_queries_succeeded"]; got != 5 {
+	if got := status.Data["class_queries_succeeded_count"]; got != 5 {
 		t.Errorf("class_queries_succeeded = %#v, want 5", got)
 	}
 	for _, record := range itemRecords {
@@ -165,18 +168,30 @@ func TestKeychainItemsEmptyDeniedAndUnsupportedAreDurable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	if got := len(recordsOfKind(records, keychainRecordPartial)); got != 1 {
-		t.Errorf("partial records = %d, want 1", got)
+	if got := len(recordsOfKind(records, collection.ExcludedRecordKind)); got != 1 {
+		t.Errorf("excluded_entry records = %d, want 1", got)
 	}
-	if got := len(recordsOfKind(records, keychainRecordError)); got != 4 {
-		t.Errorf("error records = %d, want 4", got)
+	queryErrors := recordsOfKind(records, keychainRecordClassQuery)
+	if len(queryErrors) != 4 {
+		t.Errorf("class_query records = %d, want 4", len(queryErrors))
+	}
+	for _, record := range queryErrors {
+		if record.Data["evidence_partial"] != true || record.Data["query_error"] != "interaction not allowed" {
+			t.Errorf("class_query record = %#v, want evidence_partial and query_error", record.Data)
+		}
+	}
+	if got := len(recordsOfKind(records, collection.ErrorRecordKind)); got != 0 {
+		t.Errorf("collection_error records = %d, want 0: a class query is one item of the store", got)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["class_queries_empty"] != 1 || status.Data["class_queries_failed"] != 4 || status.Data["unsupported_stores"] != 1 {
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+	if status.Data["class_queries_empty_count"] != 1 || status.Data["class_query_errors"] != 4 || status.Data["unsupported_stores_excluded"] != 1 {
 		t.Errorf("status counters = %#v", status.Data)
 	}
-	if status.Data["api_visible_metadata_complete"] != false {
-		t.Errorf("completeness must be false when queries fail")
+	if status.Data["partial"] != true {
+		t.Errorf("partial must be true when queries fail")
 	}
 	if status.Data["acl_metadata_supported"] != false || !strings.Contains(status.Data["acl_metadata_reason"].(string), "interactive") {
 		t.Errorf("ACL limitation is not explicit: %#v", status.Data)
@@ -202,8 +217,8 @@ func TestKeychainItemsPreCancellationSkipsDiscoveryAndEmitsOnlyStatus(t *testing
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["api_visible_metadata_complete"] != false {
-		t.Fatalf("canceled status claimed completeness: %#v", status.Data)
+	if status.Data["partial"] != true {
+		t.Fatalf("canceled status is not partial: %#v", status.Data)
 	}
 }
 
@@ -231,7 +246,7 @@ func TestKeychainItemsCancellationDuringCleanupSuppressesStagedRecords(t *testin
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["items_emitted"] != 0 || status.Data["context_error"] != context.Canceled.Error() || status.Data["api_visible_metadata_complete"] != false {
+	if status.Data["items_emitted"] != 0 || status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -250,14 +265,14 @@ func TestKeychainItemsCancellationDuringPrepareSuppressesSourceError(t *testing.
 	}
 
 	records, err := streamKeychainRecords(ctx, module)
-	if !errors.Is(err, context.Canceled) || !errors.Is(err, prepareErr) {
-		t.Fatalf("Stream error = %v, want context.Canceled and preparation error", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stream error = %v, want context.Canceled", err)
 	}
 	if len(records) != 1 || records[0].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["error_records_emitted"] != 0 || status.Data["context_error"] != context.Canceled.Error() || status.Data["api_visible_metadata_complete"] != false {
+	if _, ok := status.Data["source_errors"]; ok || status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -289,7 +304,7 @@ func TestKeychainItemsCancellationDuringOutputStopsOrdinaryRecords(t *testing.T)
 	if len(records) != 2 || records[0].Data["record_kind"] != keychainRecordItem || records[1].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want one item followed by status", records)
 	}
-	if records[1].Data["items_emitted"] != 1 || records[1].Data["api_visible_metadata_complete"] != false {
+	if records[1].Data["items_emitted"] != 1 || records[1].Data["partial"] != true {
 		t.Fatalf("canceled status = %#v", records[1].Data)
 	}
 }
@@ -316,7 +331,7 @@ func TestKeychainItemsCancellationAfterQuerySkipsConversion(t *testing.T) {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["conversion_issues"] != 0 || status.Data["items_emitted"] != 0 || status.Data["class_queries_attempted"] != 1 {
+	if status.Data["conversion_errors"] != 0 || status.Data["items_emitted"] != 0 || status.Data["class_queries_attempted_count"] != 1 {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -345,7 +360,7 @@ func TestKeychainItemsCancellationPreservesEarlierStoreFailure(t *testing.T) {
 		t.Fatalf("records = %#v, want exactly one status", records)
 	}
 	status := records[0]
-	if status.Data["stores_failed"] != 1 || status.Data["class_queries_failed"] != 1 || status.Data["error_records_emitted"] != 0 {
+	if status.Data["store_errors"] != 1 || status.Data["class_query_errors"] != 1 || status.Data["source_issue_count"] != 1 {
 		t.Fatalf("canceled status = %#v", status.Data)
 	}
 }
@@ -444,8 +459,15 @@ func TestKeychainUnsupportedCFTypeMarkerEmitsPartial(t *testing.T) {
 	if got := len(recordsOfKind(records, keychainRecordPartial)); got != 1 {
 		t.Fatalf("partial records = %d, want 1", got)
 	}
+	items := recordsOfKind(records, keychainRecordItem)
+	if len(items) != 1 || items[0].Data["evidence_partial"] != true {
+		t.Fatalf("item records = %#v, want one item with evidence_partial true", items)
+	}
 	status := keychainStatus(t, records)
-	if status.Data["conversion_issues"] != 1 || status.Data["api_visible_metadata_complete"] != false {
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+	if status.Data["conversion_errors"] != 1 || status.Data["partial"] != true || status.Data["evidence_partial_emitted"] != 1 {
 		t.Fatalf("status did not preserve conversion incompleteness: %#v", status.Data)
 	}
 }
@@ -461,6 +483,12 @@ func TestKeychainItemsStatusIsFinalStreamedRecord(t *testing.T) {
 	}
 	if len(records) != 2 || records[1].Data["record_kind"] != keychainRecordStatus {
 		t.Fatalf("records = %#v, want discovery error followed by status", records)
+	}
+	if records[0].Data["record_kind"] != keychainRecordDiscovery || records[0].Data["evidence_partial"] != true {
+		t.Fatalf("discovery record = %#v, want a discovery_issue with evidence_partial true", records[0].Data)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 
@@ -540,16 +568,63 @@ func TestKeychainSourceFinalizeFailureIsDurableAndIncomplete(t *testing.T) {
 		},
 	}
 	records, err := streamKeychainRecords(t.Context(), module)
-	if !errors.Is(err, cleanupErr) {
-		t.Fatalf("Stream error = %v, want cleanup error", err)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil: the collection_error record keeps the cleanup failure", err)
 	}
 	status := keychainStatus(t, records)
-	if status.Data["api_visible_metadata_complete"] != false || status.Data["stores_failed"] != 1 {
+	if status.Data["partial"] != true || status.Data["store_errors"] != 1 || status.Data["termination"] != collection.TerminationCompleted {
 		t.Fatalf("cleanup failure status = %#v", status.Data)
 	}
-	errorsFound := recordsOfKind(records, keychainRecordError)
-	if len(errorsFound) != 1 || errorsFound[0].Data["stage"] != "source_integrity_finalize" {
+	errorsFound := recordsOfKind(records, collection.ErrorRecordKind)
+	if len(errorsFound) != 1 || errorsFound[0].Data["source"] != store.Path ||
+		errorsFound[0].Data["error"] != "source_integrity_finalize: synthetic cleanup failure" {
 		t.Fatalf("cleanup error records = %#v", errorsFound)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
+	}
+}
+
+func TestKeychainSourceFinalizeFailureDoesNotStopLaterStores(t *testing.T) {
+	cleanupErr := errors.New("synthetic cleanup failure")
+	first := keychainStore{Path: "/first.keychain-db", ResolvedPath: "/first.keychain-db", Username: "analyst", UID: 502}
+	second := keychainStore{Path: "/second.keychain-db", ResolvedPath: "/second.keychain-db", Username: "analyst", UID: 502}
+	queried := map[string]int{}
+	module := keychainItemsModule{
+		discover: func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+			return []keychainStore{first, second}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 1, SearchListsSucceeded: 1}
+		},
+		prepare: func(store keychainStore) (string, func() error, []string, error) {
+			if store.Path == first.Path {
+				return first.Path, func() error { return cleanupErr }, nil, nil
+			}
+			return store.Path, func() error { return nil }, nil, nil
+		},
+		query: func(_ context.Context, queryPath string, class keychainItemClass, _ keychainQueryPolicy) (keychainQueryResult, error) {
+			queried[queryPath]++
+			if queryPath == second.Path && class.Name == "generic_password" {
+				return keychainQueryResult{Items: []map[string]any{{"class": "genp", "acct": "analyst"}}}, nil
+			}
+			return keychainQueryResult{Status: errSecItemNotFound}, nil
+		},
+	}
+	records, err := streamKeychainRecords(t.Context(), module)
+	if err != nil {
+		t.Fatalf("Stream error = %v, want nil", err)
+	}
+	if queried[second.Path] == 0 {
+		t.Fatalf("second store was not queried after the first store cleanup failure: %v", queried)
+	}
+	items := recordsOfKind(records, keychainRecordItem)
+	if len(items) != 1 || items[0].Data["source_integrity_verified"] != true {
+		t.Fatalf("second store items = %#v", items)
+	}
+	status := keychainStatus(t, records)
+	if status.Data["partial"] != true || status.Data["store_errors"] != 1 || status.Data["termination"] != collection.TerminationCompleted {
+		t.Fatalf("status = %#v", status.Data)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Errorf("Validate: %v", err)
 	}
 }
 
@@ -835,4 +910,184 @@ func itemRecordForClass(t *testing.T, records []types.Record, class string) type
 	}
 	t.Fatalf("no item record for class %q", class)
 	return types.Record{}
+}
+
+// emptyKeychainModule finds no keychain store and queries nothing.
+func emptyKeychainModule(t *testing.T) keychainItemsModule {
+	t.Helper()
+	return keychainTestModule(t, nil, nil, func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error) {
+		t.Fatal("query called without a store")
+		return keychainQueryResult{}, nil
+	})
+}
+
+func TestKeychainItemsStatusContract(t *testing.T) {
+	m := emptyKeychainModule(t)
+	statustest.Completed(t, "keychain_items", m, newTestCollectionRun(m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}
+
+// TestKeychainItemsSourceFailuresUseTheStandardShapes checks R1, R2 and R6:
+// a whole source that failed has a collection_error record, a command with
+// usable output has only a source_errors entry, a failed store open has a
+// collection_error record and its integrity issues, and an unsupported store
+// is an excluded_entry record.
+func TestKeychainItemsSourceFailuresUseTheStandardShapes(t *testing.T) {
+	store := keychainStore{Path: "/Users/analyst/Library/Keychains/login.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/login.keychain-db", Username: "analyst", UID: 502}
+	issues := []keychainDiscoveryIssue{
+		{Kind: "error", Stage: "user_discovery", Path: "/usr/bin/dscl", Message: "exit status 1", Source: "dscl"},
+		{Kind: "error", Stage: "user_discovery", Path: "/Users", Message: "operation not permitted", Source: "/Users", OutputKept: true},
+		{Kind: "unsupported", Stage: "filesystem_discovery", Path: "/Users/analyst/Library/Keychains/UUID/keychain-2.db", Username: "analyst", UID: 502, Message: "outside the collection path"},
+	}
+	m := emptyKeychainModule(t)
+	m.discover = func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+		return []keychainStore{store}, issues, keychainDiscoveryCoverage{UserDiscoveryComplete: false}
+	}
+	m.prepare = func(keychainStore) (string, func() error, []string, error) {
+		return "", nil, []string{"size changed"}, errors.New("source changed during snapshot")
+	}
+	var records []types.Record
+	if err := m.Stream(t.Context(), newTestCollectionRun(m), func(r types.Record) error {
+		records = append(records, r)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	status := records[len(records)-1]
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	want := map[string]string{
+		"dscl":     "user_discovery: exit status 1",
+		"/Users":   "user_discovery: operation not permitted",
+		store.Path: "source_open: source changed during snapshot",
+	}
+	if !maps.Equal(sourceErrors, want) {
+		t.Errorf("source_errors = %#v, want %#v", sourceErrors, want)
+	}
+	if got := len(recordsOfKind(records, collection.ErrorRecordKind)); got != 2 {
+		t.Errorf("collection_error records = %d, want 2 (dscl and the store; /Users kept its output)", got)
+	}
+	if got := len(recordsOfKind(records, collection.ExcludedRecordKind)); got != 1 {
+		t.Errorf("excluded_entry records = %d, want 1", got)
+	}
+	if status.Data["unsupported_stores_excluded"] != 1 || status.Data["store_errors"] != 1 || status.Data["source_issue_count"] != 1 {
+		t.Errorf("status counters = %#v", status.Data)
+	}
+}
+
+// keychainRecordsAt returns the records of kind whose source path is path.
+func keychainRecordsAt(records []types.Record, kind, path string) []types.Record {
+	var out []types.Record
+	for _, record := range recordsOfKind(records, kind) {
+		if record.SourcePath == path {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+// TestKeychainItemsFailureRecordsKeepTheStoreValues checks R10 and R14: the
+// collection_error records of a failed store open, a failed cleanup and a
+// failed discovery source, and the excluded_entry record of an unsupported
+// store keep the account and the store values that Kangal collected.
+func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
+	metadata := map[string]any{"inode": uint64(42)}
+	aliases := []map[string]any{{"path": "/Users/analyst/Library/Keychains/alias.keychain-db"}}
+	openStore := keychainStore{
+		Path: "/Users/analyst/Library/Keychains/login.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/login.keychain-db",
+		Username: "analyst", UID: 502, Metadata: metadata, Aliases: aliases, Provenance: []string{"configured_search_list"},
+	}
+	cleanStore := keychainStore{
+		Path: "/Users/analyst/Library/Keychains/other.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/other.keychain-db",
+		Username: "analyst", UID: 502, Metadata: metadata, Aliases: aliases, Provenance: []string{"filesystem_discovery"},
+	}
+	unsupportedPath := "/Users/analyst/Library/Keychains/UUID/keychain-2.db"
+	fsRoot := "/Users/analyst/Library/Keychains"
+	issues := []keychainDiscoveryIssue{
+		{Kind: "unsupported", Stage: "filesystem_discovery", Path: unsupportedPath, Username: "analyst", UID: 502, Message: "outside the collection path", Metadata: metadata},
+		{Kind: "error", Stage: "filesystem_discovery", Path: fsRoot, Username: "analyst", UID: 502, Message: "operation not permitted", Source: fsRoot},
+	}
+	m := keychainTestModule(t, []keychainStore{openStore, cleanStore}, issues, func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error) {
+		return keychainQueryResult{Status: errSecItemNotFound}, nil
+	})
+	m.prepare = func(store keychainStore) (string, func() error, []string, error) {
+		if store.Path == openStore.Path {
+			return "", nil, []string{"size changed"}, errors.New("source changed during snapshot")
+		}
+		return store.ResolvedPath, func() error { return errors.New("source changed after query") }, nil, nil
+	}
+	records, err := streamKeychainRecords(t.Context(), m)
+	if err != nil {
+		t.Fatalf("Stream: %v, want nil: the collection_error records keep the failures", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	wantStore := func(t *testing.T, record types.Record, store keychainStore) {
+		t.Helper()
+		if record.Username != "analyst" {
+			t.Errorf("username = %q, want analyst", record.Username)
+		}
+		if record.Data["source_user_uid"] != uint64(502) {
+			t.Errorf("source_user_uid = %#v, want 502", record.Data["source_user_uid"])
+		}
+		if !reflect.DeepEqual(record.Data["source_store_metadata"], metadata) {
+			t.Errorf("source_store_metadata = %#v", record.Data["source_store_metadata"])
+		}
+		if !reflect.DeepEqual(record.Data["source_store_aliases"], aliases) {
+			t.Errorf("source_store_aliases = %#v", record.Data["source_store_aliases"])
+		}
+		if !reflect.DeepEqual(record.Data["source_discovery_provenance"], store.Provenance) {
+			t.Errorf("source_discovery_provenance = %#v", record.Data["source_discovery_provenance"])
+		}
+	}
+
+	t.Run("source open", func(t *testing.T) {
+		got := keychainRecordsAt(records, collection.ErrorRecordKind, openStore.Path)
+		if len(got) != 1 {
+			t.Fatalf("collection_error records = %d, want 1", len(got))
+		}
+		wantStore(t, got[0], openStore)
+		if !reflect.DeepEqual(got[0].Data["integrity_issues"], []string{"size changed"}) {
+			t.Errorf("integrity_issues = %#v", got[0].Data["integrity_issues"])
+		}
+	})
+	t.Run("cleanup with no items", func(t *testing.T) {
+		got := keychainRecordsAt(records, collection.ErrorRecordKind, cleanStore.Path)
+		if len(got) != 1 {
+			t.Fatalf("collection_error records = %d, want 1", len(got))
+		}
+		wantStore(t, got[0], cleanStore)
+		if got[0].Data["source_integrity_verified"] != false {
+			t.Errorf("source_integrity_verified = %#v, want false", got[0].Data["source_integrity_verified"])
+		}
+	})
+	t.Run("unsupported store", func(t *testing.T) {
+		got := keychainRecordsAt(records, collection.ExcludedRecordKind, unsupportedPath)
+		if len(got) != 1 {
+			t.Fatalf("excluded_entry records = %d, want 1", len(got))
+		}
+		data := got[0].Data
+		if got[0].Username != "analyst" {
+			t.Errorf("excluded_entry Username = %q, want analyst", got[0].Username)
+		}
+		if _, ok := data["source_username"]; ok || data["source_user_uid"] != uint64(502) || data["discovery_stage"] != "filesystem_discovery" {
+			t.Errorf("excluded_entry data = %#v, want source_user_uid and discovery_stage and no source_username", data)
+		}
+		if !reflect.DeepEqual(data["source_store_metadata"], metadata) {
+			t.Errorf("source_store_metadata = %#v", data["source_store_metadata"])
+		}
+	})
+	t.Run("discovery source", func(t *testing.T) {
+		got := keychainRecordsAt(records, collection.ErrorRecordKind, fsRoot)
+		if len(got) != 1 {
+			t.Fatalf("collection_error records = %d, want 1", len(got))
+		}
+		if got[0].Username != "analyst" || got[0].Data["source_user_uid"] != uint64(502) {
+			t.Errorf("username = %q, source_user_uid = %#v", got[0].Username, got[0].Data["source_user_uid"])
+		}
+	})
 }

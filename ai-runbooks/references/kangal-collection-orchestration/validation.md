@@ -97,25 +97,26 @@ When changing this contract, test at least:
   blocked scope containers unresolved, retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with
-  `scope_container_records` and `unexpanded_package_link_records`;
+  `scope_containers_emitted` and `unexpanded_package_links_emitted`;
 - npm parent attribution retains at most 1,024 cache entries and 4 KiB per
   decoded name; an oversized source name remains complete in `data.manifest`,
-  while child records use the path fallback and report partial lookup evidence;
+  while child records use the path fallback and report the lookup diagnostic,
+  which is not partial (a failed enrichment);
   cache hits reuse success or diagnostic results without a new parent read, and
-  lookup-error status counts affected children rather than parents or reads;
+  `installed_by_lookup_failed_count` counts affected children rather than
+  parents or reads;
 - npm event timestamps use explicit metadata availability; an available zero
   birth time remains the Unix epoch and does not trigger a fallback;
 - directory symlinks are not followed, matching symlinks and other non-regular
   entries retain evidence without target reads, and root/directory/bulk/entry/
-  readlink coverage issues produce exact totals plus up to 256 retained issue
+  readlink coverage issues produce exact totals plus up to 1,024 retained issue
   details;
-- non-symlink failures take priority in the bounded issue-detail set when it is
-  full, and symlink-not-followed issues alone do not make collection status
-  partial; the npm parser can still try a routed package-slot target manifest
+- a symlink that is not followed counts in `symlinks_excluded`, is not an
+  issue and does not make collection status partial; the npm parser can still try a routed package-slot target manifest
   explicitly, but the record remains partial because target packages are
   unexpanded;
-- the timeline route receives every non-symlink coverage failure even after the
-  256-detail summary sample is full, preserves a related candidate when one is
+- the timeline route receives every coverage failure even after the
+  1,024-detail summary sample is full, preserves a related candidate when one is
   available, and applies the same bounded queue pressure as candidate delivery;
 - `filesystem_timeline` emits each complete observation and coverage failure
   inline, performs no open or enrichment, uses available modification time or
