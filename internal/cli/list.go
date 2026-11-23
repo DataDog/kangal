@@ -32,7 +32,8 @@ const largeMarker = "!!!"
 
 // largeOutputModules are the modules that write tens of millions of records.
 // A live run gave: fsevents 113 M, unifiedlogs 37 M, filesystem_timeline
-// 11 M records; the next largest module gave 0.13 M.
+// 11 M records; the next largest modules gave 0.45 M (codex_transcripts)
+// and 0.13 M.
 var largeOutputModules = []string{"fsevents", "unifiedlogs", "filesystem_timeline"}
 
 // largeOutputNote gives the warning that kangal list shows for the
