@@ -3327,6 +3327,7 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 		setup       func(t *testing.T)
 		wantState   string // the last scope outcome's state, when checked
 		wantPartial bool
+		wantKeyLen  int // length of the single source_errors key, when checked
 	}{
 		{
 			// A directory-service home that fails the walk is a source issue
@@ -3337,6 +3338,7 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 			},
 			wantState:   tccScopeBlocked,
 			wantPartial: true,
+			wantKeyLen:  1 + 1<<20,
 		},
 		{
 			name: "every table fails, one under a long name",
@@ -3363,6 +3365,20 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 			status := records[len(records)-1]
 			if status.Data["partial"] != tc.wantPartial {
 				t.Errorf("status partial = %v, want %v", status.Data["partial"], tc.wantPartial)
+			}
+			if _, capped := status.Data["size_capped_fields"]; capped {
+				t.Errorf("status size_capped_fields = %v, want absent (never drop data)", status.Data["size_capped_fields"])
+			}
+			if tc.wantKeyLen > 0 {
+				errs, _ := status.Data["source_errors"].(map[string]string)
+				if len(errs) != 1 {
+					t.Fatalf("source_errors entries = %d, want 1", len(errs))
+				}
+				for key, text := range errs {
+					if len(key) != tc.wantKeyLen || text == "" {
+						t.Errorf("source_errors key length/text empty = %d/%v, want %d/false", len(key), text == "", tc.wantKeyLen)
+					}
+				}
 			}
 		})
 	}
@@ -4161,10 +4177,8 @@ func TestTCCGrantsLifecycle(t *testing.T) {
 		if len(statuses) != 1 {
 			t.Fatalf("best-effort status records = %d, want 1", len(statuses))
 		}
-		if errs, _ := statuses[0].Data["source_errors"].(map[string]string); errs != nil {
-			if _, recorded := errs["unified_log"]; recorded {
-				t.Error("cancellation must not be recorded as a unified_log source error")
-			}
+		if errs, _ := statuses[0].Data["source_errors"].(map[string]string); len(errs) != 0 {
+			t.Errorf("cancellation recorded source_errors = %v, want none", errs)
 		}
 	})
 
@@ -4234,7 +4248,6 @@ func TestTCCGrantsLifecycle(t *testing.T) {
 				// status is allowed, so only the returned cause can
 				// (and must) carry it. Mid-collection cancellations
 				// assert the cancelled fields separately.
-				_ = boundary
 			})
 		}
 	})

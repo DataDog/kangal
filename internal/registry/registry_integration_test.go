@@ -287,3 +287,40 @@ func TestCategoriesAreModulePackageGroups(t *testing.T) {
 		t.Error("IsCategory(browser/chrome) = false, want true")
 	}
 }
+
+func TestTCCSplitRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		module, category string
+		groups           []string
+		notGroups        []string
+	}{
+		{"tcc_grants", "system", []string{"all", "system", "forensic/persistence", "triage"}, nil},
+		{"sudo_history", "execution", []string{"all", "execution"}, []string{"triage", "forensic/persistence"}},
+	} {
+		m, ok := registry.Get(tc.module)
+		if !ok {
+			t.Fatalf("module %q is not registered", tc.module)
+		}
+		if m.Category() != tc.category {
+			t.Errorf("%s category = %q, want %q", tc.module, m.Category(), tc.category)
+		}
+		for _, g := range tc.groups {
+			if members, _ := registry.GroupMembers(g); !slices.Contains(members, tc.module) {
+				t.Errorf("group %q lacks %s", g, tc.module)
+			}
+		}
+		for _, g := range tc.notGroups {
+			if members, _ := registry.GroupMembers(g); slices.Contains(members, tc.module) {
+				t.Errorf("group %q has %s, want none", g, tc.module)
+			}
+		}
+	}
+	if _, ok := registry.Get("tcc_sudo"); ok {
+		t.Error("tcc_sudo is registered, want it removed with no alias")
+	}
+	for _, g := range registry.AllGroups() {
+		if members, _ := registry.GroupMembers(g); slices.Contains(members, "tcc_sudo") {
+			t.Errorf("group %q has tcc_sudo, want none", g)
+		}
+	}
+}

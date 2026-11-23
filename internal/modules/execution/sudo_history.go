@@ -142,10 +142,6 @@ type sudoHistoryUsage struct {
 	trailer *sudoExitTrailer
 	// exitEvent marks a corroborated log_exit_status notice.
 	exitEvent bool
-	// exitTrailerAmbiguous marks an execution whose command ends like an
-	// exit event that no accept notice corroborated: either arguments, or
-	// an exit whose accept is no longer retained.
-	exitTrailerAmbiguous bool
 	// commandPathDecoded is commandPath with sudo's "#0nn" escapes
 	// decoded, set only when decoding changes it.
 	commandPathDecoded string
@@ -161,8 +157,6 @@ type sudoHistoryUsage struct {
 	// imagePath is the emitting process image; a binary named sudo
 	// elsewhere can log sudo-format lines.
 	imagePath string
-	eventTime time.Time
-	timeKnown bool
 }
 
 // sudoExitTrailer is the SIGNAL/EXIT suffix of an exit-event-shaped
@@ -781,7 +775,6 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 			usage.ambiguous = true
 		}
 	}
-	usage.eventTime, usage.timeKnown = line.eventTime, line.timeKnown
 	usage.imagePath, _ = line.fields["processImagePath"].(string)
 	key := sudoProcessKey(line.fields)
 	exitEvent := parseErr == "" && usage.trailer != nil && c.corroboratesExit(key, usage.trailer.command)
@@ -808,8 +801,7 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 	if usage.imagePath != "" {
 		data["process_image_path"] = usage.imagePath
 	}
-	unverified := usage.imagePath != sudoImagePath
-	if unverified {
+	if usage.imagePath != sudoImagePath {
 		data["process_image_unverified"] = true
 	}
 	if usage.commandPathDecoded != "" {
@@ -827,7 +819,6 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 	if usage.trailer != nil && !exitEvent {
 		// Kept as an execution with the untrimmed command: the suffix may
 		// be arguments, and no accept notice from this process matches.
-		usage.exitTrailerAmbiguous = true
 		data["exit_trailer_ambiguous"] = true
 	}
 	if usage.ambiguous {

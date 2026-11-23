@@ -52,7 +52,7 @@ This module adds the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, 
 
 The Field reference describes each counter.
 
-Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read the log source. If `partial` is `true`, check `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
+Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read the log source. If `partial` is `true`, check `source_errors` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
 
 The keys of `source_errors` are:
 
@@ -89,7 +89,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Limit | Value | Effect when reached |
 |---|---|---|
 | Envelope value | 4096 bytes | The module keeps a preview with the length and a digest. A cut value sets `evidence_partial: true`. |
-| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
+| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record keeps every other value. |
 | Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
@@ -605,7 +605,15 @@ Reason that a continuation is orphaned. An orphan also has `evidence_partial: tr
 
 ## Join with tcc_grants
 
-Join the records at query time. Join `command_path` or `command_path_resolved` of a sudo record to `client` of a [`tcc_grants`](../system/tcc_grants.md) `tcc_grant` record, and join `username` of both. A path join needs `client_type` 1 on the grant. When you sort the sudo `event_time` and the grant time (`last_modified`, shown as `event_time`) together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran. A missing sudo record does not prove that sudo did not run the client.
+Join the records at query time. Use these rules.
+
+- Use only records that have `evidence_kind` `sudo_command`. Exit, rejection and unparsed records do not show a command run.
+- Do not use a record that has `parse_ambiguous`, `process_image_unverified` or a `sudo_fields.CHROOT` value. A forged line can cause these.
+- Join `command_path`, `command_path_decoded` or `command_path_resolved` to `client` of a [`tcc_grants`](../system/tcc_grants.md) `tcc_grant` record that has `client_type` 1. Use `command_path_decoded` when the path has a space.
+- Compare only absolute paths that have no `..` component.
+- Join `username` only when it is not empty. A `sudo_log_line` record has an empty `username`.
+
+When you sort the sudo `event_time` and the grant time (`last_modified`, shown as `event_time`) together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran. A missing sudo record does not prove that sudo did not run the client.
 
 ## Retention period
 

@@ -790,7 +790,15 @@ Status: `/Users/Shared` and `/Users` entries that are neither a directory nor a 
 
 ## Join with sudo_history
 
-Join the records at query time. Join `client` of a `tcc_grant` record to `command_path` or `command_path_resolved` of a [`sudo_history`](../execution/sudo_history.md) record, and join `username` of both. A path join needs `client_type` 1, because only then is `client` an absolute path. When you sort the grant time (`last_modified`, shown as `event_time`) and the sudo `event_time` together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran.
+Join the records at query time. Use these rules.
+
+- Join `client` of a `tcc_grant` record that has `client_type` 1 to `command_path`, `command_path_decoded` or `command_path_resolved` of a [`sudo_history`](../execution/sudo_history.md) record. Use `command_path_decoded` when the client path has a space, because sudo 1.9.13 and later log a space as `#040`.
+- Use only `sudo_history` records that have `evidence_kind` `sudo_command`. Exit, rejection and unparsed records do not show a command run.
+- Do not use a sudo record that has `parse_ambiguous`, `process_image_unverified` or a `sudo_fields.CHROOT` value. A forged line can cause these.
+- Compare only absolute paths that have no `..` component.
+- Join `username` only when it is not empty. A system-scope grant has an empty `username`.
+
+When you sort the grant time (`last_modified`, shown as `event_time`) and the sudo `event_time` together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran.
 
 ## Retention period
 
