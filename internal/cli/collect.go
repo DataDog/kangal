@@ -56,8 +56,9 @@ var collectCmd = &cobra.Command{
 	Example: `  # Run the triage group
   kangal collect -m triage
 
-  # Keep the output directory; do not make a .tar
-  kangal collect -m browser --no-archive
+  # Run the browser/chrome category with its short name, and keep the
+  # output directory; do not make a .tar
+  kangal collect -m chrome --no-archive
 
   # Send records as plain JSONL to a receiver on localhost port 9000
   kangal collect -m triage --tcp 9000
@@ -396,30 +397,45 @@ func formatOutcome(o output.Outcome) string {
 	}
 }
 
-// validateModuleNames returns an error when a name in -m is empty, or is
-// neither a module nor a group. The error names each unknown name once.
+// resolveName gives the full name of a -m name or of a kangal list name.
+// Tests replace it.
+var resolveName = registry.ResolveName
+
+// validateModuleNames returns an error when a name in -m is empty, is a short
+// name of two or more groups, or is not a module, a group or a short name.
+// The error names each unknown name and each ambiguous name once.
 func validateModuleNames(names []string) error {
 	var unknown []string
+	var ambiguous []error
 	seen := make(map[string]bool)
 	for _, name := range names {
 		if name == "" {
 			return errors.New("empty name in -m; give a module or group name, or remove the extra comma")
 		}
-		if _, ok := registry.Get(name); ok {
+		_, err := resolveName(name)
+		if err == nil {
 			continue
 		}
-		if _, ok := registry.GetGroup(name); ok {
+		var ambiguousErr *registry.AmbiguousNameError
+		isAmbiguous := errors.As(err, &ambiguousErr)
+		if !isAmbiguous && !errors.Is(err, registry.ErrUnknownName) {
+			return err
+		}
+		if seen[name] {
 			continue
 		}
-		if !seen[name] {
-			seen[name] = true
+		seen[name] = true
+		if isAmbiguous {
+			ambiguous = append(ambiguous, err)
+		} else {
 			unknown = append(unknown, strconv.Quote(name))
 		}
 	}
-	if len(unknown) == 0 {
-		return nil
+	var errs []error
+	if len(unknown) > 0 {
+		errs = append(errs, fmt.Errorf("unknown module or group: %s; run kangal list to see the module and group names", strings.Join(unknown, ", ")))
 	}
-	return fmt.Errorf("unknown module or group: %s; run kangal list to see the module and group names", strings.Join(unknown, ", "))
+	return errors.Join(append(errs, ambiguous...)...)
 }
 
 func validateModuleConcurrency(concurrency int) error {

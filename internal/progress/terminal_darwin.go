@@ -8,7 +8,6 @@ package progress
 import (
 	"errors"
 	"os"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -61,8 +60,7 @@ func Detect(f *os.File, getenv func(string) string, query func() ImageProtocol) 
 	if t.Image == ImageNone && query != nil {
 		t.Image = query()
 	}
-	colorTerm := strings.ToLower(getenv("COLORTERM"))
-	t.TrueColor = colorTerm == "truecolor" || colorTerm == "24bit" || t.Image != ImageNone
+	t.TrueColor = TrueColorEnv(getenv) || t.Image != ImageNone
 	return t
 }
 

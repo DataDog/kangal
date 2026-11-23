@@ -230,7 +230,7 @@ func init() {
 	rootCmd.AddCommand(collectCmd, showCmd, listCmd, versionCmd)
 	// collect always writes debug logs to its output; -v also prints them.
 	rootCmd.PersistentFlags().BoolP("verbose", "v", false, "also print debug logs on stderr")
-	wrapUsageTemplate(rootCmd)
+	setHelpColor(rootCmd)
 }
 
 // Execute runs the CLI.

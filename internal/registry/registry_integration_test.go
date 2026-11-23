@@ -151,3 +151,139 @@ func TestFSEventsRegisteredInFilesystemAndAll(t *testing.T) {
 		}
 	}
 }
+
+var wantForensicPersistence = []string{
+	"at_jobs",
+	"authorization_plugins",
+	"btm_login_items",
+	"chrome_extensions",
+	"chrome_notifications",
+	"configuration_profiles",
+	"cron_jobs",
+	"cursor_extensions",
+	"dyld_environment",
+	"emond",
+	"git_hooks",
+	"ide_automation",
+	"kernel_extensions",
+	"launch_items",
+	"login_hooks",
+	"preference_panes",
+	"quicklook_plugins",
+	"directory_service_plugins",
+	"safari_extensions",
+	"safari_notifications",
+	"shell_startup_files",
+	"spotlight_importers",
+	"system_extensions",
+	"tal_apps_relaunch",
+	"vscode_extensions",
+}
+
+var wantLive = []string{
+	"process",
+	"network_connections",
+	"neighbor_cache",
+	"utmpx",
+	"connected_devices",
+}
+
+func TestLiveGroupMembers(t *testing.T) {
+	raw, ok := registry.GetGroup("live")
+	if !ok {
+		t.Fatal("group live not registered")
+	}
+	if !slices.Equal(raw, wantLive) {
+		t.Fatalf("live = %v, want %v", raw, wantLive)
+	}
+	for _, name := range raw {
+		if _, ok := registry.Get(name); !ok {
+			t.Errorf("live contains unregistered module %q", name)
+		}
+	}
+}
+
+func TestForensicPersistenceGroupUnchanged(t *testing.T) {
+	raw, ok := registry.GetGroup("forensic/persistence")
+	if !ok {
+		t.Fatal("group forensic/persistence not registered")
+	}
+	if !slices.Equal(raw, wantForensicPersistence) {
+		t.Fatalf("forensic/persistence = %v, want %v", raw, wantForensicPersistence)
+	}
+}
+
+// forensic/peripherals holds the modules that show attached devices, wireless
+// devices and the hosts on the local network.
+func TestForensicPeripheralsGroupMembers(t *testing.T) {
+	want := []string{"connected_devices", "wireless_devices", "neighbor_cache", "network_connections"}
+	raw, ok := registry.GetGroup("forensic/peripherals")
+	if !ok {
+		t.Fatal("group forensic/peripherals not registered")
+	}
+	if !slices.Equal(raw, want) {
+		t.Fatalf("forensic/peripherals = %v, want %v", raw, want)
+	}
+	for _, name := range raw {
+		if _, ok := registry.Get(name); !ok {
+			t.Errorf("forensic/peripherals contains unregistered module %q", name)
+		}
+	}
+}
+
+func TestTriageGroupListsModulesInOrder(t *testing.T) {
+	raw, ok := registry.GetGroup("triage")
+	if !ok {
+		t.Fatal("group triage not registered")
+	}
+	want := append([]string(nil), wantLive...)
+	for _, name := range wantForensicPersistence {
+		if name == "git_hooks" || name == "ide_automation" {
+			continue
+		}
+		want = append(want, name)
+	}
+	want = append(want,
+		"chrome_cookies",
+		"chrome_downloads",
+		"chrome_history",
+		"keychain_items",
+		"safari_downloads",
+		"safari_history",
+		"shell_history",
+	)
+	if !slices.Equal(raw, want) {
+		t.Fatalf("triage = %v\nwant %v", raw, want)
+	}
+	for _, name := range raw {
+		if _, isGroup := registry.GetGroup(name); isGroup {
+			t.Errorf("triage refers to group %q; list the modules", name)
+		}
+		if _, ok := registry.Get(name); !ok {
+			t.Errorf("triage contains unregistered module %q", name)
+		}
+	}
+	if got := registry.ResolveModules([]string{"triage"}); !slices.Equal(got, want) {
+		t.Fatalf("ResolveModules(triage) = %v, want %v", got, want)
+	}
+}
+
+func TestCategoriesAreModulePackageGroups(t *testing.T) {
+	cats := registry.Categories()
+	for _, want := range []string{"activity", "browser", "browser/chrome", "browser/safari", "system", "logs"} {
+		if !slices.Contains(cats, want) {
+			t.Errorf("Categories() = %v, missing %q", cats, want)
+		}
+	}
+	for _, named := range []string{"all", "live", "triage", "forensic/persistence", "forensic/peripherals"} {
+		if slices.Contains(cats, named) {
+			t.Errorf("Categories() contains named group %q", named)
+		}
+		if registry.IsCategory(named) {
+			t.Errorf("IsCategory(%q) = true, want false", named)
+		}
+	}
+	if !registry.IsCategory("browser/chrome") {
+		t.Error("IsCategory(browser/chrome) = false, want true")
+	}
+}

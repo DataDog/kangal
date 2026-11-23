@@ -69,6 +69,15 @@ new: true
 **Source code**: `internal/modules/<category>/<package>/<file>.go`<br>
 **Last updated**: <YYYY-MM-DD>
 
+<Optional slot: only for a module in `largeOutputModules` in
+`internal/cli/list.go`. Put exactly one large-output warning here, after the
+header and before `## Description`. Use the text of the `kangal list` note.
+Put all other size facts for the module in this one admonition.>
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
+
 ## Description
 
 ### Evidence context
@@ -333,7 +342,8 @@ an invented sample can hide source-specific `null` fields and scope failures.
 ### Filesystem Timeline Documentation
 
 For `filesystem_timeline`, document these items in addition to the standard
-template, in its three permitted extra sections: `## Collection scope` and
+template, in the large-output warning (the size and `all` group facts) and in
+its three permitted extra sections: `## Collection scope` and
 `## Collection and record flow` after Description (the two diagrams), and
 `## Forensic interpretation` after Field reference (the docs lane checks
 every item on each review of this page, per
@@ -424,6 +434,7 @@ nav:
 - [ ] Example output uses real (anonymized) data from a root + Full Disk Access live test, a partial run's real records with its residual risk stated, or the approved fallback (labelled fixture, `alpha: true`, with the real status/error record identified in the Live-Test Notes), and states its provenance, with the "Example provenance" line written
 - [ ] Field names and `event_time_desc` follow FIELD and OUT-2 in `ai-runbooks/references/kangal-module-conventions.md`
 - [ ] Section order follows the template, with `## References` last
+- [ ] A module in `largeOutputModules` has exactly one `!!! warning "Large output"` admonition, after the header and before `## Description`; other modules have none there
 - [ ] Example output is valid JSON
 - [ ] File placed at correct path under `docs/`
 - [ ] Entry added to `nav` in `mkdocs.yml`

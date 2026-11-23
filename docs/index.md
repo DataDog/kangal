@@ -69,7 +69,7 @@ Module records use this schema. Kangal does not include `source_path` when a rec
 | Field | Description |
 |---|---|
 | `module` | Name of the module that produced the record (e.g. `safari_history`) |
-| `category` | Module category — top-level package under `internal/modules/`. Currently one of: `activity`, `ai`, `apps`, `browser`, `cloud`, `communication`, `edr`, `execution`, `filesystem`, `identity`, `logs`, `network`, `packages`, `system`. Sub-categories (`apps/ide`, `browser/chrome`, `browser/safari`) also resolve as groups via `kangal collect -m`. |
+| `category` | Top-level module category: the first directory under `internal/modules/`. Currently one of: `activity`, `ai`, `apps`, `browser`, `cloud`, `communication`, `edr`, `execution`, `filesystem`, `identity`, `logs`, `network`, `packages`, `system`. A category can have subcategories, such as `apps/ide`, `browser/chrome` and `browser/safari`. This field always has the top-level value, for example `browser` for a `browser/chrome` module. You can use a category and a subcategory with `-m`. |
 | `collection_id` | ID for the collection run, shared across all records in a single execution. Kangal generates a UUID v4 by default, or uses the exact value supplied with `--collection-id`. |
 | `hostname` | Hostname of the machine where collection ran |
 | `username` | User account the artifact belongs to |
@@ -216,8 +216,106 @@ kangal collect -m all --concurrency 4
 !!! warning "The `all` group includes the filesystem timeline"
     `filesystem_timeline` scans the live startup-disk namespace and emits one
     metadata record per observed path. A host can produce millions of records
-    and multiple gigabytes of output. Use an output target with enough free
+    and tens of GB of output. Use an output target with enough free
     space, and use root plus Full Disk Access when complete coverage matters.
+
+## Groups and categories
+
+Use `-m` with a group, a category or a module name. Separate the names with
+commas, for example `-m live,browser`.
+
+A group is a named set of modules for an investigation task:
+
+| Group | Modules |
+|---|---|
+| `live` | Live system state, in this order: `process`, `network_connections`, `neighbor_cache`, `utmpx`, `connected_devices`. |
+| `triage` | A first response. The group lists its modules in this order: first the `live` modules, then the `forensic/persistence` modules except `git_hooks` and `ide_automation`, then `chrome_cookies`, `chrome_downloads`, `chrome_history`, `keychain_items`, `safari_downloads`, `safari_history` and `shell_history`. This list order does not set the start order. The scheduler sets the start order, so a live module can start after other modules. |
+| `forensic/persistence` | Items that start code or content again without a new user action: at startup, at login, on a schedule, when an app starts, or through browser push. This group includes `git_hooks` and `ide_automation`. |
+| `forensic/peripherals` | Attached devices, wireless devices, devices on the local network and open network connections: `connected_devices`, `wireless_devices`, `neighbor_cache` and `network_connections`. |
+| `all` | All modules. This group includes the large-output modules. |
+
+A category is the set of modules from one top-level source directory, for
+example `browser` or `system`. A category can have subcategories, such as
+`browser/chrome`. A subcategory is the set of modules from one subdirectory.
+`kangal list` shows each subcategory under its category. You can use a
+category and a subcategory with `-m`. The record field `category` always has
+the top-level value, for example `browser` for a `browser/chrome` module.
+
+### Short names
+
+For a group or a category with a `/` in its name, you can also use the last
+part of the name. For example, `-m chrome` is the same as
+`-m browser/chrome`, and `-m persistence` is the same as
+`-m forensic/persistence`. Kangal makes the short names from the group and
+category names, so a new subcategory gets a short name automatically.
+
+- A full module name or a full group name always has priority over a short
+  name.
+- When two or more groups have the same last part, the short name is
+  ambiguous. `kangal collect` and `kangal list` then stop with an error that
+  names each full name. Use the full name.
+
+`kangal list` shows the short name after the full name, for example
+`browser/chrome  (-m chrome)`.
+
+### List the groups and modules
+
+`kangal list` shows an overview:
+
+- **Groups**: each group, with its number of modules and its purpose. A
+  group with a short name shows it before the purpose, for example
+  `(-m persistence)`.
+- **Categories**: each category, with the `-m` value and its modules. Each
+  module has a one-line summary. The `-m` value is the short name when the
+  category has one.
+
+`kangal list <name>` shows the details of one name:
+
+- For a group or a category: its purpose, and its modules with their
+  summaries. A group other than `all` shows its modules in the group
+  order. `all` and the categories show them in name order.
+- For a module: its categories, its groups and its full description.
+
+```bash
+kangal list
+kangal list triage
+kangal list chrome
+kangal list fsevents
+```
+
+An unknown name gives an error, and Kangal exits with status 1.
+
+The output fits the terminal width. When stdout is not a terminal, the width
+is 80 columns. Kangal wraps long summaries. It does not cut a module name.
+
+### Colour
+
+When stdout is a terminal, `kangal list` and the help (`--help`) use colour.
+Section titles are bold and tan. Group, category, command and flag names are
+bold. Module names and summaries use the normal text colour. Kangal uses no colour in these conditions:
+
+- The `NO_COLOR` environment variable has a value.
+- `TERM` is `dumb`.
+- stdout is not a terminal, for example a pipe or a file.
+
+The text is the same with and without colour.
+
+### Large-output modules
+
+`kangal list` shows `!!!` after the group `all` and after each large-output
+module. With colour, the marker is bold and red. In one live run, `fsevents` wrote 113 million records,
+`unifiedlogs` wrote 37 million records and `filesystem_timeline` wrote 11
+million records. The next largest module wrote 0.13 million records.
+
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
+
+`kangal list` shows this warning at the end. The warning starts with the same
+`!!!` marker. `kangal list all`, `kangal list`
+with one of these modules, and `kangal list` with a group or category that
+contains one of these modules also show it.
 
 ## Output destinations
 
@@ -270,7 +368,8 @@ Before it collects, Kangal stops for these problems. It prints the error,
 exits with status 1, and writes no output.
 
 - A name in `-m` is not a module or a group. The error gives each unknown
-  name. To see the module and group names, run `kangal list`.
+  name. To see the module and group names, run `kangal list`. See
+  [Groups and categories](#groups-and-categories).
 - An item in `-m` is empty, for example in `-m triage,` or `-m ''`. Give a
   module or group name, or remove the extra comma.
 - `KANGAL_S3_PUT_URL` is set, but `--s3-upload` is not given. Add

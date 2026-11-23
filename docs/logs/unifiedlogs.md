@@ -7,7 +7,12 @@ alpha: true
 **Evidence type**: Unified Logging System (`.tracev3` via `/usr/bin/log`)<br>
 **Default paths**: `/var/db/diagnostics` (with format/string data in `/var/db/uuidtext`)<br>
 **Source code**: `internal/modules/logs/unifiedlogs.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-22
+
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
 
 ## Description
 

@@ -139,7 +139,7 @@ different observation times. Path checks cannot detect every replacement between
 A blocked filesystem call can delay cancellation. The pending-directory list
 is uncapped even though source and consumer queues have fixed capacities.
 An `all` collection includes the timeline and can produce millions of records
-and multiple gigabytes.
+and tens of GB.
 
 **Status keys**
 

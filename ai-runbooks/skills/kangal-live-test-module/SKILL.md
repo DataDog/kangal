@@ -51,7 +51,9 @@ Verify the module is listed:
 ./kangal list
 ```
 
-Confirm the new module appears with correct name, category, and description.
+Confirm the new module appears under the correct category, with its summary.
+Run `./kangal list <module>`. Make sure that the output shows the full
+description and the groups.
 
 ## Step 2: Run the Module
 

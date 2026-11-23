@@ -639,8 +639,9 @@ static group membership changes:
 - the module is registered by name
 - `Category()` matches the top-level source category
 - automatic source groups such as `browser` and `browser/chrome` resolve as expected
-- relevant static groups such as `triage` or `forensic/persistence` include the
-  module through `internal/registry/registry.go`
+- relevant static groups such as `live`, `triage` or `forensic/persistence`
+  include the module through `internal/registry/registry.go`
+- `moduleSummaries` in `internal/cli/list.go` has a summary for the module
 - no per-module triage/default-group method is needed
 
 ### 9. Domain-Specific Parser Fixtures

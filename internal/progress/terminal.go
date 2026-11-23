@@ -40,6 +40,23 @@ type Terminal struct {
 	Image      ImageProtocol
 }
 
+// TrueColorEnv reports whether COLORTERM says that the terminal has 24-bit
+// colour.
+func TrueColorEnv(getenv func(string) string) bool {
+	colorTerm := strings.ToLower(getenv("COLORTERM"))
+	return colorTerm == "truecolor" || colorTerm == "24bit"
+}
+
+// Tan gives the escape sequence of the Kangal title colour: 24-bit when
+// trueColor is true, else colour 180 of the 256-colour palette. The progress
+// display, kangal list and the help use it.
+func Tan(trueColor bool) string {
+	if trueColor {
+		return "\x1b[38;2;201;164;108m"
+	}
+	return "\x1b[38;5;180m"
+}
+
 func imageFromEnv(getenv func(string) string) ImageProtocol {
 	term := getenv("TERM")
 	program := getenv("TERM_PROGRAM")

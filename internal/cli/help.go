@@ -5,6 +5,9 @@ package cli
 
 import (
 	"fmt"
+	"io"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -34,14 +37,96 @@ func setHelpGroup(cmd *cobra.Command, group string, names ...string) {
 	}
 }
 
+// helpStyle is the colour style of the help that kangal writes now. The help
+// function sets it from the help output, and the usage template and
+// collectUsage use it. Help is written on one goroutine.
+var helpStyle style
+
+// helpOutputStyle gives the colour style for the help output w. Tests
+// replace it.
+var helpOutputStyle = func(w io.Writer) style { return newStyle(w, os.Getenv) }
+
+func init() {
+	cobra.AddTemplateFunc("helpTitle", func(text string) string { return helpStyle.title(text) })
+	cobra.AddTemplateFunc("helpCommand", func(name string, padding int) string {
+		return helpStyle.name(name) + strings.Repeat(" ", max(padding-visibleWidth(name), 0))
+	})
+	cobra.AddTemplateFunc("helpFlags", func(usages string) string { return helpFlagNames(helpStyle, usages) })
+}
+
+// flagNamePattern matches the flag names at the start of a pflag usage line,
+// such as "-m, --modules" or "--out".
+var flagNamePattern = regexp.MustCompile(`(?m)^(\s+)((?:-\w, )?--[\w-]+)`)
+
+// helpFlagNames makes the flag names in pflag usage lines bold. pflag pads
+// the lines before, so the columns stay the same.
+func helpFlagNames(st style, usages string) string {
+	if !st.on {
+		return usages
+	}
+	return flagNamePattern.ReplaceAllStringFunc(usages, func(m string) string {
+		name := strings.TrimLeft(m, " \t")
+		return m[:len(m)-len(name)] + st.name(name)
+	})
+}
+
+// usageTemplate is cobra's default usage template with colour: bold tan
+// section titles and bold command and flag names. Flag text wraps at
+// helpWidth, so every command's help fits an 80-column terminal. Without
+// colour, it gives the same text as cobra's template.
+var usageTemplate = fmt.Sprintf(`{{helpTitle "Usage:"}}{{if .Runnable}}
+  {{.UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} [command]{{end}}{{if gt (len .Aliases) 0}}
+
+{{helpTitle "Aliases:"}}
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+{{helpTitle "Examples:"}}
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+{{helpTitle "Available Commands:"}}{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
+  {{helpCommand .Name .NamePadding}} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
+
+{{helpTitle .Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
+  {{helpCommand .Name .NamePadding}} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
+
+{{helpTitle "Additional Commands:"}}{{range $cmds}}{{if (and (eq .GroupID "") (or .IsAvailableCommand (eq .Name "help")))}}
+  {{helpCommand .Name .NamePadding}} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+{{helpTitle "Flags:"}}
+{{.LocalFlags.FlagUsagesWrapped %[1]d | trimTrailingWhitespaces | helpFlags}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+{{helpTitle "Global Flags:"}}
+{{.InheritedFlags.FlagUsagesWrapped %[1]d | trimTrailingWhitespaces | helpFlags}}{{end}}{{if .HasHelpSubCommands}}
+
+{{helpTitle "Additional help topics:"}}{{range .Commands}}{{if .IsAdditionalHelpTopicCommand}}
+  {{rpad .CommandPath .CommandPathPadding}} {{.Short}}{{end}}{{end}}{{end}}{{if .HasAvailableSubCommands}}
+
+Use "{{.CommandPath}} [command] --help" for more information about a command.{{end}}
+`, helpWidth)
+
+// setHelpColor sets the usage template and a help function on the root
+// command. The help function picks the colour style from the help output.
+// Each command uses them through its parent.
+func setHelpColor(root *cobra.Command) {
+	root.SetUsageTemplate(usageTemplate)
+	help := root.HelpFunc()
+	root.SetHelpFunc(func(cmd *cobra.Command, args []string) {
+		helpStyle = helpOutputStyle(cmd.OutOrStdout())
+		defer func() { helpStyle = style{} }()
+		help(cmd, args)
+	})
+}
+
 // collectUsage prints the usage of a leaf command with its flags in the
 // sections of collectHelpGroups. Flags without a section, such as -h, go
 // under Flags.
 func collectUsage(cmd *cobra.Command) error {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Usage:\n  %s\n", cmd.UseLine())
+	st := helpStyle
+	fmt.Fprintf(&b, "%s\n  %s\n", st.title("Usage:"), cmd.UseLine())
 	if cmd.HasExample() {
-		fmt.Fprintf(&b, "\nExamples:\n%s\n", cmd.Example)
+		fmt.Fprintf(&b, "\n%s\n%s\n", st.title("Examples:"), cmd.Example)
 	}
 	sections := map[string]*pflag.FlagSet{}
 	other := pflag.NewFlagSet("Flags", pflag.ContinueOnError)
@@ -62,26 +147,17 @@ func collectUsage(cmd *cobra.Command) error {
 	})
 	for _, group := range collectHelpGroups {
 		if fs := sections[group]; fs != nil && fs.HasAvailableFlags() {
-			fmt.Fprintf(&b, "\n%s:\n%s", group, fs.FlagUsagesWrapped(helpWidth))
+			fmt.Fprintf(&b, "\n%s\n%s", st.title(group+":"), helpFlagNames(st, fs.FlagUsagesWrapped(helpWidth)))
 		}
 	}
 	if other.HasAvailableFlags() {
-		fmt.Fprintf(&b, "\nFlags:\n%s", other.FlagUsagesWrapped(helpWidth))
+		fmt.Fprintf(&b, "\n%s\n%s", st.title("Flags:"), helpFlagNames(st, other.FlagUsagesWrapped(helpWidth)))
 	}
 	if cmd.HasAvailableInheritedFlags() {
-		fmt.Fprintf(&b, "\nGlobal Flags:\n%s", cmd.InheritedFlags().FlagUsagesWrapped(helpWidth))
+		fmt.Fprintf(&b, "\n%s\n%s", st.title("Global Flags:"), helpFlagNames(st, cmd.InheritedFlags().FlagUsagesWrapped(helpWidth)))
 	}
 	_, err := fmt.Fprint(cmd.OutOrStderr(), b.String())
 	return err
-}
-
-// wrapUsageTemplate makes cobra's usage template wrap flag text at
-// helpWidth, so every command's help fits an 80-column terminal.
-func wrapUsageTemplate(cmd *cobra.Command) {
-	t := cmd.UsageTemplate()
-	t = strings.ReplaceAll(t, ".LocalFlags.FlagUsages |", fmt.Sprintf(".LocalFlags.FlagUsagesWrapped %d |", helpWidth))
-	t = strings.ReplaceAll(t, ".InheritedFlags.FlagUsages |", fmt.Sprintf(".InheritedFlags.FlagUsagesWrapped %d |", helpWidth))
-	cmd.SetUsageTemplate(t)
 }
 
 // setHelpFlagText gives each command the -h text "show help for <command>".

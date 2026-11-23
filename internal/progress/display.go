@@ -1059,12 +1059,7 @@ func wrapDetail(label, value string, room int) []string {
 	return lines
 }
 
-func (d *Display) tan() string {
-	if d.term.TrueColor {
-		return "\x1b[38;2;201;164;108m"
-	}
-	return "\x1b[38;5;180m"
-}
+func (d *Display) tan() string { return Tan(d.term.TrueColor) }
 
 // paint wraps text in a colour, unless colour is off.
 func (d *Display) paint(color, text string) string {

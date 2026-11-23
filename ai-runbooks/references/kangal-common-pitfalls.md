@@ -516,8 +516,8 @@ their mitigations, and the accepted residuals. The bounds policy in
 - **Fix:** `Category()` returns the top-level source category: `activity`,
   `ai`, `apps`, `browser`, `cloud`, `communication`, `edr`, `execution`,
   `filesystem`, `identity`, `logs`, `network`, `packages`, or `system`.
-  Nested packages such as `browser/chrome` and `apps/ide` are registry groups,
-  not categories.
+  Nested packages such as `browser/chrome` and `apps/ide` are subcategories.
+  They are groups for `-m`, but `Category()` keeps the top-level value.
 
 **E2 - Registration incomplete** - *Major*
 - **Smell:** the module has `registry.Register` but is not blank-imported in

@@ -1,0 +1,14 @@
+Run one module and print its records in readable form.
+Kangal writes no output files.
+
+Usage:
+  kangal show <module> [flags]
+
+Examples:
+  kangal show launch_items
+
+Flags:
+  -h, --help   show help for show
+
+Global Flags:
+  -v, --verbose   also print debug logs on stderr

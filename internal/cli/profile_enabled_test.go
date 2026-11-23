@@ -18,6 +18,9 @@ import (
 	"time"
 )
 
+// helpGoldenSuffix names the help golden files of this build.
+const helpGoldenSuffix = "_profiling"
+
 func TestProfilingFlagsAvailableInProfilingBuild(t *testing.T) {
 	for _, name := range []string{"cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace"} {
 		if flag := rootCmd.PersistentFlags().Lookup(name); flag == nil {
