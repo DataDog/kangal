@@ -69,9 +69,6 @@ const (
 	sudoContinuationWindow = 2 * time.Second
 	// sudoMaxPendingNotices bounds the notices held for continuation parts.
 	sudoMaxPendingNotices = 32
-	// sudoMaxReassembledBytes bounds the retained reassembled message, from
-	// which a record's command and argv are derived.
-	sudoMaxReassembledBytes = 128 << 10
 	// sudoMaxFragmentJoins bounds the retained per-boundary join marks of
 	// one notice; later marks are counted, not kept.
 	sudoMaxFragmentJoins = 1024
@@ -506,11 +503,10 @@ type sudoPendingNotice struct {
 	key          string // boot UUID and process ID of the emitting sudo
 	actingUser   string // every part of one notice repeats it
 	line         sudoLine
-	message      strings.Builder // reassembled message, bounded
+	message      strings.Builder // reassembled message, kept whole
 	digest       hash.Hash       // SHA-256 over the complete reassembled message
 	length       int             // complete reassembled length
-	truncated    bool
-	gapSuspected bool // a positional undecodable (malformed) line or gap control arrived while the notice was held, or it was completed at a failed or cancelled source end
+	gapSuspected bool            // a positional undecodable (malformed) line or gap control arrived while the notice was held, or it was completed at a failed or cancelled source end
 	fragments    int
 	joins        []string // per part boundary: "space" or "unknown", the first sudoMaxFragmentJoins
 	joinsOmitted int      // part boundaries past sudoMaxFragmentJoins
@@ -521,21 +517,11 @@ type sudoPendingNotice struct {
 	lastKnown    bool
 }
 
-// appendText adds reassembled text. The retained message is always a prefix
-// of the complete message, at most sudoMaxReassembledBytes long and cut on a
-// rune boundary; the length and digest cover everything.
+// appendText adds reassembled text. The message is kept whole; the output
+// writer chunks a large record.
 func (p *sudoPendingNotice) appendText(s string) {
 	p.digest.Write([]byte(s)) // hash.Hash writes never fail
 	p.length += len(s)
-	if p.truncated {
-		return
-	}
-	if room := sudoMaxReassembledBytes - p.message.Len(); len(s) > room {
-		for room > 0 && !utf8.RuneStart(s[room]) {
-			room--
-		}
-		s, p.truncated = s[:room], true
-	}
 	p.message.WriteString(s)
 }
 
@@ -753,12 +739,11 @@ func (c *sudoLogConsumer) emitMalformed(item collection.UnifiedLogItem) error {
 // evidence kinds.
 func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendingNotice, completedBy string) error {
 	usage, parseErr := parseSudoMessage(message)
-	// The one-COMMAND rule holds only on a complete message: a notice cut at
-	// the reassembly bound, held across a positional undecodable (malformed) line
+	// The one-COMMAND rule holds only on a complete message: a notice held across a positional undecodable (malformed) line
 	// or gap control, completed at a failed or cancelled source end, or forced out
 	// by the pending bound may have lost the real COMMAND=, so its command
 	// path is not reliable (parse_ambiguous).
-	if p != nil && (p.truncated || p.gapSuspected || completedBy == sudoCompletedPendingBound) {
+	if p != nil && (p.gapSuspected || completedBy == sudoCompletedPendingBound) {
 		usage.ambiguous = true
 	}
 	// An unknown join changes the command only when it falls inside the
@@ -823,8 +808,8 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 	}
 	if p != nil {
 		data["reassembly_completed_by"] = completedBy
-		if p.fragments > 1 || p.truncated {
-			data["command_reassembled"] = p.fragments > 1
+		if p.fragments > 1 {
+			data["command_reassembled"] = true
 			data["command_fragments"] = p.fragments
 			data["command_fragment_joins"] = p.joins
 			if p.joinsOmitted > 0 {
@@ -832,9 +817,6 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 			}
 			data["reassembled_message_length"] = p.length
 			data["reassembled_message_sha256"] = hex.EncodeToString(p.digest.Sum(nil))
-			data["reassembled_message_truncated"] = p.truncated
-		}
-		if p.fragments > 1 {
 			c.stats.sudoReassembled++
 		}
 		// A suspected gap (a positional undecodable (malformed) line or gap
@@ -845,11 +827,11 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 		if p.gapSuspected && p.fragments > 1 {
 			data["reassembly_gap_suspected"] = true
 		}
-		if p.truncated || p.gapSuspected || completedBy == sudoCompletedPendingBound {
+		if p.gapSuspected || completedBy == sudoCompletedPendingBound {
 			data["evidence_partial"] = true
 		}
 		log.Debug().Str("source", "unified_log").Int("fragments", p.fragments).Int("length", p.length).
-			Bool("truncated", p.truncated).Str("completed_by", completedBy).Msg("sudo_history: a held sudo notice is complete")
+			Str("completed_by", completedBy).Msg("sudo_history: a held sudo notice is complete")
 	}
 
 	eventDesc := "unified log entry timestamp (sudo command execution)"

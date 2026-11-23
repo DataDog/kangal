@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
@@ -506,8 +505,8 @@ func TestSudoReassembly(t *testing.T) {
 		if len(joins) != sudoMaxFragmentJoins || data["command_fragment_joins_omitted"] != len(parts)-1-sudoMaxFragmentJoins {
 			t.Errorf("joins kept %d, omitted %v; want %d kept and %d omitted", len(joins), data["command_fragment_joins_omitted"], sudoMaxFragmentJoins, len(parts)-1-sudoMaxFragmentJoins)
 		}
-		if data["command_fragments"] != len(parts) || data["reassembled_message_truncated"] != true {
-			t.Errorf("fragments %v / truncated %v, want %d / true", data["command_fragments"], data["reassembled_message_truncated"], len(parts))
+		if data["command_fragments"] != len(parts) || data["command"] != strings.TrimPrefix(message, prefix) {
+			t.Errorf("fragments %v, want %d and the whole command", data["command_fragments"], len(parts))
 		}
 	})
 
@@ -864,7 +863,7 @@ func TestSudoReassembly(t *testing.T) {
 		}
 	})
 
-	t.Run("oversized reassembly is bounded with full-length identity", func(t *testing.T) {
+	t.Run("reassembly over 128 KiB keeps the whole message", func(t *testing.T) {
 		var big []string
 		for i := range 30000 {
 			big = append(big, fmt.Sprintf("a%05d", i))
@@ -878,48 +877,26 @@ func TestSudoReassembly(t *testing.T) {
 		}
 		data := commands[0].Data
 		full := fmt.Sprintf("%8s : %s", "alice", prefix+command)
+		if len(full) <= 128<<10 {
+			t.Fatalf("test message is %d bytes, want more than 128 KiB", len(full))
+		}
 		sum := sha256.Sum256([]byte(full))
-		if data["reassembled_message_truncated"] != true || data["reassembled_message_length"] != len(full) || data["evidence_partial"] != true {
-			t.Errorf("truncated/length/partial = %v/%v/%v, want true/%d/true", data["reassembled_message_truncated"], data["reassembled_message_length"], data["evidence_partial"], len(full))
+		if _, ok := data["reassembled_message_truncated"]; ok || data["reassembled_message_length"] != len(full) || data["evidence_partial"] != nil || data["parse_ambiguous"] != nil {
+			t.Errorf("truncated/length/partial/ambiguous = %v/%v/%v/%v, want absent/%d/absent/absent", data["reassembled_message_truncated"], data["reassembled_message_length"], data["evidence_partial"], data["parse_ambiguous"], len(full))
 		}
 		if data["reassembled_message_sha256"] != hex.EncodeToString(sum[:]) {
 			t.Error("reassembled_message_sha256 must cover the complete reassembled message")
 		}
-		if got := sudoStringField(t, data, "command"); len(got) > sudoMaxReassembledBytes || !strings.HasPrefix(command, got) {
-			t.Errorf("retained command (len %d) must be a bounded prefix of the logged command", len(got))
+		if got := sudoStringField(t, data, "command"); got != command {
+			t.Errorf("command (len %d) must be the whole logged command (len %d)", len(got), len(command))
+		}
+		if argv, want := data["argv"], strings.TrimPrefix(command, "/usr/bin/tool"); argv != want {
+			t.Error("argv must hold every logged argument")
 		}
 		if len(sudoRecords(records, "sudo_command_continuation")) != len(parts)-1 {
-			t.Error("every continuation line must still be emitted past the retention bound")
+			t.Error("every continuation line must still be emitted")
 		}
 	})
-}
-
-func TestSudoAppendTextKeepsPrefix(t *testing.T) {
-	for _, fill := range []int{sudoMaxReassembledBytes - 3, sudoMaxReassembledBytes - 2, sudoMaxReassembledBytes - 1, sudoMaxReassembledBytes} {
-		for _, r := range []string{"é", "€", "😀"} {
-			t.Run(fmt.Sprintf("fill %d then %q", fill, r), func(t *testing.T) {
-				p := &sudoPendingNotice{digest: sha256.New()}
-				pieces := []string{strings.Repeat("a", fill), r, " ", "x", "yz"}
-				for _, piece := range pieces {
-					p.appendText(piece)
-				}
-				full := strings.Join(pieces, "")
-				retained := p.message.String()
-				if !strings.HasPrefix(full, retained) || !utf8.ValidString(retained) || len(retained) > sudoMaxReassembledBytes {
-					t.Errorf("retained text (len %d) must be a valid prefix of at most %d bytes", len(retained), sudoMaxReassembledBytes)
-				}
-				sum := sha256.Sum256([]byte(full))
-				if p.length != len(full) || !p.truncated || hex.EncodeToString(p.digest.Sum(nil)) != hex.EncodeToString(sum[:]) {
-					t.Errorf("length/truncated/digest = %d/%v, want %d/true and the full-message digest", p.length, p.truncated, len(full))
-				}
-			})
-		}
-	}
-	exact := &sudoPendingNotice{digest: sha256.New()}
-	exact.appendText(strings.Repeat("a", sudoMaxReassembledBytes))
-	if exact.truncated {
-		t.Error("text exactly at the bound must not be marked truncated")
-	}
 }
 
 func TestSudoConsumerCallbackFailure(t *testing.T) {
@@ -1028,9 +1005,9 @@ func TestSudoHeldNoticeOutlivesProviderBuffer(t *testing.T) {
 }
 
 // BenchmarkParseSudoMessageRepeatedEnv guards the linear field scan on
-// hostile input: a message of repeated ENV fields at the reassembly bound.
+// hostile input: a 128 KiB message of repeated ENV fields.
 func BenchmarkParseSudoMessageRepeatedEnv(b *testing.B) {
-	msg := "alice : TTY=ttys001 ; " + strings.Repeat("ENV=x ; ", (sudoMaxReassembledBytes-64)/len("ENV=x ; ")) + "COMMAND=/bin/ls"
+	msg := "alice : TTY=ttys001 ; " + strings.Repeat("ENV=x ; ", ((128<<10)-64)/len("ENV=x ; ")) + "COMMAND=/bin/ls"
 	for b.Loop() {
 		if _, parseErr := parseSudoMessage(msg); parseErr != "" {
 			b.Fatalf("parse: %s", parseErr)
@@ -1820,7 +1797,6 @@ func TestSudoIncompleteNoticeMarkedAmbiguous(t *testing.T) {
 		completedBy  string
 		wantComplete bool
 	}{
-		{"truncated at the reassembly bound", sudoPendingNotice{fragments: 3, truncated: true}, sudoCompletedNextNotice, false},
 		{"reassembled across a suspected gap", sudoPendingNotice{fragments: 2, gapSuspected: true}, sudoCompletedNextNotice, false},
 		{"single part held across a suspected gap", sudoPendingNotice{fragments: 1, gapSuspected: true}, sudoCompletedSourceEnd, false},
 		{"completed by the pending bound", sudoPendingNotice{fragments: 1}, sudoCompletedPendingBound, false},
@@ -1850,8 +1826,7 @@ func TestSudoIncompleteNoticeMarkedAmbiguous(t *testing.T) {
 	}
 }
 
-// A notice's acting user, up to the reassembly bound, stays whole in the
-// envelope.
+// A notice's acting user stays whole in the envelope.
 func TestSudoNoticeHugeActingUserKeptWhole(t *testing.T) {
 	start := time.Date(2026, 10, 5, 13, 50, 12, 0, time.UTC)
 	user := strings.Repeat("a", 100<<10)

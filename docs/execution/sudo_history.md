@@ -87,7 +87,6 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. The status record keeps every other value. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
-| Reassembled message | 128 KiB | The module keeps a prefix and sets `reassembled_message_truncated`. The length and digest cover the complete message. |
 | Tracked executions | 1024 processes | The module forgets the oldest process. A later exit event of that process becomes an execution with `exit_trailer_ambiguous`. |
 
 ## Field reference
@@ -138,7 +137,7 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 **Source:** The sudo message
 
-The acting user for sudo records. Empty for the status record and for `sudo_log_line`. Cut to 4096 bytes.
+The acting user for sudo records. Empty for the status record and for `sudo_log_line`. The module keeps the full value.
 
 ### `source_path`
 
@@ -184,7 +183,7 @@ Kind of a sudo record. See Record kinds.
 
 **Source:** Derived
 
-`true` when the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
+`true` when the provider cut the raw line. It is also `true` for the last three causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
 
 ### `data.sudo_routed_count`
 
@@ -397,12 +396,11 @@ A notice is `parse_ambiguous` when its field boundaries or its command are uncer
 - A key repeats. `sudo_fields_duplicates` lists the keys.
 - The message holds more than one ` COMMAND=` text.
 - A part boundary with an `unknown` join falls in the COMMAND segment, or the command is relative and resolves against `PWD`.
-- The module cut the reassembled message at 128 KiB.
 - A malformed line or a gap control arrived while the module held the notice.
 - The source failed, or the run was cancelled, before the notice was complete.
 - The module completed the notice early at the 32-notice bound.
 
-The last four causes also set `evidence_partial: true`, whatever the number of parts.
+The last three causes also set `evidence_partial: true`, whatever the number of parts.
 
 ### `data.sudo_fields_duplicates`
 
@@ -439,19 +437,19 @@ A split notice without process identity is emitted part by part. A `COMMAND=` va
 
 **Source:** Derived
 
-Sudo records: `true` when the module reassembled more than one part. Present only when the notice had more than one part or the module cut the message.
+Sudo records: `true` when the module reassembled more than one part. Present only when the notice had more than one part.
 
 ### `data.command_fragments`
 
 **Source:** Derived
 
-Number of parts in a reassembled or truncated notice.
+Number of parts in a reassembled notice.
 
 ### `data.command_fragment_joins`
 
 **Source:** Derived
 
-Sudo records: `space` or `unknown` for each boundary between parts. `space`: sudo dropped the spaces at the break, and the module inserted one space. `unknown`: the earlier part filled its budget. sudo then cut a word, or it dropped the spaces after a word that ended at the budget. The module joins these parts with no space. Holds at most the first 1024 boundaries. Present only for a notice with more than one part, or a truncated notice.
+Sudo records: `space` or `unknown` for each boundary between parts. `space`: sudo dropped the spaces at the break, and the module inserted one space. `unknown`: the earlier part filled its budget. sudo then cut a word, or it dropped the spaces after a word that ended at the budget. The module joins these parts with no space. Holds at most the first 1024 boundaries. Present only for a notice with more than one part.
 
 ### `data.command_fragment_joins_omitted`
 
@@ -463,21 +461,13 @@ Sudo records: The number of part boundaries after the first 1024. The module doe
 
 **Source:** Derived
 
-Number of bytes in the complete reassembled message. Included for a notice with more than one part or a truncated notice.
+Number of bytes in the complete reassembled message. Included for a notice with more than one part.
 
 ### `data.reassembled_message_sha256`
 
 **Source:** Derived
 
-SHA-256 of the complete reassembled message. Included for a notice with more than one part or a truncated notice.
-
-### `data.reassembled_message_truncated`
-
-**Source:** Derived
-
-Sudo records: The retained message was cut at 128 KiB.
-
-Included only for a notice with more than one part or a truncated notice.
+SHA-256 of the complete reassembled message. Included for a notice with more than one part.
 
 ### `data.reassembled_message`
 
@@ -556,7 +546,7 @@ Reason that a continuation is orphaned. An orphan also has `evidence_partial: tr
 
 Join the records at query time. Use these rules.
 
-- Use only records that have `evidence_kind` `sudo_command`. Exit, rejection and unparsed records do not show a command run.
+- Use only records that have `evidence_kind` `sudo_command` and no `parse_error`. An unparsed entry also has `evidence_kind` `sudo_command`, but it has `parse_error` and does not show a command run. Exit and rejection records do not show a command run.
 - Do not use a record that has `parse_ambiguous`, `process_image_unverified` or a `sudo_fields.CHROOT` value. A forged line can cause these.
 - Join `command_path`, `command_path_decoded` or `command_path_resolved` to `client` of a [`tcc_grants`](../system/tcc_grants.md) `tcc_grant` record that has `client_type` 1. Use `command_path_decoded` when the path has a space.
 - Compare only absolute paths that have no `..` component.
