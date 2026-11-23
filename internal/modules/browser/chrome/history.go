@@ -52,6 +52,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	st.Add(profilesExcludedCounter, 0)
 	st.Add("row_scan_errors", 0)
 	st.Add(browser.SidecarCopyErrorsCounter, 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_history: built home list")
@@ -86,7 +87,15 @@ func streamProfileHistory(ctx context.Context, st *collection.Status, srcPath st
 		return sourceFailure(st, srcPath, stage, err)
 	}
 	log.Debug().Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_history: checking history db")
-	if _, err := os.Stat(srcPath); err != nil {
+	fi, err := os.Lstat(srcPath)
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// A symbolic link is excluded by design (R6, R18), also when its
+		// target does not exist.
+		return browser.ExcludeSymlinkPath(st, srcPath, info.username, fi, chromeProfileFields(info), func(err error) error {
+			return fail("stat", err)
+		})
+	}
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			st.Add("artifacts_excluded", 1)
 			return nil
@@ -98,10 +107,12 @@ func streamProfileHistory(ctx context.Context, st *collection.Status, srcPath st
 	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_history")
 	if err != nil {
 		log.Debug().Err(err).Str("db", srcPath).Msg("chrome_history: failed to stage temp db")
-		return fail("stage", err)
+		return fail("stage", browser.ChangedAfterLstat(err))
 	}
 	defer cleanup()
-	browser.RecordSidecarCopyErrors(st, sidecarErrs)
+	if err := browser.RecordSidecarCopyErrors(st, info.username, sidecarErrs, chromeProfileFields(info)); err != nil {
+		return err
+	}
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("chrome_history: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)

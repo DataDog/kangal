@@ -33,6 +33,18 @@ One source item or flattened aggregate. The record has no `record_kind`.
 
 File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. A file that is larger than the read limit also gives this record. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
+### `excluded_entry`
+
+One record for each artifact path that is a symbolic link: `~/Library/Safari/Downloads.plist`. Kangal does not follow a symbolic link, by design, also when its target does not exist. Fields:
+
+- `record_kind`: `excluded_entry`.
+- `path`: the path of the link.
+- `reason`: `symlink not followed`.
+- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
+- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -50,6 +62,7 @@ The module ends with one standard status record. See [Status record](../../ARCHI
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `Downloads.plist` files that do not exist.
+- `symlinks_excluded`: the number of artifact paths that are symbolic links. Each one has an `excluded_entry` record. This count does not set `partial`.
 - `downloads_emitted`: the number of download entry records.
 - `metadata_emitted`: the number of file metadata records.
 - `plist_unparsed_count`: the number of `Downloads.plist` files that did not decode. The metadata record keeps their bytes, so this count does not set `partial`.
@@ -62,7 +75,7 @@ Top-level arrays produce one record per item. For dictionaries, Kangal checks `D
 
 An open or read failure after a successful `Stat` produces a `collection_error` record and a file metadata record. A decode failure produces a file metadata record that keeps the file bytes. An unsupported scalar root produces file metadata and an `unsupported_schema` issue. A failed `Stat` produces a `collection_error` record, except for an absent file. Empty output with `partial: false` does not prove that no downloads exist.
 
-Kangal opens `Downloads.plist` without following a symbolic link, and the open file must be a regular file. A symbolic link, a FIFO or another file type gives an `open` failure, and Kangal does not read it.
+Kangal does not follow a symbolic link at `Downloads.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
 
 Kangal reads at most 8 MiB of `Downloads.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
@@ -456,6 +469,7 @@ The status record of the same run. The record keeps the file bytes, so `partial`
     "record_kind": "collection_status",
     "records_emitted": 1,
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "termination": "completed"
   }
 }

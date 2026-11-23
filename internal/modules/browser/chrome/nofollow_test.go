@@ -73,19 +73,78 @@ func TestChromeExtensionsSymlinkedFilesAreNotRead(t *testing.T) {
 	if text := recordsJSON(t, recs); strings.Contains(text, secretMarker) {
 		t.Fatalf("the output has the bytes of a symbolic link target: %s", text)
 	}
-	status := recs[len(recs)-1].Data
-	if !strings.Contains(sourceErrorFor(status, prefsPath), "symbolic link") {
-		t.Errorf("source_errors = %v, want an entry for %s that names the symbolic link", status["source_errors"], prefsPath)
-	}
+	requireExcludedLink(t, recs, prefsPath, secretPrefs)
 	var item map[string]any
+	var excluded int
 	for _, rec := range recs {
-		if rec.SourcePath == manifestPath {
+		switch {
+		case rec.SourcePath == manifestPath && rec.Data["record_kind"] == collection.ExcludedRecordKind:
+			excluded++
+			if rec.Data["symlink_target"] != secretManifest {
+				t.Errorf("manifest excluded_entry = %v, want symlink_target %s", rec.Data, secretManifest)
+			}
+		case rec.SourcePath == manifestPath:
 			item = rec.Data
+			// The mtime of the link is not a manifest mtime, so it is not
+			// the event_time.
+			if !rec.EventTime.IsZero() || rec.EventTimeDesc != "unknown (manifest.json not read)" {
+				t.Errorf("manifest record event_time = %v (%q), want no event_time for a manifest that is not read", rec.EventTime, rec.EventTimeDesc)
+			}
 		}
 	}
-	manifestErr, _ := item["manifest_error"].(string)
-	if item == nil || !strings.Contains(manifestErr, "symbolic link") || item["evidence_partial"] != true {
-		t.Errorf("manifest record = %v, want manifest_error for the symbolic link and evidence_partial", item)
+	if excluded != 1 {
+		t.Errorf("manifest excluded_entry records = %d, want 1", excluded)
+	}
+	if item == nil || item["manifest_excluded_reason"] != "symlink not followed" || item["evidence_partial"] != nil || item["extension_id"] != validExtID {
+		t.Errorf("manifest record = %v, want the extension record with manifest_excluded_reason and no evidence_partial", item)
+	}
+	requireExcludedStatus(t, recs[len(recs)-1].Data, 2)
+}
+
+// TestChromeExtensionsSymlinkedDirectoriesAreNotRead checks that Kangal
+// does not follow a symbolic link at the Extensions directory, at an
+// extension directory or at a version directory (R18). Each link is
+// excluded by design.
+func TestChromeExtensionsSymlinkedDirectoriesAreNotRead(t *testing.T) {
+	for _, level := range []string{"extensions", "extension", "not an extension ID", "version"} {
+		t.Run(level, func(t *testing.T) {
+			home := t.TempDir()
+			profile := chromeProfileDir(home)
+			writeFile(t, filepath.Join(profile, "Preferences"), `{"extensions":{"settings":{}}}`)
+			targetDir := filepath.Join(home, "elsewhere")
+			writeFile(t, filepath.Join(targetDir, validExtID, "1.0_0", "manifest.json"), `{"name":"`+secretMarker+`","version":"1"}`)
+			writeFile(t, filepath.Join(targetDir, "1.0_0", "manifest.json"), `{"name":"`+secretMarker+`","version":"1"}`)
+			writeFile(t, filepath.Join(targetDir, "manifest.json"), `{"name":"`+secretMarker+`","version":"1"}`)
+			extDir := filepath.Join(profile, "Extensions")
+			var link, target string
+			switch level {
+			case "extensions":
+				link, target = extDir, targetDir
+			case "extension":
+				link, target = filepath.Join(extDir, validExtID), filepath.Join(targetDir, validExtID)
+			case "not an extension ID":
+				link, target = filepath.Join(extDir, "Temp"), filepath.Join(targetDir, validExtID)
+			case "version":
+				link, target = filepath.Join(extDir, validExtID, "1.0_0"), filepath.Join(targetDir, "1.0_0")
+			}
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			useChromeHomes(t, home)
+
+			recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+			if err != nil {
+				t.Fatalf("Stream = %v", err)
+			}
+			if text := recordsJSON(t, recs); strings.Contains(text, secretMarker) {
+				t.Fatalf("the output has the bytes of a symbolic link target: %s", text)
+			}
+			requireExcludedLink(t, recs, link, target)
+			requireExcludedStatus(t, recs[len(recs)-1].Data, 1)
+		})
 	}
 }
 
@@ -150,13 +209,13 @@ func TestChromeExtensionsFIFOManifestDoesNotBlock(t *testing.T) {
 func TestReadExtManifestKeepsPrefixOfLargeFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "manifest.json")
 	writeFile(t, path, `{"name":"`+strings.Repeat("a", maxManifestFileBytes)+`"}`)
-	_, mtime, err := readExtManifest(path)
+	_, fi, err := readExtManifestPath(t, path)
 	var truncated *browser.TruncatedError
 	if !errors.As(err, &truncated) || len(truncated.Raw) != maxManifestFileBytes || truncated.Size != int64(maxManifestFileBytes+11) {
 		t.Fatalf("readExtManifest error = %v, want a TruncatedError that keeps %d bytes", err, maxManifestFileBytes)
 	}
-	if mtime.IsZero() {
-		t.Error("mtime is zero, want the file mtime")
+	if fi == nil || fi.ModTime().IsZero() {
+		t.Error("file info has no mtime, want the file mtime")
 	}
 }
 
@@ -197,4 +256,243 @@ func keysOf(data map[string]any) map[string]any {
 		}
 	}
 	return out
+}
+
+// TestChromeExtensionsDanglingPreferencesLink checks that a Preferences
+// link whose target does not exist does not hide the profile. The link is
+// excluded by design, and Kangal still collects the extensions on disk.
+func TestChromeExtensionsDanglingPreferencesLink(t *testing.T) {
+	home := t.TempDir()
+	profile := chromeProfileDir(home)
+	writeFile(t, filepath.Join(profile, "Extensions", validExtID, "1.0_0", "manifest.json"), `{"name":"OnDisk","version":"1"}`)
+	prefsPath := filepath.Join(profile, "Preferences")
+	missing := filepath.Join(home, "missing-prefs.json")
+	if err := os.Symlink(missing, prefsPath); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	if err != nil {
+		t.Fatalf("Stream = %v", err)
+	}
+	requireExcludedLink(t, recs, prefsPath, missing)
+	var found bool
+	for _, rec := range recs {
+		if manifest, ok := rec.Data["manifest"].(map[string]any); ok && manifest["name"] == "OnDisk" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("records = %v, want the on-disk extension of the profile", recs)
+	}
+	status := recs[len(recs)-1].Data
+	requireExcludedStatus(t, status, 1)
+	if status["profiles_count"] != 1 {
+		t.Errorf("profiles_count = %v, want 1", status["profiles_count"])
+	}
+}
+
+// TestChromeExtensionsDirectorySwappedAfterLstat checks that an Extensions,
+// extension or version directory that a symbolic link replaces after the
+// Lstat is not followed (R18). The replacement is a failed item or source
+// with opened_file_mismatch, which sets partial, and no byte of the link
+// target is in the output.
+func TestChromeExtensionsDirectorySwappedAfterLstat(t *testing.T) {
+	for _, level := range []string{"extensions", "extension", "version"} {
+		t.Run(level, func(t *testing.T) {
+			home := t.TempDir()
+			profile := chromeProfileDir(home)
+			writeFile(t, filepath.Join(profile, "Preferences"), `{"extensions":{"settings":{}}}`)
+			extDir := filepath.Join(profile, "Extensions")
+			writeFile(t, filepath.Join(extDir, validExtID, "1.0_0", "manifest.json"), `{"name":"Original","version":"1"}`)
+			targetDir := filepath.Join(home, "elsewhere")
+			writeFile(t, filepath.Join(targetDir, validExtID, "1.0_0", "manifest.json"), `{"name":"`+secretMarker+`","version":"1"}`)
+			var swap, target string
+			switch level {
+			case "extensions":
+				swap, target = extDir, targetDir
+			case "extension":
+				swap, target = filepath.Join(extDir, validExtID), filepath.Join(targetDir, validExtID)
+			case "version":
+				swap, target = filepath.Join(extDir, validExtID, "1.0_0"), filepath.Join(targetDir, validExtID, "1.0_0")
+			}
+			original := testAfterDirLstat
+			t.Cleanup(func() { testAfterDirLstat = original })
+			testAfterDirLstat = func(path string) {
+				if path != swap {
+					return
+				}
+				if err := os.Rename(swap, swap+".moved"); err != nil {
+					t.Error(err)
+				}
+				if err := os.Symlink(target, swap); err != nil {
+					t.Error(err)
+				}
+			}
+			useChromeHomes(t, home)
+
+			recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+			if err != nil {
+				t.Fatalf("Stream = %v", err)
+			}
+			if text := recordsJSON(t, recs); strings.Contains(text, secretMarker) {
+				t.Fatalf("the output has the bytes of a swapped-in directory: %s", text)
+			}
+			if text := recordsJSON(t, recs); !strings.Contains(text, "opened_file_mismatch") {
+				t.Errorf("records = %s, want an opened_file_mismatch failure", text)
+			}
+			if status := recs[len(recs)-1].Data; status["partial"] != true || status[browser.SymlinksExcludedCounter] != 0 {
+				t.Errorf("status = %v, want partial true and no excluded link", status)
+			}
+		})
+	}
+}
+
+// TestChromeExtensionsVerifiedContentsLinkIsNotFollowed checks that a
+// symbolic link at _metadata or at _metadata/verified_contents.json is not
+// followed (R18). A link must not give has_verified_contents true: the
+// record has verified_contents_note "symbolic_link", and the link becomes
+// an excluded_entry record.
+func TestChromeExtensionsVerifiedContentsLinkIsNotFollowed(t *testing.T) {
+	for _, level := range []string{"_metadata", "verified_contents.json"} {
+		t.Run(level, func(t *testing.T) {
+			prefs := `{"extensions":{"settings":{"` + validExtID + `":{"state":1,"from_webstore":true}}}}`
+			home, profile := setupProfile(t, prefs, false)
+			versionDir := filepath.Join(profile, "Extensions", validExtID, "2.0_0")
+			targetMeta := filepath.Join(home, "other-extension", "_metadata")
+			writeFile(t, filepath.Join(targetMeta, "verified_contents.json"), `{}`)
+			var link, target string
+			switch level {
+			case "_metadata":
+				link, target = filepath.Join(versionDir, "_metadata"), targetMeta
+			case "verified_contents.json":
+				if err := os.MkdirAll(filepath.Join(versionDir, "_metadata"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				link = filepath.Join(versionDir, "_metadata", "verified_contents.json")
+				target = filepath.Join(targetMeta, "verified_contents.json")
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			useChromeHomes(t, home)
+
+			recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+			if err != nil {
+				t.Fatalf("Stream = %v", err)
+			}
+			requireExcludedLink(t, recs, link, target)
+			var item map[string]any
+			for _, rec := range recs {
+				if rec.Data["extension_id"] == validExtID && rec.Data["record_kind"] == nil {
+					item = rec.Data
+				}
+			}
+			if item == nil {
+				t.Fatalf("no extension record in %v", recs)
+			}
+			if item["has_verified_contents"] != false || item["verified_contents_note"] != "symbolic_link" {
+				t.Errorf("extension record has_verified_contents = %v, verified_contents_note = %v, want false and %q", item["has_verified_contents"], item["verified_contents_note"], "symbolic_link")
+			}
+			requireExcludedStatus(t, recs[len(recs)-1].Data, 1)
+		})
+	}
+}
+
+// TestChromeExtensionsMetadataSwappedAfterLstat checks that a _metadata
+// directory that a symbolic link replaces after the Lstat is a failed
+// source with opened_file_mismatch, which sets partial. The extension
+// record keeps the stat error.
+func TestChromeExtensionsMetadataSwappedAfterLstat(t *testing.T) {
+	prefs := `{"extensions":{"settings":{"` + validExtID + `":{"state":1,"from_webstore":true}}}}`
+	home, profile := setupProfile(t, prefs, true)
+	metaDir := filepath.Join(profile, "Extensions", validExtID, "2.0_0", "_metadata")
+	targetMeta := filepath.Join(home, "other-extension", "_metadata")
+	writeFile(t, filepath.Join(targetMeta, "verified_contents.json"), `{}`)
+	original := testAfterDirLstat
+	t.Cleanup(func() { testAfterDirLstat = original })
+	testAfterDirLstat = func(path string) {
+		if path != metaDir {
+			return
+		}
+		if err := os.Rename(metaDir, metaDir+".moved"); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(targetMeta, metaDir); err != nil {
+			t.Error(err)
+		}
+	}
+	useChromeHomes(t, home)
+
+	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+	if err != nil {
+		t.Fatalf("Stream = %v", err)
+	}
+	var item map[string]any
+	for _, rec := range recs {
+		if rec.Data["extension_id"] == validExtID && rec.Data["record_kind"] == nil {
+			item = rec.Data
+		}
+	}
+	if item == nil || item["has_verified_contents"] != false || item["verified_contents_note"] != "stat_error" {
+		t.Errorf("extension record = %v, want has_verified_contents false and verified_contents_note stat_error", item)
+	}
+	if text := recordsJSON(t, recs); !strings.Contains(text, "opened_file_mismatch") {
+		t.Errorf("records = %s, want an opened_file_mismatch failure", text)
+	}
+	if status := recs[len(recs)-1].Data; status["partial"] != true {
+		t.Errorf("status = %v, want partial true", status)
+	}
+}
+
+// TestChromeExtensionsLinkedDirectoryKeepsPreferences checks that an
+// extension whose files are behind an excluded symbolic link still gives
+// its Preferences record, and that the record does not claim that the
+// extension has no on-disk files.
+func TestChromeExtensionsLinkedDirectoryKeepsPreferences(t *testing.T) {
+	for _, level := range []string{"extensions", "extension", "version"} {
+		t.Run(level, func(t *testing.T) {
+			home := t.TempDir()
+			profile := chromeProfileDir(home)
+			writeFile(t, filepath.Join(profile, "Preferences"), `{"extensions":{"settings":{"`+validExtID+`":{"state":1,"from_webstore":true}}}}`)
+			targetDir := filepath.Join(home, "elsewhere")
+			writeFile(t, filepath.Join(targetDir, validExtID, "1.0_0", "manifest.json"), `{"name":"x","version":"1"}`)
+			extDir := filepath.Join(profile, "Extensions")
+			var link, target string
+			switch level {
+			case "extensions":
+				link, target = extDir, targetDir
+			case "extension":
+				link, target = filepath.Join(extDir, validExtID), filepath.Join(targetDir, validExtID)
+			case "version":
+				link, target = filepath.Join(extDir, validExtID, "1.0_0"), filepath.Join(targetDir, validExtID, "1.0_0")
+			}
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			useChromeHomes(t, home)
+
+			recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
+			if err != nil {
+				t.Fatalf("Stream = %v", err)
+			}
+			var item map[string]any
+			for _, rec := range recs {
+				if rec.Data["extension_id"] == validExtID && rec.Data["record_kind"] == nil {
+					item = rec.Data
+				}
+			}
+			if item == nil || item["state"] != 1 {
+				t.Fatalf("records = %v, want the Preferences record of the extension", recs)
+			}
+			if _, ok := item["has_on_disk_files"]; ok || item["manifest_excluded_reason"] != browser.SymlinkExcludedReason || item["verified_contents_note"] != "symbolic_link" {
+				t.Errorf("extension record = %v, want no has_on_disk_files, manifest_excluded_reason %q and verified_contents_note symbolic_link", item, browser.SymlinkExcludedReason)
+			}
+			requireExcludedLink(t, recs, link, target)
+		})
+	}
 }

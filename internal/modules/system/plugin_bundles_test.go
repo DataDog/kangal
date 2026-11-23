@@ -669,3 +669,85 @@ func TestPluginEvidenceErrorLogsWithModulePrefix(t *testing.T) {
 		t.Errorf("log = %s, want the module name prefix", logs.String())
 	}
 }
+
+// A cancellation during an enrichment step is not a failed enrichment
+// (R12, R20): the bundle is not counted in enrichment_failed_count, and the
+// record is partial because the run stopped.
+func TestSharedPluginBundleCancelledEnrichmentIsNotAFailure(t *testing.T) {
+	for _, step := range []string{"signing", "assess", "hash"} {
+		t.Run(step, func(t *testing.T) {
+			root := prefTestRoot(t)
+			path := prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+			file, err := openPluginPath(t.Context(), path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity, err := pluginDescriptorIdentity(file)
+			_ = file.Close() // Read-only fixture descriptor.
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sha := &prefTestSHA{}
+			signer := &prefTestSign{}
+			var assess func(context.Context, string, map[string]any) error
+			switch step {
+			case "signing":
+				signer.inspect = func(string) (collection.CodeSignResult, error) {
+					cancel()
+					return collection.CodeSignResult{}, fmt.Errorf("codesign: %w", context.Canceled)
+				}
+			case "assess":
+				assess = func(context.Context, string, map[string]any) error {
+					cancel()
+					return fmt.Errorf("assess: %w", context.Canceled)
+				}
+			case "hash":
+				// Cancel in the hash step, so the earlier steps run.
+				sha.beforeDigest = cancel
+				sha.digestErr = fmt.Errorf("digest: %w", context.Canceled)
+			}
+			data, enrichmentFailed := inspectPluginBundle(ctx, "test_plugins", path, identity, sha, signer, assess)
+			if enrichmentFailed {
+				t.Errorf("enrichmentFailed = true, want false for a cancellation")
+			}
+			if data["evidence_partial"] != true {
+				t.Errorf("evidence_partial = %v, want true after a cancellation", data["evidence_partial"])
+			}
+			if step == "hash" {
+				if len(sha.observed) != 1 {
+					t.Errorf("observed = %q, want the executable once", sha.observed)
+				}
+				if errs, _ := data["errors"].([]string); !slices.Contains(errs, "digest: context canceled") {
+					t.Errorf("errors = %q, want the digest error", errs)
+				}
+			}
+		})
+	}
+}
+
+// The errors of a joined error are kept as separate entries, also when
+// another error wraps the joined error.
+func TestPluginEnrichmentErrorSplitsWrappedJoinedError(t *testing.T) {
+	data := map[string]any{"errors": []string{}}
+	err := fmt.Errorf("signing: %w", errors.Join(errors.New("first"), errors.New("second")))
+	if !pluginEnrichmentError("test_plugins", data, err) {
+		t.Fatal("pluginEnrichmentError = false, want true")
+	}
+	if got := data["errors"].([]string); !slices.Equal(got, []string{"first", "second"}) {
+		t.Errorf("errors = %q, want [first second]", got)
+	}
+}
+
+// A record whose errors value is not a []string does not panic: the module
+// keeps the old value and adds the new text.
+func TestPluginErrorListToleratesAnotherType(t *testing.T) {
+	data := map[string]any{"errors": "replaced by a callback"}
+	pluginEnrichmentError("test_plugins", data, errors.New("enrichment"))
+	pluginEvidenceError("test_plugins", data, errors.New("evidence"))
+	got, ok := data["errors"].([]string)
+	if !ok || !slices.Contains(got, "enrichment") || !slices.Contains(got, "evidence") || !slices.Contains(got, "replaced by a callback") {
+		t.Errorf("errors = %#v, want the old value and both texts", data["errors"])
+	}
+}

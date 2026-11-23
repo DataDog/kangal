@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
@@ -143,7 +145,165 @@ func TestSafariDownloadsSymlinkedPlistIsNotFollowed(t *testing.T) {
 	if status["downloads_emitted"] != 0 {
 		t.Errorf("downloads_emitted = %v, want 0: the module followed the symbolic link", status["downloads_emitted"])
 	}
-	checkFailedSource(t, recs, status, path, "open")
+	checkExcludedLink(t, recs, status, path, target)
+}
+
+// checkExcludedLink checks that path is a symbolic link to target that is
+// excluded by design: one excluded_entry record that names the link and its
+// target, symlinks_excluded 1, no collection_error record, no source_errors
+// and no partial. It returns the excluded_entry data.
+func checkExcludedLink(t *testing.T, recs []types.Record, status map[string]any, path, target string) map[string]any {
+	t.Helper()
+	if errs := errorRecords(recs); len(errs) != 0 {
+		t.Errorf("collection_error records = %v, want none: a symbolic link is excluded by design", errs)
+	}
+	var excluded []map[string]any
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ExcludedRecordKind {
+			excluded = append(excluded, rec.Data)
+		}
+	}
+	if len(excluded) != 1 || excluded[0]["path"] != path || excluded[0]["symlink_target"] != target || excluded[0]["reason"] != "symlink not followed" {
+		t.Fatalf("excluded_entry records = %v, want one for %s with symlink_target %s", excluded, path, target)
+	}
+	if status["symlinks_excluded"] != 1 || status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("status symlinks_excluded=%v partial=%v source_errors=%v, want 1, false and none",
+			status["symlinks_excluded"], status["partial"], status["source_errors"])
+	}
+	return excluded[0]
+}
+
+// safariLinkFixture makes ~/Library/Safari/Downloads.plist in home a
+// symbolic link to target and returns the link path and its Lstat size.
+func safariLinkFixture(t *testing.T, home, target string) (string, int64) {
+	t.Helper()
+	path := filepath.Join(home, "Library", "Safari", "Downloads.plist")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	link, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, link.Size()
+}
+
+// linkMetadata checks that the excluded_entry data of a link has the size
+// of the link, not of the link target.
+func linkMetadata(t *testing.T, excluded map[string]any, linkSize int64) {
+	t.Helper()
+	if size, _ := excluded["link_size_bytes"].(int64); size != linkSize || excluded["link_mod_time"] == nil || excluded["link_mode"] == nil {
+		t.Errorf("excluded_entry link_size_bytes=%v link_mod_time=%v link_mode=%v, want %d, the size of the link, and the link metadata",
+			excluded["link_size_bytes"], excluded["link_mod_time"], excluded["link_mode"], linkSize)
+	}
+}
+
+// A symbolic link whose target does not exist is not an absent artifact.
+// Kangal does not follow the link, by design: the link is excluded and the
+// excluded_entry record describes the link.
+func TestSafariDownloadsDanglingSymlinkIsNotAbsent(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, "missing.plist")
+	path, linkSize := safariLinkFixture(t, home, target)
+	withSafariHomes(t, home)
+
+	recs, status := collectValid(t, downloadsModule{})
+	if status["artifacts_excluded"] != 0 {
+		t.Errorf("artifacts_excluded = %v, want 0: a dangling link is not an absent file", status["artifacts_excluded"])
+	}
+	linkMetadata(t, checkExcludedLink(t, recs, status, path, target), linkSize)
+}
+
+// The excluded_entry record of a symbolic link describes the link, not its
+// target.
+func TestSafariDownloadsSymlinkMetadataDescribesTheLink(t *testing.T) {
+	home := t.TempDir()
+	target := writeSafariFile(t, home, "elsewhere.plist", strings.Repeat("x", 4096))
+	path, linkSize := safariLinkFixture(t, home, target)
+	withSafariHomes(t, home)
+
+	recs, status := collectValid(t, downloadsModule{})
+	linkMetadata(t, checkExcludedLink(t, recs, status, path, target), linkSize)
+}
+
+// A plist that becomes a symbolic link after the Lstat of statArtifact is
+// not excluded: the open refuses the link, and the failure is an
+// opened_file_mismatch failed source that sets partial.
+func TestSafariPlistLinkAfterLstatIsMismatch(t *testing.T) {
+	home := t.TempDir()
+	path := writeSafariFile(t, home, "Safari/Downloads.plist", "x")
+	target := writeSafariFile(t, home, "elsewhere.plist", "y")
+	withSafariHomes(t, home)
+	r := newSafariRun(nil, downloadsModuleName, "host", func(types.Record) error { return nil })
+	fi, ok, err := r.statArtifact(path, "user")
+	if !ok || err != nil || fi == nil {
+		t.Fatalf("statArtifact = %v, %v, %v, want the regular file", fi, ok, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	_, _, readErr := decodePlist(path)
+	var recs []types.Record
+	r = newSafariRun(nil, downloadsModuleName, "host", func(rec types.Record) error { recs = append(recs, rec); return nil })
+	if err := r.plistFailure(path, readErr, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.Finish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	status := recs[len(recs)-1].Data
+	errs := errorRecords(recs)
+	if len(errs) != 1 || !strings.Contains(errs[0].Data["error"].(string), "opened_file_mismatch") || status["partial"] != true {
+		t.Errorf("records = %v, want one opened_file_mismatch collection_error and partial", recs)
+	}
+}
+
+// TestSafariSymlinkedArtifactsAreExcluded checks each Safari module: a
+// symbolic link at an artifact path is excluded by design, and the bytes of
+// the link target are not in any record.
+func TestSafariSymlinkedArtifactsAreExcluded(t *testing.T) {
+	const secret = "LINK-TARGET-SECRET-41c2"
+	for _, tc := range []struct {
+		name string
+		rel  string
+		mod  registry.Module
+	}{
+		{"downloads", "Safari/Downloads.plist", downloadsModule{}},
+		{"history", "Safari/History.db", module{}},
+		{"extensions plist", "Safari/Extensions/Extensions.plist", extensionsModule{}},
+		{"extensions directory", "Safari/Extensions", extensionsModule{}},
+		{"push notifications", "Safari/PushNotifications.plist", notificationsModule{}},
+		{"per-site preferences", "Safari/PerSitePreferences.db", notificationsModule{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			target := writeSafariFile(t, home, "elsewhere", secret)
+			path := filepath.Join(home, "Library", tc.rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			withSafariHomes(t, home)
+
+			recs, status := collectValid(t, tc.mod)
+			for _, rec := range recs {
+				for _, v := range rec.Data {
+					if s, ok := v.(string); ok && strings.Contains(s, secret) {
+						t.Fatalf("record %v has the bytes of the link target", rec.Data)
+					}
+				}
+			}
+			checkExcludedLink(t, recs, status, path, target)
+		})
+	}
 }
 
 func TestSafariDownloadsContainerNotArrayKeepsDictionary(t *testing.T) {
@@ -248,8 +408,7 @@ func TestSafariNotificationsSidecarCopyFailureIsRecorded(t *testing.T) {
 		`CREATE TABLE preference_values(preference TEXT, value TEXT, domain TEXT);`,
 		`INSERT INTO preference_values VALUES('PushNotifications', 'allow', 'example.com');`,
 	)
-	target := writeSafariFile(t, home, "elsewhere", "shm")
-	if err := os.Symlink(target, path+"-shm"); err != nil {
+	if err := unix.Mkfifo(path+"-shm", 0o600); err != nil {
 		t.Fatal(err)
 	}
 	withSafariHomes(t, home)
@@ -266,8 +425,7 @@ func TestSafariHistorySidecarCopyFailureIsRecorded(t *testing.T) {
 	home := t.TempDir()
 	writeSafariHistory(t, home)
 	path := filepath.Join(home, "Library", "Safari", "History.db")
-	target := writeSafariFile(t, home, "elsewhere", "wal")
-	if err := os.Symlink(target, path+"-wal"); err != nil {
+	if err := unix.Mkfifo(path+"-wal", 0o600); err != nil {
 		t.Fatal(err)
 	}
 	withSafariHomes(t, home)
@@ -277,6 +435,32 @@ func TestSafariHistorySidecarCopyFailureIsRecorded(t *testing.T) {
 	if status["sidecar_copy_errors"] != 1 || status["partial"] != true || len(issues) != 1 ||
 		issues[0]["kind"] != "sidecar_copy" || issues[0]["path"] != path+"-wal" {
 		t.Errorf("status = %v, want sidecar_copy_errors 1, partial and one sidecar_copy issue", status)
+	}
+}
+
+// A sidecar that is a symbolic link is excluded by design: it is not
+// copied, the database rows are still collected, and the status is not
+// partial.
+func TestSafariHistorySidecarSymlinkIsExcluded(t *testing.T) {
+	home := t.TempDir()
+	writeSafariHistory(t, home)
+	path := filepath.Join(home, "Library", "Safari", "History.db")
+	target := writeSafariFile(t, home, "elsewhere", "wal")
+	if err := os.Symlink(target, path+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+	withSafariHomes(t, home)
+
+	recs, status := collectValid(t, module{})
+	var data []types.Record
+	for _, rec := range recs {
+		if rec.Data["record_kind"] != collection.ExcludedRecordKind {
+			data = append(data, rec)
+		}
+	}
+	checkExcludedLink(t, recs, status, path+"-wal", target)
+	if status["sidecar_copy_errors"] != 0 || status["visits_emitted"] != 1 || len(data) != 1 {
+		t.Errorf("status = %v, want sidecar_copy_errors 0 and the visit of the database", status)
 	}
 }
 

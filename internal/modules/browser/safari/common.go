@@ -15,6 +15,7 @@ import (
 	plist "howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -30,7 +31,18 @@ const maxPlistFileBytes = 8 << 20 // BOUNDS: bytes read from one plist file
 // the bytes read. A decode failure is a *browser.UnparsedError that keeps
 // the bytes (R16).
 func decodePlist(path string) (any, []byte, error) {
-	raw, _, err := browser.ReadRegularNoFollow(path, maxPlistFileBytes)
+	return decodeRead(browser.ReadRegularNoFollow(path, maxPlistFileBytes))
+}
+
+// decodePlistAt is decodePlist for the entry name of the open directory
+// dir. baseline is the caller's Lstat of the entry: the file must be that
+// file before Kangal reads a byte.
+func decodePlistAt(dir *os.File, name string, baseline os.FileInfo) (any, []byte, error) {
+	return decodeRead(safefile.ReadRegularAt(dir, name, baseline, maxPlistFileBytes))
+}
+
+// decodeRead decodes the bytes of a read.
+func decodeRead(raw []byte, _ os.FileInfo, err error) (any, []byte, error) {
 	if err != nil {
 		return nil, raw, err
 	}

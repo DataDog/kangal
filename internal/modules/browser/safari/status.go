@@ -10,11 +10,13 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -55,11 +57,42 @@ func (r *safariRun) counted(counter string) func(types.Record) error {
 	return func(rec types.Record) error { return r.emitCounted(counter, rec) }
 }
 
-// statArtifact reports whether path exists. An absent path adds 1 to
-// artifacts_excluded. Any other stat error is a failed source.
-func (r *safariRun) statArtifact(path string) (os.FileInfo, bool, error) {
-	fi, err := os.Stat(path)
+// statArtifact reports whether path exists and is not a symbolic link. It
+// does not follow a symbolic link at path (R18). A symbolic link is excluded
+// by design, also when its target does not exist: it becomes an
+// excluded_entry record with the link target, counts in symlinks_excluded
+// and does not set partial. A link that changes after the Lstat is a failed
+// source marked opened_file_mismatch. An absent path adds 1 to artifacts_excluded. Any
+// other Lstat error is a failed source. ok is false for an absent path, a
+// symbolic link and a failed Lstat; err is then only a sink error.
+func (r *safariRun) statArtifact(path, username string) (fi os.FileInfo, ok bool, err error) {
+	fi, err = os.Lstat(path)
 	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, false, browser.ExcludeSymlinkPath(r.st, path, username, fi, nil, func(err error) error {
+				return r.sourceFailed(path, "stat", err)
+			})
+		}
+		return fi, true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		r.st.Add("artifacts_excluded", 1)
+		return nil, false, nil
+	}
+	return nil, false, r.sourceFailed(path, "stat", err)
+}
+
+// statArtifactAt is statArtifact for the entry name of the open directory
+// dir. It runs the Lstat and reads a link target relative to dir.
+func (r *safariRun) statArtifactAt(dir *os.File, name, username string) (fi os.FileInfo, ok bool, err error) {
+	path := filepath.Join(dir.Name(), name)
+	fi, err = safefile.LstatAt(dir, name)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, false, browser.ExcludeSymlinkAt(r.st, dir, name, username, fi, nil, func(err error) error {
+				return r.sourceFailed(path, "stat", err)
+			})
+		}
 		return fi, true, nil
 	}
 	if errors.Is(err, fs.ErrNotExist) {
@@ -71,8 +104,12 @@ func (r *safariRun) statArtifact(path string) (os.FileInfo, bool, error) {
 
 // sourceFailed records a failed source (R1). The source is the path.
 // st.SourceFailure writes the error to source_errors and emits a
-// collection_error record. It returns only a sink error.
+// collection_error record. A path that statArtifact saw as a file that is
+// not a symbolic link, but that the open saw as a symbolic link or as
+// another file, gives an opened_file_mismatch error text. It returns only a
+// sink error.
 func (r *safariRun) sourceFailed(path, stage string, err error) error {
+	err = browser.ChangedAfterLstat(err)
 	log.Debug().Err(err).Str("path", path).Str("stage", stage).Msg(r.module + ": source failed")
 	return r.st.SourceFailure(path, path, stage, err)
 }

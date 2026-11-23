@@ -61,7 +61,7 @@ A source that failed as a whole: a database, `dscl` or the `/Users` listing. The
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields and the shared Unified Log fields.
+The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields, and [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider) for the shared Unified Log fields.
 
 This module adds:
 

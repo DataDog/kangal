@@ -47,3 +47,9 @@ func profileFailureReporter(st *collection.Status) func(profileInfo, profileFail
 		return sourceFailure(st, failure.path, "profile_discovery", failure.err)
 	}
 }
+
+// chromeProfileFields returns the chrome_profile key of an excluded_entry
+// record for an artifact of the profile of info.
+func chromeProfileFields(info profileInfo) map[string]any {
+	return map[string]any{"chrome_profile": map[string]any{"directory": info.profileName, "browser": info.browserName}}
+}

@@ -12,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -156,9 +159,7 @@ func TestChromeCookiesSidecarCopyFailureIsRecorded(t *testing.T) {
 	profile := writeChromeProfile(t, home, "Default", map[string]any{})
 	cookies := filepath.Join(profile, "Cookies")
 	writeFile(t, cookies, "not a database")
-	target := filepath.Join(home, "elsewhere")
-	writeFile(t, target, "wal")
-	if err := os.Symlink(target, cookies+"-wal"); err != nil {
+	if err := unix.Mkfifo(cookies+"-wal", 0o600); err != nil {
 		t.Fatal(err)
 	}
 	useChromeHomes(t, home)
@@ -206,9 +207,7 @@ func TestChromeHistorySidecarCopyFailureIsRecorded(t *testing.T) {
 	profile := writeChromeProfile(t, home, "Default", map[string]any{})
 	history := filepath.Join(profile, "History")
 	writeFile(t, history, "not a database")
-	target := filepath.Join(home, "elsewhere")
-	writeFile(t, target, "journal")
-	if err := os.Symlink(target, history+"-journal"); err != nil {
+	if err := unix.Mkfifo(history+"-journal", 0o600); err != nil {
 		t.Fatal(err)
 	}
 	useChromeHomes(t, home)
@@ -221,5 +220,81 @@ func TestChromeHistorySidecarCopyFailureIsRecorded(t *testing.T) {
 	}
 	if status["sidecar_copy_errors"] != 1 || status["partial"] != true || !found {
 		t.Errorf("status = %v, want sidecar_copy_errors 1, partial and a sidecar_copy issue", status)
+	}
+}
+
+// TestChromeSQLiteSymlinksAreExcluded checks chrome_history and
+// chrome_cookies: a symbolic link at the database or at a sidecar is
+// excluded by design (R6, R18). Kangal does not read the link target. A
+// sidecar link does not stop the read of the database: the row of the
+// database is still written, and the run is not partial.
+func TestChromeSQLiteSymlinksAreExcluded(t *testing.T) {
+	const secret = "LINK-TARGET-SECRET-9d01"
+	historySchema := []string{
+		`CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, last_visit_time INTEGER)`,
+		`CREATE TABLE visits(id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER)`,
+		`INSERT INTO urls(id, url, last_visit_time) VALUES(1, 'https://example.com', 13217451500000000)`,
+		`INSERT INTO visits(id, url, visit_time, transition) VALUES(1, 1, 13217451500000000, 1)`,
+	}
+	cookiesSchema := []string{
+		`CREATE TABLE cookies(creation_utc INTEGER, host_key TEXT, name TEXT, value TEXT)`,
+		`INSERT INTO cookies VALUES(13217451500000000, 'example.com', 'n', 'v')`,
+	}
+	for _, tc := range []struct {
+		name, db, suffix string
+		mod              registry.Module
+		// schema fills the database for a sidecar case. emitted is the
+		// counter of the database rows.
+		schema   []string
+		emitted  string
+		dangling bool
+		// absent is the count of the other databases of the module, which
+		// do not exist in the fixture.
+		absent int
+	}{
+		{name: "history database", db: "History", mod: module{}, emitted: "visits_emitted"},
+		{name: "history wal", db: "History", suffix: "-wal", mod: module{}, schema: historySchema, emitted: "visits_emitted"},
+		{name: "history dangling", db: "History", mod: module{}, emitted: "visits_emitted", dangling: true},
+		{name: "cookies database", db: "Cookies", mod: cookiesModule{}, emitted: "cookies_emitted", absent: 2},
+		{name: "cookies journal", db: "Cookies", suffix: "-journal", mod: cookiesModule{}, schema: cookiesSchema, emitted: "cookies_emitted", absent: 2},
+		{name: "cookies dangling", db: "Cookies", mod: cookiesModule{}, emitted: "cookies_emitted", dangling: true, absent: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			profile := writeChromeProfile(t, home, "Default", map[string]any{})
+			db := filepath.Join(profile, tc.db)
+			target := filepath.Join(home, "elsewhere")
+			if !tc.dangling {
+				writeFile(t, target, secret)
+			}
+			if tc.suffix != "" {
+				writeSQLiteFixture(t, db, tc.schema...)
+			}
+			if err := os.Symlink(target, db+tc.suffix); err != nil {
+				t.Fatal(err)
+			}
+			useChromeHomes(t, home)
+
+			recs, err := collectTestRecords(t, t.Context(), tc.mod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if text := recordsJSON(t, recs); strings.Contains(text, secret) {
+				t.Fatalf("the output has the bytes of the link target: %s", text)
+			}
+			requireExcludedLink(t, recs, db+tc.suffix, target)
+			status := recs[len(recs)-1].Data
+			if status["sidecar_copy_errors"] != 0 || status["artifacts_excluded"] != tc.absent {
+				t.Errorf("status = %v, want no sidecar_copy_errors and artifacts_excluded %d", status, tc.absent)
+			}
+			requireExcludedStatus(t, status, 1)
+			wantRows := 0
+			if tc.suffix != "" {
+				wantRows = 1
+			}
+			if status[tc.emitted] != wantRows {
+				t.Errorf("%s = %v, want %d", tc.emitted, status[tc.emitted], wantRows)
+			}
+		})
 	}
 }

@@ -50,7 +50,8 @@ database that Kangal could not stat, copy, open or query.
 ### `excluded_entry`
 
 One record for each symlinked profile directory. Kangal does not follow
-profile symlinks, so the profile is out of scope by design. Refer to
+profile symlinks, so the profile is out of scope by design. There is also one
+record for each artifact path that is a symbolic link: the History database or one of its `-wal`, `-shm` and `-journal` sidecars. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `collection_status`
@@ -99,7 +100,7 @@ Discovery uses standard Chrome-family roots and requires `Preferences`. An unrea
 root becomes a `collection_error` record, and a linked profile directory
 becomes an `excluded_entry` record. Custom paths are outside this search.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available. This reference uses source
 and tests. No current live provenance record is available for this example.
@@ -581,6 +582,22 @@ One record for each symlinked profile directory. The record does not set
 | `data.path` | Path of the symlinked profile directory |
 | `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
 
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
+| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
+
 ### `collection_status`
 
 The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
@@ -590,6 +607,9 @@ This module adds:
 - `profiles_count`: profiles that the module processed.
 - `profiles_excluded`: symlinked profile directories that the module does
   not follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
 - `visits_emitted`: written visit records.
 - `artifacts_excluded`: profiles without a History database.
 - `row_scan_errors`: joined rows that SQLite could not scan. A value above 0
@@ -687,6 +707,7 @@ values. One source failed, so `partial` is `true`.
     "profiles_excluded": 0,
     "row_scan_errors": 0,
     "sidecar_copy_errors": 0,
+    "symlinks_excluded": 0,
     "visits_emitted": 25110,
     "partial": true,
     "record_kind": "collection_status",

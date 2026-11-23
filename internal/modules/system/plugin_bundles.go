@@ -191,9 +191,7 @@ func pluginEvidenceError(module string, data map[string]any, err error) {
 		return
 	}
 	data["evidence_partial"] = true
-	if !slices.Contains(data["errors"].([]string), err.Error()) {
-		data["errors"] = append(data["errors"].([]string), err.Error())
-	}
+	addPluginError(data, err.Error())
 	// The error text can quote plist or tool output (ACQ-9): it stays in the
 	// record's errors list, and the log gets a constant error.
 	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin evidence is partial")
@@ -209,16 +207,36 @@ func pluginEnrichmentError(module string, data map[string]any, err error) bool {
 		return false
 	}
 	errs := []error{err}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+	// errors.As also finds a joined error that another error wraps.
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
 		errs = joined.Unwrap()
 	}
 	for _, e := range errs {
-		if e != nil && !slices.Contains(data["errors"].([]string), e.Error()) {
-			data["errors"] = append(data["errors"].([]string), e.Error())
+		if e != nil {
+			addPluginError(data, e.Error())
 		}
 	}
 	log.Debug().Err(errPluginEnrichmentLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin enrichment failed")
 	return true
+}
+
+// addPluginError adds text to the record errors list once. An assess
+// callback gets the same map, so the list can have another type: the old
+// value is then kept as the first entry, and the module does not panic.
+func addPluginError(data map[string]any, text string) {
+	var list []string
+	switch v := data["errors"].(type) {
+	case []string:
+		list = v
+	case nil:
+	default:
+		list = []string{fmt.Sprint(v)}
+	}
+	if !slices.Contains(list, text) {
+		list = append(list, text)
+	}
+	data["errors"] = list
 }
 
 // errPluginEnrichmentLogged is the constant error logged for a failed
@@ -329,6 +347,12 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 	}
 	result, signErr := signing.InspectBundle(ctx, path)
 	data["code_signing"] = map[string]any{"authority_chain_present": result.Signed, "authorities": result.Authorities, "identifier": result.Identifier, "team_id": result.TeamID, "source": result.Source}
+	if collection.CancelledFailure(ctx, signErr) {
+		// A cancellation is not a failed enrichment (R12): the run
+		// stopped, so the record is partial.
+		pluginEvidenceError(module, data, signErr)
+		return data, enrichmentFailed
+	}
 	enrichmentFailed = pluginEnrichmentError(module, data, signErr) || enrichmentFailed
 	if result.Error != "" && (signErr == nil || result.Error != signErr.Error()) {
 		enrichmentFailed = pluginEnrichmentError(module, data, errors.New(result.Error)) || enrichmentFailed
@@ -340,7 +364,12 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 		return data, enrichmentFailed
 	}
 	if assess != nil {
-		enrichmentFailed = pluginEnrichmentError(module, data, assess(ctx, path, data)) || enrichmentFailed
+		assessErr := assess(ctx, path, data)
+		if collection.CancelledFailure(ctx, assessErr) {
+			pluginEvidenceError(module, data, assessErr)
+			return data, enrichmentFailed
+		}
+		enrichmentFailed = pluginEnrichmentError(module, data, assessErr) || enrichmentFailed
 	}
 	finalBundleErr, finalPlistErr, finalExecutableErr := verifyPluginSources(ctx, path, identity, plistPath, plistIdentity, executableReference, executableVerified)
 	pluginEvidenceError(module, data, finalBundleErr)
@@ -387,7 +416,7 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 	}
 	digest, err := sha.Digest(ctx, reference)
 	if err != nil {
-		if ctx.Err() != nil {
+		if collection.CancelledFailure(ctx, err) {
 			pluginEvidenceError(module, data, err)
 			return reference, false, false
 		}

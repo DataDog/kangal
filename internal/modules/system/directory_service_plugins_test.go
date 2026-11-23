@@ -320,7 +320,10 @@ func TestDirectoryPluginsFailures(t *testing.T) {
 			if len(data[0].Data["errors"].([]string)) == 0 {
 				t.Fatal("no error evidence")
 			}
-			pluginTestStatus(t, records)
+			status := pluginTestStatus(t, records)
+			if kind == "signing_error" && (status["enrichment_failed_count"] != 1 || status["partial"] != false) {
+				t.Errorf("status enrichment_failed_count/partial = %v/%v, want 1/false", status["enrichment_failed_count"], status["partial"])
+			}
 		})
 	}
 }
@@ -696,7 +699,7 @@ func TestStatusContractDirectoryServicePlugins(t *testing.T) {
 	m := emptyDirectoryPluginsModule()
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	status := statustest.Completed(t, "directory_service_plugins", m, run)
-	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "command_errors"} {
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
 		if status.Data[key] != 0 {
 			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
 		}

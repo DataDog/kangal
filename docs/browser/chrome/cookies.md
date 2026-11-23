@@ -60,7 +60,8 @@ database that Kangal could not stat, copy, open or query.
 ### `excluded_entry`
 
 One record for each symlinked profile directory. Kangal does not follow
-profile symlinks, so the profile is out of scope by design. Refer to
+profile symlinks, so the profile is out of scope by design. There is also one
+record for each artifact path that is a symbolic link: a cookie database or one of its `-wal`, `-shm` and `-journal` sidecars. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `collection_status`
@@ -99,13 +100,15 @@ in `row_scan_errors`. When evidence is missing, the status record has
 `partial: true`. Empty output with `partial: false` does not prove an empty
 cookie database: a profile outside the search paths is not read.
 
-Profile discovery requires a `Preferences` file in a standard browser directory.
+Profile discovery requires a `Preferences` entry in a standard browser directory.
+A symbolic link at `Preferences` also marks a profile, also when its target
+does not exist.
 An unreadable browser root becomes a `collection_error` record. A linked
 profile directory becomes an `excluded_entry` record. Custom
 profile paths are outside this search. These records alone do not show a person
 visited a host or that a cookie gives access to a session.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A sidecar that exists but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available for this page. The field
 reference below uses the module source. No current live provenance record is available for these examples.
@@ -563,6 +566,22 @@ One record for each symlinked profile directory. The record does not set
 | `data.path` | Path of the symlinked profile directory |
 | `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
 
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
+| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
+
 ### `collection_status`
 
 The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
@@ -572,6 +591,9 @@ This module adds:
 - `profiles_count`: profiles that the module processed.
 - `profiles_excluded`: symlinked profile directories that the module does
   not follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
 - `cookies_emitted`: written cookie records.
 - `artifacts_excluded`: cookie databases that are absent from a profile.
 - `row_scan_errors`: cookie rows that SQLite could not scan. A value above 0
@@ -691,6 +713,7 @@ values. One source failed, so `partial` is `true`.
       "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies": "stage: open /Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies: operation not permitted"
     },
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "termination": "completed"
   }
 }

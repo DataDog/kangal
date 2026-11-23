@@ -50,6 +50,7 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 	r.st.Add(unparsedPlistCounter, 0)
 	r.st.Add("preferences_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
+	r.st.Add(browser.SymlinksExcludedCounter, 0)
 	r.st.Add("row_scan_errors", 0)
 	r.st.Add(browser.SidecarCopyErrorsCounter, 0)
 	r.st.Add("table_errors", 0)
@@ -73,7 +74,7 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 // record keeps them (R16). Only sink errors are returned.
 func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "PushNotifications.plist")
-	fi, ok, err := r.statArtifact(plistPath)
+	fi, ok, err := r.statArtifact(plistPath, username)
 	if !ok {
 		return err
 	}
@@ -153,7 +154,7 @@ func streamPlistArray(items []any, path string, hostname, username string, fi os
 // sink errors are returned.
 func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, username string) error {
 	dbPath := filepath.Join(home, "Library", "Safari", "PerSitePreferences.db")
-	if _, ok, err := r.statArtifact(dbPath); !ok {
+	if _, ok, err := r.statArtifact(dbPath, username); !ok {
 		return err
 	}
 
@@ -162,7 +163,9 @@ func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, usernam
 		return r.sourceFailed(dbPath, "stage", err)
 	}
 	defer cleanup()
-	browser.RecordSidecarCopyErrors(r.st, sidecarErrs)
+	if err := browser.RecordSidecarCopyErrors(r.st, username, sidecarErrs, nil); err != nil {
+		return err
+	}
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", dbPath).Msg("safari_notifications: staged temp db")
 
 	dsn := fmt.Sprintf("file:%s?mode=rw", tmpPath)

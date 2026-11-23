@@ -361,6 +361,17 @@ An upload that S3 accepted but did not confirm does not change the exit code.
 A failed upload or a failed delete makes Kangal exit with status 1.
 Without `-v`, Kangal prints log lines only for errors. While the
 `--progress` display runs, Kangal prints no log lines outside the display.
+It keeps the error lines and prints them below the summary, under the
+heading `Errors during collection:`.
+
+When Kangal cannot write records, for example because the disk is full,
+it prints the first failure for each module and error in full. At the end,
+it prints one line for each module and error with the number of the other
+failures: `write failed for <N> more records of <module>: <error>`. With
+`-v`, each failure also shows at debug level. The `errors` list in the
+final manifest has one entry for each module and error: the first error,
+followed by `(and <N> more records of <module>)` when the same failure
+occurred again.
 
 ### Checks before collection
 
@@ -393,15 +404,19 @@ a terminal. It does not change the records, stdout or the exit code.
 - A shared source row shows its live count of entries or lines. A module
   row shows the number of records that Kangal wrote for it.
 - While the display runs, Kangal prints no log lines on stderr outside the
-  display. This includes error lines. The debug log keeps the lines from before the output
-  closes. With `-v`, the last log lines show in the display, above the bar,
-  when the terminal is tall enough.
+  display. Kangal keeps the lines at error level and above, and prints them
+  below the summary, so they are not lost. The heading
+  `Errors during collection:` comes above them. When there is no kept line,
+  there is no heading. The debug log keeps the lines from before the
+  output closes. With `-v`, the last log lines show in the display, above
+  the bar, when the terminal is tall enough.
 - At the end, a summary gives the counts, each partial or failed module,
-  the number of modules that did not finish and the upload result. A
-  command error prints below the summary.
+  the number of modules that did not finish and the upload result. The
+  error lines from the display time and a command error print below the
+  summary.
 - For each partial module, the summary lists the causes, with up to 3 paths
-  for each cause and a fix hint. The display finds the cause from the
-  error text of the reason. See
+  for each cause and a fix hint. The display finds each cause from the
+  error text in the status record. See
   [Status record](ARCHITECTURE.md#status-record).
 
 | Cause | How Kangal finds it | Fix |

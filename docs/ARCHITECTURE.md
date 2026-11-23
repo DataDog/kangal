@@ -255,11 +255,11 @@ record does not show that the module found no evidence.
 
 | Field | Meaning |
 |---|---|
-| `termination` | `completed`, `cancelled` or `failed`. |
+| `termination` | `completed`: the module ran to its end. A completed run can still be partial. `cancelled`: the run stopped before the module ended. `failed`: the module returned an error. That error is in `source_errors`. |
 | `partial` | `true` when some evidence is missing. Kangal sets it from the other fields. |
 | `records_emitted` | The number of records before the status record. |
 | `evidence_partial_emitted` | The number of records with `evidence_partial: true`. |
-| `source_errors` | A map from each failed source to its error text, as `<stage>: <error>`. The key is a path, a tool name, a provider name or `home_discovery`. Present only when a source failed. |
+| `source_errors` | A map from each failed source to its error text, as `<stage>: <error>`. The key is usually a path, a tool name, a provider name or `home_discovery`. A module can also use another source name, for example `enrichment_services`. A module error with no source goes under the last source of the module, or under the module name. Present only when a source failed. |
 | `source_issues` | A sample of up to 1,024 issues about single items. Each issue has `kind`, `path`, `error` and, when the issue belongs to one account, `account`. Present only when there is an issue. |
 | `source_issue_count` | The number of all issues, also the issues that are not in the sample. |
 | `source_issues_truncated` | `true` when the sample does not list all the issues. |
@@ -284,12 +284,22 @@ A measurement ends in its unit, for example `_ms` or `_bytes`. The
 filesystem walker and Unified Log key sets have no suffix.
 
 `partial` is `true` when one or more of these conditions is true:
-`termination` is not `completed`, a source failed, an `_errors` or
-`_skipped` counter is above 0, an issue loses evidence, a record has
-`evidence_partial: true`, or Kangal cut the Unified Log `stderr` text.
-These do not set `partial`: an `_excluded` counter, an item whose raw bytes
-Kangal kept, a failed enrichment, and a symbolic link that Kangal leaves
-out by design. The issue kinds `shared_home`, `home_without_account`,
+
+- `termination` is not `completed`.
+- A source failed.
+- An `_errors` or `_skipped` counter is above 0.
+- An issue loses evidence.
+- A record has `evidence_partial: true`.
+- Kangal cut the Unified Log `stderr` text.
+
+These items do not set `partial`:
+
+- An `_excluded` counter.
+- An item whose raw bytes Kangal kept.
+- A failed enrichment.
+- A symbolic link that Kangal leaves out by design.
+
+The issue kinds `shared_home`, `home_without_account`,
 `stderr`, `reported_count_unparsed` and `enrichment` keep the evidence.
 
 A source that fails because the run stopped gets no `source_errors` entry.
@@ -310,7 +320,9 @@ All modules write two shared record kinds before the status record:
   it in an `_excluded` counter.
 
 These three record kinds have the same `event_time` and `collected` time.
-Their `event_time_desc` is `collection_time (status record)`,
+Usually it is the time that the module started its run. Some modules use
+another time, for example the start time of a snapshot. The module page
+then gives that time. Their `event_time_desc` is `collection_time (status record)`,
 `collection_time (source error)` or `collection_time (excluded entry)`.
 
 ## Error isolation

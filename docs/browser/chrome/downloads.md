@@ -105,6 +105,17 @@ design: the record does not set `partial`, and it counts in
 `profiles_excluded`. It has `data.path` and `data.reason`
 (`symlinked profile directory; Kangal does not follow profile symlinks`).
 
+There is also one record for each `History` path or `-wal`, `-shm` or
+`-journal` sidecar that is a stable symbolic link. Kangal does not follow it,
+by design, and does not read its target. The record does not set `partial`,
+and it counts in `symlinks_excluded`. It has `data.path`, `data.reason`
+(`symlink not followed`), `data.symlink_target`, `data.identity`,
+`data.identity_after`, `data.target_followed` (`false`) and
+`data.chrome_profile`. A `History` link stops the read of that profile. Kangal
+does not copy a sidecar link, and reads the database without it. The
+acquisition entry of the link has `excluded_reason`. A link that changes while
+Kangal reads its target is not excluded: the acquisition fails.
+
 ### `collection_status`
 
 The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
@@ -127,6 +138,9 @@ This module adds:
   `association_summary` or `companion_query`. A value above 0 sets `partial`.
 - `profiles_excluded`: symlinked profile directories that the module does not
   follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
 - `source_errors`: one entry under the path of each source with a failure. A
   whole source that failed also has a `collection_error` record.
 - `source_issues` of kind `unsupported_schema`: a missing companion table, a
@@ -513,6 +527,13 @@ False for rejected symlink or non-regular source
 **Source:** Link text
 
 Recorded symlink text; no target content was read
+
+### `data.acquisition.files.<name>.excluded_reason`
+
+**Source:** Derived safe-read result
+
+`symlink not followed` for a stable symbolic link that Kangal excluded by
+design. The same path has an `excluded_entry` record.
 
 ### `data.acquisition.files.<name>.identity_after`
 
@@ -1196,6 +1217,7 @@ sources. Host, path and collection labels are anonymised.
         "error": "missing or unsupported table downloads_slices"
       }
     ],
+    "symlinks_excluded": 0,
     "termination": "completed",
     "unassociated_emitted": 0,
     "url_chain_rows_count": 1028

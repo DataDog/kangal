@@ -1788,9 +1788,18 @@ func TestKernelExtensionsAnomalousKextPolicyRows(t *testing.T) {
 		t.Error("expected at least one <kext-policy-anomaly> synthetic record, got none")
 		return
 	}
+	status := recs[len(recs)-1]
 	for _, r := range anomalyRecs {
 		if r.SourcePath == "" {
 			t.Error("anomalous kext policy record: SourcePath should not be empty")
+		}
+		// OUT-1, OUT-2: the run hostname and the run collection time; the
+		// event time is never zero.
+		if r.Hostname == "" || r.Hostname != status.Hostname || !r.Collected.Equal(status.Collected) || !r.EventTime.Equal(status.Collected) {
+			t.Errorf("anomaly record hostname/collected/event_time = %q/%v/%v, want %q and the run collection time %v", r.Hostname, r.Collected, r.EventTime, status.Hostname, status.Collected)
+		}
+		if r.EventTimeDesc != kextPolicyAnomalyEventTimeDesc {
+			t.Errorf("anomaly record EventTimeDesc = %q, want %q", r.EventTimeDesc, kextPolicyAnomalyEventTimeDesc)
 		}
 		if r.Data["kext_policy_table"] == nil {
 			t.Error("anomalous kext policy record: kext_policy_table should be set")
@@ -2080,7 +2089,8 @@ func TestKernelExtensionsPolicyDatabaseFailureIsFailedSource(t *testing.T) {
 func TestKernelExtensionsStatPlaceholderIsEvidencePartial(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "com.example.Gone.kext")
 	var got []types.Record
-	called, err := emitKextRecord(t.Context(), missing, missing, nil, kextCollectCtx{}, func(rec types.Record) error {
+	env := kextEnvelope{hostname: "test-host", collectedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	called, err := emitKextRecord(t.Context(), missing, missing, nil, kextCollectCtx{env: env}, func(rec types.Record) error {
 		got = append(got, rec)
 		return nil
 	})
@@ -2092,5 +2102,10 @@ func TestKernelExtensionsStatPlaceholderIsEvidencePartial(t *testing.T) {
 	}
 	if got[0].Data["stat_error"] == nil || got[0].Data["evidence_partial"] != true {
 		t.Errorf("placeholder data = %v, want stat_error and evidence_partial true", got[0].Data)
+	}
+	// OUT-1, OUT-2: the run hostname and the run collection time; the event
+	// time is never zero.
+	if rec := got[0]; rec.Hostname != env.hostname || !rec.Collected.Equal(env.collectedAt) || !rec.EventTime.Equal(env.collectedAt) || rec.EventTimeDesc != kextStatPlaceholderEventTimeDesc {
+		t.Errorf("placeholder hostname/collected/event_time/desc = %q/%v/%v/%q, want %q, %v and %q", rec.Hostname, rec.Collected, rec.EventTime, rec.EventTimeDesc, env.hostname, env.collectedAt, kextStatPlaceholderEventTimeDesc)
 	}
 }

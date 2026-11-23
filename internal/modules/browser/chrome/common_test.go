@@ -192,3 +192,37 @@ func sourceErrorFor(status map[string]any, path string) string {
 	errs, _ := status["source_errors"].(map[string]string)
 	return errs[path]
 }
+
+// requireExcludedLink checks that recs have one excluded_entry record for
+// the symbolic link path with the target target, and no collection_error
+// record for path. A symbolic link at an artifact path is excluded by
+// design (R6, R18). It returns the excluded_entry data.
+func requireExcludedLink(t *testing.T, recs []types.Record, path, target string) map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, rec := range recs {
+		if rec.SourcePath != path {
+			continue
+		}
+		switch rec.Data["record_kind"] {
+		case collection.ErrorRecordKind:
+			t.Errorf("collection_error record for %s: %v, want an excluded_entry record", path, rec.Data)
+		case collection.ExcludedRecordKind:
+			found = append(found, rec.Data)
+		}
+	}
+	if len(found) != 1 || found[0]["path"] != path || found[0]["symlink_target"] != target || found[0]["reason"] != "symlink not followed" {
+		t.Fatalf("excluded_entry records for %s = %v, want one with symlink_target %s", path, found, target)
+	}
+	return found[0]
+}
+
+// requireExcludedStatus checks that the status of a run with n excluded
+// symbolic links and no other failure counts them in symlinks_excluded, and
+// is not partial.
+func requireExcludedStatus(t *testing.T, status map[string]any, n int) {
+	t.Helper()
+	if status["symlinks_excluded"] != n || status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("status = %v, want symlinks_excluded %d, partial false and no source_errors", status, n)
+	}
+}

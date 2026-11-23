@@ -70,6 +70,8 @@ func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
 type prefTestSHA struct {
 	observed  []string
 	digestErr error
+	// beforeDigest, when set, runs at the start of Digest.
+	beforeDigest func()
 }
 
 func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
@@ -93,6 +95,9 @@ func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.File
 	return collection.FileReference{Path: path, OriginalPath: path, Identity: id}, e
 }
 func (h *prefTestSHA) Digest(ctx context.Context, reference collection.FileReference) (collection.SHA1Result, error) {
+	if h.beforeDigest != nil {
+		h.beforeDigest()
+	}
 	if h.digestErr != nil {
 		return collection.SHA1Result{}, h.digestErr
 	}

@@ -177,7 +177,7 @@ section.
 (`internal/collection/status.go`). Send every record through `st.Emit`.
 Write a failed source with `st.Fail` (OUT-7) and a path excluded by design
 with `st.Excluded`. End every exit path in `return st.Finish(ctx, err)`. Do
-not write a stats type, an emit helper or a finalize helper. The helper
+not write a stats type, an emit helper or a finalise helper. The helper
 writes the standard fields and the status time, derives `partial`, and keeps
 the issue sample (`collection.MaxStatusIssues`, BOUNDS) and the size guard.
 `statustest`, the registry contract test

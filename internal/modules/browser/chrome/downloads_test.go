@@ -23,6 +23,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
@@ -610,10 +611,22 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 					return downloadsReadlink(fd, name)
 				})
 				defer cleanup()
-				if err == nil || !called {
-					t.Fatal("source symlink was not refused")
+				if !called {
+					t.Fatal("source symlink was not observed")
 				}
 				entry := acquired["files"].(map[string]any)["History"+suffix].(map[string]any)
+				switch {
+				case changed && (err == nil || errors.Is(err, errDownloadsHistoryLink) || entry["excluded_reason"] != nil):
+					// A link that changed during the observation is not
+					// excluded by design: the acquisition fails.
+					t.Fatalf("changed link: err = %v, entry = %v, want an acquisition failure", err, entry)
+				case !changed && suffix == "" && !errors.Is(err, errDownloadsHistoryLink):
+					t.Fatalf("stable History link: err = %v, want errDownloadsHistoryLink", err)
+				case !changed && suffix != "" && err != nil:
+					t.Fatalf("stable sidecar link: err = %v, want the database staged without the sidecar", err)
+				case !changed && entry["excluded_reason"] != browser.SymlinkExcludedReason:
+					t.Fatalf("stable link entry = %v, want excluded_reason", entry)
+				}
 				var after unix.Stat_t
 				if err := unix.Lstat(link, &after); err != nil {
 					t.Fatal(err)
@@ -918,6 +931,22 @@ func TestChromeDownloadsUnsafeSources(t *testing.T) {
 				// A symlinked profile is out of scope by design (R6).
 				if excluded != 1 || failures != 0 || status["profiles_excluded"] != 1 {
 					t.Fatalf("missing excluded profile evidence: %v", records)
+				}
+				return
+			}
+			if kind == "history_symlink" || kind == "sidecar_symlink" {
+				// A symbolic link at History or at a sidecar is excluded
+				// by design (R6, R18). The link target is not read.
+				link := path
+				if kind == "sidecar_symlink" {
+					link += "-wal"
+				}
+				requireExcludedLink(t, records, link, target)
+				if failures != 0 || status["symlinks_excluded"] != 1 || strings.Contains(recordsJSON(t, records), "private bytes") {
+					t.Fatalf("missing excluded link evidence: %v", records)
+				}
+				if kind == "history_symlink" && (status["partial"] != false || status["companion_counts_complete"] != true) {
+					t.Fatalf("status = %v, want not partial", status)
 				}
 				return
 			}
@@ -1240,5 +1269,32 @@ func TestChromeDownloadsStatusSourceFailure(t *testing.T) {
 	status := collectStatus(t, m)
 	if status["partial"] != true || sourceErrorFor(status, path) == "" {
 		t.Errorf("status = %v, want partial with a source_errors entry for %s", status, path)
+	}
+}
+
+// TestChromeDownloadsSidecarLinkChangedAfterCopyIsNotExcluded checks that a
+// sidecar link that changes after the copy fails the acquisition, and that
+// its acquisition entry then has no excluded_reason (R1, R6).
+func TestChromeDownloadsSidecarLinkChangedAfterCopyIsNotExcluded(t *testing.T) {
+	_, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
+	link := path + "-wal"
+	if err := os.Symlink("original-not-read", link); err != nil {
+		t.Fatal(err)
+	}
+	_, acquired, cleanup, err := stageDownloads(t.Context(), path, func() {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(link, []byte("swapped-in wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer cleanup()
+	if err == nil || !strings.Contains(err.Error(), "History-wal: the symbolic link changed during acquisition") {
+		t.Fatalf("stageDownloads = %v, want a failure that names History-wal", err)
+	}
+	entry := acquired["files"].(map[string]any)["History-wal"].(map[string]any)
+	if entry["excluded_reason"] != nil {
+		t.Errorf("History-wal entry = %v, want no excluded_reason for a changed link", entry)
 	}
 }

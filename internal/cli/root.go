@@ -179,14 +179,24 @@ var activeDebugLog *debugLog
 // installLogger sets the global level to Debug and the time format to RFC
 // 3339 with nanoseconds, then installs the Kangal logger as log.Logger. debug
 // can be nil.
-func installLogger(console io.Writer, verbose bool, debug *debugLog) {
+func installLogger(console io.Writer, verbose bool, debug *debugLog, extra ...io.Writer) {
 	zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	zerolog.TimeFieldFormat = time.RFC3339Nano
-	// sink stays an untyped nil without a debug log: a nil *debugLog in an
-	// io.Writer is not nil, and every log line would then panic.
-	var sink io.Writer
+	// sink stays an untyped nil without a debug log or an extra writer: a
+	// nil *debugLog in an io.Writer is not nil, and every log line would
+	// then panic.
+	var sinks []io.Writer
 	if debug != nil {
-		sink = debug
+		sinks = append(sinks, debug)
+	}
+	sinks = append(sinks, extra...)
+	var sink io.Writer
+	switch len(sinks) {
+	case 0:
+	case 1:
+		sink = sinks[0]
+	default:
+		sink = zerolog.MultiLevelWriter(sinks...)
 	}
 	log.Logger = newLogger(console, verbose, sink)
 }

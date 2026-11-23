@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
@@ -59,6 +60,138 @@ func QuoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// --- Symbolic Links ---
+
+// SymlinksExcludedCounter counts the artifact paths that are symbolic links.
+// Kangal does not follow a symbolic link at an artifact path, by design
+// (R6, R18). The counter does not set partial.
+const SymlinksExcludedCounter = "symlinks_excluded"
+
+// SymlinkExcludedReason is the excluded_entry reason of an artifact path
+// that is a symbolic link.
+const SymlinkExcludedReason = "symlink not followed"
+
+// LinkAtLstat returns the *safefile.NotRegularError in err when the Lstat
+// of safefile.OpenRegularNoFollow saw a symbolic link at the path. Then the
+// link was there before the open, so the path is excluded by design. It
+// returns nil for every other error, also for a path that became a symbolic
+// link after a regular Lstat (ELOOP): that is an opened_file_mismatch.
+func LinkAtLstat(err error) *safefile.NotRegularError {
+	var notRegular *safefile.NotRegularError
+	if errors.As(err, &notRegular) && notRegular.IsSymlink() {
+		return notRegular
+	}
+	return nil
+}
+
+// ChangedAfterLstat wraps err as an opened_file_mismatch when the path was
+// not a symbolic link at the Lstat of the caller, but the open found a
+// symbolic link or another file. A path that changes between the Lstat and
+// the open is not excluded by design: the content is missing, so the
+// failure sets partial. It returns every other error as it is.
+//
+// A symbolic link that changes between the Lstat and the Readlink
+// (safefile.ErrLinkChanged) is an opened_file_mismatch too. The function
+// does not add the prefix to an error that already has it.
+func ChangedAfterLstat(err error) error {
+	var mismatch *openedFileMismatchError
+	if errors.As(err, &mismatch) {
+		return err
+	}
+	if LinkAtLstat(err) != nil || errors.Is(err, unix.ELOOP) || errors.Is(err, safefile.ErrFileChanged) || errors.Is(err, safefile.ErrLinkChanged) {
+		return &openedFileMismatchError{err: err}
+	}
+	return err
+}
+
+// openedFileMismatchError is an error that ChangedAfterLstat marked as an
+// opened_file_mismatch.
+type openedFileMismatchError struct{ err error }
+
+func (e *openedFileMismatchError) Error() string {
+	return "opened_file_mismatch: the path changed after lstat: " + e.err.Error()
+}
+
+func (e *openedFileMismatchError) Unwrap() error { return e.err }
+
+// SymlinkExclusion describes one artifact path that is a symbolic link.
+// Target is the link target, or ReadlinkErr is the error of Readlink. Link
+// is the Lstat metadata of the link, or nil. Username is the account of the
+// artifact. Fields are more keys of the excluded_entry record.
+type SymlinkExclusion struct {
+	Path, Username, Target string
+	ReadlinkErr            error
+	Link                   os.FileInfo
+	Fields                 map[string]any
+}
+
+// ExcludeSymlink records one artifact path that is a symbolic link, which
+// Kangal does not follow by design (R6, R18). It adds 1 to
+// symlinks_excluded and emits an excluded_entry record with the reason
+// SymlinkExcludedReason. The record has symlink_target, or
+// symlink_target_error when Readlink failed, and link_mode, link_mod_time
+// and link_size_bytes when e.Link is set. It does not set partial and does
+// not add to source_errors. It returns only a sink error.
+func ExcludeSymlink(st *collection.Status, e SymlinkExclusion) error {
+	fields := make(map[string]any, len(e.Fields)+4)
+	for k, v := range e.Fields {
+		fields[k] = v
+	}
+	if e.ReadlinkErr != nil {
+		fields["symlink_target_error"] = e.ReadlinkErr.Error()
+	} else {
+		fields["symlink_target"] = e.Target
+	}
+	if e.Link != nil {
+		fields["link_mode"] = e.Link.Mode().String()
+		fields["link_mod_time"] = e.Link.ModTime().UTC().Format(time.RFC3339Nano)
+		fields["link_size_bytes"] = e.Link.Size()
+	}
+	log.Debug().Str("path", e.Path).Msg("browser: artifact path is a symbolic link; not followed")
+	return st.Exclude(collection.Exclusion{
+		Counter: SymlinksExcludedCounter, Path: e.Path, Reason: SymlinkExcludedReason,
+		Username: e.Username, Fields: fields,
+	})
+}
+
+// ExcludeSymlinkPath is ExcludeSymlink for a path whose Lstat metadata link
+// shows a symbolic link. It reads the link target with
+// safefile.ReadlinkSame. When the path is not the same symbolic link after
+// the Readlink, the path changed after the Lstat: it is not excluded, and
+// ExcludeSymlinkPath returns failed of an opened_file_mismatch error. failed
+// must record the failed source (R1), which sets partial. Otherwise it
+// returns only a sink error.
+func ExcludeSymlinkPath(st *collection.Status, path, username string, link os.FileInfo, fields map[string]any, failed func(error) error) error {
+	target, readlinkErr, changed := safefile.ReadlinkSame(path, link)
+	return excludeOrFail(st, path, username, link, fields, failed, target, readlinkErr, changed)
+}
+
+// ExcludeSymlinkAt is ExcludeSymlinkPath for the entry name of the open
+// directory dir. It reads the link target relative to dir
+// (safefile.ReadlinkSameAt), so the link is the link of that directory, also
+// when the path of dir changed.
+func ExcludeSymlinkAt(st *collection.Status, dir *os.File, name, username string, link os.FileInfo, fields map[string]any, failed func(error) error) error {
+	target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, name, link)
+	return excludeOrFail(st, filepath.Join(dir.Name(), name), username, link, fields, failed, target, readlinkErr, changed)
+}
+
+// excludeOrFail records a ReadlinkSame result for the link at path, as
+// ExcludeSymlinkPath describes.
+func excludeOrFail(st *collection.Status, path, username string, link os.FileInfo, fields map[string]any, failed func(error) error, target string, readlinkErr, changed error) error {
+	if changed != nil {
+		log.Debug().Err(changed).Str("path", path).Msg("browser: symbolic link changed after lstat; recording the failed source")
+		return failed(ChangedAfterLstat(changed))
+	}
+	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: target, ReadlinkErr: readlinkErr, Link: link, Fields: fields})
+}
+
+// ExcludeLinkError is ExcludeSymlink for an error of
+// safefile.OpenRegularNoFollow whose Lstat saw a symbolic link (see
+// LinkAtLstat). link is the file info that safefile returned, or nil.
+func ExcludeLinkError(st *collection.Status, path, username string, link os.FileInfo, notRegular *safefile.NotRegularError, fields map[string]any) error {
+	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: notRegular.Target, ReadlinkErr: notRegular.ReadlinkErr, Link: link, Fields: fields})
+}
+
 // CopyFile copies the regular file src to the new file dst and syncs dst.
 // It does not follow a symbolic link at src, and it does not overwrite an
 // existing dst (R18).
@@ -80,10 +213,13 @@ func CopyFile(src, dst string) error {
 }
 
 // SidecarCopyError is one SQLite sidecar file (-wal, -shm or -journal)
-// that Kangal could not copy. Without it, SQLite can miss rows.
+// that Kangal could not copy. Without it, SQLite can miss rows. Link is set
+// when the Lstat of the sidecar saw a symbolic link: Kangal does not follow
+// it, by design, and Err then wraps the *safefile.NotRegularError.
 type SidecarCopyError struct {
 	Path string
 	Err  error
+	Link os.FileInfo
 }
 
 func (e SidecarCopyError) Error() string { return e.Path + ": " + e.Err.Error() }
@@ -93,7 +229,8 @@ func (e SidecarCopyError) Error() string { return e.Path + ": " + e.Err.Error() 
 // directory (for example "kangal_chrome_history"). It returns the path of
 // the copy, a cleanup function that removes the directory, and one
 // SidecarCopyError for each sidecar that exists but did not copy. An absent
-// sidecar is not an error.
+// sidecar is not an error. A sidecar that is a symbolic link is not copied:
+// its SidecarCopyError has Link set.
 func CopyDBWithSidecars(srcPath, prefix string) (string, func(), []SidecarCopyError, error) {
 	tmpDir, err := os.MkdirTemp("", prefix+"_*")
 	if err != nil {
@@ -110,13 +247,27 @@ func CopyDBWithSidecars(srcPath, prefix string) (string, func(), []SidecarCopyEr
 	var sidecarErrs []SidecarCopyError
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		sidecarSrc := srcPath + suffix
-		if _, err := os.Lstat(sidecarSrc); err != nil {
+		fi, err := os.Lstat(sidecarSrc)
+		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
 			}
 			continue
 		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, linkErr, changed := safefile.ReadlinkSame(sidecarSrc, fi)
+			if changed != nil {
+				// The sidecar changed after the Lstat: it is not an
+				// excluded link, and its rows can be missing.
+				sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: ChangedAfterLstat(changed)})
+				continue
+			}
+			notRegular := &safefile.NotRegularError{Mode: fi.Mode(), Target: target, ReadlinkErr: linkErr}
+			sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: &os.PathError{Op: "open", Path: sidecarSrc, Err: notRegular}, Link: fi})
+			continue
+		}
 		if err := CopyFile(sidecarSrc, tmpPath+suffix); err != nil {
+			err = ChangedAfterLstat(err)
 			log.Debug().Err(err).Str("file", sidecarSrc).Msg("browser: failed copying sidecar")
 			_ = os.Remove(tmpPath + suffix)
 			sidecarErrs = append(sidecarErrs, SidecarCopyError{Path: sidecarSrc, Err: err})
@@ -133,12 +284,23 @@ const SidecarCopyErrorsCounter = "sidecar_copy_errors"
 
 // RecordSidecarCopyErrors adds each sidecar that did not copy to the
 // sidecar_copy_errors counter and to the issues (kind sidecar_copy). Both
-// set partial, because SQLite can miss rows without the sidecar.
-func RecordSidecarCopyErrors(st *collection.Status, errs []SidecarCopyError) {
+// set partial, because SQLite can miss rows without the sidecar. A sidecar
+// that is a symbolic link is excluded by design: it becomes an
+// excluded_entry record with the account username and counts in
+// symlinks_excluded, which does not set partial (see ExcludeSymlink). fields
+// are more keys of that record. It returns only a sink error.
+func RecordSidecarCopyErrors(st *collection.Status, username string, errs []SidecarCopyError, fields map[string]any) error {
 	for _, e := range errs {
+		if notRegular := LinkAtLstat(e.Err); e.Link != nil && notRegular != nil {
+			if err := ExcludeLinkError(st, e.Path, username, e.Link, notRegular, fields); err != nil {
+				return err
+			}
+			continue
+		}
 		st.Add(SidecarCopyErrorsCounter, 1)
 		st.Issue(collection.Issue{Kind: "sidecar_copy", Path: e.Path, Error: e.Err.Error()})
 	}
+	return nil
 }
 
 // --- Raw Bytes ---

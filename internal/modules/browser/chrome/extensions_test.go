@@ -126,23 +126,20 @@ func TestReadExtManifest(t *testing.T) {
 		if err := os.WriteFile(path, []byte(`{"name":"My Extension","version":"1.2.3","manifest_version":3}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got, mtime, err := readExtManifest(path)
+		got, fi, err := readExtManifestPath(t, path)
 		if err != nil {
 			t.Fatalf("readExtManifest: %v", err)
 		}
 		if got["name"] != "My Extension" {
 			t.Errorf("name = %v, want %q", got["name"], "My Extension")
 		}
-		if mtime.IsZero() {
-			t.Error("mtime is zero")
-		}
-		if mtime.Location() != time.UTC {
-			t.Errorf("mtime location = %v, want UTC", mtime.Location())
+		if fi == nil || !fi.Mode().IsRegular() || fi.ModTime().IsZero() {
+			t.Errorf("file info = %v, want the info of the regular manifest", fi)
 		}
 	})
 
 	t.Run("file not found", func(t *testing.T) {
-		_, _, err := readExtManifest(filepath.Join(t.TempDir(), "manifest.json"))
+		_, _, err := readExtManifestPath(t, filepath.Join(t.TempDir(), "manifest.json"))
 		if err == nil {
 			t.Error("expected error, got nil")
 		}
@@ -154,7 +151,7 @@ func TestReadExtManifest(t *testing.T) {
 		if err := os.WriteFile(path, []byte("{broken"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		_, _, err := readExtManifest(path)
+		_, _, err := readExtManifestPath(t, path)
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
@@ -176,7 +173,7 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(prefs), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw, err := readPreferences(dir)
+		raw, _, err := readPreferences(dir)
 		if err != nil || raw == nil {
 			t.Fatalf("readPreferences = %v, %v; want a map and no error", raw, err)
 		}
@@ -193,7 +190,7 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 	})
 
 	t.Run("file not found", func(t *testing.T) {
-		raw, err := readPreferences(t.TempDir())
+		raw, _, err := readPreferences(t.TempDir())
 		if raw != nil {
 			t.Errorf("readPreferences returned non-nil for missing file")
 		}
@@ -211,7 +208,7 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte("{broken"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw, err := readPreferences(dir)
+		raw, _, err := readPreferences(dir)
 		if raw != nil {
 			t.Errorf("readPreferences returned non-nil for malformed JSON")
 		}
@@ -229,7 +226,7 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(`{"profile":{"name":"Default"}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := readPreferences(dir)
+		raw, _, _ := readPreferences(dir)
 		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %d entries, want 0", len(got))
 		}
@@ -240,7 +237,7 @@ func TestReadPreferencesAndExtractSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "Preferences"), []byte(`{"extensions":{}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := readPreferences(dir)
+		raw, _, _ := readPreferences(dir)
 		if got := extractExtensionSettings(raw); len(got) != 0 {
 			t.Errorf("got %d entries, want 0", len(got))
 		}
@@ -1227,4 +1224,19 @@ func TestChromeExtensionsPreferencesDecodeFailureKeepsBytes(t *testing.T) {
 	if status["preferences_unparsed_count"] != 1 || status["partial"] != false || status["source_errors"] != nil {
 		t.Errorf("status = %v, want preferences_unparsed_count 1, not partial and no source_errors", status)
 	}
+}
+
+// readExtManifestPath runs readExtManifest on the directory of path, which
+// must name a manifest.json.
+func readExtManifestPath(t *testing.T, path string) (map[string]any, os.FileInfo, error) {
+	t.Helper()
+	if filepath.Base(path) != "manifest.json" {
+		t.Fatalf("path %s does not name a manifest.json", path)
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	return readExtManifest(dir)
 }

@@ -93,8 +93,9 @@ type profileFailure struct {
 const symlinkedProfileReason = "symlinked profile directory; Kangal does not follow profile symlinks"
 
 // findProfiles returns all Chrome-family profile directories for a given home.
-// Profiles are identified by the presence of a Preferences file, which every Chrome
-// profile contains regardless of browsing history. This avoids missing profiles
+// Profiles are identified by the presence of a Preferences entry, which every Chrome
+// profile contains regardless of browsing history. A symbolic link at
+// Preferences also marks a profile, also when its target does not exist. This avoids missing profiles
 // whose History file was deleted. Only context errors are returned. A variant
 // directory or a Preferences file that cannot be read becomes a profileFailure;
 // an absent one does not. A symlinked profile directory becomes a
@@ -144,7 +145,10 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 			profilePath := filepath.Join(chromeDir, name)
 			prefsPath := filepath.Join(profilePath, "Preferences")
 
-			_, err := os.Stat(prefsPath)
+			// Lstat, not Stat: a symbolic link at Preferences, also one
+			// whose target does not exist, marks a profile. The modules
+			// exclude the link by design and still collect the profile.
+			_, err := os.Lstat(prefsPath)
 			switch {
 			case err == nil:
 				profiles = append(profiles, profileLocation{

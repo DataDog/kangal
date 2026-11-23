@@ -42,7 +42,7 @@ func TestSafariPlistSymlinkTargetBytesAreNotInOutput(t *testing.T) {
 	if strings.Contains(string(raw), secret) {
 		t.Fatalf("the output has the bytes of the symbolic link target: %s", raw)
 	}
-	checkFailedSource(t, recs, status, path, "open")
+	checkExcludedLink(t, recs, status, path, target)
 }
 
 // TestSafariFIFOPlistDoesNotBlock checks that a FIFO at a plist path is not
@@ -121,5 +121,46 @@ func TestSafariNotificationsTableNameIsNotSQL(t *testing.T) {
 	}
 	if status["preferences_emitted"] != 1 || len(recs) != 1 || recs[0].Data["table"] != name || recs[0].Data["domain"] != "example.com" {
 		t.Errorf("records = %v, status = %v, want the row of the table read as a normal table", recs, status)
+	}
+}
+
+// TestSafariExtensionsDirectorySwappedAfterLstat checks that an Extensions
+// directory that a symbolic link replaces after the Lstat is not followed
+// (R18): neither Extensions.plist nor the listing comes from the link
+// target. The replacement is a failed source with opened_file_mismatch.
+func TestSafariExtensionsDirectorySwappedAfterLstat(t *testing.T) {
+	const secret = "SWAPPED-DIR-SECRET-9b1e"
+	home := t.TempDir()
+	dir := filepath.Join(home, "Library", "Safari", "Extensions")
+	writeSafariFile(t, home, "Safari/Extensions/Original.safariextz", "original")
+	elsewhere := filepath.Join(home, "elsewhere")
+	writeSafariFile(t, home, "../elsewhere/Extensions.plist", "not a plist "+secret)
+	writeSafariFile(t, home, "../elsewhere/"+secret+".safariextz", "x")
+	original := testAfterDirLstat
+	t.Cleanup(func() { testAfterDirLstat = original })
+	testAfterDirLstat = func(path string) {
+		if path != dir {
+			return
+		}
+		if err := os.Rename(dir, dir+".moved"); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(elsewhere, dir); err != nil {
+			t.Error(err)
+		}
+	}
+	withSafariHomes(t, home)
+
+	recs, status := collectValid(t, extensionsModule{})
+	raw, err := json.Marshal(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), secret) {
+		t.Fatalf("the output has the bytes of the swapped-in directory: %s", raw)
+	}
+	checkFailedSource(t, recs, status, dir, "read_dir")
+	if text := errorRecords(recs)[0].Data["error"].(string); !strings.Contains(text, "opened_file_mismatch") {
+		t.Errorf("error = %q, want opened_file_mismatch", text)
 	}
 }

@@ -176,6 +176,31 @@ func (s *downloadsState) excludedProfileSymlink(info profileInfo, path string, e
 	return s.st.Excluded(profilesExcludedCounter, path, symlinkedProfileReason)
 }
 
+// excludedLinks records each History path or sidecar of source that is a
+// stable symbolic link (excluded_reason in its acquisition entry). Kangal
+// does not follow it, by design (R6, R18). Each link becomes an
+// excluded_entry record with the link evidence and counts in
+// symlinks_excluded, which does not set partial. It returns only a sink
+// error.
+func (s *downloadsState) excludedLinks(info profileInfo, source string, acquired map[string]any) error {
+	files, _ := acquired["files"].(map[string]any)
+	for _, suffix := range downloadSidecars {
+		evidence, _ := files["History"+suffix].(map[string]any)
+		if evidence["excluded_reason"] == nil {
+			continue
+		}
+		fields := chromeProfileFields(info)
+		for _, key := range []string{"identity", "identity_after", "target_followed"} {
+			fields[key] = evidence[key]
+		}
+		target, _ := evidence["symlink_target"].(string)
+		if err := browser.ExcludeSymlink(s.st, browser.SymlinkExclusion{Path: source + suffix, Username: info.username, Target: target, Fields: fields}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Stream calls emit for each download, companion row, collection_error,
 // source_evidence, symlink_not_followed and excluded_entry record. The last
 // record is the collection_status record.
@@ -185,6 +210,7 @@ func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit f
 	s := &downloadsState{ctx: ctx, snapshot: snapshot, st: st}
 	st.Add("download_errors", 0)
 	st.Add(profilesExcludedCounter, 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
 	err := s.collect(m)
 	st.Add("profiles_count", s.profiles)
 	st.Add("downloads_emitted", s.downloads)
@@ -380,7 +406,15 @@ func downloadStat(dir *os.File, name string) (downloadFileIdentity, error) {
 
 var downloadSidecars = []string{"", "-wal", "-shm", "-journal"}
 
+// errDownloadsHistoryLink reports a History path that is a stable symbolic
+// link. Kangal does not follow it, by design. The acquisition data has the
+// link evidence.
+var errDownloadsHistoryLink = errors.New("History is a symbolic link; not followed")
+
 // stageDownloads owns all source bytes. SQLite receives only the private copy.
+// A History path or a sidecar that is a stable symbolic link has
+// excluded_reason in its acquisition entry. A History link returns
+// errDownloadsHistoryLink. A sidecar link is not copied.
 func stageDownloads(ctx context.Context, source string, afterCopy func()) (string, map[string]any, func(), error) {
 	return stageDownloadsWithReadlink(ctx, source, afterCopy, downloadsReadlink)
 }
@@ -400,6 +434,8 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 	acquired := map[string]any{"acquisition_is_atomic": false, "method": "no_follow_byte_copy", "files": map[string]any{}}
 	fail := func(e error) (string, map[string]any, func(), error) { cleanup(); return "", acquired, func() {}, e }
 	before := map[string]downloadFileIdentity{}
+	// links holds the identity of each sidecar that is a symbolic link.
+	links := map[string]downloadFileIdentity{}
 	name := filepath.Base(source)
 	for _, suffix := range downloadSidecars {
 		id, e := downloadStat(dir, name+suffix)
@@ -416,6 +452,19 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 			if id.Mode&unix.S_IFMT == unix.S_IFLNK {
 				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, id, readlink)
 				evidence["present"] = true
+				if linkErr == nil {
+					// A stable symbolic link is excluded by design (R6,
+					// R18): Kangal does not read its target. A sidecar
+					// link is not copied, and the database is staged
+					// without it.
+					evidence["excluded_reason"] = browser.SymlinkExcludedReason
+					acquired["files"].(map[string]any)["History"+suffix] = evidence
+					if suffix == "" {
+						return fail(errDownloadsHistoryLink)
+					}
+					links[suffix] = id
+					continue
+				}
 			}
 			acquired["files"].(map[string]any)["History"+suffix] = evidence
 			return fail(errors.Join(fmt.Errorf("History%s is not a regular file; target not read", suffix), linkErr))
@@ -466,6 +515,17 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 	}
 	for _, suffix := range downloadSidecars {
 		after, e := downloadStat(dir, name+suffix)
+		if link, excluded := links[suffix]; excluded {
+			if e != nil || link != after {
+				// The link changed, so it is not excluded by design: the
+				// acquisition fails and the entry keeps no excluded_reason.
+				if entry, ok := acquired["files"].(map[string]any)["History"+suffix].(map[string]any); ok {
+					delete(entry, "excluded_reason")
+				}
+				return fail(errors.Join(fmt.Errorf("History%s: the symbolic link changed during acquisition", suffix), e))
+			}
+			continue
+		}
 		id, present := before[suffix]
 		if !present && errors.Is(e, os.ErrNotExist) {
 			continue
@@ -517,6 +577,12 @@ func downloadsCopy(ctx context.Context, out io.Writer, in io.Reader) (int64, err
 func (s *downloadsState) profile(info profileInfo, source string) error {
 	staged, acquired, cleanup, err := stageDownloads(s.ctx, source, nil)
 	defer cleanup()
+	if e := s.excludedLinks(info, source, acquired); e != nil {
+		return e
+	}
+	if errors.Is(err, errDownloadsHistoryLink) {
+		return nil
+	}
 	if err != nil {
 		if s.ctx.Err() != nil {
 			return s.ctx.Err()

@@ -59,7 +59,7 @@ One record for each whole source that Kangal could not safely open, read or pars
 
 ### `excluded_entry`
 
-One record for each symlinked profile directory. Kangal does not follow profile symlinks, so the profile is out of scope by design. Refer to [`excluded_entry` records](#excluded_entry-records) in the field reference.
+One record for each symlinked profile directory. Kangal does not follow profile symlinks, so the profile is out of scope by design. There is also one record for each artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. When `Preferences` is a link, Kangal still reads the `Platform Notifications` store of the profile. Refer to [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `DATA`
 
@@ -87,6 +87,9 @@ This module adds:
   symlinked profile directory does not count.
 - `profiles_excluded`: symlinked profile directories that the module does not
   follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
 - `read_errors`: sources that the module could not open, read or parse. Each
   one has a `source_errors` entry under its path. A source without records
   also has a `collection_error` record. A value above 0 sets `partial`.
@@ -115,7 +118,7 @@ Small binary fields use `value`, `hex`, `base64`, and `length` while the record 
 It includes exact `base64`, full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`.
 You can reconstruct the bytes from the base64 text. Budget-exhausted fields include `format_reason = "record_exact_output_budget_exhausted"` and `exact_output_budget_bytes`. This applies to resource blobs, `data_payload`, unknown protobuf raw bytes, parser-error raw bytes, and diagnostic `raw`, `raw_fragment`, `raw_current`, and `raw_value` fields. Oversized protobuf text fields use the same exact base64 representation with `encoding = "utf-8"` instead of emitting an unbounded string.
 
-Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file was above the read limit or failed mid-read, the collector emits only the captured prefix. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
+Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file was above the read limit of 32 MiB or failed mid-read, the collector emits the bytes that it read, up to 32 MiB. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
 
 **Empty results**
 
@@ -140,6 +143,8 @@ A whole source that failed. A WAL log that gave records before its parse error h
 **excluded_entry collection conditions**
 
 A symlinked profile directory. `path` is the path of the symlink. The record also keeps the Chrome variant directory that has the symlink.
+
+An artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. `path` is the path of the link, and `symlink_target` is its target. A path that the directory listing or an earlier probe saw as a file that is not a link, but that the open sees as a link, is not excluded. It gives a `collection_error` record whose `integrity_issues` have `opened_file_mismatch`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, gives the same `collection_error` record, with `status: opened_file_mismatch`. This also applies to a `Preferences` link that changes while Kangal finds the profiles. Kangal runs the `Lstat` and the `Readlink` of a path relative to the open parent directory, as it does the open, so the link in the record is the link that the open saw. The directory listing can be old, so Kangal runs `Lstat` again on a `.log` file that the listing shows as a link. When the path is not a link now, Kangal opens and reads it as a regular file. A symbolic link at the Chrome variant directory is not an artifact path: it gives a `collection_error` record.
 
 **DATA collection conditions**
 
@@ -166,7 +171,7 @@ They use the WAL file's modification time. Kangal can also attach matching Prefe
 Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
 Each record has `evidence_partial: true`, so the status record has `partial: true`.
 These records show that compacted notification data exists outside the parsed WAL window.
-A final-component symlink or other non-regular `.ldb` path produces a `collection_error` record instead of target metadata.
+A final-component symlink at an `.ldb` path produces an `excluded_entry` record instead of target metadata. Another non-regular `.ldb` path produces a `collection_error` record.
 
 **collection_status collection conditions**
 
@@ -347,7 +352,7 @@ Status code of a diagnostic record. The conditions for each path apply.
 
 Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They keep the parser status for these cases:
 
-- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. It holds a capped prefix after a size or read failure, when Kangal read some bytes.
+- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. After a size or read failure, it holds the bytes that Kangal read, up to the read limit of 32 MiB.
 - `size_limit_exceeded`, with `max_size_bytes`.
 - Wrong-type Preferences subtrees: `unexpected_json_type` with `json_path`, `expected`, `raw_type` and `raw`.
 - Malformed permission settings: `setting_parse_status`, `setting_raw_type` and `setting_raw`.
@@ -396,6 +401,22 @@ One record for each symlinked profile directory. The record does not set `partia
 | `data.chrome_variant_path` | Path of the Chrome variant directory that has the symlink |
 | `data.chrome_variant_mode` | File mode of the Chrome variant directory |
 | `data.chrome_variant_mod_time` | Modification time of the Chrome variant directory (RFC 3339, UTC). It is descriptive: the record `event_time` is the collection time |
+
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
+| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
 
 ### `data.error`
 
@@ -2243,6 +2264,7 @@ directory, so `read_errors` is 1 and `partial` is `true`.
       "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 1/Platform Notifications": "platform_directory_open: non_regular_file: not a directory: mode -rw-r--r--"
     },
     "source_issue_count": 0,
+    "symlinks_excluded": 0,
     "termination": "completed"
   }
 }

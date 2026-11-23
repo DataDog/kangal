@@ -32,15 +32,15 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing.
 
-A store that Kangal does not read by design also produces a `file` record. The record has `read_error`, the `Lstat` metadata in `file`, and `evidence_partial: true`. Kangal does not read the content of these stores:
+A store that Kangal does not read by design also produces a `file` record. The record has `read_error` and the `Lstat` metadata in `file`. Kangal does not read the content of these stores:
 
-- A symbolic link. `integrity_issues` is `symbolic_link`, and `file.symlink_target` gives the target. Kangal does not follow the link.
-- A file that is not regular, for example a FIFO or a device. `integrity_issues` is `non_regular_file`.
-- A file that changed between `Lstat` and open. `integrity_issues` is `opened_file_mismatch`.
+- A symbolic link. `integrity_issues` is `symbolic_link`, and `file.symlink_target` gives the target. When `Readlink` fails, `file.symlink_target_error` gives the error. Kangal does not follow the link, by design. The metadata of the link is the evidence, so the record has no `evidence_partial`. The link counts in `symlinks_excluded`, which does not set `partial`.
+- A file that is not regular, for example a FIFO or a device. `integrity_issues` is `non_regular_file`, and the record has `evidence_partial: true`.
+- A file that changed between `Lstat` and open. `integrity_issues` is `opened_file_mismatch`, and the record has `evidence_partial: true`. A store that becomes a symbolic link, a FIFO or another file after the `Lstat` is also in this group, because the `file` metadata is of the earlier file. A symbolic link that another symbolic link replaces, also while Kangal reads the link target, is in this group too. Then `file` has no `symlink_target`.
 
 A store larger than 8 MiB also produces a `file` record. Kangal reads only the first 8 MiB and does not decode them. The record has `skip_reason`, `raw_btm_truncated: true`, `raw_btm_original_size`, `raw_btm_prefix_sha1`, `raw_btm_prefix_base64` and `evidence_partial: true`.
 
-Kangal opens a store with `O_NOFOLLOW` and `O_NONBLOCK`, and it checks the open file with `Fstat`. A per-user store is writable by its user, and Kangal reads it as root.
+Kangal opens a store with `O_NOFOLLOW` and `O_NONBLOCK`, and it checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`. Thus the bytes that a `collection_error` record keeps after a read error come from that file. A per-user store is writable by its user, and Kangal reads it as root. `tal_apps_relaunch` reads its plists in the same way.
 
 A store that Kangal cannot `Lstat` or read has no `file` record. It has a `collection_error` record.
 
@@ -54,7 +54,7 @@ A source failed. Kangal emits one record for each failed source. `data.error` gi
 
 - `dscl`: home discovery (stage `exec`, `deadline` or `decode`).
 - `/Users`: the listing of `/Users` (stage `list`). The record also has `data.path`.
-- The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`.
+- The path of a BTM store that exists but that Kangal cannot `Lstat` (stage `lstat`) or read (stage `read`). The record also has `data.path`, `data.source_type`, the store account as `username`, `data.source_home` for a store in a home, and `data.btm_store_version` for a versioned store. A store that Kangal can `Lstat` but cannot read also has `data.file`. When the read stops after some bytes, the record keeps these bytes in `data.raw_btm_prefix_base64`, with `data.raw_btm_prefix_sha1` and `data.raw_btm_truncated: true`.
 
 The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
 
@@ -69,6 +69,7 @@ The last record of the run. It uses the [standard status record](../ARCHITECTURE
 - `stores_count`: the candidate BTM store paths, legacy and modern.
 - `stores_excluded`: candidate paths that do not exist. Each one is also an `excluded_entry` record.
 - `stores_unparsed_count`: stores that Kangal reads but cannot decode or parse. Each one is also a `file` record with `parse_error` and the raw bytes. This counter does not set `partial`.
+- `symlinks_excluded`: stores that are a symbolic link. Each one is also a `file` record with `read_error`. Kangal does not follow a symbolic link, by design, so this counter does not set `partial`.
 - `items_emitted`, `containers_emitted`, `files_emitted` and `unresolved_references_emitted`: the records of each kind.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 
@@ -621,11 +622,11 @@ Collection host name.
 
 File digest. Kangal does not include this field when unavailable.
 
-### `data.file.symlink_target`
+### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** BTM archive or Kangal derivation
 
-Link target from `Readlink`. Kangal does not include this field for non-links or failed reads.
+Only for a store that is a symbolic link. `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, the record has neither field and has `integrity_issues: ["opened_file_mismatch"]`.
 
 ### `data.team_id`
 
@@ -697,7 +698,7 @@ Decode or parse error. Only on `file` records. The record also has `raw_btm_sha1
 
 **Source:** Kangal derivation
 
-Why Kangal did not read the store content. See [`file`](#file) for the causes. Only on `file` records. The record also has `evidence_partial: true`.
+Why Kangal did not read the store content. See [`file`](#file) for the causes. Only on `file` records. Except for a symbolic link, the record also has `evidence_partial: true`.
 
 ### `data.integrity_issues`
 
@@ -709,7 +710,7 @@ Why Kangal did not read the store content. See [`file`](#file) for the causes. O
 
 **Source:** Kangal derivation
 
-`true` on a `file` record with `read_error` or `skip_reason`. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
+`true` on a `file` record with `skip_reason`, or with `read_error` for a store that is not a symbolic link. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.skip_reason`
 
