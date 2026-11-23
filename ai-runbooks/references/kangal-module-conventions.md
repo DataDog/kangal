@@ -584,7 +584,7 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
 
 ### ACQ-9 Logging
 
-This is the single logging policy; `go-logging-reviewer` enforces it.
+This is the single logging policy; `go-code-reviewer` enforces it.
 
 - The global zerolog `log`, at Debug only, in module code. No Info, Warn or
   Error. Context loggers (`log.Ctx(ctx)`, `zerolog.Ctx(ctx)`) and sub-loggers

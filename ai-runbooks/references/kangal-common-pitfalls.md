@@ -55,12 +55,18 @@ write time; the authoring standard it relies on is `kangal-module-conventions.md
     Both are an explicit exception to the scenario rule, because an
     unapproved or unreviewed behavior change would reach readiness;
     `kangal-reviewer` rates them.
-  - LANG findings: a confirmed STE violation or local LANG violation in new
-    or changed text within the [author scope](kangal-writing-standards.md#author-scope) is Major.
-    Cite the applicable rule and location.
-    This is an exception to the scenario rule and the docs wording rule below.
-    A duplicate language rule outside
-    its owner is a LANG violation. Record usage that you are not sure about as an incomplete check.
+  - LANG findings: the severity of a confirmed STE violation or local LANG
+    violation in new or changed text within the
+    [author scope](kangal-writing-standards.md#author-scope) depends on
+    where the text is:
+    - Major in `docs/` pages and in the PR title and body. This is an
+      exception to the scenario rule and the docs wording rule below.
+    - Minor, and it does not block, in all other text: for example CLI
+      output and help text, error and log messages, module descriptions,
+      issue text, code comments, runbooks and review reports.
+
+    Cite the applicable rule and location. A duplicate language rule outside
+    its owner is a LANG violation, rated by where it is. Record usage that you are not sure about as an incomplete check.
     Do not report it as a confirmed violation. Use the
     [resolution policy](../commands/kangal-review.md#resolution-policy).
   - Docs findings: Major for a failed `mkdocs build --strict` or runbook test
@@ -88,10 +94,10 @@ logging-level, generic Go test-style, or documentation-drift rules here:
 
 - `kangal-forensic-completeness-reviewer` owns broad evidence preservation,
   complete parsing, faithful values, timestamps, and source read-only integrity.
-- `go-logging-reviewer` enforces the logging policy (ACQ-9 in
+- `go-code-reviewer` enforces the logging policy (ACQ-9 in
   `kangal-module-conventions.md`).
-- `go-testing-reviewer` owns generic test style, helper usage, assertions, and
-  failure-message quality.
+- The Go lane (`go-testing-reviewer`) owns generic test style, helper usage,
+  assertions, and failure-message quality.
 - The `/kangal-review` docs reviewer owns analyst usability and docs/code drift.
 
 This checklist does own Kangal's `ModulePlan`, typed-resource, and live-cohort

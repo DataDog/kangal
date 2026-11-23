@@ -60,20 +60,14 @@ When updating AI runbooks or addressing PR review feedback:
 
 | Agent | Description |
 |-------|-------------|
-| `go-code-reviewer` | Go-only orchestrator: launches the 8 Go-quality reviewers in parallel and consolidates results |
+| `go-code-reviewer` | Go lane of `/kangal-review`: reviews all Go domains and launches the focused Go reviewers for relevant changes |
 | `kangal-artifact-researcher` | Internal `/kangal-build-module` helper for read-only external/source research |
 | `kangal-host-inspector` | Internal `/kangal-build-module` helper for read-only local macOS feasibility inspection |
 | `kangal-reviewer` | Internal `/kangal-review` lane for Kangal forensic completeness, recurring pitfalls, and docs correctness/readability |
 | `kangal-docs-reviewer` | Internal child of `kangal-reviewer` for docs correctness, validation, and language checks |
 | `kangal-forensic-completeness-reviewer` | **Kangal forensic soundness**: verbose surfaced failures (never silently drop evidence), dynamic complete parsing (capture every field/column/key), faithful values (timestamps, blobs, enums, `event_time`), and read-only sources (never modify the artifact) |
-| `go-naming-reviewer` | Naming conventions (error names, package names, receiver names, initialisms, mixedCaps) |
-| `go-errors-reviewer` | Error handling (decoration, error strings, unhandled errors, run function pattern) |
-| `go-testing-reviewer` | Testing practices (table-driven tests, helpers, cleanup, assertions) |
-| `go-concurrency-reviewer` | Concurrency and synchronization (goroutine lifetimes, channels, mutexes, data races) |
-| `go-performance-reviewer` | Performance and design (stdlib usage, pointer vs value, slice operations, zero values) |
-| `go-structure-reviewer` | Code organization (imports, interfaces, constructors, package visibility, context usage) |
-| `go-style-reviewer` | Code style (formatting, comments, control flow, defer, simplicity, security) |
-| `go-logging-reviewer` | Logging practices (zerolog structured logging, correct library usage, error fields) |
+| `go-testing-reviewer` | Focused Go reviewer for tests; runs when the change adds or changes tests, test helpers or seams, or changes production behaviour |
+| `go-concurrency-reviewer` | Focused Go reviewer for goroutines, channels, locks and races; runs when the change touches them |
 
 ## Available Commands
 

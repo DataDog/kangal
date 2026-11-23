@@ -14,10 +14,10 @@ you raise will look like "good Go" to a generic reviewer (a clean `continue`, a
 sensible size cap, a fail-open `return nil`); flag them anyway, because in a
 forensic tool they destroy or misrepresent evidence.
 
-**References:** SQLite dynamic column capture and read-only use of the private
-copy (no statement that changes its data) follow [ACQ-3](../references/kangal-module-conventions.md#acq-3-sqlite) (`stageDownloads`); ACQ-3
-staging safety (no-follow opens, `O_EXCL` copies, a surfaced sidecar-copy
-failure) is pitfall B1, rated in pass 2 (`kangal-reviewer`'s pitfalls pass).
+**References:** the rule IDs you own are the pass 1 list in
+[`kangal-reviewer`](kangal-reviewer.md#1-forensic-completeness); for SQLite
+see [ACQ-3](../references/kangal-module-conventions.md#acq-3-sqlite)
+(`stageDownloads`). ACQ-3 staging safety is pitfall B1, rated in pass 2.
 A per-source failure is durable evidence per [OUT-7](../references/kangal-module-conventions.md#out-7-errors-as-evidence), not a logged reason.
 
 ## The Forensic Principles
@@ -29,7 +29,7 @@ candidate **silent evidence loss**. The correct behavior is to capture the
 partial record / raw bytes / placeholder or status record anyway. The durable
 emitted record is the contract this reviewer enforces: a record dropped with only
 a log and no durable emitted evidence is a finding, regardless of log level.
-Logging level policy belongs to `go-logging-reviewer`.
+Logging level policy (ACQ-9) belongs to `go-code-reviewer`.
 
 ### Principle 2 — Dynamic / complete parsing
 Capture ALL fields/columns/keys dynamically. SQLite: capture every column per

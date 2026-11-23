@@ -23,6 +23,9 @@ The component owns the checklist. Do not add a second checklist here.
 ## Review
 
 Run the component for docs, runbooks, or user-facing text in the target list.
+When the parent gives only the PR title and body (PR text check), run only the
+[LANG review check](../references/kangal-writing-standards.md#review-check) on that text.
+Do not run the docs build, link checks or page checks.
 Include product strings when no Markdown file changes.
 Load the writing reference through the component when a LANG check needs it.
 Use its author scope for human text and internal AI handoffs.
