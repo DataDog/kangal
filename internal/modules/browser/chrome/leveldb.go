@@ -69,6 +69,14 @@ type ldbEntry struct {
 	raw         []byte
 	rawFragment []byte
 	rawCurrent  []byte
+	// The fields below are set only for SSTable entries. blockOffset is the
+	// file offset of the data block; batchOffset is then the entry offset in
+	// the decompressed block. rawValue keeps the value of an entry that does
+	// not decode. evidencePartial means that entries in the block were not
+	// decoded.
+	blockOffset     int64
+	rawValue        []byte
+	evidencePartial bool
 }
 
 // parseLevelDBLog reads a LevelDB WAL stream from r and calls fn for each

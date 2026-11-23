@@ -1580,37 +1580,7 @@ func TestNotificationsPlatformResourcesRecord(t *testing.T) {
 	}
 }
 
-func TestNotificationsPlatformUnsupportedSSTableDiagnostic(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "Users", "john.doe")
-	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
-	dir := filepath.Join(profilePath, "Platform Notifications")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "000004.ldb"), []byte("sstable bytes"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	recs := collectNotifications(t, home)
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 unsupported SSTable record, got %d", len(recs))
-	}
-	if got, want := recs[0].Data["record_kind"], "unsupported_sstable"; got != want {
-		t.Errorf("rec.Data[\"record_kind\"] = %v, want %v", got, want)
-	}
-	if got, want := recs[0].Data["status"], "unsupported_artifact"; got != want {
-		t.Errorf("rec.Data[\"status\"] = %v, want %v", got, want)
-	}
-	if recs[0].Data["evidence_partial"] != true {
-		t.Errorf("rec.Data[\"evidence_partial\"] = %v, want true", recs[0].Data["evidence_partial"])
-	}
-	status := collectStatus(t, notificationsModule{})
-	if status["evidence_partial_emitted"] != 1 || status["partial"] != true {
-		t.Errorf("status = %v, want evidence_partial_emitted 1 and partial", status)
-	}
-}
-
-func TestNotificationsPlatformUnsupportedSSTableSymlinkDiagnostic(t *testing.T) {
+func TestNotificationsPlatformSSTableSymlinkExcluded(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "Users", "john.doe")
 	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
 	dir := filepath.Join(profilePath, "Platform Notifications")

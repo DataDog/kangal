@@ -215,7 +215,7 @@ func (m notificationsModule) parser() levelDBParser {
 
 func (notificationsModule) Name() string { return moduleName }
 func (notificationsModule) Description() string {
-	return "Chrome notification permissions and interaction history (Preferences) plus delivered platform notifications (Platform Notifications LevelDB WAL and unsupported SSTable presence)."
+	return "Chrome notification permissions and interaction history (Preferences) plus delivered platform notifications and deletion entries (Platform Notifications LevelDB WAL logs and SSTables)."
 }
 func (notificationsModule) Category() string { return "browser" }
 
@@ -1631,9 +1631,11 @@ func streamPlatformNotifications(
 		}
 	}
 
-	if len(ldbFiles) > 0 {
-		log.Debug().Str("path", storeDir).Int("ldb_count", len(ldbFiles)).Msg("chrome_notifications: .ldb SSTable files present; SSTable parsing out of scope, data may be incomplete")
-		count, err := streamUnsupportedSSTables(ctx, openedDir.file, ldbFiles, info, rb, stats, fn)
+	for _, ldbFile := range ldbFiles {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		count, err := processPlatformSSTable(ctx, openedDir.file, ldbFile, info, prefs, rb, stats, fn)
 		total += count
 		if err != nil {
 			return total, err
@@ -1656,23 +1658,8 @@ func streamPlatformNotifications(
 				return total, err
 			}
 			log.Debug().Str("path", logFile.path).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL file failed; recording the failed source and continuing")
-			cause := fmt.Errorf("platform_log_parse_aborted: %w; %d records written before the error", err, count)
 			fields := platformLogFields("platform_log_parse_aborted", nil, logFile.entry, nil)
-			fields["records_emitted_before_error"] = count
-			if count > 0 {
-				// The log gave records before the error: the source keeps
-				// them, and source_errors gets the text (R2). A
-				// parser_diagnostic record keeps the count and the file
-				// information.
-				stats.unreadable++
-				stats.st.SourceError(logFile.path, "platform_log: "+cause.Error())
-				if emitErr := emitPlatformLogAbort(info, logFile.path, err, fields, rb, fn); emitErr != nil {
-					return total, emitErr
-				}
-				total++
-				continue
-			}
-			if emitErr := stats.failSource(info, logFile.path, "platform_log", cause, fields); emitErr != nil {
+			if emitErr := stats.platformParseAborted(info, logFile.path, "platform_log", platformFormatWAL, count, err, fields, rb, fn); emitErr != nil {
 				return total, emitErr
 			}
 			total++
@@ -1684,14 +1671,49 @@ func streamPlatformNotifications(
 	return total, nil
 }
 
-// emitPlatformLogAbort emits the parser_diagnostic record of a WAL log whose
-// parse stopped after it gave records. fields has the status, the count of
-// records written before the error and the file information. The event time
-// is the log mtime when known. The record has evidence_partial true: the
-// rest of the log is not parsed.
-func emitPlatformLogAbort(info profileInfo, path string, cause error, fields map[string]any, rb recordBuilder, fn func(types.Record) error) error {
+// platformFormat names the LevelDB file type of a platform notification
+// source: a WAL log (.log) or an SSTable (.ldb).
+type platformFormat struct {
+	// name is the source_format value of the records.
+	name string
+	// mtimeDesc is the event_time_desc when the file mtime is the event
+	// time.
+	mtimeDesc string
+}
+
+var (
+	platformFormatWAL     = platformFormat{name: "wal", mtimeDesc: "platform notification log mtime"}
+	platformFormatSSTable = platformFormat{name: "sstable", mtimeDesc: "platform notification SSTable mtime"}
+)
+
+// platformParseAborted records a WAL log or an SSTable whose parse stopped
+// with err after count records. label is the stage and the source_errors
+// prefix ("platform_log" or "sstable"). fields has the status and the file
+// information. It returns only a callback error.
+func (stats *collectionStats) platformParseAborted(info profileInfo, path, label string, format platformFormat, count int, err error, fields map[string]any, rb recordBuilder, fn func(types.Record) error) error {
+	status, _ := fields["status"].(string)
+	cause := fmt.Errorf("%s: %w; %d records written before the error", status, err, count)
+	fields["records_emitted_before_error"] = count
+	if count > 0 {
+		// The file gave records before the error: the source keeps them,
+		// and source_errors gets the text (R2). A parser_diagnostic record
+		// keeps the count and the file information.
+		stats.unreadable++
+		stats.st.SourceError(path, label+": "+cause.Error())
+		return emitPlatformLogAbort(info, path, err, format, fields, rb, fn)
+	}
+	return stats.failSource(info, path, label, cause, fields)
+}
+
+// emitPlatformLogAbort emits the parser_diagnostic record of a WAL log or an
+// SSTable whose parse stopped after it gave records. fields has the status,
+// the count of records written before the error and the file information.
+// The event time is the file mtime when known. The record has
+// evidence_partial true: the rest of the file is not parsed.
+func emitPlatformLogAbort(info profileInfo, path string, cause error, format platformFormat, fields map[string]any, rb recordBuilder, fn func(types.Record) error) error {
 	data := maps.Clone(fields)
 	data["source"] = "platform_notifications"
+	data["source_format"] = format.name
 	data["record_kind"] = "parser_diagnostic"
 	data["path"] = path
 	data["error"] = cause.Error()
@@ -1699,99 +1721,100 @@ func emitPlatformLogAbort(info profileInfo, path string, cause error, fields map
 	eventTime, eventTimeDesc := time.Now().UTC(), "collection time"
 	if text, ok := fields["mod_time"].(string); ok {
 		if mtime, err := time.Parse(time.RFC3339Nano, text); err == nil {
-			eventTime, eventTimeDesc = mtime, "platform notification log mtime"
+			eventTime, eventTimeDesc = mtime, format.mtimeDesc
 		}
 	}
 	return emitNotificationRecord(fn, rb.buildRecord(path, info.hostname, info.username, info, eventTime, eventTimeDesc, data))
 }
 
-// streamUnsupportedSSTables intentionally does not parse LevelDB SSTable
-// contents. It emits one surfaced record per .ldb artifact, or a diagnostic
-// when the path cannot be attributed to a regular file without following it.
-// Each unsupported_sstable record has evidence_partial true.
-func streamUnsupportedSSTables(
+// processPlatformSSTable reads one LevelDB SSTable (.ldb) of the store
+// directory dir and emits one record for each entry, with the same decoders
+// and record shape as the WAL log entries. Kangal reads the table only
+// through the descriptor of the safe open (no symbolic link follow). A
+// symbolic link is excluded by design. A table whose footer or index block
+// cannot be read is a failed source. It returns the number of records and a
+// callback or context error.
+func processPlatformSSTable(
 	ctx context.Context,
 	dir *os.File,
-	ldbFiles []platformArtifact,
+	ldbFile platformArtifact,
 	info profileInfo,
+	prefs notificationPrefsData,
 	rb recordBuilder,
 	stats *collectionStats,
 	fn func(types.Record) error,
-) (int, error) {
-	var count int
-	for _, ldbFile := range ldbFiles {
-		if err := ctx.Err(); err != nil {
-			return count, err
+) (_ int, retErr error) {
+	// The Lstat and the Readlink use the open store directory, as the open
+	// below does.
+	fi, err := safefile.LstatAt(dir, ldbFile.name)
+	if err != nil {
+		log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; recording the failed source")
+		if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", nil, nil)); err != nil {
+			return 0, err
 		}
-		// The Lstat and the Readlink use the open store directory, as the
-		// open below does.
-		fi, err := safefile.LstatAt(dir, ldbFile.name)
-		if err != nil {
-			log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; recording the failed source")
-			if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", nil, nil)); err != nil {
-				return count, err
-			}
-			count++
-			continue
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			target, linkErr, changed := readlinkSameAt(dir, ldbFile.name, fi)
-			if changed != nil {
-				err = stats.failChangedLink(info, ldbFile.path, "sstable_open", fi, changed)
-			} else {
-				err = stats.excludeNotificationLink(info, ldbFile.path, &notificationLink{info: fi, target: target, err: linkErr})
-			}
-			if err != nil {
-				return count, err
-			}
-			count++
-			continue
-		}
-		if !fi.Mode().IsRegular() {
-			log.Debug().Str("path", ldbFile.path).Msg("chrome_notifications: .ldb SSTable path is not a regular file; recording the failed source")
-			if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError("non_regular_file", errors.New("not a regular file"), fi, nil), notificationSourceFields("non_regular_file", fi, nil)); err != nil {
-				return count, err
-			}
-			count++
-			continue
-		}
-		opened := openRegularFileAt(dir, ldbFile.name, ldbFile.path)
-		if opened.link != nil {
-			// The Lstat saw a regular file: the path changed after it.
-			opened.integrityIssues = append(opened.integrityIssues, "opened_file_mismatch")
-		}
-		if opened.err != nil {
-			log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable metadata; recording the failed source")
-			if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, fi, opened.integrityIssues)); err != nil {
-				return count, err
-			}
-			count++
-			continue
-		}
-		_ = opened.file.Close()
-		eventTime := fi.ModTime().UTC()
-		data := map[string]any{
-			"source":      "platform_notifications",
-			"record_kind": "unsupported_sstable",
-			"path":        ldbFile.path,
-			"status":      "unsupported_artifact",
-			"reason":      "LevelDB SSTable parsing is not implemented; compacted notification records may be absent from WAL output",
-			"size_bytes":  fi.Size(),
-			"mod_time":    eventTime.Format(time.RFC3339Nano),
-			// Kangal does not parse the SSTable, so its records are
-			// missing. The status counts this record and sets partial.
-			"evidence_partial": true,
-		}
-		rec := rb.buildRecord(ldbFile.path, info.hostname, info.username, info, eventTime, "artifact file mtime", data)
-		if err := ctx.Err(); err != nil {
-			return count, err
-		}
-		if err := emitNotificationRecord(fn, rec); err != nil {
-			return count, err
-		}
-		count++
+		return 1, nil
 	}
-	return count, nil
+	if fi.Mode()&os.ModeSymlink != 0 {
+		target, linkErr, changed := readlinkSameAt(dir, ldbFile.name, fi)
+		if changed != nil {
+			err = stats.failChangedLink(info, ldbFile.path, "sstable_open", fi, changed)
+		} else {
+			err = stats.excludeNotificationLink(info, ldbFile.path, &notificationLink{info: fi, target: target, err: linkErr})
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	if !fi.Mode().IsRegular() {
+		log.Debug().Str("path", ldbFile.path).Msg("chrome_notifications: .ldb SSTable path is not a regular file; recording the failed source")
+		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError("non_regular_file", errors.New("not a regular file"), fi, nil), notificationSourceFields("non_regular_file", fi, nil)); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	opened := openRegularFileAt(dir, ldbFile.name, ldbFile.path)
+	if opened.link != nil {
+		// The Lstat saw a regular file: the path changed after it.
+		opened.integrityIssues = append(opened.integrityIssues, "opened_file_mismatch")
+	}
+	if opened.err != nil {
+		log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable; recording the failed source")
+		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, fi, opened.integrityIssues)); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	src := opened.file
+	defer func() {
+		if cerr := src.Close(); cerr != nil && retErr == nil {
+			retErr = fmt.Errorf("close platform SSTable %s: %w", ldbFile.path, cerr)
+		}
+	}()
+
+	// The size comes from the fstat of the open descriptor, so the reader
+	// stays in the file that Kangal opened.
+	size := opened.info.Size()
+	count, err := emitPlatformEntries(ctx, ldbFile.path, platformFormatSSTable, opened, info, prefs, rb, fn, func(cb func(ldbEntry) error) error {
+		return parseLevelDBTable(ctx, src, size, ldbFile.path, cb)
+	})
+	if err == nil {
+		log.Debug().Str("path", ldbFile.path).Int("records", count).Msg("chrome_notifications: platform SSTable records collected")
+		return count, nil
+	}
+	if shouldAbortStream(err) {
+		return count, err
+	}
+	status := "sstable_parse_aborted"
+	if errors.Is(err, errLevelDBTableUnreadable) {
+		status = "sstable_unreadable"
+	}
+	log.Debug().Str("path", ldbFile.path).Err(err).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform SSTable failed; recording the failed source and continuing")
+	fields := notificationSourceFields(status, opened.info, opened.integrityIssues)
+	if emitErr := stats.platformParseAborted(info, ldbFile.path, "sstable", platformFormatSSTable, count, err, fields, rb, fn); emitErr != nil {
+		return count, emitErr
+	}
+	return count + 1, nil
 }
 
 // processPlatformLog opens one LevelDB WAL file, fstats the open fd to
@@ -1847,27 +1870,59 @@ func processPlatformLog(
 		}
 	}()
 
-	// The WAL format has no per-entry timestamp. Parsed notification values may
-	// carry their own timestamp; file mtime remains the fallback event time.
+	count, parseErr := emitPlatformEntries(ctx, logPath, platformFormatWAL, opened, info, prefs, rb, fn, func(cb func(ldbEntry) error) error {
+		return parser(ctx, src, logPath, cb)
+	})
+	if parseErr != nil {
+		if shouldAbortStream(parseErr) {
+			log.Debug().Str("path", logPath).Msg("chrome_notifications: failed to parse platform log")
+		} else {
+			log.Debug().Str("path", logPath).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL parse aborted after partial output")
+		}
+		return count, fmt.Errorf("parse platform log %s: %w", logPath, parseErr)
+	}
+	return count, nil
+}
+
+// emitPlatformEntries runs parse and emits one record for each LevelDB entry
+// of a WAL log or an SSTable at path. The records of both formats have the
+// same shape; source_format tells them apart. It returns the number of
+// records and the parse or callback error.
+func emitPlatformEntries(
+	ctx context.Context,
+	path string,
+	format platformFormat,
+	opened notificationOpenedFile,
+	info profileInfo,
+	prefs notificationPrefsData,
+	rb recordBuilder,
+	fn func(types.Record) error,
+	parse func(func(ldbEntry) error) error,
+) (int, error) {
+	logPath := path
+	// LevelDB entries have no timestamp. Parsed notification values can have
+	// their own timestamp; the file mtime is the fallback event time.
 	fileMtime := opened.info.ModTime().UTC()
 
 	var count int
 	permissionCache := make(map[string]*map[string]any)
 
-	parseErr := parser(ctx, src, logPath, func(entry ldbEntry) error {
+	parseErr := parse(func(entry ldbEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if entry.parseStatus != "" {
 			formatter := newRecordFormatter()
 			data := map[string]any{
-				"source":       "platform_notifications",
-				"record_kind":  "parser_diagnostic",
-				"status":       entry.parseStatus,
-				"error":        entry.parseError,
-				"ldb_op":       entry.opType,
-				"ldb_seq":      entry.seq,
-				"batch_offset": entry.batchOffset,
+				"source":      "platform_notifications",
+				"record_kind": "parser_diagnostic",
+				"status":      entry.parseStatus,
+				"error":       entry.parseError,
+				"ldb_op":      entry.opType,
+				"ldb_seq":     entry.seq,
+			}
+			if format != platformFormatSSTable {
+				data["batch_offset"] = entry.batchOffset
 			}
 			if len(entry.raw) > 0 {
 				data["raw"] = formatter.formatBinary(entry.raw)
@@ -1878,8 +1933,17 @@ func processPlatformLog(
 			if len(entry.rawCurrent) > 0 {
 				data["raw_current"] = formatter.formatBinary(entry.rawCurrent)
 			}
+			if len(entry.rawValue) > 0 {
+				data["raw_value"] = formatter.formatBinary(entry.rawValue)
+			}
+			if entry.evidencePartial {
+				// The block bytes are kept in raw, but its entries are not
+				// decoded to notification records.
+				data["evidence_partial"] = true
+			}
+			addPlatformSourceFields(data, format, entry)
 			addIntegrityIssues(data, opened.integrityIssues)
-			rec := rb.buildRecord(logPath, info.hostname, info.username, info, fileMtime, "platform notification log mtime", data)
+			rec := rb.buildRecord(logPath, info.hostname, info.username, info, fileMtime, format.mtimeDesc, data)
 			if err := emitNotificationRecord(fn, rec); err != nil {
 				return err
 			}
@@ -1891,7 +1955,7 @@ func processPlatformLog(
 		if !ok {
 			formatter := newRecordFormatter()
 			eventTime := fileMtime
-			eventTimeDesc := "platform notification log mtime"
+			eventTimeDesc := format.mtimeDesc
 			data := map[string]any{
 				"source":      "platform_notifications",
 				"record_kind": "parser_diagnostic",
@@ -1915,6 +1979,7 @@ func processPlatformLog(
 					addNotificationResources(data, &parsed)
 				}
 			}
+			addPlatformSourceFields(data, format, entry)
 			addIntegrityIssues(data, opened.integrityIssues)
 			rec := rb.buildRecord(logPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
 			if err := emitNotificationRecord(fn, rec); err != nil {
@@ -1925,7 +1990,7 @@ func processPlatformLog(
 		}
 
 		eventTime := fileMtime
-		eventTimeDesc := "platform notification log mtime"
+		eventTimeDesc := format.mtimeDesc
 
 		formatter := newRecordFormatter()
 		notificationURL := formatter.formatText([]byte(pn.notificationURL))
@@ -1991,6 +2056,7 @@ func processPlatformLog(
 				permissionCache[pn.origin] = nil // negative cache: avoid repeated lookups for absent origins
 			}
 		}
+		addPlatformSourceFields(data, format, entry)
 		addIntegrityIssues(data, opened.integrityIssues)
 
 		rec := rb.buildRecord(logPath, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
@@ -2001,15 +2067,17 @@ func processPlatformLog(
 		return nil
 	})
 
-	if parseErr != nil {
-		if shouldAbortStream(parseErr) {
-			log.Debug().Str("path", logPath).Msg("chrome_notifications: failed to parse platform log")
-		} else {
-			log.Debug().Str("path", logPath).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL parse aborted after partial output")
-		}
-		return count, fmt.Errorf("parse platform log %s: %w", logPath, parseErr)
+	return count, parseErr
+}
+
+// addPlatformSourceFields adds source_format and, for an SSTable entry, the
+// file offset of the data block and the entry offset in the block.
+func addPlatformSourceFields(data map[string]any, format platformFormat, entry ldbEntry) {
+	data["source_format"] = format.name
+	if format == platformFormatSSTable {
+		data["block_offset"] = entry.blockOffset
+		data["entry_offset"] = entry.batchOffset
 	}
-	return count, nil
 }
 
 // platformNotification holds the key-derived fields from a Chrome Platform Notifications LevelDB record.
