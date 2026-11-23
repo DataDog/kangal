@@ -247,6 +247,7 @@ func TestTriageGroupListsModulesInOrder(t *testing.T) {
 	}
 	want = append(want,
 		"install_history",
+		"firewall",
 		"chrome_cookies",
 		"chrome_downloads",
 		"chrome_history",
@@ -355,7 +356,8 @@ func TestCodexTranscriptsRegisteredInSourceGroupsOnly(t *testing.T) {
 	}
 }
 
-// firewall is in its package category and in all. No named group lists it.
+// firewall is in its package category, in all and in triage. No other named
+// group lists it.
 func TestFirewallRegistration(t *testing.T) {
 	m, ok := registry.Get("firewall")
 	if !ok {
@@ -364,12 +366,12 @@ func TestFirewallRegistration(t *testing.T) {
 	if m.Category() != "network" {
 		t.Errorf("firewall category = %q, want network", m.Category())
 	}
-	for _, group := range []string{"all", "network"} {
+	for _, group := range []string{"all", "network", "triage"} {
 		if members, _ := registry.GroupMembers(group); !slices.Contains(members, "firewall") {
 			t.Errorf("group %q lacks firewall", group)
 		}
 	}
-	for _, group := range []string{"live", "triage", "forensic/persistence", "forensic/peripherals"} {
+	for _, group := range []string{"live", "forensic/persistence", "forensic/peripherals"} {
 		if members, _ := registry.GroupMembers(group); slices.Contains(members, "firewall") {
 			t.Errorf("group %q has firewall, want none", group)
 		}

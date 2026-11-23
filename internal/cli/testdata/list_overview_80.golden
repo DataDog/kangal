@@ -13,10 +13,10 @@ Groups:
                                     app starts, or through browser push.
   live                   4 modules  Live system state: processes, sockets,
                                     neighbors and sessions.
-  triage                37 modules  First response. It lists live state, then
-                                    persistence items, then install history,
-                                    then user activity. The scheduler sets the
-                                    start order.
+  triage                38 modules  First response. It lists live state, then
+                                    persistence items, then install history and
+                                    firewall settings, then user activity. The
+                                    scheduler sets the start order.
 
 Categories:
   activity  (-m activity)

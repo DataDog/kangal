@@ -255,7 +255,7 @@ func TestTriageGroupMembers(t *testing.T) {
 			want = append(want, name)
 		}
 	}
-	want = append(want, "install_history", "chrome_cookies", "chrome_downloads", "chrome_history", "keychain_items", "safari_downloads", "safari_history", "shell_history")
+	want = append(want, "install_history", "firewall", "chrome_cookies", "chrome_downloads", "chrome_history", "keychain_items", "safari_downloads", "safari_history", "shell_history")
 	sort.Strings(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("triage = %v, want %v", got, want)

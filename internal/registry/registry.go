@@ -109,8 +109,9 @@ func init() {
 		"tal_apps_relaunch",
 		"tcc_grants",
 		"vscode_extensions",
-		// system history
+		// system history and state
 		"install_history",
+		"firewall",
 		// user activity
 		"chrome_cookies",
 		"chrome_downloads",
