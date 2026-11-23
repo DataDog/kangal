@@ -102,13 +102,15 @@ func TestNotificationsSSTableCorruptBlockKeepsPrefix(t *testing.T) {
 		t.Fatalf("records = %v, want the first notification and a diagnostic", recs)
 	}
 	diag := recs[1].Data
-	if diag["record_kind"] != "parser_diagnostic" || diag["status"] != "block_checksum_mismatch" || diag["evidence_partial"] != true ||
+	// The record keeps all raw bytes of the bad block, so it is not partial
+	// (R4, raw kept), as a WAL crc_mismatch record.
+	if diag["record_kind"] != "parser_diagnostic" || diag["status"] != "block_checksum_mismatch" || diag["evidence_partial"] != nil ||
 		diag["source_format"] != "sstable" || diag["block_offset"] != int64(table.blockOffsets[1]) || diag["raw"] == nil {
 		t.Errorf("diagnostic = %v", diag)
 	}
 	status := collectStatus(t, notificationsModule{})
-	if status["partial"] != true || status["evidence_partial_emitted"] != 1 {
-		t.Errorf("status = %v, want partial and evidence_partial_emitted 1", status)
+	if status["partial"] != false || status["evidence_partial_emitted"] != 0 {
+		t.Errorf("status = %v, want not partial and evidence_partial_emitted 0", status)
 	}
 }
 

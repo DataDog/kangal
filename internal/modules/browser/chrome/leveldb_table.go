@@ -68,10 +68,12 @@ func decodeBlockHandle(b []byte) (ldbBlockHandle, int, error) {
 //
 // A footer or an index block that cannot be read returns an error that
 // wraps errLevelDBTableUnreadable. A data block with a checksum mismatch, a
-// decompression error or a bad entry gives a "malformed" ldbEntry with the
-// raw bytes and evidencePartial true, and the parse continues with the next
-// block. A read error returns the error; the entries before it were already
-// given to fn.
+// decompression error or a bad entry gives a "malformed" ldbEntry with all
+// of its raw bytes, and the parse continues with the next block. That entry
+// has evidencePartial false: the raw bytes are kept (R4), as for a WAL
+// crc_mismatch record. A block handle outside the file has no raw bytes and
+// gives evidencePartial true. A read error returns the error; the entries
+// before it were already given to fn.
 func parseLevelDBTable(ctx context.Context, r io.ReaderAt, size int64, path string, fn func(ldbEntry) error) error {
 	if size < ldbTableFooterSize {
 		return fmt.Errorf("%w: %s: file size %d is less than the %d-byte footer", errLevelDBTableUnreadable, path, size, ldbTableFooterSize)
@@ -266,7 +268,7 @@ func parseTableDataBlock(r io.ReaderAt, size int64, path string, h ldbBlockHandl
 			parseError:      problem.message,
 			blockOffset:     blockOffset,
 			raw:             problem.raw,
-			evidencePartial: true,
+			evidencePartial: problem.raw == nil, // no block bytes were read
 		})
 	}
 	iterErr := iterateTableBlock(contents, func(offset int, ikey, value []byte) error {
@@ -276,13 +278,12 @@ func parseTableDataBlock(r io.ReaderAt, size int64, path string, h ldbBlockHandl
 	if errors.As(iterErr, &entryErr) {
 		log.Debug().Str("path", path).Int64("block_offset", blockOffset).Err(iterErr).Msg("chrome: SSTable block entry does not decode; emitting diagnostic with raw bytes")
 		return fn(ldbEntry{
-			opType:          "malformed",
-			parseStatus:     "malformed_block_entry",
-			parseError:      entryErr.Error(),
-			blockOffset:     blockOffset,
-			batchOffset:     entryErr.offset,
-			raw:             bytes.Clone(blockEntryRemainder(contents, entryErr.offset)),
-			evidencePartial: true,
+			opType:      "malformed",
+			parseStatus: "malformed_block_entry",
+			parseError:  entryErr.Error(),
+			blockOffset: blockOffset,
+			batchOffset: entryErr.offset,
+			raw:         bytes.Clone(blockEntryRemainder(contents, entryErr.offset)),
 		})
 	}
 	return iterErr

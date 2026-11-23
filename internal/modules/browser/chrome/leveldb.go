@@ -73,7 +73,7 @@ type ldbEntry struct {
 	// file offset of the data block; batchOffset is then the entry offset in
 	// the decompressed block. rawValue keeps the value of an entry that does
 	// not decode. evidencePartial means that entries in the block were not
-	// decoded.
+	// decoded and their raw bytes are not kept.
 	blockOffset     int64
 	rawValue        []byte
 	evidencePartial bool

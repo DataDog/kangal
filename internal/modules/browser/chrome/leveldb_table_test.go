@@ -187,8 +187,9 @@ func TestParseLevelDBTableChecksumMismatchKeepsOtherBlocks(t *testing.T) {
 		t.Errorf("good blocks lost: %+v", got)
 	}
 	diag := got[1]
-	if diag.opType != "malformed" || diag.parseStatus != "block_checksum_mismatch" || !diag.evidencePartial || diag.blockOffset != int64(bad) {
-		t.Errorf("diagnostic = %+v", diag)
+	// All raw bytes of the block are kept, so the diagnostic is not partial.
+	if diag.opType != "malformed" || diag.parseStatus != "block_checksum_mismatch" || diag.evidencePartial || diag.blockOffset != int64(bad) {
+		t.Errorf("diagnostic = %+v, want block_checksum_mismatch, not partial", diag)
 	}
 	if want := table.data[bad : bad+table.blockSizes[1]+ldbBlockTrailerSize]; !bytes.Equal(diag.raw, want) {
 		t.Errorf("diagnostic raw = %x, want the block and its trailer %x", diag.raw, want)
@@ -214,7 +215,7 @@ func TestParseLevelDBTableMalformedEntryKeepsPrefix(t *testing.T) {
 	if len(got) != 2 || string(got[0].key) != "k1" || got[0].opType != "write" {
 		t.Fatalf("entries = %+v, want the k1 prefix and one diagnostic", got)
 	}
-	if got[1].parseStatus != "malformed_block_entry" || !got[1].evidencePartial || !bytes.Equal(got[1].raw, []byte{9, 200, 1, 'x'}) {
+	if got[1].parseStatus != "malformed_block_entry" || got[1].evidencePartial || !bytes.Equal(got[1].raw, []byte{9, 200, 1, 'x'}) {
 		t.Errorf("diagnostic = %+v", got[1])
 	}
 }

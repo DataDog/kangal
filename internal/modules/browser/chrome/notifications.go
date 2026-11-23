@@ -1969,8 +1969,8 @@ func emitPlatformEntries(
 				data["raw_value"] = formatter.formatBinary(entry.rawValue)
 			}
 			if entry.evidencePartial {
-				// The block bytes are kept in raw, but its entries are not
-				// decoded to notification records.
+				// The entries of the block are not decoded and no raw
+				// block bytes are kept.
 				data["evidence_partial"] = true
 			}
 			addPlatformSourceFields(data, format, entry)
