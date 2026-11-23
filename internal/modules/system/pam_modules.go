@@ -6,6 +6,7 @@
 package system
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -52,6 +53,7 @@ const (
 	pamPolicyFileDesc = "policy file modification time (st_mtime); last content change, not when PAM read it"
 	pamRuleDesc       = "policy file modification time (st_mtime); the line may be older"
 	pamModuleDesc     = "module file modification time (st_mtime); not load or install time"
+	pamModuleLinkDesc = "symbolic link modification time (st_mtime from lstat); not the target, load or install time"
 )
 
 // pamFacilities and pamControls are the words that OpenPAM accepts. OpenPAM
@@ -135,6 +137,9 @@ type pamResolution struct {
 	path       string
 	errText    string
 	candidates []string
+	// errPath is the candidate that failed with observe_error. The rule
+	// references it, but it is not a resolved path.
+	errPath string
 
 	symlinkComponent, symlinkTarget string
 }
@@ -525,8 +530,9 @@ func (r *pamRun) emitRule(ctx context.Context, path, name string, root pamPolicy
 	}
 	r.st.Add("rules_emitted", 1)
 	if rule.module != "" {
-		if res := r.resolutions[rule.module]; res.path != "" {
-			entry := r.entry(res.path)
+		res := r.resolutions[rule.module]
+		if refPath := cmp.Or(res.path, res.errPath); refPath != "" {
+			entry := r.entry(refPath)
 			entry.refs = append(entry.refs, pamReference{policyPath: path, lineNumber: line.number, service: service})
 		}
 	}
@@ -570,7 +576,9 @@ func pamModuleForm(name string) string {
 // resolve finds the file that OpenPAM would load for a module name (OpenPAM
 // openpam_dynamic.c). Each directory gets the name with ".2" first, then the
 // name alone. An absolute name has no directory. A name with a slash that is
-// not absolute is not resolved. The result is cached by name.
+// not absolute is not resolved. The kernel accepts "//" and ".." in an
+// absolute name, so Kangal cleans it; the rule keeps the name as written. The
+// result is cached by name.
 func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, error) {
 	if res, ok := r.resolutions[name]; ok {
 		return res, nil
@@ -582,7 +590,8 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 		res.state = pamStateRelative
 		return res, nil
 	case pamFormAbsolute:
-		res.candidates = []string{name + ".2", name}
+		clean := filepath.Clean(name)
+		res.candidates = []string{clean + ".2", clean}
 	default:
 		for _, dir := range r.moduleDirs {
 			res.candidates = append(res.candidates, dir+"/"+name+".2", dir+"/"+name)
@@ -614,7 +623,7 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 		if pluginComponentMissing(err) {
 			continue
 		}
-		res.state, res.errText = pamStateObserveErr, err.Error()
+		res.state, res.errText, res.errPath = pamStateObserveErr, err.Error(), candidate
 		r.enrichmentFailed(candidate, err)
 		r.observed[candidate] = pamObservation{reference: reference, err: err, counted: true}
 		break
@@ -659,7 +668,11 @@ func (r *pamRun) emitModules(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		eventTime, desc := r.eventTime(identity, pamModuleDesc, "module file metadata unavailable")
+		desc := pamModuleDesc
+		if data["file_type"] == "symlink" {
+			desc = pamModuleLinkDesc
+		}
+		eventTime, desc := r.eventTime(identity, desc, "module file metadata unavailable")
 		if err := r.st.Emit(r.record(path, eventTime, desc, data)); err != nil {
 			return err
 		}
@@ -672,8 +685,8 @@ func (r *pamRun) emitModules(ctx context.Context) error {
 }
 
 // moduleData builds the data of one pam_module record. A symlink is not
-// followed, so it has no hash and no signing data. A failed hash or signing
-// step is enrichment (R20).
+// followed, so it has no hash and no signing data. An unsigned file is a
+// signing result. A failed hash or signing step is enrichment (R20).
 func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry) (map[string]any, collection.FileIdentity, error) {
 	references := make([]map[string]any, 0, len(e.refs))
 	for _, ref := range e.refs {
@@ -716,6 +729,9 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 		case errors.As(observeErr, &link) && (link.Component == "" || link.Component == path):
 			data["file_type"] = "symlink"
 			data["symlink_target"] = link.Target
+			if !reference.Identity.IsZero() {
+				data["metadata"].(map[string]any)["source"] = "fstatat" // the lstat of the link, not a descriptor
+			}
 		case errors.As(observeErr, &integrity) && slices.Contains(integrity.Issues, "not_regular_file"):
 			// A directory or another entry that is not a file has no hash.
 		default:
@@ -739,6 +755,11 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 	result, err := r.sign.Inspect(ctx, reference)
 	if collection.CancelledFailure(ctx, err) {
 		return nil, collection.FileIdentity{}, context.Cause(ctx)
+	}
+	if classifyUnsigned(reference.Path, err) {
+		// codesign exits 1 for a file without a signature. That is a result
+		// (signed false, adhoc false), not a failed check.
+		result.Error, err = "", nil
 	}
 	info := signedInfoFromResult(result, err)
 	signing := info.toMap()

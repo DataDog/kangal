@@ -29,7 +29,8 @@ import (
 )
 
 // pamTestSHA is a SHA-1 handle that follows the contract of the production
-// service: Observe never follows a symlink, a final symlink gives a
+// service: Observe rejects a path that is not canonical, never follows a
+// symlink, a final symlink gives a
 // FileSymlinkError with the link identity, and a path that is not a regular
 // file gives a FileIntegrityError.
 type pamTestSHA struct {
@@ -46,6 +47,9 @@ func (h *pamTestSHA) Observe(ctx context.Context, path string) (collection.FileR
 	}
 	h.observed = append(h.observed, path)
 	reference := collection.FileReference{Path: path, OriginalPath: path}
+	if filepath.Clean(path) != path {
+		return collection.FileReference{}, fmt.Errorf("file path %q must be canonical; use %q", path, filepath.Clean(path))
+	}
 	if h.observeErr != nil {
 		if err := h.observeErr(path); err != nil {
 			return reference, err
@@ -1052,5 +1056,117 @@ func TestPamModulesFailedObservationIsCountedOnce(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("Observe ran %d times for %s, want 1", count, module)
+	}
+	// The rule names the module, so the record is referenced even though the
+	// lookup failed.
+	d := res.module(t, module).Data
+	if d["referenced"] != true || len(d["references"].([]map[string]any)) != 1 {
+		t.Errorf("referenced/references = %v/%v, want the rule", d["referenced"], d["references"])
+	}
+	pamWantStatus(t, res.status, map[string]any{"modules_unreferenced_count": 0})
+}
+
+// codesign exits 1 with "code object is not signed at all" for a file without
+// a signature. That is a signing result, not a failed check.
+func TestPamModulesUnsignedModuleIsNotAnEnrichmentFailure(t *testing.T) {
+	f := newPamFixture(t)
+	module := f.lib("pam_x.so.2")
+	f.sign.result = func(path string) (collection.CodeSignResult, error) {
+		text := `security tool "codesign" failed for "` + path + `": exit status 1: ` + path + `: code object is not signed at all`
+		return collection.CodeSignResult{Source: "fixture", Error: text}, errors.New(text)
+	}
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	d := res.module(t, module).Data
+	want := map[string]any{"signed": false, "adhoc": false, "source": "fixture"}
+	if !reflect.DeepEqual(d["signing"], want) {
+		t.Errorf("signing = %v, want %v", d["signing"], want)
+	}
+	if _, present := d["platform_signed"]; present {
+		t.Errorf("platform_signed = %v, want absent without authorities", d["platform_signed"])
+	}
+	pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": 0, "partial": false})
+	if _, present := res.status["source_issues"]; present {
+		t.Errorf("source_issues = %v, want none", res.status["source_issues"])
+	}
+}
+
+// OpenPAM gives an absolute module name to the kernel, which accepts "//" and
+// "..". Kangal cleans the name so that the rule joins to the module file.
+func TestPamModulesNonCanonicalAbsoluteModuleNameResolves(t *testing.T) {
+	f := newPamFixture(t)
+	module := f.lib("pam_x.so")
+	dotted := filepath.Join(f.libA, "..") + "/pam/../pam/pam_x.so"
+	doubled := "/" + f.libA + "//pam_x.so"
+	f.policyFile("svc", "auth required "+dotted+"\naccount required "+doubled+"\n")
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	for i, raw := range []string{dotted, doubled} {
+		d := res.rules[i].Data
+		if d["module"] != raw || d["module_resolution_state"] != "found" || d["module_resolved_path"] != module {
+			t.Errorf("rule %d module/state/path = %v/%v/%v, want %s/found/%s", i, d["module"], d["module_resolution_state"], d["module_resolved_path"], raw, module)
+		}
+		if got, _ := d["module_candidate_paths"].([]string); !slices.Equal(got, []string{module + ".2", module}) {
+			t.Errorf("rule %d module_candidate_paths = %q", i, got)
+		}
+	}
+	if len(res.mods) != 1 {
+		t.Fatalf("pam_module records = %d, want 1", len(res.mods))
+	}
+	d := res.module(t, module).Data
+	if d["referenced"] != true || len(d["references"].([]map[string]any)) != 2 || d["sha1"] == nil {
+		t.Errorf("referenced/references/sha1 = %v/%v/%v", d["referenced"], d["references"], d["sha1"])
+	}
+	pamWantStatus(t, res.status, map[string]any{"modules_unreferenced_count": 0, "enrichment_failed_count": 0})
+}
+
+// The event time of a module is its st_mtime. A symlink has the time of the
+// link from lstat. A module without metadata uses the collection time.
+func TestPamModulesModuleEventTimes(t *testing.T) {
+	f := newPamFixture(t)
+	file := f.lib("pam_file.so.2")
+	link := filepath.Join(f.libA, "pam_link.so.2")
+	if err := os.Symlink("/not/read/target", link); err != nil {
+		t.Fatal(err)
+	}
+	lost := f.lib("pam_lost.so.2")
+	fileTime := time.Unix(1_600_000_123, 456_000_000)
+	if err := os.Chtimes(file, fileTime, fileTime); err != nil {
+		t.Fatal(err)
+	}
+	linkTime := time.Unix(1_500_000_000, 0)
+	if err := unix.Lutimes(link, []unix.Timeval{unix.NsecToTimeval(linkTime.UnixNano()), unix.NsecToTimeval(linkTime.UnixNano())}); err != nil {
+		t.Fatal(err)
+	}
+	f.sha.observeErr = func(path string) error {
+		if path == lost {
+			return errors.New("fixture observe failure")
+		}
+		return nil
+	}
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	tests := []struct {
+		path, desc, source string
+		time               time.Time
+	}{
+		{file, pamModuleDesc, "fstat", fileTime},
+		{link, pamModuleLinkDesc, "fstatat", linkTime},
+		{lost, "collection_time (module file metadata unavailable)", "not_observed", time.Unix(1_700_000_000, 0)},
+	}
+	for _, test := range tests {
+		rec := res.module(t, test.path)
+		if !rec.EventTime.Equal(test.time) || rec.EventTimeDesc != test.desc {
+			t.Errorf("%s event time = %v (%q), want %v (%q)", filepath.Base(test.path), rec.EventTime, rec.EventTimeDesc, test.time, test.desc)
+		}
+		if metadata, _ := rec.Data["metadata"].(map[string]any); metadata["source"] != test.source {
+			t.Errorf("%s metadata.source = %v, want %s", filepath.Base(test.path), metadata["source"], test.source)
+		}
 	}
 }

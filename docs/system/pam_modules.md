@@ -4,7 +4,7 @@
 **Evidence type**: text policy files + Mach-O module files + code signing<br>
 **Default paths**: `/private/etc/pam.d/`, `/private/etc/pam.conf`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.d/`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.conf`, `/usr/local/etc/pam.d/`, `/usr/local/etc/pam.conf`, `/usr/share/pam.d/`, `/usr/lib/pam/`, `/usr/local/lib/pam/`<br>
 **Source code**: `internal/modules/system/pam_modules.go`<br>
-**Last updated**: 2026-11-23
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -46,11 +46,11 @@ Full Disk Access was not necessary on the tested host.
 
 ### How to read the output
 
-- **Shadowing.** A file with a lower `policy_search_rank` is used before a file with a higher rank for the same service. Look for files in ranks 1, 2, 4, 5 and 6. On the tested host, only rank 3 has files.
+- **Shadowing.** OpenPAM uses the file with the lowest `policy_search_rank` that has rules for the service. A file in rank 1 or 2 hides the stock file of the same service in rank 3. A file in rank 4, 5, 6 or 7 is used only when no lower rank has rules for the service. For example, OpenPAM uses `/usr/local/etc/pam.d/sudo_local` when `/private/etc/pam.d` has no `sudo_local`. On the tested host, only rank 3 has files.
 - **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
 - **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
-- **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false`, an absolute module path or a file in `/usr/local/lib/pam` loads code from a place that root can change. The stock rules use bare names.
-- **Signing.** A referenced module with `platform_signed: false` or `signing.adhoc: true` is not an Apple platform module. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
+- **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false` loads code from a place that root can change, for example `/usr/local/lib/pam`. An absolute module path in `/usr/lib/pam` has `module_in_standard_directory: true`. The stock rules use bare names, so an absolute path is unusual but is not a lead alone.
+- **Signing.** A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
 - **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
 - **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
 - **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
@@ -60,7 +60,7 @@ Full Disk Access was not necessary on the tested host.
 | Observation | Suggests | Does not prove |
 |---|---|---|
 | A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
-| A loaded module is not Apple platform signed, or is ad hoc signed. | A third-party or planted module. | That a process loaded it. |
+| A loaded module is not Apple platform signed, is ad hoc signed or has no signature. | A third-party or planted module. | That a process loaded it. |
 | A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
 | `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
 | A module is staged and unreferenced. | A module that is ready for use. | That a rule ever used it. |
@@ -89,11 +89,11 @@ One record for each logical line of a regular policy file that has text and is n
 
 ### `pam_module`
 
-One record for each different module path. The set of paths is every `module_resolved_path` of the rules and every entry in the module directories. A record that a rule and a listing both find is one record.
+One record for each different module path. The set of paths is every `module_resolved_path` of the rules, the candidate of each `observe_error`, and every entry in the module directories. A record that a rule and a listing both find is one record.
 
 ### `excluded_entry`
 
-One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. `data.path` gives the path, `data.reason` gives the reason, and `data.symlink_component` and `data.symlink_target` give the link. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
+One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. `data.path` gives the path, `data.reason` gives the reason, and `data.symlink_component` and `data.symlink_target` give the link. The record adds to `symlinks_excluded`. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
 
 ### `collection_error`
 
@@ -119,7 +119,7 @@ This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.a
 
 **Source:** Derived: `stat` modification time
 
-For `pam_policy_file` and `pam_rule`: the modification time of the policy file. For `pam_module`: the modification time of the module file. When Kangal has no usable time, the value is the collection time. The `collection_error` and `collection_status` records use the time the module started.
+For `pam_policy_file` and `pam_rule`: the modification time of the policy file. For `pam_module`: the modification time of the module file, or of the link for a symbolic link. When Kangal has no usable time, the value is the collection time. The `collection_error` and `collection_status` records use the time the module started.
 
 ### `event_time_desc`
 
@@ -128,6 +128,7 @@ For `pam_policy_file` and `pam_rule`: the modification time of the policy file. 
 - `pam_policy_file`: `policy file modification time (st_mtime); last content change, not when PAM read it`.
 - `pam_rule`: `policy file modification time (st_mtime); the line may be older`.
 - `pam_module`: `module file modification time (st_mtime); not load or install time`.
+- `pam_module` for a symbolic link: `symbolic link modification time (st_mtime from lstat); not the target, load or install time`.
 - With no usable time: `collection_time (policy file metadata unavailable)` or `collection_time (module file metadata unavailable)`.
 
 ### `username`
@@ -188,7 +189,7 @@ Where a symbolic link points. Kangal reads the link text and does not follow it.
 
 **Source:** `stat`
 
-File metadata: `source`, `device`, `inode`, `stat_generation`, `write_generation`, `object_type`, `access_mask`, `mode`, `link_count`, `uid`, `gid`, `logical_size`, `flags`, and for each of `atime`, `mtime`, `ctime` and `btime` the keys `*_sec`, `*_nsec` and `*_formatted`. A value that Kangal could not observe is `null`. Zero is a real value. `source` is `fstatat` for a policy file and `fstat` for a module file. It is `not_observed` when Kangal has no metadata.
+File metadata: `source`, `device`, `inode`, `stat_generation`, `write_generation`, `object_type`, `access_mask`, `mode`, `link_count`, `uid`, `gid`, `logical_size`, `flags`, and for each of `atime`, `mtime`, `ctime` and `btime` the keys `*_sec`, `*_nsec` and `*_formatted`. A value that Kangal could not observe is `null`. Zero is a real value. `source` is `fstatat` for a policy file and for a module that is a symbolic link. It is `fstat` for a module file. It is `not_observed` when Kangal has no metadata.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 
@@ -206,7 +207,7 @@ The number of logical lines of the file that have a `pam_rule` record. It is pre
 
 **Source:** Read result
 
-On a `pam_policy_file` record whose bytes Kangal read only in part. The file was larger than its size when Kangal listed it, or it grew during the read. The record keeps the bytes that Kangal read, with `content_truncated`, `content_file_size` and `evidence_partial`, and has an issue of kind `read`.
+On a `pam_policy_file` record whose bytes Kangal read only in part. The value is `the file is larger than the read limit of <N> bytes`. `<N>` is the size from the `lstat` before the read. The file grew after the `lstat` or during the read. The record keeps the bytes that Kangal read, with `content_truncated`, `content_file_size` and `evidence_partial`, and has an issue of kind `read`.
 
 ### `data.read_error`
 
@@ -284,7 +285,7 @@ The module options as written, split on spaces. OpenPAM has no quoting, so an ar
 
 **Source:** Parser
 
-The reason that OpenPAM rejects the line: an invalid facility, an invalid control flag, or a missing control flag, module name or include target. OpenPAM then fails the whole service. Linux-PAM bracket controls such as `[success=1 default=ignore]`, `@include` and `substack` are errors for OpenPAM. Kangal keeps the raw line, so a parse error does not set `partial`.
+The reason that OpenPAM rejects the line: an invalid facility, an invalid control flag, or a missing facility, control flag, module name or include target. A missing facility occurs only in a `pam_conf` line that has only a service name. OpenPAM then fails the whole service. Linux-PAM bracket controls such as `[success=1 default=ignore]`, `@include` and `substack` are errors for OpenPAM. Kangal keeps the raw line, so a parse error does not set `partial`.
 
 ### `data.module_name_form`
 
@@ -296,7 +297,7 @@ The reason that OpenPAM rejects the line: an invalid facility, an invalid contro
 
 **Source:** OpenPAM search rules
 
-The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. The key is absent for a relative name.
+The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//`, `.` and `..` from an absolute name first, as text. `module` keeps the name as written. The key is absent for a relative name.
 
 ### `data.module_resolved_path`
 
@@ -351,13 +352,13 @@ A list with `reference` (a rule resolves to the path), `directory_listing` (the 
 
 **Source:** Derived
 
-`true` when at least one rule resolves to this path. `false` shows a staged or unused module. On the tested host, `pam_basesystem` and `pam_env` are not referenced.
+`true` when at least one rule resolves to this path, or names it as the candidate of an `observe_error`. `false` shows a staged or unused module. On the tested host, `pam_basesystem` and `pam_env` are not referenced.
 
 ### `data.references`
 
 **Source:** Derived
 
-A list of `{policy_path, line_number, service}` objects, one for each rule that resolves to the path. It is empty for an unreferenced module. Kangal does not limit the list.
+A list of `{policy_path, line_number, service}` objects, one for each rule that refers to the path. It is empty for an unreferenced module. Kangal does not limit the list.
 
 ### `data.in_standard_directory`
 
@@ -369,19 +370,19 @@ A list of `{policy_path, line_number, service}` objects, one for each rule that 
 
 **Source:** Shared SHA-1 service
 
-The SHA-1 of the whole module file. A symbolic link has none. `sha1_error` has the error text of a failed lookup or hash. It does not set `partial`.
+The SHA-1 of the whole module file. A symbolic link and a directory or other entry that is not a file have none. `sha1_error` has the error text of a failed lookup or hash. It does not set `partial`.
 
 ### `data.signing`
 
 **Source:** `codesign` display through the shared code-signing service
 
-An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. It is absent when the check failed. Apple platform modules have no `team_id`. A symbolic link has no `signing`. A failed check has `error` and does not set `partial`.
+An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. It is absent when the check failed. A file with no signature has `signed: false` and `adhoc: false`, and has no `error`. Apple platform modules have no `team_id`. A symbolic link and a directory or other entry that is not a file have no `signing`. A failed check has `error` and does not set `partial`.
 
 ### `data.platform_signed`
 
 **Source:** Derived: first authority
 
-`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing`. The match is exact. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. A module with an ad hoc signature has no authorities, so the key is absent.
+`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing`. The match is exact. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
 
 ### `data.policy_roots_count`
 
