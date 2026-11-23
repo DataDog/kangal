@@ -296,6 +296,10 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 		return err
 	}
 	var sessions, archived, history, database bool
+	present := map[string]bool{}
+	for _, e := range entries {
+		present[e.Name()] = true
+	}
 	for _, e := range entries {
 		if s.ctx.Err() != nil {
 			return context.Cause(s.ctx)
@@ -304,7 +308,11 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 		path := filepath.Join(codexPath, name)
 		switch {
 		case stateSidecarPattern.MatchString(name):
-			// A sidecar belongs to the state database that it follows.
+			// A sidecar belongs to the state database that it follows. A
+			// sidecar with no database is recorded as excluded.
+			if !present[name[:strings.Index(name, ".sqlite")+len(".sqlite")]] {
+				err = s.excludeEntry(codexDir, name, path, "state database sidecar without a state database")
+			}
 		case name == sessionsDirName:
 			sessions = true
 			err = s.collectRoot(codexDir, name, path, lineSources[sessionRolloutType])
@@ -324,8 +332,8 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 			return err
 		}
 	}
-	for _, present := range []bool{sessions, archived, history, database} {
-		if !present {
+	for _, found := range []bool{sessions, archived, history, database} {
+		if !found {
 			s.st.Add("artifacts_excluded", 1)
 		}
 	}
@@ -520,7 +528,8 @@ func (s *transcriptsScan) readJSONL(dir *os.File, name, path string, baseline fs
 
 	// SHA-1 identifies the bytes read, as for every module. no-dd-sa:datadog/go-weakhash
 	hash := sha1.New()
-	reader := bufio.NewReaderSize(io.TeeReader(io.LimitReader(f, opened.Size()), hash), transcriptsReaderBytes)
+	limited := &io.LimitedReader{R: f, N: opened.Size()}
+	reader := bufio.NewReaderSize(io.TeeReader(limited, hash), transcriptsReaderBytes)
 	var counts lineCounts
 	var readErr error
 	for {
@@ -543,6 +552,10 @@ func (s *transcriptsScan) readJSONL(dir *os.File, name, path string, baseline fs
 			}
 			break
 		}
+	}
+	if readErr == nil && limited.N != 0 {
+		// The file got shorter during the read.
+		readErr = io.ErrUnexpectedEOF
 	}
 	s.st.Add("lines_read_count", counts.lines)
 	s.st.Add("blank_lines_count", counts.blank)

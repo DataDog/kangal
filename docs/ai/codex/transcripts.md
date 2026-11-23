@@ -13,7 +13,7 @@ alpha: true
 
 ### Evidence context
 
-The OpenAI Codex CLI, the IDE extension and the desktop app write their agent data to `~/.codex`.[^1] Each session has one rollout file. A rollout holds one JSON object for each line. The lines show the prompts, the model output, the commands that the model proposed, and the posture for approval and sandbox in each turn.[^2][^3] The prompt history file holds the prompt text with the time that Codex saved it.[^4] The `threads` table of the state database is an index that Codex builds from the rollouts. It can keep a thread after a user removes the rollout.[^5]
+The OpenAI Codex CLI, the IDE extension and the desktop app write their agent data to `~/.codex`.[^1] Each session has one rollout file. A rollout holds one JSON object for each line. The lines show the prompts, the model output, the commands that the model proposed, and the approval and sandbox settings in each turn.[^2][^3] The prompt history file holds the prompt text with the time that Codex saved it.[^4] The `threads` table of the state database is an index that Codex builds from the rollouts. The state database schema is in the source code of Codex.[^5]
 
 Rollouts contain tool output and pasted text. They can contain secrets. Codex creates them with mode 0644, so other users on the host can read them.[^6] A rollout line records what Codex logged. It does not prove that a command ran or who typed a prompt.
 
@@ -22,6 +22,23 @@ Rollouts contain tool output and pasted text. They can contain secrets. Codex cr
 Kangal reads the fixed `.codex` directory in the home of each user. It emits one record for each line of each `.jsonl` file under `sessions/` and `archived_sessions/`, one record for each line of `history.jsonl`, and one record for each row of the `threads` table. It emits one `jsonl_file` record for each JSONL file, after the last line of that file. Kangal keeps every line and every row whole. Kangal does not cap the size of a line, and it adds no key inside a line. The output writer splits a record that is larger than 920 KiB into linked chunks without loss.
 
 Kangal does not read other files in `.codex`. It writes an `excluded_entry` record for each of them, with the path and a reason, and it does not open them. This includes `auth.json`, `config.toml`, `hooks.json`, `rules/`, `skills/`, `AGENTS.md`, and the other SQLite databases. Kangal does not follow the `CODEX_HOME` setting, so a Codex home outside `~/.codex` is not collected. Kangal does not decode `.jsonl.zst` rollouts. Codex creates them only when an experimental setting is on.[^7] Kangal counts them, and the run is partial.
+
+How to read the records:
+
+- **Non-interactive use.** `session_meta.payload.source` of `exec` and `turn_context.payload.approval_policy` of `never`, with a full-access sandbox, can show a session that ran with the guardrails off. They are not proof of misuse.
+- **Proposed or run.** A `function_call` line is a command that the model proposed. A hook can change the command before it runs.[^9] Use the matching output line, and other host evidence, to decide if it ran.
+- **Missing threads.** When a user deletes a thread, Codex removes the rollout, the index entries, and the `threads` row.[^10] A `history_entry` with a `session_id` that has no rollout can show a deleted thread.
+- **Trimmed history.** `history.max_bytes` trims the oldest lines, and a setting can turn history off.[^4]
+
+Known gaps:
+
+- A Codex home outside `~/.codex` (the `CODEX_HOME` setting) is not collected.
+- `.jsonl.zst` rollouts are counted and not decoded.
+- The module does not read the other SQLite databases, the `thread_history` store, or the logs database. The desktop app files under `~/Library` are not read.
+- A symbolic link at any level is not followed. This includes a `.codex` that is a link.
+- A line that Codex appends during collection is not read. The SHA-1 and the length describe the bytes at the open.
+- The state database copy is not atomic. A write that Codex makes during the copy can leave the copy and its `-wal` file out of step.
+- Configuration, hooks, rules, skills, and credential files are out of scope for this module.
 
 ## Tables used
 
@@ -51,11 +68,11 @@ One JSONL file that Kangal read, emitted after its last line. It has the file me
 
 ### `excluded_entry`
 
-One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. The reasons are: the path is outside the scope of the module (`not collected by this module`), the path is a file under `sessions/` or `archived_sessions/` that is not JSONL (`not a JSONL file`), the path is not a regular file or a directory, or the path is a symbolic link. A symbolic link has `symlink_target` and is never followed. A link does not set `partial`.
+One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. The reasons are: the path is outside the scope of the module (`not collected by this module`), the path is a file under `sessions/` or `archived_sessions/` that is not JSONL (`not a JSONL file`), the path is not a regular file or not a directory (`not a regular file`, `not a directory`), a state database sidecar file with no state database, or the path is a symbolic link. A symbolic link has `symlink_target` and is never followed. A link does not set `partial`.
 
 ### `collection_error`
 
-One source that failed as a whole. See the [status record](../../output/status-record.md) page. The source is a directory under `.codex`, a state database, or the `dscl` or `/Users` discovery step. `source` is the path, `dscl`, or `/Users`.
+One source that failed as a whole. See the [status record](../../output/status-record.md) page. The source is a directory under `.codex`, a file that Kangal could not inspect, a state database, or the `dscl` or `/Users` discovery step. `source` is the path, `dscl`, or `/Users`.
 
 ### `collection_status`
 
@@ -69,7 +86,7 @@ This module adds these counters:
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
 - Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
 
-The issue kinds are `shared_home` and `home_without_account` (home discovery), `read_error`, `depth_limit` and `compressed_rollout`.
+The issue kinds are `read_error`, `depth_limit` and `compressed_rollout`, which set `partial`, and the home discovery reasons. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
 
 ## Data formatting
 
@@ -101,7 +118,7 @@ When the source has no usable time, `event_time` is the collection time. A legac
 
 **Source:** Derived
 
-Names the time. Rollout line: `rollout line timestamp (UTC time Codex wrote the line)`. History line: `prompt history ts (Unix seconds when Codex saved the prompt)`. Thread: `threads table <column> (derived store, not the rollout line time)`. File: `file modification time; last write to the file, not session start`. A time that is not available starts with `collection_time` and gives the reason, for example `collection_time (rollout line has no timestamp)`, `collection_time (rollout line timestamp not parseable)`, `collection_time (rollout line not parseable)`, `collection_time (history line ts not usable)` or `collection_time (threads row has no usable time)`.
+Names the time. Rollout line: `rollout line timestamp (UTC time Codex wrote the line)`. History line: `prompt history ts (Unix seconds when Codex saved the prompt)`. Thread: `threads table <column> (derived store, not the rollout line time)`. File: `file modification time; last write to the file, not session start`. A time that is not available starts with `collection_time` and gives the reason, for example `collection_time (rollout line has no timestamp)`, `collection_time (rollout line timestamp not parseable)`, `collection_time (rollout line not parseable)`, `collection_time (history line ts not usable)`, `collection_time (history line has no ts)`, `collection_time (history line not parseable)` or `collection_time (threads row has no usable time)`.
 
 ### `username`
 
@@ -355,23 +372,6 @@ The directories that are more than 16 levels below `sessions/` or `archived_sess
 
 The `.jsonl.zst` rollouts. Kangal does not decode them. It sets `partial`, and each one has an issue of kind `compressed_rollout` with the path.
 
-## Interpretation
-
-- **Non-interactive use.** `session_meta.payload.source` of `exec` and `turn_context.payload.approval_policy` of `never`, with a full-access sandbox, can show a session that ran with the guardrails off. They are not proof of misuse.
-- **Proposed or run.** A `function_call` line is a command that the model proposed. Hooks can change it.[^9] Use the matching output line, and other host evidence, to decide if it ran.
-- **Missing threads.** When a user deletes a thread, Codex removes the rollout, the index entries, and the `threads` row.[^10] A `history_entry` with a `session_id` that has no rollout can show a deleted thread.
-- **Trimmed history.** `history.max_bytes` trims the oldest lines, and a setting can turn history off.[^4]
-
-## Gaps
-
-- A Codex home outside `~/.codex` (the `CODEX_HOME` setting) is not collected.
-- `.jsonl.zst` rollouts are counted and not decoded.
-- The module does not read the other SQLite databases, the `thread_history` store, or the logs database. The desktop app files under `~/Library` are not read.
-- A symbolic link at any level is not followed. This includes a `.codex` that is a link.
-- A line that Codex appends during collection is not read. The SHA-1 and the length describe the bytes at the open.
-- The state database copy is not atomic. A write that Codex makes during the copy can leave the copy and its `-wal` file out of step.
-- Configuration, hooks, rules, skills, and credential files are out of scope for this module.
-
 ## Retention period
 
 A user, or the `codex delete` command, removes a thread.[^10] Codex moves the rollout of an archived thread to `archived_sessions/`.[^11] `history.jsonl` is trimmed by `history.max_bytes`.[^4] <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span> This page does not state whether Codex removes old rollouts by itself.
@@ -436,15 +436,15 @@ The `jsonl_file` record for the same file.
     "blank_line_count": 0,
     "content_sha1": "f413fc196768366c36873a64125e847bbd3eb603",
     "entry_count": 2,
-    "file_birth_raw": 1795468023573381139,
+    "file_birth_raw": 1795425072573381139,
     "file_birth_time": "2026-11-23T09:11:12.573381139Z",
-    "file_changed_raw": 1795468023573807846,
+    "file_changed_raw": 1795425074573807846,
     "file_changed_time": "2026-11-23T09:11:14.573807846Z",
     "file_device": 16777231,
     "file_gid": 20,
     "file_inode": 233970051,
-    "file_mode": 384,
-    "file_modified_raw": 1795468023573807846,
+    "file_mode": 420,
+    "file_modified_raw": 1795425074573807846,
     "file_modified_time": "2026-11-23T09:11:14.573807846Z",
     "file_original_length": 321,
     "file_uid": 501,

@@ -677,6 +677,13 @@ func TestTranscriptsExcludesOutOfScopeEntriesWithoutReadingThem(t *testing.T) {
 	if strings.Contains(encodedRecords(t, recs), testSentinel) {
 		t.Error("an out-of-scope file value reached the output")
 	}
+	for _, rec := range recs {
+		for _, name := range []string{"auth.json", "config.toml", "hooks.json"} {
+			if rec.SourcePath == filepath.Join(codex, name) && rec.Data["record_kind"] != collection.ExcludedRecordKind {
+				t.Errorf("%s has a record of kind %v, want only excluded_entry", name, rec.Data["record_kind"])
+			}
+		}
+	}
 	status := statusData(t, recs)
 	wantCounter(t, status, "entries_excluded", 7)
 	if len(byKind(recs, collection.ErrorRecordKind)) != 0 || isPartial(status) {
@@ -985,4 +992,24 @@ func TestTranscriptsStatusContract(t *testing.T) {
 		}
 	}
 	statustest.SinkFailure(t, m, newTestRun(t), 1)
+}
+
+func TestTranscriptsRecordsASidecarWithoutADatabase(t *testing.T) {
+	home := newFixtureHome(t)
+	codex := filepath.Join(home, ".codex")
+	orphan := filepath.Join(codex, "state_5.sqlite-wal")
+	writeFile(t, orphan, []byte("wal"))
+	writeLines(t, rolloutPath(home), sessionMeta)
+
+	recs := collectAll(t)
+	found := false
+	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+		if rec.Data["path"] == orphan {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("a sidecar with no state database has no excluded_entry")
+	}
+	wantCounter(t, statusData(t, recs), "entries_excluded", 1)
 }
