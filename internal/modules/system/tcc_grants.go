@@ -13,17 +13,14 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"maps"
 	"math"
 	"os"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/recordcap"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 
@@ -42,9 +40,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tcc_sudo collects macOS TCC privacy grants from the system-wide and per-user
-// TCC databases and enriches them with sudo command-execution evidence from the
-// Unified Log.
+// tcc_grants collects macOS TCC privacy grants from the system-wide and
+// per-user TCC databases. It does not read the Unified Log. Each grant keeps
+// client, client_type and username, so an analyst can join the grants with
+// other evidence at query time.
 //
 // TCC grant rows are complete dynamic captures: every column the live schema
 // exposes is emitted, so macOS version drift cannot lose fields. Grant
@@ -61,32 +60,22 @@ import (
 // versions is community-correlated, not Apple-stated. Both label maps are
 // therefore emitted alongside the raw integer and every unmapped value is
 // labeled as unmapped.
-//
-// sudo evidence comes from the shared Unified Log source's sudo-command
-// interest: the invocation may use a sudo-only predicate, a combined
-// focused predicate, or an All query. Unified Log retention is bounded, so
-// the absence of sudo evidence is never proof that a client was not used via
-// sudo. Only grants whose client is an
-// absolute path (client_type=1) join to a sudo COMMAND path; bundle-ID
-// clients (client_type=0) join only weakly, by acting user. Split notices
-// are reassembled from their "(command continued)" parts; rejection and
-// error notices and exit events are emitted separately and never join.
 const (
-	tccSudoModuleName = "tcc_sudo"
-	tccSudoCategory   = "system"
+	tccGrantsModuleName = "tcc_grants"
+	tccGrantsCategory   = "system"
 
 	systemTCCPath = "/Library/Application Support/com.apple.TCC/TCC.db"
 	userTCCPath   = "Library/Application Support/com.apple.TCC/TCC.db"
 
-	// tccSudoTableAccess and tccSudoTableMDMOverride are the grant tables,
+	// tccGrantsTableAccess and tccGrantsTableMDMOverride are the grant tables,
 	// read first in every database that has them (tccGrantTables).
-	tccSudoTableAccess      = "access"
-	tccSudoTableMDMOverride = "mdm_overrides"
+	tccGrantsTableAccess      = "access"
+	tccGrantsTableMDMOverride = "mdm_overrides"
 
-	// tccSudoBlobCap bounds retained blob representations. The original
+	// tccGrantsBlobCap bounds retained blob representations. The original
 	// length and a SHA-256 over the complete bytes are always emitted, so
 	// retention loss is visible but complete content identity is preserved.
-	tccSudoBlobCap = 4096
+	tccGrantsBlobCap = 4096
 
 	// tccMaxComponentBytes is the BOUNDS bytes-read limit for one staged
 	// component (database, -wal, -shm, -journal).
@@ -97,21 +86,17 @@ const (
 	// never silently dropped.
 	tccMaxRowsPerDatabase = 4096
 
-	// maxTCCSudoIdentifierBytes is the longest table name interpolated into
+	// maxTCCGrantsIdentifierBytes is the longest table name interpolated into
 	// SQL (an approved specification exception).
-	maxTCCSudoIdentifierBytes = 128
-
-	// maxTCCSudoDigestBytes is the encoded size reserved for one in-place
-	// cell digest; a cell at or below it is never digested.
-	maxTCCSudoDigestBytes = 256
+	maxTCCGrantsIdentifierBytes = 128
 )
 
-// tccSudoStagingParent is the parent of the mode-0700 staging directory. It
+// tccGrantsStagingParent is the parent of the mode-0700 staging directory. It
 // is never taken from the environment. Before each use, queryTCCScope
-// verifies it with tccSudoParentTrusted. It is a variable only as a
+// verifies it with tccGrantsParentTrusted. It is a variable only as a
 // test seam, written without synchronization, so tests that set it must not
 // call t.Parallel().
-var tccSudoStagingParent = "/private/tmp"
+var tccGrantsStagingParent = "/private/tmp"
 
 // Scope outcome states. A missing database is absent; other initial Lstat
 // failures and permission-denied reads are blocked. Staging, open,
@@ -133,70 +118,11 @@ const (
 	tccScopeInterrupted  = "interrupted"
 )
 
-// sudo log-format constants, from sudo's event log writer
-// (lib/eventlog/eventlog.c, v1.9.17p2). sudo splits a notice longer than
-// syslog_maxlen into an initial "%8s : %s" part and "%8s : (command
-// continued) %s" parts. Each part breaks at the last space that fits,
-// dropping the spaces at the break, or exactly at the budget when no space
-// fits. A part that fills its budget is ambiguous: sudo can also drop spaces
-// that follow a word ending exactly at the budget.
-const (
-	// sudoContinuationMarker starts the body of a continuation part. The
-	// orchestration prefilter matches "(command continued)" independently
-	// and must stay a superset of what this module recognizes.
-	sudoContinuationMarker = "(command continued) "
-	// sudoSyslogMaxLen is sudo's default syslog_maxlen (MAXSYSLOGLEN).
-	sudoSyslogMaxLen = 960
-	// sudoImagePath is the only process image whose executions join grants:
-	// a binary named sudo elsewhere can log sudo-format lines.
-	sudoImagePath = "/usr/bin/sudo"
-	// sudoContinuationWindow bounds the log-time gap between parts of one
-	// split notice; sudo emits them back to back.
-	sudoContinuationWindow = 2 * time.Second
-	// sudoMaxPendingNotices bounds the notices held for continuation parts.
-	sudoMaxPendingNotices = 32
-	// sudoMaxReassembledBytes bounds the retained reassembled message, from
-	// which a record's command and argv are derived.
-	sudoMaxReassembledBytes = 128 << 10
-	// sudoMaxFragmentJoins bounds the retained per-boundary join marks of
-	// one notice; later marks are counted, not kept.
-	sudoMaxFragmentJoins = 1024
-	// sudoMaxTrackedExecutions bounds the per-process execution digests kept
-	// to corroborate exit events.
-	sudoMaxTrackedExecutions = 1024
-	// sudoFieldPreviewBytes bounds the command and argv copied into each
-	// joined grant and any value capped by the record-size guard.
-	sudoFieldPreviewBytes = 4096
-	// tccSudoMaxIndexKeys is the most keys one join-index map holds (BOUNDS
-	// items per artifact). tccSudoMaxPathKeyBytes is PATH_MAX, the longest
-	// path a grant client can be; tccSudoMaxUserKeyBytes is the macOS
-	// short-name limit, the longest scope username.
-	tccSudoMaxIndexKeys    = 4096
-	tccSudoMaxPathKeyBytes = 1024
-	tccSudoMaxUserKeyBytes = 255
-	// tccSudoMaxRecordEncodedBytes is the encoded-size guard for one sudo
-	// record, below the 1 MiB streamed-record limit.
-	tccSudoMaxRecordEncodedBytes = 920 << 10
-	// sudoRawLineChunkBytes is the raw bytes one evidence_chunk record
-	// carries (the BOUNDS chunk size).
-	sudoRawLineChunkBytes = 192 << 10
-)
-
 // tccRowNestedFields are the nested maps of a tcc_grant or tcc_table_row
 // record that the record guard may shrink.
 var tccRowNestedFields = []string{"columns", "acquisition", "column_names_base64", "columns_values", "source_metadata"}
 
-var (
-	// sudoPathRE matches the initial non-space token of a COMMAND value.
-	sudoPathRE = regexp.MustCompile(`^[^ ]+`)
-	// sudoFieldKeyRE matches the KEY= prefix of one sudo log field.
-	sudoFieldKeyRE = regexp.MustCompile(`^[A-Z]+=`)
-	// sudoExitTrailerRE matches the SIGNAL and EXIT fields that sudo
-	// appends after COMMAND on exit events (log_exit_status).
-	sudoExitTrailerRE = regexp.MustCompile(`(?: ; SIGNAL=([A-Z0-9]+))?(?: ; EXIT=(-?[0-9]+))?$`)
-)
-
-// tccUserHomes is the tcc_sudo test seam over the shared user-home
+// tccUserHomes is the tcc_grants test seam over the shared user-home
 // discovery in launchd.go. Production always uses the shared detailed
 // discovery, which retains directory-service issues as durable evidence.
 var tccUserHomes = userHomes
@@ -211,33 +137,31 @@ var tccSystemPath = systemTCCPath
 // this seam for deterministic resolved/unresolved coverage.
 var tccLookupID = user.LookupId
 
-type tccSudoModule struct{}
+type tccGrantsModule struct{}
 
-func (tccSudoModule) Name() string { return tccSudoModuleName }
-func (tccSudoModule) Description() string {
-	return "Collect TCC privacy grants from system and per-user TCC databases with dynamic schema capture, enriched with sudo command-execution evidence from the Unified Log."
+func (tccGrantsModule) Name() string { return tccGrantsModuleName }
+func (tccGrantsModule) Description() string {
+	return "Collect TCC privacy grants from system and per-user TCC databases with dynamic schema capture."
 }
-func (tccSudoModule) Category() string { return tccSudoCategory }
+func (tccGrantsModule) Category() string { return tccGrantsCategory }
 
-func (tccSudoModule) Plan() collection.ModulePlan {
-	return collection.ModulePlan{
-		UnifiedLog: []collection.UnifiedLogInterest{
-			collection.UnifiedLogInterestSudoCommands,
-		},
-	}
+// Plan declares no Unified Log interest: the module reads only the TCC
+// databases.
+func (tccGrantsModule) Plan() collection.ModulePlan {
+	return collection.ModulePlan{}
 }
 
-func init() { registry.Register(tccSudoModule{}) }
+func init() { registry.Register(tccGrantsModule{}) }
 
 // Compile-time interface verification.
-var _ registry.Module = tccSudoModule{}
+var _ registry.Module = tccGrantsModule{}
 
-// tccSudoScope is one TCC database candidate: the system database or one
+// tccGrantsScope is one TCC database candidate: the system database or one
 // user's per-user database. The owning account name comes from directory
 // services; when resolution fails the username stays empty and the UID and
 // resolution error are retained instead of fabricating an identity from the
 // home-directory basename.
-type tccSudoScope struct {
+type tccGrantsScope struct {
 	kind          string // "system" or "user"
 	path          string
 	origin        string // user scopes: "directory_services", "unusable_uid", or "unlisted_home" (a home without an account)
@@ -252,251 +176,11 @@ type tccSudoScope struct {
 	owner string
 }
 
-// tccSudoUsage is one parsed sudo notice: a command execution, a
-// reason-prefixed rejection or error notice, or an exit event.
-type tccSudoUsage struct {
-	actingUser  string
-	tty         string
-	cwd         string
-	targetUser  string
-	command     string
-	commandPath string
-	argv        string
-	// reason is the text sudo puts before the fields of rejection and error
-	// notices ("user NOT in sudoers", "3 incorrect password attempts").
-	reason string
-	// fields holds every KEY=value field except COMMAND.
-	fields map[string]string
-	// duplicates lists field keys that repeated; only the first is kept.
-	duplicates []string
-	// ambiguous marks a notice whose field boundaries are uncertain: a
-	// repeated key, or more than one " COMMAND=" in the message.
-	// A value an attacker chose (a working directory, ENV) can forge such
-	// boundaries, so ambiguous notices never join by path.
-	ambiguous bool
-	// trailer is the SIGNAL/EXIT suffix when the command ends like an exit
-	// event; it is applied only when corroborated.
-	trailer *sudoExitTrailer
-	// exitEvent marks a corroborated log_exit_status notice.
-	exitEvent bool
-	// exitTrailerAmbiguous marks an execution whose command ends like an
-	// exit event that no accept notice corroborated: either arguments, or
-	// an exit whose accept is no longer retained.
-	exitTrailerAmbiguous bool
-	// commandPathDecoded is commandPath with sudo's "#0nn" escapes
-	// decoded, set only when decoding changes it.
-	commandPathDecoded string
-	// commandPathResolved is a relative command path joined to the logged
-	// working directory.
-	commandPathResolved string
-	// cwdBoundaryUncertain marks a relative command that is not resolved
-	// because a field other than USER follows PWD: an unescaped working
-	// directory can hold " ; KEY=" and forge that field.
-	cwdBoundaryUncertain bool
-	// afterPWD lists the field keys parsed after PWD, in order.
-	afterPWD []string
-	// imagePath is the emitting process image; a binary named sudo
-	// elsewhere can log sudo-format lines.
-	imagePath string
-	eventTime time.Time
-	timeKnown bool
-}
-
-// sudoExitTrailer is the SIGNAL/EXIT suffix of an exit-event-shaped
-// notice; command is the command line without it.
-type sudoExitTrailer struct {
-	command string
-	fields  map[string]string
-}
-
-// applyExitTrailer turns a corroborated exit-shaped notice into an exit
-// event: the suffix leaves the command and becomes SIGNAL/EXIT fields.
-func (u *tccSudoUsage) applyExitTrailer() {
-	u.command = u.trailer.command
-	maps.Copy(u.fields, u.trailer.fields)
-	u.exitEvent = true
-	// The path token is unchanged (corroboration matched an execution with
-	// a parsed path); argv loses the suffix.
-	_ = u.splitCommand()
-}
-
-// joinPath is the command path used for joining: decoded when sudo escaped it.
-func (u tccSudoUsage) joinPath() string {
-	if u.commandPathDecoded != "" {
-		return u.commandPathDecoded
-	}
-	return u.commandPath
-}
-
-// tccSudoJoinValue is what the index retains per notice: the bounded join
-// map a matched grant emits (every sudo_join key except matched_by) and the
-// time the latest-per-key rule needs. Maps that index one notice share one
-// value; emission clones join and adds matched_by.
-type tccSudoJoinValue struct {
-	join      map[string]any
-	eventTime time.Time
-	timeKnown bool
-}
-
-// newSudoJoinValue precomputes the sudo_join of one notice, so the index
-// keeps the bounded previews and never the full command line.
-func newSudoJoinValue(u tccSudoUsage) *tccSudoJoinValue {
-	join := map[string]any{
-		"command_truncated": false,
-		"timestamp_known":   u.timeKnown,
-	}
-	for _, field := range []struct{ key, value string }{
-		{"acting_user", u.actingUser},
-		{"command", u.command},
-		{"command_path", u.commandPath},
-		{"argv", u.argv},
-		{"tty", u.tty},
-		{"target_user", u.targetUser},
-	} {
-		putBoundedJoinValue(join, field.key, field.value)
-	}
-	for _, field := range []struct{ key, value string }{
-		{"command_path_decoded", u.commandPathDecoded},
-		{"command_path_resolved", u.commandPathResolved},
-		{"process_image_path", u.imagePath},
-	} {
-		if field.value != "" {
-			putBoundedJoinValue(join, field.key, field.value)
-		}
-	}
-	if u.ambiguous {
-		join["parse_ambiguous"] = true
-	}
-	if u.exitTrailerAmbiguous {
-		join["exit_trailer_ambiguous"] = true
-	}
-	if u.timeKnown {
-		join["unified_log_time"] = u.eventTime.Format(time.RFC3339Nano)
-	} else {
-		// The original log timestamp was unavailable; never present
-		// collection time as an execution timestamp.
-		join["unified_log_time"] = nil
-	}
-	return &tccSudoJoinValue{join: join, eventTime: u.eventTime, timeKnown: u.timeKnown}
-}
-
-// tccSudoIndex summarizes observed sudo usage for grant enrichment. It keeps
-// only the latest compact value per join key. Each map holds at most
-// tccSudoMaxIndexKeys keys, and a key longer than the platform limit for the
-// name it carries is never stored, so the index stays bounded when the log
-// holds a very large number of distinct clients or users.
-type tccSudoIndex struct {
-	byPath     map[string]*tccSudoJoinValue
-	byResolved map[string]*tccSudoJoinValue
-	byUser     map[string]*tccSudoJoinValue
-}
-
-func newSudoIndex() *tccSudoIndex {
-	return &tccSudoIndex{
-		byPath:     map[string]*tccSudoJoinValue{},
-		byResolved: map[string]*tccSudoJoinValue{},
-		byUser:     map[string]*tccSudoJoinValue{},
-	}
-}
-
-// tccJoinKey normalizes a command path for joining: cleaned absolute paths
-// only, so a malformed relative identity can never produce a strong match.
-// A path with a ".." component never joins (see tccHasDotDot).
-func tccJoinKey(path string) (string, bool) {
-	if path == "" || !filepath.IsAbs(path) || tccHasDotDot(path) {
-		return "", false
-	}
-	return filepath.Clean(path), true
-}
-
-// tccHasDotDot reports whether a path has a ".." component. Cleaning one
-// lexically can cross a symlink: with link -> /opt/child, link/../tool
-// names /opt/tool, not the tool beside link. The module never resolves
-// links in a logged path, so such a path is never a join key.
-func tccHasDotDot(path string) bool {
-	return slices.Contains(strings.Split(path, "/"), "..")
-}
-
-// record keeps the latest observed usage per key. Insertion uses the same
-// normalization as lookup so both sides of the join are comparable. Every
-// parsed execution updates the acting-user key, whatever its path form. It
-// returns the keys it did not store, in two counts: capped, new keys past
-// the per-map cap, which loses join evidence; and tooLong, a path key over
-// tccSudoMaxPathKeyBytes (PATH_MAX) or a user key over
-// tccSudoMaxUserKeyBytes (the macOS short-name limit), which can never match
-// a grant client or a scope username.
-func (i *tccSudoIndex) record(u tccSudoUsage) (capped, tooLong int) {
-	var value *tccSudoJoinValue
-	put := func(m map[string]*tccSudoJoinValue, key string, maxKeyBytes int) {
-		if len(key) > maxKeyBytes {
-			tooLong++
-			return
-		}
-		e, exists := m[key]
-		if !exists && len(m) >= tccSudoMaxIndexKeys {
-			capped++
-			return
-		}
-		// The latest entry wins; an unknown time never replaces a stored one.
-		if exists && (!u.timeKnown || (e.timeKnown && e.eventTime.After(u.eventTime))) {
-			return
-		}
-		if value == nil {
-			value = newSudoJoinValue(u)
-		}
-		// A key is a substring of the reassembled message; the clone keeps
-		// the message from being pinned. Assigning to an existing string key
-		// also replaces the stored key, so every store clones.
-		m[strings.Clone(key)] = value
-	}
-	// A chrooted command's path names a file inside the chroot, never the
-	// host client a grant refers to, so it keeps only the acting-user key.
-	if !u.ambiguous && u.fields["CHROOT"] == "" {
-		// Both the raw and the decoded path are keys: a literal "#0nn" in
-		// a path logged by a sudo that does not escape stays joinable.
-		for _, path := range []string{u.commandPath, u.commandPathDecoded} {
-			if key, ok := tccJoinKey(path); ok {
-				put(i.byPath, key, tccSudoMaxPathKeyBytes)
-			}
-		}
-		if key, ok := tccJoinKey(u.commandPathResolved); ok {
-			put(i.byResolved, key, tccSudoMaxPathKeyBytes)
-		}
-	}
-	if u.actingUser != "" {
-		put(i.byUser, u.actingUser, tccSudoMaxUserKeyBytes)
-	}
-	return capped, tooLong
-}
-
-// join returns the best matching observed sudo usage for one grant: a path
-// match for absolute-path clients, then a match on a relative command path
-// resolved against the logged working directory, otherwise the acting user's
-// latest usage.
-func (i *tccSudoIndex) join(clientType int64, client, username string) (*tccSudoJoinValue, string) {
-	if clientType == 1 && client != "" {
-		if key, ok := tccJoinKey(client); ok {
-			if u, exists := i.byPath[key]; exists {
-				return u, "command_path"
-			}
-			if u, exists := i.byResolved[key]; exists {
-				return u, "resolved_command_path"
-			}
-		}
-	}
-	if username != "" {
-		if u, exists := i.byUser[username]; exists {
-			return u, "acting_user"
-		}
-	}
-	return nil, ""
-}
-
-// tccSudoAcquisition records how one scope was read. Staging uses sequential
+// tccGrantsAcquisition records how one scope was read. Staging uses sequential
 // file copies, not an atomic SQLite snapshot; concurrent writer commits can
 // still tear the staged triplet (accepted residual risk). Every acquisition
 // component is observed before any read, and staged reads use verified no-follow opens.
-type tccSudoAcquisition struct {
+type tccGrantsAcquisition struct {
 	ReadPath      string // "staged_copy" or "refused"
 	StagedCopy    bool
 	CopyError     string
@@ -526,7 +210,7 @@ type tccSudoAcquisition struct {
 	StagedFiles map[string]any
 }
 
-func (a tccSudoAcquisition) toMap() map[string]any {
+func (a tccGrantsAcquisition) toMap() map[string]any {
 	tables := slices.Clone(a.Tables)
 	if tables == nil {
 		tables = []string{}
@@ -796,10 +480,10 @@ type tccTableResult struct {
 // sourceErr is set when the database is a failed source (OUT-7): the text of
 // its collection_error record and source_errors entry.
 type tccScopeOutcome struct {
-	scope       tccSudoScope
+	scope       tccGrantsScope
 	state       string
 	linkTarget  string
-	acquisition *tccSudoAcquisition
+	acquisition *tccGrantsAcquisition
 	errors      []string
 	sourceErr   string
 	grantRows   int
@@ -824,56 +508,21 @@ func tccReadFailure(phase string, err error) string {
 	return phase + ": " + err.Error()
 }
 
-// tccSudoStats carries the counters and retained source metadata emitted on
+// tccGrantsStats carries the counters and retained source metadata emitted on
 // the terminal status record.
-type tccSudoStats struct {
-	scopesTotal   int
-	outcomes      []tccScopeOutcome
-	sudoRouted    int // routed source lines; gap controls are not counted
-	sudoEmitted   int
-	sudoMalformed int // malformed lines with the complete raw line
-	// sudoMalformedTruncated counts malformed lines that keep only a
-	// prefix of the raw line.
-	sudoMalformedTruncated int
-	sudoUnparseable        int // parse errors; the record keeps the raw message
-	sudoGaps               int // gap controls: undecodable lines the provider withheld
-	sudoNotices            int
-	sudoExits              int
-	sudoContinuations      int
-	sudoOrphans            int
-	sudoReassembled        int
-	sudoPendingBound       int
-	joinsByPath            int
-	joinsByResolved        int
-	joinsByUser            int
-	sudoIndexSkipped       int // join keys dropped at the per-map cap
-	sudoIndexTooLong       int // join keys over the platform name limit, which never match
-	sudoUnverified         int // parsed executions from another process image, kept out of the join index
-	accountsExcluded       int
-	homesExcluded          int
-	logQuery               collection.UnifiedLogQuery
-	logQuerySet            bool
-	logSummary             collection.UnifiedLogSummary
-	logSummarySet          bool
-	sourceIssues           []tccSourceIssue
-	sourceErrors           map[string]string // source name -> error text of a source without a collection_error record
-	recordsEmitted         int               // records the sink accepted; it keeps evidence IDs unique
+type tccGrantsStats struct {
+	scopesTotal      int
+	outcomes         []tccScopeOutcome
+	accountsExcluded int
+	homesExcluded    int
+	sourceIssues     []tccSourceIssue
 	// st is the module status. Stream sets it. A failed source goes
-	// through st.SourceFailure.
+	// through st.Fail.
 	st *collection.Status
 }
 
-// noteSourceError records one failed source in the status record's
-// source_errors map.
-func (s *tccSudoStats) noteSourceError(source, msg string) {
-	if s.sourceErrors == nil {
-		s.sourceErrors = map[string]string{}
-	}
-	s.sourceErrors[source] = msg
-}
-
 // scopeStateCount returns the number of outcomes in one state.
-func (s *tccSudoStats) scopeStateCount(state string) int {
+func (s *tccGrantsStats) scopeStateCount(state string) int {
 	n := 0
 	for _, o := range s.outcomes {
 		if o.state == state {
@@ -883,35 +532,29 @@ func (s *tccSudoStats) scopeStateCount(state string) int {
 	return n
 }
 
-// Stream implements the registry.Module streaming contract. It consumes the
-// focused sudo Unified Log interest first (emitting one record per sudo
-// notice and continuation line and building the join index from parsed
-// executions), then reads the TCC databases
-// and emits one tcc_grant record per access/mdm_overrides row with join
-// metadata, one scope_outcome record per scope, one collection_error record
-// per failed source (a database that could not be read, or a failed home
-// discovery source), and exactly one terminal collection_status record on
-// every exit where the callback remains usable.
+// Stream implements the registry.Module streaming contract. It reads the TCC
+// databases and emits one tcc_grant record per access/mdm_overrides row, one
+// scope_outcome record per scope, one collection_error record per failed
+// source (a database that could not be read, or a failed home discovery
+// source), and exactly one terminal collection_status record on every exit
+// where the callback remains usable.
 //
 // Error contract (finalize): a callback error stops the stream immediately
 // without further callbacks and is returned as is; after cancellation the
-// cause is returned, after at most one best-effort status emission; a
-// source-terminal unified-log failure is recorded only in the status
-// record's source_errors and the independent grant collection still runs;
-// a Consume handle error fails the run and is returned.
-func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
+// cause is returned, after at most one best-effort status emission.
+func (m tccGrantsModule) Stream(ctx context.Context, run *collection.Run, sink func(types.Record) error) error {
 	snapshot := run.Snapshot()
 	collectedAt := snapshot.StartedAt().UTC()
 	// The data records use the snapshot start as their collected time, so
 	// the status uses the same time.
 	st := collection.NewStatus(collection.StatusEnvelope{
-		Module:      tccSudoModuleName,
-		Category:    tccSudoCategory,
+		Module:      tccGrantsModuleName,
+		Category:    tccGrantsCategory,
 		Hostname:    snapshot.Hostname(),
 		CollectedAt: collectedAt,
 		SourcePath:  systemTCCPath,
 	}, sink)
-	stats := &tccSudoStats{st: st}
+	stats := &tccGrantsStats{st: st}
 	// The Status counts every record the sink accepts, and it counts the
 	// records with evidence_partial: true. A rejection is typed so that
 	// per-item fail-open handling cannot swallow it (ACQ-8).
@@ -919,50 +562,15 @@ func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		if err := st.Emit(rec); err != nil {
 			return &tccCallbackError{err: err}
 		}
-		stats.recordsEmitted++
 		return nil
 	}
 	finalize := func(err error) error { return m.finalize(ctx, st, stats, err) }
-	log.Debug().Msg("tcc_sudo: the collection started")
+	log.Debug().Msg("tcc_grants: the collection started")
 
-	handle, err := run.UnifiedLog(m.Name())
-	if err != nil {
-		stats.noteSourceError("unified_log", "acquire: "+err.Error())
-		return finalize(fmt.Errorf("acquire: %w", err))
-	}
-
-	idx := newSudoIndex()
-	consumeErr := m.consumeSudoLog(ctx, handle, collectedAt, snapshot, idx, stats, fn)
-	log.Debug().
-		Int("sudo_routed", stats.sudoRouted).
-		Int("sudo_emitted", stats.sudoEmitted).
-		Int("sudo_malformed", stats.sudoMalformed).
-		Int("sudo_unparseable", stats.sudoUnparseable).
-		Msg("tcc_sudo: the sudo log stream ended")
-
-	if consumeErr != nil && consumeErr.isCallback {
-		// Any callback rejection ends streaming, including after cancellation.
-		return finalize(consumeErr)
-	}
-	if consumeErr != nil && !tccIsCancellation(ctx, consumeErr.err) {
-		if !stats.logSummarySet {
-			// Consume itself returned the error, so it is this module's own
-			// handle error (a released or reused handle), returned (OUT-7).
-			stats.noteSourceError("unified_log", "consume: "+consumeErr.Error())
-			return finalize(fmt.Errorf("consume: %w", consumeErr.err))
-		}
-		// A provider failure (the summary's failed phase) is a failed source,
-		// recorded only in the status record (OUT-7): AddUnifiedLogSummary
-		// writes it to source_errors["unified_log"] as "<phase>: <error>".
-		// The shared worker owns the typed infrastructure error and the
-		// grant collection is independent of the log source. Cancellation
-		// itself is never a source failure.
-		log.Debug().Err(consumeErr).Msg("tcc_sudo: the sudo log source failed, but the TCC collection continues")
-	}
 	if ctx.Err() != nil {
+		// A cancelled run starts no source work.
 		return finalize(nil)
 	}
-
 	scopes, rawIssues := m.buildScopes(ctx)
 	if ctx.Err() != nil {
 		// A home walk stopped by the cancellation is not a discovery issue.
@@ -975,7 +583,7 @@ func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink fun
 	stats.homesExcluded = discovery.homesExcluded
 	log.Debug().Int("candidate_scopes", len(scopes)).Int("source_issues", len(discovery.issues)).
 		Int("accounts_excluded", discovery.accountsExcluded).Int("homes_excluded", discovery.homesExcluded).
-		Msg("tcc_sudo: the TCC database scope list is ready")
+		Msg("tcc_grants: the TCC database scope list is ready")
 	for _, failure := range discovery.failures {
 		// A discovery source that failed is a collection_error record;
 		// collection continues with the homes the other source found.
@@ -993,7 +601,7 @@ func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		}
 		// collectScope returns only a callback rejection or the
 		// cancellation cause; finalize tells them apart.
-		if err := m.collectScope(ctx, collectedAt, snapshot, scope, idx, stats, fn); err != nil {
+		if err := m.collectScope(ctx, collectedAt, snapshot, scope, stats, fn); err != nil {
 			return finalize(err)
 		}
 	}
@@ -1004,13 +612,12 @@ func (m tccSudoModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		Int("artifacts_excluded", stats.scopeStateCount(tccScopeAbsent)).
 		Int("scopes_blocked_count", stats.scopeStateCount(tccScopeBlocked)).
 		Int("grants_emitted", stats.grantTotal()).
-		Int("sudo_emitted", stats.sudoEmitted).
-		Msg("tcc_sudo: the collection finished")
+		Msg("tcc_grants: the collection finished")
 	return finalize(nil)
 }
 
 // outcomeTotal sums one per-scope count across scope outcomes.
-func (s *tccSudoStats) outcomeTotal(count func(tccScopeOutcome) int) int {
+func (s *tccGrantsStats) outcomeTotal(count func(tccScopeOutcome) int) int {
 	n := 0
 	for _, o := range s.outcomes {
 		n += count(o)
@@ -1019,7 +626,7 @@ func (s *tccSudoStats) outcomeTotal(count func(tccScopeOutcome) int) int {
 }
 
 // grantTotal sums grant rows across scope outcomes.
-func (s *tccSudoStats) grantTotal() int {
+func (s *tccGrantsStats) grantTotal() int {
 	n := 0
 	for _, o := range s.outcomes {
 		n += o.grantRows
@@ -1038,9 +645,9 @@ func (e *tccCallbackError) Unwrap() error { return e.err }
 // finalize owns every exit path (OUT-4). It writes the module fields to st
 // and lets Finish write the one status record. After a sink rejection,
 // Finish does not call the sink again.
-func (tccSudoModule) finalize(ctx context.Context, st *collection.Status, stats *tccSudoStats, err error) error {
+func (tccGrantsModule) finalize(ctx context.Context, st *collection.Status, stats *tccGrantsStats, err error) error {
 	if ctx.Err() != nil {
-		log.Debug().Err(tccStripPath(context.Cause(ctx))).Msg("tcc_sudo: the collection was interrupted")
+		log.Debug().Err(tccStripPath(context.Cause(ctx))).Msg("tcc_grants: the collection was interrupted")
 	}
 	addTCCStatus(st, stats)
 	return st.Finish(ctx, err)
@@ -1066,719 +673,12 @@ type tccSourceFailure struct {
 // emitCollectionError records one failed source with st.Fail (R1, R10).
 // It writes source_errors[key] and emits the collection_error record. A sink
 // rejection is typed like the rejections of fn.
-func (tccSudoModule) emitCollectionError(failure tccSourceFailure, stats *tccSudoStats) error {
-	log.Debug().Msg("tcc_sudo: a source failed, so the module emits a collection_error record")
+func (tccGrantsModule) emitCollectionError(failure tccSourceFailure, stats *tccGrantsStats) error {
+	log.Debug().Msg("tcc_grants: a source failed, so the module emits a collection_error record")
 	if err := stats.st.Fail(collection.Failure{Source: failure.key, Path: failure.path, Err: errors.New(failure.err), Username: failure.username}); err != nil {
 		return &tccCallbackError{err: err}
 	}
-	stats.recordsEmitted++
 	return nil
-}
-
-// sudoConsumeError distinguishes callback aborts (stop the stream) from the
-// other consume errors: the cancellation, a handle error (returned), and a
-// provider failure from the summary (recorded; the module still collects
-// grants).
-type sudoConsumeError struct {
-	err        error
-	isCallback bool
-}
-
-func (e *sudoConsumeError) Error() string { return e.err.Error() }
-func (e *sudoConsumeError) Unwrap() error { return e.err }
-
-// consumeSudoLog drains the pre-registered focused sudo Unified Log queue and
-// retains the query and terminal summary for the status record.
-func (m tccSudoModule) consumeSudoLog(
-	ctx context.Context,
-	handle collection.UnifiedLogHandle,
-	collectedAt time.Time,
-	snapshot collection.Snapshot,
-	idx *tccSudoIndex,
-	stats *tccSudoStats,
-	fn func(types.Record) error,
-) *sudoConsumeError {
-	stats.logQuery = handle.Query()
-	stats.logQuerySet = true
-	consumer := newSudoLogConsumer(collectedAt, snapshot, idx, stats, fn)
-	var callbackErr error
-	summary, consumeErr := handle.Consume(ctx, func(item collection.UnifiedLogItem) error {
-		if ctx.Err() != nil {
-			return context.Cause(ctx) // not a callback rejection
-		}
-		// A gap control is not a routed source line.
-		if item.Kind() != collection.UnifiedLogItemGap {
-			stats.sudoRouted++
-		}
-		if err := consumer.handle(item); err != nil {
-			callbackErr = err
-			return err
-		}
-		return nil
-	})
-	stats.logSummary = summary
-	// A failed or cancelled Consume has no terminal summary; the zero value
-	// must not be published as one.
-	stats.logSummarySet = consumeErr == nil
-	if callbackErr == nil {
-		// Held notices are completed once the source ends, fails, or is
-		// cancelled; they captured their line evidence while the provider's
-		// items were valid. After a cancellation the flush is best effort:
-		// any callback rejection stops streaming without a later status
-		// attempt.
-		// A failed or cancelled source may have lost a held notice's
-		// continuation (and its real COMMAND=), so such notices are marked
-		// like any notice held across a gap and never join by path.
-		if ctx.Err() != nil || sharedLogFailure(summary, consumeErr) != nil {
-			consumer.suspectGap()
-		}
-		callbackErr = consumer.flushAll(sudoCompletedSourceEnd)
-	}
-	if callbackErr != nil {
-		if consumeErr != nil && !errors.Is(callbackErr, consumeErr) {
-			log.Debug().Err(tccStripPath(consumeErr)).Msg("tcc_sudo: the sudo log source also failed before the callback error")
-		}
-		return &sudoConsumeError{err: callbackErr, isCallback: true}
-	}
-	if consumeErr != nil {
-		// The cancellation and handle errors both flow through here; Stream
-		// separates them via context.Cause.
-		return &sudoConsumeError{err: consumeErr, isCallback: false}
-	}
-	if ctx.Err() == nil {
-		// The provider delivers a source failure inside the summary with a
-		// nil error; it is still a failed source, not an empty window.
-		if failure := sharedLogFailure(summary, nil); failure != nil {
-			return &sudoConsumeError{err: failure, isCallback: false}
-		}
-	}
-	return nil
-}
-
-// Reasons a held notice was completed, recorded as reassembly_completed_by.
-const (
-	sudoCompletedNextNotice   = "next_notice"
-	sudoCompletedWindowGap    = "window_gap"
-	sudoCompletedPendingBound = "pending_bound"
-	sudoCompletedSourceEnd    = "source_end"
-)
-
-// sudoLogConsumer turns routed sudo log items into records. sudo splits a
-// long notice into an initial part and "(command continued)" parts, so a
-// notice from an identified process is held until its parts have arrived:
-// the next notice from the same process, a log-time gap beyond
-// sudoContinuationWindow, the pending bound, or the end of the source
-// completes it. Every continuation line is also emitted as its own record,
-// so reassembly never replaces source evidence.
-type sudoLogConsumer struct {
-	collectedAt time.Time
-	snapshot    collection.Snapshot
-	idx         *tccSudoIndex
-	stats       *tccSudoStats
-	fn          func(types.Record) error
-	pending     []*sudoPendingNotice // arrival order
-	// evicted remembers, for one continuation window, the processes whose
-	// held notice was completed early at the pending bound, so their late
-	// parts are labeled accurately.
-	evicted map[string]time.Time
-	// executed holds the SHA-256 of the latest execution command per
-	// process (bounded, oldest first out) to corroborate exit events.
-	executed      map[string][sha256.Size]byte
-	executedOrder []string
-}
-
-func newSudoLogConsumer(collectedAt time.Time, snapshot collection.Snapshot, idx *tccSudoIndex, stats *tccSudoStats, fn func(types.Record) error) *sudoLogConsumer {
-	return &sudoLogConsumer{
-		collectedAt: collectedAt,
-		snapshot:    snapshot,
-		idx:         idx,
-		stats:       stats,
-		fn:          fn,
-		evicted:     map[string]time.Time{},
-		executed:    map[string][sha256.Size]byte{},
-	}
-}
-
-// sudoLine is one routed line's evidence, captured while the provider's item
-// is valid: the decoded fields, the raw-line evidence, and the log time.
-type sudoLine struct {
-	fields    map[string]any
-	raw       map[string]any
-	eventTime time.Time
-	timeKnown bool
-}
-
-func (c *sudoLogConsumer) capture(item collection.UnifiedLogItem) sudoLine {
-	fields := item.Fields()
-	eventTime, timeKnown := sudoEventTime(fields, c.collectedAt)
-	return sudoLine{fields: fields, raw: sudoRawEvidence(item), eventTime: eventTime, timeKnown: timeKnown}
-}
-
-func (l sudoLine) message() string {
-	message, _ := l.fields["eventMessage"].(string)
-	return message
-}
-
-// sudoPendingNotice is one notice held for its continuation parts.
-type sudoPendingNotice struct {
-	key          string // boot UUID and process ID of the emitting sudo
-	actingUser   string // every part of one notice repeats it
-	line         sudoLine
-	message      strings.Builder // reassembled message, bounded
-	digest       hash.Hash       // SHA-256 over the complete reassembled message
-	length       int             // complete reassembled length
-	truncated    bool
-	gapSuspected bool // a positional undecodable (malformed) line or gap control arrived while the notice was held, or it was completed at a failed or cancelled source end
-	fragments    int
-	joins        []string // per part boundary: "space" or "unknown", the first sudoMaxFragmentJoins
-	joinsOmitted int      // part boundaries past sudoMaxFragmentJoins
-	unknownJoin  bool     // some part boundary has a join that is not known
-	unknownAt    int      // message offset of the latest such boundary
-	lastBody     int      // body length of the latest part
-	last         time.Time
-	lastKnown    bool
-}
-
-// appendText adds reassembled text. The retained message is always a prefix
-// of the complete message, at most sudoMaxReassembledBytes long and cut on a
-// rune boundary; the length and digest cover everything.
-func (p *sudoPendingNotice) appendText(s string) {
-	p.digest.Write([]byte(s)) // hash.Hash writes never fail
-	p.length += len(s)
-	if p.truncated {
-		return
-	}
-	if room := sudoMaxReassembledBytes - p.message.Len(); len(s) > room {
-		for room > 0 && !utf8.RuneStart(s[room]) {
-			room--
-		}
-		s, p.truncated = s[:room], true
-	}
-	p.message.WriteString(s)
-}
-
-// handle processes one routed item: malformed lines are emitted at once,
-// continuation parts attach to the held notice of their process, and other
-// notices are held (or, without process identity, emitted as logged).
-func (c *sudoLogConsumer) handle(item collection.UnifiedLogItem) error {
-	switch item.Kind() {
-	case collection.UnifiedLogItemMalformed:
-		// An undecodable line may be a lost part of a held notice, so it marks
-		// the held notices as possibly incomplete.
-		c.suspectGap()
-		return c.emitMalformed(item)
-	case collection.UnifiedLogItemGap:
-		// The provider withheld an undecodable line here (a broad source
-		// cannot attribute it); it may still be a lost part of a held notice. The control has no evidence to emit; it is
-		// counted, and the run is partial.
-		c.stats.sudoGaps++
-		c.suspectGap()
-		return nil
-	case collection.UnifiedLogItemEntry:
-	default:
-		// Trailers carry no sudo evidence.
-		return nil
-	}
-
-	line := c.capture(item)
-	if err := c.flushStale(line.eventTime, line.timeKnown); err != nil {
-		return err
-	}
-	message := line.message()
-	key := sudoProcessKey(line.fields)
-	actingUser, body, _ := strings.Cut(message, " : ")
-	actingUser = strings.TrimSpace(actingUser)
-	if text, ok := strings.CutPrefix(body, sudoContinuationMarker); ok {
-		return c.attach(line, key, actingUser, text)
-	}
-	if key == "" {
-		// Without process identity no continuation part can be attributed
-		// to this notice; it is complete as logged.
-		return c.emitNotice(line, message, nil, "")
-	}
-	if i := c.find(key); i >= 0 {
-		if err := c.flush(i, sudoCompletedNextNotice); err != nil {
-			return err
-		}
-	}
-	if len(c.pending) >= sudoMaxPendingNotices {
-		if err := c.flush(0, sudoCompletedPendingBound); err != nil {
-			return err
-		}
-	}
-	delete(c.evicted, key)
-	p := &sudoPendingNotice{
-		key: key, actingUser: actingUser, line: line, digest: sha256.New(),
-		fragments: 1, lastBody: len(body), last: line.eventTime, lastKnown: line.timeKnown,
-	}
-	p.appendText(message)
-	c.pending = append(c.pending, p)
-	return nil
-}
-
-// suspectGap marks every held notice as possibly missing a part.
-func (c *sudoLogConsumer) suspectGap() {
-	for _, p := range c.pending {
-		p.gapSuspected = true
-	}
-}
-
-// attach adds one "(command continued)" part to the held notice of the same
-// process, or emits it as an orphan with the reason none applies.
-func (c *sudoLogConsumer) attach(line sudoLine, key, actingUser, text string) error {
-	i := c.find(key)
-	switch {
-	case key == "":
-		return c.emitOrphan(line, actingUser, text, "the log entry has no process identity")
-	case i < 0:
-		reason := "the module holds no sudo notice from the same process within the continuation window"
-		if _, ok := c.evicted[key]; ok {
-			reason = "the held notice of the same process was completed early at the pending bound"
-		}
-		return c.emitOrphan(line, actingUser, text, reason)
-	case c.pending[i].actingUser != actingUser:
-		return c.emitOrphan(line, actingUser, text, "the continuation user differs from the user of the held notice of the same process")
-	}
-	p := c.pending[i]
-	// sudo drops the spaces at a break. A part that filled its budget was
-	// cut mid-word, or it ended a word exactly at the budget and sudo
-	// dropped the spaces that followed. The two look the same, so the text
-	// is joined without a space and the notice never joins by path.
-	join := "space"
-	if p.lastBody >= sudoFragmentBudget(p.actingUser, p.fragments > 1) {
-		join = "unknown"
-		p.unknownJoin, p.unknownAt = true, p.length
-	} else {
-		p.appendText(" ")
-	}
-	p.appendText(text)
-	if len(p.joins) < sudoMaxFragmentJoins {
-		p.joins = append(p.joins, join)
-	} else {
-		p.joinsOmitted++
-	}
-	p.fragments++
-	p.lastBody = len(text)
-	p.last, p.lastKnown = line.eventTime, line.timeKnown
-	c.stats.sudoContinuations++
-	return c.emitContinuation(line, actingUser, text, p, "")
-}
-
-// flushStale completes held notices whose latest part is older than the
-// continuation window at the current item's log time, and forgets pending
-// bound evictions of the same age.
-func (c *sudoLogConsumer) flushStale(at time.Time, known bool) error {
-	if !known {
-		return nil
-	}
-	for key, last := range c.evicted {
-		if at.Sub(last) > sudoContinuationWindow {
-			delete(c.evicted, key)
-		}
-	}
-	// flush(i) removes entry i, so i only advances past kept entries.
-	for i := 0; i < len(c.pending); {
-		if p := c.pending[i]; p.lastKnown && at.Sub(p.last) > sudoContinuationWindow {
-			if err := c.flush(i, sudoCompletedWindowGap); err != nil {
-				return err
-			}
-			continue
-		}
-		i++
-	}
-	return nil
-}
-
-// find returns the index of the held notice of one process, or -1.
-func (c *sudoLogConsumer) find(key string) int {
-	return slices.IndexFunc(c.pending, func(p *sudoPendingNotice) bool { return p.key == key })
-}
-
-// flush completes and emits one held notice.
-func (c *sudoLogConsumer) flush(i int, completedBy string) error {
-	p := c.pending[i]
-	c.pending = slices.Delete(c.pending, i, i+1)
-	if completedBy == sudoCompletedPendingBound {
-		c.stats.sudoPendingBound++
-		log.Debug().Str("source", "unified_log").Int("pending_bound", sudoMaxPendingNotices).Msg("tcc_sudo: the pending bound completed the oldest held sudo notice early")
-		if len(c.evicted) >= sudoMaxPendingNotices {
-			clear(c.evicted)
-		}
-		c.evicted[p.key] = p.last
-	}
-	return c.emitNotice(p.line, p.message.String(), p, completedBy)
-}
-
-// flushAll completes every held notice in arrival order.
-func (c *sudoLogConsumer) flushAll(completedBy string) error {
-	for len(c.pending) > 0 {
-		if err := c.flush(0, completedBy); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// rememberExecution records the latest execution command of one process.
-func (c *sudoLogConsumer) rememberExecution(key, command string) {
-	if key == "" {
-		return
-	}
-	if _, exists := c.executed[key]; !exists {
-		if len(c.executedOrder) >= sudoMaxTrackedExecutions {
-			delete(c.executed, c.executedOrder[0])
-			c.executedOrder = c.executedOrder[1:]
-		}
-		c.executedOrder = append(c.executedOrder, key)
-	}
-	c.executed[key] = sha256.Sum256([]byte(command))
-}
-
-// corroboratesExit reports whether the same process already logged an
-// execution of exactly this command. sudo logs an exit event after the
-// command's accept notice, from the same process; an exit-shaped suffix on a
-// notice without that accept may be command-line arguments instead.
-func (c *sudoLogConsumer) corroboratesExit(key, command string) bool {
-	sum, ok := c.executed[key]
-	return ok && sum == sha256.Sum256([]byte(command))
-}
-
-// emitMalformed emits a source line the provider could not decode. The
-// record keeps the raw line, so it is not partial evidence (R4). Only a line
-// that the provider cut to a prefix is partial.
-func (c *sudoLogConsumer) emitMalformed(item collection.UnifiedLogItem) error {
-	log.Debug().Str("source", "unified_log").Msg("tcc_sudo: a sudo log line is malformed, so the module emits its raw line")
-	data := map[string]any{
-		"evidence_kind": "sudo_log_line",
-		"parse_error":   item.ParseError(),
-	}
-	if item.RawEvidence().Truncated {
-		c.stats.sudoMalformedTruncated++
-		data["evidence_partial"] = true
-	} else {
-		c.stats.sudoMalformed++
-	}
-	maps.Copy(data, sudoRawEvidence(item))
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", c.collectedAt, c.collectedAt,
-		"collection_time (malformed unified log line)", "unified_log", c.snapshot.Hostname(), "",
-		data)
-	return c.emit(rec)
-}
-
-// emitNotice parses one complete notice (message is the reassembled text
-// when p holds continuation parts), emits its record, and indexes it when it
-// is a parsed execution. Rejection and error notices and corroborated exit
-// events are emitted under their own evidence kinds and never join to
-// grants.
-func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendingNotice, completedBy string) error {
-	usage, parseErr := parseSudoMessage(message)
-	// The one-COMMAND rule holds only on a complete message: a notice cut at
-	// the reassembly bound, held across a positional undecodable (malformed) line
-	// or gap control, completed at a failed or cancelled source end, or forced out
-	// by the pending bound may have lost the real COMMAND=, so it never
-	// joins by path.
-	if p != nil && (p.truncated || p.gapSuspected || completedBy == sudoCompletedPendingBound) {
-		usage.ambiguous = true
-	}
-	// An unknown join changes the command only when it falls inside the
-	// COMMAND segment, or when a relative command is resolved against PWD.
-	if p != nil && p.unknownJoin {
-		cmdAt := strings.Index(message, "COMMAND=")
-		if cmdAt < 0 || p.unknownAt > cmdAt || !filepath.IsAbs(usage.commandPath) {
-			usage.ambiguous = true
-		}
-	}
-	usage.eventTime, usage.timeKnown = line.eventTime, line.timeKnown
-	usage.imagePath, _ = line.fields["processImagePath"].(string)
-	key := sudoProcessKey(line.fields)
-	exitEvent := parseErr == "" && usage.trailer != nil && c.corroboratesExit(key, usage.trailer.command)
-	if exitEvent {
-		usage.applyExitTrailer()
-	}
-
-	// The complete decoded object and bounded raw evidence are retained so
-	// no source field or over-limit provenance is lost.
-	data := map[string]any{
-		"evidence_kind": "sudo_command",
-		"acting_user":   usage.actingUser,
-		"tty":           usage.tty,
-		"cwd":           usage.cwd,
-		"target_user":   usage.targetUser,
-		"command":       usage.command,
-		"command_path":  usage.commandPath,
-		"argv":          usage.argv,
-		"sudo_fields":   sudoFieldsMap(usage.fields),
-		"raw_message":   line.message(),
-		"log_fields":    maps.Clone(line.fields),
-	}
-	maps.Copy(data, line.raw)
-	if usage.imagePath != "" {
-		data["process_image_path"] = usage.imagePath
-	}
-	unverified := usage.imagePath != sudoImagePath
-	if unverified {
-		data["process_image_unverified"] = true
-	}
-	if usage.commandPathDecoded != "" {
-		data["command_path_decoded"] = usage.commandPathDecoded
-	}
-	if usage.commandPathResolved != "" {
-		data["command_path_resolved"] = usage.commandPathResolved
-	}
-	if usage.cwdBoundaryUncertain {
-		data["cwd_boundary_uncertain"] = true
-	}
-	if usage.reason != "" {
-		data["notice_reason"] = usage.reason
-	}
-	if usage.trailer != nil && !exitEvent {
-		// Kept as an execution with the untrimmed command: the suffix may
-		// be arguments, and no accept notice from this process matches.
-		usage.exitTrailerAmbiguous = true
-		data["exit_trailer_ambiguous"] = true
-	}
-	if usage.ambiguous {
-		data["parse_ambiguous"] = true
-		if len(usage.duplicates) > 0 {
-			data["sudo_fields_duplicates"] = slices.Clone(usage.duplicates)
-		}
-	}
-	if p != nil {
-		data["reassembly_completed_by"] = completedBy
-		if p.fragments > 1 || p.truncated {
-			data["command_reassembled"] = p.fragments > 1
-			data["command_fragments"] = p.fragments
-			data["command_fragment_joins"] = p.joins
-			if p.joinsOmitted > 0 {
-				data["command_fragment_joins_omitted"] = p.joinsOmitted
-			}
-			data["reassembled_message_length"] = p.length
-			data["reassembled_message_sha256"] = hex.EncodeToString(p.digest.Sum(nil))
-			data["reassembled_message_truncated"] = p.truncated
-		}
-		if p.fragments > 1 {
-			c.stats.sudoReassembled++
-		}
-		// A suspected gap (a positional undecodable (malformed) line or gap
-		// control, or a failed or cancelled source end) is named only on a
-		// notice that was reassembled; a single-part notice is marked
-		// ambiguous above. Either may have lost a part, as may a notice
-		// completed early at the pending bound, so each is partial evidence.
-		if p.gapSuspected && p.fragments > 1 {
-			data["reassembly_gap_suspected"] = true
-		}
-		if p.truncated || p.gapSuspected || completedBy == sudoCompletedPendingBound {
-			data["evidence_partial"] = true
-		}
-		log.Debug().Str("source", "unified_log").Int("fragments", p.fragments).Int("length", p.length).
-			Bool("truncated", p.truncated).Str("completed_by", completedBy).Msg("tcc_sudo: a held sudo notice is complete")
-	}
-
-	eventDesc := "unified log entry timestamp (sudo command execution)"
-	if parseErr != "" {
-		// Present but unparseable: emit the record with the parse error and
-		// the complete message; never drop it. The record keeps the raw
-		// message, so the parse error alone does not make the evidence
-		// partial (R4). A cut raw line does.
-		log.Debug().Str("source", "unified_log").Str("parse_error", parseErr).Msg("tcc_sudo: the module cannot parse a sudo notice, so it emits the raw message with the parse error")
-		if truncated, _ := line.raw["raw_line_truncated"].(bool); truncated {
-			data["evidence_partial"] = true
-		}
-		data["parse_error"] = parseErr
-		if p != nil && p.fragments > 1 {
-			data["reassembled_message"] = message
-		}
-	}
-	switch {
-	case parseErr != "" && usage.reason != "":
-		// A rejection or error notice whose fields did not parse is still a
-		// notice, never an execution.
-		c.stats.sudoNotices++
-		data["evidence_kind"] = "sudo_notice"
-		eventDesc = "unified log entry timestamp (sudo rejection or error notice, not an execution)"
-	case parseErr != "":
-		c.stats.sudoUnparseable++
-		c.stats.sudoEmitted++
-		eventDesc = "unified log entry timestamp (unparsed sudo log entry)"
-	case usage.reason != "":
-		c.stats.sudoNotices++
-		data["evidence_kind"] = "sudo_notice"
-		eventDesc = "unified log entry timestamp (sudo rejection or error notice, not an execution)"
-	case exitEvent:
-		c.stats.sudoExits++
-		// One sudo process logs one exit: retire its fingerprint so a
-		// reused PID cannot corroborate a later exit-shaped command.
-		delete(c.executed, key)
-		c.executedOrder = slices.DeleteFunc(c.executedOrder, func(processKey string) bool { return processKey == key })
-		data["evidence_kind"] = "sudo_command_exit"
-		eventDesc = "unified log entry timestamp (sudo command exit, not a new execution)"
-	default:
-		c.stats.sudoEmitted++
-		if unverified {
-			// Kept as evidence, but its claims never join a grant.
-			c.stats.sudoUnverified++
-		} else {
-			capped, tooLong := c.idx.record(usage)
-			c.stats.sudoIndexSkipped += capped
-			c.stats.sudoIndexTooLong += tooLong
-		}
-		c.rememberExecution(key, usage.command)
-	}
-	if !line.timeKnown {
-		eventDesc = "collection_time (log timestamp unknown)"
-	}
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", c.collectedAt, line.eventTime,
-		eventDesc, "unified_log", c.snapshot.Hostname(), usage.actingUser, data)
-	return c.emit(rec)
-}
-
-// emitOrphan emits a continuation part that cannot be attached.
-func (c *sudoLogConsumer) emitOrphan(line sudoLine, actingUser, text, reason string) error {
-	c.stats.sudoOrphans++
-	log.Debug().Str("source", "unified_log").Str("reason", reason).Msg("tcc_sudo: a sudo continuation line is an orphan, so the module emits a partial record")
-	return c.emitContinuation(line, actingUser, text, nil, reason)
-}
-
-// emitContinuation emits one continuation line as source evidence: linked to
-// its held notice when p is set, otherwise as an orphan with the reason.
-func (c *sudoLogConsumer) emitContinuation(line sudoLine, actingUser, text string, p *sudoPendingNotice, orphanReason string) error {
-	data := map[string]any{
-		"evidence_kind":     "sudo_command_continuation",
-		"acting_user":       actingUser,
-		"continuation_text": text,
-		"raw_message":       line.message(),
-		"log_fields":        maps.Clone(line.fields),
-		"orphan":            p == nil,
-	}
-	maps.Copy(data, line.raw)
-	imagePath, _ := line.fields["processImagePath"].(string)
-	if imagePath != "" {
-		data["process_image_path"] = imagePath
-	}
-	if imagePath != sudoImagePath {
-		data["process_image_unverified"] = true
-	}
-	if p != nil {
-		continues := map[string]any{
-			"boot_uuid":           p.line.fields["bootUUID"],
-			"process_id":          p.line.fields["processID"],
-			"first_fragment_time": nil,
-		}
-		if p.line.timeKnown {
-			continues["first_fragment_time"] = p.line.eventTime.Format(time.RFC3339Nano)
-		}
-		data["fragment_index"] = p.fragments
-		data["continues"] = continues
-	} else {
-		data["evidence_partial"] = true
-		data["orphan_reason"] = orphanReason
-	}
-	eventDesc := "unified log entry timestamp (sudo command-line continuation part)"
-	if !line.timeKnown {
-		eventDesc = "collection_time (log timestamp unknown)"
-	}
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", c.collectedAt, line.eventTime,
-		eventDesc, "unified_log", c.snapshot.Hostname(), actingUser, data)
-	return c.emit(rec)
-}
-
-// emit bounds one sudo record and emits it. A raw line that keeps the
-// record over the guard leaves it and follows it in evidence_chunk records
-// (OUT-6), so every retained byte is kept: the parent keeps the line's
-// length and SHA-1, mirroring connected_devices' malformed-entry chunks.
-func (c *sudoLogConsumer) emit(rec types.Record) error {
-	var raw []byte
-	if b64, _ := rec.Data["raw_line_base64"].(string); len(b64) > sudoFieldPreviewBytes {
-		if line, err := rec.JSONLine(); err == nil && len(line) > tccSudoMaxRecordEncodedBytes {
-			raw, _ = base64.StdEncoding.DecodeString(b64) // the module encoded it
-			delete(rec.Data, "raw_line_base64")
-			delete(rec.Data, "raw_line")
-			rec.Data["evidence_chunked"] = true
-			rec.Data["evidence_id"] = sha1Hex([]byte(fmt.Sprintf("unified_log|%d|%v", c.stats.recordsEmitted, rec.Data["raw_line_sha1"])))
-			rec.Data["raw_line_chunk_count"] = (len(raw) + sudoRawLineChunkBytes - 1) / sudoRawLineChunkBytes
-		}
-	}
-	capRecordSize(&rec, "log_fields", "sudo_fields")
-	if err := c.fn(rec); err != nil || raw == nil {
-		return err
-	}
-	count, _ := rec.Data["raw_line_chunk_count"].(int)
-	for index := range count {
-		start := index * sudoRawLineChunkBytes
-		chunk := map[string]any{
-			"record_kind":          "evidence_chunk",
-			"evidence_chunked":     true,
-			"evidence_id":          rec.Data["evidence_id"],
-			"raw_line_chunk_index": index,
-			"raw_line_chunk_count": count,
-			"raw_line_base64":      base64.StdEncoding.EncodeToString(raw[start:min(start+sudoRawLineChunkBytes, len(raw))]),
-		}
-		if err := c.fn(newRecord(tccSudoModuleName, tccSudoCategory, "kangal", c.collectedAt, rec.EventTime,
-			rec.EventTimeDesc, rec.SourcePath, c.snapshot.Hostname(), rec.Username, chunk)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// sudoFieldsMap converts parsed fields to the record representation.
-func sudoFieldsMap(fields map[string]string) map[string]any {
-	out := make(map[string]any, len(fields))
-	for k, v := range fields {
-		out[k] = v
-	}
-	return out
-}
-
-// sudoProcessKey identifies the emitting sudo process by boot UUID and
-// process ID; it is empty when the entry carries no process ID.
-func sudoProcessKey(fields map[string]any) string {
-	pid, ok := fields["processID"]
-	if !ok || pid == nil {
-		return ""
-	}
-	boot, _ := fields["bootUUID"].(string)
-	return boot + "/" + fmt.Sprint(pid)
-}
-
-// sudoFragmentBudget is the body length one syslog part may hold under the
-// default syslog_maxlen. sudo subtracts its prefix with the unpadded user
-// name: " : " for the initial part, " : (command continued) " afterwards.
-func sudoFragmentBudget(actingUser string, continuation bool) int {
-	prefix := len(" : ")
-	if continuation {
-		prefix += len(sudoContinuationMarker)
-	}
-	return sudoSyslogMaxLen - prefix - len(actingUser)
-}
-
-// putBoundedJoinValue stores one logged value in a sudo_join map. The join
-// repeats on every matched grant, so the value is bounded to
-// sudoFieldPreviewBytes; a cut value adds <key>_truncated, <key>_length, and
-// <key>_sha256 over the value the module retained. The stored preview is a
-// copy, so a retained join never pins the message it was cut from.
-func putBoundedJoinValue(join map[string]any, key, value string) {
-	preview, truncated := sudoPreview(value)
-	join[key] = strings.Clone(preview)
-	if truncated {
-		sum := sha256.Sum256([]byte(value))
-		join[key+"_truncated"] = true
-		join[key+"_length"] = len(value)
-		join[key+"_sha256"] = hex.EncodeToString(sum[:])
-	}
-}
-
-// sudoPreview bounds one string to sudoFieldPreviewBytes on a rune boundary
-// and reports whether it was cut.
-func sudoPreview(s string) (string, bool) {
-	if len(s) <= sudoFieldPreviewBytes {
-		return s, false
-	}
-	n := sudoFieldPreviewBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n], true
 }
 
 // tccEnvelopePath is the record envelope's source path: the database path's
@@ -1786,508 +686,8 @@ func sudoPreview(s string) (string, bool) {
 // data (path, or source_metadata.path on rows, which exist only for a path
 // the module could open), so the envelope keeps only the preview.
 func tccEnvelopePath(path string) string {
-	preview, _ := sudoPreview(path)
+	preview, _ := recordcap.Preview(path)
 	return preview
-}
-
-// capRecordSize keeps a record's encoded size at or below
-// tccSudoMaxRecordEncodedBytes, under the 1 MiB streamed-record limit even
-// after JSON escaping. Over the guard, the largest string and string-list
-// values (top-level and in the named nested maps) are replaced by a bounded
-// preview, largest first, until the record fits; each capped value's
-// complete length and SHA-256 are recorded under size_capped_fields and the
-// record is marked evidence_partial. When those entries do not fit, a named
-// nested map keeps only a count (values_capped). The envelope Username and
-// SourcePath are bounded first, at any record size, to their 4 KiB preview
-// with the same length and digest under envelope_username /
-// envelope_source_path.
-func capRecordSize(rec *types.Record, nested ...string) {
-	encodedSize := func() int {
-		b, err := rec.JSONLine()
-		if err != nil {
-			// An unencodable record cannot be sized; the writer surfaces
-			// the marshal error.
-			return -1
-		}
-		return len(b)
-	}
-	// Envelope stage first: Username and SourcePath sit outside rec.Data, so
-	// no data stage can shrink them, and a record whose envelope and data are
-	// both oversized must end under the guard. Bounding them before the
-	// data stages also lets those stages size against the final envelope.
-	// Entries the record already has (the status record's source_errors)
-	// are kept.
-	capped, _ := rec.Data["size_capped_fields"].(map[string]any)
-	if capped == nil {
-		capped = map[string]any{}
-	}
-	for _, field := range []struct {
-		key string
-		ptr *string
-	}{{"envelope_username", &rec.Username}, {"envelope_source_path", &rec.SourcePath}} {
-		if preview, cut := sudoPreview(*field.ptr); cut {
-			sum := sha256.Sum256([]byte(*field.ptr))
-			capped[field.key] = map[string]any{"length": len(*field.ptr), "sha256": hex.EncodeToString(sum[:])}
-			*field.ptr = preview
-			if rec.Data == nil {
-				rec.Data = map[string]any{}
-			}
-			rec.Data["size_capped_fields"] = capped
-			rec.Data["evidence_partial"] = true
-		}
-	}
-	n := encodedSize()
-	if n <= tccSudoMaxRecordEncodedBytes {
-		return
-	}
-	type slot struct {
-		m    map[string]any
-		key  string
-		name string
-		size int
-	}
-	var slots []slot
-	collect := func(m map[string]any, prefix string) {
-		for k, v := range m {
-			switch value := v.(type) {
-			case string:
-				if len(value) > sudoFieldPreviewBytes {
-					slots = append(slots, slot{m: m, key: k, name: prefix + k, size: len(value)})
-				}
-			case []string:
-				if size := len(strings.Join(value, "\n")); size > sudoFieldPreviewBytes {
-					slots = append(slots, slot{m: m, key: k, name: prefix + k, size: size})
-				}
-			case []map[string]any:
-				if b, err := json.Marshal(value); err == nil && len(b) > sudoFieldPreviewBytes {
-					slots = append(slots, slot{m: m, key: k, name: prefix + k, size: len(b)})
-				}
-			}
-		}
-	}
-	collect(rec.Data, "")
-	for _, key := range nested {
-		if m, ok := rec.Data[key].(map[string]any); ok {
-			collect(m, key+".")
-		}
-	}
-	slices.SortFunc(slots, func(a, b slot) int {
-		return cmp.Or(cmp.Compare(b.size, a.size), strings.Compare(a.name, b.name))
-	})
-	// A running estimate, as in the cell stage below: each cut subtracts the
-	// bytes it saved, and the record is encoded again only once the estimate
-	// is under the guard. json.Marshal escapes HTML and the record encoding
-	// does not, so the estimate never exceeds the real size.
-	encodedLen := func(v any) int {
-		b, _ := json.Marshal(v)
-		return len(b)
-	}
-	estimate := n
-	for _, s := range slots {
-		before := encodedLen(s.m[s.key])
-		switch value := s.m[s.key].(type) {
-		case string:
-			sum := sha256.Sum256([]byte(value))
-			s.m[s.key], _ = sudoPreview(value)
-			capped[s.name] = map[string]any{"length": len(value), "sha256": hex.EncodeToString(sum[:])}
-		case []string:
-			// A list keeps its leading items within the preview budget; the
-			// digest covers the complete newline-joined list.
-			joined := strings.Join(value, "\n")
-			sum := sha256.Sum256([]byte(joined))
-			kept, used := []string{}, 0
-			for _, item := range value {
-				if used+len(item) > sudoFieldPreviewBytes {
-					break
-				}
-				kept = append(kept, item)
-				used += len(item)
-			}
-			s.m[s.key] = kept
-			capped[s.name] = map[string]any{"length": len(joined), "items": len(value), "sha256": hex.EncodeToString(sum[:])}
-		case []map[string]any:
-			// A list of entries keeps its leading entries within the
-			// preview budget; the digest covers the complete JSON list.
-			encoded, _ := json.Marshal(value)
-			sum := sha256.Sum256(encoded)
-			kept, used := []map[string]any{}, 0
-			for _, item := range value {
-				b, _ := json.Marshal(item)
-				if used+len(b) > sudoFieldPreviewBytes {
-					break
-				}
-				kept = append(kept, item)
-				used += len(b)
-			}
-			s.m[s.key] = kept
-			capped[s.name] = map[string]any{"encoded_length": len(encoded), "items": len(value), "encoded_sha256": hex.EncodeToString(sum[:])}
-		}
-		rec.Data["size_capped_fields"] = capped
-		rec.Data["evidence_partial"] = true
-		if estimate -= before - encodedLen(s.m[s.key]); estimate <= tccSudoMaxRecordEncodedBytes {
-			if n = encodedSize(); n <= tccSudoMaxRecordEncodedBytes {
-				break
-			}
-			estimate = n
-		}
-	}
-	// containerCap is the size_capped_fields entry of one named nested map;
-	// each stage adds its own keys to it.
-	containerCap := func(key string) map[string]any {
-		entry, _ := capped[key].(map[string]any)
-		if entry == nil {
-			entry = map[string]any{}
-			capped[key] = entry
-		}
-		return entry
-	}
-	// n is stale only when the estimate stayed over the guard, so the record
-	// is over it too.
-	if n > tccSudoMaxRecordEncodedBytes {
-		// The per-key entries do not fit (hundreds of cut values under long
-		// column names): each named nested map keeps only a count of its cut
-		// values, as cells_omitted does.
-		for _, key := range nested {
-			count := 0
-			for name := range capped {
-				if strings.HasPrefix(name, key+".") {
-					delete(capped, name)
-					count++
-				}
-			}
-			if count > 0 {
-				containerCap(key)["values_capped"] = count
-			}
-		}
-		n = encodedSize()
-	}
-	if n > tccSudoMaxRecordEncodedBytes {
-		// Cells are bounded when read, so a record still over the guard
-		// holds many cells: the largest cells of the named nested maps are
-		// digested in place, largest first, so small identity columns
-		// survive. Only the per-map count goes to size_capped_fields, never
-		// the cell names.
-		type cell struct {
-			m       map[string]any
-			mapKey  string
-			key     string
-			encoded []byte
-		}
-		var cells []cell
-		for _, mapKey := range nested {
-			if m, ok := rec.Data[mapKey].(map[string]any); ok {
-				for key, value := range m {
-					if b, err := json.Marshal(value); err == nil {
-						cells = append(cells, cell{m: m, mapKey: mapKey, key: key, encoded: b})
-					}
-				}
-			}
-		}
-		slices.SortFunc(cells, func(a, b cell) int {
-			return cmp.Or(cmp.Compare(len(b.encoded), len(a.encoded)), strings.Compare(a.key, b.key))
-		})
-		omitted := map[string]int{}
-		estimate := n
-		for _, c := range cells {
-			if len(c.encoded) <= maxTCCSudoDigestBytes {
-				break
-			}
-			sum := sha256.Sum256(c.encoded)
-			digest := map[string]any{"omitted_for_size": true, "encoded_length": len(c.encoded), "encoded_sha256": hex.EncodeToString(sum[:])}
-			// length and sha256 keep their meaning everywhere in the
-			// module: the complete original content, as the reader
-			// recorded it for a bounded text or blob cell.
-			switch value := c.m[c.key].(type) {
-			case map[string]any:
-				for _, field := range []string{"length", "sha256", "truncated"} {
-					if v, ok := value[field]; ok {
-						digest[field] = v
-					}
-				}
-			case string:
-				raw := sha256.Sum256([]byte(value))
-				digest["length"], digest["sha256"] = len(value), hex.EncodeToString(raw[:])
-			}
-			c.m[c.key] = digest
-			omitted[c.mapKey]++
-			containerCap(c.mapKey)["cells_omitted"] = omitted[c.mapKey]
-			rec.Data["size_capped_fields"] = capped
-			rec.Data["evidence_partial"] = true
-			if estimate -= len(c.encoded) - maxTCCSudoDigestBytes; estimate <= tccSudoMaxRecordEncodedBytes {
-				if n = encodedSize(); n <= tccSudoMaxRecordEncodedBytes {
-					break
-				}
-				estimate = n
-			}
-		}
-		n = encodedSize()
-	}
-	if n > tccSudoMaxRecordEncodedBytes {
-		// Only the key mass is left (hundreds of long column names): the
-		// named nested maps, largest first, are replaced by a summary of
-		// their keys, with the encoded length and digest recorded.
-		type mapSlot struct {
-			key     string
-			encoded []byte
-		}
-		var mapSlots []mapSlot
-		for _, key := range nested {
-			if m, ok := rec.Data[key].(map[string]any); ok {
-				if b, err := json.Marshal(m); err == nil {
-					mapSlots = append(mapSlots, mapSlot{key: key, encoded: b})
-				}
-			}
-		}
-		slices.SortFunc(mapSlots, func(a, b mapSlot) int { return cmp.Compare(len(b.encoded), len(a.encoded)) })
-		for _, ms := range mapSlots {
-			m, _ := rec.Data[ms.key].(map[string]any)
-			names := slices.Sorted(maps.Keys(m))
-			kept, used := []string{}, 0
-			for _, name := range names {
-				if used+len(name) > sudoFieldPreviewBytes {
-					break
-				}
-				kept = append(kept, name)
-				used += len(name)
-			}
-			sum := sha256.Sum256(ms.encoded)
-			rec.Data[ms.key] = map[string]any{"omitted_for_size": true, "key_count": len(m), "keys": kept}
-			entry := containerCap(ms.key)
-			entry["length"], entry["sha256"] = len(ms.encoded), hex.EncodeToString(sum[:])
-			rec.Data["size_capped_fields"] = capped
-			rec.Data["evidence_partial"] = true
-			if n = encodedSize(); n <= tccSudoMaxRecordEncodedBytes {
-				break
-			}
-		}
-	}
-	log.Debug().Int("encoded_bytes", n).Int("cap_bytes", tccSudoMaxRecordEncodedBytes).Int("capped_fields", len(capped)).
-		Msg("tcc_sudo: a record exceeded the encoded-size guard, so the module capped large values")
-}
-
-// sudoRawEvidence keeps the provider's raw line per OUT-6 while the item is
-// valid: the retained bytes (the complete line, or the provider's prefix when
-// it cut the line), with the complete line's length and SHA-1.
-func sudoRawEvidence(item collection.UnifiedLogItem) map[string]any {
-	raw := item.Raw()
-	data := map[string]any{"raw_line_base64": base64.StdEncoding.EncodeToString(raw)}
-	if utf8.Valid(raw) {
-		data["raw_line"] = string(raw)
-	}
-	if info := item.RawEvidence(); info.Truncated {
-		data["raw_line_truncated"] = true
-		data["raw_line_original_length"] = info.OriginalLength
-		data["raw_line_sha1"] = info.OriginalSHA1
-		return data
-	}
-	data["raw_line_original_length"] = len(raw)
-	data["raw_line_sha1"] = sha1Hex(raw)
-	return data
-}
-
-// parseSudoMessage parses one sudo-format notice:
-//
-//	user : [reason[ : errstr] ; ]KEY=value ; ... ; COMMAND=path args[ ; SIGNAL=s][ ; EXIT=n]
-//
-// Fields are captured generically, so optional and version-specific fields
-// (HOST, CHROOT, GROUP, TSID, ENV) never corrupt their neighbors; sudo omits
-// fields that do not apply. Older sudo versions end ENV with a space instead
-// of " ; ". The format is ambiguous when a value itself contains " ; KEY=":
-// the first boundary wins, the notice is marked ambiguous when a key repeats
-// or the message holds more than one " COMMAND=", and callers always retain the
-// raw message. A command ending like an exit event (" ; SIGNAL=s",
-// " ; EXIT=n") is recorded as a trailer but left in the command; only the
-// caller can corroborate it. Malformed messages return the parse error; the
-// caller emits them as partial evidence.
-func parseSudoMessage(msg string) (tccSudoUsage, string) {
-	var u tccSudoUsage
-	actingUser, body, ok := strings.Cut(msg, " : ")
-	if !ok {
-		return u, "the module cannot parse the sudo eventMessage because it has no user separator"
-	}
-	u.actingUser = strings.TrimSpace(actingUser)
-	u.fields = map[string]string{}
-	if !sudoFieldKeyRE.MatchString(body) {
-		// Rejection and error notices put their reason before the fields.
-		end := sudoFieldBoundary(body)
-		if end < 0 {
-			return u, "the module cannot parse the sudo eventMessage because it has no COMMAND segment"
-		}
-		u.reason = body[:end]
-		body = body[end+len(" ; "):]
-	}
-	haveCommand := false
-	for body != "" {
-		// Every iteration starts at a KEY= prefix.
-		key, value, _ := strings.Cut(body, "=")
-		if key == "COMMAND" {
-			u.command, haveCommand = value, true
-			break
-		}
-		end := sudoFieldBoundary(value)
-		next := end + len(" ; ")
-		if key == "ENV" {
-			// The space-ended form can only occur inside this field, so
-			// the boundary search stays within it.
-			scan := value
-			if end >= 0 {
-				scan = value[:end]
-			}
-			if i := strings.Index(scan, " COMMAND="); i >= 0 {
-				end, next = i, i+len(" ")
-			}
-		}
-		if end < 0 {
-			end, next = len(value), len(value)
-		}
-		if _, ok := u.fields["PWD"]; ok {
-			u.afterPWD = append(u.afterPWD, key)
-		}
-		if _, dup := u.fields[key]; dup {
-			u.duplicates = append(u.duplicates, key)
-			u.ambiguous = true
-		} else {
-			u.fields[key] = value[:end]
-		}
-		body = value[next:]
-	}
-	u.tty, u.cwd, u.targetUser = u.fields["TTY"], u.fields["PWD"], u.fields["USER"]
-	if !haveCommand {
-		return u, "the module cannot parse the sudo eventMessage because it has no COMMAND segment"
-	}
-	// sudo writes exactly one COMMAND field. A second " COMMAND=" anywhere
-	// in the message means a value an attacker chose (a working directory,
-	// ENV) forged a boundary, wherever it sits and whichever delimiter it
-	// uses, so the executed command is unknown.
-	if strings.Count(msg, " COMMAND=") > 1 {
-		u.ambiguous = true
-	}
-	if loc := sudoExitTrailerRE.FindStringSubmatchIndex(u.command); loc != nil && loc[0] < loc[1] {
-		t := &sudoExitTrailer{command: u.command[:loc[0]], fields: map[string]string{}}
-		if loc[2] >= 0 {
-			t.fields["SIGNAL"] = u.command[loc[2]:loc[3]]
-		}
-		if loc[4] >= 0 {
-			t.fields["EXIT"] = u.command[loc[4]:loc[5]]
-		}
-		u.trailer = t
-	}
-	if parseErr := u.splitCommand(); parseErr != "" {
-		return u, parseErr
-	}
-	return u, ""
-}
-
-// splitCommand derives the command path, argv, and join paths from command.
-func (u *tccSudoUsage) splitCommand() string {
-	path := sudoPathRE.FindString(u.command)
-	if path == "" {
-		return "the module cannot parse the sudo eventMessage because the COMMAND path is empty"
-	}
-	// sudo logs the path unquoted; a quote in it is part of the file name.
-	u.commandPath = path
-	u.argv = u.command[len(path):]
-	u.commandPathDecoded, u.commandPathResolved, u.cwdBoundaryUncertain = "", "", false
-	if decoded := decodeSudoEscapes(u.commandPath); decoded != u.commandPath {
-		u.commandPathDecoded = decoded
-	}
-	// sudo logs a command typed with a relative path as typed; it ran
-	// relative to the logged working directory. sudo logs that directory
-	// from getcwd (no symlinks), but a ".." in the typed path can still
-	// cross one, so such a path is not resolved (tccHasDotDot).
-	// The logged PWD is escaped like the path, so it is decoded for
-	// matching; u.cwd keeps the logged value as evidence.
-	// "validate" and "list" are the operation names sudo -v and sudo -l
-	// log as COMMAND; they are not paths.
-	if p, cwd := u.joinPath(), decodeSudoEscapes(u.cwd); p != "validate" && p != "list" && !filepath.IsAbs(p) && filepath.IsAbs(cwd) && !tccHasDotDot(p) {
-		if slices.ContainsFunc(u.afterPWD, func(k string) bool { return k != "USER" }) {
-			u.cwdBoundaryUncertain = true
-		} else {
-			u.commandPathResolved = filepath.Join(cwd, p)
-		}
-	}
-	return ""
-}
-
-// sudoFieldBoundary returns the index of the first " ; " in s that starts a
-// new KEY= field, or -1.
-func sudoFieldBoundary(s string) int {
-	for off := 0; ; {
-		i := strings.Index(s[off:], " ; ")
-		if i < 0 {
-			return -1
-		}
-		i += off
-		if sudoFieldKeyRE.MatchString(s[i+len(" ; "):]) {
-			return i
-		}
-		off = i + 1
-	}
-}
-
-// decodeSudoEscapes reverses sudo's "#0" octal escaping of control and blank
-// characters (sudo 1.9.13+ writes a space in the command path as "#040").
-// The encoding is variable-length and therefore ambiguous ("#011" is a tab
-// or \x01 followed by "1"); the longest valid escape wins. Callers keep the
-// raw value next to the decoded one.
-func decodeSudoEscapes(s string) string {
-	if !strings.Contains(s, "#0") {
-		return s
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if s[i] == '#' && i+2 < len(s) && s[i+1] == '0' {
-			if ch, n := sudoEscapeAt(s[i+2:]); n > 0 {
-				b.WriteByte(ch)
-				i += 2 + n
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
-}
-
-// sudoEscapeAt decodes the octal digits after "#0". sudo escapes only
-// control and blank characters, writing values below 010 with one digit,
-// below 0100 with two, and DEL with three.
-func sudoEscapeAt(digits string) (byte, int) {
-	octal := func(n int) (int, bool) {
-		if len(digits) < n {
-			return 0, false
-		}
-		v := 0
-		for _, c := range digits[:n] {
-			if c < '0' || c > '7' {
-				return 0, false
-			}
-			v = v*8 + int(c-'0')
-		}
-		return v, true
-	}
-	if v, ok := octal(3); ok && v == 0o177 {
-		return 0o177, 3
-	}
-	if v, ok := octal(2); ok && v >= 0o10 && v <= 0o40 {
-		return byte(v), 2
-	}
-	if v, ok := octal(1); ok && v >= 1 {
-		return byte(v), 1
-	}
-	return 0, 0
-}
-
-// sudoEventTime extracts a log entry's timestamp, falling back to the
-// labeled collection time when absent or unparseable.
-func sudoEventTime(fields map[string]any, at time.Time) (time.Time, bool) {
-	ts, _ := fields["timestamp"].(string)
-	for _, layout := range []string{"2006-01-02 15:04:05.000000-0700", "2006-01-02 15:04:05-0700", time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, ts); err == nil {
-			return t.UTC(), true
-		}
-	}
-	return at, false
 }
 
 // buildScopes enumerates the system TCC database and each user's per-user
@@ -2297,11 +697,11 @@ func sudoEventTime(fields map[string]any, at time.Time) (time.Time, bool) {
 // discovery issues plus the ones raised here (refused homes, relative
 // homes, shared databases); classifyTCCDiscovery turns them into status
 // evidence.
-func (tccSudoModule) buildScopes(ctx context.Context) ([]tccSudoScope, []dsclDiscoveryIssue) {
-	scopes := []tccSudoScope{{kind: "system", path: tccSystemPath, usernameKind: "system_scope"}}
+func (tccGrantsModule) buildScopes(ctx context.Context) ([]tccGrantsScope, []dsclDiscoveryIssue) {
+	scopes := []tccGrantsScope{{kind: "system", path: tccSystemPath, usernameKind: "system_scope"}}
 	seen := map[string]int{homeKey(tccSystemPath): 0} // database path in its /private form -> scope index
 	var discoveryIssues []dsclDiscoveryIssue
-	add := func(scope tccSudoScope) {
+	add := func(scope tccGrantsScope) {
 		key := homeKey(scope.path)
 		i, dup := seen[key]
 		if !dup {
@@ -2358,7 +758,7 @@ func (tccSudoModule) buildScopes(ctx context.Context) ([]tccSudoScope, []dsclDis
 			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: uh.Home, UIDRaw: strconv.FormatUint(uh.UID, 10), Reason: reason, ParseError: detail, Account: uh.Username})
 			continue
 		}
-		add(resolveTCCAccount(tccSudoScope{kind: "user", path: filepath.Join(uh.Home, userTCCPath), origin: "directory_services", uid: uh.UID, uidKnown: true}, uh.Username))
+		add(resolveTCCAccount(tccGrantsScope{kind: "user", path: filepath.Join(uh.Home, userTCCPath), origin: "directory_services", uid: uh.UID, uidKnown: true}, uh.Username))
 	}
 	// An account whose UniqueID is unusable is surfaced as a discovery
 	// issue; its per-user database is examined too. Appended refusals are
@@ -2369,7 +769,7 @@ func (tccSudoModule) buildScopes(ctx context.Context) ([]tccSudoScope, []dsclDis
 		if !filepath.IsAbs(issue.Home) || issue.Reason != "unusable_uid" {
 			continue
 		}
-		scope := tccSudoScope{kind: "user", path: filepath.Join(issue.Home, userTCCPath), origin: issue.Reason, usernameKind: "unresolved"}
+		scope := tccGrantsScope{kind: "user", path: filepath.Join(issue.Home, userTCCPath), origin: issue.Reason, usernameKind: "unresolved"}
 		reason, detail, fi := tccHomeRefusal(ctx, issue.Home)
 		if reason != "" {
 			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: issue.Home, UIDRaw: issue.UIDRaw, Reason: reason, ParseError: detail, Account: issue.Account})
@@ -2406,8 +806,8 @@ func (tccSudoModule) buildScopes(ctx context.Context) ([]tccSudoScope, []dsclDis
 // the process user. An unobservable owner never becomes uid 0: its cause
 // stays on the scope. A symlinked home is refused (an unlisted_home_symlink
 // issue) before any database beneath it is opened.
-func tccHomeWithoutAccountScope(ctx context.Context, home string) (tccSudoScope, *dsclDiscoveryIssue) {
-	scope := tccSudoScope{kind: "user", path: filepath.Join(home, userTCCPath), origin: "unlisted_home", usernameKind: "unresolved"}
+func tccHomeWithoutAccountScope(ctx context.Context, home string) (tccGrantsScope, *dsclDiscoveryIssue) {
+	scope := tccGrantsScope{kind: "user", path: filepath.Join(home, userTCCPath), origin: "unlisted_home", usernameKind: "unresolved"}
 	fi, err := tccLstat(ctx, home)
 	switch {
 	case err != nil:
@@ -2456,7 +856,7 @@ func tccHomeRefusal(ctx context.Context, home string) (reason, detail string, fi
 // record's own name, the first RecordName value (ACQ-6). A UID lookup could
 // name another record that shares the UID. A record with no name keeps its
 // UID and stays unresolved instead of getting a fabricated name.
-func resolveTCCAccount(scope tccSudoScope, name string) tccSudoScope {
+func resolveTCCAccount(scope tccGrantsScope, name string) tccGrantsScope {
 	if name == "" {
 		scope.usernameKind = "unresolved"
 		scope.usernameError = "the directory-service record has no RecordName value"
@@ -2470,8 +870,8 @@ func resolveTCCAccount(scope tccSudoScope, name string) tccSudoScope {
 // tccLowerAccountUID reports whether scope is an account whose UniqueID is
 // lower than kept's. Only directory-service UIDs compare: the UID of a
 // home without an account is its directory owner, not an account.
-func tccLowerAccountUID(scope, kept tccSudoScope) bool {
-	isAccount := func(s tccSudoScope) bool {
+func tccLowerAccountUID(scope, kept tccGrantsScope) bool {
+	isAccount := func(s tccGrantsScope) bool {
 		return s.uidKnown && s.origin == "directory_services"
 	}
 	return isAccount(scope) && (!isAccount(kept) || scope.uid < kept.uid)
@@ -2479,7 +879,7 @@ func tccLowerAccountUID(scope, kept tccSudoScope) bool {
 
 // tccAccountLabel names the account behind a dropped user scope for a
 // shared_home issue (the system scope is never dropped).
-func tccAccountLabel(scope tccSudoScope) string {
+func tccAccountLabel(scope tccGrantsScope) string {
 	switch {
 	case scope.username != "":
 		return scope.username
@@ -2518,7 +918,7 @@ type tccDiscovery struct {
 // classifyTCCDiscovery turns the discovery issues buildScopes returned into
 // status evidence (ACQ-6, OUT-4, OUT-7). The classes are the ones
 // addHomeDiscovery and homeDiscoveryFailures give; the status keys are
-// tcc_sudo's own:
+// tcc_grants' own:
 //   - a dscl failure, timeout or undecodable output is a failed dscl source,
 //     and an unreadable users directory a failed "/Users" source;
 //   - an account with no home, a /var/empty home in either spelling, a
@@ -2538,7 +938,7 @@ type tccDiscovery struct {
 //     any other discovery issue, current_user_unavailable included.
 //
 // An unusable-UID home that became a scope needs no issue.
-func classifyTCCDiscovery(scopes []tccSudoScope, raw []dsclDiscoveryIssue) tccDiscovery {
+func classifyTCCDiscovery(scopes []tccGrantsScope, raw []dsclDiscoveryIssue) tccDiscovery {
 	var d tccDiscovery
 	scanned := map[string]bool{}
 	for _, scope := range scopes {
@@ -2622,7 +1022,7 @@ func tccIssueText(what string, issue dsclDiscoveryIssue) string {
 }
 
 // scopeLabel is the durable per-scope identity used in records and errors.
-func (s tccSudoScope) label() string {
+func (s tccGrantsScope) label() string {
 	if s.username != "" {
 		return s.kind + ":" + s.username
 	}
@@ -2634,13 +1034,12 @@ func (s tccSudoScope) label() string {
 // database triplet when possible, reads every supported grant table with
 // dynamic column capture, emits one grant record per row, and finally one
 // scope_outcome record with the complete per-scope result.
-func (m tccSudoModule) collectScope(
+func (m tccGrantsModule) collectScope(
 	ctx context.Context,
 	collectedAt time.Time,
 	snapshot collection.Snapshot,
-	scope tccSudoScope,
-	idx *tccSudoIndex,
-	stats *tccSudoStats,
+	scope tccGrantsScope,
+	stats *tccGrantsStats,
 	fn func(types.Record) error,
 ) error {
 	label := scope.label()
@@ -2649,7 +1048,7 @@ func (m tccSudoModule) collectScope(
 	log.Debug().
 		Str("scope", label).
 		Str("user", scope.username).
-		Msg("tcc_sudo: the TCC database scope check started")
+		Msg("tcc_grants: the TCC database scope check started")
 
 	outcome := tccScopeOutcome{scope: scope}
 
@@ -2662,7 +1061,7 @@ func (m tccSudoModule) collectScope(
 			// before anything beneath the link is examined (ACQ-2).
 			outcome.state = tccSymlinkRefused
 			components, _ := observeTCCComponents(ctx, scope.path)
-			outcome.acquisition = &tccSudoAcquisition{
+			outcome.acquisition = &tccGrantsAcquisition{
 				ReadPath:         "refused",
 				RefusalKind:      "symlink",
 				RefusalPath:      link.Component,
@@ -2671,7 +1070,7 @@ func (m tccSudoModule) collectScope(
 				AncestorSymlinks: tccAncestorSymlinks(ctx, scope.path),
 			}
 			outcome.failSource("the module refused acquisition at " + link.Component + ": " + statErr.Error())
-			log.Debug().Str("scope", scope.label()).Msg("tcc_sudo: the TCC database path has a symlinked ancestor, so the module refused acquisition")
+			log.Debug().Str("scope", scope.label()).Msg("tcc_grants: the TCC database path has a symlinked ancestor, so the module refused acquisition")
 			return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
 		}
 		if cause := context.Cause(ctx); cause != nil {
@@ -2686,11 +1085,11 @@ func (m tccSudoModule) collectScope(
 		}
 		if errors.Is(statErr, os.ErrNotExist) {
 			outcome.state = tccScopeAbsent
-			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_sudo: the TCC database is not present, so the scope is absent")
+			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_grants: the TCC database is not present, so the scope is absent")
 		} else {
 			outcome.state = tccScopeBlocked
 			outcome.failSource("lstat: " + statErr.Error())
-			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_sudo: the module cannot access the TCC database, so the scope is blocked")
+			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_grants: the module cannot access the TCC database, so the scope is blocked")
 		}
 		return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
 	}
@@ -2708,13 +1107,13 @@ func (m tccSudoModule) collectScope(
 		// field: it can name an arbitrary private location.
 		log.Debug().
 			Str("scope", scope.label()).
-			Msg("tcc_sudo: the TCC database path is a symlink, so the module refused acquisition")
+			Msg("tcc_grants: the TCC database path is a symlink, so the module refused acquisition")
 		return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
 	}
 	if !fi.Mode().IsRegular() {
 		outcome.state = tccNonregularRefused
 		outcome.failSource("the module refused acquisition because the database path is not a regular file (mode " + fi.Mode().String() + ")")
-		log.Debug().Str("scope", scope.label()).Str("mode", fi.Mode().String()).Msg("tcc_sudo: the TCC database path is not a regular file, so the module refused acquisition")
+		log.Debug().Str("scope", scope.label()).Str("mode", fi.Mode().String()).Msg("tcc_grants: the TCC database path is not a regular file, so the module refused acquisition")
 		return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
 	}
 
@@ -2722,7 +1121,7 @@ func (m tccSudoModule) collectScope(
 	// database. The scope outcome still comes last.
 	var sourceMetadata, acqMap, stagedFiles map[string]any
 	var emitErr error
-	emitRow := func(acq *tccSudoAcquisition, table string, row, columnNames, columnValues map[string]any) error {
+	emitRow := func(acq *tccGrantsAcquisition, table string, row, columnNames, columnValues map[string]any) error {
 		if ctx.Err() != nil {
 			return errTCCRowsInterrupted
 		}
@@ -2734,7 +1133,7 @@ func (m tccSudoModule) collectScope(
 			delete(acqMap, "tables")
 			stagedFiles = maps.Clone(acq.StagedFiles)
 		}
-		if err := m.emitGrant(collectedAt, snapshot, scope, table, row, columnNames, columnValues, sourceMetadata, acqMap, stagedFiles, idx, &outcome, stats, fn); err != nil {
+		if err := m.emitGrant(collectedAt, snapshot, scope, table, row, columnNames, columnValues, sourceMetadata, acqMap, stagedFiles, &outcome, fn); err != nil {
 			emitErr = err
 			return err
 		}
@@ -2799,7 +1198,7 @@ func (m tccSudoModule) collectScope(
 			Err(errors.New("the TCC read failed, so the scope outcome holds the details")).
 			Str("scope", scope.label()).
 			Str("phase", acq.FailurePhase).
-			Msg("tcc_sudo: the TCC database is present but unreadable, so the scope outcome records the read failure")
+			Msg("tcc_grants: the TCC database is present but unreadable, so the scope outcome records the read failure")
 		return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
 	}
 
@@ -2826,7 +1225,7 @@ func (m tccSudoModule) collectScope(
 // read, rows past the limit, table errors, and the limit and torn-copy
 // notes — and returns the failed-table and emitted-row counts. A table
 // stopped by an interruption is neither read nor failed.
-func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccSudoAcquisition, scope tccSudoScope) (failed, recovered int) {
+func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccGrantsAcquisition, scope tccGrantsScope) (failed, recovered int) {
 	for _, result := range results {
 		recovered += result.emitted
 		outcome.rowsSkipped += result.skipped
@@ -2840,13 +1239,13 @@ func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccS
 			// Rows emitted before a table's read error stay evidence
 			// alongside it, and the scope is never reported as complete.
 			name := result.table
-			if preview, cut := sudoPreview(name); cut {
+			if preview, cut := recordcap.Preview(name); cut {
 				name = fmt.Sprintf("%q (%d bytes)", preview, len(name))
 			}
 			outcome.errors = append(outcome.errors, "table "+name+": "+result.err.Error())
 			// The full error stays in the durable outcome record only:
 			// schema-derived error text can embed untrusted identifiers.
-			log.Debug().Err(errors.New("the table read failed, so the scope outcome holds the details")).Str("scope", scope.label()).Int("rows_recovered", result.emitted).Msg("tcc_sudo: the module could not read a TCC table in full, so it emitted the recovered rows and the error")
+			log.Debug().Err(errors.New("the table read failed, so the scope outcome holds the details")).Str("scope", scope.label()).Int("rows_recovered", result.emitted).Msg("tcc_grants: the module could not read a TCC table in full, so it emitted the recovered rows and the error")
 		}
 	}
 	if acq.ChangedDuringStaging {
@@ -2860,11 +1259,11 @@ func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccS
 
 // finishScope records the outcome in stats and emits its durable
 // scope_outcome record.
-func (m tccSudoModule) finishScope(
+func (m tccGrantsModule) finishScope(
 	collectedAt time.Time,
 	snapshot collection.Snapshot,
 	outcome tccScopeOutcome,
-	stats *tccSudoStats,
+	stats *tccGrantsStats,
 	fn func(types.Record) error,
 ) error {
 	stats.outcomes = append(stats.outcomes, outcome)
@@ -2904,9 +1303,9 @@ func (m tccSudoModule) finishScope(
 		data["errors"] = slices.Clone(outcome.errors)
 	}
 
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", collectedAt, collectedAt,
+	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, collectedAt,
 		"collection_time (scope outcome)", tccEnvelopePath(outcome.scope.path), snapshot.Hostname(), outcome.scope.username, data)
-	capRecordSize(&rec, "acquisition")
+	recordcap.Cap(&rec, "acquisition")
 	if err := fn(rec); err != nil {
 		return err
 	}
@@ -2915,7 +1314,7 @@ func (m tccSudoModule) finishScope(
 		Str("scope_state", outcome.state).
 		Int("scope_grant_rows", outcome.grantRows).
 		Int("scope_tables_read", outcome.tablesRead).
-		Msg("tcc_sudo: the TCC database scope check finished")
+		Msg("tcc_grants: the TCC database scope check finished")
 	if outcome.sourceErr != "" {
 		// A database that could not be read is a failed source (OUT-7).
 		return m.emitCollectionError(tccSourceFailure{
@@ -2925,12 +1324,12 @@ func (m tccSudoModule) finishScope(
 	return nil
 }
 
-// tccSudoParentTrusted reports whether a staging parent with this mode and
+// tccGrantsParentTrusted reports whether a staging parent with this mode and
 // owner uid is a root-owned directory, not a symlink, with the sticky bit or
 // without group or world write, so a non-root user cannot swap the staging
 // directory. The sticky or write check is a deliberate addition to the
 // createKeychainSnapshot checks.
-func tccSudoParentTrusted(mode os.FileMode, uid uint32) bool {
+func tccGrantsParentTrusted(mode os.FileMode, uid uint32) bool {
 	return mode.IsDir() && mode&os.ModeSymlink == 0 && uid == 0 &&
 		(mode&os.ModeSticky != 0 || mode.Perm()&0o022 == 0)
 }
@@ -2943,9 +1342,9 @@ func tccSudoParentTrusted(mode os.FileMode, uid uint32) bool {
 // atomic SQLite snapshot. Staging failures and integrity refusals stop
 // acquisition without a direct-read fallback. Column sets are discovered
 // dynamically per database and table.
-func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit func(acq *tccSudoAcquisition, table string, row, columnNames, columnValues map[string]any) error) ([]tccTableResult, tccSudoAcquisition, error) {
+func (tccGrantsModule) queryTCCScope(ctx context.Context, scope tccGrantsScope, emit func(acq *tccGrantsAcquisition, table string, row, columnNames, columnValues map[string]any) error) ([]tccTableResult, tccGrantsAcquisition, error) {
 	components, ancestorRefusal := observeTCCComponents(ctx, scope.path)
-	acq := tccSudoAcquisition{Components: components, AncestorSymlinks: tccAncestorSymlinks(ctx, scope.path)}
+	acq := tccGrantsAcquisition{Components: components, AncestorSymlinks: tccAncestorSymlinks(ctx, scope.path)}
 	if ancestorRefusal != nil {
 		// An ancestor became a symlink after the scope's first check.
 		acq.ReadPath = "refused"
@@ -2997,10 +1396,10 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 	// the live source through an unverified path. The staging directory
 	// lives for the whole read and is removed on return. Its parent is
 	// /private/tmp, not the environment's TMPDIR, and the literal path never
-	// crosses the /tmp symlink. The parent must pass tccSudoParentTrusted.
+	// crosses the /tmp symlink. The parent must pass tccGrantsParentTrusted.
 	// The new directory must be a mode-0700 directory, not a symlink, owned
 	// by the effective user.
-	parent := tccSudoStagingParent
+	parent := tccGrantsStagingParent
 	parentInfo, err := os.Lstat(parent)
 	if err != nil {
 		acq.CopyError = "the module cannot examine the staging parent: " + err.Error()
@@ -3013,12 +1412,12 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 		acq.FailurePhase = "stage"
 		return nil, acq, errors.New(acq.CopyError)
 	}
-	if !tccSudoParentTrusted(parentInfo.Mode(), parentStat.Uid) {
+	if !tccGrantsParentTrusted(parentInfo.Mode(), parentStat.Uid) {
 		acq.CopyError = fmt.Sprintf("the module cannot use the staging parent %s (mode %s, owner uid %d): the parent must be a directory, not a symlink, with owner uid 0, and with the sticky bit or with no write permission for group and others", parent, parentInfo.Mode(), parentStat.Uid)
 		acq.FailurePhase = "stage"
 		return nil, acq, errors.New(acq.CopyError)
 	}
-	stagingDir, err := os.MkdirTemp(parent, "kangal_tcc_sudo")
+	stagingDir, err := os.MkdirTemp(parent, "kangal_tcc_grants")
 	if err != nil {
 		acq.CopyError = "the module cannot create the staging directory: " + err.Error()
 		acq.FailurePhase = "stage"
@@ -3026,7 +1425,7 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 	}
 	defer func() {
 		if removeErr := os.RemoveAll(stagingDir); removeErr != nil {
-			log.Debug().Err(tccStripPath(removeErr)).Str("scope", scope.kind).Msg("tcc_sudo: the module cannot remove the staging directory")
+			log.Debug().Err(tccStripPath(removeErr)).Str("scope", scope.kind).Msg("tcc_grants: the module cannot remove the staging directory")
 		}
 	}()
 	stagingInfo, err := os.Lstat(stagingDir)
@@ -3069,7 +1468,7 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 	}
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
-			log.Debug().Err(closeErr).Str("scope", scope.kind).Msg("tcc_sudo: the module cannot close the read-only TCC database")
+			log.Debug().Err(closeErr).Str("scope", scope.kind).Msg("tcc_grants: the module cannot close the read-only TCC database")
 		}
 	}()
 
@@ -3085,7 +1484,7 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 	}
 	defer func() {
 		if closeErr := conn.Close(); closeErr != nil {
-			log.Debug().Err(closeErr).Str("scope", scope.kind).Msg("tcc_sudo: the module cannot close the TCC database connection")
+			log.Debug().Err(closeErr).Str("scope", scope.kind).Msg("tcc_grants: the module cannot close the TCC database connection")
 		}
 	}()
 	if _, err := sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, tccMaxComponentBytes); err != nil {
@@ -3099,12 +1498,12 @@ func (tccSudoModule) queryTCCScope(ctx context.Context, scope tccSudoScope, emit
 		return nil, acq, fmt.Errorf("list tables: %w", err)
 	}
 	acq.Tables = tableList
-	log.Debug().Str("scope", scope.kind).Int("table_count", len(tableList)).Msg("tcc_sudo: the TCC database is open and its tables are known")
+	log.Debug().Str("scope", scope.kind).Int("table_count", len(tableList)).Msg("tcc_grants: the TCC database is open and its tables are known")
 
 	// Grant tables are read first so the row limit never starves them; every
 	// other table follows in name order.
 	var order []string
-	for _, table := range []string{tccSudoTableAccess, tccSudoTableMDMOverride} {
+	for _, table := range []string{tccGrantsTableAccess, tccGrantsTableMDMOverride} {
 		if slices.Contains(tableList, table) {
 			order = append(order, table)
 		}
@@ -3153,7 +1552,7 @@ func componentStatePresent(component map[string]any) bool {
 // opened file is compared against its pre-open Lstat (device, inode, UID,
 // GID, size, regular type) before and after the read, so a replaced or
 // racing component becomes an integrity refusal instead of read evidence.
-func stageTCCComponents(ctx context.Context, sourcePath, stagingDir string, acq *tccSudoAcquisition) error {
+func stageTCCComponents(ctx context.Context, sourcePath, stagingDir string, acq *tccGrantsAcquisition) error {
 	// The component order matches observeTCCComponents exactly, so the
 	// pre-read observation can be compared per component during staging.
 	components := []string{sourcePath}
@@ -3372,10 +1771,10 @@ func verifyComponentIdentity(pre, opened os.FileInfo) error {
 
 // emitGrant builds and emits one tcc_grant record from a dynamically captured
 // database row.
-func (m tccSudoModule) emitGrant(
+func (m tccGrantsModule) emitGrant(
 	collectedAt time.Time,
 	snapshot collection.Snapshot,
-	scope tccSudoScope,
+	scope tccGrantsScope,
 	table string,
 	row map[string]any,
 	columnNames map[string]any,
@@ -3383,9 +1782,7 @@ func (m tccSudoModule) emitGrant(
 	sourceMetadata map[string]any,
 	acquisition map[string]any,
 	stagedFiles map[string]any,
-	idx *tccSudoIndex,
 	outcome *tccScopeOutcome,
-	stats *tccSudoStats,
 	fn func(types.Record) error,
 ) error {
 	// The row map contains only source columns (already normalized with
@@ -3431,52 +1828,30 @@ func (m tccSudoModule) emitGrant(
 		data["last_modified_error"] = "out of range"
 	}
 	if !tccGrantTables[table] {
-		// Every other table is emitted verbatim: grant labels and sudo joins
-		// apply only to grant rows.
+		// Every other table is emitted verbatim: grant labels apply only to
+		// grant rows.
 		data["evidence_kind"] = "tcc_table_row"
 		data["source_metadata"] = maps.Clone(sourceMetadata)
 		data["acquisition"] = maps.Clone(acquisition)
 		outcome.tableRows++
-		rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", collectedAt, eventTime,
+		rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
 			eventDesc, tccEnvelopePath(scope.path), snapshot.Hostname(), scope.username, data)
-		capRecordSize(&rec, tccRowNestedFields...)
+		recordcap.Cap(&rec, tccRowNestedFields...)
 		return fn(rec)
 	}
-
-	clientType := int64Value(columns["client_type"])
-	client, _ := columns["client"].(string)
-	usage, matchedBy := idx.join(clientType, client, scope.username)
 
 	data["evidence_kind"] = "tcc_grant"
 	data["auth_value_label"] = tccAuthLabel(columns["auth_value"])
 	data["allowed_label"] = tccAllowedLabel(columns["allowed"])
 	data["auth_reason_label"] = tccReasonLabel(columns["auth_reason"])
 	data["client_type_label"] = tccClientLabel(columns["client_type"])
-	if matchedBy != "" {
-		// The join repeats on every matched grant, so the command line is a
-		// bounded preview with its complete length and digest; the full
-		// text stays on the sudo_command record.
-		join := maps.Clone(usage.join)
-		join["matched_by"] = matchedBy
-		data["sudo_join"] = join
-		switch matchedBy {
-		case "command_path":
-			stats.joinsByPath++
-		case "resolved_command_path":
-			stats.joinsByResolved++
-		case "acting_user":
-			stats.joinsByUser++
-		}
-	} else {
-		data["sudo_join"] = nil
-	}
 	data["source_metadata"] = maps.Clone(sourceMetadata)
 	data["acquisition"] = maps.Clone(acquisition)
 
 	outcome.grantRows++
-	rec := newRecord(tccSudoModuleName, tccSudoCategory, "kangal", collectedAt, eventTime,
+	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
 		eventDesc, tccEnvelopePath(scope.path), snapshot.Hostname(), scope.username, data)
-	capRecordSize(&rec, tccRowNestedFields...)
+	recordcap.Cap(&rec, tccRowNestedFields...)
 	return fn(rec)
 }
 
@@ -3492,7 +1867,7 @@ func tccRowCellTruncated(columns map[string]any) bool {
 
 // tccGrantTables are the tables whose rows are permission grants; rows of
 // every other table are emitted as tcc_table_row records.
-var tccGrantTables = map[string]bool{tccSudoTableAccess: true, tccSudoTableMDMOverride: true}
+var tccGrantTables = map[string]bool{tccGrantsTableAccess: true, tccGrantsTableMDMOverride: true}
 
 // The first second of year 0 and the last second of year 9999: the range
 // encoding/json can encode. It is an encoding range, not a collection limit.
@@ -3519,13 +1894,11 @@ func tccGrantTime(columns map[string]any, collectedAt time.Time, table string) (
 	return collectedAt, "collection_time (last_modified is not integer Unix seconds in the encodable range, raw value kept in last_modified_raw)", true
 }
 
-// addTCCStatus writes the module counters, the Unified Log query and
-// provider summary, the failed sources without a collection_error record and
-// the source issues to st (OUT-4). A scope state that loses evidence is an
-// _errors or _skipped counter, so it sets partial. Emit counts the records
-// with evidence_partial: true. Finish keeps the record under the output
-// limit.
-func addTCCStatus(st *collection.Status, stats *tccSudoStats) {
+// addTCCStatus writes the module counters and the source issues to st
+// (OUT-4). A scope state that loses evidence is an _errors or _skipped
+// counter, so it sets partial. Emit counts the records with
+// evidence_partial: true. Finish keeps the record under the output limit.
+func addTCCStatus(st *collection.Status, stats *tccGrantsStats) {
 	for counter, n := range map[string]int{
 		"scope_count":                        stats.scopesTotal,
 		"scopes_read_count":                  stats.scopeStateCount(tccScopeRead),
@@ -3540,63 +1913,10 @@ func addTCCStatus(st *collection.Status, stats *tccSudoStats) {
 		"grants_emitted":                     stats.grantTotal(),
 		"table_rows_emitted":                 stats.outcomeTotal(func(o tccScopeOutcome) int { return o.tableRows }),
 		"rows_skipped":                       stats.outcomeTotal(func(o tccScopeOutcome) int { return o.rowsSkipped }),
-		"sudo_routed_count":                  stats.sudoRouted,
-		"sudo_commands_emitted":              stats.sudoEmitted,
-		"sudo_malformed_emitted":             stats.sudoMalformed,
-		"sudo_malformed_truncated_skipped":   stats.sudoMalformedTruncated,
-		"sudo_unparsed_count":                stats.sudoUnparseable,
-		"sudo_gap_errors":                    stats.sudoGaps,
-		"sudo_notices_emitted":               stats.sudoNotices,
-		"sudo_exits_emitted":                 stats.sudoExits,
-		"sudo_attached_count":                stats.sudoContinuations,
-		"sudo_orphaned_count":                stats.sudoOrphans,
-		"sudo_reassembled_count":             stats.sudoReassembled,
-		"sudo_pending_bound_count":           stats.sudoPendingBound,
-		"joins_by_path_count":                stats.joinsByPath,
-		"joins_by_resolved_count":            stats.joinsByResolved,
-		"joins_by_user_count":                stats.joinsByUser,
-		"sudo_index_entries_skipped":         stats.sudoIndexSkipped,
-		"sudo_index_long_keys_excluded":      stats.sudoIndexTooLong,
-		"sudo_unverified_image_excluded":     stats.sudoUnverified,
 		"accounts_excluded":                  stats.accountsExcluded,
 		"homes_excluded":                     stats.homesExcluded,
 	} {
 		st.Add(counter, n)
-	}
-	switch {
-	case stats.logSummarySet:
-		// OUT-4 Unified Log keys, only when Consume returned the terminal
-		// summary. A failed phase goes to source_errors (OUT-7).
-		st.AddUnifiedLogSummary(stats.logQuery, stats.logSummary)
-	case stats.logQuerySet:
-		// The query keys without a summary. A combined query serves several
-		// interests; query_scope lists them in interest order, joined by ",".
-		query := stats.logQuery
-		scopes := make([]string, 0, len(query.Scopes))
-		for _, interest := range query.Scopes {
-			scopes = append(scopes, interest.String())
-		}
-		if len(scopes) == 0 && query.Scope != 0 {
-			scopes = append(scopes, query.Scope.String())
-		}
-		st.Set("query_scope", strings.Join(scopes, ","))
-		st.Set("query_end", query.End.UTC().Format(time.RFC3339Nano))
-		st.Set("invocation", query.Invocation)
-	}
-	// These sources have no collection_error record: a Unified Log failure
-	// is recorded only here. Source names come before paths. A failed
-	// database or discovery source is already in st through SourceFailure.
-	isPath := func(source string) int {
-		if strings.HasPrefix(source, "/") {
-			return 1
-		}
-		return 0
-	}
-	sources := slices.SortedFunc(maps.Keys(stats.sourceErrors), func(a, b string) int {
-		return cmp.Or(cmp.Compare(isPath(a), isPath(b)), strings.Compare(a, b))
-	})
-	for _, source := range sources {
-		st.SourceError(source, stats.sourceErrors[source])
 	}
 	// shared_home and home_without_account lose no evidence, so they do not
 	// set partial. The other kinds do: a home's database was not collected.
@@ -3758,7 +2078,7 @@ func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
 func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limit int, emit func(row, columnNames, columnValues map[string]any) error) (emitted, skipped int, err error) {
 	if !isSafeSQLiteIdentifier(table) {
 		// The name is untrusted and unbounded: quote only its preview.
-		preview, _ := sudoPreview(table)
+		preview, _ := recordcap.Preview(table)
 		return 0, 0, fmt.Errorf("the table name %q (%d bytes) is not a simple SQLite identifier", preview, len(table))
 	}
 	// SELECT * with rows.Columns() captures every column the live schema
@@ -3861,7 +2181,7 @@ func quoteSQLiteIdentifier(name string) string {
 // isSafeSQLiteIdentifier accepts only simple identifiers so a hostile schema
 // cannot steer SQL construction.
 func isSafeSQLiteIdentifier(s string) bool {
-	if s == "" || len(s) > maxTCCSudoIdentifierBytes {
+	if s == "" || len(s) > maxTCCGrantsIdentifierBytes {
 		return false
 	}
 	for i, r := range s {
@@ -3896,7 +2216,7 @@ func sqliteNormalizeValue(v any) (normalized any, standIn map[string]any) {
 		if !utf8.ValidString(value) {
 			return tccBlobMeta([]byte(value)), nil
 		}
-		if len(value) > tccSudoBlobCap {
+		if len(value) > tccGrantsBlobCap {
 			return tccTextMeta(value), nil
 		}
 		return value, nil
@@ -3924,8 +2244,8 @@ func sqliteNormalizeValue(v any) (normalized any, standIn map[string]any) {
 func tccBlobMeta(data []byte) map[string]any {
 	retained := data
 	truncated := false
-	if len(data) > tccSudoBlobCap {
-		retained = data[:tccSudoBlobCap]
+	if len(data) > tccGrantsBlobCap {
+		retained = data[:tccGrantsBlobCap]
 		truncated = true
 	}
 	return map[string]any{
@@ -3943,7 +2263,7 @@ func tccBlobMeta(data []byte) map[string]any {
 func tccTextMeta(text string) map[string]any {
 	sum := sha256.Sum256([]byte(text))
 	return map[string]any{
-		"value":     tccUTF8Prefix(text, tccSudoBlobCap),
+		"value":     tccUTF8Prefix(text, tccGrantsBlobCap),
 		"length":    len(text),
 		"truncated": true,
 		"sha256":    hex.EncodeToString(sum[:]),
@@ -3957,15 +2277,15 @@ func tccTextMeta(text string) map[string]any {
 // by sqliteDynamicRows.
 func tccColumnKey(name string) string {
 	valid := utf8.ValidString(name)
-	if len(name) <= tccSudoBlobCap && valid {
+	if len(name) <= tccGrantsBlobCap && valid {
 		return name
 	}
 	// A name that is not valid UTF-8 would encode to U+FFFD and collide
 	// with a sibling, so it gets the digest form at any length.
 	sum := sha256.Sum256([]byte(name))
 	prefix := name
-	if len(name) > tccSudoBlobCap {
-		prefix = tccUTF8Prefix(name, tccSudoBlobCap-128)
+	if len(name) > tccGrantsBlobCap {
+		prefix = tccUTF8Prefix(name, tccGrantsBlobCap-128)
 	}
 	return fmt.Sprintf("%s…[%d bytes, sha256:%s]", strings.ToValidUTF8(prefix, "�"), len(name), hex.EncodeToString(sum[:]))
 }
@@ -3996,9 +2316,4 @@ func tccStripPath(err error) error {
 		return pathErr.Err
 	}
 	return err
-}
-
-func int64Value(v any) int64 {
-	n, _ := v.(int64)
-	return n
 }

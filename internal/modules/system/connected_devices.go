@@ -1859,7 +1859,7 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 		// A handle error is this module's own source failure.
 		return m.sourceFailure("unified_log", "", "consume", consumeErr, nil, nil, at, stats, fn)
 	}
-	failure := sharedLogFailure(summary, nil)
+	failure := collection.UnifiedLogFailure(summary, nil)
 	if failure == nil {
 		return nil
 	}
@@ -1871,30 +1871,6 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 		Int("device_log_events_emitted", stats.deviceLogEvents).
 		Msg("connected_devices: shared Unified Log source failed")
 	return nil
-}
-
-// sharedLogFailure returns the failed phases of a shared log show source as
-// OUT-7 `<phase>: <error>` text, or consumeErr when the summary records none.
-// It returns nil when the source completed.
-func sharedLogFailure(summary collection.UnifiedLogSummary, consumeErr error) error {
-	var failures []error
-	for _, phase := range []struct {
-		name    string
-		message string
-	}{
-		{name: "prepare", message: summary.PrepareError},
-		{name: "start", message: summary.StartError},
-		{name: "read", message: summary.ReadError},
-		{name: "wait", message: summary.WaitError},
-	} {
-		if phase.message != "" {
-			failures = append(failures, fmt.Errorf("%s: %s", phase.name, phase.message))
-		}
-	}
-	if len(failures) == 0 {
-		return consumeErr
-	}
-	return errors.Join(failures...)
 }
 
 func (m connectedDevicesModule) handleDeviceLogItem(source string, scope collection.UnifiedLogInterest, item collection.UnifiedLogItem, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
