@@ -29,7 +29,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/collection"
-	"github.com/DataDog/kangal/internal/recordcap"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 
@@ -118,9 +117,22 @@ const (
 	tccScopeInterrupted  = "interrupted"
 )
 
-// tccRowNestedFields are the nested maps of a tcc_grant or tcc_table_row
-// record that the record guard may shrink.
-var tccRowNestedFields = []string{"columns", "acquisition", "column_names_base64", "columns_values", "source_metadata"}
+// tccPreviewBytes bounds the preview of a value that repeats across records
+// (BOUNDS): the envelope source path and untrusted names in error text.
+const tccPreviewBytes = 4096
+
+// tccPreview bounds one string to tccPreviewBytes on a rune boundary and
+// reports whether it was cut.
+func tccPreview(s string) (string, bool) {
+	if len(s) <= tccPreviewBytes {
+		return s, false
+	}
+	n := tccPreviewBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n], true
+}
 
 // tccUserHomes is the tcc_grants test seam over the shared user-home
 // discovery in launchd.go. Production always uses the shared detailed
@@ -686,7 +698,7 @@ func (tccGrantsModule) emitCollectionError(failure tccSourceFailure, stats *tccG
 // data (path, or source_metadata.path on rows, which exist only for a path
 // the module could open), so the envelope keeps only the preview.
 func tccEnvelopePath(path string) string {
-	preview, _ := recordcap.Preview(path)
+	preview, _ := tccPreview(path)
 	return preview
 }
 
@@ -1239,7 +1251,7 @@ func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccG
 			// Rows emitted before a table's read error stay evidence
 			// alongside it, and the scope is never reported as complete.
 			name := result.table
-			if preview, cut := recordcap.Preview(name); cut {
+			if preview, cut := tccPreview(name); cut {
 				name = fmt.Sprintf("%q (%d bytes)", preview, len(name))
 			}
 			outcome.errors = append(outcome.errors, "table "+name+": "+result.err.Error())
@@ -1305,7 +1317,6 @@ func (m tccGrantsModule) finishScope(
 
 	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, collectedAt,
 		"collection_time (scope outcome)", tccEnvelopePath(outcome.scope.path), snapshot.Hostname(), outcome.scope.username, data)
-	recordcap.Cap(&rec, "acquisition")
 	if err := fn(rec); err != nil {
 		return err
 	}
@@ -1836,7 +1847,6 @@ func (m tccGrantsModule) emitGrant(
 		outcome.tableRows++
 		rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
 			eventDesc, tccEnvelopePath(scope.path), snapshot.Hostname(), scope.username, data)
-		recordcap.Cap(&rec, tccRowNestedFields...)
 		return fn(rec)
 	}
 
@@ -1851,7 +1861,6 @@ func (m tccGrantsModule) emitGrant(
 	outcome.grantRows++
 	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
 		eventDesc, tccEnvelopePath(scope.path), snapshot.Hostname(), scope.username, data)
-	recordcap.Cap(&rec, tccRowNestedFields...)
 	return fn(rec)
 }
 
@@ -2078,7 +2087,7 @@ func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
 func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limit int, emit func(row, columnNames, columnValues map[string]any) error) (emitted, skipped int, err error) {
 	if !isSafeSQLiteIdentifier(table) {
 		// The name is untrusted and unbounded: quote only its preview.
-		preview, _ := recordcap.Preview(table)
+		preview, _ := tccPreview(table)
 		return 0, 0, fmt.Errorf("the table name %q (%d bytes) is not a simple SQLite identifier", preview, len(table))
 	}
 	// SELECT * with rows.Columns() captures every column the live schema

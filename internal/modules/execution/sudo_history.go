@@ -25,7 +25,6 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
-	"github.com/DataDog/kangal/internal/recordcap"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -82,6 +81,11 @@ const (
 	// sudoRawLineChunkBytes is the raw bytes one evidence_chunk record
 	// carries (the BOUNDS chunk size).
 	sudoRawLineChunkBytes = 192 << 10
+	// sudoRawLineInlineBytes is the encoded raw line that always stays inline.
+	sudoRawLineInlineBytes = 4096
+	// sudoRawLineChunkAboveBytes is the encoded record size above which a
+	// raw line moves to evidence_chunk records (the output chunk limit).
+	sudoRawLineChunkAboveBytes = 920 << 10
 )
 
 var (
@@ -958,14 +962,14 @@ func (c *sudoLogConsumer) emitContinuation(line sudoLine, actingUser, text strin
 	return c.emit(rec)
 }
 
-// emit bounds one sudo record and emits it. A raw line that keeps the
+// emit emits one sudo record whole. A raw line that keeps the
 // record over the guard leaves it and follows it in evidence_chunk records
 // (OUT-6), so every retained byte is kept: the parent keeps the line's
 // length and SHA-1, mirroring connected_devices' malformed-entry chunks.
 func (c *sudoLogConsumer) emit(rec types.Record) error {
 	var raw []byte
-	if b64, _ := rec.Data["raw_line_base64"].(string); len(b64) > recordcap.PreviewBytes {
-		if line, err := rec.JSONLine(); err == nil && len(line) > recordcap.MaxEncodedBytes {
+	if b64, _ := rec.Data["raw_line_base64"].(string); len(b64) > sudoRawLineInlineBytes {
+		if line, err := rec.JSONLine(); err == nil && len(line) > sudoRawLineChunkAboveBytes {
 			raw, _ = base64.StdEncoding.DecodeString(b64) // the module encoded it
 			delete(rec.Data, "raw_line_base64")
 			delete(rec.Data, "raw_line")
@@ -974,7 +978,6 @@ func (c *sudoLogConsumer) emit(rec types.Record) error {
 			rec.Data["raw_line_chunk_count"] = (len(raw) + sudoRawLineChunkBytes - 1) / sudoRawLineChunkBytes
 		}
 	}
-	recordcap.Cap(&rec, "log_fields", "sudo_fields")
 	if err := c.fn(rec); err != nil || raw == nil {
 		return err
 	}

@@ -79,7 +79,7 @@ A gap control and a malformed line that arrives in place have the same effect. E
 
 ## Data formatting
 
-- **Size guard**: a record over 920 KiB loses its largest values first. Each cut value keeps a preview, its length and a digest in `size_capped_fields`, and the record gets `evidence_partial: true`.
+- **Large records**: the module keeps a large record whole. The output writer splits a record over 920 KiB into `evidence_manifest` and `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
 - **Raw lines**: a raw line that makes a sudo record larger than 920 KiB is not cut. It moves to `evidence_chunk` records, and the parent keeps its length and SHA-1.
 
 ### Limits
@@ -88,8 +88,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 
 | Limit | Value | Effect when reached |
 |---|---|---|
-| Envelope value | 4096 bytes | The module keeps a preview with the length and a digest. A cut value sets `evidence_partial: true`. |
-| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record keeps every other value. |
+| Encoded record size | 920 KiB | The module does not cut the record. A raw line moves to `evidence_chunk` records first, and the output writer splits any other large record into chunks. The status record keeps every other value. |
 | Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
@@ -191,25 +190,7 @@ Kind of a sudo record. See Record kinds.
 
 **Source:** Derived
 
-`true` when the size guard cut a value, or the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
-
-### `data.size_capped_fields`
-
-**Source:** Derived
-
-Present only when the size guard acted.
-
-The key is the cut field. A top-level field uses its own name, for example `raw_message`. A field inside a nested map uses `<container>.<key>`, for example `log_fields.eventMessage` or `sudo_fields.PWD`. The value depends on the cut.
-
-The guard cuts top-level fields and some nested maps. On sudo records, the maps are `log_fields` and `sudo_fields`. When the `<container>.<key>` entries of a map do not fit, the container name holds a count instead.
-
-| Value keys | Cut |
-| --- | --- |
-| `length`, `sha256` | A string. The field keeps a 4096-byte preview. `sha256` covers the original. |
-| `length`, `items`, `sha256` | A list of strings. The field keeps the leading items that fit in 4096 bytes. `length` and `sha256` cover the list with its items separated by newlines. |
-| `encoded_length`, `items`, `encoded_sha256` | A list of objects. The digest covers the JSON form of the list. |
-| `length`, `sha256` | Under a container name, such as `log_fields`. The whole map became `{omitted_for_size, key_count, keys}`. `sha256` covers the JSON form of the map. |
-| `length`, `sha256` under `envelope_username` or `envelope_source_path` | The envelope value was over 4096 bytes. |
+`true` when the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
 
 ### `data.sudo_routed_count`
 

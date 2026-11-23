@@ -24,7 +24,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
-	"github.com/DataDog/kangal/internal/recordcap"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -965,11 +964,14 @@ func TestSudoConsumerCallbackFailure(t *testing.T) {
 	}
 }
 
-func TestSudoRecordSizeGuard(t *testing.T) {
+// A sudo record over 920 KiB is emitted whole: no value is cut, and the
+// record is not partial evidence. The output writer splits it into chunks
+// (see TestJSONWriterLargeRecordChunks).
+func TestSudoLargeRecordKeptWhole(t *testing.T) {
 	start := time.Date(2026, 10, 5, 13, 50, 12, 0, time.UTC)
 	// An escape-heavy single line from a process named sudo: quotes and
 	// backslashes double under JSON encoding.
-	heavy := strings.Repeat(`"\`, 150<<10)
+	heavy := strings.Repeat(`"\`, 60<<10)
 	message := "alice : TTY=ttys001 ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/tool " + heavy
 	records, _ := consumeSudoItems(t, []collection.UnifiedLogItem{sudoProcessItem(t, message, 3, start)})
 	commands := sudoRecords(records, "sudo_command")
@@ -980,17 +982,14 @@ func TestSudoRecordSizeGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("JSONLine: %v", err)
 	}
-	if len(encoded) > recordcap.MaxEncodedBytes {
-		t.Errorf("encoded record = %d bytes, want at most %d", len(encoded), recordcap.MaxEncodedBytes)
+	if len(encoded) <= sudoRawLineChunkAboveBytes {
+		t.Fatalf("encoded record = %d bytes, want a record over %d", len(encoded), sudoRawLineChunkAboveBytes)
 	}
-	capped, _ := commands[0].Data["size_capped_fields"].(map[string]any)
-	if len(capped) == 0 || commands[0].Data["evidence_partial"] != true {
-		t.Fatalf("size_capped_fields = %v, want capped values marked partial", capped)
+	if commands[0].Data["raw_message"] != message {
+		t.Errorf("raw_message = %d bytes, want the complete %d-byte message", len(fmt.Sprint(commands[0].Data["raw_message"])), len(message))
 	}
-	rawMessage, _ := capped["raw_message"].(map[string]any)
-	sum := sha256.Sum256([]byte(message))
-	if rawMessage["length"] != len(message) || rawMessage["sha256"] != hex.EncodeToString(sum[:]) {
-		t.Errorf("capped raw_message identity = %v, want the complete length and digest", rawMessage)
+	if commands[0].Data["evidence_partial"] == true {
+		t.Error("evidence_partial = true, want unset: a large record is not partial evidence")
 	}
 }
 
@@ -1760,7 +1759,7 @@ func TestSudoUnverifiedImageMarked(t *testing.T) {
 
 // A raw line too large for one record is chunked, never cut (OUT-6): the
 // chunks rebuild every byte, the parent keeps the line's length and SHA-1,
-// and every record, chunks included, is counted and under the guard.
+// and every record is counted. Every chunk is under the output limit.
 func TestSudoOversizedRawLineChunked(t *testing.T) {
 	item := sudoEntryItem(t, "alice : TTY=ttys001 ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/tool "+strings.Repeat("x", 2<<20))
 	raw := item.Raw()
@@ -1771,8 +1770,11 @@ func TestSudoOversizedRawLineChunked(t *testing.T) {
 		t.Fatalf("Stream error = %v", streamErr)
 	}
 	for _, rec := range records {
-		if line, err := rec.JSONLine(); err != nil || len(line) > recordcap.MaxEncodedBytes {
-			t.Errorf("%s encoded size = %d (err %v), want <= %d", sudoKinds([]types.Record{rec})[0], len(line), err, recordcap.MaxEncodedBytes)
+		if rec.Data["record_kind"] != "evidence_chunk" {
+			continue
+		}
+		if line, err := rec.JSONLine(); err != nil || len(line) > sudoRawLineChunkAboveBytes {
+			t.Errorf("chunk encoded size = %d (err %v), want <= %d", len(line), err, sudoRawLineChunkAboveBytes)
 		}
 	}
 	commands := sudoRecords(records, "sudo_command")
@@ -1867,9 +1869,9 @@ func TestSudoIncompleteNoticeMarkedAmbiguous(t *testing.T) {
 	}
 }
 
-// A notice's acting user, up to the reassembly bound, is bounded in
-// the envelope; the record stays under the guard.
-func TestSudoNoticeHugeActingUserUnderGuard(t *testing.T) {
+// A notice's acting user, up to the reassembly bound, stays whole in the
+// envelope.
+func TestSudoNoticeHugeActingUserKeptWhole(t *testing.T) {
 	start := time.Date(2026, 10, 5, 13, 50, 12, 0, time.UTC)
 	user := strings.Repeat("a", 100<<10)
 	message := user + " : TTY=ttys001 ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/tool"
@@ -1878,23 +1880,15 @@ func TestSudoNoticeHugeActingUserUnderGuard(t *testing.T) {
 	if len(commands) != 1 {
 		t.Fatalf("sudo_command records = %d, want 1", len(commands))
 	}
-	line, err := commands[0].JSONLine()
-	if err != nil || len(line) > recordcap.MaxEncodedBytes {
-		t.Fatalf("encoded size = %d (err %v), want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-	}
-	if len(commands[0].Username) > recordcap.PreviewBytes {
-		t.Errorf("Username = %d bytes, want <= %d", len(commands[0].Username), recordcap.PreviewBytes)
-	}
-	capped, _ := commands[0].Data["size_capped_fields"].(map[string]any)
-	if _, ok := capped["envelope_username"]; !ok {
-		t.Errorf("size_capped_fields = %v, want envelope_username", capped)
+	if commands[0].Username != user {
+		t.Errorf("Username = %d bytes, want the complete %d bytes", len(commands[0].Username), len(user))
 	}
 }
 
-// An orphan continuation line is not reassembled, so its acting user
-// is bounded only by the provider line limit; a 2 MiB user is bounded in the
-// envelope and the record stays under the guard.
-func TestSudoOrphanContinuationHugeActingUserBounded(t *testing.T) {
+// An orphan continuation line is not reassembled, so its acting user is
+// bounded only by the provider line limit; a 2 MiB user stays whole in the
+// envelope.
+func TestSudoOrphanContinuationHugeActingUserKeptWhole(t *testing.T) {
 	start := time.Date(2026, 10, 5, 13, 50, 12, 0, time.UTC)
 	user := strings.Repeat("a", 2<<20)
 	message := user + " : (command continued) arg299"
@@ -1909,18 +1903,8 @@ func TestSudoOrphanContinuationHugeActingUserBounded(t *testing.T) {
 		t.Fatalf("orphan continuation records = %d, want 1", len(orphans))
 	}
 	rec := orphans[0]
-	line, err := rec.JSONLine()
-	if err != nil || len(line) > recordcap.MaxEncodedBytes {
-		t.Fatalf("encoded size = %d (err %v), want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-	}
-	if len(rec.Username) > recordcap.PreviewBytes {
-		t.Errorf("Username = %d bytes, want <= %d", len(rec.Username), recordcap.PreviewBytes)
-	}
-	sum := sha256.Sum256([]byte(user))
-	capped, _ := rec.Data["size_capped_fields"].(map[string]any)
-	got, _ := capped["envelope_username"].(map[string]any)
-	if got["length"] != 2<<20 || got["sha256"] != hex.EncodeToString(sum[:]) {
-		t.Errorf("size_capped_fields.envelope_username = %v, want length %d and the user's sha256", got, 2<<20)
+	if rec.Username != user {
+		t.Errorf("Username = %d bytes, want the complete %d bytes", len(rec.Username), len(user))
 	}
 }
 
@@ -2578,9 +2562,6 @@ func TestSudoHistoryStatusRecordKeepsFailedSources(t *testing.T) {
 			if len(listed) != 1 || listed["unified_log"] != tc.text {
 				t.Errorf("source_errors = %d entries (unified_log %d bytes), want the full unified_log text",
 					len(listed), len(listed["unified_log"]))
-			}
-			if capped, ok := status.Data["size_capped_fields"]; ok {
-				t.Errorf("size_capped_fields = %v, want absent", capped)
 			}
 			if status.Data["partial"] != true {
 				t.Errorf("status partial = %v, want true", status.Data["partial"])

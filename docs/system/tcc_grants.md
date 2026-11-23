@@ -100,7 +100,7 @@ The module counts `/Users/Shared` and entries that are neither a directory nor a
 - **Timestamps**: `last_modified` is Unix seconds. `event_time` is its UTC conversion, and `last_modified_raw` keeps the original value. `last_modified_time` repeats the conversion as a string when the value is an integer. The integer must fall between the first second of year 0 and the last second of year 9999.
 - **Timestamp edge values**: a value of 0 gives `1970-01-01T00:00:00Z`. A missing or null value gives the collection time. A value that is not an integer in that range also gives the collection time, and sets `last_modified_error: "out of range"`.
 - **Labels**: label fields are convenience values. The raw integer stays in `columns`.
-- **Size guard**: a record over 920 KiB loses its largest values first. Each cut value keeps a preview, its length and a digest in `size_capped_fields`, and the record gets `evidence_partial: true`. A cell can become `{omitted_for_size, encoded_length, encoded_sha256}`. A blob or text cell adds `length`, `sha256` and `truncated` to that object. A whole map can become `{omitted_for_size, key_count, keys}`, and `size_capped_fields` then holds the length and digest of the map.
+- **Large records**: the module keeps a large record whole. The output writer splits a record over 920 KiB into `evidence_manifest` and `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
 
 ### Limits
 
@@ -111,8 +111,8 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Rows from one database | 4096, across all tables | The module counts later rows in `rows_skipped` and does not read them. The scope is `partial`. |
 | Staged component size | 8 MiB for the database and for each sidecar | The module stops staging, and the scope is `malformed`. A computed value past 8 MiB fails its table read. |
 | Simple SQLite table name | 128 bytes | The module does not read the table. The scope outcome records that the table name is not a simple SQLite identifier, and the scope is `partial`. |
-| Retained cell, column name, table name in an error and envelope value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
-| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
+| Retained cell, column name, table name in an error and envelope source path | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell or column name sets `evidence_partial: true`. The full database path stays in `data`. |
+| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits it into chunks. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
 
@@ -327,31 +327,7 @@ Number of copied `journal` bytes. Included on TCC rows and scope outcomes for ea
 
 **Source:** Derived
 
-TCC rows: `true` when a cell was truncated, a column name was replaced, or the size guard cut a value.
-
-Scope outcome: Only when the size guard acted.
-
-### `data.size_capped_fields`
-
-**Source:** Derived
-
-TCC rows: Present only when the size guard cut a value. See the related field sections.
-
-Scope outcome: Only when the size guard acted.
-
-The key is the cut field. A top-level field uses its own name, for example `errors`. A field inside a nested map uses `<container>.<key>`, for example `acquisition.components`. The value depends on the cut.
-
-The guard cuts top-level fields and some nested maps. On rows, the maps are `columns`, `columns_values`, `column_names_base64` and `acquisition`. On a scope outcome, the map is `acquisition`. When the `<container>.<key>` entries of a map do not fit, the container name holds a count instead. One container entry can hold `values_capped`, `cells_omitted`, `length` and `sha256` together.
-
-| Value keys | Cut |
-| --- | --- |
-| `length`, `sha256` | A string. The field keeps a 4096-byte preview. `sha256` covers the original. |
-| `length`, `items`, `sha256` | A list of strings. The field keeps the leading items that fit in 4096 bytes. `length` and `sha256` cover the list with its items separated by newlines. |
-| `encoded_length`, `items`, `encoded_sha256` | A list of objects, such as `acquisition.components`. The digest covers the JSON form of the list. |
-| `values_capped` | Under a container name, such as `column_names_base64`. Count of values that the guard cut to a preview inside that map, when their `<container>.<key>` entries did not fit. |
-| `cells_omitted` | Under a container name, such as `columns`. Count of cells that became digest objects inside that map. |
-| `length`, `sha256` | Under a container name, such as `columns`. The whole map became `{omitted_for_size, key_count, keys}`. `sha256` covers the JSON form of the map. |
-| `length`, `sha256` under `envelope_username` or `envelope_source_path` | The envelope value was over 4096 bytes. |
+TCC rows: `true` when a cell was truncated or a column name was replaced.
 
 ### `data.source_metadata`
 

@@ -34,7 +34,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
-	"github.com/DataDog/kangal/internal/recordcap"
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
@@ -380,7 +379,7 @@ func TestTCCSQLiteIdentifiers(t *testing.T) {
 	// A rejected name is untrusted and unbounded: its error quotes a preview
 	// and the full length.
 	if _, _, err := sqliteDynamicRows(t.Context(), nil, strings.Repeat("t", 1<<20), 1, nil); err == nil ||
-		len(err.Error()) > 2*recordcap.PreviewBytes || !strings.Contains(err.Error(), "(1048576 bytes)") {
+		len(err.Error()) > 2*tccPreviewBytes || !strings.Contains(err.Error(), "(1048576 bytes)") {
 		t.Errorf("unsafe table error = %d bytes, want a bounded error with the name's length", len(fmt.Sprint(err)))
 	}
 }
@@ -2003,30 +2002,6 @@ func TestTCCGrantTimeAlwaysEncodable(t *testing.T) {
 	}
 }
 
-// Hostile cell values can neither break encoding nor push a grant record
-// past the encoded-size guard.
-func TestTCCGrantRecordBounded(t *testing.T) {
-	bigClient := strings.Repeat("A", 2<<20)
-	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
-		`INSERT INTO access VALUES ('kTCCServiceScreenCapture', '`+bigClient+`', 1, 2, 0, 1700000000)`,
-		`INSERT INTO access VALUES ('kTCCServiceScreenCapture', '/tmp/inf', 1, 2, 9e999, 1700000000)`,
-	))
-	grants := tccRecords(records, "tcc_grant")
-	if len(grants) != 2 {
-		t.Fatalf("tcc_grant records = %d, want 2", len(grants))
-	}
-	for i, grant := range grants {
-		line, err := grant.JSONLine()
-		if err != nil {
-			t.Errorf("grant %d: JSONLine() error = %v, want encodable", i, err)
-			continue
-		}
-		if len(line) > recordcap.MaxEncodedBytes {
-			t.Errorf("grant %d: encoded size = %d, want <= %d", i, len(line), recordcap.MaxEncodedBytes)
-		}
-	}
-}
-
 // A cell that JSON cannot carry faithfully becomes an encodable string, with
 // a columns_values entry keyed by the column's JSON Pointer (FIELD); an
 // integer past 2^53 and a REAL past the encodable second range stay exact.
@@ -2125,9 +2100,9 @@ func TestTallyTCCTablesBoundsTableName(t *testing.T) {
 	var outcome tccScopeOutcome
 	tallyTCCTables(&outcome, []tccTableResult{{table: strings.Repeat("t", 1<<20), err: errors.New("disk I/O error")}},
 		tccGrantsAcquisition{}, tccGrantsScope{kind: "system"})
-	if len(outcome.errors) != 1 || len(outcome.errors[0]) > 2*recordcap.PreviewBytes || !strings.HasSuffix(outcome.errors[0], " (1048576 bytes): disk I/O error") {
+	if len(outcome.errors) != 1 || len(outcome.errors[0]) > 2*tccPreviewBytes || !strings.HasSuffix(outcome.errors[0], " (1048576 bytes): disk I/O error") {
 		t.Errorf("table error = %d bytes, want at most %d ending with the byte length and error",
-			len(strings.Join(outcome.errors, "")), 2*recordcap.PreviewBytes)
+			len(strings.Join(outcome.errors, "")), 2*tccPreviewBytes)
 	}
 }
 
@@ -2211,30 +2186,6 @@ func TestTCCTableRowsBounded(t *testing.T) {
 				t.Errorf("status rows_skipped/partial = %v/%v, want %d/%v", status[0].Data["rows_skipped"], status[0].Data["partial"], tc.wantSkipped, tc.wantSkipped > 0)
 			}
 		})
-	}
-}
-
-// A hostile schema (hundreds of long table names) cannot push the grant or
-// scope-outcome records past the encoded-size guard.
-func TestTCCRecordsBoundedWithHugeSchema(t *testing.T) {
-	inserts := []string{`INSERT INTO access VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`}
-	for i := range 250 {
-		inserts = append(inserts, fmt.Sprintf(`CREATE TABLE "t%03d%s" (k TEXT)`, i, strings.Repeat("x", 4000)))
-	}
-	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), inserts...))
-	for _, kind := range []string{"tcc_grant", "tcc_scope_outcome"} {
-		recs := tccRecords(records, kind)
-		if len(recs) != 1 {
-			t.Fatalf("%s records = %d, want 1", kind, len(recs))
-		}
-		line, err := recs[0].JSONLine()
-		if err != nil || len(line) > recordcap.MaxEncodedBytes {
-			t.Errorf("%s: encoded size = %d (err %v), want <= %d", kind, len(line), err, recordcap.MaxEncodedBytes)
-		}
-	}
-	// Only the outcome carries the inventory, so only it needs capping.
-	if outcome := tccRecords(records, "tcc_scope_outcome")[0]; outcome.Data["evidence_partial"] != true {
-		t.Errorf("tcc_scope_outcome: evidence_partial = %v, want true after capping", outcome.Data["evidence_partial"])
 	}
 }
 
@@ -2362,42 +2313,6 @@ func TestTCCScopesSurfacedHomes(t *testing.T) {
 		if tc.scope.origin != tc.origin || tc.scope.username != tc.username || tc.scope.usernameKind != tc.kind || tc.scope.owner != tc.owner || !tc.scope.uidKnown || tc.scope.uid != tc.uid {
 			t.Errorf("%s scope = origin %q username %q kind %q owner %q uid %d/%v; want %q %q %q %q %d", tc.scope.path, tc.scope.origin, tc.scope.username, tc.scope.usernameKind, tc.scope.owner, tc.scope.uid, tc.scope.uidKnown, tc.origin, tc.username, tc.kind, tc.owner, tc.uid)
 		}
-	}
-}
-
-// A row too wide to fit, even after capping long values, still produces a
-// record under the guard, marked as capped.
-func TestTCCWideRowBounded(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		inserts []string
-	}{
-		{"hundreds of mid-size cells", func() []string {
-			var stmts, names, values []string
-			for i := range 300 {
-				stmts = append(stmts, fmt.Sprintf(`ALTER TABLE access ADD COLUMN c%03d TEXT`, i))
-				names = append(names, fmt.Sprintf("c%03d", i))
-				values = append(values, "'"+strings.Repeat("A", 4000)+"'")
-			}
-			return append(stmts, `INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, `+strings.Join(names, ", ")+`) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000, `+strings.Join(values, ", ")+`)`)
-		}()},
-		// A long column name is shortened by the reader instead (see
-		// TestTCCCellsBoundedAtReader), so it no longer reaches the guard.
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), tc.inserts...))
-			grants := tccRecords(records, "tcc_grant")
-			if len(grants) != 1 {
-				t.Fatalf("tcc_grant records = %d, want 1", len(grants))
-			}
-			line, err := grants[0].JSONLine()
-			if err != nil || len(line) > recordcap.MaxEncodedBytes {
-				t.Errorf("encoded size = %d (err %v), want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-			}
-			if grants[0].Data["evidence_partial"] != true || grants[0].Data["size_capped_fields"] == nil {
-				t.Errorf("evidence_partial/size_capped_fields = %v/%v, want the capping marked", grants[0].Data["evidence_partial"], grants[0].Data["size_capped_fields"])
-			}
-		})
 	}
 }
 
@@ -2563,9 +2478,6 @@ func tccGrantForInserts(t *testing.T, inserts ...string) types.Record {
 	if len(grants) != 1 {
 		t.Fatalf("tcc_grant records = %d, want 1", len(grants))
 	}
-	if line, err := grants[0].JSONLine(); err != nil || len(line) > recordcap.MaxEncodedBytes {
-		t.Fatalf("encoded size = %d (err %v), want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-	}
 	return grants[0]
 }
 
@@ -2594,39 +2506,6 @@ func TestTCCCellsBoundedAtReader(t *testing.T) {
 	}
 }
 
-// A row too wide for the guard keeps its small identity columns.
-func TestTCCWideRowKeepsIdentity(t *testing.T) {
-	var stmts, names, values []string
-	for i := range 300 {
-		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE access ADD COLUMN c%03d TEXT`, i))
-		names = append(names, fmt.Sprintf("c%03d", i))
-		values = append(values, "'"+strings.Repeat("A", 4000)+"'")
-	}
-	grant := tccGrantForInserts(t, append(stmts, `INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, `+strings.Join(names, ", ")+`) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000, `+strings.Join(values, ", ")+`)`)...)
-	columns, _ := grant.Data["columns"].(map[string]any)
-	if columns["service"] != "kTCCServiceCamera" || columns["client"] != "com.example.app" || columns["auth_value"] != int64(2) {
-		t.Errorf("identity columns = service %v client %v auth_value %v, want them kept", columns["service"], columns["client"], columns["auth_value"])
-	}
-	if grant.Data["evidence_partial"] != true {
-		t.Error("evidence_partial not set on a trimmed row")
-	}
-	// A digested plain-text cell keeps its raw length and digest.
-	rawSum := sha256.Sum256([]byte(strings.Repeat("A", 4000)))
-	for _, name := range names {
-		if cell, ok := columns[name].(map[string]any); ok {
-			if cell["length"] != 4000 || cell["sha256"] != hex.EncodeToString(rawSum[:]) || cell["encoded_length"] == nil {
-				t.Errorf("%s digest = %v, want length 4000 and the raw text's sha256", name, cell)
-			}
-			break
-		}
-	}
-	// Only as many cells as needed are digested, largest first.
-	capped, _ := grant.Data["size_capped_fields"].(map[string]any)
-	if entry, _ := capped["columns"].(map[string]any); entry == nil || entry["cells_omitted"].(int) >= 300 {
-		t.Errorf("size_capped_fields.columns = %v, want fewer than 300 cells omitted", capped["columns"])
-	}
-}
-
 // A huge column name holding a large value stays under the guard.
 func TestTCCHugeNamedLargeValue(t *testing.T) {
 	longName := strings.Repeat("n", 950<<10)
@@ -2636,96 +2515,6 @@ func TestTCCHugeNamedLargeValue(t *testing.T) {
 	)
 	if columns, _ := grant.Data["columns"].(map[string]any); columns["client"] != "com.example.app" {
 		t.Errorf("client = %v, want it kept", columns["client"])
-	}
-}
-
-// tccWideAccessFixture writes an access table with extra columns and one
-// row, in one CREATE: an ALTER per column reparses the growing schema.
-func tccWideAccessFixture(t *testing.T, columns []string) string {
-	t.Helper()
-	return createTCCRowsFixture(t, tccTempDir(t), `DROP TABLE access`,
-		`CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, flags INTEGER, last_modified INTEGER, `+strings.Join(columns, ", ")+`)`,
-		`INSERT INTO access (service, client, client_type, auth_value, flags, last_modified) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`)
-}
-
-// Hundreds of long column names, alone, with stand-in values, or past the
-// key cap: every record stays under the guard, and the row is marked.
-func TestTCCManyLongColumnNames(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		column func(i int) string
-	}{
-		{"text columns", func(i int) string { return fmt.Sprintf(`"c%03d%s" TEXT`, i, strings.Repeat("x", 4000)) }},
-		{"stand-in values", func(i int) string { return fmt.Sprintf(`"c%03d%s" REAL DEFAULT 9e999`, i, strings.Repeat("x", 3996)) }},
-		{"names past the key cap", func(i int) string { return fmt.Sprintf(`"c%03d%s" TEXT`, i, strings.Repeat("x", 4196)) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var columns []string
-			for i := range 300 {
-				columns = append(columns, tc.column(i))
-			}
-			records := tccStreamSystemScope(t, tccWideAccessFixture(t, columns))
-			for _, rec := range records {
-				if line, err := rec.JSONLine(); err != nil || len(line) > recordcap.MaxEncodedBytes {
-					t.Errorf("%s encoded size = %d (err %v), want <= %d", tccKinds([]types.Record{rec})[0], len(line), err, recordcap.MaxEncodedBytes)
-				}
-			}
-			if grants := tccRecords(records, "tcc_grant"); len(grants) != 1 || grants[0].Data["evidence_partial"] != true {
-				t.Errorf("tcc_grant records = %d, want one with evidence_partial", len(grants))
-			}
-		})
-	}
-}
-
-// The guard sizes a wide row with a running estimate, not one full encoding
-// per cut value. Hundreds of cut column names then allocate a few full
-// encodings of the row (tens of MiB), not hundreds (over 1 GiB). The bound
-// counts heap bytes, so a slow race-detector run cannot make it flaky.
-func TestTCCWideRowGuardCost(t *testing.T) {
-	var columns []string
-	for i := range 300 {
-		columns = append(columns, fmt.Sprintf(`"c%03d%s" TEXT`, i, strings.Repeat("x", 4093)))
-	}
-	dbPath := tccWideAccessFixture(t, columns)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	records := tccStreamSystemScope(t, dbPath)
-	runtime.ReadMemStats(&after)
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 512<<20 {
-		t.Errorf("Stream of one wide row allocated %d MiB, want under 512 MiB", allocated>>20)
-	}
-	if grants := tccRecords(records, "tcc_grant"); len(grants) != 1 {
-		t.Errorf("tcc_grant records = %d, want 1", len(grants))
-	}
-}
-
-// A text cell the guard digests keeps the length and digest of its complete
-// text, as the reader recorded them; the encoded form is named separately.
-func TestTCCDigestedCellKeepsTextIdentity(t *testing.T) {
-	var stmts, names, values []string
-	cellText := func(i int) string { return fmt.Sprintf("%03d", i) + strings.Repeat("T", 8<<10-3) }
-	for i := range 250 {
-		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE access ADD COLUMN c%03d TEXT`, i))
-		names = append(names, fmt.Sprintf("c%03d", i))
-		values = append(values, "'"+cellText(i)+"'")
-	}
-	grant := tccGrantForInserts(t, append(stmts, `INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, `+strings.Join(names, ", ")+`) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000, `+strings.Join(values, ", ")+`)`)...)
-	columns, _ := grant.Data["columns"].(map[string]any)
-	digested := 0
-	for i := range 250 {
-		cell, ok := columns[fmt.Sprintf("c%03d", i)].(map[string]any)
-		if !ok || cell["omitted_for_size"] != true {
-			continue
-		}
-		digested++
-		sum := sha256.Sum256([]byte(cellText(i)))
-		if cell["length"] != 8<<10 || cell["sha256"] != hex.EncodeToString(sum[:]) || cell["truncated"] != true || cell["encoded_length"] == nil || cell["encoded_sha256"] == nil {
-			t.Errorf("c%03d digest = %v, want the complete text's length and sha256 plus encoded_length and encoded_sha256", i, cell)
-			break
-		}
-	}
-	if digested == 0 {
-		t.Fatal("no cell was digested; the fixture no longer exceeds the guard")
 	}
 }
 
@@ -3188,8 +2977,8 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 		}}
 		status := tccTestStatus(time.Now(), collection.Snapshot{}, stats)
 		line, err := status.JSONLine()
-		if err != nil || len(line) > recordcap.MaxEncodedBytes {
-			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, recordcap.MaxEncodedBytes)
+		if err != nil || len(line) > tccTestMaxRecordBytes {
+			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccTestMaxRecordBytes)
 		}
 		// The first issue does not fit, so Finish drops the sample from its
 		// tail. The count stays complete.
@@ -3209,10 +2998,10 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 		}
 		status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccGrantsStats{sourceIssues: issues})
 		line, err := status.JSONLine()
-		if err != nil || len(line) > recordcap.MaxEncodedBytes {
-			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, recordcap.MaxEncodedBytes)
+		if err != nil || len(line) > tccTestMaxRecordBytes {
+			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccTestMaxRecordBytes)
 		}
-		// The byte budget, not the size guard, bounds the list: some entries
+		// The byte budget bounds the list: some entries
 		// are listed, the omission is flagged, and nothing was collapsed.
 		listed, _ := status.Data["source_issues"].([]map[string]any)
 		if len(listed) == 0 || len(listed) >= len(issues) {
@@ -3221,39 +3010,7 @@ func TestTCCStatusIssueEntriesBounded(t *testing.T) {
 		if status.Data["source_issues_truncated"] != true {
 			t.Errorf("source_issues_truncated = %v, want true", status.Data["source_issues_truncated"])
 		}
-		capped, _ := status.Data["size_capped_fields"].(map[string]any)
-		if _, ok := capped["source_issues"]; ok {
-			t.Errorf("size_capped_fields = %v, want the budget (not the guard) to bound the list", capped)
-		}
 	})
-}
-
-// A scope with a 1 MiB home path emits its outcome record under the guard,
-// with a bounded envelope path and the full path's digest in data.
-func TestTCCScopeOutcomeLongPath(t *testing.T) {
-	path := "/" + strings.Repeat("a", 1<<20) + "/Library/Application Support/com.apple.TCC/TCC.db"
-	var records []types.Record
-	err := tccGrantsModule{}.collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{},
-		tccGrantsScope{kind: "user", path: path, username: "fixture-user"},
-		newTCCTestStats(tccAppendTo(&records)), tccAppendTo(&records))
-	if err != nil {
-		t.Fatalf("collectScope error = %v", err)
-	}
-	outcomes := tccRecords(records, "tcc_scope_outcome")
-	if len(outcomes) != 1 {
-		t.Fatalf("tcc_scope_outcome records = %d, want 1", len(outcomes))
-	}
-	line, err := outcomes[0].JSONLine()
-	if err != nil || len(line) > recordcap.MaxEncodedBytes {
-		t.Fatalf("outcome record: %d bytes, error %v, want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-	}
-	if len(outcomes[0].SourcePath) > recordcap.PreviewBytes {
-		t.Errorf("envelope source path = %d bytes, want <= %d", len(outcomes[0].SourcePath), recordcap.PreviewBytes)
-	}
-	capped, _ := outcomes[0].Data["size_capped_fields"].(map[string]any)
-	if entry, _ := capped["path"].(map[string]any); entry["length"] != len(path) {
-		t.Errorf("size_capped_fields.path = %v, want length %d", capped["path"], len(path))
-	}
 }
 
 // The component walk checks the context, so a scope started after
@@ -3296,25 +3053,6 @@ func TestTCCSearchOnlyFoldersReportAbsent(t *testing.T) {
 		if _, err := tccLstat(t.Context(), dbPath); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("tccLstat(%q) error = %v, want not-exist", dbPath, err)
 		}
-	}
-}
-
-// A row record whose source_metadata path is huge (a long directory-service
-// home) still fits the record guard.
-func TestTCCRowRecordBoundsSourceMetadataPath(t *testing.T) {
-	path := "/" + strings.Repeat("d", 1<<20) + "/Library/Application Support/com.apple.TCC/TCC.db"
-	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", time.Time{}, time.Time{},
-		"desc", "/x", "host", "alice", map[string]any{
-			"evidence_kind":   "tcc_grant",
-			"columns":         map[string]any{"service": "kTCCServiceCamera"},
-			"source_metadata": map[string]any{"path": path, "size": 4096},
-		})
-	recordcap.Cap(&rec, tccRowNestedFields...)
-	if line, err := rec.JSONLine(); err != nil || len(line) > recordcap.MaxEncodedBytes {
-		t.Fatalf("encoded size = %d (err %v), want <= %d", len(line), err, recordcap.MaxEncodedBytes)
-	}
-	if rec.Data["evidence_partial"] != true {
-		t.Errorf("evidence_partial = %v, want true", rec.Data["evidence_partial"])
 	}
 }
 
@@ -3365,9 +3103,6 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 			status := records[len(records)-1]
 			if status.Data["partial"] != tc.wantPartial {
 				t.Errorf("status partial = %v, want %v", status.Data["partial"], tc.wantPartial)
-			}
-			if _, capped := status.Data["size_capped_fields"]; capped {
-				t.Errorf("status size_capped_fields = %v, want absent (never drop data)", status.Data["size_capped_fields"])
 			}
 			if tc.wantKeyLen > 0 {
 				errs, _ := status.Data["source_errors"].(map[string]string)
@@ -4356,5 +4091,93 @@ func TestTCCInterruptedQuery(t *testing.T) {
 	}
 	if !hasReadErr {
 		t.Errorf("outcome errors = %v, want the independent read error retained", errs)
+	}
+}
+
+// tccTestMaxRecordBytes is the output limit for one encoded record (BOUNDS).
+const tccTestMaxRecordBytes = 920 << 10
+
+// tccWideCellStatements returns the statements for a grant row with 300
+// text cells of 4000 bytes each: every cell is under the cell cap, so the
+// row keeps them all, and the encoded record is over 920 KiB.
+func tccWideCellStatements() (stmts []string) {
+	var names, values []string
+	for i := range 300 {
+		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE access ADD COLUMN c%03d TEXT`, i))
+		names = append(names, fmt.Sprintf("c%03d", i))
+		values = append(values, "'"+strings.Repeat("A", 4000)+"'")
+	}
+	return append(stmts, `INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, `+strings.Join(names, ", ")+`) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000, `+strings.Join(values, ", ")+`)`)
+}
+
+// A grant record over 920 KiB is emitted whole: no value is cut or
+// digested, and neither the record nor the status is partial. The output
+// writer splits the record into chunks (see TestJSONWriterLargeRecordChunks).
+func TestTCCLargeGrantRecordKeptWhole(t *testing.T) {
+	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), tccWideCellStatements()...))
+	grants := tccRecords(records, "tcc_grant")
+	if len(grants) != 1 {
+		t.Fatalf("tcc_grant records = %d, want 1", len(grants))
+	}
+	grant := grants[0]
+	line, err := grant.JSONLine()
+	if err != nil || len(line) <= tccTestMaxRecordBytes {
+		t.Fatalf("encoded size = %d (err %v), want a record over %d", len(line), err, tccTestMaxRecordBytes)
+	}
+	columns, _ := grant.Data["columns"].(map[string]any)
+	if columns["service"] != "kTCCServiceCamera" || columns["client"] != "com.example.app" {
+		t.Errorf("identity columns = %v, want them kept", columns)
+	}
+	for i := range 300 {
+		if cell := columns[fmt.Sprintf("c%03d", i)]; cell != strings.Repeat("A", 4000) {
+			t.Fatalf("column c%03d = %T of length %d, want the 4000-byte text kept whole", i, cell, len(fmt.Sprint(cell)))
+		}
+	}
+	if grant.Data["evidence_partial"] == true {
+		t.Error("evidence_partial = true, want unset: a large record is not partial evidence")
+	}
+	if status := records[len(records)-1]; status.Data["partial"] == true || status.Data["evidence_partial_emitted"] != 0 {
+		t.Errorf("status partial/evidence_partial_emitted = %v/%v, want false/0", status.Data["partial"], status.Data["evidence_partial_emitted"])
+	}
+}
+
+// A scope outcome over 920 KiB (hundreds of long table names) and a long
+// database path are kept whole too. Only the envelope source path is a
+// preview, and data.path keeps the full path.
+func TestTCCLargeScopeOutcomeKeptWhole(t *testing.T) {
+	inserts := []string{`INSERT INTO access VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`}
+	for i := range 250 {
+		inserts = append(inserts, fmt.Sprintf(`CREATE TABLE "t%03d%s" (k TEXT)`, i, strings.Repeat("x", 4000)))
+	}
+	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), inserts...))
+	outcomes := tccRecords(records, "tcc_scope_outcome")
+	if len(outcomes) != 1 {
+		t.Fatalf("tcc_scope_outcome records = %d, want 1", len(outcomes))
+	}
+	line, err := outcomes[0].JSONLine()
+	if err != nil || len(line) <= tccTestMaxRecordBytes {
+		t.Errorf("outcome encoded size = %d (err %v), want a record over %d", len(line), err, tccTestMaxRecordBytes)
+	}
+	if outcomes[0].Data["evidence_partial"] == true {
+		t.Error("outcome evidence_partial = true, want unset")
+	}
+
+	path := "/" + strings.Repeat("a", 1<<20) + "/Library/Application Support/com.apple.TCC/TCC.db"
+	var long []types.Record
+	err = tccGrantsModule{}.collectScope(t.Context(), time.Now().UTC(), collection.Snapshot{},
+		tccGrantsScope{kind: "user", path: path, username: "fixture-user"},
+		newTCCTestStats(tccAppendTo(&long)), tccAppendTo(&long))
+	if err != nil {
+		t.Fatalf("collectScope error = %v", err)
+	}
+	got := tccRecords(long, "tcc_scope_outcome")
+	if len(got) != 1 {
+		t.Fatalf("tcc_scope_outcome records = %d, want 1", len(got))
+	}
+	if len(got[0].SourcePath) > tccPreviewBytes {
+		t.Errorf("envelope source path = %d bytes, want <= %d", len(got[0].SourcePath), tccPreviewBytes)
+	}
+	if got[0].Data["path"] != path {
+		t.Errorf("data.path = %d bytes, want the full %d-byte path", len(fmt.Sprint(got[0].Data["path"])), len(path))
 	}
 }
