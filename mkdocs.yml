@@ -103,6 +103,7 @@ nav:
         - Directory Service Plug-ins: system/directory_service_plugins.md
         - DYLD Environment: system/dyld_environment.md
         - Emond: system/emond.md
+        - Install History: system/install_history.md
         - Kernel Extensions: system/kernel_extensions.md
         - Keychain Items: system/keychain_items.md
         - Launch Items: system/launch_items.md
