@@ -113,6 +113,7 @@ var moduleSummaries = map[string]string{
 	"neighbor_cache":            "ARP and NDP neighbor caches.",
 	"network_connections":       "Open TCP and UDP sockets and their processes.",
 	"npm_packages":              "Global and local npm packages.",
+	"pam_modules":               "PAM policy files, their rules and PAM module files.",
 	"preference_panes":          "Installed preference panes.",
 	"process":                   "Running processes and their open files.",
 	"quicklook_plugins":         "Quick Look plug-ins.",

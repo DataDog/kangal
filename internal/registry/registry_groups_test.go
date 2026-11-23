@@ -279,6 +279,7 @@ func expectedPersistenceModules() []string {
 		"kernel_extensions",
 		"launch_items",
 		"login_hooks",
+		"pam_modules",
 		"preference_panes",
 		"quicklook_plugins",
 		"directory_service_plugins",

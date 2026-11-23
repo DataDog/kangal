@@ -3,17 +3,17 @@ also use the last part, such as -m chrome for browser/chrome. Run kangal list
 <name> to see the details of one name.
 
 Groups:
-  all !!!               46 modules  All modules.
+  all !!!               49 modules  All modules.
   forensic/peripherals   4 modules  (-m peripherals) Attached devices, wireless
                                     devices, devices on the local network and
                                     open network connections.
-  forensic/persistence  26 modules  (-m persistence) Items that start code or
+  forensic/persistence  27 modules  (-m persistence) Items that start code or
                                     content again without a new user action: at
                                     startup, at login, on a schedule, when an
                                     app starts, or through browser push.
   live                   4 modules  Live system state: processes, sockets,
                                     neighbors and sessions.
-  triage                36 modules  First response. It lists live state, then
+  triage                37 modules  First response. It lists live state, then
                                     persistence items, then install history,
                                     then user activity. The scheduler sets the
                                     start order.
@@ -79,6 +79,8 @@ Categories:
     keychain_items             Keychain item metadata, without secret values.
     launch_items               Launch agents and launch daemons.
     login_hooks                Login and logout hooks and login scripts.
+    pam_modules                PAM policy files, their rules and PAM module
+                               files.
     preference_panes           Installed preference panes.
     quicklook_plugins          Quick Look plug-ins.
     shell_startup_files        Shell startup files for each user and for the
