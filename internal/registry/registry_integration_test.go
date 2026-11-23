@@ -185,7 +185,6 @@ var wantLive = []string{
 	"network_connections",
 	"neighbor_cache",
 	"utmpx",
-	"connected_devices",
 }
 
 func TestLiveGroupMembers(t *testing.T) {

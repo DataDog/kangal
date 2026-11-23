@@ -11,9 +11,9 @@ Groups:
                                     content again without a new user action: at
                                     startup, at login, on a schedule, when an
                                     app starts, or through browser push.
-  live                   5 modules  Live system state: processes, sockets,
-                                    neighbors, sessions and attached devices.
-  triage                35 modules  First response. It lists live state, then
+  live                   4 modules  Live system state: processes, sockets,
+                                    neighbors and sessions.
+  triage                34 modules  First response. It lists live state, then
                                     persistence items, then user activity. The
                                     scheduler sets the start order.
 

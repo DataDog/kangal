@@ -249,7 +249,7 @@ func TestTriageGroupMembers(t *testing.T) {
 		t.Fatal("triage group not registered")
 	}
 
-	want := []string{"process", "network_connections", "neighbor_cache", "utmpx", "connected_devices"}
+	want := []string{"process", "network_connections", "neighbor_cache", "utmpx"}
 	for _, name := range expectedPersistenceModules() {
 		if name != "git_hooks" && name != "ide_automation" {
 			want = append(want, name)

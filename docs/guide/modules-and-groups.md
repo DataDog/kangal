@@ -15,7 +15,7 @@ A group is a named set of modules for an investigation task:
 
 | Group | Modules |
 |---|---|
-| `live` | Live system state, in this order: `process`, `network_connections`, `neighbor_cache`, `utmpx`, `connected_devices`. |
+| `live` | Live system state, in this order: `process`, `network_connections`, `neighbor_cache`, `utmpx`. |
 | `triage` | A first response. The group lists its modules in this order: first the `live` modules, then the `forensic/persistence` modules except `git_hooks` and `ide_automation`, then `chrome_cookies`, `chrome_downloads`, `chrome_history`, `keychain_items`, `safari_downloads`, `safari_history` and `shell_history`. This list order does not set the start order. The scheduler sets the start order, so a live module can start after other modules. |
 | `forensic/persistence` | Items that start code or content again without a new user action: at startup, at login, on a schedule, when an app starts, or through browser push. This group includes `git_hooks` and `ide_automation`. |
 | `forensic/peripherals` | Attached devices, wireless devices, devices on the local network and open network connections: `connected_devices`, `wireless_devices`, `neighbor_cache` and `network_connections`. |

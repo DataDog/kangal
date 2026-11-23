@@ -90,7 +90,7 @@ disagrees with this table. Membership is managed there, never on the module
 | Static group | A module belongs when | Notes |
 |---|---|---|
 | `triage` | Its evidence is a fast, high-value first look at a suspect host | `triage` names each module itself and refers to no group. Its list order is: the `live` modules, then the `forensic/persistence` modules except `git_hooks` and `ide_automation`, then the user-activity modules. The list order does not set the start order; the scheduler sets it. When you add a module to `live` or `forensic/persistence`, also add it to `triage`. If you do not add it, record the reason. Every member runs on each triage collection, so weigh its cost: a Unified Log query, long subprocesses, or a large filesystem walk |
-| `live` | The evidence is live system state that changes quickly: processes, sockets, neighbors, sessions or attached devices | Add the module to the live part of `triage` too |
+| `live` | The evidence is live system state that changes quickly: processes, sockets, neighbors or sessions. A module that reads the Unified Log is slow and does not belong here | Add the module to the live part of `triage` too |
 | `forensic/persistence` | The artifact keeps code or content active without the user acting again: at boot, login, on a schedule, at application launch (extensions), or through browser push (notifications) | Permission state (TCC grants), history, and inventories of software that does not start on its own are not persistence |
 | `forensic/peripherals` | The evidence describes devices attached to the host or near it, now or in the past: attached devices, wireless devices, devices on the local network, or open network connections | |
 

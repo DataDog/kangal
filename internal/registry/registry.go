@@ -59,15 +59,15 @@ func init() {
 	// Static groups are defined here
 	// Note: Groups can reference other groups for composition
 
-	// Live system state: processes, sockets, neighbors, sessions and
-	// attached devices. This state changes quickly, so triage lists it first. The
-	// scheduler sets the start order.
+	// Live system state: processes, sockets, neighbors and sessions. This
+	// state changes quickly, so triage lists it first. The scheduler sets the
+	// start order. connected_devices is not here: it reads the Unified Log,
+	// which makes it slow; forensic/peripherals and system include it.
 	groups["live"] = []string{
 		"process",
 		"network_connections",
 		"neighbor_cache",
 		"utmpx",
-		"connected_devices",
 	}
 
 	// triage names each module itself (no group references), so that its
@@ -82,7 +82,6 @@ func init() {
 		"network_connections",
 		"neighbor_cache",
 		"utmpx",
-		"connected_devices",
 		// forensic/persistence without git_hooks and ide_automation
 		"at_jobs",
 		"authorization_plugins",
