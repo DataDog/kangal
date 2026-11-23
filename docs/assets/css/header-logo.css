@@ -47,8 +47,10 @@ header .site-name a {
 header img[data-kangal-logo] {
   margin-right: 2px !important;
   display: inline-block;
-  width: 40px !important;
+  /* Fixed height, natural width: the logo is 662 x 762, not square. */
+  width: auto !important;
   height: 40px !important;
+  object-fit: contain;
   vertical-align: middle;
 }
 
@@ -93,3 +95,15 @@ header h1.pr-2 {
 }
 
 
+
+/* Subtitle under the site title, the same words as the CLI progress header. */
+header a[data-slot="button"] h1::after,
+header h1.pr-2::after {
+  content: "macOS Forensics";
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: 0.02em;
+  color: var(--muted-foreground);
+}
