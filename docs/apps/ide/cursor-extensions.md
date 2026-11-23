@@ -130,6 +130,8 @@ Uses the first available value: parsed index timestamp, directory birth time, th
 
 `cursor installed timestamp`, `directory creation time`, or `directory modification time`.
 
+For a record with `manifest_error`, unavailable directory timestamps are omitted. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
+
 ### `source_path`
 
 **Source:** Selected extension directory
@@ -218,7 +220,7 @@ The object keeps all source keys, including unknown keys.[^2]
 
 **Source:** Derived
 
-Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `dir_created`, `dir_modified`, `extension_id`) and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time.
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `dir_created`, `dir_modified`, `extension_id`) and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`. The failure record omits unavailable `dir_created` and `dir_modified` fields.
 
 ### `data.manifest_raw`
 

@@ -210,3 +210,48 @@ func TestStatusContractVSCodeExtensions(t *testing.T) {
 	}
 	statustest.SinkFailure(t, mod, newExtensionTestRun(), 1)
 }
+
+func TestEditorExtensionsDanglingDirectoryTimestamp(t *testing.T) {
+	for _, editor := range []extensionEditor{
+		{module: "vscode_extensions", dir: ".vscode", prefix: "vscode"},
+		{module: "cursor_extensions", dir: ".cursor", prefix: "cursor"},
+	} {
+		t.Run(editor.module, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(home, editor.dir, "extensions")
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "acme.stale-1.0.0")
+			if err := os.Symlink(filepath.Join(home, "missing"), link); err != nil {
+				t.Fatal(err)
+			}
+			withExtensionHomes(t, home)
+			var recs []types.Record
+			if err := streamEditorExtensions(t.Context(), newExtensionTestRun(), editor, func(rec types.Record) error {
+				recs = append(recs, rec)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := statustest.Validate(recs); err != nil {
+				t.Fatal(err)
+			}
+			if len(recs) != 2 {
+				t.Fatalf("records = %d, want extension and status", len(recs))
+			}
+			rec := recs[0]
+			if rec.EventTime.IsZero() || !rec.EventTime.Equal(rec.Collected) || rec.EventTimeDesc != "collection_time (directory timestamps unavailable)" {
+				t.Errorf("event time = %v (%q), collected = %v", rec.EventTime, rec.EventTimeDesc, rec.Collected)
+			}
+			for _, key := range []string{"dir_created", "dir_modified"} {
+				if _, ok := rec.Data[key]; ok {
+					t.Errorf("unavailable %s is present", key)
+				}
+			}
+			if rec.SourcePath != link || rec.Data["manifest_error"] == nil || rec.Data["evidence_partial"] != true || recs[1].Data["partial"] != true {
+				t.Errorf("failure evidence or partial status missing: %v", recs)
+			}
+		})
+	}
+}

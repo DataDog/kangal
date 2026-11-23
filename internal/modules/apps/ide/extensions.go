@@ -225,17 +225,26 @@ func addNotRegularFields(data map[string]any, prefix string, e *safefile.NotRegu
 //   - Another read failure: the record has evidence_partial.
 //     manifest_errors adds 1, with an issue of kind manifest.
 func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifestErr error) types.Record {
+	collectedAt := time.Now().UTC()
 	manifest := filepath.Join(extDir, "package.json")
 	createTime, modTime := FileTimes(extDir)
 	eventTime, eventDesc := createTime.UTC(), "directory creation time"
 	if createTime.IsZero() {
 		eventTime, eventDesc = modTime.UTC(), "directory modification time"
 	}
+	if eventTime.IsZero() {
+		eventTime, eventDesc = collectedAt, "collection_time (directory timestamps unavailable)"
+	}
 	data := map[string]any{
 		"path_installed": extDir,
-		"dir_created":    createTime.UTC().Format(time.RFC3339Nano),
-		"dir_modified":   modTime.UTC().Format(time.RFC3339Nano),
 		"extension_id":   computeExtensionID(extDir, "", ""),
+	}
+
+	if !createTime.IsZero() {
+		data["dir_created"] = createTime.UTC().Format(time.RFC3339Nano)
+	}
+	if !modTime.IsZero() {
+		data["dir_modified"] = modTime.UTC().Format(time.RFC3339Nano)
 	}
 
 	var truncated *safefile.TruncatedError
@@ -279,7 +288,7 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 		Category:      "apps",
 		Hostname:      r.hostname,
 		Username:      UsernameFromPath(extDir),
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    extDir,
