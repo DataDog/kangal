@@ -1,6 +1,3 @@
----
-new: true
----
 # Install History
 
 **Category**: System<br>
@@ -22,6 +19,17 @@ Each installed package also leaves a receipt: a `.plist` file with the package I
 Kangal reads the history file and emits one record for the file and one record for each entry, in file order. Kangal reads the receipt plists from the two receipt directories and emits one record for each receipt name. A receipt record also has the size and modification time of the `.bom` file. Kangal does not read the contents of a `.bom` file, so the module does not list installed paths.
 
 Kangal opens each source without it following symbolic links. A symbolic link, a directory or another non-regular file in a receipt directory gets an `excluded_entry` record. Kangal keeps every entry and every key of every plist as the source has them.
+
+### What the data can and cannot prove
+
+- The history file is `root:admin` with mode octal 0664. An administrator or root can add, change or remove entries and can change the modification time. Use `file_mode`, `file_modified_time` and `install_history_sha1` to see the state of the file at collection time.
+- Since macOS Catalina, macOS updates have no package IDs and no receipt. A missing receipt for an update is normal.[^5]
+- A missing entry does not prove that no package ran. A package can run code from its installation check and then not complete the install, and then macOS writes no entry.[^6]
+- A missing receipt does not prove that no install happened. `pkgutil --forget` and other tools remove receipts. They are also part of normal uninstall.[^7]
+- The package author sets package names, IDs and file names. A package ID that starts with `com.apple.` is not proof of an Apple package.
+- `processName` is the installing process. It does not name the person who started the install.
+- The module does not join the history entries and the receipts. Compare `packageIdentifiers` and `PackageIdentifier` during analysis.
+- The module does not list the files that a package installed. The `.bom` file has them, and the module collects only its metadata.
 
 ## Record kinds
 
@@ -299,17 +307,6 @@ The number of `excluded_entry` records. It does not set `partial`.
 **Source:** Derived
 
 The number of sources that do not exist: the history file or a receipt directory. Kangal counts the source and writes no record. It does not set `partial`.
-
-## What the data can and cannot prove
-
-- The history file is `root:admin` with mode octal 0664. An administrator or root can add, change or remove entries and can change the modification time. Use `file_mode`, `file_modified_time` and `install_history_sha1` to see the state of the file at collection time.
-- Since macOS Catalina, macOS updates have no package IDs and no receipt. A missing receipt for an update is normal.[^5]
-- A missing entry does not prove that no package ran. A package can run code from its installation check and then not complete the install, and then macOS writes no entry.[^6]
-- A missing receipt does not prove that no install happened. `pkgutil --forget` and other tools remove receipts. They are also part of normal uninstall.[^7]
-- The package author sets package names, IDs and file names. A package ID that starts with `com.apple.` is not proof of an Apple package.
-- `processName` is the installing process. It does not name the person who started the install.
-- The module does not join the history entries and the receipts. Compare `packageIdentifiers` and `PackageIdentifier` during analysis.
-- The module does not list the files that a package installed. The `.bom` file has them, and the module collects only its metadata.
 
 ## Retention period
 

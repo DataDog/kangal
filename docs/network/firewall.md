@@ -1,7 +1,3 @@
----
-new: true
-alpha: true
----
 # Firewall (PF & Application Firewall)
 
 **Category**: Network<br>
@@ -26,7 +22,7 @@ Kangal keeps the whole bytes of `pf.conf`, of each file in `pf.anchors`, and of 
 
 Kangal runs five `socketfilterfw` calls and keeps the whole output of each. It parses the output with tolerant patterns. It writes one `alf_app_rule` record for each entry of `--listapps`. Kangal also reads the legacy and the managed ALF plists when they exist. The text output of `socketfilterfw` is not an API, so the raw output always stays on the record.
 
-`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules (all anchors), `nat` rules (all anchors) and tables, and for the contents of each table. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Tables inside anchors are not listed. Packet logs, states and Unified Log events are out of scope. This page is `alpha`. The test host did not run Kangal as root, so the `pfctl` output formats are not tested on a real root run. This includes the `pf_status` and `pf_enabled_duration` values, the `-s Tables` list, and the recursion of `-a '*'` into sub-anchors. Check these on a root run before you rely on them.
+`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules (all anchors), `nat` rules (all anchors) and tables, and for the contents of each table. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Tables inside anchors are not listed. Packet logs, states and Unified Log events are out of scope. The test host did not run Kangal as root, so the `pfctl` output formats are not tested on a real root run. This includes the `pf_status` and `pf_enabled_duration` values, the `-s Tables` list, and the recursion of `-a '*'` into sub-anchors. Check these on a root run before you rely on them.
 
 ## Record kinds
 

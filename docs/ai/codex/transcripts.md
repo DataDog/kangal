@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Codex Transcripts
 
 **Category**: AI<br>

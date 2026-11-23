@@ -1,6 +1,3 @@
----
-new: true
----
 # PAM Modules
 
 **Category**: System<br>
@@ -25,7 +22,7 @@ Kangal reads the files on disk. It does not show which process loaded a module. 
 
 Kangal keeps module arguments and raw lines as they are. Policy files are readable by all local users, and the stock arguments contain no secrets. A third-party module can use an argument that holds a secret. Kangal does not change or hide it.
 
-## Sources
+### Sources
 
 | Rank | Path | Style |
 |---|---|---|
@@ -41,11 +38,42 @@ The rank is the order in which OpenPAM looks for a policy. Rank 1 is first. `/et
 
 A `pam_d` root is a directory. Each entry is a service, and the file name is the service name. A `pam_conf` root is one file. The first column of each line is the service name.
 
-## Requirements
+### Requirements
 
 Root is not necessary on the tested host. A user without privileges read `/private/etc/pam.d`, `/usr/lib/pam` and every module file, and ran the code-signing check. The managed path can need root on other hosts. When Kangal cannot open or list an existing directory, the run is partial. A path that does not exist is not an error.
 
 Full Disk Access was not necessary on the tested host.
+
+### How to read the output
+
+- **Shadowing.** A file with a lower `policy_search_rank` is used before a file with a higher rank for the same service. Look for files in ranks 1, 2, 4, 5 and 6. On the tested host, only rank 3 has files.
+- **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
+- **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
+- **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false`, an absolute module path or a file in `/usr/local/lib/pam` loads code from a place that root can change. The stock rules use bare names.
+- **Signing.** A referenced module with `platform_signed: false` or `signing.adhoc: true` is not an Apple platform module. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
+- **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
+- **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
+- **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
+
+### What the evidence can prove, suggest and not prove
+
+| Observation | Suggests | Does not prove |
+|---|---|---|
+| A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
+| A loaded module is not Apple platform signed, or is ad hoc signed. | A third-party or planted module. | That a process loaded it. |
+| A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
+| `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
+| A module is staged and unreferenced. | A module that is ready for use. | That a rule ever used it. |
+
+Known limits:
+
+- A symbolic link policy file has only its `symlink_target`. OpenPAM follows the link, but Kangal does not read the target.
+- A module that exists only in the dyld shared cache shows as `not_found`.
+- The data shows the disk state at collection time. It does not show what a process loaded. Use the Unified Log or process data for that.
+- Kangal does not hard-code a list of stock rules. The stock files change between macOS versions.
+- Commented-out rules are only in `content`.
+- `pam_env` reads `/etc/security/pam_env.conf` and `/etc/environment`. Kangal does not collect them. A `conffile=` argument is in `arguments`.
+- Collection is live. A change between two steps of the read can show as a mismatch.
 
 ## Record kinds
 
@@ -422,37 +450,6 @@ The different module names in rules for which no candidate exists on disk.
 **Source:** Enrichment results
 
 The failed lookups, hashes and code-signing checks, including each `observe_error`. Each one has an issue of kind `enrichment`. These steps add context to records that Kangal already has, so this counter does not set `partial`.
-
-## How to read the output
-
-- **Shadowing.** A file with a lower `policy_search_rank` is used before a file with a higher rank for the same service. Look for files in ranks 1, 2, 4, 5 and 6. On the tested host, only rank 3 has files.
-- **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
-- **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
-- **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false`, an absolute module path or a file in `/usr/local/lib/pam` loads code from a place that root can change. The stock rules use bare names.
-- **Signing.** A referenced module with `platform_signed: false` or `signing.adhoc: true` is not an Apple platform module. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
-- **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
-- **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
-- **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
-
-## What the evidence can prove, suggest and not prove
-
-| Observation | Suggests | Does not prove |
-|---|---|---|
-| A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
-| A loaded module is not Apple platform signed, or is ad hoc signed. | A third-party or planted module. | That a process loaded it. |
-| A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
-| `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
-| A module is staged and unreferenced. | A module that is ready for use. | That a rule ever used it. |
-
-Known limits:
-
-- A symbolic link policy file has only its `symlink_target`. OpenPAM follows the link, but Kangal does not read the target.
-- A module that exists only in the dyld shared cache shows as `not_found`.
-- The data shows the disk state at collection time. It does not show what a process loaded. Use the Unified Log or process data for that.
-- Kangal does not hard-code a list of stock rules. The stock files change between macOS versions.
-- Commented-out rules are only in `content`.
-- `pam_env` reads `/etc/security/pam_env.conf` and `/etc/environment`. Kangal does not collect them. A `conffile=` argument is in `arguments`.
-- Collection is live. A change between two steps of the read can show as a mismatch.
 
 ## Example output
 
