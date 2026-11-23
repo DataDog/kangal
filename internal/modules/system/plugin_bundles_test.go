@@ -751,3 +751,71 @@ func TestPluginErrorListToleratesAnotherType(t *testing.T) {
 		t.Errorf("errors = %#v, want the old value and both texts", data["errors"])
 	}
 }
+
+// A bundle component that does not exist on disk is an observed fact, not lost
+// evidence: the record keeps the error text and bundle_incomplete, and it is
+// not partial. Many /System/Library/PreferencePanes bundles are stubs of this
+// type on current macOS.
+func TestSharedPluginBundleMissingComponentIsIncomplete(t *testing.T) {
+	for _, missing := range []string{"Contents", "Contents/Info.plist", "Contents/MacOS", "Contents/MacOS/fixture"} {
+		t.Run(missing, func(t *testing.T) {
+			root := prefTestRoot(t)
+			path := prefTestBundle(t, root, "stub.prefPane", prefTestValues(), plist.XMLFormat)
+			if err := os.RemoveAll(filepath.Join(path, missing)); err != nil {
+				t.Fatal(err)
+			}
+			records, _, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "system"}), &prefTestSign{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := prefTestData(records)
+			if len(data) != 1 {
+				t.Fatalf("bundle records = %d, want 1", len(data))
+			}
+			bundle := data[0].Data
+			if bundle["evidence_partial"] != false || bundle["bundle_incomplete"] != true {
+				t.Errorf("evidence_partial = %v, want false; bundle_incomplete = %v, want true", bundle["evidence_partial"], bundle["bundle_incomplete"])
+			}
+			if errs, _ := bundle["errors"].([]string); len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "no such file or directory") {
+				t.Errorf("errors = %v, want the missing-component error text", bundle["errors"])
+			}
+			if bundle["enrichment_skipped"] != "incomplete_primary_evidence" {
+				t.Errorf("enrichment_skipped = %v, want incomplete_primary_evidence", bundle["enrichment_skipped"])
+			}
+			status := prefTestStatus(t, records)
+			if status["partial"] != false || status["evidence_partial_emitted"] != 0 {
+				t.Errorf("partial/evidence_partial_emitted = %v/%v, want false/0", status["partial"], status["evidence_partial_emitted"])
+			}
+		})
+	}
+}
+
+// An Info.plist that exists but cannot be read is lost evidence: the record
+// stays partial and is not marked bundle_incomplete.
+func TestSharedPluginBundleUnreadablePlistIsPartial(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission denial is not reproducible as root")
+	}
+	root := prefTestRoot(t)
+	path := prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+	plistPath := filepath.Join(path, "Contents", "Info.plist")
+	if err := os.Chmod(plistPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(plistPath, 0o600) })
+	records, _, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "system"}), &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 1 {
+		t.Fatalf("bundle records = %d, want 1", len(data))
+	}
+	bundle := data[0].Data
+	if bundle["evidence_partial"] != true || bundle["bundle_incomplete"] != nil {
+		t.Errorf("evidence_partial = %v, want true; bundle_incomplete = %v, want absent", bundle["evidence_partial"], bundle["bundle_incomplete"])
+	}
+	if status := prefTestStatus(t, records); status["partial"] != true {
+		t.Errorf("partial = %v, want true", status["partial"])
+	}
+}

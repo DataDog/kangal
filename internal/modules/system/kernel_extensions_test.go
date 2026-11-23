@@ -690,6 +690,10 @@ func TestKernelExtensionsMissingPlist(t *testing.T) {
 	if data["bundle_id"] != "" {
 		t.Errorf("bundle_id should be empty without plist, got %v", data["bundle_id"])
 	}
+	// A missing Info.plist is an observed fact, not lost evidence.
+	if data["evidence_partial"] == true || data["bundle_incomplete"] != true || data["load_status"] != "unknown" {
+		t.Errorf("evidence_partial = %v, want not true; bundle_incomplete = %v, want true; load_status = %v, want unknown", data["evidence_partial"], data["bundle_incomplete"], data["load_status"])
+	}
 }
 
 // =============================================================================

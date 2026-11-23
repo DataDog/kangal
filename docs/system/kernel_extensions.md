@@ -630,7 +630,14 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 **Source:** Plist read or parse error, or bundle-path `Lstat`
 
 `true` when Kangal cannot read or parse the full plist, and on a stat-failure placeholder.
+An `Info.plist` that does not exist does not set this field: see `data.bundle_incomplete`.
 Splitting a full record into chunks does not set this field.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist file open and bundle `Lstat`
+
+`true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact, not lost evidence, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
 
 ### `data.plist_truncated`
 

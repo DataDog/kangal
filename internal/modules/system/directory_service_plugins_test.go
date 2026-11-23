@@ -313,8 +313,11 @@ func TestDirectoryPluginsFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			data := pluginTestData(records)
-			// A failed signing check is enrichment (R20): no evidence_partial.
-			if len(data) != 1 || data[0].Data["evidence_partial"] != (kind != "signing_error") {
+			// A failed signing check is enrichment (R20), and a missing
+			// executable is an observed fact (bundle_incomplete): no
+			// evidence_partial.
+			wantPartial := kind != "signing_error" && kind != "missing_executable"
+			if len(data) != 1 || data[0].Data["evidence_partial"] != wantPartial || (data[0].Data["bundle_incomplete"] == true) != (kind == "missing_executable") {
 				t.Fatalf("records=%v", records)
 			}
 			if len(data[0].Data["errors"].([]string)) == 0 {

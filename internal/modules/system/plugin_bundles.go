@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/user"
@@ -197,6 +198,36 @@ func pluginEvidenceError(module string, data map[string]any, err error) {
 	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin evidence is partial")
 }
 
+// pluginComponentMissing reports whether err says that a bundle component
+// (Contents, Info.plist, MacOS or the executable) does not exist on disk. A
+// symlink refusal, or a file that existed at the pre-open stat and then
+// disappeared, is not a missing component.
+func pluginComponentMissing(err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	var link *collection.FileSymlinkError
+	if errors.As(err, &link) {
+		return false
+	}
+	var integrity *collection.FileIntegrityError
+	return !errors.As(err, &integrity) || integrity.Stage != "open"
+}
+
+// pluginComponentError records an error on a bundle component. A missing
+// component is an observed fact, not lost evidence: the record keeps the
+// error text and bundle_incomplete, without evidence_partial. Any other error
+// sets evidence_partial.
+func pluginComponentError(module string, data map[string]any, err error) {
+	if !pluginComponentMissing(err) {
+		pluginEvidenceError(module, data, err)
+		return
+	}
+	data["bundle_incomplete"] = true
+	addPluginError(data, err.Error())
+	log.Debug().Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin bundle component does not exist")
+}
+
 // pluginEnrichmentError keeps the text of a failed enrichment step (code
 // signing, Apple signature verification, notarization) in the record errors
 // list. Enrichment only adds context to a bundle that Kangal collected, so
@@ -264,7 +295,8 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // only when enrichment_integrity_valid is true after final checks. Code
 // signing, assess and the executable SHA-1 are enrichment (R20): their errors
 // go to the errors list without evidence_partial, and enrichmentFailed
-// reports them.
+// reports them. A missing bundle component sets bundle_incomplete, not
+// evidence_partial.
 func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) (data map[string]any, enrichmentFailed bool) {
 	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
@@ -278,7 +310,7 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 	var executableVerified bool
 	var plistVerified bool
 	if err != nil {
-		pluginEvidenceError(module, data, err)
+		pluginComponentError(module, data, err)
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
 			data["info_plist_observation"] = map[string]any{"path": plistPath, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
@@ -404,7 +436,7 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 		data["executable_file"].(map[string]any)["original_path"] = reference.OriginalPath
 	}
 	if err != nil {
-		pluginEvidenceError(module, data, err)
+		pluginComponentError(module, data, err)
 		// A refused ancestor link, such as a linked Contents/MacOS, leaves the
 		// reference empty. Keep the link's identity as a diagnostic
 		// observation, separate from the unobserved executable.

@@ -179,7 +179,13 @@ Bundle entry; also included on some root failures.
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, or a bundle symbolic link that Kangal does not follow does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see `data.bundle_incomplete`) does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist and executable open
+
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component. On current macOS, many `/System/Library/PreferencePanes` bundles are stubs without `Contents`.
 
 ### `data.errors`
 
@@ -1674,13 +1680,14 @@ These are selected-field excerpts from existing examples. No current same-run pr
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
+    "bundle_incomplete": true,
     "code_signing": null,
     "enrichment_integrity_valid": false,
     "enrichment_skipped": "incomplete_primary_evidence",
     "errors": [
       "open plugin path component \"Contents\": no such file or directory"
     ],
-    "evidence_partial": true,
+    "evidence_partial": false,
     "executable_file": null,
     "executable_sha1": null,
     "info_plist": null,

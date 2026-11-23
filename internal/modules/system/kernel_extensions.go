@@ -1029,7 +1029,15 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		data["plist_error"] = nil
 	}
 
-	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	// An Info.plist that does not exist on disk is an observed fact, not lost
+	// evidence: the record keeps plist_error and bundle_incomplete, without
+	// evidence_partial. Some built-in kexts, for example iPodDriver.kext, have
+	// no Info.plist. A dangling Info.plist symlink exists, so it stays partial.
+	if _, lstatErr := os.Lstat(plistPath); errors.Is(plistErr, fs.ErrNotExist) && errors.Is(lstatErr, fs.ErrNotExist) {
+		data["bundle_incomplete"] = true
+	} else {
+		addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	}
 
 	log.Debug().Str("path", kextPath).Msg("kernel_extensions: collected kext")
 

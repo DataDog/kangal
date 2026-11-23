@@ -162,7 +162,7 @@ relaxed_apple_xml only when the retry succeeds
 
 Shared-service file observation, with `path`, `original_path`, `symlink_target`, `metadata` and `integrity_issues`. A failed observation can keep a refused link and its identity.
 
-The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Missing, linked, non-regular or changed executables produce partial evidence.
+The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
 ### `data.executable_file.path`
 
@@ -217,7 +217,13 @@ This does not prove cryptographic signature validity or full parsing. Raw assess
 
 **Source:** Derived
 
-True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, or a bundle symbolic link that Kangal does not follow does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see [`data.bundle_incomplete`](#databundle_incomplete)) does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist and executable open
+
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
 
 ### `data.errors`
 
