@@ -55,7 +55,7 @@ The output writer makes this record, not the module. It holds one part of a reco
 
 ### `excluded_entry`
 
-One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed` (with `symlink_target`), `not a regular file`, or `not a .plist or .bom receipt file`. The record has the standard shape of the [status record](../output/status-record.md). It does not set `partial`.
+One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed`, `not a regular file`, or `not a .plist or .bom receipt file`. A symbolic link record has `symlink_target` when Kangal could read the link. When Kangal could not read the link, the record has no `symlink_target`. Kangal then counts the link in `receipt_entry_errors`, and that count makes the run partial. When an excluded `.plist` has a `.bom` file with the same name, the `package_receipt` record of the `.bom` file gives the reason in `event_time_desc`. The record has the standard shape of the [status record](../output/status-record.md). The exclusion does not set `partial`.
 
 ### `collection_status`
 
@@ -94,6 +94,7 @@ Names the source of `event_time`:
 | `install_history_entry`, no valid date | Collection time | `collection_time (InstallHistory entry has no valid date)` |
 | `package_receipt` | `install_date_time` | `receipt InstallDate: when the installer wrote this package receipt (UTC)` |
 | `package_receipt`, no plist | `bom_modified_time` | `BOM modification time; receipt plist absent; not proven install time` |
+| `package_receipt`, plist is an `excluded_entry` | `bom_modified_time` | `BOM modification time; receipt plist not collected (<reason>); not proven install time`. `<reason>` is the `reason` of the `excluded_entry` record of the plist. |
 | `package_receipt`, otherwise | Collection time | `collection_time (receipt has no valid InstallDate)` |
 
 An administrator or root can change the history file and the receipt files. Treat all of these times as claims of the files.
@@ -144,7 +145,7 @@ The number of entries in the file. The field is absent when Kangal could not dec
 
 **Source:** Derived — the decode error, or `root is <type>, not an array`.
 
-Present only on failure. It occurs on `install_history_file` and on `package_receipt`. The record has the whole file in the `_base64` field. The failure does not set `partial`.
+Present only on failure. It occurs on `install_history_file` and on `package_receipt`. The record has the whole file in `install_history_base64` or `receipt_base64`. The failure does not set `partial`.
 
 ### `data.install_history_base64`
 
@@ -252,7 +253,7 @@ Present when the name has a `.bom` file. The length is the size of the file in b
 
 **Source:** The target of the symbolic link, read without following it.
 
-On a `collection_error` record: the target of the symbolic link in the path of the source. On an `excluded_entry` record: the target of the excluded link.
+On a `collection_error` record: the target of the symbolic link in the path of the source. On an `excluded_entry` record: the target of the excluded link. The field is absent when Kangal could not read the link.
 
 ### `data.history_files_emitted`
 

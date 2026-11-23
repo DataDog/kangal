@@ -224,9 +224,11 @@ func (r *installHistoryRun) emitEntry(path string, index int, element any) error
 // =============================================================================
 
 // installHistoryStem is the observed files of one receipt stem: the plist
-// and the BOM.
+// and the BOM. plistExcluded is the excluded_entry reason of a .plist that
+// Kangal did not collect.
 type installHistoryStem struct {
-	plist, bom fs.FileInfo
+	plist, bom    fs.FileInfo
+	plistExcluded string
 }
 
 func (r *installHistoryRun) collectReceipts(ctx context.Context, store installHistoryReceiptDir) error {
@@ -289,26 +291,48 @@ func (r *installHistoryRun) classifyReceiptFile(dir *os.File, store installHisto
 		} else {
 			fields["symlink_target"] = target
 		}
+		installHistoryMarkExcludedPlist(stems, name, "symbolic link; not followed")
 		return r.st.ExcludedWith("receipt_entries_excluded", path, "symbolic link; not followed", fields)
 	case !info.Mode().IsRegular():
+		installHistoryMarkExcludedPlist(stems, name, "not a regular file")
 		return r.st.Excluded("receipt_entries_excluded", path, "not a regular file")
 	case ext != installHistoryPlistExt && ext != installHistoryBOMExt:
 		return r.st.Excluded("receipt_entries_excluded", path, "not a .plist or .bom receipt file")
 	default:
-		stem := strings.TrimSuffix(name, ext)
-		if stems[stem] == nil {
-			stems[stem] = &installHistoryStem{}
-		}
+		stem := installHistoryStemFor(stems, name)
 		if ext == installHistoryPlistExt {
-			stems[stem].plist = info
+			stem.plist = info
 		} else {
-			stems[stem].bom = info
+			stem.bom = info
 		}
 	}
 	return nil
 }
 
+// installHistoryStemFor returns the stem entry of name, and adds it when it
+// is new.
+func installHistoryStemFor(stems map[string]*installHistoryStem, name string) *installHistoryStem {
+	key := strings.TrimSuffix(name, filepath.Ext(name))
+	if stems[key] == nil {
+		stems[key] = &installHistoryStem{}
+	}
+	return stems[key]
+}
+
+// installHistoryMarkExcludedPlist records the exclusion reason of an excluded
+// .plist on its stem, so that a .bom of the same stem does not show the plist
+// as absent.
+func installHistoryMarkExcludedPlist(stems map[string]*installHistoryStem, name, reason string) {
+	if filepath.Ext(name) == installHistoryPlistExt {
+		installHistoryStemFor(stems, name).plistExcluded = reason
+	}
+}
+
 func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceiptDir, stem string, files *installHistoryStem) error {
+	if files.plist == nil && files.bom == nil {
+		// Only an excluded .plist: its excluded_entry record is the record.
+		return nil
+	}
 	data := map[string]any{"record_kind": installHistoryReceiptKind, "source_type": store.SourceType, "receipt_stem": stem}
 	source := filepath.Join(store.Path, stem+installHistoryBOMExt)
 	eventTime, eventDesc := r.collectedAt, "collection_time (receipt has no valid InstallDate)"
@@ -320,6 +344,9 @@ func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceip
 		data["bom_modified_raw"] = modified.UnixNano()
 		if files.plist == nil {
 			eventTime, eventDesc = modified, "BOM modification time; receipt plist absent; not proven install time"
+			if files.plistExcluded != "" {
+				eventDesc = "BOM modification time; receipt plist not collected (" + files.plistExcluded + "); not proven install time"
+			}
 		}
 	}
 	if files.plist != nil {

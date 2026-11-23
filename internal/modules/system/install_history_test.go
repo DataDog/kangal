@@ -973,3 +973,31 @@ func TestInstallHistoryStatusContract(t *testing.T) {
 	installHistoryWantPartial(t, status.Data, false)
 	statustest.SinkFailure(t, installHistoryModule{}, installHistoryTestRun(t), 1)
 }
+
+// A .bom file whose .plist is an excluded entry names the exclusion, not an
+// absent plist.
+func TestInstallHistoryReceiptExcludedPlistBOM(t *testing.T) {
+	fx := newInstallHistoryFixture(t)
+	if err := os.Symlink("/nonexistent/receipt-target", filepath.Join(fx.storeA, "linked.plist")); err != nil {
+		t.Fatal(err)
+	}
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "linked.bom"), []byte("BOMStore-linked"))
+	if err := syscall.Mkfifo(filepath.Join(fx.storeA, "pipe.plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "pipe.bom"), []byte("BOMStore-pipe"))
+
+	records := installHistoryStream(t)
+	got := map[string]string{}
+	for _, rec := range installHistoryKind(records, "package_receipt") {
+		got[rec.Data["receipt_stem"].(string)] = rec.EventTimeDesc
+	}
+	want := map[string]string{
+		"linked": "BOM modification time; receipt plist not collected (symbolic link; not followed); not proven install time",
+		"pipe":   "BOM modification time; receipt plist not collected (not a regular file); not proven install time",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("event_time_desc by stem = %#v, want %#v", got, want)
+	}
+	installHistoryWantCounters(t, installHistoryStatus(records), map[string]int{"package_receipts_emitted": 2, "receipt_entries_excluded": 2, "artifacts_excluded": 1})
+}
