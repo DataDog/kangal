@@ -63,6 +63,7 @@ nav:
         - utmpx: activity/utmpx.md
       - AI:
         - Claude Code Transcripts: ai/claude/transcripts.md
+        - Codex Transcripts: ai/codex/transcripts.md
       - Apps:
         - Cursor Extensions: apps/ide/cursor-extensions.md
         - IDE Hooks: apps/ide/ide_automation.md
