@@ -1094,11 +1094,11 @@ func TestPamModulesUnsignedModuleIsNotAnEnrichmentFailure(t *testing.T) {
 }
 
 // OpenPAM gives an absolute module name to the kernel, which accepts "//" and
-// "..". Kangal cleans the name so that the rule joins to the module file.
+// "/./". Kangal removes them so that the rule joins to the module file.
 func TestPamModulesNonCanonicalAbsoluteModuleNameResolves(t *testing.T) {
 	f := newPamFixture(t)
 	module := f.lib("pam_x.so")
-	dotted := filepath.Join(f.libA, "..") + "/pam/../pam/pam_x.so"
+	dotted := f.libA + "/./pam_x.so"
 	doubled := "/" + f.libA + "//pam_x.so"
 	f.policyFile("svc", "auth required "+dotted+"\naccount required "+doubled+"\n")
 	res := f.collect()
@@ -1122,6 +1122,42 @@ func TestPamModulesNonCanonicalAbsoluteModuleNameResolves(t *testing.T) {
 		t.Errorf("referenced/references/sha1 = %v/%v/%v", d["referenced"], d["references"], d["sha1"])
 	}
 	pamWantStatus(t, res.status, map[string]any{"modules_unreferenced_count": 0, "enrichment_failed_count": 0})
+}
+
+// The kernel resolves ".." after it follows the component before it. Here
+// "link" is a symlink to another folder, so OpenPAM loads that folder's parent
+// pam_x.so, not the lib pam_x.so that text cleaning names. Kangal does not
+// resolve a name with "..".
+func TestPamModulesDotDotAbsoluteModuleNameIsUnresolved(t *testing.T) {
+	f := newPamFixture(t)
+	decoy := f.lib("pam_x.so")
+	other := filepath.Join(f.root, "other", "sub")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write(filepath.Join(f.root, "other", "pam_x.so"), "loaded module")
+	if err := os.Symlink(other, filepath.Join(f.libA, "link")); err != nil {
+		t.Fatal(err)
+	}
+	raw := f.libA + "/link/../pam_x.so"
+	f.policyFile("svc", "auth sufficient "+raw+"\n")
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	d := res.rules[0].Data
+	if d["module"] != raw || d["module_name_form"] != "absolute" || d["module_resolution_state"] != "dotdot_unresolved" {
+		t.Errorf("module/form/state = %v/%v/%v, want %s/absolute/dotdot_unresolved", d["module"], d["module_name_form"], d["module_resolution_state"], raw)
+	}
+	for _, key := range []string{"module_resolved_path", "module_candidate_paths", "module_resolution_error"} {
+		if _, present := d[key]; present {
+			t.Errorf("%s = %v, want absent", key, d[key])
+		}
+	}
+	if got := res.module(t, decoy).Data["referenced"]; got != false {
+		t.Errorf("decoy referenced = %v, want false", got)
+	}
+	pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": 0, "modules_not_found_count": 0, "partial": false})
 }
 
 // The event time of a module is its st_mtime. A symlink has the time of the

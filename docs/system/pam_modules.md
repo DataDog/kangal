@@ -297,7 +297,7 @@ The reason that OpenPAM rejects the line: an invalid facility, an invalid contro
 
 **Source:** OpenPAM search rules
 
-The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//`, `.` and `..` from an absolute name first, as text. `module` keeps the name as written. The key is absent for a relative name.
+The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//` and `/./` from an absolute name first. `module` keeps the name as written. The key is absent for a relative name and for an absolute name with `..`.
 
 ### `data.module_resolved_path`
 
@@ -315,6 +315,7 @@ The first candidate that the SHA-1 service finds. A symbolic link counts. It joi
 | `symlink` | A symbolic link exists at `module_resolved_path`. Kangal does not follow it. |
 | `not_found` | No candidate exists on disk. A module that exists only in the dyld shared cache also shows this value. |
 | `relative_unresolved` | The name has a slash and is not absolute. Kangal does not resolve it. |
+| `dotdot_unresolved` | The name is absolute and has a `..` component. The kernel follows a symbolic link before `..`, so removing `..` as text can name a different file. Kangal does not resolve it. Read `module`. |
 | `symlink_component` | A folder above the candidate is a symbolic link, for example a Homebrew link to a `lib/pam` folder. OpenPAM follows it. Kangal does not. See `module_symlink_component` and `module_symlink_target`. The rule has no `module_resolved_path`. |
 | `observe_error` | A candidate failed with an error other than "does not exist". See `module_resolution_error`. |
 

@@ -41,6 +41,7 @@ const (
 	pamStateSymlink    = "symlink"
 	pamStateNotFound   = "not_found"
 	pamStateRelative   = "relative_unresolved"
+	pamStateDotDot     = "dotdot_unresolved"
 	pamStateObserveErr = "observe_error"
 	// pamStateSymlinkComponent: a folder above the module is a symlink. OpenPAM
 	// follows it. Kangal does not.
@@ -576,8 +577,10 @@ func pamModuleForm(name string) string {
 // resolve finds the file that OpenPAM would load for a module name (OpenPAM
 // openpam_dynamic.c). Each directory gets the name with ".2" first, then the
 // name alone. An absolute name has no directory. A name with a slash that is
-// not absolute is not resolved. The kernel accepts "//" and ".." in an
-// absolute name, so Kangal cleans it; the rule keeps the name as written. The
+// not absolute is not resolved. The kernel accepts "//" and "/./" in an
+// absolute name, so Kangal removes them; the rule keeps the name as written.
+// Kangal does not resolve an absolute name with "..": the kernel follows the
+// component before "..", and text cleaning can name a different file. The
 // result is cached by name.
 func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, error) {
 	if res, ok := r.resolutions[name]; ok {
@@ -590,7 +593,11 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 		res.state = pamStateRelative
 		return res, nil
 	case pamFormAbsolute:
-		clean := filepath.Clean(name)
+		clean, ok := pamDropEmptyAndDot(name)
+		if !ok {
+			res.state = pamStateDotDot
+			return res, nil
+		}
 		res.candidates = []string{clean + ".2", clean}
 	default:
 		for _, dir := range r.moduleDirs {
@@ -632,6 +639,22 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 		r.st.Add("modules_not_found_count", 1)
 	}
 	return res, nil
+}
+
+// pamDropEmptyAndDot removes empty and "." components from an absolute name.
+// It returns false if the name has a ".." component.
+func pamDropEmptyAndDot(name string) (string, bool) {
+	var parts []string
+	for _, part := range strings.Split(name, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			return "", false
+		default:
+			parts = append(parts, part)
+		}
+	}
+	return "/" + strings.Join(parts, "/"), true
 }
 
 // listModuleDir adds every entry of a module directory to the module set.
