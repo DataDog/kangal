@@ -110,6 +110,7 @@ nav:
         - Keychain Items: system/keychain_items.md
         - Launch Items: system/launch_items.md
         - Login Hooks: system/login_hooks.md
+        - PAM Modules: system/pam_modules.md
         - Preference Panes: system/preference_panes.md
         - Quick Look Plugins: system/quicklook_plugins.md
         - Shell Startup Files: system/shell_startup_files.md
