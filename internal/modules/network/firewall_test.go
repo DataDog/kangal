@@ -421,7 +421,7 @@ func TestFirewallSocketfilterfwParse(t *testing.T) {
 
 func TestFirewallManagedTextKeepsRawOutput(t *testing.T) {
 	fwUsePaths(t)
-	outputs := fwBaseOutputs(t)
+	outputs := fwRootOutputs(t)
 	sfw := firewallSocketfilterfwPath
 	for _, option := range []string{"--getglobalstate", "--getblockall", "--getallowsigned", "--getstealthmode"} {
 		outputs[fwKey(sfw, option)] = fwCommand{stdout: fwManaged}
@@ -440,11 +440,8 @@ func TestFirewallManagedTextKeepsRawOutput(t *testing.T) {
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
 	fwRequireCounters(t, status, map[string]int{"alf_queries_unparsed_count": 4})
-	// The pfctl gate fails in this fixture, so only the pfctl cause is partial.
-	for _, reason := range collection.PartialReasons(status.Data) {
-		if reason.Source != "pfctl" && reason.Source != "pf_queries_skipped" {
-			t.Errorf("unexpected partial reason %#v", reason)
-		}
+	if fwPartial(status) {
+		t.Errorf("partial = true, want false: the managed text keeps the raw output (%#v)", collection.PartialReasons(status.Data))
 	}
 }
 
@@ -1286,4 +1283,98 @@ func TestFirewallCommandRunner(t *testing.T) {
 			t.Errorf("stdout = %q, stderr length = %d, want out and 300000", res.stdout, len(res.stderr))
 		}
 	})
+}
+
+func TestFirewallRecordEnvelope(t *testing.T) {
+	dir := fwHappyFixture(t)
+	recs := fwStream(t)
+	collected := recs[0].Collected
+	for _, rec := range recs {
+		kind, _ := rec.Data["record_kind"].(string)
+		if rec.Hostname != "test-host" || rec.Tool != "kangal" || rec.Module != "firewall" || rec.Username != "" {
+			t.Errorf("%s envelope = host %q tool %q module %q user %q", kind, rec.Hostname, rec.Tool, rec.Module, rec.Username)
+		}
+		if !rec.Collected.Equal(collected) {
+			t.Errorf("%s Collected = %v, want the shared %v", kind, rec.Collected, collected)
+		}
+		switch kind {
+		case "pf_config_file", "alf_plist":
+			if path, _ := rec.Data["path"].(string); rec.SourcePath != path {
+				t.Errorf("%s SourcePath = %q, want the file path %q", kind, rec.SourcePath, path)
+			}
+		case "alf_app_rule":
+			if want := fwKey(firewallSocketfilterfwPath, "--listapps"); rec.SourcePath != want {
+				t.Errorf("alf_app_rule SourcePath = %q, want %q", rec.SourcePath, want)
+			}
+		case "pf_query", "alf_query":
+			if line, _ := rec.Data["command_line"].(string); line == "" || rec.SourcePath != line {
+				t.Errorf("%s SourcePath = %q, want command_line %q", kind, rec.SourcePath, line)
+			}
+		}
+	}
+	if dir == "" {
+		t.Fatal("empty fixture directory")
+	}
+}
+
+func TestFirewallParsePFInfo(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      string
+		status, dur string
+		ok          bool
+	}{
+		{"enabled with duration", fwPFInfo, "Enabled", "0 days 00:02:03", true},
+		{"disabled", "Status: Disabled                                 Debug: Urgent\n", "Disabled", "", true},
+		{"enabled without duration", "Status: Enabled\n", "Enabled", "", true},
+		{"no status line", "garbage\n", "", "", false},
+	}
+	for _, tt := range tests {
+		status, duration, ok := parsePFInfo(tt.output)
+		if status != tt.status || duration != tt.dur || ok != tt.ok {
+			t.Errorf("%s: parsePFInfo(%q) = %q, %q, %v; want %q, %q, %v", tt.name, tt.output, status, duration, ok, tt.status, tt.dur, tt.ok)
+		}
+	}
+}
+
+func TestFirewallPFInfoUnparsedKeepsRawOutput(t *testing.T) {
+	fwUsePaths(t)
+	outputs := fwRootOutputs(t)
+	outputs[fwKey(firewallPfctlPath, "-s", "info")] = fwCommand{stdout: "garbage\n"}
+	fwUseOutputs(t, outputs)
+	recs := fwStream(t)
+	var info types.Record
+	for _, rec := range recordsByKind(recs, "pf_query") {
+		if rec.Data["query"] == "info" {
+			info = rec
+		}
+	}
+	if info.Data["parse_error"] == nil || info.Data["pfctl_output"] != "garbage\n" || info.Data["pf_status"] != nil {
+		t.Errorf("info record = %#v, want parse_error, the raw output and no pf_status", info.Data)
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	fwRequireCounters(t, status, map[string]int{"pf_queries_unparsed_count": 1})
+	if fwPartial(status) {
+		t.Error("partial = true, want false: the raw output is kept")
+	}
+}
+
+func TestFirewallNonGatePFQueryFailure(t *testing.T) {
+	fwUsePaths(t)
+	outputs := fwRootOutputs(t)
+	outputs[fwKey(firewallPfctlPath, "-s", "Tables")] = fwCommand{err: fwExitError(t), stderr: "boom\n"}
+	delete(outputs, fwKey(firewallPfctlPath, "-t", "blocklist", "-T", "show"))
+	delete(outputs, fwKey(firewallPfctlPath, "-t", "allowlist", "-T", "show"))
+	fwUseOutputs(t, outputs)
+	recs := fwStream(t)
+	if n := len(recordsByKind(recs, "collection_error")); n != 1 {
+		t.Errorf("collection_error records = %d, want 1 for the failed tables query", n)
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	if !fwPartial(status) {
+		t.Error("partial = false, want true after a pfctl query with no output")
+	}
+	if n := len(recordsByKind(recs, "pf_query")); n != 5 {
+		t.Errorf("pf_query records = %d, want the 5 other queries", n)
+	}
 }

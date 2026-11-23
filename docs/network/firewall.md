@@ -1,5 +1,6 @@
 ---
 new: true
+alpha: true
 ---
 # Firewall (PF & Application Firewall)
 
@@ -23,9 +24,9 @@ A PF ruleset on disk is not the same as the runtime ruleset. The system loads `p
 
 Kangal keeps the whole bytes of `pf.conf`, of each file in `pf.anchors`, and of each file that a ruleset names with `include`, `load anchor ... from` or `table ... file`. Kangal follows these references to a depth of 8. It never follows a symbolic link: it records the link and its target. Each file record has the stat times. The modification time is the only time evidence for a ruleset edit.
 
-Kangal runs five `socketfilterfw` calls and keeps the whole output of each. It parses the output with lenient patterns. It writes one `alf_app_rule` record for each entry of `--listapps`. Kangal also reads the legacy and the managed ALF plists when they exist. The text output of `socketfilterfw` is not an API, so the raw output always stays on the record.
+Kangal runs five `socketfilterfw` calls and keeps the whole output of each. It parses the output with tolerant patterns. It writes one `alf_app_rule` record for each entry of `--listapps`. Kangal also reads the legacy and the managed ALF plists when they exist. The text output of `socketfilterfw` is not an API, so the raw output always stays on the record.
 
-`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules, `nat` rules and tables of the main ruleset, and for the contents of each table. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Tables inside anchors are not listed. Packet logs, states and Unified Log events are out of scope.
+`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules (all anchors), `nat` rules (all anchors) and tables, and for the contents of each table. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Tables inside anchors are not listed. Packet logs, states and Unified Log events are out of scope. This page is `alpha`. The test host did not run Kangal as root, so the `pfctl` output formats are not tested on a real root run. This includes the `pf_status` and `pf_enabled_duration` values, the `-s Tables` list, and the recursion of `-a '*'` into sub-anchors. Check these on a root run before you rely on them.
 
 ## Record kinds
 
@@ -82,9 +83,9 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 
 ## Data formatting
 
-- **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records.
+- **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records. These records are not a record kind of this module. See the output guide.
 - **Raw bytes.** `content_base64`, `content_sha1` and `content_original_length` hold the whole file bytes. `content` holds the same bytes as text, only when they are valid UTF-8. Command output is text under `<tool>_output` and `<tool>_stderr`. When the bytes are not valid UTF-8, the key has the suffix `_base64` and holds base64 text, and the text key is absent.
-- **Timestamps.** `modified`, `changed` and `birth` are Unix times from the `fstat` of the open file. `<name>_time` is RFC 3339 in UTC. `<name>_raw` is the string `<seconds>.<nine digit nanoseconds>`. A year outside 0 to 9999 gives `<name>_error: "out of range"` and no `<name>_time`.
+- **Timestamps.** `modified`, `changed` and `birth` are Unix times from the `fstat` of the open file. `<name>_time` is RFC 3339 in UTC. `<name>_raw` is the string `<seconds>.<nine digit nanoseconds>`. It is the raw time pair, so a time before 1970 can show a negative seconds value with positive nanoseconds. A year outside 0 to 9999 gives `<name>_error: "out of range"` and no `<name>_time`.
 - **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label. `mode` is the raw `st_mode` integer, and `mode_label` is its text form.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
 - **Relative durations.** `pf_enabled_duration` is text such as `0 days 00:02:03`. It is a time span until now. Kangal does not compute an absolute time from it.
@@ -165,9 +166,9 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 
 ### `data.device`, `data.inode`, `data.uid`, `data.gid`, `data.mode`, `data.mode_label`
 
-**Source:** `fstat` of the open file (`lstat` for a symbolic link)
+**Source:** `fstat` of the open file. Kangal uses `lstat` for a symbolic link, for a file that is not a regular file, and for a file that it could not read
 
-The file identity, owner and mode. `mode` is the raw `st_mode` integer. `mode_label` is for example `-rw-r--r--`.
+The file identity, owner and mode. `mode` is the raw `st_mode` integer. `mode_label` is the Go form of the mode, for example `-rw-r--r--`. A setuid or sticky file has a `u` or `t` prefix, for example `urwxr-xr-x`.
 
 ### `data.modified_time`, `data.modified_raw`, `data.changed_time`, `data.changed_raw`, `data.birth_time`, `data.birth_raw`
 
@@ -221,7 +222,7 @@ The whole stdout and stderr, with no cap. A value that is not valid UTF-8 is und
 
 **Source:** `pfctl -s info`
 
-`pf_status` is the token after `Status:`, for example `Enabled` or `Disabled`. `pf_enabled_duration` is the text after `for`, for example `0 days 00:02:03`. A `Disabled` status does not mean that PF has no loaded rules.
+`pf_status` is the token after `Status:`, for example `Enabled` or `Disabled`. `pf_enabled_duration` is the text after `for`, for example `0 days 00:02:03`. It is absent when the output has no such text. A `Disabled` status does not mean that PF has no loaded rules.
 
 ### `data.global_state`, `data.global_state_label`
 
@@ -251,13 +252,13 @@ The code in `(State = N)`, and its label (see Data formatting).
 
 **Source:** `socketfilterfw --listapps`
 
-`reported_app_count` is the number in the header line `Total number of apps = N`. `unparsed_lines` lists the lines that match no entry pattern. It is absent when all lines match.
+`reported_app_count` is the number in the header line `Total number of apps = N`. `unparsed_lines` lists the lines that match no entry pattern. It is absent when all lines match. `reported_app_count` is absent when the output has no header line. If the header count differs from the number of entries, Kangal sets `partial` (`app_count_mismatch`), and the record has no `parse_error`.
 
 ### `data.parse_error`
 
 **Source:** Derived
 
-The output of the tool or the file did not have the expected form. Kangal keeps the raw output or bytes, so the record is not `partial`. On `alf_query`, the text names the missing value. On a managed Mac, the text `Firewall settings cannot be modified from command line on managed Mac computers.` is the output of a getter, and it gives a `parse_error`. On `pf_query`, the `info` output has no `Status:` line. On `alf_app_rule`, the rule line is missing or is not Allow or Block. On `alf_plist`, the plist did not decode.
+The output of the tool or the file did not have the expected form. Kangal keeps the raw output or bytes, so the record is not `partial`. On `alf_query`, the text names the missing value. On a managed Mac, the text `Firewall settings cannot be modified from command line on managed Mac computers.` can be the output of a getter, and it gives a `parse_error`. Kangal did not see this text on the five getters of the test host. On `pf_query`, the `info` output has no `Status:` line. On `alf_app_rule`, the rule line is missing or is not Allow or Block. On `alf_plist`, the plist did not decode.
 
 ### `data.entry_index`, `data.application`, `data.rule`, `data.allowed`, `data.entry_lines`
 
@@ -353,7 +354,7 @@ The `pfctl` queries that Kangal did not run because `pfctl -s info` failed. The 
 
 **Source:** Derived
 
-The tables for which Kangal did not run `-T show`, because one tool run is limited to 4096 runs. This counter sets `partial`.
+The tables for which Kangal did not run `-T show`, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
 
 ### `data.alf_queries_unparsed_count`
 
@@ -381,7 +382,7 @@ The `pf_query` records of `-s info` that have no `Status:` line. Kangal keeps th
 
 ## Example output
 
-The first record is a full `pf_config_file` record from a macOS 26 host with the stock ruleset. The `content` and `content_base64` values are shortened. The `hostname`, `collection_id`, `device` and `inode` values are replaced. The `file_references` entry has the outcome `duplicate`, because the `pf.anchors` listing already holds the file.
+The first record is a full `pf_config_file` record from a macOS 26 host with the stock ruleset. The `content` and `content_base64` values are shortened. The `hostname` and `collection_id` values are replaced. The `file_references` entry has the outcome `duplicate`, because the `pf.anchors` listing already holds the file.
 
 ```json
 {
@@ -475,7 +476,7 @@ The next excerpt shows the `data` object of the `alf_app_rule` record for the fi
 }
 ```
 
-This `collection_error` record is from a run without root. It shows the cause `root`. The same run has `pf_queries_skipped: 5` and `partial: true`. The envelope fields are as in the first example. Only the `data` object is shown.
+This `collection_error` record is from a run without root. It shows the failed `pfctl` call. The cause `root` is in the run summary. The same run has `pf_queries_skipped: 5` and `partial: true`. The envelope fields are as in the first example. Only the `data` object is shown.
 
 ```json
 {

@@ -21,8 +21,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/safefile"
 )
 
@@ -149,13 +147,6 @@ func firewallStatOf(info fs.FileInfo) (firewallStat, bool) {
 			modified: [2]int64{s.Mtimespec.Sec, s.Mtimespec.Nsec},
 			changed:  [2]int64{s.Ctimespec.Sec, s.Ctimespec.Nsec},
 			birthd:   [2]int64{s.Birthtimespec.Sec, s.Birthtimespec.Nsec},
-		}, true
-	case *unix.Stat_t:
-		return firewallStat{
-			dev: int64(s.Dev), ino: s.Ino, uid: s.Uid, gid: s.Gid, mode: s.Mode,
-			modified: [2]int64{s.Mtim.Sec, s.Mtim.Nsec},
-			changed:  [2]int64{s.Ctim.Sec, s.Ctim.Nsec},
-			birthd:   [2]int64{s.Btim.Sec, s.Btim.Nsec},
 		}, true
 	}
 	return firewallStat{}, false

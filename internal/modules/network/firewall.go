@@ -339,6 +339,9 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 		data["file_references"] = file.refs
 	}
 	desc := "file modification time of the ruleset file; the last write, not the time pf loaded the rules"
+	if read.state == firewallReadSymlink {
+		desc = "modification time of the symbolic link itself (lstat), not of its target"
+	}
 	if !hasTime {
 		eventTime, desc = r.collectedAt, "collection_time (file modification time unavailable)"
 	}
@@ -388,6 +391,9 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 		r.st.Issue(collection.Issue{Kind: read.stage + "_error", Path: path, Error: read.err.Error()})
 	}
 	desc := "plist file modification time; the last write of the settings, not when they took effect"
+	if read.state == firewallReadSymlink {
+		desc = "modification time of the symbolic link itself (lstat), not of its target"
+	}
 	if !hasTime {
 		eventTime, desc = r.collectedAt, "collection_time (file modification time unavailable)"
 	}
