@@ -13,7 +13,9 @@ import (
 type ImageProtocol int
 
 const (
-	// ImageNone means the terminal cannot draw images: the header is text only.
+	// ImageNone means the terminal cannot draw images: the header shows the
+	// text logo when the terminal is wide enough, and only the details when
+	// it is not.
 	ImageNone ImageProtocol = iota
 	// ImageKitty is the Kitty graphics protocol (kitty, Ghostty, WezTerm).
 	ImageKitty
@@ -23,7 +25,13 @@ const (
 
 // Terminal describes what the display can use on stderr.
 type Terminal struct {
+	// Width and Height are the terminal size in cells. When the size is not
+	// known, they are the 80 x 24 fallback from Size.
 	Width, Height int
+	// WidthKnown is true when the terminal gave its width. When it is false,
+	// the live frame uses the fallback width, but the header has no text
+	// logo.
+	WidthKnown bool
 	// CellAspect is the cell height divided by the cell width. 0 means not
 	// known; the display then uses 2.
 	CellAspect float64

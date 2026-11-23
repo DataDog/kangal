@@ -2,10 +2,11 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 // Package progress draws the collect --progress display on stderr. The
-// display has a header with the run details and, when the terminal can draw
-// images, the Kangal logo. Then it has one line for each shared source and
-// module, the last log lines with -v, a progress bar and a legend. It never
-// writes records or stdout.
+// display has a header with the Kangal logo and the run details. The logo is
+// an image when the terminal can draw images, and text when it cannot and is
+// wide enough. In a narrower terminal, the header has only the details. Then
+// it has one line for each shared source and module, the last log lines with
+// -v, a progress bar and a legend. It never writes records or stdout.
 package progress
 
 import (
@@ -891,24 +892,19 @@ const subtitle = "macOS Forensics"
 // renderHeader draws the logo with the run details next to it: the title
 // with the version, the subtitle, the host, the collection and the output.
 // The text is centred next to the logo. A long detail wraps in the text
-// column and can go on below the logo.
+// column and can go on below the logo. Without an image protocol, the logo
+// is text: see renderTextHeader.
 func (d *Display) renderHeader() string {
-	cols := logoCols(d.term.CellAspect)
-	textCol := 2 // the text column: after the logo and a space, or after the indent
-	if d.term.Image != ImageNone {
-		textCol = cols + 2
+	if d.term.Image == ImageNone {
+		return d.renderTextHeader()
 	}
-	room := 0 // cells for one detail line; 0 means the width is not known
+	cols := logoCols(d.term.CellAspect)
+	textCol := cols + 2 // the text column: after the logo and a space
+	room := 0           // cells for one detail line; 0 means the width is not known
 	if d.term.Width > 0 {
 		room = d.term.Width - 1 - textCol
 	}
-	details := []string{
-		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, printable(d.header.Version)),
-		d.paint(d.tan(), subtitle),
-	}
-	details = append(details, wrapDetail("host       ", printable(d.header.Host), room)...)
-	details = append(details, wrapDetail("collection ", printable(d.header.CollectionID), room)...)
-	details = append(details, wrapDetail("output     ", printable(d.header.Output), room)...)
+	details := d.headerDetails(room)
 	// Centre the text next to the taller logo. A long path can make the text
 	// taller than the logo; it then goes on below the logo, in the same
 	// column.
@@ -940,15 +936,91 @@ func (d *Display) renderHeader() string {
 		for i := 0; i < rows; i++ {
 			fmt.Fprintf(&b, "\r\x1b[%dC %s\n", cols+1, detail(i))
 		}
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+// headerDetails returns the header text lines. A long detail wraps to fit
+// room cells, as wrapDetail does.
+func (d *Display) headerDetails(room int) []string {
+	details := []string{
+		d.paint(bold+d.tan(), "Kangal") + " " + d.paint(grey, printable(d.header.Version)),
+		d.paint(d.tan(), subtitle),
+	}
+	details = append(details, wrapDetail("host       ", printable(d.header.Host), room)...)
+	details = append(details, wrapDetail("collection ", printable(d.header.CollectionID), room)...)
+	details = append(details, wrapDetail("output     ", printable(d.header.Output), room)...)
+	return details
+}
+
+// textIndent is the indent of the text header and of the text logo.
+const textIndent = "  "
+
+// textGap is the space between the text logo and the details.
+const textGap = "  "
+
+// renderTextHeader draws the header for a terminal without an image
+// protocol. When the text logo, the gap and the details fit the width, the
+// logo is on the left and the details are on the right, centred as in the
+// image header. When only the logo fits, the logo is above the details. In
+// a narrower terminal, or when the width is not known, the header has the
+// details only.
+func (d *Display) renderTextHeader() string {
+	var b strings.Builder
+	art := strings.Split(textLogo, "\n")
+	width := d.term.Width
+	if !d.term.WidthKnown {
+		width = 0 // the fallback width is a guess: no text logo
+	}
+	sideCol := len(textIndent) + textLogoWidth + len(textGap)
+	switch {
+	case width > 0 && fitsRoom(d.headerDetails(width-1-sideCol), width-1-sideCol):
+		details := d.headerDetails(width - 1 - sideCol)
+		top := max((textLogoHeight-len(details))/2, 0)
+		rows := max(textLogoHeight, top+len(details))
+		for row := 0; row < rows; row++ {
+			logo := strings.Repeat(" ", textLogoWidth)
+			if row < textLogoHeight {
+				logo = d.paint(d.tan(), art[row])
+			}
+			line := textIndent + logo
+			if i := row - top; i >= 0 && i < len(details) {
+				line += textGap + details[i]
+			}
+			b.WriteString(line + "\n")
+		}
+	case width > 0 && len(textIndent)+textLogoWidth <= width-1:
+		for _, row := range art {
+			b.WriteString(textIndent + d.paint(d.tan(), row) + "\n")
+		}
+		for _, text := range d.headerDetails(width - 1 - len(textIndent)) {
+			b.WriteString(textIndent + text + "\n")
+		}
 	default:
-		// Without an image protocol, the header is text only: a logo of
-		// 7 rows in block characters does not show the shape.
-		for _, text := range details {
-			b.WriteString("  " + text + "\n")
+		room := 0 // 0 means the width is not known: the terminal wraps a long line
+		if width > 0 {
+			room = width - 1 - len(textIndent)
+		}
+		for _, text := range d.headerDetails(room) {
+			b.WriteString(textIndent + text + "\n")
 		}
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// fitsRoom reports whether each line is at most room cells wide.
+func fitsRoom(lines []string, room int) bool {
+	if room <= 0 {
+		return false
+	}
+	for _, line := range lines {
+		if lineWidth(line) > room {
+			return false
+		}
+	}
+	return true
 }
 
 // wrapDetail returns label and value as one or more header lines that fit

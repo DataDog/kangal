@@ -280,9 +280,12 @@ exits with status 1, and writes no output.
 
 `--progress` (`-p`) shows the run details and the live state of each
 module on stderr. When the terminal can draw images, the header also shows
-the Kangal logo. The display works only when stderr is a terminal. It does
-not change the records, stdout or the exit code. `NO_COLOR` turns off the
-colour and the logo.
+the Kangal logo. When the terminal cannot draw images and is wide enough, the
+header shows the Kangal name in large text characters. When the terminal is
+not wide enough, or its width is not known, the header shows only the run
+details. The display works only when stderr is
+a terminal. It does not change the records, stdout or the exit code.
+`NO_COLOR` turns off the colour and the logo image. The text logo stays.
 
 - Each row shows a symbol: `○` pending, `◐` running (the circle turns),
   `✓` done, `!` partial and `✗` failed. A module is partial when its
