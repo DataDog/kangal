@@ -839,22 +839,29 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 // unsupported_pages_truncated_skipped, with an issue.
 //
 // A gzip_header or gzip_stream failure stops the parser after the bytes it
-// consumed, which can be less than the journal. The record then keeps the
-// whole journal, read again from the same open source. A failed read keeps the
-// consumed evidence and the record is partial.
+// consumed, which can be less than the journal. The record then keeps an
+// excerpt of the journal, read again from the same open source, of at most
+// fseventsRawExcerptLimit bytes. A journal that fits is complete evidence. A
+// larger journal keeps the first fseventsRawExcerptLimit bytes and the record
+// is partial. A failed read keeps the consumed evidence and the record is
+// partial.
 func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string, source io.ReaderAt) error {
-	var wholeErr error
+	var excerptErr error
+	var unreadBytes int64
 	if source != nil && (issue.Stage == "gzip_header" || issue.Stage == "gzip_stream") &&
 		(issue.RawTruncated || issue.RawTotalLength != journal.Meta.Size) {
-		whole, err := io.ReadAll(io.NewSectionReader(source, 0, journal.Meta.Size))
-		if err == nil {
-			sum := sha256.Sum256(whole)
-			issue.Raw, issue.RawTotalLength, issue.RawSHA256, issue.RawTruncated = whole, int64(len(whole)), hex.EncodeToString(sum[:]), false
+		excerptSize := max(min(journal.Meta.Size, fseventsRawExcerptLimit), 0)
+		excerpt := make([]byte, excerptSize)
+		if _, err := io.ReadFull(io.NewSectionReader(source, 0, excerptSize), excerpt); err == nil {
+			sum := sha256.Sum256(excerpt)
+			issue.Raw, issue.RawTotalLength, issue.RawSHA256 = excerpt, excerptSize, hex.EncodeToString(sum[:])
+			unreadBytes = journal.Meta.Size - excerptSize
+			issue.RawTruncated = unreadBytes > 0
 		} else {
-			wholeErr = fmt.Errorf("read the whole journal: %w", err)
+			excerptErr = fmt.Errorf("read the journal excerpt: %w", err)
 		}
 	}
-	rawComplete := wholeErr == nil && !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
+	rawComplete := excerptErr == nil && !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
 	switch {
 	case issue.RecordKind == "unsupported_page" && rawComplete:
 		c.stats.unsupported++
@@ -889,7 +896,7 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 	if len(issue.Raw) > 0 {
 		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(preview)
 		data["raw_preview_length"] = len(preview)
-		if rawComplete {
+		if rawComplete || unreadBytes > 0 {
 			data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
 		}
 	}
@@ -899,8 +906,12 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 	if !rawComplete {
 		data["evidence_partial"] = true
 		message := fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength)
-		if wholeErr != nil {
-			message = fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v", issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, wholeErr)
+		switch {
+		case excerptErr != nil:
+			message = fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v", issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, excerptErr)
+		case unreadBytes > 0:
+			message = fmt.Sprintf("%s: %s; the record keeps the first %d of %d journal bytes; %d bytes are not read (%d-byte raw diagnostic excerpt limit)",
+				issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, unreadBytes, fseventsRawExcerptLimit)
 		}
 		c.st.Issue(collection.Issue{
 			Kind:  issue.RecordKind + "_raw_truncated",

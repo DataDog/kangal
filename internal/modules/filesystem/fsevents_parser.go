@@ -30,6 +30,9 @@ const (
 	fseventsPageLimit    = 64 << 20
 	fseventsPreviewLimit = 4 << 10
 	consumeBufferSize    = 64 << 10
+	// fseventsRawExcerptLimit is the BOUNDS "Raw diagnostic excerpt" row: the
+	// journal bytes a gzip_header or gzip_stream diagnostic reads and keeps.
+	fseventsRawExcerptLimit = 64 << 10
 )
 
 type dlsVersion uint8

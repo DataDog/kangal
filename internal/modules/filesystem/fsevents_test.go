@@ -1955,56 +1955,77 @@ func (r tailFailReader) ReadAt(p []byte, offset int64) (int, error) {
 	return n, errors.New("tail read failure")
 }
 
-// largeGZIPFailureJournals returns journals larger than the parser's first
-// buffered read that fail at gzip_header and at gzip_stream.
-func largeGZIPFailureJournals(t *testing.T) map[string][]byte {
+// gzipFailureJournals returns journals of more than minSize bytes that fail
+// at gzip_header and at gzip_stream.
+func gzipFailureJournals(t *testing.T, minSize int) map[string][]byte {
 	t.Helper()
-	invalidHeader := bytes.Repeat([]byte("not a gzip journal "), 500)
+	line := []byte("not a gzip journal ")
+	invalidHeader := bytes.Repeat(line, minSize/len(line)+1)
 	var payload []byte
-	for i := range 400 {
-		sum := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, uint64(i)))
-		payload = appendTestEvent(payload, "/private/tmp/"+hex.EncodeToString(sum[:]), uint64(i+1))
-	}
-	compressed := gzipForTest(t, makeTestPage("1SLD", payload))
-	// Remove the gzip trailer. All pages decode, then the stream ends early.
-	truncatedStream := compressed[:len(compressed)-8]
-	for name, content := range map[string][]byte{"gzip_header": invalidHeader, "gzip_stream": truncatedStream} {
-		if len(content) <= 2*fseventsPreviewLimit {
-			t.Fatalf("%s journal is %d bytes, want more than %d", name, len(content), 2*fseventsPreviewLimit)
+	var truncatedStream []byte
+	for i := 0; len(truncatedStream) <= minSize; i++ {
+		for j := range 400 {
+			sum := sha256.Sum256(binary.LittleEndian.AppendUint64(nil, uint64(i*400+j)))
+			payload = appendTestEvent(payload, "/private/tmp/"+hex.EncodeToString(sum[:]), uint64(i*400+j+1))
 		}
+		compressed := gzipForTest(t, makeTestPage("1SLD", payload))
+		// Remove the gzip trailer. All pages decode, then the stream ends early.
+		truncatedStream = compressed[:len(compressed)-8]
 	}
 	return map[string][]byte{"gzip_header": invalidHeader, "gzip_stream": truncatedStream}
 }
 
+// largeGZIPFailureJournals returns journals larger than the parser's first
+// buffered read and smaller than the raw diagnostic excerpt limit.
+func largeGZIPFailureJournals(t *testing.T) map[string][]byte {
+	t.Helper()
+	journals := gzipFailureJournals(t, 2*fseventsPreviewLimit)
+	for name, content := range journals {
+		if len(content) >= fseventsRawExcerptLimit {
+			t.Fatalf("%s journal is %d bytes, want less than %d", name, len(content), fseventsRawExcerptLimit)
+		}
+	}
+	return journals
+}
+
+// collectGZIPFailure parses one journal and returns the status and the
+// diagnostics of stage.
+func collectGZIPFailure(t *testing.T, stage string, size int64, source io.ReaderAt) (types.Record, []types.Record) {
+	t.Helper()
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: size}}
+	store := storeInfo{}
+	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finish(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, byKind := splitModuleRecords(t, records)
+	var diagnostics []types.Record
+	for _, record := range byKind["malformed_record"] {
+		if record.Data["stage"] == stage {
+			diagnostics = append(diagnostics, record)
+		}
+	}
+	if len(diagnostics) != 2 {
+		t.Fatalf("%s diagnostics = %d, want one per pass", stage, len(diagnostics))
+	}
+	return status, diagnostics
+}
+
 // TestGZIPFailureKeepsWholeJournal checks that a gzip_header or gzip_stream
-// diagnostic keeps every byte of a journal larger than the first parser read,
-// so the record is complete evidence and partial stays false (R4).
+// diagnostic keeps every byte of a journal larger than the first parser read
+// and within the raw diagnostic excerpt limit, so the record is complete
+// evidence and partial stays false (R4).
 func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
 	for stage, content := range largeGZIPFailureJournals(t) {
 		t.Run(stage, func(t *testing.T) {
-			var records []types.Record
-			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
-				records = append(records, record)
-				return nil
-			})
-			journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
-			store := storeInfo{}
-			if _, err := c.parseJournal(t.Context(), &store, &journal, nil, bytes.NewReader(content)); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.finish(t.Context(), nil, nil); err != nil {
-				t.Fatal(err)
-			}
-			status, byKind := splitModuleRecords(t, records)
-			var diagnostics []types.Record
-			for _, record := range byKind["malformed_record"] {
-				if record.Data["stage"] == stage {
-					diagnostics = append(diagnostics, record)
-				}
-			}
-			if len(diagnostics) != 2 {
-				t.Fatalf("%s diagnostics = %d, want one per pass", stage, len(diagnostics))
-			}
+			status, diagnostics := collectGZIPFailure(t, stage, int64(len(content)), bytes.NewReader(content))
 			sum := sha256.Sum256(content)
 			for _, record := range diagnostics {
 				data := record.Data
@@ -2023,6 +2044,54 @@ func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
 				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want false/0", status.Data["partial"], status.Data["malformed_truncated_skipped"])
 			}
 		})
+	}
+}
+
+// TestGZIPFailureKeepsBoundedExcerpt checks that a gzip_header or gzip_stream
+// diagnostic of a journal larger than the raw diagnostic excerpt limit keeps
+// the first fseventsRawExcerptLimit bytes and is partial, with an issue that
+// names the unread byte count.
+func TestGZIPFailureKeepsBoundedExcerpt(t *testing.T) {
+	for stage, content := range gzipFailureJournals(t, fseventsRawExcerptLimit+1000) {
+		t.Run(stage, func(t *testing.T) {
+			status, diagnostics := collectGZIPFailure(t, stage, int64(len(content)), bytes.NewReader(content))
+			excerpt := content[:fseventsRawExcerptLimit]
+			sum := sha256.Sum256(excerpt)
+			for _, record := range diagnostics {
+				data := record.Data
+				if data["raw_length"] != int64(fseventsRawExcerptLimit) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+					data["raw_b64"] != base64.StdEncoding.EncodeToString(excerpt) || data["journal_size"] != int64(len(content)) {
+					t.Errorf("diagnostic raw_length/journal_size = %v/%v, want the first %d bytes of %d", data["raw_length"], data["journal_size"], fseventsRawExcerptLimit, len(content))
+				}
+				if data["evidence_partial"] != true || data["raw_preview_truncated"] != true {
+					t.Errorf("evidence_partial/raw_preview_truncated = %v/%v, want true/true", data["evidence_partial"], data["raw_preview_truncated"])
+				}
+			}
+			if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
+				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+			}
+			unread := fmt.Sprintf("%d bytes are not read", len(content)-fseventsRawExcerptLimit)
+			if issues := fmt.Sprint(status.Data["source_issues"]); !strings.Contains(issues, unread) || !strings.Contains(issues, "malformed_record_raw_truncated") {
+				t.Errorf("source_issues = %v, want malformed_record_raw_truncated with %q", issues, unread)
+			}
+		})
+	}
+}
+
+// TestGZIPFailureExcerptReadIsBounded checks that the diagnostic of a large
+// journal never reads past the raw diagnostic excerpt limit: the source fails
+// any read past it, and the record still keeps the excerpt without that error.
+func TestGZIPFailureExcerptReadIsBounded(t *testing.T) {
+	content := bytes.Repeat([]byte("not a gzip journal "), 4*fseventsRawExcerptLimit/19)
+	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsRawExcerptLimit}
+	status, diagnostics := collectGZIPFailure(t, "gzip_header", int64(len(content)), source)
+	for _, record := range diagnostics {
+		if record.Data["raw_length"] != int64(fseventsRawExcerptLimit) || record.Data["evidence_partial"] != true {
+			t.Errorf("raw_length/evidence_partial = %v/%v, want %d/true", record.Data["raw_length"], record.Data["evidence_partial"], fseventsRawExcerptLimit)
+		}
+	}
+	if issues := fmt.Sprint(status.Data["source_issues"]); strings.Contains(issues, "tail read failure") {
+		t.Errorf("source_issues = %v, want no read past the excerpt limit", issues)
 	}
 }
 

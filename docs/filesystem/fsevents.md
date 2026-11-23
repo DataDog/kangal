@@ -660,7 +660,7 @@ For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offse
 
 UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
 
-For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file. Then `raw_length` equals `journal_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
+For `gzip_header` and `gzip_stream`, the evidence is the compressed journal from its start. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file, up to the 64 KiB raw diagnostic excerpt limit. Kangal does not read past that limit. A journal of 64 KiB or less is complete: `raw_length` equals `journal_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. A larger journal keeps its first 64 KiB: `raw_length` is 65,536, `raw_sha256` and `raw_b64` cover only those bytes, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue that gives the number of bytes not read. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
 
 For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic hashes the full remaining decompressed span and retains a bounded preview. It does not claim that a valid-looking later page was safely resynchronized or parsed.
 
@@ -688,7 +688,7 @@ Number of bytes in the preview. The preview has a limit of 4 KiB.
 
 **Source:** Raw malformed or unsupported bytes
 
-True when the preview is shorter than the captured evidence. Otherwise, Kangal does not include this field. It does not show whether the full journal was read. A whole-journal `gzip_header` or `gzip_stream` record can have this field and also `raw_b64`.
+True when the preview is shorter than the captured evidence. Otherwise, Kangal does not include this field. It does not show whether the full journal was read. A `gzip_header` or `gzip_stream` record can have this field and also `raw_b64`.
 
 ### `data.raw_b64`
 
@@ -696,7 +696,7 @@ True when the preview is shorter than the captured evidence. Otherwise, Kangal d
 
 Base64 string for captured bytes when the collector marks them untruncated and they fit the preview. It duplicates `raw_preview_b64` in that case. The two fields serve different uses: bounded display versus extraction of the captured value. Absence means a complete captured-value export is not available.
 
-On a `gzip_header` or `gzip_stream` record, `raw_b64` holds the whole journal, with no size limit. A large record is split into linked output chunks by the output writer.
+On a `gzip_header` or `gzip_stream` record, `raw_b64` holds the journal bytes that Kangal read, at most 64 KiB. If `raw_length` is less than `journal_size`, `raw_b64` holds only the start of the journal and the record has `evidence_partial: true`.
 
 **Collection status**
 
