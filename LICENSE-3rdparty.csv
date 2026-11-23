@@ -8,6 +8,7 @@ geist-font,https://github.com/vercel/geist-font,OFL-1.1,Copyright 2024 The Geist
 ghp-import,https://github.com/c-w/ghp-import,Apache-2.0,Copyright [2020] [Paul Davis <paul.joseph.davis@gmail.com>]
 gitdb,https://github.com/gitpython-developers/gitdb,BSD-3-Clause,"Copyright (C) 2010, 2011 Sebastian Thiel and contributors"
 github.com/dustin/go-humanize,https://github.com/dustin/go-humanize,MIT,Copyright (c) 2005-2008  Dustin Sallings <dustin@spy.net>
+github.com/golang/snappy,https://github.com/golang/snappy,BSD-3-Clause,Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
 github.com/google/uuid,https://github.com/google/uuid,BSD-3-Clause,"Copyright (c) 2009,2014 Google Inc. All rights reserved."
 github.com/inconshreveable/mousetrap,https://github.com/inconshreveable/mousetrap,Apache-2.0,Copyright 2022 Alan Shreve (@inconshreveable)
 github.com/mattn/go-colorable,https://github.com/mattn/go-colorable,MIT,Copyright (c) 2016 Yasuhiro Matsumoto
