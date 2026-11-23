@@ -1091,3 +1091,30 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 		}
 	})
 }
+
+func TestSearchListCommandSetsOwnerHomeForSameUser(t *testing.T) {
+	t.Setenv("HOME", "/Users/someone-else")
+	owner := keychainUser{Username: "root", UID: 0, Home: "/var/root"}
+	cmd := searchListCommand(t.Context(), "/usr/local/bin/kangal", 0, owner)
+	if len(cmd.Args) != 2 || cmd.Args[1] != searchListArg {
+		t.Fatalf("args = %q, want the executable and %q", cmd.Args, searchListArg)
+	}
+	var homes []string
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "HOME=") {
+			homes = append(homes, kv)
+		}
+	}
+	if len(homes) != 1 || homes[0] != "HOME=/var/root" {
+		t.Fatalf("HOME entries = %q, want exactly HOME=/var/root (sudo keeps the caller's HOME)", homes)
+	}
+}
+
+func TestSearchListCommandUsesSudoForOtherUser(t *testing.T) {
+	owner := keychainUser{Username: "alice", UID: 501, Home: "/Users/alice"}
+	cmd := searchListCommand(t.Context(), "/usr/local/bin/kangal", 0, owner)
+	want := []string{"/usr/bin/sudo", "-n", "-H", "-u", "#501", "--", "/usr/local/bin/kangal", searchListArg}
+	if !slices.Equal(cmd.Args, want) {
+		t.Fatalf("args = %q, want %q", cmd.Args, want)
+	}
+}

@@ -823,6 +823,26 @@ func RunKeychainHelper(args []string, output io.Writer) (bool, error) {
 	return true, writeSearchList(output)
 }
 
+// searchListCommand builds the search-list helper command for owner. For
+// another user it uses sudo -H, which sets HOME to that user's home. For
+// the user Kangal runs as, it sets HOME to owner's home: macOS sudo keeps
+// the caller's HOME, and Security.framework reads the search list from
+// HOME, so root would otherwise report the caller's keychains.
+func searchListCommand(ctx context.Context, executable string, euid uint64, owner keychainUser) *exec.Cmd {
+	if euid != owner.UID {
+		return exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
+	}
+	cmd := exec.CommandContext(ctx, executable, searchListArg)
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env, "HOME="+owner.Home)
+	return cmd
+}
+
 func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSearchListResult, error) {
 	callCtx, cancel := context.WithTimeout(ctx, keychainDiscoveryTimeout)
 	defer cancel()
@@ -830,12 +850,7 @@ func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSe
 	if err != nil {
 		return configuredSearchListResult{}, fmt.Errorf("resolve kangal executable: %w", err)
 	}
-	var cmd *exec.Cmd
-	if uint64(os.Geteuid()) == owner.UID {
-		cmd = exec.CommandContext(callCtx, executable, searchListArg)
-	} else {
-		cmd = exec.CommandContext(callCtx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
-	}
+	cmd := searchListCommand(callCtx, executable, uint64(os.Geteuid()), owner)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
