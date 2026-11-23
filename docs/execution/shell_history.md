@@ -4,7 +4,7 @@
 **Evidence type**: Bash/zsh history files + filesystem metadata<br>
 **Default paths**: `~/.bash_history`, `~/.zsh_history`, `~/.bash_sessions/*.history`, `~/.bash_sessions/*.historynew`, `~/.zsh_sessions/*.history`, `~/.zsh_sessions/*.historynew`<br>
 **Source code**: `internal/modules/execution/shell_history.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-23
 
 ## Description
 
@@ -36,6 +36,14 @@ one exact base64 segment of an oversized command's captured source bytes.
 
 One record for each path that the module does not read by design. The path is a symbolic link, a source without the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
 
+A home that is a macOS data vault is also excluded, with the `reason` "protected by macOS (data vault); only its Apple service can read it". The macOS kernel sandbox lets only the Apple service that owns a data vault read it. Root with Full Disk Access also gets a permission error (EPERM). The module does not try to open these known data-vault homes:
+
+- `/var/db/appinstalld` (`_appinstalld`)
+- `/var/db/installcoordinationd` (`_installcoordinationd`)
+- `/var/db/lockdown` (`_usbmuxd`)
+
+These service accounts have the shell `/usr/bin/false`, thus they have no shell history. The module also excludes a different service-account home when its stat or open gives EPERM and Kangal has Full Disk Access. A service-account home is a home outside `/Users`, or a home of an account with a UID below 500. This record also has `data.read_error`. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time and closes it at once. If that open fails for any reason, Kangal does not have confirmed Full Disk Access: an EPERM home is then a read error and sets `partial`. A home in `/Users` of an account with a UID of 500 or more that gives EPERM is always a read error. A data-vault home keeps its accounts in `username` and `data.account_names`, as a home that does not exist does.
+
 ### `collection_error`
 
 one record for each failed source. `source` is the source key in `source_errors` and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that Kangal cannot read has its path as `source` and `path`, and also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When the run finds no home, it ends with `termination: failed`.
@@ -56,6 +64,7 @@ This module adds:
 - [`symlinks_excluded`](#datasymlinks_excluded)
 - [`non_regular_excluded`](#datanon_regular_excluded)
 - [`homes_excluded`](#datahomes_excluded)
+- [`data_vault_homes_excluded`](#datadata_vault_homes_excluded)
 
 `source_errors` has an entry under `home_discovery` when home discovery fails. It also has an entry under the path of each home or session directory that Kangal cannot read. A history file that Kangal cannot read is one item: its anchor has `evidence_partial: true`, and `source_issues` has an entry with the path.
 
@@ -99,13 +108,13 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 **Source:** Directory Services account name
 
-Account that has the home that Kangal inspects. On the `excluded_entry` record of a home that does not exist, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
+Account that has the home that Kangal inspects. On the `excluded_entry` record of a home that does not exist or of a data-vault home, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
 
 ### `data.account_names`
 
 **Source:** Directory Services account names
 
-Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records, and on the `excluded_entry` record of a home that does not exist. Use this field when `username` is empty because a home is shared.
+Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records, and on the `excluded_entry` record of a home that does not exist or of a data-vault home. Use this field when `username` is empty because a home is shared.
 
 ### `collected`
 
@@ -321,7 +330,7 @@ Latest recovered command timestamp in UTC RFC3339Nano. Omitted when no entry is 
 
 **Source:** Derived — filesystem error
 
-Open, stat, directory-read, or file-read error. On a partial readable file, it accompanies recovered evidence. On a metadata-only anchor, content was not read.
+Open, stat, directory-read, or file-read error. On a partial readable file, it accompanies recovered evidence. On a metadata-only anchor, content was not read. On the `excluded_entry` record of a data-vault home, it is the EPERM error of the read attempt.
 
 ### `data.integrity_issues`
 
@@ -587,6 +596,12 @@ Count of non-regular sources surfaced as metadata but not read. Each one also ha
 
 Count of account homes, or their parent directories, that do not exist. Directory Services can list a home path that does not exist on disk. Each one has an `excluded_entry` record. It does not set `partial`.
 
+### `data.data_vault_homes_excluded`
+
+**Source:** Derived — discovered account homes
+
+Count of account homes that are macOS data vaults. It counts the known data-vault homes, and each other service-account home that gives EPERM while Kangal has Full Disk Access. Each one has an `excluded_entry` record. It does not set `partial`. See [`excluded_entry`](#excluded_entry).
+
 ### `data`
 
 **Source:** Module output
@@ -653,6 +668,7 @@ A run of the same shape ends with this status record. The example does not show 
   "data": {
     "command_chunks_emitted": 0,
     "commands_emitted": 2023,
+    "data_vault_homes_excluded": 3,
     "discovery_source": "dscl",
     "evidence_partial_emitted": 1,
     "history_files_emitted": 4,

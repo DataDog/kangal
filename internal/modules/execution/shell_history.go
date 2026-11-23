@@ -103,6 +103,96 @@ type shellHistoryHomeResolver func(context.Context) ([]shellHistoryHome, string,
 
 type shellHistoryModule struct {
 	resolveHomes shellHistoryHomeResolver
+	access       shellHistoryAccess
+}
+
+// shellHistoryAccess holds the filesystem and privacy functions that the
+// module uses for a home. A zero field uses the default. Tests replace them.
+type shellHistoryAccess struct {
+	openDirectory  func(context.Context, string) (*os.File, error)
+	openHomeAt     func(dirfd int, name string, flags int, mode uint32) (int, error)
+	fullDiskAccess func() bool
+	usersRoot      string
+}
+
+func (access shellHistoryAccess) withDefaults() shellHistoryAccess {
+	if access.openDirectory == nil {
+		access.openDirectory = openShellHistoryDirectoryPath
+	}
+	if access.openHomeAt == nil {
+		access.openHomeAt = unix.Openat
+	}
+	if access.fullDiskAccess == nil {
+		access.fullDiskAccess = collection.HasFullDiskAccess
+	}
+	if access.usersRoot == "" {
+		access.usersRoot = "/Users"
+	}
+	return access
+}
+
+// shellHistoryDataVaultHomes are the homes of macOS service accounts that are
+// macOS data vaults. The kernel sandbox lets only the owning Apple daemon read
+// a data vault: root with Full Disk Access also gets EPERM. These accounts
+// have the shell /usr/bin/false and no shell history. The module does not try
+// to open these homes.
+var shellHistoryDataVaultHomes = []string{
+	"/var/db/appinstalld",          // _appinstalld
+	"/var/db/installcoordinationd", // _installcoordinationd
+	"/var/db/lockdown",             // _usbmuxd
+}
+
+const (
+	shellHistoryDataVaultReason  = "protected by macOS (data vault); only its Apple service can read it"
+	shellHistoryDataVaultCounter = "data_vault_homes_excluded"
+	// shellHistoryServiceMaxUID is the first UID of a macOS user account.
+	// An account with a lower UID is a service account.
+	shellHistoryServiceMaxUID = 500
+)
+
+func isShellHistoryDataVaultHome(path string) bool {
+	path = shellHistoryCanonicalDirectoryPath(filepath.Clean(path))
+	for _, vault := range shellHistoryDataVaultHomes {
+		if path == shellHistoryCanonicalDirectoryPath(vault) {
+			return true
+		}
+	}
+	return false
+}
+
+// isShellHistoryServiceHome tells if a home belongs to a service account: the
+// home is outside the users root, or an account of the home has a UID below
+// 500.
+func isShellHistoryServiceHome(home shellHistoryHome, usersRoot string) bool {
+	root := filepath.Clean(usersRoot) + string(filepath.Separator)
+	if !strings.HasPrefix(filepath.Clean(home.path)+string(filepath.Separator), root) {
+		return true
+	}
+	for _, name := range home.accountNames {
+		account, err := user.Lookup(name)
+		if err != nil {
+			continue
+		}
+		if uid, err := strconv.Atoi(account.Uid); err == nil && uid < shellHistoryServiceMaxUID {
+			return true
+		}
+	}
+	return false
+}
+
+// excludeShellHistoryDataVaultHome records a data-vault home as an
+// excluded_entry. sourceErr is the error of the read attempt or nil.
+func excludeShellHistoryDataVaultHome(home shellHistoryHome, sourceErr error, state *shellHistoryRunState) error {
+	fields := map[string]any{}
+	if len(home.accountNames) > 0 {
+		fields["account_names"] = slices.Clone(home.accountNames)
+	}
+	if sourceErr != nil {
+		fields["read_error"] = sourceErr.Error()
+	}
+	return state.st.Exclude(collection.Exclusion{
+		Counter: shellHistoryDataVaultCounter, Path: home.path, Reason: shellHistoryDataVaultReason, Username: home.recordUsername(), Fields: fields,
+	})
 }
 
 var _ registry.Module = shellHistoryModule{}
@@ -136,6 +226,7 @@ type shellHistoryStats struct {
 type shellHistoryRunState struct {
 	collectedAt time.Time
 	hostname    string
+	access      shellHistoryAccess
 	stats       shellHistoryStats
 	// st counts every record and writes the collection status.
 	st *collection.Status
@@ -149,6 +240,7 @@ func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, 
 	state := &shellHistoryRunState{
 		collectedAt: time.Now().UTC(),
 		hostname:    hostname,
+		access:      module.access.withDefaults(),
 	}
 	state.st = collection.NewStatus(collection.StatusEnvelope{
 		Module:      shellHistoryModuleName,
@@ -242,13 +334,16 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 }
 
 func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *shellHistoryRunState, emit func(types.Record) error) error {
+	if isShellHistoryDataVaultHome(home.path) {
+		return excludeShellHistoryDataVaultHome(home, nil, state)
+	}
 	if !filepath.IsAbs(home.path) {
 		err := fmt.Errorf("home path is not absolute: %q", home.path)
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, nil, "invalid_path", err, state, emit)
 	}
 	parentPath := filepath.Dir(home.path)
 	name := filepath.Base(home.path)
-	parentDir, err := openShellHistoryDirectoryPath(ctx, parentPath)
+	parentDir, err := state.access.openDirectory(ctx, parentPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return excludeShellHistoryHome(home, "the parent directory of the home does not exist", state)
 	}
@@ -286,7 +381,7 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, &metadata, "non_regular", nil, state, emit)
 	}
 
-	homeFD, openErr := unix.Openat(int(parentDir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	homeFD, openErr := state.access.openHomeAt(int(parentDir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if openErr != nil {
 		reason := "open_error"
 		if errors.Is(openErr, unix.ELOOP) {
@@ -825,6 +920,13 @@ func parseShellHistoryContext(ctx context.Context, shell string, data []byte, vi
 // gets a collection_error record. A failed history file is one item and gets
 // an issue.
 func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path string, metadata *shellHistoryFileMetadata, reason string, sourceErr error, state *shellHistoryRunState, emit func(types.Record) error) error {
+	// With Full Disk Access, EPERM on a service-account home comes from a
+	// macOS data vault. Without Full Disk Access it is a privacy denial and
+	// stays a failure.
+	if sourceType == shellHistorySourceHomeDirectory && errors.Is(sourceErr, unix.EPERM) &&
+		isShellHistoryServiceHome(home, state.access.usersRoot) && state.access.fullDiskAccess() {
+		return excludeShellHistoryDataVaultHome(home, sourceErr, state)
+	}
 	state.stats.filesEmitted++
 	data := map[string]any{
 		"record_kind":      shellHistoryKindFile,
@@ -1123,6 +1225,7 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 	st.Add("symlinks_excluded", 0)
 	st.Add("non_regular_excluded", 0)
 	st.Add("homes_excluded", 0)
+	st.Add(shellHistoryDataVaultCounter, 0)
 }
 
 // excludeShellHistoryHome records a home that does not exist as an

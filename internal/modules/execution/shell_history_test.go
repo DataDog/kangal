@@ -1214,3 +1214,91 @@ func TestStatusContractShellHistorySinkFailure(t *testing.T) {
 	m := shellHistoryFixtureModule()
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }
+
+// shellHistoryEPERMModule returns a module whose home open fails with
+// EPERM, with the Full Disk Access result fda and the users root usersRoot.
+func shellHistoryEPERMModule(fda bool, usersRoot string, homes ...shellHistoryHome) shellHistoryModule {
+	module := shellHistoryFixtureModule(homes...)
+	module.access = shellHistoryAccess{
+		openHomeAt: func(int, string, int, uint32) (int, error) {
+			return -1, unix.EPERM
+		},
+		fullDiskAccess: func() bool { return fda },
+		usersRoot:      usersRoot,
+	}
+	return module
+}
+
+func shellHistoryOnlyExcluded(t *testing.T, records []types.Record, path, username string) {
+	t.Helper()
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != shellHistoryDataVaultReason || excluded[0].Username != username {
+		t.Fatalf("excluded_entry records = %#v, want one data-vault record for %s", excluded, path)
+	}
+	if anchors := shellHistoryRecordsByKind(records, shellHistoryKindFile); len(anchors) != 0 {
+		t.Errorf("history_file records = %#v, want none", anchors)
+	}
+	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
+	if len(status) != 1 || status[0].Data["partial"] != false || status[0].Data["data_vault_homes_excluded"] != 1 || status[0].Data["read_errors"] != 0 {
+		t.Fatalf("status = %#v, want not partial with data_vault_homes_excluded 1", status)
+	}
+}
+
+func shellHistoryStatusPartial(t *testing.T, records []types.Record) {
+	t.Helper()
+	if excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind); len(excluded) != 0 {
+		t.Errorf("excluded_entry records = %#v, want none", excluded)
+	}
+	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
+	if len(status) != 1 || status[0].Data["partial"] != true || status[0].Data["read_errors"] != 1 {
+		t.Fatalf("status = %#v, want partial with read_errors 1", status)
+	}
+}
+
+func TestShellHistoryKnownDataVaultHomeIsExcludedWithoutRead(t *testing.T) {
+	for _, path := range []string{"/var/db/appinstalld", "/var/db/installcoordinationd", "/private/var/db/lockdown"} {
+		module := shellHistoryFixtureModule(shellHistoryHome{accountNames: []string{"_svc"}, path: path})
+		opened := false
+		module.access = shellHistoryAccess{
+			openDirectory: func(context.Context, string) (*os.File, error) {
+				opened = true
+				return nil, errors.New("unexpected open")
+			},
+			openHomeAt: func(int, string, int, uint32) (int, error) {
+				opened = true
+				return -1, errors.New("unexpected open")
+			},
+			fullDiskAccess: func() bool { return false },
+		}
+		records := collectShellHistory(t, module)
+		if opened {
+			t.Errorf("%s: the module opened a known data-vault home", path)
+		}
+		shellHistoryOnlyExcluded(t, records, path, "_svc")
+	}
+}
+
+func TestShellHistoryServiceHomeEPERMWithFullDiskAccessIsExcluded(t *testing.T) {
+	homePath := t.TempDir()
+	module := shellHistoryEPERMModule(true, filepath.Join(t.TempDir(), "Users"), shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc")
+}
+
+func TestShellHistoryServiceHomeEPERMWithoutFullDiskAccessIsPartial(t *testing.T) {
+	homePath := t.TempDir()
+	module := shellHistoryEPERMModule(false, filepath.Join(t.TempDir(), "Users"), shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	shellHistoryStatusPartial(t, collectShellHistory(t, module))
+}
+
+func TestShellHistoryUserHomeEPERMWithFullDiskAccessIsPartial(t *testing.T) {
+	usersRoot := t.TempDir()
+	homePath := filepath.Join(usersRoot, "kangaltestuser")
+	if err := os.Mkdir(homePath, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	module := shellHistoryEPERMModule(true, usersRoot, shellHistoryHome{accountNames: []string{"kangaltestuser"}, path: homePath})
+	shellHistoryStatusPartial(t, collectShellHistory(t, module))
+}
