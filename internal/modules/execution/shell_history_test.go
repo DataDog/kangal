@@ -1235,7 +1235,7 @@ func shellHistoryOnlyExcluded(t *testing.T, records []types.Record, path, userna
 		t.Fatalf("Validate: %v", verr)
 	}
 	excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind)
-	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != shellHistoryDataVaultReason || excluded[0].Username != username {
+	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != collection.DataVaultReason || excluded[0].Username != username {
 		t.Fatalf("excluded_entry records = %#v, want one data-vault record for %s", excluded, path)
 	}
 	if anchors := shellHistoryRecordsByKind(records, shellHistoryKindFile); len(anchors) != 0 {

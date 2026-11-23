@@ -131,34 +131,11 @@ func (access shellHistoryAccess) withDefaults() shellHistoryAccess {
 	return access
 }
 
-// shellHistoryDataVaultHomes are the homes of macOS service accounts that are
-// macOS data vaults. The kernel sandbox lets only the owning Apple daemon read
-// a data vault: root with Full Disk Access also gets EPERM. These accounts
-// have the shell /usr/bin/false and no shell history. The module does not try
-// to open these homes.
-var shellHistoryDataVaultHomes = []string{
-	"/var/db/appinstalld",          // _appinstalld
-	"/var/db/installcoordinationd", // _installcoordinationd
-	"/var/db/lockdown",             // _usbmuxd
-}
-
 const (
-	shellHistoryDataVaultReason  = "protected by macOS (data vault); only its Apple service can read it"
-	shellHistoryDataVaultCounter = "data_vault_homes_excluded"
 	// shellHistoryServiceMaxUID is the first UID of a macOS user account.
 	// An account with a lower UID is a service account.
 	shellHistoryServiceMaxUID = 500
 )
-
-func isShellHistoryDataVaultHome(path string) bool {
-	path = shellHistoryCanonicalDirectoryPath(filepath.Clean(path))
-	for _, vault := range shellHistoryDataVaultHomes {
-		if path == shellHistoryCanonicalDirectoryPath(vault) {
-			return true
-		}
-	}
-	return false
-}
 
 // isShellHistoryServiceHome tells if a home belongs to a service account: the
 // home is outside the users root, or an account of the home has a UID below
@@ -191,7 +168,7 @@ func excludeShellHistoryDataVaultHome(home shellHistoryHome, sourceErr error, st
 		fields["read_error"] = sourceErr.Error()
 	}
 	return state.st.Exclude(collection.Exclusion{
-		Counter: shellHistoryDataVaultCounter, Path: home.path, Reason: shellHistoryDataVaultReason, Username: home.recordUsername(), Fields: fields,
+		Counter: collection.DataVaultCounter, Path: home.path, Reason: collection.DataVaultReason, Username: home.recordUsername(), Fields: fields,
 	})
 }
 
@@ -334,7 +311,7 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 }
 
 func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *shellHistoryRunState, emit func(types.Record) error) error {
-	if isShellHistoryDataVaultHome(home.path) {
+	if collection.IsDataVaultHome(home.path) {
 		return excludeShellHistoryDataVaultHome(home, nil, state)
 	}
 	if !filepath.IsAbs(home.path) {
@@ -1225,7 +1202,7 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 	st.Add("symlinks_excluded", 0)
 	st.Add("non_regular_excluded", 0)
 	st.Add("homes_excluded", 0)
-	st.Add(shellHistoryDataVaultCounter, 0)
+	st.Add(collection.DataVaultCounter, 0)
 }
 
 // excludeShellHistoryHome records a home that does not exist as an

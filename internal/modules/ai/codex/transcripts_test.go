@@ -1013,3 +1013,37 @@ func TestTranscriptsRecordsASidecarWithoutADatabase(t *testing.T) {
 	}
 	wantCounter(t, statusData(t, recs), "entries_excluded", 1)
 }
+
+// A macOS data-vault home (EPERM even for root with Full Disk Access) is an
+// excluded_entry, and the module does not try to open it.
+func TestTranscriptsExcludesDataVaultHomes(t *testing.T) {
+	home := evalTempDir(t)
+	writeLines(t, rolloutPath(home), sessionMeta)
+	useHomes(t,
+		transcriptsHome{path: "/var/db/lockdown", username: "_usbmuxd", uid: 213},
+		transcriptsHome{path: home, username: testAccount, uid: 501},
+	)
+
+	recs := collectAll(t)
+	var found bool
+	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+		if rec.Data["path"] == "/var/db/lockdown" {
+			found = true
+			if rec.Data["reason"] != collection.DataVaultReason || rec.Username != "_usbmuxd" {
+				t.Errorf("data-vault excluded_entry reason, username = %v, %q", rec.Data["reason"], rec.Username)
+			}
+		}
+	}
+	if !found {
+		t.Error("no excluded_entry for the data-vault home /var/db/lockdown")
+	}
+	for _, rec := range byKind(recs, collection.ErrorRecordKind) {
+		t.Errorf("collection_error %v, want none", rec.Data)
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, collection.DataVaultCounter, 1)
+	wantCounter(t, status, "homes_count", 1)
+	if isPartial(status) {
+		t.Errorf("status is partial, want not partial: %v", status)
+	}
+}

@@ -65,7 +65,7 @@ One JSONL file that Kangal read, emitted after its last line. It has the file me
 
 ### `excluded_entry`
 
-One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. The reasons are: the path is outside the scope of the module (`not collected by this module`), the path is a file under `sessions/` or `archived_sessions/` that is not JSONL (`not a JSONL file`), the path is not a regular file or not a directory (`not a regular file`, `not a directory`), a state database sidecar file with no state database, or the path is a symbolic link. A symbolic link has `symlink_target` and is never followed. A link does not set `partial`.
+One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. The reasons are: the path is outside the scope of the module (`not collected by this module`), the path is a file under `sessions/` or `archived_sessions/` that is not JSONL (`not a JSONL file`), the path is not a regular file or not a directory (`not a regular file`, `not a directory`), a state database sidecar file with no state database, the home is a macOS data vault (`protected by macOS (data vault); only its Apple service can read it`), or the path is a symbolic link. A symbolic link has `symlink_target` and is never followed. A link does not set `partial`.
 
 ### `collection_error`
 
@@ -78,7 +78,7 @@ The last record of the module. It uses the standard fields of the [status record
 This module adds these counters:
 
 - Home discovery: [`data.accounts_excluded`](#dataaccounts_excluded), [`data.homes_excluded`](#datahomes_excluded), [`data.homes_count`](#datahomes_count) and [`data.codex_homes_count`](#datacodex_homes_count).
-- Scope: [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.entries_excluded`](#dataentries_excluded) and [`data.symlinks_excluded`](#datasymlinks_excluded).
+- Scope: [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.entries_excluded`](#dataentries_excluded), [`data.symlinks_excluded`](#datasymlinks_excluded) and [`data.data_vault_homes_excluded`](#datadata_vault_homes_excluded).
 - Records written: [`data.transcript_entries_emitted`](#datatranscript_entries_emitted), [`data.history_entries_emitted`](#datahistory_entries_emitted), [`data.threads_emitted`](#datathreads_emitted) and [`data.jsonl_files_emitted`](#datajsonl_files_emitted).
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
 - Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
@@ -290,6 +290,12 @@ The artifacts that do not exist: `.codex`, `sessions/`, `archived_sessions/`, `h
 **Source:** Derived
 
 The `excluded_entry` records for paths that are outside the scope. It does not set `partial`.
+
+### `data.data_vault_homes_excluded`
+
+**Source:** Derived — discovered account homes
+
+Count of account homes that are macOS data vaults (`/var/db/appinstalld`, `/var/db/installcoordinationd` and `/var/db/lockdown`). Only the owning Apple service can read a data vault: root with Full Disk Access also gets EPERM. Kangal does not try to open these homes. Each one has an `excluded_entry` record. It does not set `partial`.
 
 ### `data.symlinks_excluded`
 

@@ -147,9 +147,10 @@ func newTranscriptsStatus(env transcriptsEnvelope, fn func(types.Record) error) 
 	for _, counter := range []string{
 		"accounts_excluded", "homes_excluded", // ACQ-6; not partial
 		"homes_count", "codex_homes_count", // neutral counts
-		"artifacts_excluded", // absent artifacts; not partial
-		"entries_excluded",   // out-of-scope paths; not partial
-		"symlinks_excluded",  // links that Kangal does not follow; not partial
+		"artifacts_excluded",        // absent artifacts; not partial
+		"entries_excluded",          // out-of-scope paths; not partial
+		"symlinks_excluded",         // links that Kangal does not follow; not partial
+		collection.DataVaultCounter, // macOS data-vault homes; not partial
 		"transcript_entries_emitted", "history_entries_emitted", "threads_emitted", "jsonl_files_emitted",
 		"state_databases_count", "lines_read_count", "blank_lines_count",
 		"unparsed_count",              // lines kept as raw bytes; not partial
@@ -186,6 +187,12 @@ func (m transcriptsModule) collect(ctx context.Context, env transcriptsEnvelope,
 	for _, home := range homes {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		if collection.IsDataVaultHome(home.path) {
+			if err := st.Exclude(collection.Exclusion{Counter: collection.DataVaultCounter, Path: home.path, Reason: collection.DataVaultReason, Username: home.username}); err != nil {
+				return err
+			}
+			continue
 		}
 		st.Add("homes_count", 1)
 		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username}
