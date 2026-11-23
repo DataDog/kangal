@@ -72,10 +72,11 @@ func init() {
 
 	// triage names each module itself (no group references), so that its
 	// list order is explicit: first the live state, then persistence
-	// (forensic/persistence without git_hooks and ide_automation), then user
-	// activity. This order does not make the live modules start first: the
-	// scheduler sets the start order. A test keeps the live and persistence
-	// parts in step with the live and forensic/persistence groups.
+	// (forensic/persistence without git_hooks and ide_automation), then system
+	// history, then user activity. This order does not make the live modules
+	// start first: the scheduler sets the start order. A test keeps the live
+	// and persistence parts in step with the live and forensic/persistence
+	// groups.
 	groups["triage"] = []string{
 		// live
 		"process",
@@ -107,6 +108,8 @@ func init() {
 		"tal_apps_relaunch",
 		"tcc_grants",
 		"vscode_extensions",
+		// system history
+		"install_history",
 		// user activity
 		"chrome_cookies",
 		"chrome_downloads",

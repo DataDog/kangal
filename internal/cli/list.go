@@ -59,7 +59,7 @@ var groupPurposes = map[string]string{
 	"forensic/peripherals": "Attached devices, wireless devices, devices on the local network and open network connections.",
 	"forensic/persistence": "Items that start code or content again without a new user action: at startup, at login, on a schedule, when an app starts, or through browser push.",
 	"live":                 "Live system state: processes, sockets, neighbors and sessions.",
-	"triage":               "First response. It lists live state, then persistence items, then user activity. The scheduler sets the start order.",
+	"triage":               "First response. It lists live state, then persistence items, then install history, then user activity. The scheduler sets the start order.",
 
 	// Categories, from the module package paths.
 	"activity":       "Login and session records.",
@@ -102,6 +102,7 @@ var moduleSummaries = map[string]string{
 	"fsevents":                  "File system change records from FSEvents journals.",
 	"git_hooks":                 "Git hooks in all repositories.",
 	"ide_automation":            "IDE hooks.json and tasks.json files.",
+	"install_history":           "Installer history and package receipts.",
 	"kernel_extensions":         "Kernel extensions and their load status.",
 	"keychain_items":            "Keychain item metadata, without secret values.",
 	"launch_items":              "Launch agents and launch daemons.",

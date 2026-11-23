@@ -244,6 +244,7 @@ func TestTriageGroupListsModulesInOrder(t *testing.T) {
 		want = append(want, name)
 	}
 	want = append(want,
+		"install_history",
 		"chrome_cookies",
 		"chrome_downloads",
 		"chrome_history",

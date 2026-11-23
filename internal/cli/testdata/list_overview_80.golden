@@ -3,7 +3,7 @@ also use the last part, such as -m chrome for browser/chrome. Run kangal list
 <name> to see the details of one name.
 
 Groups:
-  all !!!               45 modules  All modules.
+  all !!!               46 modules  All modules.
   forensic/peripherals   4 modules  (-m peripherals) Attached devices, wireless
                                     devices, devices on the local network and
                                     open network connections.
@@ -13,9 +13,10 @@ Groups:
                                     app starts, or through browser push.
   live                   4 modules  Live system state: processes, sockets,
                                     neighbors and sessions.
-  triage                35 modules  First response. It lists live state, then
-                                    persistence items, then user activity. The
-                                    scheduler sets the start order.
+  triage                36 modules  First response. It lists live state, then
+                                    persistence items, then install history,
+                                    then user activity. The scheduler sets the
+                                    start order.
 
 Categories:
   activity  (-m activity)
@@ -69,6 +70,7 @@ Categories:
     directory_service_plugins  Directory service plug-ins.
     dyld_environment           DYLD environment variables that can insert code.
     emond                      Event Monitor (emond) rules.
+    install_history            Installer history and package receipts.
     kernel_extensions          Kernel extensions and their load status.
     keychain_items             Keychain item metadata, without secret values.
     launch_items               Launch agents and launch daemons.

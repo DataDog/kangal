@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>InstallDate</key>
+	<date>2024-05-06T07:08:09Z</date>
+	<key>InstallPrefixPath</key>
+	<string>/</string>
+	<key>InstallProcessName</key>
+	<string>installer</string>
+	<key>PackageFileName</key>
+	<string>ExampleTool.pkg</string>
+	<key>PackageIdentifier</key>
+	<string>com.example.tool</string>
+	<key>PackageVersion</key>
+	<string>3.4</string>
+	<key>PathACLs</key>
+	<dict>
+		<key>Applications/Example.app</key>
+		<string>!#acl 1 group:AAAAAAAA-AAAA-AAAA-AAAA-000000000050:everyone:12:deny:delete</string>
+	</dict>
+</dict>
+</plist>
