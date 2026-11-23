@@ -1,10 +1,10 @@
-# TCC Privacy Grants & Sudo Usage
+# TCC Privacy Grants
 
 **Category**: system<br>
-**Evidence type**: SQLite + Unified Log<br>
+**Evidence type**: SQLite<br>
 **Default paths**: `/Library/Application Support/com.apple.TCC/TCC.db`, `<user home>/Library/Application Support/com.apple.TCC/TCC.db`<br>
-**Source code**: `internal/modules/system/tcc_sudo.go`<br>
-**Last updated**: 2026-11-20
+**Source code**: `internal/modules/system/tcc_grants.go`<br>
+**Last updated**: 2026-11-23
 
 ## Description
 
@@ -17,8 +17,6 @@ The decision and reason can suggest user consent, an MDM policy or a system defa
 ### What Kangal collects
 
 Kangal reads each accessible TCC database and keeps every column returned by its schema. It emits grant records for `access` and `mdm_overrides`, and row records for other tables with simple names.
-
-Kangal also reads sudo entries from the shared Unified Log source.[^4][^5] A join links a grant to the latest matching sudo command. A command-path join needs an absolute-path client. An acting-user join is a weak match. Neither proves that the granted binary ran. A missing join does not prove that sudo did not run the client.
 
 ## Tables used
 
@@ -38,7 +36,7 @@ The module does not copy a component file larger than 8 MiB, and the scope is `m
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status, errors and chunks use `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind, except status and errors use `record_kind`. Run-level `collection_meta` records are separate.
 
 ### `tcc_grant`
 
@@ -54,35 +52,30 @@ The result for one scope. Once per scope, after its rows.
 
 ### `collection_error`
 
-A source that failed as a whole: a database, `dscl` or the `/Users` listing. The Unified Log is not one of these sources. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`. For a user database, `username` is the scope account name.
+A source that failed as a whole: a database, `dscl` or the `/Users` listing. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`. For a user database, `username` is the scope account name.
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields, and [Unified Log status keys](../output/status-record.md#unified-log-status-keys) for the shared Unified Log fields.
+The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields.
 
 This module adds:
 
 - the scope counts: `scope_count`, `scopes_read_count`, `scopes_partial_errors`, `scopes_blocked_errors`, `scopes_malformed_errors`, `scopes_symlink_refused_skipped`, `scopes_non_regular_refused_skipped`, `scopes_integrity_refused_skipped`, `scopes_interrupted_skipped` and `artifacts_excluded`
 - the row counts: `grants_emitted`, `table_rows_emitted` and `rows_skipped`
 - the home discovery counts: `accounts_excluded` and `homes_excluded`
-- the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, `sudo_unparsed_count`, `sudo_malformed_emitted`, `sudo_malformed_truncated_skipped`, `sudo_gap_errors`, `sudo_notices_emitted`, `sudo_exits_emitted`, `sudo_attached_count`, `sudo_orphaned_count`, `sudo_reassembled_count` and `sudo_pending_bound_count`
-- the join counts: `joins_by_path_count`, `joins_by_resolved_count`, `joins_by_user_count`, `sudo_index_entries_skipped`, `sudo_index_long_keys_excluded` and `sudo_unverified_image_excluded`
 
 The Field reference describes each counter. A scope that is neither `read` nor `absent` adds to an `_errors` or `_skipped` counter, so it sets `partial`.
 
-Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists, and it read the log source. If `partial` is `true`, check the `scopes_*` counters, `source_errors`, `source_issues` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
+Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists. If `partial` is `true`, check the `scopes_*` counters, `source_errors` and `source_issues`. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing.
 
 The keys of `source_errors` are:
 
-- `unified_log`: `<phase>: <error>` for each failed phase of the shared `log show`. The phase is `prepare`, `start`, `read` or `wait`. The text is `acquire: <error>` when the module cannot acquire the shared log handle, and `consume: <error>` for a `Consume` handle error.
 - `dscl`: the `dscl` failure text.
 - `/Users`: the `/Users` listing failure text.
 - A database path: the failure text of that scope.
 - `context`: the cancel cause, when the run was cancelled with a cause that is not the plain cancellation or deadline error.
 
 Named sources come before database paths. Each entry keeps its full text.
-
-An acquire or `Consume` handle error sets `termination` to `failed`. The module then reads no TCC database and returns the error to Kangal. The log summary keys are absent in both cases. After an acquire error, the `query_scope`, `query_end` and `invocation` keys are absent too, and `scope_count` is 0.
 
 Each `source_issues` entry is one home discovery issue. A record with `evidence_partial: true` sets `partial` through the standard `evidence_partial_emitted` counter. The kinds are:
 
@@ -97,47 +90,9 @@ Each `source_issues` entry is one home discovery issue. A record with `evidence_
 
 The module counts `/Users/Shared` and entries that are neither a directory nor a symbolic link only in `homes_excluded`. It counts an account without a usable home only in `accounts_excluded`.
 
-With `query_scope` `sudo_commands` alone, a completed run with no sudo records shows `routed_trailers` of 1 and `routed_entries` of 0. That is a recorded empty window. A broad or combined query routes no trailer to this module, so zero sudo records alone do not show an empty window.
-
-The shared provider cannot always tell whether an undecodable line was sudo evidence. A gap control is a signal that the provider sends instead of the line. It carries no data and produces no record. Only a consumer with the `sudo_commands` interest gets a gap control. A consumer with only the `all` or `connected_devices` interest gets none. The line reaches this module as the table shows, according to `query_scope`.
-
-| Query | Undecodable line | Who keeps the raw line |
-|---|---|---|
-| `sudo_commands` alone | Delivered to this module. | This module emits `sudo_log_line`. |
-| `all` (broad) | This module gets a gap control. | The `all` consumer keeps the line. The status counts it in `unroutable_malformed`. |
-| `sudo_commands` with another focused interest (combined) | The provider sends the line to every focused consumer that is reading. | Each consumer keeps an unclassified copy. This module emits `sudo_log_line`. |
-
-A combined query sends no gap controls and counts no line in `unroutable_malformed`. Each consumer counts the malformed lines that it receives in `routed_malformed`.
-
-A gap control and a malformed line that arrives in place have the same effect. Each notice that the module holds at that moment gets `parse_ambiguous: true`, does not join by path, and can still join by acting user. The module counts each gap control in `sudo_gap_errors`. The provider contract is in [Shared Unified Log provider](../ARCHITECTURE.md#shared-unified-log-provider).
-
-### `sudo_command`
-
-One sudo command execution, or an entry that did not parse. For each notice.
-
-### `sudo_notice`
-
-A sudo rejection or error notice. It is not an execution. For each notice.
-
-### `sudo_command_exit`
-
-A sudo exit event for an earlier execution. For each corroborated exit.
-
-### `sudo_command_continuation`
-
-One `(command continued)` part of a split notice. For each part.
-
-### `sudo_log_line`
-
-A log line that the provider could not decode. Emitted when the provider sends an undecodable raw line.
-
-### `evidence_chunk`
-
-One part of a raw line that is too large for its sudo record. Right after that record, one for each 192 KiB of the line.
-
 ## Data formatting
 
-- **Blobs and invalid UTF-8 text**: a cell becomes `{value, hex, base64, length, truncated, sha256}`. The retained forms stop at 4096 bytes. `length` and `sha256` cover the complete bytes. Example: the `csreq` column.[^7]
+- **Blobs and invalid UTF-8 text**: a cell becomes `{value, hex, base64, length, truncated, sha256}`. The retained forms stop at 4096 bytes. `length` and `sha256` cover the complete bytes. Example: the `csreq` column.[^4]
 - **Long text**: a text cell over 4096 bytes becomes `{value, length, truncated, sha256}`.
 - **Column names**: the module replaces some column names with the key `<prefix>…[<n> bytes, sha256:<hex>]`. This applies to a name that has more than 4096 bytes or that is not valid UTF-8. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
 - **Column names with ` [<k>]`**: the key shows a column name in the database that is the same as a key from the module. Examine the schema. This key is not sufficient to show that a person changed the database.
@@ -146,7 +101,6 @@ One part of a raw line that is too large for its sudo record. Right after that r
 - **Timestamp edge values**: a value of 0 gives `1970-01-01T00:00:00Z`. A missing or null value gives the collection time. A value that is not an integer in that range also gives the collection time, and sets `last_modified_error: "out of range"`.
 - **Labels**: label fields are convenience values. The raw integer stays in `columns`.
 - **Size guard**: a record over 920 KiB loses its largest values first. Each cut value keeps a preview, its length and a digest in `size_capped_fields`, and the record gets `evidence_partial: true`. A cell can become `{omitted_for_size, encoded_length, encoded_sha256}`. A blob or text cell adds `length`, `sha256` and `truncated` to that object. A whole map can become `{omitted_for_size, key_count, keys}`, and `size_capped_fields` then holds the length and digest of the map.
-- **Raw lines**: a raw line that makes a sudo record larger than 920 KiB is not cut. It moves to `evidence_chunk` records, and the parent keeps its length and SHA-1.
 
 ### Limits
 
@@ -157,16 +111,10 @@ The module has the limits below. Each limit shows in the output when it acts.
 | Rows from one database | 4096, across all tables | The module counts later rows in `rows_skipped` and does not read them. The scope is `partial`. |
 | Staged component size | 8 MiB for the database and for each sidecar | The module stops staging, and the scope is `malformed`. A computed value past 8 MiB fails its table read. |
 | Simple SQLite table name | 128 bytes | The module does not read the table. The scope outcome records that the table name is not a simple SQLite identifier, and the scope is `partial`. |
-| Retained cell, column name, table name in an error, envelope value and `sudo_join` value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
-| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. A raw line moves to `evidence_chunk` records first. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
-| Raw bytes in one `evidence_chunk` record | 192 KiB | The parent record names the number of chunks in `raw_line_chunk_count`. |
+| Retained cell, column name, table name in an error and envelope value | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell, column name or envelope value sets `evidence_partial: true`. |
+| Encoded record size | 920 KiB | The size guard cuts the largest values first and sets `evidence_partial: true`. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
-| Join index | 4096 keys in each map, a path key up to 1024 bytes, a user key up to 255 bytes | The module does not store a key past the cap. The module counts it in `sudo_index_entries_skipped` and sets `partial`. A key over a length limit can never match a grant. The module counts it in `sudo_index_long_keys_excluded`, with no `partial`. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
-| Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
-| Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
-| Reassembled message | 128 KiB | The module keeps a prefix and sets `reassembled_message_truncated`. The length and digest cover the complete message. |
-| Tracked executions | 1024 processes | The module forgets the oldest process. A later exit event of that process becomes an execution with `exit_trailer_ambiguous`. |
 
 ## Field reference
 
@@ -214,15 +162,15 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 ### `username`
 
-**Source:** Directory services, or the sudo message
+**Source:** Directory services
 
-Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The acting user for sudo records and their `evidence_chunk` records. The scope account name on the `collection_error` record of a user database. Empty for the status record, for the other `collection_error` records, and for `sudo_log_line` and its `evidence_chunk` records. Cut to 4096 bytes.
+Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The scope account name on the `collection_error` record of a user database. Empty for the status record and for the other `collection_error` records. Cut to 4096 bytes.
 
 ### `source_path`
 
 **Source:** Derived
 
-Scope database path. The system database path on the status record. `unified_log` on sudo and `evidence_chunk` records. The failed path on a `collection_error`: the database path, `/usr/bin/dscl` or `/Users`. Cut to 4096 bytes, except on a `collection_error`.
+Scope database path. The system database path on the status record. The failed path on a `collection_error`: the database path, `/usr/bin/dscl` or `/Users`. Cut to 4096 bytes, except on a `collection_error`.
 
 ### `event_time`
 
@@ -237,13 +185,6 @@ Time of the evidence. See the table below.
 | `tcc_scope_outcome` | Collection time. | `collection_time (scope outcome)` |
 | `collection_error` | Collection time. | `collection_time (source error)` |
 | `collection_status` | Collection time. | `collection_time (status record)` |
-| `sudo_command` | Unified Log entry timestamp. | `unified log entry timestamp (sudo command execution)`, or `unified log entry timestamp (unparsed sudo log entry)` when the message did not parse |
-| `sudo_notice` | Unified Log entry timestamp. | `unified log entry timestamp (sudo rejection or error notice, not an execution)` |
-| `sudo_command_exit` | Unified Log entry timestamp. | `unified log entry timestamp (sudo command exit, not a new execution)` |
-| `sudo_command_continuation` | Unified Log entry timestamp. | `unified log entry timestamp (sudo command-line continuation part)` |
-| Any of the four kinds above, no usable log timestamp | Collection time. | `collection_time (log timestamp unknown)` |
-| `sudo_log_line` | Collection time. | `collection_time (malformed unified log line)` |
-| `evidence_chunk` | The value of its parent record. | The value of its parent record. |
 
 ### `event_time_desc`
 
@@ -255,7 +196,7 @@ Names the source of `event_time`.
 
 **Source:** Derived
 
-Kind of a TCC row, scope outcome or sudo record. See Record kinds.
+Kind of a TCC row or scope outcome. See Record kinds.
 
 ### `data.scope`
 
@@ -283,7 +224,7 @@ TCC rows: Every column of the row. A key is the column name. Values keep their S
 | `client` | `access.client` | Bundle ID or absolute path of the client. |
 | `client_type` | `access.client_type` | 0 for a bundle ID, 1 for an absolute path. |
 | `auth_value`, `auth_reason` | `access.auth_value`, `access.auth_reason` | Decision and reason as integers. |
-| `csreq` | `access.csreq` | Code signing requirement blob that binds the grant to a signing identity.[^7] |
+| `csreq` | `access.csreq` | Code signing requirement blob that binds the grant to a signing identity.[^4] |
 | `last_modified` | `access.last_modified` | Unix seconds of the last row change. |
 
 Meaning of the other columns: <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
@@ -390,8 +331,6 @@ TCC rows: `true` when a cell was truncated, a column name was replaced, or the s
 
 Scope outcome: Only when the size guard acted.
 
-Sudo records: `true` when the size guard cut a value, or the provider cut the raw line. It is also `true` for the last four causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
-
 ### `data.size_capped_fields`
 
 **Source:** Derived
@@ -400,11 +339,9 @@ TCC rows: Present only when the size guard cut a value. See the related field se
 
 Scope outcome: Only when the size guard acted.
 
-Sudo records: Only when the size guard acted.
+The key is the cut field. A top-level field uses its own name, for example `errors`. A field inside a nested map uses `<container>.<key>`, for example `acquisition.components`. The value depends on the cut.
 
-The key is the cut field. A top-level field uses its own name, for example `raw_message` or `errors`. A field inside a nested map uses `<container>.<key>`, for example `log_fields.eventMessage`, `sudo_fields.PWD` or `acquisition.components`. The value depends on the cut.
-
-The guard cuts top-level fields and some nested maps. On rows, the maps are `columns`, `columns_values`, `column_names_base64` and `acquisition`. On a scope outcome, the map is `acquisition`, and on sudo records, `log_fields` and `sudo_fields`. When the `<container>.<key>` entries of a map do not fit, the container name holds a count instead. One container entry can hold `values_capped`, `cells_omitted`, `length` and `sha256` together.
+The guard cuts top-level fields and some nested maps. On rows, the maps are `columns`, `columns_values`, `column_names_base64` and `acquisition`. On a scope outcome, the map is `acquisition`. When the `<container>.<key>` entries of a map do not fit, the container name holds a count instead. One container entry can hold `values_capped`, `cells_omitted`, `length` and `sha256` together.
 
 | Value keys | Cut |
 | --- | --- |
@@ -488,7 +425,7 @@ Host name.
 
 How the database was read. Included on TCC rows and scope outcomes when acquisition started. Rows omit the `tables` key.
 
-To read a TCC database, the process that runs Kangal needs Full Disk Access.[^6] The module observes the database and its `-wal`, `-shm` and `-journal` files. It does not follow links. It refuses a symbolic link or a non-regular file anywhere on the path, and it records the refusal.
+To read a TCC database, the process that runs Kangal needs Full Disk Access.[^5] The module observes the database and its `-wal`, `-shm` and `-journal` files. It does not follow links. It refuses a symbolic link or a non-regular file anywhere on the path, and it records the refusal.
 
 After these checks, the module copies each file into a private directory and opens the copy read-only. A file that changes identity during the copy gives an `integrity_refused` scope. A file that changes size during the copy sets `changed_during_staging`, and the scope is `partial`.
 
@@ -651,110 +588,6 @@ The `auth_value` labels come from the Fleet mapping. The `auth_reason` labels co
 
 TCC grants only: `bundle_id` (0), `absolute_path` (1), or `unmapped (client_type <n>)` for another integer. `unmapped (non-integer client_type)` when the cell is not an integer. `unavailable (no client_type value)` when the cell is absent or NULL.
 
-### `data.sudo_join`
-
-**Source:** Derived
-
-TCC grants only: `null` when no sudo command matched. See `data.sudo_join.matched_by`.
-
-`sudo_join` holds the fields below. Each logged value stops at 4096 bytes. A cut value adds `<key>_truncated`, `<key>_length` and `<key>_sha256`, which cover the complete value.
-
-Sudo can log `sudo -v` and `sudo -l` as `COMMAND=validate` and `COMMAND=list`. These notices can be the latest acting-user match.
-
-### `data.sudo_join.matched_by`
-
-**Source:** Derived
-
-`command_path`, `resolved_command_path` or `acting_user`.
-
-`command_path` needs `client_type` 1 and a command path that is equal to the client after the module cleans both paths. `resolved_command_path` uses a relative path that sudo logged, resolved against the logged `PWD`. Neither works for a path with a `..` component, a notice with `CHROOT=`, or a `parse_ambiguous` notice.
-
-`acting_user` matches the scope account name for any grant. A scope with no account name never gets it. Only an execution that `/usr/bin/sudo` logged adds join keys. An execution from another process image has `process_image_unverified: true` and never joins. The join keeps the latest notice for each key. The Limits table gives the key limits.
-
-### `data.sudo_join.command`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.command_path`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.argv`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.acting_user`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.tty`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.target_user`
-
-**Source:** Matched sudo notice
-
-Values from the matched notice.
-
-### `data.sudo_join.command_path_decoded`
-
-**Source:** Matched sudo notice
-
-Present when the notice has them.
-
-### `data.sudo_join.command_path_resolved`
-
-**Source:** Matched sudo notice
-
-Present when the notice has them.
-
-### `data.sudo_join.process_image_path`
-
-**Source:** Matched sudo notice
-
-Present when the notice has them.
-
-### `data.sudo_join.command_truncated`
-
-**Source:** Derived
-
-Always present. `true` when the module cut `command`.
-
-### `data.sudo_join.timestamp_known`
-
-**Source:** Matched sudo notice
-
-`false` when the log entry had no usable timestamp.
-
-### `data.sudo_join.unified_log_time`
-
-**Source:** Matched sudo notice
-
-RFC 3339 time of the notice. `null` when unknown.
-
-### `data.sudo_join.parse_ambiguous`
-
-**Source:** Matched sudo notice
-
-Copied from the notice when set.
-
-### `data.sudo_join.exit_trailer_ambiguous`
-
-**Source:** Matched sudo notice
-
-Copied from the notice when set.
-
 ### `data.path`
 
 **Source:** Derived
@@ -869,7 +702,7 @@ Scope outcome: Every error for the scope. Present when there is one. Examples ar
 
 **Source:** Derived
 
-`collection_status`, `collection_error` or `evidence_chunk`.
+`collection_status` or `collection_error`.
 
 ### `data.source`
 
@@ -955,449 +788,23 @@ Status: Accounts that are not homes. These accounts have no home value, a `/var/
 
 Status: `/Users/Shared` and `/Users` entries that are neither a directory nor a symbolic link. Always present. It does not set `partial`.
 
-### `data.sudo_routed_count`
+## Join with sudo_history
 
-**Source:** Unified Log provider
-
-Status: Items routed to this module: entries, trailers and malformed lines. Gap controls are not counted.
-
-### `data.sudo_commands_emitted`
-
-**Source:** Derived
-
-Status: Executions emitted, including unparsed ones.
-
-### `data.sudo_unparsed_count`
-
-**Source:** Derived
-
-Status: Executions that did not parse. Each record keeps the raw message, so this count does not set `partial`.
-
-### `data.sudo_malformed_emitted`
-
-**Source:** Derived
-
-Status: `sudo_log_line` records that keep the complete raw line. It does not set `partial`.
-
-### `data.sudo_malformed_truncated_skipped`
-
-**Source:** Derived
-
-Status: `sudo_log_line` records that keep only a prefix of the raw line, because the provider cut the line. A value above 0 sets `partial`.
-
-### `data.sudo_gap_errors`
-
-**Source:** Unified Log provider
-
-Status: Gap controls received.
-
-### `data.sudo_notices_emitted`
-
-**Source:** Derived
-
-Status only. Number of `sudo_notice` records.
-
-### `data.sudo_exits_emitted`
-
-**Source:** Derived
-
-Status only. Number of `sudo_command_exit` records.
-
-### `data.sudo_attached_count`
-
-**Source:** Derived
-
-Status only. Continuation parts attached to a held notice.
-
-### `data.sudo_orphaned_count`
-
-**Source:** Derived
-
-Status only. Continuation parts with no matching held notice.
-
-### `data.sudo_reassembled_count`
-
-**Source:** Derived
-
-Status: Notices that the module reassembled from more than one part.
-
-### `data.sudo_pending_bound_count`
-
-**Source:** Derived
-
-Status: Held notices completed early at the 32-notice bound.
-
-### `data.joins_by_path_count`
-
-**Source:** Derived
-
-Status only. Grants joined by command path.
-
-### `data.joins_by_resolved_count`
-
-**Source:** Derived
-
-Status only. Grants joined by resolved command path.
-
-### `data.joins_by_user_count`
-
-**Source:** Derived
-
-Status only. Grants joined by acting user.
-
-### `data.sudo_index_entries_skipped`
-
-**Source:** Derived
-
-Status: Join keys not stored because of the 4096-key cap. Always present. It sets `partial`. The `sudo_command` record is still emitted.
-
-### `data.sudo_index_long_keys_excluded`
-
-**Source:** Derived
-
-Status: Join keys over the length limits, which can never match a grant. Always present. It does not set `partial`.
-
-### `data.sudo_unverified_image_excluded`
-
-**Source:** Derived
-
-Status: Executions from a process image that is not `/usr/bin/sudo`. The module emits them but keeps their join keys out of the index. Always present. It does not set `partial`.
-
-### `data.acting_user`
-
-**Source:** Message text before ` : `
-
-Sudo records: User that ran sudo.
-
-### `data.tty`
-
-**Source:** `TTY`, `PWD`, `USER` fields
-
-Sudo records: `TTY` value. Empty when sudo did not log it.
-
-### `data.cwd`
-
-**Source:** `TTY`, `PWD`, `USER` fields
-
-Sudo records: `PWD` value. Empty when sudo did not log it.
-
-### `data.target_user`
-
-**Source:** `TTY`, `PWD`, `USER` fields
-
-Sudo records: `USER` value. Empty when sudo did not log it.
-
-### `data.command`
-
-**Source:** `COMMAND` field
-
-Sudo records: Full `COMMAND` value.
-
-### `data.command_path`
-
-**Source:** `COMMAND` field
-
-Sudo records: First token of `COMMAND`.
-
-### `data.argv`
-
-**Source:** `COMMAND` field
-
-Sudo records: Rest of `COMMAND` after the first token.
-
-### `data.command_path_decoded`
-
-**Source:** Derived
-
-Sudo records: Path with `#0nn` escapes decoded. Present when the decoded path is different from `command_path`.
-
-### `data.command_path_resolved`
-
-**Source:** Derived
-
-Sudo records: Relative path resolved against `cwd`. Present when it applies. The module does not resolve `validate` and `list`, the operation names that `sudo -v` and `sudo -l` log.
-
-### `data.sudo_fields`
-
-**Source:** Message fields
-
-Sudo records: Every `KEY=value` field except `COMMAND`. Exit events add `SIGNAL` and `EXIT`.
-
-### `data.notice_reason`
-
-**Source:** Message text
-
-Reason of a rejection or error notice. Included on `sudo_notice` only.
-
-### `data.raw_message`
-
-**Source:** `eventMessage`
-
-Sudo records: Message as logged. For a split notice, the first part.
-
-### `data.log_fields`
-
-**Source:** Unified Log entry
-
-Sudo records: Every field of the log entry, verbatim.
-
-### `data.process_image_path`
-
-**Source:** `processImagePath`
-
-Sudo records: Process that wrote the entry. Present when the entry names one. A binary that is not `/usr/bin/sudo` can write sudo-format text.
-
-### `data.process_image_unverified`
-
-**Source:** Derived
-
-Sudo records: Present, and `true`, when `process_image_path` is absent or is not `/usr/bin/sudo`. An execution with this key never joins a grant.
-
-### `data.raw_line`
-
-**Source:** Provider
-
-Sudo records: The retained raw line. Present only when the retained bytes are valid UTF-8 and the line is not chunked.
-
-`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They have `evidence_partial: true` only when the provider cut the raw line. A chunked parent omits `raw_line` and `raw_line_base64`.
-
-### `data.raw_line_base64`
-
-**Source:** Provider
-
-Base64 of retained raw bytes. Absent on a parent whose line is chunked. Each `evidence_chunk` holds up to 192 KiB of those bytes.
-
-### `data.raw_line_sha1`
-
-**Source:** Provider
-
-Sudo records: SHA-1 of the complete line.
-
-### `data.raw_line_original_length`
-
-**Source:** Provider
-
-Sudo records: Length of the complete line in bytes.
-
-### `data.raw_line_truncated`
-
-**Source:** Provider
-
-Sudo records: Present, and `true`, only when the provider cut the line. The retained bytes are then a prefix.
-
-### `data.evidence_chunked`
-
-**Source:** Derived
-
-`true` on a chunked parent and its `evidence_chunk` records.
-
-A raw line is chunked when it makes its record larger than 920 KiB. The parent record comes first, and its chunks follow in order. Decode each `raw_line_base64` value. Join the decoded bytes in `raw_line_chunk_index` order. The result is the retained line. Its SHA-1 is the parent's `raw_line_sha1` when the provider did not cut the line.
-
-### `data.evidence_id`
-
-**Source:** Derived
-
-Shared identifier on a chunked parent and all its `evidence_chunk` records.
-
-### `data.raw_line_chunk_count`
-
-**Source:** Derived
-
-Number of chunks for the line. Included on a chunked parent and its `evidence_chunk` records.
-
-### `data.parse_error`
-
-**Source:** Derived
-
-Sudo records: Why the message did not parse.
-
-### `data.parse_ambiguous`
-
-**Source:** Derived
-
-Sudo records: Field boundaries or the command are uncertain. The notice never joins by path. See the causes below.
-
-A notice is `parse_ambiguous` when its field boundaries or its command are uncertain. A value that an attacker chose can forge field boundaries. A `parse_ambiguous` notice never joins by path, and it can still join by acting user. These are the causes:
-
-- A key repeats. `sudo_fields_duplicates` lists the keys.
-- The message holds more than one ` COMMAND=` text.
-- A part boundary with an `unknown` join falls in the COMMAND segment, or the command is relative and resolves against `PWD`.
-- The module cut the reassembled message at 128 KiB.
-- A malformed line or a gap control arrived while the module held the notice.
-- The source failed, or the run was cancelled, before the notice was complete.
-- The module completed the notice early at the 32-notice bound.
-
-The last four causes also set `evidence_partial: true`, whatever the number of parts.
-
-### `data.sudo_fields_duplicates`
-
-**Source:** Derived
-
-Sudo records: Repeated keys. Only the first value is kept. Present with `parse_ambiguous` when a key repeats.
-
-### `data.exit_trailer_ambiguous`
-
-**Source:** Derived
-
-Sudo records: The command ends like an exit event that nothing corroborated. This includes an exit of a process beyond the 1024-process limit. A `sudo_notice` whose command ends like an exit event can also carry it.
-
-A command that ends in `; SIGNAL=` or `; EXIT=` is an exit event only when the same process logged that exact command earlier. The module tracks the latest command of at most 1024 processes. Otherwise the module keeps the notice as an execution and sets `exit_trailer_ambiguous`. This includes an exit event of a process that the module no longer tracks.
-
-### `data.reassembly_completed_by`
-
-**Source:** Derived
-
-Sudo records: `next_notice`, `window_gap`, `pending_bound` or `source_end`. Present when the module held the notice.
-
-Sudo logs each command in a documented format.[^8][^9] Sudo splits a notice longer than 960 bytes into parts. The module assumes this default `syslog_maxlen`. With a different value in sudoers, the `space` and `unknown` join marks can be wrong. The module holds a notice until the first of these events:
-
-- the next notice from the same process
-- a gap of more than two seconds in log time
-- 32 held notices
-- the end of the source
-
-The module then reassembles the parts and records the event in `reassembly_completed_by`. It keeps every part as a `sudo_command_continuation` record. A part with no held notice is orphaned. A notice with no process identity is never held. The module emits it as logged.
-
-A split notice without process identity is emitted part by part. A `COMMAND=` value in one part can be the only command seen.
-
-### `data.command_reassembled`
-
-**Source:** Derived
-
-Sudo records: `true` when the module reassembled more than one part. Present only when the notice had more than one part or the module cut the message.
-
-### `data.command_fragments`
-
-**Source:** Derived
-
-Number of parts in a reassembled or truncated notice.
-
-### `data.command_fragment_joins`
-
-**Source:** Derived
-
-Sudo records: `space` or `unknown` for each boundary between parts. `space`: sudo dropped the spaces at the break, and the module inserted one space. `unknown`: the earlier part filled its budget. sudo then cut a word, or it dropped the spaces after a word that ended at the budget. The module joins these parts with no space. Holds at most the first 1024 boundaries. Present only for a notice with more than one part, or a truncated notice.
-
-### `data.command_fragment_joins_omitted`
-
-**Source:** Derived
-
-Sudo records: The number of part boundaries after the first 1024. The module does not keep their join marks. The module calculates `command_fragments`, the length and the SHA-256 from all parts. Present only when the notice has more than 1024 boundaries.
-
-### `data.reassembled_message_length`
-
-**Source:** Derived
-
-Number of bytes in the complete reassembled message. Included for a notice with more than one part or a truncated notice.
-
-### `data.reassembled_message_sha256`
-
-**Source:** Derived
-
-SHA-256 of the complete reassembled message. Included for a notice with more than one part or a truncated notice.
-
-### `data.reassembled_message_truncated`
-
-**Source:** Derived
-
-Sudo records: The retained message was cut at 128 KiB.
-
-Included only for a notice with more than one part or a truncated notice.
-
-### `data.reassembled_message`
-
-**Source:** Derived
-
-Sudo records: Reassembled message. Only when a split notice did not parse.
-
-### `data.reassembly_gap_suspected`
-
-**Source:** Derived
-
-Sudo records: Present only on a reassembled notice. A gap control or malformed line arrived while the notice was held, or the source ended in failure or cancellation.
-
-### `data.cwd_boundary_uncertain`
-
-**Source:** Derived — order of `PWD` and subsequent fields
-
-`true` when the command path is relative and a field other than `USER` follows `PWD`. An unescaped working directory can contain ` ; KEY=` and make an incorrect field boundary. The module then does not resolve the command against `cwd`. The record has no `command_path_resolved`. Included only when true.
-
-### `data.raw_line_chunk_index`
-
-**Source:** Derived
-
-Evidence chunks: Position of the chunk, from 0.
-
-### `data.continues`
-
-**Source:** Derived
-
-Link to the initial fragment. Included on an attached `sudo_command_continuation`.
-
-### `data.continues.boot_uuid`
-
-**Source:** Unified Log entry
-
-Boot UUID of the process that logged the first part. `null` when unavailable.
-
-### `data.continues.process_id`
-
-**Source:** Unified Log entry
-
-Process ID of the process that logged the first part.
-
-### `data.continues.first_fragment_time`
-
-**Source:** Unified Log entry
-
-RFC 3339 time of the first part. `null` when unknown.
-
-### `data.continuation_text`
-
-**Source:** Sudo message
-
-Text of one continuation part.
-
-Continuation records also keep `acting_user`, `raw_message`, `log_fields`, process-image fields and raw-line fields. An attached part adds `fragment_index` and `continues`.
-
-### `data.fragment_index`
-
-**Source:** Derived
-
-Part position on an attached continuation. The initial part is 1. The first continuation is 2.
-
-### `data.orphan`
-
-**Source:** Derived
-
-Whether a continuation has no matching held notice.
-
-### `data.orphan_reason`
-
-**Source:** Derived
-
-Reason that a continuation is orphaned. An orphan also has `evidence_partial: true`.
-
-- `the log entry has no process identity`
-- `the module holds no sudo notice from the same process within the continuation window`
-- `the held notice of the same process was completed early at the pending bound`
-- `the continuation user differs from the user of the held notice of the same process`
+Join the records at query time. Join `client` of a `tcc_grant` record to `command_path` or `command_path_resolved` of a [`sudo_history`](../execution/sudo_history.md) record, and join `username` of both. A path join needs `client_type` 1, because only then is `client` an absolute path. When you sort the grant time (`last_modified`, shown as `event_time`) and the sudo `event_time` together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran.
 
 ## Retention period
 
-TCC databases keep a row until a reset such as `tccutil reset` removes it. <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span> The Unified Log store has a limit that macOS sets. The module did not measure that limit on the tested host (macOS 26.6.2). <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
-
-Kangal queries the Unified Log up to a fixed end time that is not later than one second after the collection start. It sets no start time. The `query_end` and `invocation` keys of the status record show the query.
+TCC databases keep a row until a reset such as `tccutil reset` removes it. <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
 
 ## Example output
 
-The records below are anonymised live output. They come from a root run with Full Disk Access on macOS 26.6.2, with this module alone. The status record lists both of its source issues. This run emitted no sudo record. An earlier run on the same host emitted two `sudo_notice` records. The field reference describes the sudo shape.
+The records below are anonymised live output. They come from a root run with Full Disk Access on macOS 26.6.2, with this module alone. The status record lists both of its source issues.
 
 `tcc_grant`:
 
 ```json
 {
-  "module": "tcc_sudo",
+  "module": "tcc_grants",
   "category": "system",
   "collection_id": "5d1c7e42-9a3b-4f08-b6e1-2c47a90d3f15",
   "hostname": "john-mac",
@@ -1481,7 +888,6 @@ The records below are anonymised live output. They come from a root run with Ful
       "size": 81920,
       "uid": 0
     },
-    "sudo_join": null,
     "table": "access"
   }
 }
@@ -1491,7 +897,7 @@ The records below are anonymised live output. They come from a root run with Ful
 
 ```json
 {
-  "module": "tcc_sudo",
+  "module": "tcc_grants",
   "category": "system",
   "collection_id": "5d1c7e42-9a3b-4f08-b6e1-2c47a90d3f15",
   "hostname": "john-mac",
@@ -1563,7 +969,7 @@ The records below are anonymised live output. They come from a root run with Ful
 
 ```json
 {
-  "module": "tcc_sudo",
+  "module": "tcc_grants",
   "category": "system",
   "collection_id": "5d1c7e42-9a3b-4f08-b6e1-2c47a90d3f15",
   "hostname": "john-mac",
@@ -1637,7 +1043,7 @@ The records below are anonymised live output. They come from a root run with Ful
 
 ```json
 {
-  "module": "tcc_sudo",
+  "module": "tcc_grants",
   "category": "system",
   "collection_id": "5d1c7e42-9a3b-4f08-b6e1-2c47a90d3f15",
   "hostname": "john-mac",
@@ -1651,25 +1057,12 @@ The records below are anonymised live output. They come from a root run with Ful
   "data": {
     "accounts_excluded": 86,
     "artifacts_excluded": 50,
-    "backpressure_duration_ms": 0,
-    "backpressure_events": 0,
     "evidence_partial_emitted": 0,
     "grants_emitted": 170,
     "homes_excluded": 2,
-    "invocation": "/usr/bin/log show --style ndjson --info --debug --end 2026-10-24 09:42:46+0000 --predicate eventType == \"logEvent\" AND process == \"sudo\" AND (eventMessage CONTAINS \"COMMAND=\" OR eventMessage CONTAINS \" : TTY=\" OR eventMessage CONTAINS \" ; TTY=\" OR eventMessage CONTAINS \" : PWD=\" OR eventMessage CONTAINS \" ; PWD=\" OR eventMessage CONTAINS \"(command continued)\")",
-    "joins_by_path_count": 0,
-    "joins_by_resolved_count": 0,
-    "joins_by_user_count": 0,
     "partial": false,
-    "query_end": "2026-10-24T09:42:46Z",
-    "query_scope": "sudo_commands",
-    "queue_capacity": 16,
     "record_kind": "collection_status",
     "records_emitted": 226,
-    "routed_entries": 0,
-    "routed_lines": 1,
-    "routed_malformed": 0,
-    "routed_trailers": 1,
     "rows_skipped": 0,
     "scope_count": 52,
     "scopes_blocked_errors": 0,
@@ -1680,7 +1073,6 @@ The records below are anonymised live output. They come from a root run with Ful
     "scopes_partial_errors": 0,
     "scopes_read_count": 2,
     "scopes_symlink_refused_skipped": 0,
-    "source_entries": 0,
     "source_issue_count": 2,
     "source_issues": [
       {
@@ -1695,28 +1087,8 @@ The records below are anonymised live output. They come from a root run with Ful
         "path": "/var/root"
       }
     ],
-    "source_lines_read": 1,
-    "source_malformed": 0,
-    "source_reported_count": 0,
-    "source_trailers": 1,
-    "sudo_attached_count": 0,
-    "sudo_commands_emitted": 0,
-    "sudo_exits_emitted": 0,
-    "sudo_gap_errors": 0,
-    "sudo_index_entries_skipped": 0,
-    "sudo_index_long_keys_excluded": 0,
-    "sudo_malformed_emitted": 0,
-    "sudo_malformed_truncated_skipped": 0,
-    "sudo_notices_emitted": 0,
-    "sudo_orphaned_count": 0,
-    "sudo_pending_bound_count": 0,
-    "sudo_reassembled_count": 0,
-    "sudo_routed_count": 1,
-    "sudo_unparsed_count": 0,
-    "sudo_unverified_image_excluded": 0,
     "table_rows_emitted": 4,
-    "termination": "completed",
-    "unroutable_malformed": 0
+    "termination": "completed"
   }
 }
 ```
@@ -1726,9 +1098,5 @@ The records below are anonymised live output. They come from a root run with Ful
 [^1]: [Mac Forensics, TCC Database Forensics: macOS Privacy Permissions](https://www.macforensics.app/en/blog/tcc-database-forensics) - TCC.db locations, the `access` schema, the `auth_value` meaning, the community-documented `auth_reason` meaning, and the `last_modified` meaning.
 [^2]: [Fleet, osquery `tcc_access` table](https://fleetdm.com/tables/tcc_access) - the `auth_value` mapping and scope semantics.
 [^3]: [Apple, `es_tcc_authorization_reason_t`](https://developer.apple.com/documentation/endpointsecurity/es_tcc_authorization_reason_t) - the authorisation reason enum used for `auth_reason_label`.
-[^4]: [Apple, Unified Logging](https://developer.apple.com/documentation/os/logging) - the unified log store.
-[^5]: [sudo(8) man page](https://www.sudo.ws/docs/man/sudo.man/) - sudo logs each command that it runs.
-[^6]: [Apple Support, Change Privacy & Security settings on Mac](https://support.apple.com/guide/mac-help/change-privacy-security-settings-on-mac-mchl211c911f/mac) - Full Disk Access lets an app read all files, including data from other apps.
-[^7]: [Apple, Code Signing Requirement Language](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/RequirementLang/RequirementLang.html) - the `csreq` blob.
-[^8]: [sudoers(5), event logging](https://www.sudo.ws/docs/man/sudoers.man/#EVENT_LOGGING) - the sudo log format, the denial reasons, `#0nn` escaping and the `(command continued)` split at `syslog_maxlen`.
-[^9]: [sudo source, `lib/eventlog/eventlog.c` (v1.9.17p2)](https://github.com/sudo-project/sudo/blob/v1.9.17p2/lib/eventlog/eventlog.c) - the field order and the split algorithm. The 960-byte default is `MAXSYSLOGLEN` in [`include/sudo_eventlog.h`](https://github.com/sudo-project/sudo/blob/v1.9.17p2/include/sudo_eventlog.h).
+[^4]: [Apple, Code Signing Requirement Language](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/RequirementLang/RequirementLang.html) - the `csreq` blob.
+[^5]: [Apple Support, Change Privacy & Security settings on Mac](https://support.apple.com/guide/mac-help/change-privacy-security-settings-on-mac-mchl211c911f/mac) - Full Disk Access lets an app read all files, including data from other apps.

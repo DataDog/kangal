@@ -81,6 +81,7 @@ nav:
         - Git hooks: execution/git_hooks.md
         - Process: execution/process.md
         - Shell History: execution/shell_history.md
+        - Sudo History: execution/sudo_history.md
       - Filesystem:
         - Filesystem Timeline: filesystem/filesystem_timeline.md
         - FSEvents: filesystem/fsevents.md
@@ -112,7 +113,7 @@ nav:
         - Spotlight Importers: system/spotlight_importers.md
         - System Extensions: system/system_extensions.md
         - TAL Apps Relaunch: system/tal_apps_relaunch.md
-        - TCC Privacy Grants & Sudo Usage: system/tcc_sudo.md
+        - TCC Privacy Grants: system/tcc_grants.md
     - Contributing:
       - Contributing: CONTRIBUTING.md
       - Architecture: ARCHITECTURE.md

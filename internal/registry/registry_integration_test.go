@@ -177,6 +177,7 @@ var wantForensicPersistence = []string{
 	"spotlight_importers",
 	"system_extensions",
 	"tal_apps_relaunch",
+	"tcc_grants",
 	"vscode_extensions",
 }
 

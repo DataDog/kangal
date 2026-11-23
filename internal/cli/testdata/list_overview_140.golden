@@ -5,10 +5,10 @@ Groups:
   all !!!               45 modules  All modules.
   forensic/peripherals   4 modules  (-m peripherals) Attached devices, wireless devices, devices on the local network and open network
                                     connections.
-  forensic/persistence  25 modules  (-m persistence) Items that start code or content again without a new user action: at startup, at login,
+  forensic/persistence  26 modules  (-m persistence) Items that start code or content again without a new user action: at startup, at login,
                                     on a schedule, when an app starts, or through browser push.
   live                   4 modules  Live system state: processes, sockets, neighbors and sessions.
-  triage                34 modules  First response. It lists live state, then persistence items, then user activity. The scheduler sets the
+  triage                35 modules  First response. It lists live state, then persistence items, then user activity. The scheduler sets the
                                     start order.
 
 Categories:
@@ -38,7 +38,7 @@ Categories:
     git_hooks                  Git hooks in all repositories.
     process                    Running processes and their open files.
     shell_history              Bash and zsh command history.
-    sudo_history               Sudo commands from the Unified Log.
+    sudo_history               Commands run with sudo, from the Unified Log.
   filesystem  (-m filesystem)
     filesystem_timeline !!!    Metadata and time stamps of all files on the startup disk.
     fsevents !!!               File system change records from FSEvents journals.
@@ -70,7 +70,7 @@ Categories:
     spotlight_importers        Spotlight importers.
     system_extensions          System extensions and their code signatures.
     tal_apps_relaunch          Apps that macOS opens again after a restart.
-    tcc_grants                 Privacy (TCC) permission grants.
+    tcc_grants                 Privacy (TCC) grants to apps and tools.
 
 !!! Large output: fsevents, unifiedlogs and filesystem_timeline can write tens of GB. Keep compression on (do not use --no-compression) or
 send the output with --tcp.

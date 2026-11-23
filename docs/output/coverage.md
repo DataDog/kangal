@@ -62,7 +62,7 @@ The status keys of the walker are in
 
 The selected Unified Log modules share one log process. A broad
 query can supply both `unifiedlogs` and `connected_devices`; the focused module
-applies its own device filter. `tcc_sudo` uses the focused
+applies its own device filter. `sudo_history` uses the focused
 `sudo_commands` query. When you select two or more modules with different
 focused queries, Kangal runs one query that matches the events of all of them.
 Each focused module receives only its own matches.

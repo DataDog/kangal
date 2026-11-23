@@ -105,6 +105,7 @@ func init() {
 		"spotlight_importers",
 		"system_extensions",
 		"tal_apps_relaunch",
+		"tcc_grants",
 		"vscode_extensions",
 		// user activity
 		"chrome_cookies",
@@ -154,6 +155,7 @@ func init() {
 		"spotlight_importers",
 		"system_extensions",
 		"tal_apps_relaunch",
+		"tcc_grants",
 		"vscode_extensions",
 	}
 
