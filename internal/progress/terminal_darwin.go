@@ -23,11 +23,18 @@ func IsTerminal(f *os.File) bool {
 // Size returns the width and height of the terminal f, in cells, or 80 x 24
 // when the size is not known.
 func Size(f *os.File) (width, height int) {
+	width, height, _ = sizeKnown(f)
+	return width, height
+}
+
+// sizeKnown returns the size as Size does, and also whether the terminal
+// gave the size. When known is false, the size is the 80 x 24 fallback.
+func sizeKnown(f *os.File) (width, height int, known bool) {
 	ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
 	if err != nil || ws.Col == 0 || ws.Row == 0 {
-		return 80, 24
+		return 80, 24, false
 	}
-	return int(ws.Col), int(ws.Row)
+	return int(ws.Col), int(ws.Row), true
 }
 
 // cellAspect returns the cell height divided by the cell width of the
@@ -44,8 +51,8 @@ func cellAspect(f *os.File) float64 {
 // query, when not nil, asks the terminal on /dev/tty which image protocol it
 // has. The environment is only a hint: sudo removes most of it.
 func Detect(f *os.File, getenv func(string) string, query func() ImageProtocol) Terminal {
-	width, height := Size(f)
-	t := Terminal{Width: width, Height: height, CellAspect: cellAspect(f)}
+	width, height, known := sizeKnown(f)
+	t := Terminal{Width: width, Height: height, WidthKnown: known, CellAspect: cellAspect(f)}
 	t.NoColor = getenv("NO_COLOR") != ""
 	if t.NoColor {
 		return t // no colour: no logo image

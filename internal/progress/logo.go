@@ -69,3 +69,21 @@ func iterm2Logo(cols int) string {
 	return fmt.Sprintf("\x1b]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1;size=%d:%s\a",
 		cols, logoRows, len(logoPNG), base64.StdEncoding.EncodeToString(logoPNG))
 }
+
+// textLogo is the Kangal name in the "ANSI Shadow" font. The header shows it
+// when the terminal cannot draw images. Each row is textLogoWidth cells wide:
+// the short rows end in spaces. The art assumes that each box-drawing
+// character takes one terminal cell.
+const textLogo = "" +
+	"██╗  ██╗ █████╗ ███╗   ██╗ ██████╗  █████╗ ██╗     \n" +
+	"██║ ██╔╝██╔══██╗████╗  ██║██╔════╝ ██╔══██╗██║     \n" +
+	"█████╔╝ ███████║██╔██╗ ██║██║  ███╗███████║██║     \n" +
+	"██╔═██╗ ██╔══██║██║╚██╗██║██║   ██║██╔══██║██║     \n" +
+	"██║  ██╗██║  ██║██║ ╚████║╚██████╔╝██║  ██║███████╗\n" +
+	"╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝╚══════╝"
+
+// Size of textLogo in terminal cells.
+const (
+	textLogoWidth  = 51
+	textLogoHeight = 6
+)

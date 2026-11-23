@@ -23,7 +23,7 @@ var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 func visible(s string) string { return ansiPattern.ReplaceAllString(s, "") }
 
 func plainTerminal(width, height int) Terminal {
-	return Terminal{Width: width, Height: height, NoColor: true}
+	return Terminal{Width: width, Height: height, WidthKnown: true, NoColor: true}
 }
 
 func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes.Buffer) {
@@ -134,7 +134,7 @@ func TestVerboseWindowKeepsLastLines(t *testing.T) {
 }
 
 func TestFitCutsToTerminalWidth(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10}, false)
+	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10, WidthKnown: true}, false)
 	line := d.fit(d.paint(red, strings.Repeat("x", 50)))
 	if n := utf8.RuneCountInString(visible(line)); n != 19 {
 		t.Errorf("fit kept %d visible runes, want 19", n)
@@ -330,7 +330,7 @@ func TestFrameFitsTerminalHeight(t *testing.T) {
 
 // A wide character takes two cells, so fit keeps the line on one row.
 func TestFitCountsWideCharacters(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10, NoColor: true}, false)
+	d, _ := newTestDisplay(t, Terminal{Width: 20, Height: 10, WidthKnown: true, NoColor: true}, false)
 	if got, want := d.fit(strings.Repeat("漢", 30)), strings.Repeat("漢", 9); got != want {
 		t.Errorf("fit = %q, want %q (9 wide runes fill 18 of 19 cells)", got, want)
 	}
@@ -436,7 +436,7 @@ func TestLogoColsKeepThePNGShape(t *testing.T) {
 // The five header lines sit in the middle of the taller logo, and the
 // header has no modules line: the bar and the list give the modules.
 func TestHeaderCentresTextNextToLogo(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true, Image: ImageKitty}, false)
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, WidthKnown: true, TrueColor: true, Image: ImageKitty}, false)
 	header := d.renderHeader()
 	header = header[strings.LastIndex(header, "\x1b\\")+2:] // drop the image
 	lines := strings.Split(visible(header), "\n")
@@ -529,16 +529,131 @@ func TestFormatShort(t *testing.T) {
 	}
 }
 
-func TestHeaderWithoutImageIsTextOnly(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, TrueColor: true}, false)
+// A terminal narrower than the text logo gets the details only.
+func TestHeaderWithoutImageIsTextOnlyWhenNarrow(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 50, Height: 40, WidthKnown: true, TrueColor: true}, false)
 	header := d.renderHeader()
-	if strings.ContainsAny(header, "▀▄") {
-		t.Errorf("header has block characters, want text only:\n%s", header)
+	if strings.ContainsAny(header, "█╗╚") {
+		t.Errorf("header has the text logo, want text only:\n%s", header)
 	}
 	got := visible(header)
 	for _, want := range []string{"  Kangal abc123\n", "  macOS Forensics\n", "  host       host1\n", "  collection run-1\n", "  output     x.tar\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("header has no %q:\n%s", want, got)
+		}
+	}
+}
+
+func textLogoRows() []string { return strings.Split(textLogo, "\n") }
+
+func TestTextLogoRowsHaveTheSameWidth(t *testing.T) {
+	rows := textLogoRows()
+	if len(rows) != textLogoHeight {
+		t.Fatalf("text logo has %d rows, want %d", len(rows), textLogoHeight)
+	}
+	for i, row := range rows {
+		if w := lineWidth(row); w != textLogoWidth {
+			t.Errorf("row %d is %d cells wide, want %d: %q", i, w, textLogoWidth, row)
+		}
+	}
+	if !strings.HasPrefix(rows[0], "██╗  ██╗ █████╗") || !strings.HasPrefix(rows[5], "╚═╝  ╚═╝╚═╝  ╚═╝") {
+		t.Errorf("text logo = %q", rows)
+	}
+}
+
+// In a wide terminal without images, the text logo is on the left and the
+// details are on the right, in the tan title colour.
+func TestHeaderTextLogoBesideDetailsWhenWide(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 120, Height: 40, WidthKnown: true, TrueColor: true}, false)
+	header := d.renderHeader()
+	if !strings.Contains(header, d.tan()+textLogoRows()[0]+reset) {
+		t.Errorf("text logo is not in the tan colour:\n%q", header)
+	}
+	lines := strings.Split(visible(header), "\n")
+	art := textLogoRows()
+	want := []string{"Kangal abc123", "macOS Forensics", "host       host1", "collection run-1", "output     x.tar"}
+	for i, row := range art {
+		if !strings.HasPrefix(lines[i], "  "+row) {
+			t.Errorf("line %d = %q, want the text logo row %q first", i, lines[i], row)
+		}
+	}
+	top := (textLogoHeight - len(want)) / 2
+	for i, text := range want {
+		if got := lines[top+i]; got != "  "+art[top+i]+"  "+text {
+			t.Errorf("line %d = %q, want the logo row and %q", top+i, got, text)
+		}
+	}
+	if lines[textLogoHeight] != "" {
+		t.Errorf("line after the logo = %q, want a blank line", lines[textLogoHeight])
+	}
+}
+
+// In a medium terminal, the text logo is above the details.
+func TestHeaderTextLogoAboveDetailsWhenMedium(t *testing.T) {
+	d, _ := newTestDisplay(t, Terminal{Width: 70, Height: 40, WidthKnown: true, TrueColor: true}, false)
+	lines := strings.Split(visible(d.renderHeader()), "\n")
+	for i, row := range textLogoRows() {
+		if lines[i] != "  "+row {
+			t.Errorf("line %d = %q, want only the text logo row %q", i, lines[i], row)
+		}
+	}
+	want := []string{"  Kangal abc123", "  macOS Forensics", "  host       host1", "  collection run-1", "  output     x.tar", ""}
+	if got := lines[textLogoHeight : textLogoHeight+len(want)]; !slices.Equal(got, want) {
+		t.Errorf("details = %q, want %q", got, want)
+	}
+}
+
+// With NO_COLOR, the text logo shows without escape sequences.
+func TestHeaderTextLogoWithoutColor(t *testing.T) {
+	for _, width := range []int{120, 70, 50} {
+		d, _ := newTestDisplay(t, Terminal{Width: width, Height: 40, WidthKnown: true, NoColor: true}, false)
+		header := d.renderHeader()
+		if strings.Contains(header, "\x1b") {
+			t.Errorf("width %d: header has an escape sequence:\n%q", width, header)
+		}
+		if width >= 70 && !strings.Contains(header, textLogoRows()[0]) {
+			t.Errorf("width %d: header has no text logo:\n%s", width, header)
+		}
+	}
+}
+
+// No header line without an image is wider than the terminal, with a short
+// or a long output path, and the header holds the whole path. Below 30
+// columns, wrapDetail gives a long path as one line that the terminal wraps.
+func TestHeaderTextLogoFitsTheWidth(t *testing.T) {
+	long := "/Users/analyst/cases/2026/incident-0042/" + strings.Repeat("x", 60) + "/20261120-120626-host-kangal.tar"
+	for width := 30; width <= 160; width++ {
+		for _, output := range []string{"x.tar", long} {
+			for _, noColor := range []bool{false, true} {
+				d := New(&bytes.Buffer{}, Terminal{Width: width, Height: 40, WidthKnown: true, NoColor: noColor}, Header{Version: "abc123", Host: "host1", CollectionID: "run-1", Output: output}, nil, nil, false)
+				header := d.renderHeader()
+				var joined strings.Builder
+				for _, line := range strings.Split(header, "\n") {
+					if w := lineWidth(line); w > width-1 {
+						t.Errorf("width %d output=%q noColor=%v: line is %d cells wide: %q", width, output, noColor, w, visible(line))
+					}
+					joined.WriteString(strings.ReplaceAll(visible(line), "output", ""))
+				}
+				text := strings.Map(func(r rune) rune {
+					if strings.ContainsRune("█╗╔╝╚═║ ", r) {
+						return -1
+					}
+					return r
+				}, joined.String())
+				if !strings.Contains(text, output) {
+					t.Errorf("width %d output=%q noColor=%v: header does not hold the whole path:\n%s", width, output, noColor, visible(header))
+				}
+			}
+		}
+	}
+}
+
+// The image header has no text logo.
+func TestImageHeaderHasNoTextLogo(t *testing.T) {
+	for _, image := range []ImageProtocol{ImageKitty, ImageITerm2} {
+		d, _ := newTestDisplay(t, Terminal{Width: 120, Height: 40, WidthKnown: true, TrueColor: true, Image: image}, false)
+		if header := d.renderHeader(); strings.ContainsAny(header, "█╗╚") {
+			t.Errorf("image %v: header has the text logo", image)
 		}
 	}
 }
@@ -567,11 +682,11 @@ func TestClearCountsWrappedRowsAfterNarrowing(t *testing.T) {
 // Without the cell size, the Kitty image gets the width that the header
 // reserves, so the text cannot overlap it.
 func TestKittyLogoWidthWhenCellSizeUnknown(t *testing.T) {
-	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, Image: ImageKitty}, false)
+	d, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, WidthKnown: true, Image: ImageKitty}, false)
 	if want := fmt.Sprintf("c=%d,", logoCols(0)); !strings.Contains(d.renderHeader(), want) {
 		t.Errorf("Kitty header has no %q", want)
 	}
-	known, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, Image: ImageKitty, CellAspect: 2.2}, false)
+	known, _ := newTestDisplay(t, Terminal{Width: 100, Height: 40, WidthKnown: true, Image: ImageKitty, CellAspect: 2.2}, false)
 	if strings.Contains(known.renderHeader(), "c=") {
 		t.Error("Kitty header gives a width although the cell size is known")
 	}
@@ -777,7 +892,7 @@ func TestHeaderWrapsALongPathBesideTheLogo(t *testing.T) {
 		{ImageITerm2, fmt.Sprintf("\r\x1b[%dC ", cols+1)},
 		{ImageNone, "  "},
 	} {
-		d := New(&bytes.Buffer{}, Terminal{Width: 60, Height: 40, NoColor: true, Image: test.image}, Header{Output: path}, nil, nil, false)
+		d := New(&bytes.Buffer{}, Terminal{Width: 60, Height: 40, WidthKnown: true, NoColor: true, Image: test.image}, Header{Output: path}, nil, nil, false)
 		header := d.renderHeader()
 		if i := strings.LastIndex(header, "\x1b\\"); i >= 0 {
 			header = header[i+2:] // drop the Kitty image

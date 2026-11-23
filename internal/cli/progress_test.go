@@ -49,7 +49,9 @@ func useProgressHooks(t *testing.T) (display, console *bytes.Buffer) {
 	})
 	display, console = &bytes.Buffer{}, &bytes.Buffer{}
 	stderrIsTerminal = func() bool { return true }
-	detectTerminal = func() progress.Terminal { return progress.Terminal{Width: 100, Height: 40, NoColor: true} }
+	detectTerminal = func() progress.Terminal {
+		return progress.Terminal{Width: 100, Height: 40, WidthKnown: true, NoColor: true}
+	}
 	terminalSize = func() (int, int) { return 100, 40 }
 	progressOut, consoleOut = display, console
 	installLogger(console, false, nil) // the console logger before the display, as the root command does
