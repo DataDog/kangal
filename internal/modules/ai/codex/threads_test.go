@@ -1,0 +1,392 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package codex
+
+import (
+	"crypto/sha1"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
+)
+
+func openTestDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("exec %q: %v", query, err)
+	}
+}
+
+const threadsSchema = `CREATE TABLE threads (
+	id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER,
+	created_at_ms INTEGER, updated_at_ms INTEGER, archived INTEGER, archived_at INTEGER,
+	title TEXT, first_user_message TEXT, unexpected_future_column TEXT)`
+
+// writeThreadsDB writes a closed database with the threads table and rows.
+func writeThreadsDB(t *testing.T, path string) {
+	t.Helper()
+	db := openTestDB(t, path)
+	mustExec(t, db, threadsSchema)
+	mustExec(t, db, `INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		testThreadID, "/rollouts/a.jsonl", 1763888000, 1763888100, 1763888000123, 1763888100456, 0, nil, "Fix the build", "run the tests", "extra-1")
+	mustExec(t, db, `INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		testRolloutID, "/rollouts/b.jsonl", 1763889000, 1763889100, nil, nil, 1, 1763889200, "Archived", nil, nil)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// isolateTemp makes the module stage into a directory that the test owns.
+func isolateTemp(t *testing.T) string {
+	t.Helper()
+	dir := evalTempDir(t)
+	t.Setenv("TMPDIR", dir)
+	return dir
+}
+
+func assertNoStagingLeft(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("staging directory is not removed: %v", entries)
+	}
+}
+
+func threadRecords(recs []types.Record) []types.Record { return byKind(recs, "thread") }
+
+func TestTranscriptsThreadsEmitsEveryRowAndColumn(t *testing.T) {
+	tmp := isolateTemp(t)
+	home := newFixtureHome(t)
+	db := filepath.Join(home, ".codex", "state_5.sqlite")
+	writeThreadsDB(t, db)
+	before := shasum(t, db)
+
+	recs := collectAll(t)
+	rows := threadRecords(recs)
+	if len(rows) != 2 {
+		t.Fatalf("got %d thread records, want 2", len(rows))
+	}
+	first := rows[0]
+	if first.SourcePath != db || first.Username != testAccount || first.Data["source_type"] != "state_database" {
+		t.Errorf("envelope = %q %q %v", first.SourcePath, first.Username, first.Data["source_type"])
+	}
+	thread := first.Data["thread"].(map[string]any)
+	if len(thread) != 11 {
+		t.Errorf("thread has %d columns, want all 11 (also the unexpected one): %v", len(thread), thread)
+	}
+	if thread["id"] != testThreadID || thread["unexpected_future_column"] != "extra-1" || thread["title"] != "Fix the build" {
+		t.Errorf("thread = %v", thread)
+	}
+	if fmt.Sprint(thread["updated_at_ms"]) != "1763888100456" {
+		t.Errorf("updated_at_ms = %v", thread["updated_at_ms"])
+	}
+	if v, ok := rows[1].Data["thread"].(map[string]any)["first_user_message"]; !ok || v != nil {
+		t.Errorf("a NULL column is not kept as null: %v, %v", v, ok)
+	}
+	// The row time comes from updated_at_ms, then updated_at.
+	if want := time.UnixMilli(1763888100456).UTC(); !first.EventTime.Equal(want) || !strings.HasPrefix(first.EventTimeDesc, "threads table updated_at_ms") {
+		t.Errorf("event_time = %v, %q", first.EventTime, first.EventTimeDesc)
+	}
+	if first.Data["updated_at_ms_time"] != "2025-11-23T08:55:00.456Z" || fmt.Sprint(first.Data["updated_at_ms_raw"]) != "1763888100456" {
+		t.Errorf("updated_at_ms_time, raw = %v, %v", first.Data["updated_at_ms_time"], first.Data["updated_at_ms_raw"])
+	}
+	if first.Data["created_at_time"] != "2025-11-23T08:53:20Z" || first.Data["updated_at_time"] != "2025-11-23T08:55:00Z" {
+		t.Errorf("created_at_time, updated_at_time = %v, %v", first.Data["created_at_time"], first.Data["updated_at_time"])
+	}
+	if _, ok := first.Data["archived_at_time"]; ok {
+		t.Error("a NULL archived_at has archived_at_time")
+	}
+	if rows[1].Data["archived_at_time"] != "2025-11-23T09:13:20Z" {
+		t.Errorf("archived_at_time = %v", rows[1].Data["archived_at_time"])
+	}
+	if !strings.HasPrefix(rows[1].EventTimeDesc, "threads table updated_at") || !rows[1].EventTime.Equal(time.Unix(1763889100, 0).UTC()) {
+		t.Errorf("row without ms columns: event_time = %v, %q", rows[1].EventTime, rows[1].EventTimeDesc)
+	}
+	// The staged copy has the SHA-1 and length of the source bytes.
+	info, err := os.Stat(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Data["database_sha1"] != before || first.Data["database_original_length"] != int(info.Size()) {
+		t.Errorf("database_sha1, length = %v, %v", first.Data["database_sha1"], first.Data["database_original_length"])
+	}
+	for _, key := range []string{"wal_sha1", "shm_sha1", "journal_sha1"} {
+		if _, ok := first.Data[key]; ok {
+			t.Errorf("a missing sidecar has %s", key)
+		}
+	}
+	if after := shasum(t, db); after != before {
+		t.Error("the source database changed")
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, "threads_emitted", 2)
+	wantCounter(t, status, "state_databases_count", 1)
+	if isPartial(status) {
+		t.Errorf("a clean database read is partial: %#v", status)
+	}
+	if got := byKind(recs, collection.ExcludedRecordKind); len(got) != 0 {
+		t.Errorf("excluded entries = %v", got)
+	}
+	assertNoStagingLeft(t, tmp)
+}
+
+func TestTranscriptsThreadsKeepsValuesJSONCannotCarry(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	db := openTestDB(t, filepath.Join(home, ".codex", "state_5.sqlite"))
+	mustExec(t, db, `CREATE TABLE threads (id TEXT, blob_col BLOB, real_col REAL, text_col TEXT, updated_at INTEGER)`)
+	mustExec(t, db, `INSERT INTO threads VALUES ('a', x'00ff10', 9e999, CAST(x'fffe' AS TEXT), 99999999999999)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	rows := threadRecords(recs)
+	if len(rows) != 1 {
+		t.Fatalf("got %d thread records", len(rows))
+	}
+	d := rows[0].Data
+	thread := d["thread"].(map[string]any)
+	values := d["thread_values"].(map[string]any)
+	if thread["blob_col"] != "AP8Q" {
+		t.Errorf("blob_col = %v, want base64 AP8Q", thread["blob_col"])
+	}
+	blob := values["/blob_col"].(map[string]any)
+	blobSum := sha1.Sum([]byte{0x00, 0xff, 0x10})
+	if blob["value_type"] != "bytes" || blob["original_length"] != 3 || blob["sha1"] != hex.EncodeToString(blobSum[:]) {
+		t.Errorf("blob_col stand-in = %v", blob)
+	}
+	if thread["real_col"] != "+Inf" || values["/real_col"].(map[string]any)["error"] != "out of range" {
+		t.Errorf("real_col = %v, %v", thread["real_col"], values["/real_col"])
+	}
+	if thread["text_col"] != "//4=" || values["/text_col"].(map[string]any)["value_type"] != "bytes" {
+		t.Errorf("text_col = %v, %v", thread["text_col"], values["/text_col"])
+	}
+	// A time outside years 0 to 9999 keeps its raw value and gets an error.
+	if d["updated_at_error"] != "out of range" || fmt.Sprint(d["updated_at_raw"]) != "99999999999999" {
+		t.Errorf("updated_at_error, raw = %v, %v", d["updated_at_error"], d["updated_at_raw"])
+	}
+	if _, ok := d["updated_at_time"]; ok {
+		t.Error("an out-of-range time has updated_at_time")
+	}
+	if rows[0].EventTimeDesc != "collection_time (threads row has no usable time)" || !rows[0].EventTime.Equal(rows[0].Collected) {
+		t.Errorf("event_time = %v, %q", rows[0].EventTime, rows[0].EventTimeDesc)
+	}
+	if _, err := rows[0].JSONLine(); err != nil {
+		t.Errorf("the record does not encode: %v", err)
+	}
+}
+
+func TestTranscriptsThreadsKeepsLargeCellsWhole(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	db := openTestDB(t, filepath.Join(home, ".codex", "state_5.sqlite"))
+	mustExec(t, db, `CREATE TABLE threads (id TEXT, first_user_message TEXT)`)
+	big := strings.Repeat("p", 3<<20)
+	mustExec(t, db, `INSERT INTO threads VALUES ('a', ?)`, big)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := threadRecords(collectAll(t))
+	if len(rows) != 1 || rows[0].Data["thread"].(map[string]any)["first_user_message"] != big {
+		t.Fatal("a large cell is not kept whole")
+	}
+}
+
+func TestTranscriptsThreadsReadsRowsThatAreOnlyInTheWal(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	db := openTestDB(t, path)
+	mustExec(t, db, `PRAGMA journal_mode=WAL`)
+	mustExec(t, db, `CREATE TABLE threads (id TEXT, title TEXT)`)
+	mustExec(t, db, `INSERT INTO threads VALUES ('wal-only', 'in the log')`)
+	wal := path + "-wal"
+	if info, err := os.Stat(wal); err != nil || info.Size() == 0 {
+		t.Fatalf("the fixture has no WAL data: %v", err)
+	}
+	walSum := shasum(t, wal)
+
+	recs := collectAll(t)
+	rows := threadRecords(recs)
+	if len(rows) != 1 || rows[0].Data["thread"].(map[string]any)["id"] != "wal-only" {
+		t.Fatalf("rows = %v", rows)
+	}
+	if rows[0].Data["wal_sha1"] != walSum {
+		t.Errorf("wal_sha1 = %v, want %s", rows[0].Data["wal_sha1"], walSum)
+	}
+	if _, ok := rows[0].Data["wal_original_length"]; !ok {
+		t.Error("no wal_original_length")
+	}
+	if _, ok := rows[0].Data["shm_sha1"]; !ok {
+		t.Error("no shm_sha1 for an existing -shm file")
+	}
+	// The sidecars belong to the database: they have no excluded_entry.
+	if got := byKind(recs, collection.ExcludedRecordKind); len(got) != 0 {
+		t.Errorf("excluded entries = %v", got)
+	}
+	if shasum(t, wal) != walSum {
+		t.Error("the source WAL changed")
+	}
+}
+
+func TestTranscriptsThreadsReadsEveryStateVersion(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	writeThreadsDB(t, filepath.Join(home, ".codex", "state_4.sqlite"))
+	writeThreadsDB(t, filepath.Join(home, ".codex", "state_5.sqlite"))
+	writeFile(t, filepath.Join(home, ".codex", "state_x.sqlite"), []byte("not a state database"))
+
+	recs := collectAll(t)
+	if got := len(threadRecords(recs)); got != 4 {
+		t.Errorf("got %d thread records, want 4", got)
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, "state_databases_count", 2)
+	wantCounter(t, status, "entries_excluded", 1)
+}
+
+func TestTranscriptsThreadsDatabaseWithoutThreadsTableIsASourceFailure(t *testing.T) {
+	tmp := isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	db := openTestDB(t, path)
+	mustExec(t, db, `CREATE TABLE other (id TEXT)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeLines(t, filepath.Join(home, ".codex", "history.jsonl"), `{"ts":1,"text":"x"}`)
+
+	recs := collectAll(t)
+	errs := byKind(recs, collection.ErrorRecordKind)
+	if len(errs) != 1 || errs[0].Data["source"] != path || errs[0].Username != testAccount {
+		t.Fatalf("collection_error records = %v", errs)
+	}
+	if !isPartial(statusData(t, recs)) {
+		t.Error("a failed database is not partial")
+	}
+	if len(byKind(recs, "history_entry")) != 1 {
+		t.Error("history is not collected after a failed database")
+	}
+	assertNoStagingLeft(t, tmp)
+}
+
+func TestTranscriptsThreadsCorruptDatabaseIsASourceFailure(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	writeFile(t, path, []byte(strings.Repeat("this is not a database ", 200)))
+
+	recs := collectAll(t)
+	errs := byKind(recs, collection.ErrorRecordKind)
+	if len(errs) != 1 || errs[0].Data["source"] != path {
+		t.Fatalf("collection_error records = %v", errs)
+	}
+	if !isPartial(statusData(t, recs)) {
+		t.Error("a corrupt database is not partial")
+	}
+}
+
+func TestTranscriptsThreadsSymlinkedDatabaseIsExcluded(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	target := filepath.Join(evalTempDir(t), "outside.sqlite")
+	writeThreadsDB(t, target)
+	link := filepath.Join(home, ".codex", "state_5.sqlite")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	assertSymlinkExcluded(t, recs, link, target)
+	if len(threadRecords(recs)) != 0 {
+		t.Error("the module read a symlinked database")
+	}
+}
+
+func TestTranscriptsThreadsSymlinkedSidecarFailsTheAcquisition(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	writeThreadsDB(t, path)
+	target := filepath.Join(evalTempDir(t), "wal")
+	writeFile(t, target, []byte(testSentinel))
+	if err := os.Symlink(target, path+"-wal"); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	if len(threadRecords(recs)) != 0 {
+		t.Error("rows are read from an incomplete sidecar set")
+	}
+	errs := byKind(recs, collection.ErrorRecordKind)
+	if len(errs) != 1 || errs[0].Data["source"] != path {
+		t.Fatalf("collection_error records = %v", errs)
+	}
+	if !isPartial(statusData(t, recs)) {
+		t.Error("a failed sidecar copy is not partial")
+	}
+	if strings.Contains(encodedRecords(t, recs), testSentinel) {
+		t.Error("the sidecar link was followed")
+	}
+}
+
+func TestTranscriptsThreadsStopsAfterCallbackRejection(t *testing.T) {
+	tmp := isolateTemp(t)
+	home := newFixtureHome(t)
+	db := openTestDB(t, filepath.Join(home, ".codex", "state_5.sqlite"))
+	mustExec(t, db, `CREATE TABLE threads (id TEXT)`)
+	for i := 0; i < 5; i++ {
+		mustExec(t, db, `INSERT INTO threads VALUES (?)`, fmt.Sprint(i))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("sink rejected the row")
+	calls := 0
+	err := transcriptsModule{}.Stream(t.Context(), newTestRun(t), func(types.Record) error {
+		calls++
+		if calls == 2 {
+			return stop
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) || calls != 2 {
+		t.Errorf("Stream = %v after %d calls, want the sink error after 2", err, calls)
+	}
+	assertNoStagingLeft(t, tmp)
+}

@@ -24,6 +24,9 @@ Categories:
   ai  (-m ai)
     ai/claude  (-m claude)
       claude_transcripts       Claude Code session transcripts.
+    ai/codex  (-m codex)
+      codex_transcripts        Codex CLI session transcripts, prompt history and
+                               threads.
   apps  (-m apps)
     apps/ide  (-m ide)
       cursor_extensions        Cursor extensions.

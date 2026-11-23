@@ -28,6 +28,7 @@ import (
 
 	_ "github.com/DataDog/kangal/internal/modules/activity"
 	_ "github.com/DataDog/kangal/internal/modules/ai/claude"
+	_ "github.com/DataDog/kangal/internal/modules/ai/codex"
 	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
 	_ "github.com/DataDog/kangal/internal/modules/browser/chrome"
 	_ "github.com/DataDog/kangal/internal/modules/browser/safari"

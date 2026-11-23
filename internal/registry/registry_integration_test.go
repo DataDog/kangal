@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/DataDog/kangal/internal/modules/activity"
 	_ "github.com/DataDog/kangal/internal/modules/ai/claude"
+	_ "github.com/DataDog/kangal/internal/modules/ai/codex"
 	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
 	_ "github.com/DataDog/kangal/internal/modules/browser/chrome"
 	_ "github.com/DataDog/kangal/internal/modules/browser/safari"
@@ -323,5 +324,32 @@ func TestTCCSplitRegistration(t *testing.T) {
 		if members, _ := registry.GroupMembers(g); slices.Contains(members, "tcc_sudo") {
 			t.Errorf("group %q has tcc_sudo, want none", g)
 		}
+	}
+}
+
+func TestCodexTranscriptsRegisteredInSourceGroupsOnly(t *testing.T) {
+	module, ok := registry.Get("codex_transcripts")
+	if !ok {
+		t.Fatal("codex_transcripts is not registered")
+	}
+	if module.Category() != "ai" {
+		t.Errorf("codex_transcripts category = %q, want ai", module.Category())
+	}
+	for _, group := range []string{"ai", "ai/codex", "all"} {
+		members, ok := registry.GroupMembers(group)
+		if !ok || !slices.Contains(members, "codex_transcripts") {
+			t.Errorf("group %q members = %v, want codex_transcripts", group, members)
+		}
+	}
+	// The transcripts are large, so no static group lists the module, as for
+	// claude_transcripts.
+	for _, group := range []string{"forensic/persistence", "forensic/peripherals", "live", "triage"} {
+		members, _ := registry.GroupMembers(group)
+		if slices.Contains(members, "codex_transcripts") {
+			t.Errorf("static group %q lists codex_transcripts", group)
+		}
+	}
+	if got := registry.ShortName("ai/codex"); got != "codex" {
+		t.Errorf("ShortName(ai/codex) = %q, want codex", got)
 	}
 }
