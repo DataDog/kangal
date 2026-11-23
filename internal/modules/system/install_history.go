@@ -343,7 +343,10 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 	issueKind := "read"
 	var truncated *safefile.TruncatedError
 	switch {
-	case errors.Is(err, safefile.ErrFileChanged), errors.Is(err, safefile.ErrLinkChanged), errors.As(err, &truncated):
+	case errors.As(err, &truncated):
+		// The record holds no bytes, so the message says the file changed.
+		err, issueKind = fmt.Errorf("the receipt grew after Kangal listed it: %w", safefile.ErrFileChanged), "integrity"
+	case errors.Is(err, safefile.ErrFileChanged), errors.Is(err, safefile.ErrLinkChanged):
 		issueKind = "integrity"
 	case err == nil && !safefile.SameFile(info, lstat):
 		err, issueKind = safefile.ErrFileChanged, "integrity"
@@ -450,6 +453,11 @@ func installHistoryStandIns(value any, pointer string, values map[string]any) an
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			values[pointer] = map[string]any{"value_type": "float", "error": "out of range"}
 			return strconv.FormatFloat(v, 'g', -1, 64)
+		}
+	case float32:
+		if f := float64(v); math.IsNaN(f) || math.IsInf(f, 0) {
+			values[pointer] = map[string]any{"value_type": "float", "error": "out of range"}
+			return strconv.FormatFloat(f, 'g', -1, 32)
 		}
 	case time.Time:
 		date := v.UTC()

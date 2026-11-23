@@ -39,7 +39,11 @@ One record for each receipt name in a receipt directory, in sorted name order. A
 
 ### `collection_error`
 
-One source that Kangal could not open or list: the history file, or one receipt directory. The record has the standard shape of the [status record](../output/status-record.md). When the path or one of its parent folders is a symbolic link, the record also has `symlink_target`. Each record has an entry in `source_errors`, and the run is partial. Kangal collects the other sources.
+One source that Kangal could not open, read or list: the history file, or one receipt directory. The record has the standard shape of the [status record](../output/status-record.md). When the path or one of its parent folders is a symbolic link, the record also has `symlink_target`. Each record has an entry in `source_errors`, and the run is partial. Kangal collects the other sources.
+
+### `evidence_chunk`
+
+The output writer makes this record, not the module. It holds one part of a record that is larger than 920 KiB.
 
 ### `excluded_entry`
 
@@ -55,7 +59,7 @@ The module adds three issue kinds to `source_issues`. `read` is a receipt plist 
 
 ## Data formatting
 
-- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits. Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC. File times come from `fstat`: `_raw` is Unix nanoseconds. A plist date outside the years 0 to 9999 has `_raw` and `_error` with the value `out of range`, and no `_time` field.
+- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits. Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC. File times come from `fstat`: `_raw` is Unix nanoseconds. A plist date outside the years 0 to 9999 has `_raw` with the RFC 3339 text and `_error` with the value `out of range`, and no `_time` field. Kangal writes every plist date inside `entry` and `receipt` as UTC RFC 3339 text. Only a date outside the range gets an `entry_values` or `receipt_values` item. A binary plist stores a date as a 64-bit float of seconds. For the year 2026, the float is exact to about 0.12 microseconds, so the last digits of a nanosecond value are noise.
 - **Permission bits**: `file_mode` and `receipt_mode` are the permission bits of `st_mode` as a decimal number, without the file type. Decimal 436 is octal 0664. The fields have no `_label` field.
 - **Source containers**: `entry` and `receipt` keep the source keys at the source depth. Kangal adds no key inside them. A leaf that JSON cannot carry becomes a stand-in at the same place: `<data>` bytes become a base64 string, a NaN or infinite real becomes `NaN`, `+Inf` or `-Inf`, and a date outside years 0 to 9999 becomes its RFC 3339 text. The `entry_values` and `receipt_values` fields hold the details of each stand-in, keyed by JSON Pointer (RFC 6901).
 - **Raw bytes**: when Kangal cannot decode a plist, the record keeps the whole file as base64, with `parse_error`, the SHA-1 and the length. Kangal also keeps the bytes when it decoded the plist only after a repair of the XML header (`plist_normalized`). A record with kept bytes is not partial.
@@ -162,7 +166,7 @@ The element with all its keys. The keys on a default macOS are `date`, `displayN
 
 **Source:** `date` in the entry.
 
-The time that macOS recorded the install. `date_raw` is the decoded date as an RFC 3339 string, because the plist library does not give the source text. Kangal omits the fields when `date` is missing or is not a date. A date outside the years 0 to 9999 has `date_raw` and `date_error` with the value `out of range`, and no `date_time`.
+The time that macOS recorded the install. `date_raw` is the decoded date as an RFC 3339 string, because the plist library does not give the source text. Kangal omits the fields when `date` is missing or is not a date. A date outside the years 0 to 9999 has `date_raw` with the RFC 3339 text and `date_error` with the value `out of range`, and no `date_time`. A binary plist stores a date as a 64-bit float, so the last digits of a nanosecond value are noise.
 
 ### `data.entry_values`, `data.receipt_values`
 
@@ -192,7 +196,7 @@ Absent when the name has only a `.bom` file.
 
 **Source:** `fstat` of the receipt plist (when the read failed, `lstat`).
 
-The same shape as the `file_*` fields of the history file. A receipt that was written by an installer has the time of the install. Absent when there is no plist.
+The same shape as the `file_*` fields of the history file. A receipt that an installer wrote usually has the time of the install. Absent when there is no plist.
 
 ### `data.receipt_sha1`, `data.receipt_original_length`
 

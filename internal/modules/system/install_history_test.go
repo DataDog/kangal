@@ -77,6 +77,10 @@ func installHistoryTestFile(t *testing.T, path string, content []byte) {
 	if err := os.WriteFile(path, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Chmod makes the mode independent of the process umask.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // installHistoryTestdata reads a synthetic fixture from testdata.
@@ -138,7 +142,12 @@ func installHistoryStatus(records []types.Record) map[string]any {
 
 func installHistoryWantCounters(t *testing.T, status map[string]any, want map[string]int) {
 	t.Helper()
-	for _, name := range installHistoryCounterNames {
+	// A literal list, so a renamed or dropped counter fails the test.
+	for _, name := range []string{
+		"history_files_emitted", "history_entries_emitted", "package_receipts_emitted",
+		"history_unparsed_count", "receipts_unparsed_count", "receipt_errors",
+		"receipt_entry_errors", "receipt_entries_excluded", "artifacts_excluded",
+	} {
 		if got := status[name]; got != want[name] {
 			t.Errorf("status %s = %v, want %d", name, got, want[name])
 		}
@@ -186,7 +195,7 @@ func TestInstallHistoryEntries(t *testing.T) {
 		"install_history_original_length": len(raw),
 		"file_mode":                       0o664,
 		"file_uid":                        uint32(os.Getuid()),
-		"file_gid":                        file.Data["file_gid"],
+		"file_gid":                        uint32(os.Getgid()),
 		"file_modified_time":              "2026-11-20T23:26:01.123456789Z",
 		"file_modified_raw":               modified.UnixNano(),
 		"entry_count":                     3,
@@ -301,6 +310,29 @@ func installHistoryCraftBinaryDate(t *testing.T, root any, placeholder time.Time
 }
 
 func TestInstallHistoryStandIns(t *testing.T) {
+	t.Run("binary float32 non-finite real", func(t *testing.T) {
+		fx := newInstallHistoryFixture(t)
+		raw, err := plist.Marshal([]any{map[string]any{"real": float32(1.5)}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := []byte{0x22, 0x3f, 0xc0, 0, 0}
+		at := bytes.Index(raw, old)
+		if at < 0 {
+			t.Fatal("float32 marker not found in the binary plist")
+		}
+		binary.BigEndian.PutUint32(raw[at+1:], math.Float32bits(float32(math.NaN())))
+		installHistoryTestFile(t, fx.history, raw)
+		records := installHistoryStream(t)
+		rec := installHistoryKind(records, "install_history_entry")[0]
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("the record does not encode: %v", err)
+		}
+		if !reflect.DeepEqual(rec.Data["entry"], map[string]any{"real": "NaN"}) {
+			t.Errorf("entry = %#v", rec.Data["entry"])
+		}
+		installHistoryWantPartial(t, installHistoryStatus(records), false)
+	})
 	t.Run("data and non-finite reals", func(t *testing.T) {
 		fx := newInstallHistoryFixture(t)
 		installHistoryTestFile(t, fx.history, installHistoryXML(`<array><dict>
