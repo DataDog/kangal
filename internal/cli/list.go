@@ -74,7 +74,7 @@ var groupPurposes = map[string]string{
 	"execution":      "Processes, shell commands and Git hooks.",
 	"filesystem":     "File system metadata and change records.",
 	"logs":           "System logs.",
-	"network":        "Network sockets, neighbors and wireless history.",
+	"network":        "Network sockets, neighbors, wireless history and firewall settings.",
 	"packages":       "Installed software packages.",
 	"system":         "System configuration, persistence items and privacy settings.",
 }
@@ -101,6 +101,7 @@ var moduleSummaries = map[string]string{
 	"dyld_environment":          "DYLD environment variables that can insert code.",
 	"emond":                     "Event Monitor (emond) rules.",
 	"filesystem_timeline":       "Metadata and time stamps of all files on the startup disk.",
+	"firewall":                  "PF and Application Firewall settings and rules.",
 	"fsevents":                  "File system change records from FSEvents journals.",
 	"git_hooks":                 "Git hooks in all repositories.",
 	"ide_automation":            "IDE hooks.json and tasks.json files.",

@@ -353,3 +353,24 @@ func TestCodexTranscriptsRegisteredInSourceGroupsOnly(t *testing.T) {
 		t.Errorf("ShortName(ai/codex) = %q, want codex", got)
 	}
 }
+
+// firewall is in its package category and in all. No named group lists it.
+func TestFirewallRegistration(t *testing.T) {
+	m, ok := registry.Get("firewall")
+	if !ok {
+		t.Fatal("module firewall is not registered")
+	}
+	if m.Category() != "network" {
+		t.Errorf("firewall category = %q, want network", m.Category())
+	}
+	for _, group := range []string{"all", "network"} {
+		if members, _ := registry.GroupMembers(group); !slices.Contains(members, "firewall") {
+			t.Errorf("group %q lacks firewall", group)
+		}
+	}
+	for _, group := range []string{"live", "triage", "forensic/persistence", "forensic/peripherals"} {
+		if members, _ := registry.GroupMembers(group); slices.Contains(members, "firewall") {
+			t.Errorf("group %q has firewall, want none", group)
+		}
+	}
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>version</key>
+	<string>1.6</string>
+	<key>globalstate</key>
+	<integer>1</integer>
+	<key>stealthenabled</key>
+	<integer>0</integer>
+	<key>applications</key>
+	<array>
+		<dict>
+			<key>alias</key>
+			<data>AAEC</data>
+			<key>bundleid</key>
+			<string>com.example.app</string>
+			<key>state</key>
+			<integer>0</integer>
+		</dict>
+	</array>
+	<key>exceptions</key>
+	<array>
+		<dict>
+			<key>path</key>
+			<string>/Applications/Example.app</string>
+			<key>state</key>
+			<integer>3</integer>
+		</dict>
+	</array>
+</dict>
+</plist>

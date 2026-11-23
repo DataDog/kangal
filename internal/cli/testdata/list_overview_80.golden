@@ -57,6 +57,7 @@ Categories:
   logs  (-m logs)
     unifiedlogs !!!            All Unified Log entries.
   network  (-m network)
+    firewall                   PF and Application Firewall settings and rules.
     neighbor_cache             ARP and NDP neighbor caches.
     network_connections        Open TCP and UDP sockets and their processes.
     wireless_devices           Known Wi-Fi networks and Bluetooth devices.
