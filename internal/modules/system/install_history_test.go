@@ -1001,3 +1001,34 @@ func TestInstallHistoryReceiptExcludedPlistBOM(t *testing.T) {
 	}
 	installHistoryWantCounters(t, installHistoryStatus(records), map[string]int{"package_receipts_emitted": 2, "receipt_entries_excluded": 2, "artifacts_excluded": 1})
 }
+
+// A receipt plist whose .bom is an excluded entry names the exclusion in
+// bom_excluded, so the record does not look like a receipt with no BOM.
+func TestInstallHistoryReceiptExcludedBOM(t *testing.T) {
+	fx := newInstallHistoryFixture(t)
+	receipt := installHistoryXML("<dict><key>PackageIdentifier</key><string>x</string></dict>")
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "linked.plist"), receipt)
+	if err := os.Symlink("/nonexistent/bom-target", filepath.Join(fx.storeA, "linked.bom")); err != nil {
+		t.Fatal(err)
+	}
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "pipe.plist"), receipt)
+	if err := syscall.Mkfifo(filepath.Join(fx.storeA, "pipe.bom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "plain.plist"), receipt)
+
+	records := installHistoryStream(t)
+	got := map[string]any{}
+	for _, rec := range installHistoryKind(records, "package_receipt") {
+		if _, ok := rec.Data["bom_path"]; ok {
+			t.Errorf("%s: bom_path = %v, want absent for an excluded .bom", rec.Data["receipt_stem"], rec.Data["bom_path"])
+		}
+		got[rec.Data["receipt_stem"].(string)] = rec.Data["bom_excluded"]
+	}
+	want := map[string]any{"linked": "symbolic link; not followed", "pipe": "not a regular file", "plain": nil}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("bom_excluded by stem = %#v, want %#v", got, want)
+	}
+	installHistoryWantCounters(t, installHistoryStatus(records), map[string]int{"package_receipts_emitted": 3, "receipt_entries_excluded": 2, "artifacts_excluded": 1})
+	installHistoryWantPartial(t, installHistoryStatus(records), false)
+}

@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem<br>
 **Default paths**: `/Library/Receipts/InstallHistory.plist`, `/private/var/db/receipts`, `/Library/Apple/System/Library/Receipts`<br>
 **Source code**: `internal/modules/system/install_history.go`<br>
-**Last updated**: 2026-11-23
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -16,7 +16,7 @@ Each installed package also leaves a receipt: a `.plist` file with the package I
 
 ### What Kangal collects
 
-Kangal reads the history file and emits one record for the file and one record for each entry, in file order. Kangal reads the receipt plists from the two receipt directories and emits one record for each receipt name. A receipt record also has the size and modification time of the `.bom` file. Kangal does not read the contents of a `.bom` file, so the module does not list installed paths.
+Kangal reads the history file and emits one record for the file and one record for each entry, in file order. Kangal reads the receipt plists from the two receipt directories and emits one record for each receipt name that has a regular `.plist` or `.bom` file. A receipt record also has the size and modification time of the `.bom` file. Kangal does not read the contents of a `.bom` file, so the module does not list installed paths.
 
 Kangal opens each source without it following symbolic links. A symbolic link, a directory or another non-regular file in a receipt directory gets an `excluded_entry` record. Kangal keeps every entry and every key of every plist as the source has them.
 
@@ -43,7 +43,7 @@ One record for each element of the root array, in file order. The `entry` field 
 
 ### `package_receipt`
 
-One record for each receipt name in a receipt directory, in sorted name order. A receipt name is a file name without `.plist` or `.bom`. A name that has only a `.plist` file or only a `.bom` file still gets a record. The same package ID in both directories gives two records. `source_type` tells them apart.
+One record for each receipt name in a receipt directory, in sorted name order. A receipt name is a file name without `.plist` or `.bom`. A name that has only a `.plist` file or only a `.bom` file still gets a record. A name whose files are all `excluded_entry` records gets no `package_receipt` record. The same package ID in both directories gives two records. `source_type` tells them apart.
 
 ### `collection_error`
 
@@ -55,7 +55,7 @@ The output writer makes this record, not the module. It holds one part of a reco
 
 ### `excluded_entry`
 
-One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed`, `not a regular file`, or `not a .plist or .bom receipt file`. A symbolic link record has `symlink_target` when Kangal could read the link. When Kangal could not read the link, the record has no `symlink_target`. Kangal then counts the link in `receipt_entry_errors`, and that count makes the run partial. When an excluded `.plist` has a `.bom` file with the same name, the `package_receipt` record of the `.bom` file gives the reason in `event_time_desc`. The record has the standard shape of the [status record](../output/status-record.md). The exclusion does not set `partial`.
+One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed`, `not a regular file`, or `not a .plist or .bom receipt file`. A symbolic link record has `symlink_target` when Kangal could read the link. When Kangal could not read the link, the record has no `symlink_target`. Kangal then counts the link in `receipt_entry_errors`, and that count makes the run partial. When an excluded `.plist` has a `.bom` file with the same name, the `package_receipt` record of the `.bom` file gives the reason in `event_time_desc`. When an excluded `.bom` has a `.plist` file with the same name, the `package_receipt` record of the `.plist` file gives the reason in `bom_excluded`. The record has the standard shape of the [status record](../output/status-record.md). The exclusion does not set `partial`.
 
 ### `collection_status`
 
@@ -203,7 +203,7 @@ Absent when the name has only a `.bom` file.
 
 ### `data.receipt_mode`, `data.receipt_uid`, `data.receipt_gid`, `data.receipt_modified_time`, `data.receipt_modified_raw`
 
-**Source:** `fstat` of the receipt plist (when the read failed, `lstat`).
+**Source:** `fstat` of the file that Kangal opened at the receipt plist path. When Kangal could not open the file, `lstat` of the plist path.
 
 The same shape as the `file_*` fields of the history file. A receipt that an installer wrote usually has the time of the install. Absent when there is no plist.
 
@@ -241,7 +241,13 @@ Present when Kangal could not read the receipt plist, or when the file that it r
 
 **Source:** `lstat` of the `.bom` file.
 
-Present when the name has a `.bom` file. The length is the size of the file in bytes. `bom_modified_raw` is Unix nanoseconds. Kangal does not read the contents. A `.bom` file with no receipt plist can show that someone removed the receipt.
+Present when the name has a regular `.bom` file. The length is the size of the file in bytes. `bom_modified_raw` is Unix nanoseconds. Kangal does not read the contents. A `.bom` file with no receipt plist can show that someone removed the receipt.
+
+### `data.bom_excluded`
+
+**Source:** Derived — the `reason` of the `excluded_entry` record of the `.bom` file.
+
+Present when the `.bom` file of the name is a symbolic link or another non-regular file. The value is `symbolic link; not followed` or `not a regular file`. The record then has no other `bom_*` field. It does not set `partial`.
 
 ### `data.evidence_partial`
 
