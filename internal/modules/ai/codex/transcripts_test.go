@@ -784,7 +784,7 @@ func TestTranscriptsCompressedRolloutIsSkippedAndPartial(t *testing.T) {
 		t.Error("a skipped compressed rollout is not partial")
 	}
 	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "compressed_rollout" || issues[0]["path"] != path {
+	if len(issues) != 1 || issues[0]["kind"] != "compressed_rollout" || issues[0]["account"] != testAccount || issues[0]["path"] != path {
 		t.Errorf("source_issues = %v", status["source_issues"])
 	}
 	if len(byKind(recs, "transcript_entry")) != 0 || len(byKind(recs, "jsonl_file")) != 0 {
@@ -813,7 +813,7 @@ func TestTranscriptsDepthLimit(t *testing.T) {
 		t.Error("a skipped directory is not partial")
 	}
 	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["path"] != tooDeep {
+	if len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["account"] != testAccount || issues[0]["path"] != tooDeep {
 		t.Errorf("source_issues = %v", status["source_issues"])
 	}
 }
@@ -859,7 +859,7 @@ func TestTranscriptsUnreadableRolloutIsAnItemFailure(t *testing.T) {
 		t.Error("an unreadable file is not partial")
 	}
 	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != bad {
+	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["account"] != testAccount || issues[0]["path"] != bad {
 		t.Errorf("source_issues = %v", status["source_issues"])
 	}
 }

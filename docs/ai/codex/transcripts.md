@@ -3,8 +3,8 @@
 **Category**: AI<br>
 **Evidence type**: JSONL + SQLite<br>
 **Default paths**: `~/.codex/sessions/`, `~/.codex/archived_sessions/`, `~/.codex/history.jsonl`, `~/.codex/state_<version>.sqlite`<br>
-**Source code**: `internal/modules/ai/codex/transcripts.go`<br>
-**Last updated**: 2026-11-23
+**Source code**: `internal/modules/ai/codex/transcripts.go`, `internal/modules/ai/codex/threads.go`, `internal/modules/ai/codex/homes.go`<br>
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -84,7 +84,7 @@ One source that failed as a whole. See the [status record](../../output/status-r
 - A home directory that Kangal could not inspect or open.
 - The `.codex` directory, or a directory under it, that Kangal could not inspect, open or list.
 - A file or a directory entry that Kangal could not inspect, or a symbolic link that changed before Kangal read its target.
-- A state database that Kangal could not copy or read. When the copy was complete, the record has the SHA-1 and the length keys of the copy. See [`data.database_sha1`](#datadatabase_sha1-datadatabase_original_length-datawal_sha1-datawal_original_length-datashm_sha1-datashm_original_length-datajournal_sha1-datajournal_original_length).
+- A state database that Kangal could not copy or read. The record has the SHA-1 and the length keys of each file that Kangal copied in full, also when the copy of a different file failed. The error names each file that Kangal could not copy. See [`data.database_sha1`](#datadatabase_sha1-datadatabase_original_length-datawal_sha1-datawal_original_length-datashm_sha1-datashm_original_length-datajournal_sha1-datajournal_original_length).
 - The `dscl` or the `/Users` discovery step.
 
 `source` is the path, `dscl`, or `/Users`.
@@ -101,7 +101,7 @@ This module adds these counters:
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
 - Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
 
-The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `partial`, and the home discovery reasons. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
+The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `partial`, and the home discovery reasons. A `read`, `max_depth` or `compressed_rollout` issue has the `account` of the home. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
 
 ## Data formatting
 
@@ -223,13 +223,13 @@ Only when the row has a value that JSON cannot carry. See Data formatting.
 
 **Source:** The column with the same name, without `_time`
 
-The time in UTC. A `_raw` key next to it keeps the integer from the database. When the value is out of range, there is an `_error` key set to `out of range` and no `_time` key. Only a column that holds an integer has these keys.
+The time in UTC. A `_raw` key next to it keeps the integer from the database. When the value is out of range, there is an `_error` key set to `out of range` and no `_time` key. When the value is not an integer, for example text, a real number or bytes, `_raw` has the value as in `thread`, `_error` is `the value is not an integer`, and there is no `_time` key. A real number that is infinite has `_error` set to `out of range`. A column that is `NULL` or not in the table has none of these keys.
 
 ### `data.database_sha1`, `data.database_original_length`, `data.wal_sha1`, `data.wal_original_length`, `data.shm_sha1`, `data.shm_original_length`, `data.journal_sha1`, `data.journal_original_length`
 
 **Source:** The staged copy of each database file
 
-The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist, or that is a symbolic link, has no keys. Use them to match the copy with the file on the host. A `collection_error` record of a database that failed after a complete copy also has these keys.
+The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist, or that is a symbolic link, has no keys. Use them to match the copy with the file on the host. The `collection_error` record of a failed database also has the keys of each file that Kangal copied in full. A file that Kangal could not copy has no keys, and the error names it.
 
 ### `data.sidecars_not_used`
 
@@ -277,7 +277,7 @@ On a `jsonl_file` record when Kangal could not open the file, or the file change
 
 **Source:** Kangal
 
-On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a data-vault home that gave EPERM also has `read_error`, the error of the open.
+On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a data-vault home that gave EPERM also has `read_error`, the error of the stat or of the open.
 
 ### `data.accounts_excluded`
 
@@ -391,7 +391,7 @@ The files that Kangal could not open or read in full. It sets `partial`.
 
 **Source:** Derived
 
-The directories that are more than 16 levels below `sessions/` or `archived_sessions/`. Kangal does not read them. It sets `partial`, and each one has an issue of kind `max_depth`.
+The directories that are more than 16 levels below `sessions/` or `archived_sessions/`. Kangal does not read them. Kangal counts only the top directory that it skipped. It does not count the directories below that directory. It sets `partial`, and each counted directory has an issue of kind `max_depth`.
 
 ### `data.compressed_rollouts_skipped`
 

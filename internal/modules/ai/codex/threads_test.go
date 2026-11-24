@@ -426,3 +426,109 @@ func TestTranscriptsThreadsStopsAfterCallbackRejection(t *testing.T) {
 	}
 	assertNoStagingLeft(t, tmp)
 }
+
+// A time column that holds a value that is not an integer keeps the value in
+// _raw and gets an _error. The row uses the collection time.
+func TestTranscriptsThreadsTimeColumnThatIsNotAnIntegerHasAnError(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	db := openTestDB(t, path)
+	mustExec(t, db, `CREATE TABLE threads (id TEXT, created_at, created_at_ms, updated_at, updated_at_ms, archived_at)`)
+	mustExec(t, db, `INSERT INTO threads VALUES (?,?,?,?,?,9e999)`, testThreadID, "2025-11-23", 1763888000123.5, []byte{0xff, 0x00}, nil)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	rows := threadRecords(recs)
+	if len(rows) != 1 {
+		t.Fatalf("got %d thread records, want 1", len(rows))
+	}
+	data := rows[0].Data
+	for column, wantErr := range map[string]string{
+		"created_at":    "the value is not an integer",
+		"created_at_ms": "the value is not an integer",
+		"updated_at":    "the value is not an integer",
+		"archived_at":   outOfRangeText,
+	} {
+		if data[column+"_error"] != wantErr {
+			t.Errorf("%s_error = %v, want %q", column, data[column+"_error"], wantErr)
+		}
+		thread := data["thread"].(map[string]any)
+		if !reflect.DeepEqual(data[column+"_raw"], thread[column]) {
+			t.Errorf("%s_raw = %#v, want the column value %#v", column, data[column+"_raw"], thread[column])
+		}
+		if _, ok := data[column+"_time"]; ok {
+			t.Errorf("%s has %s_time", column, column)
+		}
+	}
+	for _, key := range []string{"updated_at_ms_raw", "updated_at_ms_error", "updated_at_ms_time"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("a NULL column has %s", key)
+		}
+	}
+	if !strings.HasPrefix(rows[0].EventTimeDesc, "collection_time") {
+		t.Errorf("event_time_desc = %q, want collection_time", rows[0].EventTimeDesc)
+	}
+	if isPartial(statusData(t, recs)) {
+		t.Error("a time value that is not an integer is partial")
+	}
+}
+
+// A sidecar that cannot be copied fails the database. The failure record
+// keeps the SHA-1 and the length of each file that Kangal copied, and a
+// symlinked sidecar after the failed one is still excluded.
+func TestTranscriptsThreadsFailedSidecarCopyKeepsTheOtherFiles(t *testing.T) {
+	skipAsRoot(t)
+	tmp := isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	writeThreadsDB(t, path)
+	writeFile(t, path+"-wal", []byte("wal bytes"))
+	if err := os.Chmod(path+"-wal", 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path+"-wal", 0o600) })
+	target := filepath.Join(evalTempDir(t), "shm")
+	writeFile(t, target, []byte(testSentinel))
+	if err := os.Symlink(target, path+"-shm"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path+"-journal", []byte("journal bytes"))
+
+	recs := collectAll(t)
+	errs := byKind(recs, collection.ErrorRecordKind)
+	if len(errs) != 1 || errs[0].Data["source"] != path {
+		t.Fatalf("collection_error records = %v", errs)
+	}
+	failure := errs[0].Data
+	if failure["database_sha1"] != shasum(t, path) {
+		t.Errorf("database_sha1 = %v, want the SHA-1 of the database", failure["database_sha1"])
+	}
+	if failure["journal_sha1"] != shasum(t, path+"-journal") || failure["journal_original_length"] != len("journal bytes") {
+		t.Errorf("journal_sha1, length = %v, %v", failure["journal_sha1"], failure["journal_original_length"])
+	}
+	if _, ok := failure["wal_sha1"]; ok {
+		t.Error("the failed sidecar has wal_sha1")
+	}
+	if text, _ := failure["error"].(string); !strings.Contains(text, "state_5.sqlite-wal") {
+		t.Errorf("error = %q, want the name of the failed sidecar", text)
+	}
+	if !reflect.DeepEqual(failure["sidecars_not_used"], []string{"shm"}) {
+		t.Errorf("sidecars_not_used = %#v, want [shm]", failure["sidecars_not_used"])
+	}
+	var excluded []types.Record
+	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+		if rec.Data["path"] == path+"-shm" {
+			excluded = append(excluded, rec)
+		}
+	}
+	if len(excluded) != 1 || excluded[0].Data["symlink_target"] != target {
+		t.Errorf("excluded_entry for the shm link = %v, want one with symlink_target %s", excluded, target)
+	}
+	if len(threadRecords(recs)) != 0 {
+		t.Error("a database with a failed sidecar copy gives thread records")
+	}
+	assertNoStagingLeft(t, tmp)
+}

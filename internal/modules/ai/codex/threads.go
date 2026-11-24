@@ -83,7 +83,7 @@ func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) 
 		}
 	}
 	if err != nil {
-		return true, s.failRead(path, "stage", err, nil)
+		return true, s.failRead(path, "stage", err, copies)
 	}
 	log.Debug().Str("db", path).Msg(transcriptsName + ": staged the state database")
 
@@ -113,21 +113,26 @@ func (s *transcriptsScan) failRead(path, stage string, err error, copies map[str
 // checks it against its Lstat. It copies the bytes that the file had at the
 // open, and returns the SHA-1 and the length of each copy. A sidecar that is a
 // symbolic link is not followed and not copied: links returns its Lstat, and
-// sidecars_not_used names it. A sidecar that cannot be copied fails the
-// acquisition: SQLite can miss rows without it.
+// sidecars_not_used names it. A file that cannot be copied fails the
+// acquisition: SQLite can miss rows without it. The copy of the other files
+// continues, so copies and links describe every file also after a failure,
+// and err names each file that failed.
 func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline fs.FileInfo, dir string) (copies map[string]any, links []fs.FileInfo, err error) {
 	copies = map[string]any{}
 	var notUsed []string
+	var errs []error
 	for _, file := range stagedFiles {
 		source := name + file.suffix
 		info := baseline
 		if file.suffix != "" {
-			info, err = safefile.LstatAt(codexDir, source)
-			if errors.Is(err, fs.ErrNotExist) {
+			var lstatErr error
+			info, lstatErr = safefile.LstatAt(codexDir, source)
+			if errors.Is(lstatErr, fs.ErrNotExist) {
 				continue
 			}
-			if err != nil {
-				return nil, links, err
+			if lstatErr != nil {
+				errs = append(errs, lstatErr)
+				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
 				links = append(links, info)
@@ -135,21 +140,26 @@ func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline
 				continue
 			}
 		}
-		in, opened, err := safefile.OpenRegularAt(codexDir, source, info)
-		if err != nil {
-			return nil, links, err
+		in, opened, openErr := safefile.OpenRegularAt(codexDir, source, info)
+		if openErr != nil {
+			errs = append(errs, openErr)
+			continue
 		}
-		sum, length, err := copyStaged(ctx, in, filepath.Join(dir, stagedDatabaseName+file.suffix), opened.Size())
+		sum, length, copyErr := copyStaged(ctx, in, filepath.Join(dir, stagedDatabaseName+file.suffix), opened.Size())
 		_ = in.Close()
-		if err != nil {
-			return nil, links, fmt.Errorf("copy %s: %w", source, err)
+		if ctx.Err() != nil {
+			return copies, links, context.Cause(ctx)
+		}
+		if copyErr != nil {
+			errs = append(errs, fmt.Errorf("copy %s: %w", source, copyErr))
+			continue
 		}
 		copies[file.key+"_sha1"], copies[file.key+"_original_length"] = sum, int(length)
 	}
 	if len(notUsed) > 0 {
 		copies["sidecars_not_used"] = notUsed
 	}
-	return copies, links, nil
+	return copies, links, errors.Join(errs...)
 }
 
 // copyStaged copies size bytes of in to a new file. size is the length at the
@@ -275,10 +285,24 @@ func (s *transcriptsScan) emitThread(path string, columns []string, values []any
 	for k, v := range staged {
 		data[k] = v
 	}
+	source := make(map[string]any, len(columns))
+	for i, column := range columns {
+		source[column] = values[i]
+	}
 	times := map[string]time.Time{}
 	for _, tc := range threadTimeColumns {
-		seconds, isInt := row[tc.column].(int64)
+		value, present := row[tc.column]
+		if !present || value == nil {
+			continue
+		}
+		seconds, isInt := value.(int64)
 		if !isInt {
+			// The value stays in thread and in _raw (OUT-2). A NaN or an
+			// infinite number is out of range.
+			data[tc.column+"_raw"], data[tc.column+"_error"] = value, "the value is not an integer"
+			if f, isFloat := source[tc.column].(float64); isFloat && (math.IsNaN(f) || math.IsInf(f, 0)) {
+				data[tc.column+"_error"] = outOfRangeText
+			}
 			continue
 		}
 		raw := seconds
