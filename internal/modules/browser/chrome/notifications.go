@@ -83,6 +83,9 @@ type notificationProfileLocation struct {
 	status      string
 	err         error
 	info        os.FileInfo
+	// infoSource is the stat that gave info, a collection.FileSource
+	// value.
+	infoSource string
 	// integrityIssues are the integrity issues of a failed open, for
 	// example opened_file_mismatch.
 	integrityIssues []string
@@ -153,19 +156,12 @@ func notificationProfileData(info profileInfo) map[string]any {
 }
 
 // notificationSourceFields returns the descriptive keys of a failed source:
-// the failure status, the file mode, the mtime (mod_time) and, for a regular
-// file, the size. It also has the integrity issues. fi can be nil.
-func notificationSourceFields(status string, fi os.FileInfo, integrityIssues []string) map[string]any {
-	fields := map[string]any{}
+// the failure status, file (the file object of fi, the stat of path from
+// source; a not_observed object when fi is nil) and the integrity issues.
+func notificationSourceFields(status, path string, fi os.FileInfo, source string, integrityIssues []string) map[string]any {
+	fields := map[string]any{"file": collection.FileObjectFromInfo(path, source, fi, collection.FileObjectOptions{})}
 	if status != "" {
 		fields["status"] = status
-	}
-	if fi != nil {
-		fields["mode"] = fi.Mode().String()
-		fields["mod_time"] = fi.ModTime().UTC().Format(time.RFC3339Nano)
-		if fi.Mode().IsRegular() {
-			fields["size_bytes"] = fi.Size()
-		}
 	}
 	if len(integrityIssues) > 0 {
 		fields["integrity_issues"] = integrityIssues
@@ -173,23 +169,21 @@ func notificationSourceFields(status string, fi os.FileInfo, integrityIssues []s
 	return fields
 }
 
-// platformLogFields returns the descriptive keys of a WAL log that failed.
-// When the open gave no file information, the directory entry gives the
-// mode, mtime and size, or stat_error keeps the error of the entry stat.
-func platformLogFields(status string, fi os.FileInfo, entry os.DirEntry, integrityIssues []string) map[string]any {
+// platformLogFields returns the descriptive keys of the WAL log at path
+// that failed. fi is the stat of the open (from source), or nil. When the
+// open gave no file information, the Lstat of the directory entry gives the
+// file object, or stat_error keeps the error of the entry stat.
+func platformLogFields(status, path string, fi os.FileInfo, source string, entry os.DirEntry, integrityIssues []string) map[string]any {
 	if fi == nil && entry != nil {
 		var statErr error
 		if fi, statErr = entry.Info(); statErr != nil {
-			fields := notificationSourceFields(status, nil, integrityIssues)
+			fields := notificationSourceFields(status, path, nil, "", integrityIssues)
 			fields["stat_error"] = statErr.Error()
 			return fields
 		}
+		source = collection.FileSourceLstat
 	}
-	fields := notificationSourceFields(status, fi, integrityIssues)
-	if fi != nil {
-		fields["size_bytes"] = fi.Size()
-	}
-	return fields
+	return notificationSourceFields(status, path, fi, source, integrityIssues)
 }
 
 // notificationSourceError returns the error of a failed source. The text has
@@ -293,8 +287,7 @@ outer:
 				// A symlinked profile directory is out of scope by design (R6).
 				fields := map[string]any{"chrome_profile": notificationProfileData(info), "chrome_variant": loc.browserName, "chrome_variant_path": loc.path}
 				if loc.info != nil {
-					fields["chrome_variant_mode"] = loc.info.Mode().String()
-					fields["chrome_variant_mod_time"] = loc.info.ModTime().UTC().Format(time.RFC3339Nano)
+					fields["chrome_variant_file"] = collection.FileObjectFromInfo(loc.path, loc.infoSource, loc.info, collection.FileObjectOptions{})
 				}
 				excluded := collection.Exclusion{
 					Counter: profilesExcludedCounter, Path: filepath.Join(loc.path, loc.entryName), Reason: symlinkedProfileReason,
@@ -314,7 +307,7 @@ outer:
 
 			if loc.err != nil {
 				path, phase := profileLocationSource(loc)
-				fields := notificationSourceFields(loc.status, loc.info, loc.integrityIssues)
+				fields := notificationSourceFields(loc.status, path, loc.info, loc.infoSource, loc.integrityIssues)
 				if strings.HasPrefix(phase, "chrome_variant_directory_") {
 					fields["chrome_variant"] = loc.browserName
 				}
@@ -439,6 +432,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 				status:      openedChromeDir.status,
 				err:         openedChromeDir.err,
 				info:        openedChromeDir.info,
+				infoSource:  openedChromeDir.infoSource,
 			})
 			continue
 		}
@@ -458,6 +452,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 				status:      "chrome_directory_read_failed",
 				err:         err,
 				info:        openedChromeDir.info,
+				infoSource:  openedChromeDir.infoSource,
 			})
 			continue
 		}
@@ -477,6 +472,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 					status:      "symlinked_profile_skipped",
 					err:         fmt.Errorf("symlinked directory entry %q skipped for safe traversal", entry.Name()),
 					info:        openedChromeDir.info,
+					infoSource:  openedChromeDir.infoSource,
 					entryName:   entry.Name(),
 				})
 				continue
@@ -496,6 +492,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 					status:          openedProfileDir.status,
 					err:             openedProfileDir.err,
 					info:            openedProfileDir.info,
+					infoSource:      openedProfileDir.infoSource,
 					integrityIssues: openedProfileDir.integrityIssues,
 				})
 				continue
@@ -530,6 +527,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 					status:          prefsProbe.status,
 					err:             prefsProbe.err,
 					info:            prefsProbe.info,
+					infoSource:      prefsProbe.infoSource,
 					integrityIssues: prefsProbe.integrityIssues,
 				})
 				continue
@@ -561,9 +559,13 @@ func closeProfileLocations(locations []notificationProfileLocation) {
 // failures, status/errorMessage describe the problem, and metadata plus
 // raw/rawCapture fields may be populated when recoverable.
 type notificationPrefsData struct {
-	path             string
-	mtime            time.Time
-	size             int64
+	path  string
+	mtime time.Time
+	size  int64
+	// info is the stat of the Preferences file, or nil, and infoSource
+	// names that stat (a collection.FileSource value).
+	info             os.FileInfo
+	infoSource       string
 	status           string
 	errorMessage     string
 	integrityIssues  []string
@@ -622,6 +624,7 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 		if opened.info != nil {
 			prefs.size = opened.info.Size()
 			prefs.mtime = opened.info.ModTime().UTC()
+			prefs.info, prefs.infoSource = opened.info, opened.infoSource
 		}
 		return prefs
 	}
@@ -630,6 +633,7 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 	fi := opened.info
 	prefs.size = fi.Size()
 	prefs.mtime = fi.ModTime().UTC()
+	prefs.info, prefs.infoSource = fi, opened.infoSource
 	prefs.integrityIssues = opened.integrityIssues
 	if prefs.size > maxPrefsFileSize {
 		log.Debug().Str("path", prefs.path).Int64("size", fi.Size()).Int64("limit", int64(maxPrefsFileSize)).Msg("chrome_notifications: Preferences file exceeds size limit; emitting diagnostic with captured prefix")
@@ -778,8 +782,11 @@ func notificationProfileMetadata(prefs map[string]any) (displayName, email, gaia
 }
 
 type notificationOpenedFile struct {
-	file            *os.File
-	info            os.FileInfo
+	file *os.File
+	info os.FileInfo
+	// infoSource is the stat that gave info, a collection.FileSource
+	// value: lstat or fstat.
+	infoSource      string
 	status          string
 	err             error
 	integrityIssues []string
@@ -787,8 +794,11 @@ type notificationOpenedFile struct {
 }
 
 type notificationOpenedDir struct {
-	file            *os.File
-	info            os.FileInfo
+	file *os.File
+	info os.FileInfo
+	// infoSource is the stat that gave info, a collection.FileSource
+	// value: lstat or fstat.
+	infoSource      string
 	status          string
 	err             error
 	integrityIssues []string
@@ -796,11 +806,13 @@ type notificationOpenedDir struct {
 }
 
 // notificationLink is a symbolic link at the final path component that an
-// open did not follow. info is the Lstat metadata of the link. target is
-// the link target, or err is the error of Readlink. The open status is then
-// non_regular_file.
+// open did not follow. info is the Lstat metadata of the link, and source
+// names that stat (lstat for a path, fstatat relative to an open directory).
+// target is the link target, or err is the error of Readlink. The open
+// status is then non_regular_file.
 type notificationLink struct {
 	info   os.FileInfo
+	source string
 	target string
 	err    error
 }
@@ -817,7 +829,7 @@ func observeLink(path string) (link *notificationLink, changed error) {
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return nil, nil
 	}
-	return linkOrChanged(path, fi)(safefile.ReadlinkSame(path, fi))
+	return linkOrChanged(path, fi, collection.FileSourceLstat)(safefile.ReadlinkSame(path, fi))
 }
 
 // readlinkSameAt is safefile.ReadlinkSameAt. Tests replace it to change a
@@ -832,29 +844,30 @@ func observeLinkAt(dir *os.File, name, displayPath string) (link *notificationLi
 	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 		return nil, nil
 	}
-	return linkOrChanged(displayPath, fi)(readlinkSameAt(dir, name, fi))
+	return linkOrChanged(displayPath, fi, collection.FileSourceFstatat)(readlinkSameAt(dir, name, fi))
 }
 
 // linkOrChanged returns a function that maps a ReadlinkSame result for the
-// link fi at path to the result of observeLink.
-func linkOrChanged(path string, fi os.FileInfo) func(string, error, error) (*notificationLink, error) {
+// link fi at path, from the stat source, to the result of observeLink.
+func linkOrChanged(path string, fi os.FileInfo, source string) func(string, error, error) (*notificationLink, error) {
 	return func(target string, readlinkErr, changed error) (*notificationLink, error) {
 		if changed != nil {
 			log.Debug().Err(changed).Str("path", path).Msg("chrome_notifications: symbolic link changed after lstat")
 			return nil, changed
 		}
-		return &notificationLink{info: fi, target: target, err: readlinkErr}, nil
+		return &notificationLink{info: fi, source: source, target: target, err: readlinkErr}, nil
 	}
 }
 
 // failChangedLink records a path that was a symbolic link at the Lstat but
 // is not the same symbolic link after the Readlink (changed wraps
-// safefile.ErrLinkChanged). The path is not excluded: it is a failed source
+// safefile.ErrLinkChanged). link is the Lstat relative to the open store
+// directory (an fstatat). The path is not excluded: it is a failed source
 // with the status opened_file_mismatch, which sets partial. It returns only
 // a callback error.
 func (stats *collectionStats) failChangedLink(info profileInfo, path, stage string, link os.FileInfo, changed error) error {
 	issues := []string{"opened_file_mismatch"}
-	return stats.failSource(info, path, stage, notificationSourceError("opened_file_mismatch", changed, link, issues), notificationSourceFields("opened_file_mismatch", link, issues))
+	return stats.failSource(info, path, stage, notificationSourceError("opened_file_mismatch", changed, link, issues), notificationSourceFields("opened_file_mismatch", path, link, collection.FileSourceFstatat, issues))
 }
 
 // excludeNotificationLink records the symbolic link at path, which Kangal
@@ -864,7 +877,7 @@ func (stats *collectionStats) failChangedLink(info profileInfo, path, stage stri
 // errNotificationCallback.
 func (stats *collectionStats) excludeNotificationLink(info profileInfo, path string, link *notificationLink) error {
 	err := browser.ExcludeSymlink(stats.st, browser.SymlinkExclusion{
-		Path: path, Username: info.username, Target: link.target, ReadlinkErr: link.err, Link: link.info,
+		Path: path, Username: info.username, Target: link.target, ReadlinkErr: link.err, Link: link.info, LinkSource: link.source,
 		Fields: map[string]any{"chrome_profile": notificationProfileData(info)},
 	})
 	if err != nil {
@@ -883,7 +896,7 @@ func openRegularFile(path string) notificationOpenedFile {
 	}
 	var lstat unix.Stat_t
 	if err := unix.Lstat(path, &lstat); err != nil {
-		return notificationOpenedFile{info: lfi, status: "stat_failed", err: err}
+		return notificationOpenedFile{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsRegular() {
 		link, changed := observeLink(path)
@@ -891,10 +904,11 @@ func openRegularFile(path string) notificationOpenedFile {
 			return notificationOpenedFile{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
 		}
 		return notificationOpenedFile{
-			info:   lfi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a regular file: mode %s", lfi.Mode()),
-			link:   link,
+			info:       lfi,
+			infoSource: collection.FileSourceLstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a regular file: mode %s", lfi.Mode()),
+			link:       link,
 		}
 	}
 
@@ -921,13 +935,14 @@ func openRegularFile(path string) notificationOpenedFile {
 	}
 	var fstat unix.Stat_t
 	if err := unix.Fstat(fd, &fstat); err != nil {
-		return notificationOpenedFile{info: fi, status: "stat_failed", err: err}
+		return notificationOpenedFile{info: fi, infoSource: collection.FileSourceFstat, status: "stat_failed", err: err}
 	}
 	if !fi.Mode().IsRegular() {
 		return notificationOpenedFile{
-			info:   fi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a regular file: mode %s", fi.Mode()),
+			info:       fi,
+			infoSource: collection.FileSourceFstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a regular file: mode %s", fi.Mode()),
 		}
 	}
 
@@ -935,6 +950,7 @@ func openRegularFile(path string) notificationOpenedFile {
 	if len(fatalIssues) > 0 {
 		return notificationOpenedFile{
 			info:            fi,
+			infoSource:      collection.FileSourceFstat,
 			status:          "integrity_mismatch",
 			err:             errors.New("file identity changed or final component is unsafe"),
 			integrityIssues: fatalIssues,
@@ -942,7 +958,7 @@ func openRegularFile(path string) notificationOpenedFile {
 	}
 
 	closeOnError = false
-	return notificationOpenedFile{file: f, info: fi, status: "ok", integrityIssues: warnings}
+	return notificationOpenedFile{file: f, info: fi, infoSource: collection.FileSourceFstat, status: "ok", integrityIssues: warnings}
 }
 
 func openRegularDir(path string) notificationOpenedDir {
@@ -952,7 +968,7 @@ func openRegularDir(path string) notificationOpenedDir {
 	}
 	var lstat unix.Stat_t
 	if err := unix.Lstat(path, &lstat); err != nil {
-		return notificationOpenedDir{info: lfi, status: "stat_failed", err: err}
+		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsDir() {
 		link, changed := observeLink(path)
@@ -960,21 +976,22 @@ func openRegularDir(path string) notificationOpenedDir {
 			return notificationOpenedDir{status: "opened_file_mismatch", err: changed, integrityIssues: []string{"opened_file_mismatch"}}
 		}
 		return notificationOpenedDir{
-			info:   lfi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a directory: mode %s", lfi.Mode()),
-			link:   link,
+			info:       lfi,
+			infoSource: collection.FileSourceLstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a directory: mode %s", lfi.Mode()),
+			link:       link,
 		}
 	}
 
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return notificationOpenedDir{info: lfi, status: "open_failed", err: err}
+		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "open_failed", err: err}
 	}
 	d := os.NewFile(uintptr(fd), path)
 	if d == nil {
 		_ = unix.Close(fd)
-		return notificationOpenedDir{info: lfi, status: "open_failed", err: fmt.Errorf("failed to wrap fd for %s", path)}
+		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "open_failed", err: fmt.Errorf("failed to wrap fd for %s", path)}
 	}
 
 	closeOnError := true
@@ -986,17 +1003,18 @@ func openRegularDir(path string) notificationOpenedDir {
 
 	fi, err := d.Stat()
 	if err != nil {
-		return notificationOpenedDir{info: lfi, status: "stat_failed", err: err}
+		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	var fstat unix.Stat_t
 	if err := unix.Fstat(fd, &fstat); err != nil {
-		return notificationOpenedDir{info: fi, status: "stat_failed", err: err}
+		return notificationOpenedDir{info: fi, infoSource: collection.FileSourceFstat, status: "stat_failed", err: err}
 	}
 	if !fi.Mode().IsDir() {
 		return notificationOpenedDir{
-			info:   fi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a directory: mode %s", fi.Mode()),
+			info:       fi,
+			infoSource: collection.FileSourceFstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a directory: mode %s", fi.Mode()),
 		}
 	}
 
@@ -1004,6 +1022,7 @@ func openRegularDir(path string) notificationOpenedDir {
 	if len(fatalIssues) > 0 {
 		return notificationOpenedDir{
 			info:            fi,
+			infoSource:      collection.FileSourceFstat,
 			status:          "integrity_mismatch",
 			err:             errors.New("directory identity changed or final component is unsafe"),
 			integrityIssues: fatalIssues,
@@ -1011,7 +1030,7 @@ func openRegularDir(path string) notificationOpenedDir {
 	}
 
 	closeOnError = false
-	return notificationOpenedDir{file: d, info: fi, status: "ok", integrityIssues: warnings}
+	return notificationOpenedDir{file: d, info: fi, infoSource: collection.FileSourceFstat, status: "ok", integrityIssues: warnings}
 }
 
 func openRegularDirAt(parent *os.File, name, displayPath string) notificationOpenedDir {
@@ -1052,13 +1071,14 @@ func openRegularDirAt(parent *os.File, name, displayPath string) notificationOpe
 	}
 	if !fi.Mode().IsDir() {
 		return notificationOpenedDir{
-			info:   fi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a directory: mode %s", fi.Mode()),
+			info:       fi,
+			infoSource: collection.FileSourceFstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a directory: mode %s", fi.Mode()),
 		}
 	}
 	closeOnError = false
-	return notificationOpenedDir{file: d, info: fi, status: "ok"}
+	return notificationOpenedDir{file: d, info: fi, infoSource: collection.FileSourceFstat, status: "ok"}
 }
 
 func openRegularFileAt(dir *os.File, name, displayPath string) notificationOpenedFile {
@@ -1095,13 +1115,14 @@ func openRegularFileAt(dir *os.File, name, displayPath string) notificationOpene
 	}
 	if !fi.Mode().IsRegular() {
 		return notificationOpenedFile{
-			info:   fi,
-			status: "non_regular_file",
-			err:    fmt.Errorf("not a regular file: mode %s", fi.Mode()),
+			info:       fi,
+			infoSource: collection.FileSourceFstat,
+			status:     "non_regular_file",
+			err:        fmt.Errorf("not a regular file: mode %s", fi.Mode()),
 		}
 	}
 	closeOnError = false
-	return notificationOpenedFile{file: f, info: fi, status: "ok"}
+	return notificationOpenedFile{file: f, info: fi, infoSource: collection.FileSourceFstat, status: "ok"}
 }
 
 func fileIntegrityIssues(lstatMode os.FileMode, lstatInfo, fstatInfo unix.Stat_t, requiredType os.FileMode) (fatal, warnings []string) {
@@ -1408,7 +1429,7 @@ func prefStatusRecord(rb recordBuilder, info profileInfo, prefs *notificationPre
 		"status":      prefs.status,
 		"error":       prefs.errorMessage,
 	}
-	data["size_bytes"] = prefs.size
+	data["file"] = prefs.fileObject()
 	if prefs.status == "size_limit_exceeded" {
 		data["max_size_bytes"] = int64(maxPrefsFileSize)
 	}
@@ -1428,16 +1449,19 @@ func prefStatusRecord(rb recordBuilder, info profileInfo, prefs *notificationPre
 	return rb.buildRecord(prefs.path, info.hostname, info.username, info, eventTime, eventTimeDesc, data)
 }
 
+// fileObject returns the file object of the Preferences file: the stat of
+// the open, or a not_observed object when there is no stat.
+func (prefs *notificationPrefsData) fileObject() map[string]any {
+	return collection.FileObjectFromInfo(prefs.path, prefs.infoSource, prefs.info, collection.FileObjectOptions{})
+}
+
 // prefsFailureFields returns the descriptive keys of a Preferences file
-// that failed: the status, the size, the size limit for a file above it,
-// the mtime (mod_time) when known and the integrity issues.
+// that failed: the status, file (the file object), the size limit for a
+// file above it and the integrity issues.
 func prefsFailureFields(prefs *notificationPrefsData) map[string]any {
-	fields := map[string]any{"status": prefs.status, "size_bytes": prefs.size}
+	fields := map[string]any{"status": prefs.status, "file": prefs.fileObject()}
 	if prefs.status == "size_limit_exceeded" {
 		fields["max_size_bytes"] = int64(maxPrefsFileSize)
-	}
-	if !prefs.mtime.IsZero() {
-		fields["mod_time"] = prefs.mtime.Format(time.RFC3339Nano)
 	}
 	if len(prefs.integrityIssues) > 0 {
 		fields["integrity_issues"] = prefs.integrityIssues
@@ -1606,7 +1630,7 @@ func streamPlatformNotifications(
 			return 1, nil
 		}
 		log.Debug().Str("path", storeDir).Err(openedDir.err).Msg("chrome_notifications: cannot access Platform Notifications dir; recording the failed source")
-		if err := stats.failSource(info, storeDir, "platform_directory_open", notificationSourceError(openedDir.status, openedDir.err, openedDir.info, openedDir.integrityIssues), notificationSourceFields(openedDir.status, openedDir.info, openedDir.integrityIssues)); err != nil {
+		if err := stats.failSource(info, storeDir, "platform_directory_open", notificationSourceError(openedDir.status, openedDir.err, openedDir.info, openedDir.integrityIssues), notificationSourceFields(openedDir.status, storeDir, openedDir.info, openedDir.infoSource, openedDir.integrityIssues)); err != nil {
 			return 0, err
 		}
 		return 1, nil
@@ -1623,7 +1647,7 @@ func streamPlatformNotifications(
 			return 0, ctxErr
 		}
 		log.Debug().Str("path", storeDir).Err(err).Msg("chrome_notifications: cannot read Platform Notifications dir; recording the failed source")
-		if err := stats.failSource(info, storeDir, "platform_directory_read", notificationSourceError("platform_dir_access_failed", err, nil, openedDir.integrityIssues), notificationSourceFields("platform_dir_access_failed", openedDir.info, openedDir.integrityIssues)); err != nil {
+		if err := stats.failSource(info, storeDir, "platform_directory_read", notificationSourceError("platform_dir_access_failed", err, nil, openedDir.integrityIssues), notificationSourceFields("platform_dir_access_failed", storeDir, openedDir.info, openedDir.infoSource, openedDir.integrityIssues)); err != nil {
 			return 0, err
 		}
 		return 1, nil
@@ -1672,7 +1696,7 @@ func streamPlatformNotifications(
 				return total, err
 			}
 			log.Debug().Str("path", logFile.path).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform WAL file failed; recording the failed source and continuing")
-			fields := platformLogFields("platform_log_parse_aborted", nil, logFile.entry, nil)
+			fields := platformLogFields("platform_log_parse_aborted", logFile.path, nil, "", logFile.entry, nil)
 			if emitErr := stats.platformParseAborted(info, logFile.path, "platform_log", platformFormatWAL, count, err, fields, rb, fn); emitErr != nil {
 				return total, emitErr
 			}
@@ -1733,7 +1757,8 @@ func emitPlatformLogAbort(info profileInfo, path string, cause error, format pla
 	data["error"] = cause.Error()
 	data["evidence_partial"] = true
 	eventTime, eventTimeDesc := time.Now().UTC(), "collection time"
-	if text, ok := fields["mod_time"].(string); ok {
+	file, _ := fields["file"].(map[string]any)
+	if text, ok := file["modified_time"].(string); ok {
 		if mtime, err := time.Parse(time.RFC3339Nano, text); err == nil {
 			eventTime, eventTimeDesc = mtime, format.mtimeDesc
 		}
@@ -1764,7 +1789,7 @@ func processPlatformSSTable(
 	fi, err := safefile.LstatAt(dir, ldbFile.name)
 	if err != nil {
 		log.Debug().Str("path", ldbFile.path).Err(err).Msg("chrome_notifications: failed to stat .ldb SSTable; recording the failed source")
-		if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", nil, nil)); err != nil {
+		if err := stats.failSource(info, ldbFile.path, "sstable_stat", notificationSourceError("sstable_stat_failed", err, nil, nil), notificationSourceFields("sstable_stat_failed", ldbFile.path, nil, "", nil)); err != nil {
 			return 0, err
 		}
 		return 1, nil
@@ -1774,7 +1799,7 @@ func processPlatformSSTable(
 		if changed != nil {
 			err = stats.failChangedLink(info, ldbFile.path, "sstable_open", fi, changed)
 		} else {
-			err = stats.excludeNotificationLink(info, ldbFile.path, &notificationLink{info: fi, target: target, err: linkErr})
+			err = stats.excludeNotificationLink(info, ldbFile.path, &notificationLink{info: fi, source: collection.FileSourceFstatat, target: target, err: linkErr})
 		}
 		if err != nil {
 			return 0, err
@@ -1783,7 +1808,7 @@ func processPlatformSSTable(
 	}
 	if !fi.Mode().IsRegular() {
 		log.Debug().Str("path", ldbFile.path).Msg("chrome_notifications: .ldb SSTable path is not a regular file; recording the failed source")
-		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError("non_regular_file", errors.New("not a regular file"), fi, nil), notificationSourceFields("non_regular_file", fi, nil)); err != nil {
+		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError("non_regular_file", errors.New("not a regular file"), fi, nil), notificationSourceFields("non_regular_file", ldbFile.path, fi, collection.FileSourceFstatat, nil)); err != nil {
 			return 0, err
 		}
 		return 1, nil
@@ -1795,7 +1820,7 @@ func processPlatformSSTable(
 	}
 	if opened.err != nil {
 		log.Debug().Str("path", ldbFile.path).Err(opened.err).Msg("chrome_notifications: failed to safely open .ldb SSTable; recording the failed source")
-		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, fi, opened.integrityIssues)); err != nil {
+		if err := stats.failSource(info, ldbFile.path, "sstable_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), notificationSourceFields(opened.status, ldbFile.path, fi, collection.FileSourceFstatat, opened.integrityIssues)); err != nil {
 			return 0, err
 		}
 		return 1, nil
@@ -1826,7 +1851,7 @@ func processPlatformSSTable(
 		status = "sstable_unreadable"
 	}
 	log.Debug().Str("path", ldbFile.path).Err(err).Int("records_emitted_before_error", count).Msg("chrome_notifications: platform SSTable failed; recording the failed source and continuing")
-	fields := notificationSourceFields(status, opened.info, opened.integrityIssues)
+	fields := notificationSourceFields(status, ldbFile.path, opened.info, opened.infoSource, opened.integrityIssues)
 	if unreadable {
 		// Kangal cannot find the data blocks without the footer and the
 		// index block, so the record keeps all bytes of the table.
@@ -1874,7 +1899,7 @@ func processPlatformLog(
 			if changed != nil {
 				err = stats.failChangedLink(info, logPath, "platform_log_open", link, changed)
 			} else {
-				err = stats.excludeNotificationLink(info, logPath, &notificationLink{info: link, target: target, err: linkErr})
+				err = stats.excludeNotificationLink(info, logPath, &notificationLink{info: link, source: collection.FileSourceFstatat, target: target, err: linkErr})
 			}
 			if err != nil {
 				return 0, err
@@ -1890,7 +1915,7 @@ func processPlatformLog(
 	}
 	if opened.err != nil {
 		log.Debug().Str("path", logPath).Err(opened.err).Msg("chrome_notifications: failed to safely open platform log; WAL records will be absent")
-		if fnErr := stats.failSource(info, logPath, "platform_log_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), platformLogFields(opened.status, opened.info, logFile.entry, opened.integrityIssues)); fnErr != nil {
+		if fnErr := stats.failSource(info, logPath, "platform_log_open", notificationSourceError(opened.status, opened.err, opened.info, opened.integrityIssues), platformLogFields(opened.status, logPath, opened.info, opened.infoSource, logFile.entry, opened.integrityIssues)); fnErr != nil {
 			return 0, fnErr
 		}
 		return 1, nil

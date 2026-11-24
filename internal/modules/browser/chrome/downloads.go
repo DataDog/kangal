@@ -150,13 +150,15 @@ func acquisitionEvidence(acquired map[string]any) map[string]any {
 }
 
 // refusedComponent returns the evidence of a path component that is a
-// symlink, which Kangal did not follow, or nil for another error.
+// symlink, which Kangal did not follow, or nil for another error. file is
+// the file object of the fstatat of the link, with the link target.
 func refusedComponent(err error) map[string]any {
 	var link *collection.FileSymlinkError
 	if !errors.As(err, &link) {
 		return nil
 	}
-	return map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}
+	file := downloadFileObject(link.Component, link.Identity, collection.FileObjectOptions{SymlinkTarget: link.Target})
+	return map[string]any{"path": link.Component, "file": file, "target_followed": false}
 }
 
 // excludedProfileSymlink records one symlinked profile directory, which
@@ -190,11 +192,11 @@ func (s *downloadsState) excludedLinks(info profileInfo, source string, acquired
 			continue
 		}
 		fields := chromeProfileFields(info)
-		for _, key := range []string{"identity", "identity_after", "target_followed"} {
+		for _, key := range []string{"post_readlink_file", "target_followed"} {
 			fields[key] = evidence[key]
 		}
-		target, _ := evidence["symlink_target"].(string)
-		if err := browser.ExcludeSymlink(s.st, browser.SymlinkExclusion{Path: source + suffix, Username: info.username, Target: target, Fields: fields}); err != nil {
+		file, _ := evidence["file"].(map[string]any)
+		if err := browser.ExcludeSymlink(s.st, browser.SymlinkExclusion{Path: source + suffix, Username: info.username, File: file, Fields: fields}); err != nil {
 			return err
 		}
 	}
@@ -318,12 +320,17 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 	return nil
 }
 
+// downloadsProfileLink returns the evidence of the profile entry name of dir
+// that the listing showed as a symbolic link. file is the file object of
+// the fstatat of the entry (a not_observed object when it failed), and
+// post_readlink_file is the fstatat after the Readlink, or nil.
 func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) (string, error)) (map[string]any, error) {
-	evidence := map[string]any{"target_followed": false, "identity": nil, "identity_after": nil, "symlink_target": nil, "target_association_unknown": true}
-	id, err := downloadStat(dir, name)
+	path := filepath.Join(dir.Name(), name)
+	evidence := map[string]any{"target_followed": false, "file": collection.FileObjectNotObserved(path), "post_readlink_file": nil, "target_association_unknown": true}
+	st, err := downloadStat(dir, name)
 	if err == nil {
-		evidence["identity"] = id
-		if id.Mode&unix.S_IFMT != unix.S_IFLNK {
+		if downloadIdentity(st).Mode&unix.S_IFMT != unix.S_IFLNK {
+			evidence["file"] = downloadStatObject(path, st, collection.FileObjectOptions{})
 			err = errors.New("enumerated profile is no longer a symlink")
 		}
 	}
@@ -331,17 +338,27 @@ func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) 
 		evidence["symlink_observation_error"] = err.Error()
 		return evidence, err
 	}
-	return downloadsLinkObservation(dir, name, id, readlink)
+	return downloadsLinkObservation(dir, name, st, readlink)
 }
 
-func downloadsLinkObservation(dir *os.File, name string, id downloadFileIdentity, readlink func(int, string) (string, error)) (map[string]any, error) {
+// downloadsLinkObservation returns the evidence of the symbolic link name
+// of dir, whose fstatat is st: file is its file object with the link
+// target, and post_readlink_file is the fstatat after the Readlink, or nil
+// when it failed.
+func downloadsLinkObservation(dir *os.File, name string, st unix.Stat_t, readlink func(int, string) (string, error)) (map[string]any, error) {
+	path := filepath.Join(dir.Name(), name)
 	target, readErr := readlink(int(dir.Fd()), name)
-	evidence := map[string]any{"target_followed": false, "identity": id, "identity_after": nil, "symlink_target": target}
-	after, statErr := downloadStat(dir, name)
+	options := collection.FileObjectOptions{SymlinkTarget: target}
+	if readErr != nil {
+		options.SymlinkTargetError = readErr.Error()
+	}
+	evidence := map[string]any{"target_followed": false, "file": downloadStatObject(path, st, options), "post_readlink_file": nil}
+	afterStat, statErr := downloadStat(dir, name)
 	if statErr == nil {
-		evidence["identity_after"] = after
+		evidence["post_readlink_file"] = downloadStatObject(path, afterStat, collection.FileObjectOptions{})
 	}
 	err := errors.Join(readErr, statErr)
+	id, after := downloadIdentity(st), downloadIdentity(afterStat)
 	if statErr == nil && id != after {
 		err = errors.Join(err, errors.New("source link identity changed during target observation"))
 	}
@@ -372,8 +389,7 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := downloadsReadlink(fd, part)
 				_ = unix.Close(fd)
-				identity := collection.FileIdentity{Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode), LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags, ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec, MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec, CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec, BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec}
-				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: identity}, linkErr)
+				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: statFileIdentity(st)}, linkErr)
 			}
 			_ = unix.Close(fd)
 			return nil, fmt.Errorf("open directory component %q: %w", part, e)
@@ -384,24 +400,62 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+// downloadFileIdentity is the part of a stat that the acquisition compares
+// to detect a change. The records do not have it: they have the file object
+// of the whole stat (downloadStatObject).
 type downloadFileIdentity struct {
-	Device uint64        `json:"device"`
-	Inode  uint64        `json:"inode"`
-	Size   int64         `json:"size"`
-	Mode   uint32        `json:"mode"`
-	UID    uint32        `json:"uid"`
-	GID    uint32        `json:"gid"`
-	Mtime  unix.Timespec `json:"mtime"`
-	Ctime  unix.Timespec `json:"ctime"`
+	Device uint64
+	Inode  uint64
+	Size   int64
+	Mode   uint32
+	UID    uint32
+	GID    uint32
+	Mtime  unix.Timespec
+	Ctime  unix.Timespec
 }
 
 func downloadIdentity(st unix.Stat_t) downloadFileIdentity {
 	return downloadFileIdentity{uint64(st.Dev), st.Ino, st.Size, uint32(st.Mode), st.Uid, st.Gid, st.Mtim, st.Ctim}
 }
-func downloadStat(dir *os.File, name string) (downloadFileIdentity, error) {
+
+// downloadStat returns the fstatat of the entry name of dir, without
+// following a symbolic link.
+func downloadStat(dir *os.File, name string) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	return downloadIdentity(st), err
+	return st, err
+}
+
+// statFileIdentity returns every field of st as a collection.FileIdentity.
+func statFileIdentity(st unix.Stat_t) collection.FileIdentity {
+	return collection.FileIdentity{Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode), LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags, ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec, MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec, CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec, BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec}
+}
+
+// downloadStatFields are the fields of a stat: all fields except the
+// walker-only object type and write generation.
+const downloadStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+	collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+	collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+	collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+	collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+	collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+	collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// downloadFileObject returns the file object of path for identity, the
+// fstatat of path (source fstatat).
+func downloadFileObject(path string, identity collection.FileIdentity, options collection.FileObjectOptions) map[string]any {
+	metadata, err := collection.NewFilesystemMetadata(collection.FileSourceFstatat, identity, 0, 0, downloadStatFields)
+	if err != nil {
+		// The source and the fields are constants, so this does not
+		// happen. Keep the path with no stat values.
+		return collection.FileObjectNotObserved(path)
+	}
+	return collection.FileObject(path, collection.FileSourceFstatat, metadata, options)
+}
+
+// downloadStatObject is downloadFileObject for the stat st.
+func downloadStatObject(path string, st unix.Stat_t, options collection.FileObjectOptions) map[string]any {
+	return downloadFileObject(path, statFileIdentity(st), options)
 }
 
 var downloadSidecars = []string{"", "-wal", "-shm", "-journal"}
@@ -434,11 +488,13 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 	acquired := map[string]any{"acquisition_is_atomic": false, "method": "no_follow_byte_copy", "files": map[string]any{}}
 	fail := func(e error) (string, map[string]any, func(), error) { cleanup(); return "", acquired, func() {}, e }
 	before := map[string]downloadFileIdentity{}
+	// beforeStat holds the fstatat of each regular file, for its file object.
+	beforeStat := map[string]unix.Stat_t{}
 	// links holds the identity of each sidecar that is a symbolic link.
 	links := map[string]downloadFileIdentity{}
 	name := filepath.Base(source)
 	for _, suffix := range downloadSidecars {
-		id, e := downloadStat(dir, name+suffix)
+		st, e := downloadStat(dir, name+suffix)
 		if errors.Is(e, os.ErrNotExist) && suffix != "" {
 			acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": false}
 			continue
@@ -446,11 +502,12 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		if e != nil {
 			return fail(e)
 		}
+		id := downloadIdentity(st)
 		if id.Mode&unix.S_IFMT != unix.S_IFREG {
-			evidence := map[string]any{"present": true, "identity": id, "target_followed": false}
+			evidence := map[string]any{"present": true, "file": downloadStatObject(source+suffix, st, collection.FileObjectOptions{}), "target_followed": false}
 			var linkErr error
 			if id.Mode&unix.S_IFMT == unix.S_IFLNK {
-				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, id, readlink)
+				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, st, readlink)
 				evidence["present"] = true
 				if linkErr == nil {
 					// A stable symbolic link is excluded by design (R6,
@@ -470,6 +527,7 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 			return fail(errors.Join(fmt.Errorf("History%s is not a regular file; target not read", suffix), linkErr))
 		}
 		before[suffix] = id
+		beforeStat[suffix] = st
 	}
 	for _, suffix := range downloadSidecars {
 		id, present := before[suffix]
@@ -499,7 +557,7 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		closeErr := out.Close()
 		postErr := unix.Fstat(fd, &st)
 		_ = in.Close()
-		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "identity": id, "copied_bytes": n, "sha1": fmt.Sprintf("%x", hash.Sum(nil))}
+		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "file": downloadStatObject(source+suffix, beforeStat[suffix], collection.FileObjectOptions{}), "copied_bytes": n, "sha1": fmt.Sprintf("%x", hash.Sum(nil))}
 		if e != nil {
 			return fail(e)
 		}
@@ -514,7 +572,8 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		afterCopy()
 	}
 	for _, suffix := range downloadSidecars {
-		after, e := downloadStat(dir, name+suffix)
+		afterStat, e := downloadStat(dir, name+suffix)
+		after := downloadIdentity(afterStat)
 		if link, excluded := links[suffix]; excluded {
 			if e != nil || link != after {
 				// The link changed, so it is not excluded by design: the

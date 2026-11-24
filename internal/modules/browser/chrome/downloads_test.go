@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
@@ -249,7 +251,9 @@ func TestChromeDownloadsProfileLinkStaysInEnumeratedRoot(t *testing.T) {
 	for _, record := range records {
 		if record.Data["record_kind"] == "symlink_not_followed" {
 			seen = true
-			if record.Data["symlink_target"] != "original-not-read" || record.Data["identity"] != downloadIdentity(before) || record.Data["target_followed"] != false {
+			file := browsertest.RequireFileObject(t, record.Data["file"], link, collection.FileSourceFstatat, "symlink")
+			browsertest.RequireNoKeys(t, record.Data, "identity", "identity_after", "symlink_target")
+			if file["symlink_target"] != "original-not-read" || !sameDownloadFile(file, before) || record.Data["target_followed"] != false {
 				t.Fatalf("profile target came from replacement namespace: %v", record.Data)
 			}
 		}
@@ -326,22 +330,24 @@ func TestChromeDownloadsProfileLinkFailuresRetainObservations(t *testing.T) {
 					t.Fatalf("profile link uncertainty wrong: %v", d)
 				}
 				if scenario == "before stat failure" {
-					if readCalled || d["identity"] != nil || d["identity_after"] != nil || d["symlink_target"] != nil {
+					if file, _ := d["file"].(map[string]any); readCalled || file["source"] != collection.FileSourceNotObserved || d["post_readlink_file"] != nil {
 						t.Fatal("failed before-stat invented observations")
 					}
-				} else if !readCalled || d["identity"] != downloadIdentity(initial) {
+				} else if !readCalled || !sameDownloadFile(d["file"], initial) {
 					t.Fatal("initial observed identity lost")
 				}
 				if scenario != "stable" && d["symlink_observation_error"] == nil {
 					t.Fatal("failed link observation hidden")
 				}
-				if scenario == "stable" && (d["identity_after"] != downloadIdentity(initial) || d["symlink_target"] != "original-not-read") {
+				dFile, _ := d["file"].(map[string]any)
+				target, _ := dFile["symlink_target"].(string)
+				if scenario == "stable" && (!sameDownloadFile(d["post_readlink_file"], initial) || target != "original-not-read") {
 					t.Fatal("stable link evidence lost")
 				}
-				if scenario == "replacement" && (d["identity_after"] == downloadIdentity(initial) || d["symlink_target"] != "replacement-not-read") {
+				if scenario == "replacement" && (sameDownloadFile(d["post_readlink_file"], initial) || target != "replacement-not-read") {
 					t.Fatal("replacement observations conflated")
 				}
-				if scenario == "after stat failure" && (d["identity_after"] != nil || d["symlink_target"] != "original-not-read") {
+				if scenario == "after stat failure" && (d["post_readlink_file"] != nil || target != "original-not-read") {
 					t.Fatal("read prefix lost on failed after-stat")
 				}
 			}
@@ -435,7 +441,8 @@ func TestChromeDownloadsErrorOnlySourcesKeepAcquisition(t *testing.T) {
 					}
 					files := acquired["files"].(map[string]any)
 					main := files["History"].(map[string]any)
-					if main["identity"] != downloadIdentity(stat) || main["sha1"] != hex.EncodeToString(digest[:]) || main["copied_bytes"] != int64(len(raw)) || main["present"] != true || acquired["method"] != "no_follow_byte_copy" {
+					browsertest.RequireFileObject(t, main["file"], filepath.Join(filepath.Dir(path), "History"), collection.FileSourceFstatat, "regular")
+					if !sameDownloadFile(main["file"], stat) || main["sha1"] != hex.EncodeToString(digest[:]) || main["copied_bytes"] != int64(len(raw)) || main["present"] != true || acquired["method"] != "no_follow_byte_copy" {
 						t.Fatalf("acquired bytes lost: %v", acquired)
 					}
 					for _, suffix := range []string{"-wal", "-shm", "-journal"} {
@@ -631,7 +638,9 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 				if err := unix.Lstat(link, &after); err != nil {
 					t.Fatal(err)
 				}
-				if entry["identity"] != downloadIdentity(before) || entry["identity_after"] != downloadIdentity(after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
+				file := browsertest.RequireFileObject(t, entry["file"], link, collection.FileSourceFstatat, "symlink")
+				browsertest.RequireNoKeys(t, entry, "identity", "identity_after", "symlink_target")
+				if !sameDownloadFile(file, before) || !sameDownloadFile(entry["post_readlink_file"], after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
 					t.Fatalf("link observations conflated: %v", entry)
 				}
 				want := "original-not-read"
@@ -641,7 +650,7 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 						t.Fatal("changed link lacks diagnostic")
 					}
 				}
-				if entry["symlink_target"] != want {
+				if file["symlink_target"] != want {
 					t.Fatal("observed target lost")
 				}
 			})
@@ -1173,11 +1182,13 @@ func TestChromeDownloadsAcquisitionFailureKeepsRefusedComponent(t *testing.T) {
 		}
 		found = true
 		link, ok := r.Data["refused_component"].(map[string]any)
-		if !ok || link["path"] != profile || link["target"] != profile+"-target" || link["target_followed"] != false {
+		if !ok || link["path"] != profile || link["target_followed"] != false {
 			t.Fatalf("refused component lost: %v", r.Data)
 		}
-		if id := link["identity"].(collection.FileIdentity); id.Mode&unix.S_IFMT != unix.S_IFLNK || id.Inode == 0 {
-			t.Fatalf("missing link identity: %v", id)
+		file := browsertest.RequireFileObject(t, link["file"], profile, collection.FileSourceFstatat, "symlink")
+		browsertest.RequireNoKeys(t, link, "identity", "target")
+		if file["symlink_target"] != profile+"-target" || file["inode"] == uint64(0) {
+			t.Fatalf("missing link file: %v", file)
 		}
 		if r.Username != filepath.Base(m.homes[0]) {
 			t.Fatalf("username = %q", r.Username)
@@ -1215,12 +1226,12 @@ func TestChromeDownloadsAncestorSymlinkEvidence(t *testing.T) {
 		if r.Data["record_kind"] == "source_evidence" {
 			evidence++
 			link := r.Data["refused_component"].(map[string]any)
-			if link["path"] != library || link["target"] != library+"-target" || link["target_followed"] != false {
+			if link["path"] != library || link["target_followed"] != false {
 				t.Fatalf("bad link evidence %v", link)
 			}
-			id := link["identity"].(collection.FileIdentity)
-			if id.Mode&unix.S_IFMT != unix.S_IFLNK || id.Inode == 0 {
-				t.Fatalf("missing link identity: %v", id)
+			file := browsertest.RequireFileObject(t, link["file"], library, collection.FileSourceFstatat, "symlink")
+			if file["symlink_target"] != library+"-target" || file["inode"] == uint64(0) {
+				t.Fatalf("missing link file: %v", file)
 			}
 		}
 	}
@@ -1297,4 +1308,18 @@ func TestChromeDownloadsSidecarLinkChangedAfterCopyIsNotExcluded(t *testing.T) {
 	if entry["excluded_reason"] != nil {
 		t.Errorf("History-wal entry = %v, want no excluded_reason for a changed link", entry)
 	}
+}
+
+// sameDownloadFile reports whether value is a file object with the
+// identity that the acquisition compares (device, inode, size, mode, uid,
+// gid, mtime and ctime) of st.
+func sameDownloadFile(value any, st unix.Stat_t) bool {
+	file, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	raw := func(ts unix.Timespec) string { return fmt.Sprintf("%d.%09d", ts.Sec, ts.Nsec) }
+	return file["device"] == uint64(st.Dev) && file["inode"] == st.Ino && file["logical_size"] == st.Size &&
+		file["mode"] == uint32(st.Mode) && file["uid"] == st.Uid && file["gid"] == st.Gid &&
+		file["modified_time_raw"] == raw(st.Mtim) && file["changed_time_raw"] == raw(st.Ctim)
 }

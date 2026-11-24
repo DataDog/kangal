@@ -24,6 +24,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
@@ -723,9 +724,11 @@ func TestNotificationsEmptyPreferencesDiagnosticPreservesRawBytes(t *testing.T) 
 	if got, want := rec.Data["status"], "json_parse_failed"; got != want {
 		t.Fatalf("status = %v, want %v", got, want)
 	}
-	if got, want := rec.Data["size_bytes"], int64(0); got != want {
-		t.Fatalf("size_bytes = %v, want %d", got, want)
+	file := browsertest.RequireFileObject(t, rec.Data["file"], filepath.Join(profilePath, "Preferences"), collection.FileSourceFstat, "regular")
+	if got, want := file["logical_size"], int64(0); got != want {
+		t.Fatalf("file.logical_size = %v, want %d", got, want)
 	}
+	browsertest.RequireNoKeys(t, rec.Data, "size_bytes", "mod_time", "mode")
 	rawPrefs := dataMap(t, rec.Data, "raw_preferences")
 	if got := rawPrefs["value"]; got != "" {
 		t.Fatalf("raw_preferences.value = %v, want empty string", got)
@@ -1601,8 +1604,8 @@ func TestNotificationsPlatformSSTableSymlinkExcluded(t *testing.T) {
 		t.Fatalf("expected 1 .ldb symlink excluded_entry, got %d: %+v", len(recs), recs)
 	}
 	excluded := requireExcludedLink(t, recs, ldbPath, targetPath)
-	if mode, _ := excluded["link_mode"].(string); !strings.HasPrefix(mode, "L") {
-		t.Fatalf("excluded_entry link_mode = %q, want the symlink mode", mode)
+	if file, _ := excluded["file"].(map[string]any); file["source"] != collection.FileSourceFstatat {
+		t.Fatalf("excluded_entry file = %v, want source fstatat (the Lstat relative to the store directory)", file)
 	}
 	requireExcludedStatus(t, collectStatus(t, notificationsModule{}), 1)
 }
@@ -2602,12 +2605,15 @@ func TestChromeNotificationsSourceFailureKeepsFileValues(t *testing.T) {
 		if rec.Username != "john.doe" {
 			t.Errorf("username = %q, want john.doe", rec.Username)
 		}
-		if rec.Data["mode"] != "drwxr-xr-x" || rec.Data["mod_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["status"] == nil {
+		source, _ := rec.Data["source"].(string)
+		file := browsertest.RequireFileObject(t, rec.Data["file"], source, "", "directory")
+		if file["access_mask"] != uint32(0o755) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["status"] == nil {
 			t.Errorf("file values lost: %v", rec.Data)
 		}
-		if _, ok := rec.Data["size_bytes"]; rec.Data["source"] == wal && !ok {
-			t.Errorf("WAL log size lost: %v", rec.Data)
+		if file["source"] == collection.FileSourceNotObserved || file["logical_size"] == nil {
+			t.Errorf("file = %v, want the observed stat with the size", file)
 		}
+		browsertest.RequireNoKeys(t, rec.Data, "mode", "mod_time", "size_bytes")
 		cp, _ := rec.Data["chrome_profile"].(map[string]any)
 		if cp["directory"] != "Default" || cp["browser"] != "Chrome" || cp["name"] != "Work" || cp["email"] != "john@example.com" || cp["gaia_id"] != "1234" {
 			t.Errorf("chrome_profile = %v", rec.Data["chrome_profile"])
@@ -2628,7 +2634,8 @@ func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
 	stats := collectionStats{st: st}
 	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
 	info := profileInfo{username: "john.doe", profilePath: "/Users/john.doe/Default", profileName: "Default", browserName: "Chrome"}
-	prefs := notificationPrefsData{path: "/Users/john.doe/Default/Preferences", status: "size_limit_exceeded", errorMessage: "too big", size: 99 << 20, mtime: mtime, integrityIssues: []string{"link_count_changed"}}
+	prefs := notificationPrefsData{path: "/Users/john.doe/Default/Preferences", status: "size_limit_exceeded", errorMessage: "too big", size: 99 << 20, mtime: mtime, integrityIssues: []string{"link_count_changed"},
+		info: fakeFileInfo{name: "Preferences", size: 99 << 20, mtime: mtime}, infoSource: collection.FileSourceFstat}
 	count, err := streamProfileNotifications(t.Context(), info, prefs, &stats, st.Emit)
 	if err != nil || count != 1 || len(records) != 1 {
 		t.Fatalf("count = %d, err = %v, records = %v", count, err, records)
@@ -2637,9 +2644,11 @@ func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
 	if data["record_kind"] != collection.ErrorRecordKind || records[0].Username != "john.doe" {
 		t.Fatalf("record = %v", records[0])
 	}
-	if data["size_bytes"] != int64(99<<20) || data["max_size_bytes"] != int64(maxPrefsFileSize) || data["mod_time"] != mtime.Format(time.RFC3339Nano) || data["status"] != "size_limit_exceeded" {
+	file := browsertest.RequireFileObject(t, data["file"], prefs.path, collection.FileSourceFstat, "regular")
+	if file["logical_size"] != int64(99<<20) || data["max_size_bytes"] != int64(maxPrefsFileSize) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || data["status"] != "size_limit_exceeded" {
 		t.Errorf("Preferences values lost: %v", data)
 	}
+	browsertest.RequireNoKeys(t, data, "size_bytes", "mod_time")
 	if issues, _ := data["integrity_issues"].([]string); len(issues) != 1 || issues[0] != "link_count_changed" {
 		t.Errorf("integrity_issues = %v", data["integrity_issues"])
 	}
@@ -2674,9 +2683,11 @@ func TestChromeNotificationsPlatformLogAbortKeepsCount(t *testing.T) {
 			continue
 		}
 		found = true
-		if rec.Data["record_kind"] != "parser_diagnostic" || rec.Data["records_emitted_before_error"] != 1 || rec.Data["size_bytes"] != int64(10) || rec.Data["mod_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["evidence_partial"] != true {
+		file := browsertest.RequireFileObject(t, rec.Data["file"], logPath, collection.FileSourceLstat, "regular")
+		if rec.Data["record_kind"] != "parser_diagnostic" || rec.Data["records_emitted_before_error"] != 1 || file["logical_size"] != int64(10) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["evidence_partial"] != true {
 			t.Errorf("platform log values lost: %v", rec.Data)
 		}
+		browsertest.RequireNoKeys(t, rec.Data, "size_bytes", "mod_time", "mode")
 		if !rec.EventTime.Equal(mtime) || rec.Username != "john.doe" {
 			t.Errorf("event_time = %v, username = %q", rec.EventTime, rec.Username)
 		}
@@ -2714,9 +2725,11 @@ func TestChromeNotificationsSymlinkedProfileKeepsVariantValues(t *testing.T) {
 			continue
 		}
 		found = true
-		if rec.Data["path"] != link || rec.Data["chrome_variant"] != "Chrome" || rec.Data["chrome_variant_path"] != variant || rec.Data["chrome_variant_mode"] != "drwxr-xr-x" || rec.Data["chrome_variant_mod_time"] != mtime.Format(time.RFC3339Nano) {
+		file := browsertest.RequireFileObject(t, rec.Data["chrome_variant_file"], variant, collection.FileSourceFstat, "directory")
+		if rec.Data["path"] != link || rec.Data["chrome_variant"] != "Chrome" || rec.Data["chrome_variant_path"] != variant || file["modified_time"] != mtime.Format(time.RFC3339Nano) {
 			t.Errorf("variant values lost: %v", rec.Data)
 		}
+		browsertest.RequireNoKeys(t, rec.Data, "chrome_variant_mode", "chrome_variant_mod_time")
 		if cp, _ := rec.Data["chrome_profile"].(map[string]any); cp["directory"] != "Profile 1" || cp["browser"] != "Chrome" {
 			t.Errorf("chrome_profile = %v", rec.Data["chrome_profile"])
 		}
@@ -2788,3 +2801,17 @@ func TestNotificationsWALListedAsLinkIsCheckedAgain(t *testing.T) {
 		t.Errorf("records = %v, want the record of the regular WAL", recs)
 	}
 }
+
+// fakeFileInfo is an os.FileInfo without a stat structure.
+type fakeFileInfo struct {
+	name  string
+	size  int64
+	mtime time.Time
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0o644 }
+func (f fakeFileInfo) ModTime() time.Time { return f.mtime }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }

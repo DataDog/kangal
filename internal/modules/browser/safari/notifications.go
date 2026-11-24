@@ -81,7 +81,7 @@ func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 
 	builder := newRecordBuilder(notificationsModuleName)
 	metadata := func(add func(data map[string]any)) error {
-		rec := builder.buildMetadataRecord(plistPath, r.hostname, username, fi)
+		rec := builder.buildMetadataRecord(plistPath, r.hostname, username, collection.FileSourceLstat, fi)
 		if add != nil {
 			add(rec.Data)
 		}

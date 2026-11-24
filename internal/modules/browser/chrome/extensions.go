@@ -387,7 +387,7 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		var truncated *browser.TruncatedError
 		switch {
 		case browser.LinkAtLstat(err) != nil:
-			err = browser.ExcludeLinkError(st, prefsPath, info.username, prefsInfo, browser.LinkAtLstat(err), chromeProfileFields(info))
+			err = browser.ExcludeLinkError(st, prefsPath, info.username, prefsInfo, collection.FileSourceLstat, browser.LinkAtLstat(err), chromeProfileFields(info))
 		case errors.As(err, &unparsed):
 			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
 		case errors.As(err, &truncated):
@@ -634,7 +634,7 @@ func emitExtensionVersion(st *collection.Status, rb recordBuilder, info profileI
 		// the link and its target. The link metadata is the Lstat of the
 		// read. The mtime of the link is not the mtime of a manifest, so the
 		// record does not use it as event_time.
-		if err := browser.ExcludeLinkError(st, manifestPath, info.username, manifestInfo, notRegular, chromeProfileFields(info)); err != nil {
+		if err := browser.ExcludeLinkError(st, manifestPath, info.username, manifestInfo, collection.FileSourceFstatat, notRegular, chromeProfileFields(info)); err != nil {
 			return err
 		}
 		data["manifest_excluded_reason"] = browser.SymlinkExcludedReason

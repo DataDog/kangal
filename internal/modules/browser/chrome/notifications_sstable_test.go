@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -143,7 +145,8 @@ func TestNotificationsUnreadableSSTableFailsSource(t *testing.T) {
 	recs := collectNotifications(t, home)
 	requireSourceFailure(t, recs, path, "sstable: sstable_unreadable: ")
 	rec := findSourceFailure(recs, path)
-	if rec.Data["size_bytes"] != int64(len("sstable bytes")) || rec.Data["status"] != "sstable_unreadable" {
+	file := browsertest.RequireFileObject(t, rec.Data["file"], path, collection.FileSourceFstat, "regular")
+	if file["logical_size"] != int64(len("sstable bytes")) || rec.Data["status"] != "sstable_unreadable" {
 		t.Errorf("collection_error = %v", rec.Data)
 	}
 	raw, _ := rec.Data["raw_table"].(map[string]any)

@@ -136,9 +136,10 @@ func (rb recordBuilder) buildRecord(sourcePath, hostname, username string, event
 	return rb.RecordBuilder.BuildRecord(sourcePath, hostname, username, eventTime, eventTimeDesc, data)
 }
 
-// buildMetadataRecord creates a metadata-only record.
-func (rb recordBuilder) buildMetadataRecord(sourcePath, hostname, username string, fi os.FileInfo) types.Record {
-	return rb.RecordBuilder.BuildMetadataRecord(sourcePath, hostname, username, fi)
+// buildMetadataRecord creates a metadata-only record. source names the stat
+// that gave fi (a collection.FileSource value).
+func (rb recordBuilder) buildMetadataRecord(sourcePath, hostname, username, source string, fi os.FileInfo) types.Record {
+	return rb.RecordBuilder.BuildMetadataRecord(sourcePath, hostname, username, source, fi)
 }
 
 // --- Plist Processor ---

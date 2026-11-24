@@ -14,11 +14,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -110,6 +112,10 @@ func checkKeptPlistBytes(t *testing.T, recs []types.Record, status map[string]an
 		rec["plist_sha1"] != hex.EncodeToString(sum[:]) || rec["plist_original_length"] != len(content) || rec["parse_error"] == nil {
 		t.Fatalf("records = %v, want a record for %s that keeps the plist bytes", recs, path)
 	}
+	if file := browsertest.RequireFileObject(t, rec["file"], path, "", "regular"); file["logical_size"] != int64(len(content)) || file["modified_time"] == nil {
+		t.Errorf("metadata record file = %v, want the stat of %s", file, path)
+	}
+	browsertest.RequireNoKeys(t, rec, "size_bytes", "mod_time")
 	if status["plist_unparsed_count"] != 1 || status["partial"] != false || status["source_errors"] != nil {
 		t.Errorf("status = %v, want plist_unparsed_count 1, not partial and no source_errors", status)
 	}
@@ -163,9 +169,13 @@ func checkExcludedLink(t *testing.T, recs []types.Record, status map[string]any,
 			excluded = append(excluded, rec.Data)
 		}
 	}
-	if len(excluded) != 1 || excluded[0]["path"] != path || excluded[0]["symlink_target"] != target || excluded[0]["reason"] != "symlink not followed" {
-		t.Fatalf("excluded_entry records = %v, want one for %s with symlink_target %s", excluded, path, target)
+	if len(excluded) != 1 || excluded[0]["path"] != path || excluded[0]["reason"] != "symlink not followed" {
+		t.Fatalf("excluded_entry records = %v, want one for %s", excluded, path)
 	}
+	if file := browsertest.RequireFileObject(t, excluded[0]["file"], path, "", "symlink"); file["symlink_target"] != target {
+		t.Fatalf("excluded_entry file = %v, want symlink_target %s", file, target)
+	}
+	browsertest.RequireNoKeys(t, excluded[0], "symlink_target", "link_mode", "link_mod_time", "link_size_bytes")
 	if status["symlinks_excluded"] != 1 || status["partial"] != false || status["source_errors"] != nil {
 		t.Errorf("status symlinks_excluded=%v partial=%v source_errors=%v, want 1, false and none",
 			status["symlinks_excluded"], status["partial"], status["source_errors"])
@@ -195,9 +205,9 @@ func safariLinkFixture(t *testing.T, home, target string) (string, int64) {
 // of the link, not of the link target.
 func linkMetadata(t *testing.T, excluded map[string]any, linkSize int64) {
 	t.Helper()
-	if size, _ := excluded["link_size_bytes"].(int64); size != linkSize || excluded["link_mod_time"] == nil || excluded["link_mode"] == nil {
-		t.Errorf("excluded_entry link_size_bytes=%v link_mod_time=%v link_mode=%v, want %d, the size of the link, and the link metadata",
-			excluded["link_size_bytes"], excluded["link_mod_time"], excluded["link_mode"], linkSize)
+	file, _ := excluded["file"].(map[string]any)
+	if mode, _ := file["mode"].(uint32); file["logical_size"] != linkSize || file["modified_time"] == nil || mode&unix.S_IFMT != unix.S_IFLNK {
+		t.Errorf("excluded_entry file = %v, want logical_size %d (the size of the link) and the link metadata", file, linkSize)
 	}
 }
 
@@ -336,6 +346,21 @@ func TestSafariExtensionsDecodeFailureKeepsBytes(t *testing.T) {
 	checkKeptPlistBytes(t, recs, status, path, content)
 	if status["metadata_emitted"] != 1 {
 		t.Errorf("metadata_emitted = %v, want 1", status["metadata_emitted"])
+	}
+	var entries int
+	for _, r := range recs {
+		if r.Data["name"] != "Extensions.plist" {
+			continue
+		}
+		entries++
+		file := browsertest.RequireFileObject(t, r.Data["file"], path, collection.FileSourceFstatat, "regular")
+		if file["logical_size"] != int64(len(content)) || !r.EventTime.Equal(fileModTime(t, path)) {
+			t.Errorf("directory entry = %v (event_time %v), want the stat of %s and its mtime", r.Data, r.EventTime, path)
+		}
+		browsertest.RequireNoKeys(t, r.Data, "size_bytes", "mod_time")
+	}
+	if entries != 1 {
+		t.Errorf("directory entry records = %d, want 1", entries)
 	}
 }
 
@@ -516,4 +541,14 @@ func TestStatusContractNotifications(t *testing.T) {
 		t.Errorf("partial = %v, want false for a home without Safari files (status %#v)", rec.Data["partial"], rec.Data)
 	}
 	statustest.SinkFailure(t, mod, newTestCollectionRun(t, mod), 1)
+}
+
+// fileModTime returns the Lstat modification time of path.
+func fileModTime(t *testing.T, path string) time.Time {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.ModTime().UTC()
 }

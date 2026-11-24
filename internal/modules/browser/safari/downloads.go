@@ -115,7 +115,7 @@ func streamPlistFile(r *safariRun, path, username string) error {
 
 	builder := newRecordBuilder(downloadsModuleName)
 	metadata := func(add func(data map[string]any)) error {
-		rec := builder.buildMetadataRecord(path, r.hostname, username, fi)
+		rec := builder.buildMetadataRecord(path, r.hostname, username, collection.FileSourceLstat, fi)
 		if add != nil {
 			add(rec.Data)
 		}
