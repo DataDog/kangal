@@ -398,10 +398,8 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 		r.readFailure(data, path, lstatErr)
 	} else {
 		identity = pamIdentity(info)
-		data["file_type"] = pluginEntryType(identity.Mode)
-		metadata := pluginMetadata(identity)
-		metadata["source"] = "fstatat" // the lstat of the entry, not a descriptor
-		data["metadata"] = metadata
+		// The object is the lstat of the entry, not of a descriptor.
+		var options collection.FileObjectOptions
 		switch {
 		case info.Mode()&fs.ModeSymlink != 0:
 			r.st.Add("policy_symlinks_count", 1)
@@ -411,15 +409,17 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 				data["integrity_issues"] = []string{changed.Error()}
 				r.readFailure(data, path, changed)
 			case readlinkErr != nil:
+				options.SymlinkTargetError = readlinkErr.Error()
 				r.readFailure(data, path, readlinkErr)
 			default:
-				data["symlink_target"] = target
+				options.SymlinkTarget = target
 			}
 		case !info.Mode().IsRegular():
 			r.st.Add("policy_non_regular_count", 1)
 		default:
 			content, hasContent = r.readPolicy(dir, name, path, info, data)
 		}
+		data["file"] = collection.FileObjectFromInfo(path, collection.FileSourceFstatat, info, options)
 	}
 	var lines []pamLine
 	if hasContent {
@@ -714,7 +714,7 @@ func (r *pamRun) emitModules(ctx context.Context) error {
 			return err
 		}
 		desc := pamModuleDesc
-		if data["file_type"] == "symlink" {
+		if identity.Mode&unix.S_IFMT == unix.S_IFLNK {
 			desc = pamModuleLinkDesc
 		}
 		eventTime, desc := r.eventTime(identity, desc, "module file metadata unavailable")
@@ -758,25 +758,22 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 		observation = pamObservation{reference: reference, err: err}
 	}
 	reference, observeErr := observation.reference, observation.err
-	if !reference.Identity.IsZero() {
-		data["file_type"] = pluginEntryType(reference.Identity.Mode)
-		data["metadata"] = pluginMetadata(reference.Identity)
-	} else {
-		data["metadata"] = pluginUnavailableMetadata()
+	// An observed module has the fstat of the descriptor; a refused symlink
+	// or a non-regular entry has the fstatat (the lstat) of the path.
+	var link *collection.FileSymlinkError
+	finalLink := errors.As(observeErr, &link) && (link.Component == "" || link.Component == path)
+	if finalLink && reference.SymlinkTarget == "" {
+		reference.SymlinkTarget = link.Target
 	}
+	data["file"] = pluginReferenceFile(path, reference, observeErr)
 	if observeErr != nil {
 		if collection.CancelledFailure(ctx, observeErr) {
 			return nil, collection.FileIdentity{}, context.Cause(ctx)
 		}
-		var link *collection.FileSymlinkError
 		var integrity *collection.FileIntegrityError
 		switch {
-		case errors.As(observeErr, &link) && (link.Component == "" || link.Component == path):
-			data["file_type"] = "symlink"
-			data["symlink_target"] = link.Target
-			if !reference.Identity.IsZero() {
-				data["metadata"].(map[string]any)["source"] = "fstatat" // the lstat of the link, not a descriptor
-			}
+		case finalLink:
+			// The link is kept in the file object and not followed.
 		case errors.As(observeErr, &integrity) && slices.Contains(integrity.Issues, "not_regular_file"):
 			// A directory or another entry that is not a file has no hash.
 		default:

@@ -82,6 +82,16 @@ func TestSharedPluginBundleExecutableHashFailureIsEnrichment(t *testing.T) {
 	if bundle["executable_file"] == nil || bundle["enrichment_skipped"] != nil || len(sign.calls) != 1 || bundle["enrichment_integrity_valid"] != true {
 		t.Errorf("executable_file = %v, enrichment_skipped = %v, signing calls = %d, enrichment_integrity_valid = %v; want the executable observed and code signing run", bundle["executable_file"], bundle["enrichment_skipped"], len(sign.calls), bundle["enrichment_integrity_valid"])
 	}
+	executable, _ := bundle["executable_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "executable_file", executable)
+	if executable["source"] != "fstat" || executable["object_type"] != "regular" || executable["path"] != filepath.Join(data[0].SourcePath, "Contents", "MacOS", "fixture") {
+		t.Errorf("executable_file = %v, want an fstat regular object of the bundle executable", executable)
+	}
+	plistFile, _ := bundle["info_plist_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "info_plist_file", plistFile)
+	if plistFile["source"] != "fstat" || plistFile["object_type"] != "regular" || plistFile["path"] != filepath.Join(data[0].SourcePath, "Contents", "Info.plist") {
+		t.Errorf("info_plist_file = %v, want an fstat regular object of the Info.plist", plistFile)
+	}
 	status := prefTestStatus(t, records)
 	if status["partial"] != false || status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 {
 		t.Errorf("partial/enrichment_failed_count/evidence_partial_emitted = %v/%v/%v, want false/1/0", status["partial"], status["enrichment_failed_count"], status["evidence_partial_emitted"])
@@ -161,12 +171,12 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 			if !isMap {
 				t.Fatalf("%s link: executable_file = %T, want a map", position, data["executable_file"])
 			}
-			fileMetadata, _ := file["metadata"].(map[string]any)
 			observation, observed := data["executable_observation"].(map[string]any)
 			if position == "final executable" {
 				// The refused executable link is the observed reference itself.
-				if fmt.Sprint(fileMetadata["inode"]) != fmt.Sprint(linkStat.Ino) || file["symlink_target"] != target {
-					t.Errorf("final link: executable_file inode = %v, symlink_target = %v; want the link's inode %d and target %q", fileMetadata["inode"], file["symlink_target"], linkStat.Ino, target)
+				assertSystemFileObjectKeys(t, "final link executable_file", file, "symlink_target")
+				if fmt.Sprint(file["inode"]) != fmt.Sprint(linkStat.Ino) || file["symlink_target"] != target || file["object_type"] != "symlink" || file["source"] != "fstatat" || file["path"] != executable {
+					t.Errorf("final link: executable_file = %v; want the link's inode %d, target %q, object_type symlink, source fstatat and path %q", file, linkStat.Ino, target, executable)
 				}
 				if observed {
 					t.Errorf("final link: executable_observation = %v, want none because executable_file holds the link", observation)
@@ -175,19 +185,21 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 			}
 			// The executable itself was never observed; the refused ancestor
 			// link keeps its identity in a separate diagnostic observation.
-			if fileMetadata["source"] != "not_observed" {
-				t.Errorf("ancestor link: executable_file metadata source = %v, want not_observed", fileMetadata["source"])
+			assertSystemFileObjectKeys(t, "ancestor link executable_file", file)
+			if file["source"] != "not_observed" || file["path"] != executable {
+				t.Errorf("ancestor link: executable_file source = %v, path = %v; want not_observed and %q", file["source"], file["path"], executable)
 			}
 			if !observed {
 				t.Fatalf("ancestor link: executable_observation = %v, want the refused ancestor link", data["executable_observation"])
 			}
-			if observation["path"] != executable || observation["refused_component"] != macOS || observation["symlink_target"] != target {
-				t.Errorf("ancestor link: observation path = %v, refused_component = %v, symlink_target = %v; want %q, %q, %q", observation["path"], observation["refused_component"], observation["symlink_target"], executable, macOS, target)
+			metadata, _ := observation["refused_component_file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "executable_observation.refused_component_file", metadata, "symlink_target")
+			if observation["path"] != executable || metadata["path"] != macOS || metadata["symlink_target"] != target {
+				t.Errorf("ancestor link: observation path = %v, refused_component_file path = %v, symlink_target = %v; want %q, %q, %q", observation["path"], metadata["path"], metadata["symlink_target"], executable, macOS, target)
 			}
-			metadata, _ := observation["metadata"].(map[string]any)
-			for key, want := range map[string]any{"source": "fstatat", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "modified_time_raw": fmt.Sprintf("%d.%09d", linkStat.Mtim.Sec, linkStat.Mtim.Nsec)} {
+			for key, want := range map[string]any{"source": "fstatat", "object_type": "symlink", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "modified_time_raw": fmt.Sprintf("%d.%09d", linkStat.Mtim.Sec, linkStat.Mtim.Nsec)} {
 				if fmt.Sprint(metadata[key]) != fmt.Sprint(want) {
-					t.Errorf("ancestor link: observation metadata %s = %v, want %v from lstat", key, metadata[key], want)
+					t.Errorf("ancestor link: refused_component_file %s = %v, want %v from lstat", key, metadata[key], want)
 				}
 			}
 		})
@@ -271,9 +283,13 @@ func TestSharedPluginBundleExecutableObserveDiagnostic(t *testing.T) {
 	// itself: its path, target, and lstat identity, with no original_path
 	// because the discovered path is already canonical.
 	reference := data["executable_file"].(map[string]any)
-	_, hasOriginal := reference["original_path"]
-	if reference["path"] != executable || hasOriginal || reference["symlink_target"] != "/not/read" || reference["metadata"].(map[string]any)["inode"] == nil {
-		t.Errorf("executable_file: path = %v, want %v; original_path present = %v, want false; symlink_target = %v, want /not/read; metadata.inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["metadata"].(map[string]any)["inode"])
+	assertSystemFileObjectKeys(t, "executable_file", reference, "symlink_target")
+	_, hasOriginal := data["executable_original_path"]
+	if reference["path"] != executable || hasOriginal || reference["symlink_target"] != "/not/read" || reference["inode"] == nil {
+		t.Errorf("executable_file: path = %v, want %v; executable_original_path present = %v, want false; symlink_target = %v, want /not/read; inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["inode"])
+	}
+	if _, ok := data["executable_integrity_issues"]; !ok {
+		t.Error("executable_integrity_issues is missing")
 	}
 	if data["enrichment_integrity_valid"] != false {
 		t.Errorf("enrichment_integrity_valid = %v, want false", data["enrichment_integrity_valid"])
@@ -296,8 +312,10 @@ func TestSharedPluginPlistLinkRetainsIdentity(t *testing.T) {
 	}
 	data := prefTestData(records)[0].Data
 	reference := data["info_plist_observation"].(map[string]any)
-	if reference["path"] != source || reference["refused_component"] != source || reference["symlink_target"] != "/not/read" || reference["metadata"].(map[string]any)["inode"] == nil || reference["metadata"].(map[string]any)["source"] != "fstatat" {
-		t.Errorf("info_plist_observation: path = %v, refused_component = %v, symlink_target = %v, metadata.inode = %v, metadata.source = %v; want %v, %v, /not/read, non-nil, fstatat", reference["path"], reference["refused_component"], reference["symlink_target"], reference["metadata"].(map[string]any)["inode"], reference["metadata"].(map[string]any)["source"], source, source)
+	refused, _ := reference["refused_component_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "info_plist_observation.refused_component_file", refused, "symlink_target")
+	if reference["path"] != source || len(reference) != 2 || refused["path"] != source || refused["symlink_target"] != "/not/read" || refused["inode"] == nil || refused["source"] != "fstatat" {
+		t.Errorf("info_plist_observation = %v; want path %v and a refused_component_file with path %v, target /not/read, an inode and source fstatat", reference, source, source)
 	}
 	if data["enrichment_integrity_valid"] != false || data["evidence_partial"] != true {
 		t.Errorf("enrichment_integrity_valid = %v, want false; partial = %v, want true", data["enrichment_integrity_valid"], data["evidence_partial"])
@@ -332,8 +350,15 @@ func TestSharedPluginLinkReadFailurePreservesOriginalIdentity(t *testing.T) {
 		t.Fatalf("original failed observation lost: %v", err)
 	}
 	observed := pluginSourceObservation(t.Context(), link, err)
-	if observed["entry_type"] != "symlink" || observed["metadata"].(map[string]any)["inode"] != original.Inode || observed["observation_error"] == nil {
-		t.Errorf("source_entry.entry_type = %v, want symlink; metadata.inode = %v, want %v; observation_error = %v, want non-nil", observed["entry_type"], observed["metadata"].(map[string]any)["inode"], original.Inode, observed["observation_error"])
+	entry, _ := observed["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "source_entry.file", entry, "symlink_target")
+	if entry["object_type"] != "symlink" || entry["path"] != link || entry["inode"] != original.Inode || observed["observation_error"] == nil {
+		t.Errorf("source_entry.file = %v, want a symlink object of %q with inode %v; observation_error = %v, want non-nil", entry, link, original.Inode, observed["observation_error"])
+	}
+	for _, old := range []string{"path", "entry_type", "symlink_target", "metadata"} {
+		if _, ok := observed[old]; ok {
+			t.Errorf("source_entry has the old key %q", old)
+		}
 	}
 }
 

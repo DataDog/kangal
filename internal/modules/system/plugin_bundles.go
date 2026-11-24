@@ -18,7 +18,6 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -144,14 +143,34 @@ func verifyPluginPath(ctx context.Context, path string, expected collection.File
 	}
 	return nil
 }
-func pluginMetadata(identity collection.FileIdentity) map[string]any {
-	fields := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask | collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount | collection.FilesystemMetadataUID | collection.FilesystemMetadataGID | collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags | collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime | collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
-	metadata, _ := collection.NewFilesystemMetadata("fstat", identity, 0, 0, fields)
-	return metadata.Evidence()
+
+// pluginStatFields are the fields that a plugin stat (FileIdentity) gives.
+// A Darwin stat has no write generation.
+const pluginStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask | collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount | collection.FilesystemMetadataUID | collection.FilesystemMetadataGID | collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags | collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime | collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// pluginFileObject returns the shared file object of one plugin stat. source
+// is the stat that gave identity (collection.FileSource*). target and
+// targetErr are the readlink result of a symlink; the object keeps them only
+// when identity is a symlink.
+func pluginFileObject(path, source string, identity collection.FileIdentity, target string, targetErr error) map[string]any {
+	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, pluginStatFields)
+	options := collection.FileObjectOptions{SymlinkTarget: target}
+	if targetErr != nil {
+		options.SymlinkTargetError = targetErr.Error()
+	}
+	return collection.FileObject(path, source, metadata, options)
 }
-func pluginUnavailableMetadata() map[string]any {
-	metadata, _ := collection.NewFilesystemMetadata("not_observed", collection.FileIdentity{}, 0, 0, 0)
-	return metadata.Evidence()
+
+// pluginRefusedFile returns the file object of a refused symlink: the
+// fstatat of the link itself, with its link text.
+func pluginRefusedFile(link *collection.FileSymlinkError) map[string]any {
+	return pluginFileObject(link.Component, collection.FileSourceFstatat, link.Identity, link.Target, nil)
+}
+
+// pluginRefusedObservation records a requested path that Kangal did not open
+// because of a refused symlink in it.
+func pluginRefusedObservation(path string, link *collection.FileSymlinkError) map[string]any {
+	return map[string]any{"path": path, "refused_component_file": pluginRefusedFile(link)}
 }
 func pluginEntryType(mode uint32) string {
 	switch mode & unix.S_IFMT {
@@ -313,14 +332,14 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 		pluginComponentError(module, data, err)
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
-			data["info_plist_observation"] = map[string]any{"path": plistPath, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			data["info_plist_observation"] = pluginRefusedObservation(plistPath, link)
 		}
 	} else {
 		plistIdentity, err = pluginDescriptorIdentity(file)
 		if err != nil {
 			pluginEvidenceError(module, data, err)
 		} else {
-			data["info_plist_file"] = pluginMetadata(plistIdentity)
+			data["info_plist_file"] = pluginFileObject(plistPath, collection.FileSourceFstat, plistIdentity, "", nil)
 			raw, digest, oversized, readErr := readPluginPlist(ctx, file)
 			if oversized {
 				data["info_plist_truncated"] = true
@@ -427,13 +446,10 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 	}
 	executable := filepath.Join(path, "Contents", "MacOS", name)
 	reference, err := sha.Observe(ctx, executable)
-	metadata := pluginUnavailableMetadata()
-	if !reference.Identity.IsZero() {
-		metadata = pluginMetadata(reference.Identity)
-	}
-	data["executable_file"] = map[string]any{"path": reference.Path, "symlink_target": reference.SymlinkTarget, "metadata": metadata, "integrity_issues": reference.IntegrityIssues}
+	data["executable_file"] = pluginReferenceFile(executable, reference, err)
+	data["executable_integrity_issues"] = reference.IntegrityIssues
 	if reference.OriginalPath != reference.Path {
-		data["executable_file"].(map[string]any)["original_path"] = reference.OriginalPath
+		data["executable_original_path"] = reference.OriginalPath
 	}
 	if err != nil {
 		pluginComponentError(module, data, err)
@@ -442,7 +458,7 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 		// observation, separate from the unobserved executable.
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) && link.Component != link.Path {
-			data["executable_observation"] = map[string]any{"path": executable, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			data["executable_observation"] = pluginRefusedObservation(executable, link)
 		}
 		return reference, false, false
 	}
@@ -461,6 +477,26 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 	return reference, true, false
 }
 
+// pluginReferenceFile returns the file object of a SHA-1 service reference.
+// An observed reference has the fstat of the descriptor that the service
+// opened. A failed observation keeps the fstatat that the service made before
+// it refused the path, for example the lstat of a final symlink. A reference
+// with no identity is not_observed at the requested path.
+func pluginReferenceFile(requested string, reference collection.FileReference, observeErr error) map[string]any {
+	path := reference.Path
+	if path == "" {
+		path = requested
+	}
+	if reference.Identity.IsZero() {
+		return collection.FileObjectNotObserved(path)
+	}
+	source := collection.FileSourceFstat
+	if observeErr != nil {
+		source = collection.FileSourceFstatat
+	}
+	return pluginFileObject(path, source, reference.Identity, reference.SymlinkTarget, nil)
+}
+
 type pluginContextReader struct {
 	ctx    context.Context
 	reader io.Reader
@@ -476,17 +512,15 @@ func (r pluginContextReader) Read(buffer []byte) (int, error) {
 // pluginSourceObservation records a fixed root entry without following its final
 // symlink. A refused ancestor remains an observation error rather than a target read.
 func pluginSourceObservation(ctx context.Context, path string, causes ...error) map[string]any {
-	out := map[string]any{"path": path, "name": filepath.Base(path), "entry_type": nil, "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
+	out := map[string]any{"name": filepath.Base(path), "observation_error": nil, "file": collection.FileObjectNotObserved(path)}
 	for _, cause := range causes {
 		var link *collection.FileSymlinkError
 		if errors.As(cause, &link) {
 			out["observation_error"] = cause.Error()
 			if link.Component == path {
-				out["entry_type"] = "symlink"
-				out["symlink_target"] = link.Target
-				out["metadata"] = pluginRefusedMetadata(link.Identity)
+				out["file"] = pluginRefusedFile(link)
 			} else {
-				out["refused_component"] = map[string]any{"path": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+				out["refused_component_file"] = pluginRefusedFile(link)
 			}
 			return out
 		}
@@ -496,7 +530,7 @@ func pluginSourceObservation(ctx context.Context, path string, causes ...error) 
 		out["observation_error"] = err.Error()
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
-			out["refused_component"] = map[string]any{"path": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			out["refused_component_file"] = pluginRefusedFile(link)
 		}
 		return out
 	}
@@ -507,32 +541,30 @@ func pluginSourceObservation(ctx context.Context, path string, causes ...error) 
 		return out
 	}
 	identity := pluginIdentity(stat)
-	metadata := pluginMetadata(identity)
-	metadata["source"] = "fstatat"
-	out["metadata"] = metadata
-	out["entry_type"] = pluginEntryType(identity.Mode)
+	var target string
+	var linkErr error
 	if identity.Mode&unix.S_IFMT == unix.S_IFLNK {
-		target, err := pluginReadlinkAt(int(parent.Fd()), filepath.Base(path))
-		out["symlink_target"] = target
-		if err != nil {
-			out["observation_error"] = err.Error()
+		target, linkErr = pluginReadlinkAt(int(parent.Fd()), filepath.Base(path))
+		if linkErr != nil {
+			out["observation_error"] = linkErr.Error()
 		}
 	}
+	out["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
 	return out
 }
 
-func pluginOwnerName(uid uint32) string {
-	owner, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
-		return ""
-	}
-	return owner.Username
+// pluginEntryObservation returns the source_entry of a directory entry that
+// Kangal has not yet observed: its name, a null observation error and a
+// not_observed file object.
+func pluginEntryObservation(path, name string) map[string]any {
+	return map[string]any{"name": name, "observation_error": nil, "file": collection.FileObjectNotObserved(path)}
 }
 
-func pluginRefusedMetadata(identity collection.FileIdentity) map[string]any {
-	metadata := pluginMetadata(identity)
-	metadata["source"] = "fstatat"
-	return metadata
+// pluginOwnerName returns the account name of uid from the shared cached
+// lookup, or "" when the lookup fails.
+func pluginOwnerName(uid uint32) string {
+	name, _ := collection.OwnerUserName(uid)
+	return name
 }
 
 // readPluginPlist retains a bounded prefix and hashes the whole readable stream.

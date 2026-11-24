@@ -75,10 +75,9 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 		data["record_kind"], data["scope"] = kind, root.Scope
 		rec := types.Record{Module: env.Module, Category: env.Category, Hostname: env.Hostname, CollectionID: env.CollectionID, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, Username: rootOwner, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data}
 		if observation, ok := data["source_entry"].(map[string]any); ok {
-			if metadata, ok := observation["metadata"].(map[string]any); ok {
-				if uid, ok := metadata["uid"].(uint32); ok {
-					rec.Username = pluginOwnerName(uid)
-				}
+			if file, ok := observation["file"].(map[string]any); ok && file["uid"] != nil {
+				// The owner name of the entry; "" when the lookup failed.
+				rec.Username, _ = file["owner_user"].(string)
 			}
 		}
 		return emitPluginRecord(ctx, st, rec)
@@ -223,21 +222,18 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			var stat unix.Stat_t
 			observationErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
 			data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}}
-			observation := map[string]any{"path": path, "name": entry.Name(), "entry_type": "unknown", "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
+			observation := pluginEntryObservation(path, entry.Name())
 			data["source_entry"] = observation
 			if observationErr != nil {
 				observation["observation_error"] = observationErr.Error()
 				pluginEvidenceError(directoryPluginsName, data, observationErr)
 			} else {
 				identity := pluginIdentity(stat)
-				metadata := pluginMetadata(identity)
-				metadata["source"] = "fstatat"
-				observation["metadata"] = metadata
-				observation["entry_type"] = pluginEntryType(identity.Mode)
+				observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
 				switch identity.Mode & unix.S_IFMT {
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
-					observation["symlink_target"] = target
+					observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
 					// Kangal does not follow a bundle symlink, by design: the
 					// record keeps the link, and the status counts it (R20).
 					st.Add("symlinks_excluded", 1)

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 )
@@ -67,7 +68,7 @@ func readDirectoryReport(ctx context.Context) map[string]any {
 func collectDirectoryReport(ctx context.Context, command directoryReportCommand) map[string]any {
 	const path = "/usr/bin/odutil"
 	started := time.Now().UTC()
-	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_metadata": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
+	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_file": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
 	defer func() { data["finished_at"] = time.Now().UTC().Format(time.RFC3339Nano) }()
 	observed, err := openPluginPath(ctx, path, false)
 	if err != nil {
@@ -81,7 +82,7 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 		directoryReportError(data, err)
 		return data
 	}
-	data["command_metadata"] = pluginMetadata(identity)
+	data["command_file"] = pluginFileObject(path, collection.FileSourceFstat, identity, "", nil)
 	if identity.Mode&unix.S_IFMT != unix.S_IFREG || identity.UID != 0 || identity.Mode&0022 != 0 || identity.Mode&0111 == 0 {
 		directoryReportError(data, errors.New("odutil is not a root-owned non-writable executable regular file"))
 		return data

@@ -188,25 +188,25 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			var stat unix.Stat_t
 			statErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
 			data := map[string]any{"scope": root.scope, "bundle_path": path, "evidence_partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
-			observation := map[string]any{"path": path, "name": entry.Name(), "entry_type": entry.Type().String(), "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
+			observation := pluginEntryObservation(path, entry.Name())
 			data["source_entry"] = observation
 			recordRoot := root
 			if statErr != nil {
+				// With no stat, the directory listing type is the only
+				// type evidence of the entry.
+				observation["entry_type"] = entry.Type().String()
 				observation["observation_error"] = statErr.Error()
 				pluginEvidenceError(m.Name(), data, statErr)
 			} else {
 				identity := pluginIdentity(stat)
-				observedMetadata := pluginMetadata(identity)
-				observedMetadata["source"] = "fstatat"
-				observation["metadata"] = observedMetadata
-				observation["entry_type"] = pluginEntryType(identity.Mode)
+				observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
 				if recordRoot.username == "" {
 					recordRoot.username = pluginOwnerName(identity.UID)
 				}
 				switch identity.Mode & unix.S_IFMT {
 				case unix.S_IFLNK:
 					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
-					observation["symlink_target"] = target
+					observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
 					// Kangal does not follow a bundle symlink, by design: the
 					// record keeps the link, and the status counts it (R20).
 					st.Add("symlinks_excluded", 1)

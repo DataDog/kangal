@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -156,7 +155,7 @@ func (r *installHistoryRun) collectHistory(ctx context.Context) error {
 	}
 
 	data := map[string]any{"record_kind": installHistoryFileKind}
-	modified := installHistoryFileMetadata("file", info, data)
+	modified := installHistoryFileObject("file", path, collection.FileSourceFstat, info, data)
 	object, decodeMode, decodeErr := decodePluginPlist(raw)
 	var entries []any
 	if decodeErr == nil {
@@ -346,11 +345,9 @@ func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceip
 	var eventTime time.Time
 	var eventDesc string
 	if files.bom != nil {
-		data["bom_path"] = source
-		data["bom_original_length"] = files.bom.Size()
-		modified := files.bom.ModTime().UTC()
-		data["bom_modified_time"] = modified.Format(time.RFC3339Nano)
-		data["bom_modified_raw"] = modified.UnixNano()
+		// Kangal does not read the BOM: the object is the lstat of the
+		// directory entry.
+		modified := installHistoryFileObject("bom_file", source, collection.FileSourceFstatat, files.bom, data)
 		if files.plist == nil {
 			eventTime, eventDesc = modified, "BOM modification time; receipt plist absent; not proven install time"
 			if files.plistExcluded != "" {
@@ -363,7 +360,6 @@ func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceip
 	if files.plist != nil {
 		name := stem + installHistoryPlistExt
 		source = filepath.Join(store.Path, name)
-		data["receipt_path"] = source
 		date, modified, ok := r.readReceipt(dir, name, source, files.plist, data)
 		switch {
 		case ok:
@@ -394,10 +390,13 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 	case err == nil && !safefile.SameFile(info, lstat):
 		err, issueKind = safefile.ErrFileChanged, "integrity"
 	}
+	// The object is the fstat of the descriptor that Kangal read. When the
+	// read gave no descriptor information, it is the lstat of the entry.
+	source := collection.FileSourceFstat
 	if info == nil {
-		info = lstat
+		info, source = lstat, collection.FileSourceFstatat
 	}
-	modified = installHistoryFileMetadata("receipt", info, data)
+	modified = installHistoryFileObject("receipt_file", path, source, info, data)
 	if err != nil {
 		data["read_error"] = err.Error()
 		data["evidence_partial"] = true
@@ -434,20 +433,12 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 // Values
 // =============================================================================
 
-// installHistoryFileMetadata writes the descriptor metadata of a file as
-// <prefix>_mode (the permission bits, with no file type), <prefix>_uid,
-// <prefix>_gid, <prefix>_modified_time and <prefix>_modified_raw (Unix
-// nanoseconds). It returns the modification time.
-func installHistoryFileMetadata(prefix string, info fs.FileInfo, data map[string]any) time.Time {
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		data[prefix+"_mode"] = int(uint32(stat.Mode) &^ unix.S_IFMT)
-		data[prefix+"_uid"] = stat.Uid
-		data[prefix+"_gid"] = stat.Gid
-	}
-	modified := info.ModTime().UTC()
-	data[prefix+"_modified_time"] = modified.Format(time.RFC3339Nano)
-	data[prefix+"_modified_raw"] = modified.UnixNano()
-	return modified
+// installHistoryFileObject writes the shared file object of info to
+// data[key] and returns the modification time. source names the stat that
+// gave info.
+func installHistoryFileObject(key, path, source string, info fs.FileInfo, data map[string]any) time.Time {
+	data[key] = collection.FileObjectFromInfo(path, source, info, collection.FileObjectOptions{})
+	return info.ModTime().UTC()
 }
 
 // installHistoryDate writes <prefix>_time and <prefix>_raw for a plist date

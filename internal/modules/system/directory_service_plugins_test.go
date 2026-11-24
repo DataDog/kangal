@@ -179,7 +179,11 @@ func TestDirectoryPluginsPreservePlistAndMetadata(t *testing.T) {
 			if d["info_plist_sha1"] != sha1Sum(raw) {
 				t.Fatal("plist digest differs")
 			}
-			metadata := d["source_entry"].(map[string]any)["metadata"].(map[string]any)
+			metadata := d["source_entry"].(map[string]any)["file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "source_entry.file", metadata)
+			if metadata["path"] != path || metadata["source"] != "fstatat" || metadata["object_type"] != "directory" {
+				t.Fatalf("source_entry.file = %v, want an fstatat directory object of %q", metadata, path)
+			}
 			if _, ok := metadata["write_generation"]; !ok || metadata["write_generation"] != nil {
 				t.Fatal("unavailable value lost")
 			}
@@ -227,7 +231,8 @@ func TestDirectoryPluginsUnsafeSourcesRemainEvidence(t *testing.T) {
 		// analyst that the bundle is a symlink, without evidence_partial.
 		if filepath.Base(r.SourcePath) == "linked" {
 			source, _ := r.Data["source_entry"].(map[string]any)
-			if r.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != filepath.Join(outside, "outside") {
+			file, _ := source["file"].(map[string]any)
+			if r.Data["evidence_partial"] != false || file["object_type"] != "symlink" || file["symlink_target"] != filepath.Join(outside, "outside") {
 				t.Errorf("linked record = %v, want no evidence_partial and a symlink source_entry", r.Data)
 			}
 			continue
@@ -356,7 +361,7 @@ func TestDirectoryPluginsEmptyMissingAndRootSymlink(t *testing.T) {
 				t.Fatal(status)
 			}
 			if kind == "linked" {
-				if records[0].Data["source_entry"].(map[string]any)["entry_type"] != "symlink" {
+				if records[0].Data["source_entry"].(map[string]any)["file"].(map[string]any)["object_type"] != "symlink" {
 					t.Fatal("root link evidence lost")
 				}
 			}
@@ -413,8 +418,9 @@ func TestDirectoryPluginsAncestorLinkEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := records[0].Data["source_entry"].(map[string]any)
-	refused := source["refused_component"].(map[string]any)
-	if refused["path"] != link || refused["symlink_target"] != root || refused["metadata"].(map[string]any)["inode"] == nil {
+	refused := source["refused_component_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "source_entry.refused_component_file", refused, "symlink_target")
+	if refused["path"] != link || refused["symlink_target"] != root || refused["inode"] == nil || refused["source"] != "fstatat" {
 		t.Fatal("ancestor link evidence missing")
 	}
 	pluginTestStatus(t, records)

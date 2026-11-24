@@ -189,15 +189,21 @@ func TestInstallHistoryEntries(t *testing.T) {
 		t.Fatalf("install_history_file records = %d, want 1", len(files))
 	}
 	file := files[0]
+	object := installHistoryTestObject(t, file.Data, "file")
+	for key, want := range map[string]any{
+		"path": fx.history, "source": "fstat", "object_type": "regular", "mode": uint32(0o100664), "access_mask": uint32(0o664),
+		"uid": uint32(os.Getuid()), "gid": uint32(os.Getgid()), "logical_size": int64(len(raw)),
+		"modified_time": "2026-11-20T23:26:01.123456789Z", "modified_time_raw": "1795217161.123456789",
+	} {
+		if object[key] != want {
+			t.Errorf("file[%q] = %#v, want %#v", key, object[key], want)
+		}
+	}
 	want := map[string]any{
 		"record_kind":                     "install_history_file",
 		"install_history_sha1":            sha1Sum(raw),
 		"install_history_original_length": len(raw),
-		"file_mode":                       0o664,
-		"file_uid":                        uint32(os.Getuid()),
-		"file_gid":                        uint32(os.Getgid()),
-		"file_modified_time":              "2026-11-20T23:26:01.123456789Z",
-		"file_modified_raw":               modified.UnixNano(),
+		"file":                            object,
 		"entry_count":                     3,
 	}
 	if !reflect.DeepEqual(file.Data, want) {
@@ -662,16 +668,35 @@ func TestInstallHistoryReceipts(t *testing.T) {
 		t.Errorf("receipt = %#v, want %#v", pair.Data["receipt"], wantReceipt)
 	}
 	checks := map[string]any{
-		"receipt_path": toolPath, "receipt_sha1": sha1Sum(toolPlist), "receipt_original_length": len(toolPlist),
-		"receipt_mode": 0o644, "receipt_uid": uint32(os.Getuid()),
-		"receipt_modified_time": "2022-03-04T05:06:07.0000008Z", "receipt_modified_raw": plistTime.UnixNano(),
+		"receipt_sha1": sha1Sum(toolPlist), "receipt_original_length": len(toolPlist),
 		"install_date_time": "2024-05-06T07:08:09Z", "install_date_raw": "2024-05-06T07:08:09Z",
-		"bom_path": filepath.Join(fx.storeA, "com.example.tool.bom"), "bom_original_length": int64(len("BOMStore-example")),
-		"bom_modified_time": "2023-04-05T06:07:08.000000009Z", "bom_modified_raw": bomTime.UnixNano(),
 	}
 	for name, want := range checks {
 		if got := pair.Data[name]; got != want {
 			t.Errorf("pair %s = %#v, want %#v", name, got, want)
+		}
+	}
+	receiptFile := installHistoryTestObject(t, pair.Data, "receipt_file")
+	for key, want := range map[string]any{
+		"path": toolPath, "source": "fstat", "object_type": "regular", "access_mask": uint32(0o644), "uid": uint32(os.Getuid()),
+		"logical_size": int64(len(toolPlist)), "modified_time": "2022-03-04T05:06:07.0000008Z", "modified_time_raw": "1646370367.000000800",
+	} {
+		if receiptFile[key] != want {
+			t.Errorf("pair receipt_file[%q] = %#v, want %#v", key, receiptFile[key], want)
+		}
+	}
+	bomFile := installHistoryTestObject(t, pair.Data, "bom_file")
+	for key, want := range map[string]any{
+		"path": filepath.Join(fx.storeA, "com.example.tool.bom"), "source": "fstatat", "object_type": "regular", "logical_size": int64(len("BOMStore-example")),
+		"modified_time": "2023-04-05T06:07:08.000000009Z", "modified_time_raw": "1680674828.000000009",
+	} {
+		if bomFile[key] != want {
+			t.Errorf("pair bom_file[%q] = %#v, want %#v", key, bomFile[key], want)
+		}
+	}
+	for _, old := range []string{"receipt_path", "receipt_mode", "receipt_uid", "receipt_gid", "receipt_modified_time", "receipt_modified_raw", "bom_path", "bom_original_length", "bom_modified_time", "bom_modified_raw"} {
+		if _, present := pair.Data[old]; present {
+			t.Errorf("pair has the old key %s", old)
 		}
 	}
 	installTime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
@@ -680,26 +705,28 @@ func TestInstallHistoryReceipts(t *testing.T) {
 	}
 
 	orphan := byKey[key{"var_db_receipts", "orphan"}]
-	for _, name := range []string{"receipt_path", "receipt", "receipt_sha1", "install_date_time"} {
+	for _, name := range []string{"receipt_file", "receipt", "receipt_sha1", "install_date_time"} {
 		if _, present := orphan.Data[name]; present {
 			t.Errorf("orphan BOM has %s", name)
 		}
 	}
-	if orphan.Data["bom_path"] != filepath.Join(fx.storeA, "orphan.bom") || !orphan.EventTime.Equal(bomTime) || orphan.EventTimeDesc != "BOM modification time; receipt plist absent; not proven install time" {
+	if installHistoryTestObject(t, orphan.Data, "bom_file")["path"] != filepath.Join(fx.storeA, "orphan.bom") || !orphan.EventTime.Equal(bomTime) || orphan.EventTimeDesc != "BOM modification time; receipt plist absent; not proven install time" {
 		t.Errorf("orphan = %#v, event time %v %q", orphan.Data, orphan.EventTime, orphan.EventTimeDesc)
 	}
 
 	lonely := byKey[key{"var_db_receipts", "com.example.nodate"}]
-	if _, present := lonely.Data["bom_path"]; present {
-		t.Error("a receipt with no BOM has bom_path")
+	if _, present := lonely.Data["bom_file"]; present {
+		t.Error("a receipt with no BOM has bom_file")
 	}
-	if _, present := lonely.Data["install_date_time"]; present || lonely.EventTime.UnixNano() != lonely.Data["receipt_modified_raw"] || lonely.EventTimeDesc != "receipt plist modification time; receipt has no valid InstallDate; not proven install time" {
+	lonelyModified := installHistoryTestObject(t, lonely.Data, "receipt_file")["modified_time"]
+	if _, present := lonely.Data["install_date_time"]; present || lonely.EventTime.Format(time.RFC3339Nano) != lonelyModified || lonely.EventTimeDesc != "receipt plist modification time; receipt has no valid InstallDate; not proven install time" {
 		t.Errorf("receipt without InstallDate: event time %v %q", lonely.EventTime, lonely.EventTimeDesc)
 	}
 
 	a, b := byKey[key{"var_db_receipts", "shared.id"}], byKey[key{"library_apple_receipts", "shared.id"}]
-	if a.Data["receipt_path"] == b.Data["receipt_path"] || a.Data["receipt_sha1"] != b.Data["receipt_sha1"] {
-		t.Errorf("same ID in two stores: paths %v, %v", a.Data["receipt_path"], b.Data["receipt_path"])
+	aPath, bPath := installHistoryTestObject(t, a.Data, "receipt_file")["path"], installHistoryTestObject(t, b.Data, "receipt_file")["path"]
+	if aPath == bPath || a.Data["receipt_sha1"] != b.Data["receipt_sha1"] {
+		t.Errorf("same ID in two stores: paths %v, %v", aPath, bPath)
 	}
 
 	status := installHistoryStatus(records)
@@ -808,8 +835,13 @@ func TestInstallHistoryReceiptReadError(t *testing.T) {
 	if denied["receipt_stem"] != "denied" || denied["read_error"] != "read denied" || denied["evidence_partial"] != true {
 		t.Errorf("denied record = %#v", denied)
 	}
-	if _, present := denied["bom_path"]; !present {
+	if _, present := denied["bom_file"]; !present {
 		t.Error("the BOM metadata is missing from the record with a read error")
+	}
+	// The read failed, so the receipt object comes from the lstat of the
+	// directory entry.
+	if receiptFile := installHistoryTestObject(t, denied, "receipt_file"); receiptFile["source"] != "fstatat" || receiptFile["inode"] == nil {
+		t.Errorf("denied receipt_file = %#v, want the fstatat object of the entry", receiptFile)
 	}
 	if _, present := receipts[1].Data["evidence_partial"]; present {
 		t.Error("the readable receipt has evidence_partial")
@@ -1020,8 +1052,8 @@ func TestInstallHistoryReceiptExcludedBOM(t *testing.T) {
 	records := installHistoryStream(t)
 	got := map[string]any{}
 	for _, rec := range installHistoryKind(records, "package_receipt") {
-		if _, ok := rec.Data["bom_path"]; ok {
-			t.Errorf("%s: bom_path = %v, want absent for an excluded .bom", rec.Data["receipt_stem"], rec.Data["bom_path"])
+		if _, ok := rec.Data["bom_file"]; ok {
+			t.Errorf("%s: bom_file = %v, want absent for an excluded .bom", rec.Data["receipt_stem"], rec.Data["bom_file"])
 		}
 		got[rec.Data["receipt_stem"].(string)] = rec.Data["bom_excluded"]
 	}
@@ -1099,4 +1131,16 @@ func TestInstallHistoryReceiptNoInstallDateFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// installHistoryTestObject returns the file object under key and checks its
+// key set.
+func installHistoryTestObject(t *testing.T, data map[string]any, key string) map[string]any {
+	t.Helper()
+	object, ok := data[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s = %#v, want a file object", key, data[key])
+	}
+	assertSystemFileObjectKeys(t, key, object)
+	return object
 }

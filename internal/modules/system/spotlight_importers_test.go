@@ -169,7 +169,9 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 		if name == "Linked.mdimporter" {
 			// A bundle symlink is excluded by design, not partial.
 			source, _ := rec.Data["source_entry"].(map[string]any)
-			if rec.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != target {
+			file, _ := source["file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "linked source_entry.file", file, "symlink_target")
+			if rec.Data["evidence_partial"] != false || file["object_type"] != "symlink" || file["symlink_target"] != target || file["path"] != rec.SourcePath {
 				t.Fatalf("linked record = %v, want no evidence_partial and a symlink source_entry", rec.Data)
 			}
 		} else if name != "Good.mdimporter" && rec.Data["evidence_partial"] != true {
@@ -280,11 +282,11 @@ func TestSpotlightRootFailurePreservesSymlinkObservation(t *testing.T) {
 			}
 			observation := records[0].Data["source_entry"].(map[string]any)
 			if ancestor {
-				refused, ok := observation["refused_component"].(map[string]any)
-				if !ok || refused["symlink_target"] != target || observation["observation_error"] == nil {
+				refused, ok := observation["refused_component_file"].(map[string]any)
+				if !ok || refused["symlink_target"] != target || refused["object_type"] != "symlink" || observation["observation_error"] == nil {
 					t.Fatalf("ancestor evidence %#v", observation)
 				}
-			} else if observation["entry_type"] != "symlink" || observation["symlink_target"] != target {
+			} else if file, _ := observation["file"].(map[string]any); file["object_type"] != "symlink" || file["symlink_target"] != target {
 				t.Fatalf("root evidence %#v", observation)
 			}
 			if len(documentPluginBundles(records)) != 0 {
@@ -344,7 +346,7 @@ func TestSpotlightRetainsUnassociatedVerification(t *testing.T) {
 	if observed["status"] != "apple" || observed["diagnostic"] != "retained verification report" || observed["source"] != "fixture verification" {
 		t.Fatalf("observed evidence lost %#v", observed)
 	}
-	source := data["source_entry"].(map[string]any)["metadata"].(map[string]any)["source"]
+	source := data["source_entry"].(map[string]any)["file"].(map[string]any)["source"]
 	if source != "fstatat" {
 		t.Fatalf("source label %v", source)
 	}

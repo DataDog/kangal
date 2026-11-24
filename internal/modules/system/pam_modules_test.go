@@ -480,8 +480,15 @@ func TestPamModulesResolution(t *testing.T) {
 		})
 	}
 	link := res.module(t, filepath.Join(f.libA, "pam_link.so.2"))
-	if link.Data["file_type"] != "symlink" || link.Data["symlink_target"] != "/not/read/target" {
-		t.Errorf("symlink module file_type/symlink_target = %v/%v", link.Data["file_type"], link.Data["symlink_target"])
+	linkFile, _ := link.Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "symlink module file", linkFile, "symlink_target")
+	if linkFile["object_type"] != "symlink" || linkFile["symlink_target"] != "/not/read/target" || linkFile["source"] != "fstatat" || linkFile["path"] != filepath.Join(f.libA, "pam_link.so.2") {
+		t.Errorf("symlink module file = %v", linkFile)
+	}
+	for _, old := range []string{"file_type", "symlink_target", "metadata"} {
+		if _, ok := link.Data[old]; ok {
+			t.Errorf("symlink module has the old key %s", old)
+		}
 	}
 	for _, key := range []string{"sha1", "sha1_error", "signing", "platform_signed"} {
 		if _, ok := link.Data[key]; ok {
@@ -510,7 +517,7 @@ func TestPamModulesHappyPath(t *testing.T) {
 		t.Fatalf("files/rules/modules = %d/%d/%d, want 3/6/4", len(res.files), len(res.rules), len(res.mods))
 	}
 	sudoLocal := res.file(t, "sudo_local")
-	if sudoLocal.Data["policy_search_rank"] != 3 || sudoLocal.Data["policy_style"] != "pam_d" || sudoLocal.Data["service"] != "sudo_local" || sudoLocal.Data["file_type"] != "regular" || sudoLocal.Data["rule_count"] != 1 {
+	if sudoLocal.Data["policy_search_rank"] != 3 || sudoLocal.Data["policy_style"] != "pam_d" || sudoLocal.Data["service"] != "sudo_local" || pamTestFile(t, sudoLocal.Data)["object_type"] != "regular" || sudoLocal.Data["rule_count"] != 1 {
 		t.Errorf("sudo_local file record = %v", sudoLocal.Data)
 	}
 	include := res.rulesOf("sudo")[0]
@@ -570,7 +577,10 @@ func TestPamModulesExactContentAndTimes(t *testing.T) {
 	if !rec.EventTime.Equal(mtime) || rec.EventTimeDesc != "policy file modification time (st_mtime); last content change, not when PAM read it" {
 		t.Errorf("event time = %v (%q), want %v", rec.EventTime, rec.EventTimeDesc, mtime)
 	}
-	metadata, _ := d["metadata"].(map[string]any)
+	metadata := pamTestFile(t, d)
+	if metadata["path"] != path || metadata["source"] != "fstatat" || metadata["object_type"] != "regular" {
+		t.Errorf("file = %v, want an fstatat regular object of %q", metadata, path)
+	}
 	if metadata["modified_time_raw"] != "1600000123.456000000" || metadata["modified_time"] != "2020-09-13T12:28:43.456Z" || metadata["logical_size"] != int64(len(content)) || metadata["uid"] != uint32(os.Getuid()) {
 		t.Errorf("metadata = %v", metadata)
 	}
@@ -715,17 +725,19 @@ func TestPamModulesPolicySymlinksAndNonRegularEntries(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	linked := res.file(t, "linked").Data
-	if linked["file_type"] != "symlink" || linked["symlink_target"] != secret || linked["content_base64"] != nil || linked["rule_count"] != nil {
+	linkedFile, _ := linked["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "policy symlink file", linkedFile, "symlink_target")
+	if linkedFile["object_type"] != "symlink" || linkedFile["symlink_target"] != secret || linked["content_base64"] != nil || linked["rule_count"] != nil {
 		t.Errorf("symlink record = %v", linked)
 	}
 	for _, name := range []string{"subdir", "fifo"} {
 		d := res.file(t, name).Data
-		if d["content_base64"] != nil || d["rule_count"] != nil || d["metadata"] == nil {
+		if d["content_base64"] != nil || d["rule_count"] != nil || d["file"] == nil {
 			t.Errorf("%s record = %v", name, d)
 		}
 	}
-	if res.file(t, "subdir").Data["file_type"] != "directory" || res.file(t, "fifo").Data["file_type"] != "fifo" {
-		t.Error("the directory or the fifo has the wrong file_type")
+	if pamTestFile(t, res.file(t, "subdir").Data)["object_type"] != "directory" || pamTestFile(t, res.file(t, "fifo").Data)["object_type"] != "fifo" {
+		t.Error("the directory or the fifo has the wrong object_type")
 	}
 	if len(res.rules) != 0 {
 		t.Errorf("rules = %d: Kangal followed a symlink or entered a directory", len(res.rules))
@@ -918,7 +930,7 @@ func TestPamModulesListsUnreferencedAndNonFileEntries(t *testing.T) {
 		t.Errorf("staged module = %v", staged)
 	}
 	nested := res.module(t, filepath.Join(f.libB, "nested")).Data
-	if nested["file_type"] != "directory" || nested["sha1"] != nil || nested["sha1_error"] != nil || nested["signing"] != nil {
+	if pamTestFile(t, nested)["object_type"] != "directory" || nested["sha1"] != nil || nested["sha1_error"] != nil || nested["signing"] != nil {
 		t.Errorf("directory entry = %v", nested)
 	}
 	pamWantStatus(t, res.status, map[string]any{"modules_emitted": 2, "modules_unreferenced_count": 2, "enrichment_failed_count": 0, "partial": false})
@@ -1316,8 +1328,8 @@ func TestPamModulesModuleEventTimes(t *testing.T) {
 		if !rec.EventTime.Equal(test.time) || rec.EventTimeDesc != test.desc {
 			t.Errorf("%s event time = %v (%q), want %v (%q)", filepath.Base(test.path), rec.EventTime, rec.EventTimeDesc, test.time, test.desc)
 		}
-		if metadata, _ := rec.Data["metadata"].(map[string]any); metadata["source"] != test.source {
-			t.Errorf("%s metadata.source = %v, want %s", filepath.Base(test.path), metadata["source"], test.source)
+		if metadata := pamTestFile(t, rec.Data); metadata["source"] != test.source || metadata["path"] != test.path {
+			t.Errorf("%s file source = %v, path = %v; want %s and %s", filepath.Base(test.path), metadata["source"], metadata["path"], test.source, test.path)
 		}
 	}
 }
@@ -1424,4 +1436,25 @@ func TestPamModulesPolicyLinkAndEntryEventTimes(t *testing.T) {
 			t.Errorf("%s event time = %v (%q), want %v (%q)", test.name, rec.EventTime, rec.EventTimeDesc, test.time, test.desc)
 		}
 	}
+}
+
+// pamTestFile returns the file object of a pam record and checks its key
+// set. A symlink object also has symlink_target.
+func pamTestFile(t *testing.T, data map[string]any) map[string]any {
+	t.Helper()
+	file, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("file = %#v, want a file object", data["file"])
+	}
+	if file["object_type"] == "symlink" {
+		assertSystemFileObjectKeys(t, "file", file, "symlink_target")
+	} else {
+		assertSystemFileObjectKeys(t, "file", file)
+	}
+	for _, old := range []string{"file_type", "metadata", "symlink_target"} {
+		if _, present := data[old]; present {
+			t.Errorf("record has the old key %q", old)
+		}
+	}
+	return file
 }
