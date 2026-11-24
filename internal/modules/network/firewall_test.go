@@ -817,6 +817,61 @@ func TestFirewallPFConfFailure(t *testing.T) {
 	}
 }
 
+// TestFirewallPFFileItemFailure checks that a referenced file or a pf.anchors
+// file that Kangal cannot read is an item failure: a pf_config_file record
+// with read_error and evidence_partial, a read issue, the
+// pf_config_file_errors counter, and a partial run.
+func TestFirewallPFFileItemFailure(t *testing.T) {
+	t.Run("referenced", func(t *testing.T) {
+		dir := fwUsePaths(t)
+		fwUseOutputs(t, fwRootOutputs(t))
+		referenced := filepath.Join(dir, "refdir")
+		if err := os.Mkdir(referenced, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fwWrite(t, firewallPaths.pfConf, []byte("include \""+referenced+"\"\n"))
+		recs := fwStream(t)
+
+		refs := fwRefs(t, fwFileByPath(t, recs, firewallPaths.pfConf))
+		if len(refs) != 1 || refs[0]["outcome"] != "read_error" {
+			t.Errorf("pf.conf references = %#v, want one read_error", refs)
+		}
+		fwRequireItemFailure(t, recs, referenced)
+	})
+	t.Run("pf.anchors entry", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a file with mode 0")
+		}
+		dir := fwUsePaths(t)
+		fwUseOutputs(t, fwRootOutputs(t))
+		entry := filepath.Join(dir, "pf.anchors", "locked")
+		fwWrite(t, entry, []byte("anchor \"x\"\n"))
+		if err := os.Chmod(entry, 0); err != nil {
+			t.Fatal(err)
+		}
+		fwRequireItemFailure(t, fwStream(t), entry)
+	})
+}
+
+func fwRequireItemFailure(t *testing.T, recs []types.Record, path string) {
+	t.Helper()
+	rec := fwFileByPath(t, recs, path)
+	if rec.Data["read_error"] == nil || rec.Data["evidence_partial"] != true || rec.Data["file_type"] != nil {
+		t.Errorf("record of %s = %#v, want read_error and evidence_partial", path, rec.Data)
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	fwRequireIssueKinds(t, status, "read")
+	fwRequireCounters(t, status, map[string]int{"pf_config_file_errors": 1})
+	if !fwPartial(status) {
+		t.Error("partial = false, want true")
+	}
+	if reasons := collection.PartialReasons(status.Data); !slices.ContainsFunc(reasons, func(r collection.Reason) bool {
+		return r.Source == "pf_config_file_errors"
+	}) {
+		t.Errorf("partial reasons = %#v, want pf_config_file_errors", reasons)
+	}
+}
+
 func TestFirewallDirectoryListingFailure(t *testing.T) {
 	dir := fwUsePaths(t)
 	fwUseOutputs(t, fwBaseOutputs(t))
@@ -1366,6 +1421,27 @@ func TestFirewallRecordEnvelope(t *testing.T) {
 	}
 	if dir == "" {
 		t.Fatal("empty fixture directory")
+	}
+}
+
+// TestFirewallPFQueryEventTimeDesc checks that the -s References record does
+// not say that the output has no timestamp: it has a TIMESTAMP column.
+func TestFirewallPFQueryEventTimeDesc(t *testing.T) {
+	fwHappyFixture(t)
+	recs := fwStream(t)
+	var seen bool
+	for _, rec := range recordsByKind(recs, "pf_query") {
+		want := "collection_time (pfctl output has no timestamp)"
+		if rec.Data["query"] == "references" {
+			seen = true
+			want = "collection_time (the TIMESTAMP column of the References output stays in pfctl_output and is not parsed)"
+		}
+		if rec.EventTimeDesc != want || !rec.EventTime.Equal(rec.Collected) {
+			t.Errorf("%s event_time_desc = %q at %v, want %q at the collection time", rec.SourcePath, rec.EventTimeDesc, rec.EventTime, want)
+		}
+	}
+	if !seen {
+		t.Fatal("no references pf_query record")
 	}
 }
 

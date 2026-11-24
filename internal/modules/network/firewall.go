@@ -719,6 +719,11 @@ func (r *firewallRun) emitPFQuery(q firewallQuery, name, anchor, table string) e
 		}
 	}
 	desc := "collection_time (pfctl output has no timestamp)"
+	if name == "references" {
+		// -s References has a TIMESTAMP column for each enable token. One
+		// record can have many tokens, so the column is not event_time.
+		desc = "collection_time (the TIMESTAMP column of the References output stays in pfctl_output and is not parsed)"
+	}
 	if err := r.st.Emit(r.record("pf_query", q.line, r.collectedAt, desc, data)); err != nil {
 		return err
 	}
