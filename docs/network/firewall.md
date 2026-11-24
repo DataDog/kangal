@@ -87,7 +87,7 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 - **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label. `mode` is the raw `st_mode` integer, and `mode_label` is its text form.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
 - **Relative durations.** `pf_enabled_duration` is text such as `0 days 00:02:03`. It is a time span until now. Kangal does not compute an absolute time from it.
-- **Symbolic links.** A symbolic link has `file_type: "symlink"` and `symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. An ancestor that is a symbolic link gives a `read_error`.
+- **Symbolic links.** A symbolic link has `file_type: "symlink"` and `symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. For a referenced file, an ancestor that is a symbolic link gives the reference outcome `symlink_ancestor` and no file record. For `pf.conf` and the Application Firewall plists, an ancestor that is a symbolic link gives a `read_error`.
 
 ## Field reference
 
@@ -158,9 +158,11 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 | `line` | The whole line text |
 | `reference` | The path as written |
 | `resolved_path` | The `/private` form of the path. Absent when the path is not absolute |
-| `outcome` | `collected`, `absent`, `symlink`, `not_absolute`, `duplicate`, `depth_limit` or `read_error` |
+| `outcome` | `collected`, `absent`, `symlink`, `symlink_ancestor`, `not_absolute`, `duplicate`, `depth_limit` or `read_error` |
+| `symlink_ancestor_path` | The ancestor folder that is a symbolic link. Only with the outcome `symlink_ancestor` |
+| `symlink_target` | The target of that ancestor link. Only with the outcome `symlink_ancestor`, and absent when Kangal cannot read the link |
 
-`duplicate` means that Kangal already has a record for the path. `absent` means that the path does not exist. `symlink` means that Kangal made a record of the link and did not follow it. `read_error` means that Kangal made a record with a `stat_error` or `read_error`.
+`duplicate` means that Kangal already has a record for the path. `absent` means that the path does not exist. `symlink` means that Kangal made a record of the link and did not follow it. `symlink_ancestor` means that an ancestor folder of the path is a symbolic link, for example a linked `/etc/pf.anchors`. Kangal does not follow the ancestor link and makes no record for the path. `read_error` means that Kangal made a record with a `stat_error` or `read_error`.
 
 ### `data.device`, `data.inode`, `data.uid`, `data.gid`, `data.mode`, `data.mode_label`
 
@@ -178,7 +180,7 @@ Modification, status change and creation times. Each `_raw` is `<seconds>.<nanos
 
 **Source:** Derived
 
-The error text of an item that Kangal could not stat or read, and `evidence_partial: true`. The item adds to `pf_config_file_errors` or `alf_plist_errors` and has an entry in `source_issues`. A symbolic link in an ancestor folder gives a `read_error`.
+The error text of an item that Kangal could not stat or read, and `evidence_partial: true`. The item adds to `pf_config_file_errors` or `alf_plist_errors` and has an entry in `source_issues`. For `pf.conf` and the plists, a symbolic link in an ancestor folder gives a `read_error`. For a referenced file, it gives the reference outcome `symlink_ancestor` instead.
 
 ### `data.query`
 
@@ -322,7 +324,7 @@ The number of known paths that do not exist: `pf.conf`, the `pf.anchors` directo
 
 **Source:** Derived
 
-The references with the outcome `absent`, `symlink`, `not_absolute` or `duplicate`. Each is also visible on the parent `pf_config_file`. This counter does not set `partial`.
+The references with the outcome `absent`, `symlink`, `symlink_ancestor`, `not_absolute` or `duplicate`. Each is also visible on the parent `pf_config_file`. This counter does not set `partial`.
 
 ### `data.pf_anchor_entries_excluded`
 
@@ -334,7 +336,7 @@ The `pf.anchors` entries that are a directory or another special type. Each has 
 
 **Source:** Derived
 
-1 when `/private/etc/pf.anchors` is a symbolic link. The link has an `excluded_entry` record with `symlink_target`. Kangal does not follow the link. This counter does not set `partial`.
+1 when `/private/etc/pf.anchors` is a symbolic link. The link has an `excluded_entry` record with `symlink_target`. Kangal does not follow the link. A reference to a file in the linked folder, such as the stock `load anchor "com.apple"` line, gets the outcome `symlink_ancestor` and adds to `pf_references_excluded`. This counter does not set `partial`.
 
 ### `data.pf_config_file_errors`
 

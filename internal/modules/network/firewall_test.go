@@ -752,18 +752,21 @@ func TestFirewallSymlinks(t *testing.T) {
 		}
 	}
 	refs := fwRefs(t, fwFileByPath(t, recs, firewallPaths.pfConf))
-	if refs[0]["outcome"] != "symlink" || refs[1]["outcome"] != "read_error" {
-		t.Errorf("pf.conf references = %#v, want symlink and read_error", refs)
+	if len(refs) != 2 || refs[0]["outcome"] != "symlink" || refs[1]["outcome"] != "symlink_ancestor" ||
+		refs[1]["symlink_ancestor_path"] != filepath.Join(dir, "linkdir") || refs[1]["symlink_target"] != filepath.Join(dir, "real") {
+		t.Errorf("pf.conf references = %#v, want symlink and symlink_ancestor with the linkdir link and target", refs)
 	}
-	inner := fwFileByPath(t, recs, filepath.Join(dir, "linkdir", "inner.conf"))
-	if inner.Data["read_error"] == nil || inner.Data["evidence_partial"] != true || inner.Data["content_base64"] != nil {
-		t.Errorf("symlinked ancestor record = %#v, want read_error and evidence_partial", inner.Data)
+	for _, r := range recordsByKind(recs, "pf_config_file") {
+		if r.Data["path"] == filepath.Join(dir, "linkdir", "inner.conf") || r.Data["path"] == filepath.Join(dir, "real", "inner.conf") {
+			t.Errorf("record %v, want no record through the symlinked ancestor", r.Data["path"])
+		}
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
-	fwRequireIssueKinds(t, status, "read")
-	fwRequireCounters(t, status, map[string]int{"pf_config_file_errors": 1, "pf_references_excluded": 1})
-	if !fwPartial(status) {
-		t.Error("partial = false, want true after a read error")
+	fwRequireCounters(t, status, map[string]int{"pf_config_file_errors": 0, "pf_references_excluded": 2})
+	if reasons := collection.PartialReasons(status.Data); slices.ContainsFunc(reasons, func(r collection.Reason) bool {
+		return r.Source == "pf_config_file_errors" || strings.HasPrefix(r.Path, filepath.Join(dir, "linkdir"))
+	}) {
+		t.Errorf("partial reasons = %#v, want none for a symlinked ancestor", reasons)
 	}
 }
 
@@ -1560,6 +1563,10 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 	if err := os.Symlink(target, firewallPaths.pfAnchors); err != nil {
 		t.Fatal(err)
 	}
+	// The stock pf.conf names a file in pf.anchors. The symbolic link is an
+	// ancestor of the referenced path.
+	anchor := filepath.Join(firewallPaths.pfAnchors, "com.apple")
+	fwWrite(t, firewallPaths.pfConf, []byte("load anchor \"com.apple\" from \""+anchor+"\"\n"))
 	recs := fwStream(t)
 
 	for _, r := range recordsByKind(recs, collection.ErrorRecordKind) {
@@ -1567,16 +1574,27 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 			t.Errorf("collection_error record %#v, want none for a symlinked pf.anchors", r.Data)
 		}
 	}
+	refs := fwRefs(t, fwFileByPath(t, recs, firewallPaths.pfConf))
+	if len(refs) != 1 || refs[0]["outcome"] != "symlink_ancestor" ||
+		refs[0]["symlink_ancestor_path"] != firewallPaths.pfAnchors || refs[0]["symlink_target"] != target {
+		t.Errorf("pf.conf file_references = %#v, want one symlink_ancestor reference with the pf.anchors link and target", refs)
+	}
+	if n := len(recordsByKind(recs, "pf_config_file")); n != 1 {
+		t.Errorf("pf_config_file records = %d, want 1 (pf.conf only)", n)
+	}
 	excluded := recordsByKind(recs, "excluded_entry")
 	if len(excluded) != 1 || excluded[0].Data["path"] != firewallPaths.pfAnchors ||
 		excluded[0].Data["symlink_target"] != target || excluded[0].Data["reason"] == "" {
 		t.Fatalf("excluded_entry records = %#v, want one for pf.anchors with symlink_target", excluded)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
-	fwRequireCounters(t, status, map[string]int{"symlinks_excluded": 1, "pf_config_files_emitted": 0})
+	fwRequireCounters(t, status, map[string]int{
+		"symlinks_excluded": 1, "pf_config_files_emitted": 1, "pf_references_excluded": 1, "pf_config_file_errors": 0,
+	})
 	if reasons := collection.PartialReasons(status.Data); slices.ContainsFunc(reasons, func(r collection.Reason) bool {
-		return r.Source == firewallPaths.pfAnchors || r.Source == "symlinks_excluded"
+		return strings.HasPrefix(r.Source, firewallPaths.pfAnchors) || strings.HasPrefix(r.Path, firewallPaths.pfAnchors) ||
+			r.Source == "symlinks_excluded" || r.Source == "pf_config_file_errors"
 	}) {
-		t.Errorf("partial reasons = %#v, want none for the symlink", reasons)
+		t.Errorf("partial reasons = %#v, want none for the symlink or the reference through it", reasons)
 	}
 }

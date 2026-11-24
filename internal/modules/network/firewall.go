@@ -301,6 +301,17 @@ func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile
 				continue
 			}
 			read := readFirewallPath(mapped)
+			if read.symlinkAncestor != "" {
+				// Kangal does not follow the ancestor link. This is an
+				// exclusion, not a read failure.
+				entry["outcome"] = "symlink_ancestor"
+				entry["symlink_ancestor_path"] = read.symlinkAncestor
+				if target, ok := firewallSymlinkTarget(read.symlinkAncestor); ok {
+					entry["symlink_target"] = target
+				}
+				r.st.Add("pf_references_excluded", 1)
+				continue
+			}
 			switch read.state {
 			case firewallReadAbsent:
 				entry["outcome"] = "absent"

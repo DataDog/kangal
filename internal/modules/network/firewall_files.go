@@ -51,6 +51,9 @@ type firewallRead struct {
 	// stage and err describe a failure: stage is "stat" or "read".
 	stage string
 	err   error
+	// symlinkAncestor is the path of an ancestor that is a symbolic link.
+	// It is set only when that ancestor stopped the read.
+	symlinkAncestor string
 }
 
 // openFirewallDir opens the directory at path. It walks the components from
@@ -112,7 +115,11 @@ func readFirewallPath(path string) firewallRead {
 		if errors.Is(err, fs.ErrNotExist) {
 			return firewallRead{state: firewallReadAbsent, stage: "stat", err: err}
 		}
-		return firewallRead{state: firewallReadFailed, stage: "read", err: err}
+		read := firewallRead{state: firewallReadFailed, stage: "read", err: err}
+		if pathErr := (*os.PathError)(nil); errors.Is(err, errFirewallSymlinkAncestor) && errors.As(err, &pathErr) {
+			read.symlinkAncestor = pathErr.Path
+		}
+		return read
 	}
 	defer dir.Close()
 	return readFirewallEntry(dir, filepath.Base(path))
