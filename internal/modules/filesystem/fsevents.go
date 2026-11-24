@@ -771,11 +771,12 @@ func (c *collector) emitGZIPMember(store *storeInfo, journal *journalInfo, membe
 func (c *collector) emitFSEvent(store *storeInfo, journal *journalInfo, event *parsedEvent, anchors []dateAnchor) error {
 	flags := decodeEventFlags(event.Flags)
 	data := map[string]any{
-		"record_kind":      "fsevent",
-		"volume_root":      store.VolumeRoot,
-		"volume_uuid":      store.UUID,
-		"no_log":           store.NoLog,
-		"file":             journal.fileObject(),
+		"record_kind": "fsevent",
+		"volume_root": store.VolumeRoot,
+		"volume_uuid": store.UUID,
+		"no_log":      store.NoLog,
+		// No journal file object: the journal_page and gzip_member records
+		// of the same journal (source_path) carry it once.
 		"dls_version":      int(event.DLSVersion),
 		"page_index":       event.PageIndex,
 		"record_offset":    event.DecompressedOffset,

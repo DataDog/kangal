@@ -2217,6 +2217,9 @@ func TestFileObjectShape(t *testing.T) {
 		}
 	}
 
+	// fsevent records do not repeat the journal file object: one journal
+	// holds thousands of events with the same journal facts. They keep the
+	// journal in source_path and its modification time in event_time.
 	for _, kind := range []string{"fsevent", "journal_page", "gzip_member"} {
 		if len(byKind[kind]) == 0 {
 			t.Fatalf("no %s records", kind)
@@ -2226,6 +2229,15 @@ func TestFileObjectShape(t *testing.T) {
 				if _, ok := record.Data[key]; ok {
 					t.Errorf("%s has flat stat key %q", kind, key)
 				}
+			}
+			if kind == "fsevent" {
+				if _, ok := record.Data["file"]; ok {
+					t.Errorf("fsevent has a journal file object; want it only on journal_page and gzip_member records")
+				}
+				if record.SourcePath != journalPath || !record.EventTime.Equal(mtime) {
+					t.Errorf("fsevent source_path/event_time = %q/%v, want %q/%v", record.SourcePath, record.EventTime, journalPath, mtime)
+				}
+				continue
 			}
 			file, ok := record.Data["file"].(map[string]any)
 			if !ok {

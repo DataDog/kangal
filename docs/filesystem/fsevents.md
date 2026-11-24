@@ -189,7 +189,7 @@ Candidate text retained even when malformed. Check `valid` before using it as a 
 
 **Source:** `lstat(2)` / `fstatat(2)` / `fstat(2)` of the store, store entry or journal
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `fsevent`, `journal_page` and parser-diagnostic records it describes the journal. It is metadata of the collected store file, not of the historical file named in an FSEvent.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `journal_page` and parser-diagnostic records it describes the journal. `fsevent` records do not have it: one journal holds thousands of events with the same journal facts, so Kangal writes them once, on the journal's `volume_store`, `gzip_member` and `journal_page` records. To see the journal facts of an event, match its `source_path` with those records. The event's `event_time` is the journal modification time. It is metadata of the collected store file, not of the historical file named in an FSEvent.
 
 `source` tells which stat gave the values:
 
@@ -209,7 +209,7 @@ Anchor discovery and event emission are separate reads of the same journal snaps
 
 **Source:** `.fseventsd` journal entry
 
-Absolute journal source path on page and parser-diagnostic records. A `fsevent` or `gzip_member` uses top-level `source_path` and `data.file.path` instead.
+Absolute journal source path on page and parser-diagnostic records. A `fsevent` uses top-level `source_path`. A `gzip_member` uses top-level `source_path` and `data.file.path`.
 
 ### `data.journal_name`
 
@@ -855,32 +855,6 @@ The event preserves one path and the `mount` and `unmount` flags. These flags do
       "value": 100663296
     },
     "event_id_hex": "0x00000000191C59EE",
-    "file": {
-      "access_mask": 384,
-      "accessed_time": "2026-10-06T16:18:47.120554032Z",
-      "accessed_time_raw": "1791303527.120554032",
-      "birth_time": "2026-09-15T09:08:20.155210375Z",
-      "birth_time_raw": "1789463300.155210375",
-      "changed_time": "2026-09-15T09:08:50.398775701Z",
-      "changed_time_raw": "1789463330.398775701",
-      "device": 16777231,
-      "flags": 0,
-      "gid": 0,
-      "inode": 84132907,
-      "link_count": 1,
-      "logical_size": 28493,
-      "mode": 33152,
-      "modified_time": "2026-09-15T09:08:50.398775701Z",
-      "modified_time_raw": "1789463330.398775701",
-      "object_type": "regular",
-      "owner_group": "wheel",
-      "owner_user": "root",
-      "path": "/System/Volumes/Data/.fseventsd/00000000191c9fc5",
-      "source": "fstat",
-      "stat_generation": 0,
-      "uid": 0,
-      "write_generation": null
-    },
     "no_log": false,
     "node_id": 0,
     "page_index": 0,
