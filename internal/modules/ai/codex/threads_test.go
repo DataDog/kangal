@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,6 +254,10 @@ func TestTranscriptsThreadsReadsRowsThatAreOnlyInTheWal(t *testing.T) {
 	if _, ok := rows[0].Data["shm_sha1"]; !ok {
 		t.Error("no shm_sha1 for an existing -shm file")
 	}
+	dbs := byKind(recs, "state_database")
+	if len(dbs) != 1 || dbs[0].Data["wal_sha1"] != walSum || dbs[0].Data["row_count"] != 1 || dbs[0].Data["shm_sha1"] == nil {
+		t.Errorf("state_database = %v, want the wal and shm keys and row_count 1", dbs)
+	}
 	// The sidecars belong to the database: they have no excluded_entry.
 	if got := byKind(recs, collection.ExcludedRecordKind); len(got) != 0 {
 		t.Errorf("excluded entries = %v", got)
@@ -278,7 +283,10 @@ func TestTranscriptsThreadsReadsEveryStateVersion(t *testing.T) {
 	wantCounter(t, status, "entries_excluded", 1)
 }
 
-func TestTranscriptsThreadsDatabaseWithoutThreadsTableIsASourceFailure(t *testing.T) {
+// A database that Kangal copied and could not read gets a state_database
+// record with the read error. The rows are lost, so the record and the run are
+// partial. The run continues with the other sources.
+func TestTranscriptsThreadsDatabaseWithoutThreadsTableHasAPartialRecord(t *testing.T) {
 	tmp := isolateTemp(t)
 	home := newFixtureHome(t)
 	path := filepath.Join(home, ".codex", "state_5.sqlite")
@@ -290,12 +298,9 @@ func TestTranscriptsThreadsDatabaseWithoutThreadsTableIsASourceFailure(t *testin
 	writeLines(t, filepath.Join(home, ".codex", "history.jsonl"), `{"ts":1,"text":"x"}`)
 
 	recs := collectAll(t)
-	errs := byKind(recs, collection.ErrorRecordKind)
-	if len(errs) != 1 || errs[0].Data["source"] != path || errs[0].Username != testAccount {
-		t.Fatalf("collection_error records = %v", errs)
-	}
-	if !isPartial(statusData(t, recs)) {
-		t.Error("a failed database is not partial")
+	rec := wantReadFailedDatabase(t, recs, path)
+	if text, _ := rec.Data["read_error"].(string); !strings.Contains(text, "no threads table") {
+		t.Errorf("read_error = %q, want the missing table", text)
 	}
 	if len(byKind(recs, "history_entry")) != 1 {
 		t.Error("history is not collected after a failed database")
@@ -303,19 +308,141 @@ func TestTranscriptsThreadsDatabaseWithoutThreadsTableIsASourceFailure(t *testin
 	assertNoStagingLeft(t, tmp)
 }
 
-func TestTranscriptsThreadsCorruptDatabaseIsASourceFailure(t *testing.T) {
+func TestTranscriptsThreadsCorruptDatabaseHasAPartialRecord(t *testing.T) {
 	isolateTemp(t)
 	home := newFixtureHome(t)
 	path := filepath.Join(home, ".codex", "state_5.sqlite")
 	writeFile(t, path, []byte(strings.Repeat("this is not a database ", 200)))
 
-	recs := collectAll(t)
-	errs := byKind(recs, collection.ErrorRecordKind)
-	if len(errs) != 1 || errs[0].Data["source"] != path {
-		t.Fatalf("collection_error records = %v", errs)
+	wantReadFailedDatabase(t, collectAll(t), path)
+}
+
+// wantReadFailedDatabase checks the state_database record of a database that
+// Kangal copied and could not read: it has the read error, the SHA-1 and the
+// length of the copy and no row_count, and it sets partial.
+func wantReadFailedDatabase(t *testing.T, recs []types.Record, path string) types.Record {
+	t.Helper()
+	dbs := byKind(recs, "state_database")
+	if len(dbs) != 1 {
+		t.Fatalf("got %d state_database records, want 1", len(dbs))
 	}
-	if !isPartial(statusData(t, recs)) {
-		t.Error("a corrupt database is not partial")
+	rec := dbs[0]
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.SourcePath != path || rec.Data["database_path"] != path || rec.Username != testAccount {
+		t.Errorf("source_path, database_path, username = %q, %v, %q", rec.SourcePath, rec.Data["database_path"], rec.Username)
+	}
+	if rec.Data["read_error"] == nil || rec.Data["evidence_partial"] != true {
+		t.Errorf("read_error, evidence_partial = %v, %v", rec.Data["read_error"], rec.Data["evidence_partial"])
+	}
+	if rec.Data["database_sha1"] != shasum(t, path) || rec.Data["database_original_length"] != int(info.Size()) {
+		t.Errorf("database_sha1, database_original_length = %v, %v", rec.Data["database_sha1"], rec.Data["database_original_length"])
+	}
+	if _, ok := rec.Data["row_count"]; ok {
+		t.Errorf("a database that was not read has row_count %v", rec.Data["row_count"])
+	}
+	if errs := byKind(recs, collection.ErrorRecordKind); len(errs) != 0 {
+		t.Errorf("collection_error records = %v, want the error on the state_database record", errs)
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, "read_errors", 1)
+	wantCounter(t, status, "state_databases_emitted", 1)
+	wantCounter(t, status, "state_databases_count", 0)
+	if !isPartial(status) {
+		t.Error("a database that Kangal could not read is not partial")
+	}
+	return rec
+}
+
+// A database with an empty threads table still gets a state_database record:
+// an empty table with a recent modification time can show wiped threads.
+func TestTranscriptsStateDatabaseRecordForAnEmptyThreadsTable(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	db := openTestDB(t, path)
+	mustExec(t, db, threadsSchema)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2026, 11, 22, 7, 8, 9, 0, time.UTC)
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	if got := threadRecords(recs); len(got) != 0 {
+		t.Fatalf("thread records = %v", got)
+	}
+	rec := wantStateDatabase(t, recs, path, 0)
+	if !rec.EventTime.Equal(mtime) || rec.EventTimeDesc != "state database file modification time; last write to the database file, not to its -wal file" {
+		t.Errorf("event_time = %v, %q", rec.EventTime, rec.EventTimeDesc)
+	}
+	if rec.Data["file_modified_time"] != "2026-11-22T07:08:09Z" {
+		t.Errorf("file_modified_time = %v", rec.Data["file_modified_time"])
+	}
+}
+
+// wantStateDatabase checks the one state_database record of a database that
+// Kangal read in full.
+func wantStateDatabase(t *testing.T, recs []types.Record, path string, rows int) types.Record {
+	t.Helper()
+	dbs := byKind(recs, "state_database")
+	if len(dbs) != 1 {
+		t.Fatalf("got %d state_database records, want 1", len(dbs))
+	}
+	rec := dbs[0]
+	if recs[len(recs)-2].Data["record_kind"] != "state_database" {
+		t.Error("the state_database record is not after the thread records")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	d := rec.Data
+	if rec.SourcePath != path || d["database_path"] != path || d["source_type"] != "state_database" || rec.Username != testAccount {
+		t.Errorf("envelope = %q %v %v %q", rec.SourcePath, d["database_path"], d["source_type"], rec.Username)
+	}
+	if d["row_count"] != rows {
+		t.Errorf("row_count = %v, want %d", d["row_count"], rows)
+	}
+	if d["database_sha1"] != shasum(t, path) || d["database_original_length"] != int(info.Size()) || d["file_original_length"] != int(info.Size()) {
+		t.Errorf("database_sha1, lengths = %v, %v, %v", d["database_sha1"], d["database_original_length"], d["file_original_length"])
+	}
+	if d["file_mode"] != int(st.Mode&0o7777) || d["file_uid"] != int(st.Uid) || d["file_inode"] != st.Ino {
+		t.Errorf("file_mode, file_uid, file_inode = %v, %v, %v", d["file_mode"], d["file_uid"], d["file_inode"])
+	}
+	for _, key := range []string{"file_gid", "file_device", "file_modified_raw", "file_changed_time", "file_birth_time"} {
+		if _, ok := d[key]; !ok {
+			t.Errorf("state_database has no %s", key)
+		}
+	}
+	for _, key := range []string{"read_error", "evidence_partial"} {
+		if _, ok := d[key]; ok {
+			t.Errorf("a database read in full has %s", key)
+		}
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, "state_databases_emitted", 1)
+	if isPartial(status) {
+		t.Errorf("a clean database read is partial: %#v", status)
+	}
+	return rec
+}
+
+func TestTranscriptsStateDatabaseRecordCountsTheRows(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	writeThreadsDB(t, path)
+
+	recs := collectAll(t)
+	wantStateDatabase(t, recs, path, 2)
+	if got := len(threadRecords(recs)); got != 2 {
+		t.Errorf("got %d thread records, want 2", got)
 	}
 }
 
@@ -366,38 +493,15 @@ func TestTranscriptsThreadsSymlinkedSidecarIsExcludedAndNotUsed(t *testing.T) {
 			t.Error("a thread record has wal_sha1 for a sidecar that Kangal did not copy")
 		}
 	}
+	dbs := byKind(recs, "state_database")
+	if len(dbs) != 1 || !reflect.DeepEqual(dbs[0].Data["sidecars_not_used"], []string{"wal"}) {
+		t.Errorf("state_database = %v, want sidecars_not_used [wal]", dbs)
+	}
 	for _, rec := range byKind(recs, collection.ErrorRecordKind) {
 		t.Errorf("collection_error %v, want none", rec.Data)
 	}
 	if strings.Contains(encodedRecords(t, recs), testSentinel) {
 		t.Error("the sidecar link was followed")
-	}
-}
-
-// A database that fails after Kangal copied it keeps the SHA-1 and the length
-// of the copy on its collection_error record.
-func TestTranscriptsThreadsFailedDatabaseKeepsTheCopyHashes(t *testing.T) {
-	isolateTemp(t)
-	home := newFixtureHome(t)
-	path := filepath.Join(home, ".codex", "state_5.sqlite")
-	db := openTestDB(t, path)
-	mustExec(t, db, `CREATE TABLE other (id TEXT)`)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	recs := collectAll(t)
-	errs := byKind(recs, collection.ErrorRecordKind)
-	if len(errs) != 1 {
-		t.Fatalf("collection_error records = %v", errs)
-	}
-	if errs[0].Data["database_sha1"] != shasum(t, path) || errs[0].Data["database_original_length"] != int(info.Size()) {
-		t.Errorf("collection_error database_sha1, database_original_length = %v, %v",
-			errs[0].Data["database_sha1"], errs[0].Data["database_original_length"])
 	}
 }
 
@@ -527,8 +631,8 @@ func TestTranscriptsThreadsFailedSidecarCopyKeepsTheOtherFiles(t *testing.T) {
 	if len(excluded) != 1 || excluded[0].Data["symlink_target"] != target {
 		t.Errorf("excluded_entry for the shm link = %v, want one with symlink_target %s", excluded, target)
 	}
-	if len(threadRecords(recs)) != 0 {
-		t.Error("a database with a failed sidecar copy gives thread records")
+	if len(threadRecords(recs)) != 0 || len(byKind(recs, "state_database")) != 0 {
+		t.Error("a database with a failed sidecar copy gives thread or state_database records")
 	}
 	assertNoStagingLeft(t, tmp)
 }

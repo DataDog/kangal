@@ -6,10 +6,11 @@
 // Package codex collects artifacts written by the OpenAI Codex CLI.
 //
 // The codex_transcripts module reads the fixed ~/.codex directory of each
-// user. It emits one record for each line of every session rollout file and of
-// the prompt history file, and one record for each row of the threads table
-// of the state database. Codex documents none of these formats as stable, so
-// the module keeps each source line and row whole and adds no schema.
+// user. It emits one record for each line of every session rollout file, of
+// the prompt history file and of the session index file, one record for each
+// row of the threads table of the state database, and one record for each
+// state database. Codex documents none of these formats as stable, so the
+// module keeps each source line and row whole and adds no schema.
 package codex
 
 import (
@@ -48,19 +49,23 @@ const (
 	sessionsDirName  = "sessions"
 	archivedDirName  = "archived_sessions"
 	historyFileName  = "history.jsonl"
+	sessionIndexName = "session_index.jsonl"
 	rolloutExtension = ".jsonl"
 	zstdExtension    = ".jsonl.zst"
 
 	// record_kind values.
 	transcriptEntryKind = "transcript_entry"
 	historyEntryKind    = "history_entry"
+	sessionIndexKind    = "session_index_entry"
 	jsonlFileKind       = "jsonl_file"
 	threadKind          = "thread"
+	stateDatabaseKind   = "state_database"
 
 	// source_type values.
 	sessionRolloutType  = "session_rollout"
 	archivedRolloutType = "archived_rollout"
 	promptHistoryType   = "prompt_history"
+	sessionIndexType    = "session_index"
 	stateDatabaseType   = "state_database"
 
 	// maxTranscriptsWalkDepth is the number of directory levels below
@@ -97,7 +102,7 @@ var _ registry.Module = transcriptsModule{}
 func (m transcriptsModule) Name() string { return transcriptsName }
 
 func (m transcriptsModule) Description() string {
-	return "Codex CLI session transcripts under ~/.codex: every line of each rollout file, the prompt history, and every row of the threads table in the state database. Kangal keeps each line and row whole, with no cap on size."
+	return "Codex CLI session transcripts under ~/.codex: every line of each rollout file, the prompt history and the session index, every row of the threads table, and one record for each state database. Kangal keeps each line and row whole, with no cap on size."
 }
 
 func (m transcriptsModule) Category() string { return transcriptsCategory }
@@ -151,7 +156,8 @@ func newTranscriptsStatus(env transcriptsEnvelope, fn func(types.Record) error) 
 		"entries_excluded",          // out-of-scope paths; not partial
 		"symlinks_excluded",         // links that Kangal does not follow; not partial
 		collection.DataVaultCounter, // macOS data-vault homes; not partial
-		"transcript_entries_emitted", "history_entries_emitted", "threads_emitted", "jsonl_files_emitted",
+		"transcript_entries_emitted", "history_entries_emitted", "session_index_entries_emitted",
+		"threads_emitted", "state_databases_emitted", "jsonl_files_emitted",
 		"state_databases_count", "lines_read_count", "blank_lines_count",
 		"unparsed_count",              // lines kept as raw bytes; not partial
 		"timestamp_missing_count",     // rollout lines with no timestamp or a null one; not partial
@@ -324,7 +330,7 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 	if err != nil {
 		return err
 	}
-	var sessions, archived, history, database bool
+	var sessions, archived, history, index, database bool
 	present := map[string]bool{}
 	for _, e := range entries {
 		present[e.Name()] = true
@@ -359,6 +365,9 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 		case name == historyFileName:
 			history = true
 			err = s.collectFileEntry(codexDir, name, path, lineSources[promptHistoryType])
+		case name == sessionIndexName:
+			index = true
+			err = s.collectFileEntry(codexDir, name, path, lineSources[sessionIndexType])
 		case stateDatabasePattern.MatchString(name):
 			database = true
 			staged[name], err = s.collectDatabase(codexDir, name, path)
@@ -369,7 +378,7 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 			return err
 		}
 	}
-	for _, found := range []bool{sessions, archived, history, database} {
+	for _, found := range []bool{sessions, archived, history, index, database} {
 		if !found {
 			s.st.Add("artifacts_excluded", 1)
 		}
@@ -494,32 +503,49 @@ var lineSources = map[string]lineSource{
 		kind: historyEntryKind, sourceType: promptHistoryType, emitted: "history_entries_emitted",
 		fields: historyLineTime, unparsedDesc: "collection_time (history line not parseable)",
 	},
+	sessionIndexType: {
+		kind: sessionIndexKind, sourceType: sessionIndexType, emitted: "session_index_entries_emitted",
+		fields: sessionIndexLineTime, unparsedDesc: "collection_time (session index line not parseable)",
+	},
 }
 
 // rolloutLineTime reads the timestamp that Codex writes in a rollout line:
 // an RFC 3339 string in UTC. A legacy line has none. missing is true only
 // for a line with no timestamp or a null one.
 func rolloutLineTime(entry any, collectedAt time.Time) (map[string]any, time.Time, string, bool) {
+	return rfc3339LineTime(entry, collectedAt, "timestamp", "rollout line", "rollout line timestamp (UTC time Codex wrote the line)")
+}
+
+// sessionIndexLineTime reads updated_at, the RFC 3339 time when Codex wrote
+// the thread name.
+func sessionIndexLineTime(entry any, collectedAt time.Time) (map[string]any, time.Time, string, bool) {
+	return rfc3339LineTime(entry, collectedAt, "updated_at", "session index line", "session index updated_at (time Codex wrote the thread name)")
+}
+
+// rfc3339LineTime reads the RFC 3339 string at key of a decoded line. line
+// names the line in a collection_time description, and desc describes a
+// usable time. missing is true for a line with no key or a null one.
+func rfc3339LineTime(entry any, collectedAt time.Time, key, line, desc string) (map[string]any, time.Time, string, bool) {
 	obj, _ := entry.(map[string]any)
-	raw, present := obj["timestamp"]
+	raw, present := obj[key]
 	if !present || raw == nil {
-		return nil, collectedAt, "collection_time (rollout line has no timestamp)", true
+		return nil, collectedAt, "collection_time (" + line + " has no " + key + ")", true
 	}
-	const notParseable = "collection_time (rollout line timestamp not parseable)"
+	notParseable := "collection_time (" + line + " " + key + " not parseable)"
 	text, isString := raw.(string)
 	if !isString {
-		return map[string]any{"timestamp_raw": raw, "timestamp_error": "the timestamp is not a string"}, collectedAt, notParseable, false
+		return map[string]any{key + "_raw": raw, key + "_error": "the " + key + " is not a string"}, collectedAt, notParseable, false
 	}
 	parsed, err := time.Parse(time.RFC3339Nano, text)
 	if err != nil {
-		return map[string]any{"timestamp_raw": text, "timestamp_error": err.Error()}, collectedAt, notParseable, false
+		return map[string]any{key + "_raw": text, key + "_error": err.Error()}, collectedAt, notParseable, false
 	}
 	// A time with an offset can be in range as written and out of range in
 	// UTC, which encoding/json cannot write (OUT-2).
 	if seconds := parsed.Unix(); seconds < minTranscriptsUnixSeconds || seconds > maxTranscriptsUnixSeconds {
-		return map[string]any{"timestamp_raw": text, "timestamp_error": outOfRangeText}, collectedAt, notParseable, false
+		return map[string]any{key + "_raw": text, key + "_error": outOfRangeText}, collectedAt, notParseable, false
 	}
-	return map[string]any{"timestamp_time": formatUTC(parsed), "timestamp_raw": text}, parsed, "rollout line timestamp (UTC time Codex wrote the line)", false
+	return map[string]any{key + "_time": formatUTC(parsed), key + "_raw": text}, parsed, desc, false
 }
 
 // historyLineTime reads ts, the Unix seconds when Codex saved the prompt.

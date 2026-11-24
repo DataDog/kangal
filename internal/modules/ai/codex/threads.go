@@ -62,7 +62,9 @@ var eventTimeColumns = []string{"updated_at_ms", "updated_at", "created_at_ms", 
 
 // collectDatabase reads the threads table of one state database from a
 // private copy (ACQ-3). The module never opens the live database. staged is
-// true when Kangal tried to copy the database and its sidecars.
+// true when Kangal tried to copy the database and its sidecars. A database
+// that Kangal copied gets one state_database record, also when the read of
+// the copy fails.
 func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) (staged bool, err error) {
 	fi, ok, err := s.lstat(codexDir, name, path)
 	if err != nil || !ok {
@@ -76,7 +78,7 @@ func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) 
 		return false, s.fail(path, "stage", err)
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
-	copies, links, err := stageDatabase(s.ctx, codexDir, name, fi, staging)
+	copies, opened, links, err := stageDatabase(s.ctx, codexDir, name, fi, staging)
 	for _, link := range links {
 		if exclErr := s.excludeSymlink(codexDir, link.Name(), filepath.Join(filepath.Dir(path), link.Name()), link); exclErr != nil {
 			return true, exclErr
@@ -87,15 +89,43 @@ func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) 
 	}
 	log.Debug().Str("db", path).Msg(transcriptsName + ": staged the state database")
 
-	rowErr, emitErr := s.readThreads(path, staging, copies)
+	rows, rowErr, emitErr := s.readThreads(path, staging, copies)
 	if emitErr != nil {
 		return true, emitErr
 	}
-	if rowErr != nil {
-		return true, s.failRead(path, "read", rowErr, copies)
+	if rowErr != nil && collection.CancelledFailure(s.ctx, rowErr) {
+		return true, context.Cause(s.ctx)
 	}
-	s.st.Add("state_databases_count", 1)
-	return true, nil
+	if rowErr == nil {
+		s.st.Add("state_databases_count", 1)
+	}
+	return true, s.emitDatabase(path, opened, copies, rows, rowErr)
+}
+
+// emitDatabase emits the state_database record of one copied database, after
+// its thread records. opened is the fstat of the database at the copy. A
+// failed read of the threads table makes the record partial: the rows of the
+// table are not all in the output.
+func (s *transcriptsScan) emitDatabase(path string, opened fs.FileInfo, copies map[string]any, rows int, readErr error) error {
+	data := map[string]any{"record_kind": stateDatabaseKind, "source_type": stateDatabaseType, "database_path": path}
+	meta, mtime := fileMetadata(opened)
+	for k, v := range meta {
+		data[k] = v
+	}
+	for k, v := range copies {
+		data[k] = v
+	}
+	if readErr == nil {
+		data["row_count"] = rows
+	} else {
+		data["read_error"] = readErr.Error()
+		data["evidence_partial"] = true
+		s.st.Add("read_errors", 1)
+		s.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error(), Account: s.username})
+	}
+	s.st.Add("state_databases_emitted", 1)
+	return s.st.Emit(newTranscriptsRecord(s.env, s.username, path, mtime,
+		"state database file modification time; last write to the database file, not to its -wal file", data))
 }
 
 // failRead records a failed database. A cancelled run is no source failure
@@ -111,13 +141,13 @@ func (s *transcriptsScan) failRead(path, stage string, err error, copies map[str
 // stageDatabase copies the database and each sidecar into dir. It opens every
 // source relative to the directory descriptor without following a link, and
 // checks it against its Lstat. It copies the bytes that the file had at the
-// open, and returns the SHA-1 and the length of each copy. A sidecar that is a
-// symbolic link is not followed and not copied: links returns its Lstat, and
-// sidecars_not_used names it. A file that cannot be copied fails the
+// open, and returns the SHA-1 and the length of each copy, and the fstat of
+// the database at the open. A sidecar that is a symbolic link is not followed
+// and not copied: links returns its Lstat, and sidecars_not_used names it. A file that cannot be copied fails the
 // acquisition: SQLite can miss rows without it. The copy of the other files
 // continues, so copies and links describe every file also after a failure,
 // and err names each file that failed.
-func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline fs.FileInfo, dir string) (copies map[string]any, links []fs.FileInfo, err error) {
+func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline fs.FileInfo, dir string) (copies map[string]any, database fs.FileInfo, links []fs.FileInfo, err error) {
 	copies = map[string]any{}
 	var notUsed []string
 	var errs []error
@@ -145,10 +175,13 @@ func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline
 			errs = append(errs, openErr)
 			continue
 		}
+		if file.suffix == "" {
+			database = opened
+		}
 		sum, length, copyErr := copyStaged(ctx, in, filepath.Join(dir, stagedDatabaseName+file.suffix), opened.Size())
 		_ = in.Close()
 		if ctx.Err() != nil {
-			return copies, links, context.Cause(ctx)
+			return copies, database, links, context.Cause(ctx)
 		}
 		if copyErr != nil {
 			errs = append(errs, fmt.Errorf("copy %s: %w", source, copyErr))
@@ -159,7 +192,7 @@ func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline
 	if len(notUsed) > 0 {
 		copies["sidecars_not_used"] = notUsed
 	}
-	return copies, links, errors.Join(errs...)
+	return copies, database, links, errors.Join(errs...)
 }
 
 // copyStaged copies size bytes of in to a new file. size is the length at the
@@ -194,20 +227,20 @@ func (c *contextReader) Read(p []byte) (int, error) {
 }
 
 // readThreads emits one record for each row of the threads table of the
-// staged copy. rowErr is a database failure; emitErr is a sink failure or a
-// cancellation, which stops the module.
-func (s *transcriptsScan) readThreads(path, staging string, staged map[string]any) (rowErr, emitErr error) {
+// staged copy, and returns the number of rows. rowErr is a database failure;
+// emitErr is a sink failure or a cancellation, which stops the module.
+func (s *transcriptsScan) readThreads(path, staging string, staged map[string]any) (rows int, rowErr, emitErr error) {
 	dsn := (&url.URL{Scheme: "file", Path: filepath.Join(staging, stagedDatabaseName), RawQuery: "mode=ro"}).String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return err, nil
+		return 0, err, nil
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
 	columns, err := threadColumns(s.ctx, db)
 	if err != nil {
-		return err, nil
+		return 0, err, nil
 	}
 	selected := make([]string, len(columns))
 	for i, column := range columns {
@@ -215,26 +248,27 @@ func (s *transcriptsScan) readThreads(path, staging string, staged map[string]an
 		// type, which would make the driver convert a date or time column.
 		selected[i] = "+" + quoteIdentifier(column) + " AS " + quoteIdentifier(column)
 	}
-	rows, err := db.QueryContext(s.ctx, "SELECT "+strings.Join(selected, ",")+" FROM "+quoteIdentifier(threadsTable))
+	result, err := db.QueryContext(s.ctx, "SELECT "+strings.Join(selected, ",")+" FROM "+quoteIdentifier(threadsTable))
 	if err != nil {
-		return err, nil
+		return 0, err, nil
 	}
-	defer rows.Close()
+	defer result.Close()
 
 	values := make([]any, len(columns))
 	targets := make([]any, len(columns))
 	for i := range targets {
 		targets[i] = &values[i]
 	}
-	for rows.Next() {
-		if err := rows.Scan(targets...); err != nil {
-			return err, nil
+	for result.Next() {
+		if err := result.Scan(targets...); err != nil {
+			return rows, err, nil
 		}
 		if emitErr := s.emitThread(path, columns, values, staged); emitErr != nil {
-			return nil, emitErr
+			return rows, nil, emitErr
 		}
+		rows++
 	}
-	return rows.Err(), nil
+	return rows, result.Err(), nil
 }
 
 // threadColumns lists every column of the threads table, also generated

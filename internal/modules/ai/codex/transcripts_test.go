@@ -338,8 +338,9 @@ func TestTranscriptsArchivedRollout(t *testing.T) {
 	if len(files) != 1 || files[0].Data["source_type"] != "archived_rollout" {
 		t.Fatalf("jsonl_file records = %v", files)
 	}
-	// sessions/, history.jsonl and the state database are absent.
-	wantCounter(t, statusData(t, recs), "artifacts_excluded", 3)
+	// sessions/, history.jsonl, session_index.jsonl and the state database
+	// are absent.
+	wantCounter(t, statusData(t, recs), "artifacts_excluded", 4)
 }
 
 func TestTranscriptsRevertAndUnmatchedFileNames(t *testing.T) {
@@ -639,6 +640,85 @@ func TestTranscriptsHistoryEntries(t *testing.T) {
 	}
 }
 
+// session_index.jsonl has one session_index_entry for each line, with every
+// key of the line, and one jsonl_file record. updated_at is an RFC 3339
+// string, read as the rollout timestamp.
+func TestTranscriptsSessionIndexEntries(t *testing.T) {
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "session_index.jsonl")
+	lines := []string{
+		`{"id":"` + testThreadID + `","thread_name":"Fix the build","updated_at":"2026-11-23T09:20:00.123456Z","future_key":7}`,
+		`{"id":"a","thread_name":"no time"}`,
+		`{"id":"b","thread_name":"bad","updated_at":"yesterday"}`,
+		`{"id":"c","thread_name":"far","updated_at":"9999-12-31T23:59:59-05:00"}`,
+		`{"id":"d","thread_name":"number","updated_at":1763888000}`,
+		`not json`,
+	}
+	writeLines(t, path, lines...)
+
+	recs := collectAll(t)
+	entries := byKind(recs, "session_index_entry")
+	if len(entries) != len(lines) {
+		t.Fatalf("got %d session_index_entry records, want %d", len(entries), len(lines))
+	}
+	first := entries[0]
+	if first.SourcePath != path || first.Username != testAccount || first.Data["source_type"] != "session_index" || first.Data["line_number"] != 1 {
+		t.Errorf("envelope = %q %q %v %v", first.SourcePath, first.Username, first.Data["source_type"], first.Data["line_number"])
+	}
+	if !reflect.DeepEqual(first.Data["entry"], decodeJSON(t, lines[0])) {
+		t.Errorf("entry = %#v, want every key of the line", first.Data["entry"])
+	}
+	want := time.Date(2026, 11, 23, 9, 20, 0, 123456000, time.UTC)
+	if !first.EventTime.Equal(want) || first.EventTimeDesc != "session index updated_at (time Codex wrote the thread name)" {
+		t.Errorf("event_time = %v, %q", first.EventTime, first.EventTimeDesc)
+	}
+	if first.Data["updated_at_time"] != "2026-11-23T09:20:00.123456Z" || first.Data["updated_at_raw"] != "2026-11-23T09:20:00.123456Z" {
+		t.Errorf("updated_at_time, raw = %v, %v", first.Data["updated_at_time"], first.Data["updated_at_raw"])
+	}
+	for _, key := range []string{"thread", "thread_name", "id", "thread_id_from_path"} {
+		if _, ok := first.Data[key]; ok {
+			t.Errorf("a source key is copied out of entry: %s", key)
+		}
+	}
+	if _, ok := entries[1].Data["updated_at_raw"]; ok || entries[1].EventTimeDesc != "collection_time (session index line has no updated_at)" {
+		t.Errorf("no updated_at: data = %v, desc = %q", entries[1].Data, entries[1].EventTimeDesc)
+	}
+	for i, wantErr := range map[int]string{3: outOfRangeText, 4: "the updated_at is not a string"} {
+		if entries[i].Data["updated_at_error"] != wantErr {
+			t.Errorf("line %d updated_at_error = %v, want %q", i+1, entries[i].Data["updated_at_error"], wantErr)
+		}
+	}
+	for i := 2; i <= 4; i++ {
+		if _, ok := entries[i].Data["updated_at_time"]; ok || entries[i].Data["updated_at_error"] == nil || entries[i].Data["updated_at_raw"] == nil {
+			t.Errorf("line %d: %v", i+1, entries[i].Data)
+		}
+		if entries[i].EventTimeDesc != "collection_time (session index line updated_at not parseable)" || !entries[i].EventTime.Equal(entries[i].Collected) {
+			t.Errorf("line %d event_time = %v, %q", i+1, entries[i].EventTime, entries[i].EventTimeDesc)
+		}
+	}
+	last := entries[5]
+	if last.Data["raw_line"] != "not json" || last.Data["parse_error"] == nil || last.EventTimeDesc != "collection_time (session index line not parseable)" {
+		t.Errorf("unparsed line = %v, %q", last.Data, last.EventTimeDesc)
+	}
+	files := byKind(recs, "jsonl_file")
+	if len(files) != 1 || files[0].Data["source_type"] != "session_index" || files[0].Data["content_sha1"] != shasum(t, path) || files[0].Data["entry_count"] != 5 || files[0].Data["unparsed_count"] != 1 {
+		t.Fatalf("jsonl_file = %v", files)
+	}
+	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+		if rec.Data["path"] == path {
+			t.Error("session_index.jsonl has an excluded_entry")
+		}
+	}
+	status := statusData(t, recs)
+	wantCounter(t, status, "session_index_entries_emitted", len(lines))
+	wantCounter(t, status, "jsonl_files_emitted", 1)
+	wantCounter(t, status, "unparsed_count", 1)
+	wantCounter(t, status, "timestamp_missing_count", 0)
+	if isPartial(status) {
+		t.Errorf("updated_at errors make the run partial: %#v", status)
+	}
+}
+
 func TestTranscriptsExcludesOutOfScopeEntriesWithoutReadingThem(t *testing.T) {
 	home := newFixtureHome(t)
 	codex := filepath.Join(home, ".codex")
@@ -915,11 +995,13 @@ func TestTranscriptsMissingAndEmptyHomesAreCleanRuns(t *testing.T) {
 			t.Fatalf("records = %d, status = %#v", len(recs), status)
 		}
 		wantCounter(t, status, "codex_homes_count", 1)
-		// sessions/, archived_sessions/, history.jsonl and the state database.
-		wantCounter(t, status, "artifacts_excluded", 4)
+		// sessions/, archived_sessions/, history.jsonl, session_index.jsonl
+		// and the state database.
+		wantCounter(t, status, "artifacts_excluded", 5)
 		for _, counter := range []string{
 			"accounts_excluded", "homes_excluded", "entries_excluded", "symlinks_excluded",
-			"transcript_entries_emitted", "history_entries_emitted", "threads_emitted",
+			"transcript_entries_emitted", "history_entries_emitted", "session_index_entries_emitted",
+			"threads_emitted", "state_databases_emitted",
 			"jsonl_files_emitted", "state_databases_count", "lines_read_count", "blank_lines_count",
 			"unparsed_count", "timestamp_missing_count", "read_errors", "depth_skipped",
 			"compressed_rollouts_skipped",
