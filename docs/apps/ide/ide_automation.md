@@ -66,8 +66,8 @@ An observation error does not always prevent content collection. The walker
 can return the device and inode for a regular candidate. Then the module keeps
 the error and marks the record as partial. It continues with its safe open and
 checks.
-It uses the open descriptor for standard fields such as UID, GID, mode, and
-size. It does not replace values in `filesystem_observation`. If device or inode
+It uses the open descriptor for `data.file`. It does not replace values in
+`filesystem_observation`. If device or inode
 is not available, it emits a metadata-only placeholder.
 
 For a file of 8 MiB or less, the module first parses standard JSON. If that
@@ -105,7 +105,7 @@ Root discovery does not follow a final symlink. Directory symlinks are not follo
 
 **Source:** File modification time or collection time
 
-If `data.modified` exists, the record uses that modification time, including a valid zero source value.
+When a file modification time is available, the record uses it, including a valid zero source value. For a file that the module read, it is the `fstat` value, `data.file.modified_time`. For every other candidate record it is the walker value, `data.filesystem_observation.metadata.modified_time`. This includes an `integrity_error` placeholder and an opened entry that is not a regular file, where `data.file` is the `fstat` of the opened descriptor.
 Otherwise it uses collection time. Diagnostic records use collection time.
 
 ### `event_time_desc`
@@ -138,63 +138,22 @@ remove fields from this map.
 
 `metadata` is the [file metadata object](../../output/record-schema.md#file-metadata-object).
 
-### `data.file_size`
+### `data.file`
 
-**Source:** Discovery metadata or opened descriptor
+**Source:** Opened descriptor or shared filesystem walker
 
-Size from the observed or opened Darwin identity, when identity observation succeeds.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate.
 
-### `data.file_mode`
+- After the module opens the candidate and its `fstat` succeeds, the object is that `fstat` of the descriptor, before the read (source `fstat`). This includes an `integrity_error` placeholder and an opened entry that is not a regular file. `sha1` is in the object only when the module read the whole file: the lowercase SHA-1 over the full file stream. It is correlation evidence, not proof of authenticity.
+- For a candidate that the module does not open (symlink, entry that is not a regular file, observation error, open or initial stat failure), the object is the walker object, the same as `data.filesystem_observation.metadata` (source `walker`).
 
-**Source:** Discovery metadata or opened descriptor
-
-Go file-mode string, when identity observation succeeds.
-
-### `data.uid`
-
-**Source:** Discovery metadata or opened descriptor
-
-Numeric file owner and group, when identity observation succeeds.
-
-Owner ID.
-
-### `data.gid`
-
-**Source:** Discovery metadata or opened descriptor
-
-Numeric file owner and group, when identity observation succeeds.
-
-Group ID.
-
-### `data.owner_user`
-
-**Source:** Discovery metadata or opened descriptor
-
-File-owner account name, when file identity and name resolution are available.
-
-### `data.owner_group`
-
-**Source:** Discovery metadata or opened descriptor
-
-File-owner group name, when file identity and name resolution are available.
-
-### `data.created`
-
-**Source:** Discovery metadata or opened descriptor
-
-macOS birth time in UTC RFC3339Nano form, when identity observation succeeds.
-
-### `data.modified`
-
-**Source:** Discovery metadata or opened descriptor
-
-Modification time in UTC RFC3339Nano form, when identity observation succeeds. This is the usual `event_time`.
+`username` is the owner name of the file, from the same stat as the `event_time` (an empty string when the name lookup fails).
 
 ### `data.identity_unavailable`
 
 **Source:** Derived from file processing
 
-Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. Missing device/inode alone does not set it.
+Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. Missing device/inode alone does not set it. All stat values of `data.file` are then `null`.
 
 ### `data.evidence_partial`
 
@@ -261,12 +220,6 @@ The walker mechanism that observed the metadata, for example `getattrlistbulk`, 
 **Source:** Shared filesystem walker
 
 The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
-
-### `data.sha1`
-
-**Source:** Derived from file processing
-
-Lowercase SHA-1 over the full file stream. It is correlation evidence, not proof of authenticity.
 
 ### `data.bytes_read`
 
@@ -425,14 +378,11 @@ Exact difference names described above.
 Depending on the failure, a candidate record can contain
 `observation_error`, `open_error`, `stat_error`, `read_error`,
 `post_read_stat_error`, `close_error`, or `integrity_error`. Identity changes
-use `integrity_issues` and can also include `discovery_identity`,
-`opened_identity`, and `post_read_identity`.
+use `integrity_issues` and can also include `post_read_file`.
 
-`discovery_identity` repeats the walker metadata map when an integrity problem
-occurs. `opened_identity` is the descriptor state before the read, and
-`post_read_identity` is the descriptor state after the read. The descriptor
-maps contain `device`, `inode`, `generation`, `mode`, `link_count`, `uid`,
-`gid`, `size`, `flags`, and the four timestamp second/nanosecond pairs.
+The discovery state is `filesystem_observation.metadata`. The descriptor state
+before the read is `data.file`, and the descriptor state after the read is
+`post_read_file`. Both are file metadata objects with source `fstat`.
 
 `integrity_issues` uses `discovery_<field>_changed` when an available field in
 the stable comparison set differs from the opened descriptor. It uses
@@ -441,7 +391,7 @@ The field can be device, inode, generation, access mask, mode, link count, UID,
 GID, size, flags, modification time, change time, or birth time. `post_read_stat_failed`
 means that final descriptor metadata was not available. `read_length_mismatch`
 means that a complete read returned a byte count that differs from the
-pre-read size. The identity maps include access time, but the module does not
+pre-read size. The file objects include access time, but the module does not
 compare it because the read can change it.
 
 A matching symlink record contains `symlink`, `symlink_target`,
@@ -449,29 +399,14 @@ A matching symlink record contains `symlink`, `symlink_target`,
 contains `non_regular` and `non_regular_reason`.
 
 
-
-`discovery_identity` uses the walker `metadata` shape above.
-
 These fields are directly under `data` in a status record.
 Kangal includes all these fields. Error strings are empty when no error was recorded.
 
-### `data.discovery_identity`
+### `data.post_read_file`
 
-**Source:** Shared filesystem walker
+**Source:** Descriptor stat after the read
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) that the walker gave at discovery. In this object `path` is `null`. `source` is the walker mechanism, for example `getattrlistbulk`.
-
-### `data.opened_identity`
-
-**Source:** Identity observation
-
-Observation at the stage named above.
-
-### `data.post_read_identity`
-
-**Source:** Identity observation
-
-Observation at the stage named above.
+Present only with `integrity_issues`, when the `fstat` after the read succeeds. The [file metadata object](../../output/record-schema.md#file-metadata-object) of that `fstat` (source `fstat`).
 
 ### `data.record_kind`
 
@@ -487,189 +422,9 @@ Links, non-regular files, and failed reads keep metadata and diagnostics. Candid
 
 Cancellation and a failed source stage still write the status record. Only an output failure stops output without status. Without that record, collection completeness is unconfirmed. A `partial: false` status with zero evidence records means no matching evidence within the stated scope.
 
-### `data.opened_identity.device`
-
-**Source:** Descriptor stat
-
-Filesystem device.
-
-### `data.post_read_identity.device`
-
-**Source:** Descriptor stat
-
-Filesystem device.
-
-### `data.opened_identity.inode`
-
-**Source:** Descriptor stat
-
-Object identity.
-
-### `data.post_read_identity.inode`
-
-**Source:** Descriptor stat
-
-Object identity.
-
-### `data.opened_identity.generation`
-
-**Source:** Descriptor stat
-
-Stat generation.
-
-### `data.post_read_identity.generation`
-
-**Source:** Descriptor stat
-
-Stat generation.
-
-### `data.opened_identity.mode`
-
-**Source:** Descriptor stat
-
-Unix type and permission bits.
-
-### `data.post_read_identity.mode`
-
-**Source:** Descriptor stat
-
-Unix type and permission bits.
-
-### `data.opened_identity.link_count`
-
-**Source:** Descriptor stat
-
-Stat link count.
-
-### `data.post_read_identity.link_count`
-
-**Source:** Descriptor stat
-
-Stat link count.
-
-### `data.opened_identity.size`
-
-**Source:** Descriptor stat
-
-Byte size.
-
-### `data.post_read_identity.size`
-
-**Source:** Descriptor stat
-
-Byte size.
-
-### `data.opened_identity.flags`
-
-**Source:** Descriptor stat
-
-File flags.
-
-### `data.post_read_identity.flags`
-
-**Source:** Descriptor stat
-
-File flags.
-
-### `data.opened_identity.atime_sec`
-
-**Source:** Descriptor stat
-
-Access time, Unix seconds.
-
-### `data.post_read_identity.atime_sec`
-
-**Source:** Descriptor stat
-
-Access time, Unix seconds.
-
-### `data.opened_identity.atime_nsec`
-
-**Source:** Descriptor stat
-
-Access time, nanoseconds.
-
-### `data.post_read_identity.atime_nsec`
-
-**Source:** Descriptor stat
-
-Access time, nanoseconds.
-
-### `data.opened_identity.mtime_sec`
-
-**Source:** Descriptor stat
-
-Modification time, Unix seconds.
-
-### `data.post_read_identity.mtime_sec`
-
-**Source:** Descriptor stat
-
-Modification time, Unix seconds.
-
-### `data.opened_identity.mtime_nsec`
-
-**Source:** Descriptor stat
-
-Modification time, nanoseconds.
-
-### `data.post_read_identity.mtime_nsec`
-
-**Source:** Descriptor stat
-
-Modification time, nanoseconds.
-
-### `data.opened_identity.ctime_sec`
-
-**Source:** Descriptor stat
-
-Metadata change time, Unix seconds.
-
-### `data.post_read_identity.ctime_sec`
-
-**Source:** Descriptor stat
-
-Metadata change time, Unix seconds.
-
-### `data.opened_identity.ctime_nsec`
-
-**Source:** Descriptor stat
-
-Metadata change time, nanoseconds.
-
-### `data.post_read_identity.ctime_nsec`
-
-**Source:** Descriptor stat
-
-Metadata change time, nanoseconds.
-
-### `data.opened_identity.btime_sec`
-
-**Source:** Descriptor stat
-
-Birth time, Unix seconds.
-
-### `data.post_read_identity.btime_sec`
-
-**Source:** Descriptor stat
-
-Birth time, Unix seconds.
-
-### `data.opened_identity.btime_nsec`
-
-**Source:** Descriptor stat
-
-Birth time, nanoseconds.
-
-### `data.post_read_identity.btime_nsec`
-
-**Source:** Descriptor stat
-
-Birth time, nanoseconds.
-
 ## Example output
 
-This illustrative record has unverified live provenance. No matching live status record is available.
+This illustrative record has unverified live provenance. No matching live status record is available. Its key set matches a live run on 2026-11-24.
 
 ```json
 {
@@ -686,8 +441,6 @@ This illustrative record has unverified live provenance. No matching live status
   "data": {
     "file_type": "hooks.json",
     "file_path": "/Users/alice/.cursor/hooks.json",
-    "file_size": 24,
-    "file_mode": "-rw-r--r--",
     "filesystem_observation": {
       "root": "/Users/alice",
       "path": "/Users/alice/.cursor/hooks.json",
@@ -699,42 +452,62 @@ This illustrative record has unverified live provenance. No matching live status
       ],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777234,
-        "inode": 48151623,
-        "stat_generation": null,
-        "write_generation": 7,
-        "object_type": 1,
-        "access_mask": 420,
+        "path": "/Users/alice/.cursor/hooks.json",
+        "source": "walker",
+        "object_type": "regular",
         "mode": 33188,
-        "link_count": 1,
+        "access_mask": 420,
         "uid": 501,
         "gid": 20,
+        "owner_user": "alice",
+        "owner_group": "staff",
+        "device": 16777234,
+        "inode": 48151623,
+        "link_count": 1,
         "logical_size": 24,
         "flags": 0,
-        "atime_sec": 1787235751,
-        "atime_nsec": 0,
-        "atime_formatted": "2026-08-20T14:22:31Z",
-        "mtime_sec": 1787235751,
-        "mtime_nsec": 0,
-        "mtime_formatted": "2026-08-20T14:22:31Z",
-        "ctime_sec": 1787235751,
-        "ctime_nsec": 0,
-        "ctime_formatted": "2026-08-20T14:22:31Z",
-        "btime_sec": 1787235751,
-        "btime_nsec": 0,
-        "btime_formatted": "2026-08-20T14:22:31Z"
+        "stat_generation": null,
+        "write_generation": 7,
+        "modified_time": "2026-08-20T14:22:31Z",
+        "modified_time_raw": "1787235751.000000000",
+        "changed_time": "2026-08-20T14:22:31Z",
+        "changed_time_raw": "1787235751.000000000",
+        "accessed_time": "2026-08-20T14:22:31Z",
+        "accessed_time_raw": "1787235751.000000000",
+        "birth_time": "2026-08-20T14:22:31Z",
+        "birth_time_raw": "1787235751.000000000"
       }
     },
-    "sha1": "4466b2a4c1b5da1db8e6fbecd5b3e28a3ab58579",
+    "file": {
+      "path": "/Users/alice/.cursor/hooks.json",
+      "source": "fstat",
+      "object_type": "regular",
+      "mode": 33188,
+      "access_mask": 420,
+      "uid": 501,
+      "gid": 20,
+      "owner_user": "alice",
+      "owner_group": "staff",
+      "device": 16777234,
+      "inode": 48151623,
+      "link_count": 1,
+      "logical_size": 24,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-08-20T14:22:31Z",
+      "modified_time_raw": "1787235751.000000000",
+      "changed_time": "2026-08-20T14:22:31Z",
+      "changed_time_raw": "1787235751.000000000",
+      "accessed_time": "2026-08-20T14:22:31Z",
+      "accessed_time_raw": "1787235751.000000000",
+      "birth_time": "2026-08-20T14:22:31Z",
+      "birth_time_raw": "1787235751.000000000",
+      "sha1": "4466b2a4c1b5da1db8e6fbecd5b3e28a3ab58579"
+    },
     "bytes_read": 24,
-    "uid": 501,
-    "gid": 20,
-    "owner_user": "alice",
-    "owner_group": "staff",
-    "created": "2026-08-20T14:22:31Z",
-    "modified": "2026-08-20T14:22:31Z",
     "content_raw": "{\"on_save\":\"echo hello\"}",
     "content": {
       "on_save": "echo hello"
