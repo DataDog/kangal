@@ -62,7 +62,7 @@ This module adds:
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash, code signing or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
-| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
@@ -80,7 +80,7 @@ Plist dates outside years 0000–9999 use an object with string fields `type: "p
 
 `info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes, which can be an 8 MiB prefix.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.
-Raw metadata times use Unix seconds and nanoseconds. Formatted times use UTC and RFC3339Nano. Zero is a value that is not missing.
+File times are in the file metadata objects, as `<name>_time` (UTC, RFC3339Nano) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). Zero is a value that is not missing.
 SHA-1 supports content comparison; it does not prove authenticity. Output order is unspecified.
 
 ## Field reference
@@ -175,6 +175,8 @@ Record fields described below.
 
 Bundle entry; also included on some root failures.
 
+It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`.
+
 ### `data.evidence_partial`
 
 **Source:** Acquisition checks
@@ -203,7 +205,7 @@ Full decoded source value, including unknown keys. A non-dictionary root is kept
 
 **Source:** Opened plist
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. In this object `path` is `null`. `null` for a refused plist link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link.
 
 ### `data.info_plist_sha1`
 
@@ -227,7 +229,19 @@ Optional diagnostic object; shape below. No target read.
 
 **Source:** Shared SHA-1 observation
 
-Observed file reference. Null until Kangal tries to observe the source. A refused final link uses this object; a refused ancestor uses `data.executable_observation`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable.
+
+### `data.executable_original_path`
+
+**Source:** Shared SHA-1 observation
+
+The path that Kangal gave to the SHA-1 service, only when it is different from `executable_file.path`.
+
+### `data.executable_integrity_issues`
+
+**Source:** Shared SHA-1 observation
+
+Identity issues that the SHA-1 service reported for the executable, or `null` when it reported none.
 
 ### `data.executable_observation`
 
@@ -301,35 +315,23 @@ Optional true when more than 8 MiB is read; parsing is not attempted.
 
 Final name.
 
-### `data.source_entry.entry_type`
-
-**Source:** Stat or directory entry
-
-Observed type; observation failures can keep an unknown value, directory-entry type text, or null.
-
-### `data.source_entry.symlink_target`
-
-**Source:** Link text
-
-No target read; null for an ordinary source entry.
-
 ### `data.source_entry.observation_error`
 
 **Source:** Observation
 
 Failure text, null in other cases.
 
-### `data.source_entry.metadata`
+### `data.source_entry.file`
 
 **Source:** `fstatat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle entry. In this object `path` is `null`. Integrity checks compare stable identity fields before and after reads. They exclude access time.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. An object with source `not_observed` when the stat failed (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
 
-### `data.source_entry.refused_component`
+### `data.source_entry.refused_component_file`
 
 **Source:** Refused ancestor
 
-Optional object with `path` (string), `symlink_target` (string), and `metadata` (object). Identity belongs to the ancestor.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.info_plist_observation.path`
 
@@ -343,71 +345,17 @@ Requested file path.
 
 Requested file path.
 
-### `data.info_plist_observation.refused_component`
+### `data.info_plist_observation.refused_component_file`
 
 **Source:** Refused link
 
-Refused component path.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested plist. Kangal does not read the link target.
 
-### `data.executable_observation.refused_component`
-
-**Source:** Refused link
-
-Refused component path.
-
-### `data.info_plist_observation.symlink_target`
+### `data.executable_observation.refused_component_file`
 
 **Source:** Refused link
 
-Link text; target is not read.
-
-### `data.executable_observation.symlink_target`
-
-**Source:** Refused link
-
-Link text; target is not read.
-
-### `data.info_plist_observation.metadata`
-
-**Source:** Refused link
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused component, not of the requested plist. In this object `path` is `null`.
-
-### `data.executable_observation.metadata`
-
-**Source:** Refused link
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused component, not of the requested executable. In this object `path` is `null`.
-
-### `data.executable_file.path`
-
-**Source:** Shared SHA-1 observation
-
-Observed path; can be empty after observation failure.
-
-### `data.executable_file.original_path`
-
-**Source:** Shared SHA-1 observation
-
-Optional when different from path; can be empty on a reference failure.
-
-### `data.executable_file.symlink_target`
-
-**Source:** Shared SHA-1 observation
-
-Link text for a refused final link; empty in other cases.
-
-### `data.executable_file.metadata`
-
-**Source:** Shared SHA-1 observation
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable, or an object with source `not_observed`. In this object `path` is `null`.
-
-### `data.executable_file.integrity_issues`
-
-**Source:** Shared file observation
-
-Observation diagnostics. Can be null when no issue is reported.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested executable. Kangal does not read the link target.
 
 ### `data.code_signing.authority_chain_present`
 
@@ -571,29 +519,11 @@ Child: decoded byte count.
 
 Child: initial data byte count.
 
-### `data.source_entry.refused_component.path`
-
-**Source:** Refused ancestor observation
-
-Refused ancestor path. Included only for this refusal case.
-
-### `data.source_entry.refused_component.symlink_target`
-
-**Source:** Refused ancestor observation
-
-Literal ancestor link text; no target read. Included only for this refusal case.
-
-### `data.source_entry.refused_component.metadata`
-
-**Source:** Refused ancestor observation
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused ancestor, not of the requested entry. Only for this refusal case. In this object `path` is `null`.
-
 ## Example output
 
 The examples use `record_kind` in place of the earlier `record_type` field.
 
-These are selected-field excerpts from existing examples. No current same-run provenance record is available for these examples.
+The bundle records are full records from a live run on macOS 26.7.2 as a user without privileges (2026-11-24). The host name and the collection ID are replaced. The status example is from an earlier run.
 
 ### Built-in bundle
 
@@ -601,9 +531,11 @@ These are selected-field excerpts from existing examples. No current same-run pr
 {
   "module": "preference_panes",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-06T14:01:06.096461Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:01.041797Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/PreferencePanes/Security.prefPane",
   "tool": "kangal",
@@ -624,40 +556,35 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "spctl assessment for \"/System/Library/PreferencePanes/Security.prefPane\": exit status 3: /System/Library/PreferencePanes/Security.prefPane: rejected (the code is valid but does not seem to be an app)"
     ],
-    "evidence_partial": true,
+    "evidence_partial": false,
     "executable_file": {
-      "integrity_issues": null,
-      "metadata": {
-        "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
-        "flags": 524320,
-        "gid": 0,
-        "inode": 1152921500312240709,
-        "link_count": 1,
-        "logical_size": 1293888,
-        "mode": 33261,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
-        "source": "fstat",
-        "stat_generation": 0,
-        "uid": 0,
-        "write_generation": null
-      },
+      "access_mask": 493,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
+      "flags": 524320,
+      "gid": 0,
+      "inode": 1152921500312240712,
+      "link_count": 1,
+      "logical_size": 1293888,
+      "mode": 33261,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
       "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/MacOS/Security",
-      "symlink_target": ""
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
-    "executable_sha1": "56747015d7ba5c18a80f2d465a73333cca285ff0",
+    "executable_integrity_issues": null,
+    "executable_sha1": "610e52d34d84da057384bd580e20a0e39f90b9b0",
     "info_plist": {
       "BuildMachineOSBuild": "23A344017",
       "CFBundleDevelopmentRegion": "English",
@@ -679,8 +606,8 @@ These are selected-field excerpts from existing examples. No current same-run pr
       "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
       "DTPlatformBuild": "",
       "DTPlatformName": "macosx",
-      "DTPlatformVersion": "26.7",
-      "DTSDKBuild": "25G221",
+      "DTPlatformVersion": "26.7.2",
+      "DTSDKBuild": "25G325",
       "DTSDKName": "macosx26.7.internal",
       "DTXcode": "2630",
       "DTXcodeBuild": "17E6107",
@@ -696,32 +623,31 @@ These are selected-field excerpts from existing examples. No current same-run pr
     },
     "info_plist_file": {
       "access_mask": 420,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312240706,
+      "inode": 1152921500312240709,
       "link_count": 1,
-      "logical_size": 2039,
+      "logical_size": 2041,
       "mode": 33188,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/Info.plist",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
       "write_generation": null
     },
-    "info_plist_sha1": "2dbd3e3c2e9a0c2f14ffc416bc60379ce0294256",
+    "info_plist_sha1": "4149346d1429a8c734ae3e79f49d20e56363f6fa",
     "notarization": {
       "assessment_kind": "execute",
       "assessment_status": "unsupported_target",
@@ -730,37 +656,34 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312240704,
+        "inode": 1152921500312240707,
         "link_count": 3,
         "logical_size": 96,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/PreferencePanes/Security.prefPane",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "Security.prefPane",
-      "observation_error": null,
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }
@@ -772,9 +695,11 @@ These are selected-field excerpts from existing examples. No current same-run pr
 {
   "module": "preference_panes",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-06T14:01:05.48878Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:00.648752Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/PreferencePanes/Bluetooth.prefPane",
   "tool": "kangal",
@@ -797,37 +722,34 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312240040,
+        "inode": 1152921500312240043,
         "link_count": 2,
         "logical_size": 64,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/PreferencePanes/Bluetooth.prefPane",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "Bluetooth.prefPane",
-      "observation_error": null,
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }

@@ -68,7 +68,7 @@ Full Disk Access was not necessary on the tested host.
 
 Known limits:
 
-- A symbolic link policy file has only its `symlink_target`. OpenPAM follows the link, but Kangal does not read the target.
+- A symbolic link policy file has only its `file.symlink_target`. OpenPAM follows the link, but Kangal does not read the target.
 - A module that exists only in the dyld shared cache shows as `not_found`.
 - The data shows the disk state at collection time. It does not show what a process loaded. Use the Unified Log or process data for that.
 - Kangal does not hard-code a list of stock rules. The stock files change between macOS versions.
@@ -110,8 +110,8 @@ This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.a
 
 - Raw bytes use flat keys: `content_base64`, `content_sha1` and `content_original_length` for a file, and `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length` for a line. The text key `content` or `raw_line` is present only when the bytes are valid UTF-8. When they are not, the text fields that Kangal derives from the line (`logical_line`, `module`, `arguments`) show each bad byte as U+FFFD. The base64 key has the exact bytes.
 - Kangal does not cap a file or a line. The output writer splits a record larger than 920 KiB into `evidence_chunk` records without loss. Kangal does not limit the number of rules in a file or the number of references of a module.
-- Times come only from `stat`. `metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object): each time is `<name>_time` (UTC RFC 3339) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). The policy files and the modules have no timestamp inside them.
-- `metadata.mode` is the decimal `st_mode`. For example, 33060 is octal 100444: a regular file with mode 0444.
+- Times come only from `stat`. `file` is the [file metadata object](../output/record-schema.md#file-metadata-object): each time is `<name>_time` (UTC RFC 3339) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). The policy files and the modules have no timestamp inside them.
+- `file.mode` is the decimal `st_mode`. For example, 33060 is octal 100444: a regular file with mode 0444.
 - `facility` and `control` are lowercase words. OpenPAM matches them without regard to case. The original case is in `raw_line`. `module` and `arguments` keep the case of the source.
 
 ## Field reference
@@ -209,23 +209,22 @@ The OpenPAM search order, with 1 first. A file with a lower rank hides a file wi
 
 The service name. A `pam_policy_file` record for a `pam_conf` file has no `service`.
 
-### `data.file_type`
-
-**Source:** `stat` file mode
-
-`regular`, `symlink`, `directory`, `fifo`, `socket` or `other`. On a `pam_module` record, it is absent when Kangal cannot observe the file. On a `pam_policy_file` record, it is absent when the `lstat` failed. That record has no `metadata` and has `read_error`.
-
 ### `data.symlink_target`
 
-**Source:** `readlink`
+**Source:** Open result
 
-Where a symbolic link points. Kangal reads the link text and does not follow it. It does not read the content of the target. This is true for a policy file, a module file and an `excluded_entry` record.
+On `excluded_entry`: the text of the symbolic link in [`data.symlink_component`](#datasymlink_component). Kangal reads the link text and does not follow it. On a policy file or a module record, the link text is `file.symlink_target`.
 
-### `data.metadata`
+### `data.file`
 
 **Source:** `stat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object). In this object `path` is `null`. `source` is `fstatat` for a policy file and for a module that is a symbolic link. It is `fstat` for a module file. It is `not_observed` when Kangal has no metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. `source` is:
+
+- `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` and `read_error`.
+- `fstat` for a module file: the descriptor that the shared SHA-1 service opened.
+- `fstatat` for a module that is a symbolic link, a directory or another entry that is not a file: the `lstat` that the service made before it refused the path.
+- `not_observed` when Kangal has no metadata. A `pam_policy_file` record whose `lstat` failed has no `file` and has `read_error`.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 
@@ -572,7 +571,7 @@ A full `pam_rule` record for the Touch ID line of `sudo_local`, from a live run 
 }
 ```
 
-An excerpt of the `pam_module` record that the rule above resolves to. The `metadata` object is not shown.
+An excerpt of the `pam_module` record that the rule above resolves to, from a later live run on the same host (2026-11-24).
 
 ```json
 {
@@ -582,8 +581,36 @@ An excerpt of the `pam_module` record that the rule above resolves to. The `meta
   "event_time_desc": "module file modification time (st_mtime); not load or install time",
   "source_path": "/usr/lib/pam/pam_tid.so.2",
   "data": {
-    "discovery": ["reference", "directory_listing"],
-    "file_type": "regular",
+    "discovery": [
+      "reference",
+      "directory_listing"
+    ],
+    "file": {
+      "access_mask": 292,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
+      "flags": 524320,
+      "gid": 0,
+      "inode": 1152921500312573319,
+      "link_count": 1,
+      "logical_size": 176528,
+      "mode": 33060,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/usr/lib/pam/pam_tid.so.2",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "in_standard_directory": true,
     "path": "/usr/lib/pam/pam_tid.so.2",
     "platform_signature_status": "apple",
@@ -591,7 +618,11 @@ An excerpt of the `pam_module` record that the rule above resolves to. The `meta
     "record_kind": "pam_module",
     "referenced": true,
     "references": [
-      {"line_number": 3, "policy_path": "/private/etc/pam.d/sudo_local", "service": "sudo_local"}
+      {
+        "line_number": 3,
+        "policy_path": "/private/etc/pam.d/sudo_local",
+        "service": "sudo_local"
+      }
     ],
     "sha1": "a8b839a424299cb03b0d353b62da3db068691e53",
     "signing": {

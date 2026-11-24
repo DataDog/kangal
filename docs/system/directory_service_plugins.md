@@ -56,7 +56,7 @@ This module adds:
 | `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
-| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 ### `evidence_chunk`
 
@@ -68,7 +68,7 @@ A linked part of a large record. The parent summary keeps the original record ty
 - `info_plist` keeps the complete decoded source structure. Unknown and nested keys remain present. Source keys cannot replace Kangal envelope fields.
 - Plist byte values become Base64 strings. Ordinary plist dates become timestamp strings.
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
-- Timestamps use UTC and RFC3339Nano. Raw seconds and nanoseconds remain in metadata.
+- Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
 - A plist read retains at most 8 MiB. Larger files keep a prefix in `info_plist_raw`, a complete-stream SHA-1 when the read succeeds, and an explicit truncation error. Kangal does not parse the incomplete prefix.
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
@@ -120,7 +120,7 @@ Unresolved immediate entry path, on bundle records only. It does not prove that 
 
 Source entry, including observation failures. On source_status records, Kangal includes this field only when an observation exists.
 
-An unavailable source root can also have `source_entry`. An optional `refused_component` has `path`, `symlink_target`, and `metadata` for a refused ancestor link. Its identity belongs to that ancestor, not the requested root. This keeps root symbolic-link evidence when the parent can be opened safely.
+An unavailable source root can also have `source_entry`. It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`. The identity in `refused_component_file` belongs to that ancestor, not the requested root. This keeps root symbolic-link evidence when the parent can be opened safely.
 
 ### `data.info_plist`
 
@@ -134,7 +134,7 @@ If standard decoding fails, Kangal can normalise supported relaxed Apple XML hea
 
 **Source:** Opened plist
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. In this object `path` is `null`. `null` for a refused plist link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link.
 
 ### `data.info_plist_sha1`
 
@@ -156,41 +156,23 @@ relaxed_apple_xml only when the retry succeeds
 
 ### `data.executable_file`
 
-**Source:** Hash service observation
+**Source:** Shared SHA-1 observation
 
-Shared-service file observation, with `path`, `original_path`, `symlink_target`, `metadata` and `integrity_issues`. A failed observation can keep a refused link and its identity.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable.
 
 The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
-### `data.executable_file.path`
-
-**Source:** Hash service reference
-
-Recorded path; can be empty.
-
-### `data.executable_file.symlink_target`
-
-**Source:** Hash service reference
-
-Link text; can be empty.
-
-### `data.executable_file.original_path`
-
-**Source:** Hash service reference
-
-Original path only when different from path
-
-### `data.executable_file.metadata`
+### `data.executable_original_path`
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable, or an object with source `not_observed`. In this object `path` is `null`.
+The path that Kangal gave to the SHA-1 service, only when it is different from `executable_file.path`.
 
-### `data.executable_file.integrity_issues`
+### `data.executable_integrity_issues`
 
-**Source:** Hash service
+**Source:** Shared SHA-1 observation
 
-Identity issues, or null when none were supplied
+Identity issues that the SHA-1 service reported for the executable, or `null` when it reported none.
 
 ### `data.code_signing`
 
@@ -279,23 +261,11 @@ Optional diagnostic for a refused component; not proof that the requested file w
 
 Requested file path.
 
-### `data.info_plist_observation.refused_component`
-
-**Source:** Refused symlink
-
-Path of the refused component.
-
-### `data.info_plist_observation.symlink_target`
-
-**Source:** Refused symlink
-
-Text of the refused link.
-
-### `data.info_plist_observation.metadata`
+### `data.info_plist_observation.refused_component_file`
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused component, not of the requested plist. In this object `path` is `null`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested plist. Kangal does not read the link target.
 
 ### `data.executable_observation`
 
@@ -309,47 +279,17 @@ Optional diagnostic for a refused component; not proof that the requested file w
 
 Requested file path.
 
-### `data.executable_observation.refused_component`
-
-**Source:** Refused symlink
-
-Path of the refused component.
-
-### `data.executable_observation.symlink_target`
-
-**Source:** Refused symlink
-
-Text of the refused link.
-
-### `data.executable_observation.metadata`
+### `data.executable_observation.refused_component_file`
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused component, not of the requested executable. In this object `path` is `null`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested executable. Kangal does not read the link target.
 
-### `data.source_entry.refused_component`
-
-**Source:** Refused ancestor
-
-Optional source ancestor observation
-
-### `data.source_entry.refused_component.path`
+### `data.source_entry.refused_component_file`
 
 **Source:** Refused ancestor
 
-Path of the refused ancestor.
-
-### `data.source_entry.refused_component.symlink_target`
-
-**Source:** Refused ancestor
-
-Text of the refused ancestor link.
-
-### `data.source_entry.refused_component.metadata`
-
-**Source:** Refused ancestor observation
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused ancestor, not of the requested entry. Only for this refusal case. In this object `path` is `null`.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.evidence_chunked`
 
@@ -435,29 +375,11 @@ Length of this chunk in bytes.
 
 Total original data length in bytes.
 
-### `data.source_entry.path`
-
-**Source:** Bundle, source observation or odutil report
-
-Unresolved path and final entry name.
-
 ### `data.source_entry.name`
 
 **Source:** Bundle, source observation or odutil report
 
 Unresolved path and final entry name.
-
-### `data.source_entry.entry_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Observed type, such as `directory`, `regular`, `symlink`, `fifo`, `socket`, or `other`; an unobserved immediate entry uses `unknown`; an unobserved source root uses null.
-
-### `data.source_entry.symlink_target`
-
-**Source:** Bundle, source observation or odutil report
-
-Link text, without a target read; `null` for an ordinary entry.
 
 ### `data.source_entry.observation_error`
 
@@ -465,11 +387,11 @@ Link text, without a target read; `null` for an ordinary entry.
 
 Metadata or link-text observation failure, otherwise `null`.
 
-### `data.source_entry.metadata`
+### `data.source_entry.file`
 
 **Source:** `fstatat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle entry. In this object `path` is `null`. Integrity checks compare stable identity fields before and after reads. They exclude access time.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. An object with source `not_observed` when the stat failed (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
 
 ### `data.code_signing.authority_chain_present`
 
@@ -514,7 +436,7 @@ The module writes one `collection_status` record as its last record, also after 
 The standard `username` field identifies the observed source owner when a UID lookup succeeds. Fixed system-root status records identify the system source owner. The loaded-module report and the `collection_status` record have no account attribution. This field does not identify an actor.
 
 Field paths in the tables below are relative to the named container unless they start with `data.`.
-Metadata also applies to refused-component observations and command metadata.
+The file metadata object also applies to refused-component observations and `command_file`.
 
 ### `data.source`
 
@@ -564,17 +486,17 @@ Five-second context timeout.
 
 Combined stdout and stderr retention budget: 8 MiB. Streams continue to be hashed after retention fills.
 
-### `data.command_metadata`
+### `data.command_file`
 
 **Source:** odutil report
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the command executable. In this object `path` is `null`. The command must be a root-owned executable regular file without group or other write permissions.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of `/usr/bin/odutil`, from `fstat` of the descriptor that Kangal opened. The command must be a root-owned executable regular file without group or other write permissions. `null` when Kangal could not open it.
 
 ### `data.command_observation`
 
 **Source:** Bundle, source observation or odutil report
 
-Optional original failed-acquisition observation. It uses the `source_entry` object fields, including refused link metadata.
+Optional original failed-acquisition observation. It has the `source_entry` fields: `name`, `observation_error`, `file` and `refused_component_file`.
 
 ### `data.exit_code`
 
@@ -706,8 +628,7 @@ The path of the failed source in a `collection_error` record.
 
 The examples use `record_kind` in place of the earlier `record_type` field.
 
-These examples show selected fields from historical samples, with schema corrections. Host and collection identifiers are not shown.
-Current live-test notes for these samples are unavailable. The examples show bundle data, a raw diagnostic report, and status.
+The bundle and report records are full records from a live run on macOS 26.7.2 as a user without privileges (2026-11-24). The host name and the collection ID are replaced. The status example is from an earlier run.
 
 ### Native bundle
 
@@ -715,9 +636,11 @@ Current live-test notes for these samples are unavailable. The examples show bun
 {
   "module": "directory_service_plugins",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-02T13:09:53.030723Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:00.604451Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
   "tool": "kangal",
@@ -739,39 +662,33 @@ Current live-test notes for these samples are unavailable. The examples show bun
     "errors": [],
     "evidence_partial": false,
     "executable_file": {
-      "integrity_issues": null,
-      "metadata": {
-        "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
-        "flags": 524320,
-        "gid": 0,
-        "inode": 1152921500312223450,
-        "link_count": 1,
-        "logical_size": 121360,
-        "mode": 33261,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
-        "source": "fstat",
-        "stat_generation": 0,
-        "uid": 0,
-        "write_generation": null
-      },
-      "original_path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/MacOS/NetLogon",
+      "access_mask": 493,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
+      "flags": 524320,
+      "gid": 0,
+      "inode": 1152921500312223453,
+      "link_count": 1,
+      "logical_size": 121360,
+      "mode": 33261,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
       "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/MacOS/NetLogon",
-      "symlink_target": ""
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
-    "executable_sha1": "99c99770ec5b0b139b9369e95678aab6fc3360f9",
+    "executable_integrity_issues": null,
+    "executable_sha1": "eb75890329e488a0e43f7cf6830d53a1917d24d0",
     "info_plist": {
       "BuildMachineOSBuild": "23A344017",
       "CFBundleDevelopmentRegion": "English",
@@ -787,10 +704,10 @@ Current live-test notes for these samples are unavailable. The examples show bun
       ],
       "CFBundleVersion": "114",
       "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
-      "DTPlatformBuild": "",
+      "DTPlatformBuild": "25G325",
       "DTPlatformName": "macosx",
-      "DTPlatformVersion": "26.7",
-      "DTSDKBuild": "25G221",
+      "DTPlatformVersion": "26.7.1",
+      "DTSDKBuild": "25G325",
       "DTSDKName": "macosx26.7.internal",
       "DTXcode": "2630",
       "DTXcodeBuild": "17E6107",
@@ -798,67 +715,62 @@ Current live-test notes for these samples are unavailable. The examples show bun
     },
     "info_plist_file": {
       "access_mask": 420,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312223447,
+      "inode": 1152921500312223450,
       "link_count": 1,
-      "logical_size": 1368,
+      "logical_size": 1376,
       "mode": 33188,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/Info.plist",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
       "write_generation": null
     },
-    "info_plist_sha1": "e51b00f6affcbeb6a5ab1c4b41259e0e51972b82",
+    "info_plist_sha1": "b9722e69fa223f292996b45b2f54e0c819f12940",
     "record_kind": "bundle",
     "scope": "builtin_modern",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312223445,
+        "inode": 1152921500312223448,
         "link_count": 3,
         "logical_size": 96,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "NetLogon.bundle",
-      "observation_error": null,
-      "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }
@@ -870,9 +782,11 @@ Current live-test notes for these samples are unavailable. The examples show bun
 {
   "module": "directory_service_plugins",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "",
-  "collected": "2026-10-02T13:09:53.41474Z",
-  "event_time": "2026-10-02T13:09:53.414733Z",
+  "collected": "2026-11-24T11:52:01.866942Z",
+  "event_time": "2026-11-24T11:52:01.866837Z",
   "event_time_desc": "current diagnostic report collection time; not module execution time",
   "source_path": "/usr/bin/odutil",
   "tool": "kangal",
@@ -882,28 +796,27 @@ Current live-test notes for these samples are unavailable. The examples show bun
       "show",
       "modules"
     ],
-    "command_metadata": {
+    "command_file": {
       "access_mask": 493,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312572469,
+      "inode": 1152921500312572472,
       "link_count": 1,
       "logical_size": 267856,
       "mode": 33261,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/usr/bin/odutil",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -913,13 +826,13 @@ Current live-test notes for these samples are unavailable. The examples show bun
     "errors": [],
     "evidence_partial": false,
     "exit_code": 0,
-    "finished_at": "2026-10-02T13:09:53.41473Z",
+    "finished_at": "2026-11-24T11:52:01.866835Z",
     "interpretation": "current reported loaded-module snapshot; not execution or historical load proof",
     "record_kind": "loaded_modules_report",
     "retention_limit": 8388608,
     "scope": "loaded_snapshot",
     "source": "odutil show modules",
-    "started_at": "2026-10-02T13:09:53.395432Z",
+    "started_at": "2026-11-24T11:52:01.821989Z",
     "stderr": {
       "base64": "",
       "capture_completed": true,

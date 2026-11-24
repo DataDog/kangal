@@ -22,7 +22,7 @@ Kangal opens each source without it following symbolic links. A symbolic link, a
 
 ### What the data can and cannot prove
 
-- The history file is `root:admin` with mode octal 0664. An administrator or root can add, change or remove entries and can change the modification time. Use `file_mode`, `file_modified_time` and `install_history_sha1` to see the state of the file at collection time.
+- The history file is `root:admin` with mode octal 0664. An administrator or root can add, change or remove entries and can change the modification time. Use `file` (its `access_mask` and `modified_time`) and `install_history_sha1` to see the state of the file at collection time.
 - Since macOS Catalina, macOS updates have no package IDs and no receipt. A missing receipt for an update is normal.[^5]
 - A missing entry does not prove that no package ran. A package can run code from its installation check and then not complete the install, and then macOS writes no entry.[^6]
 - A missing receipt does not prove that no install happened. `pkgutil --forget` and other tools remove receipts. They are also part of normal uninstall.[^7]
@@ -67,8 +67,8 @@ The module adds three issue kinds to `source_issues`. `read` is a receipt plist 
 
 ## Data formatting
 
-- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits. Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC. File times come from `fstat`: `_raw` is Unix nanoseconds. A plist date outside the years 0 to 9999 has `_raw` with the RFC 3339 text and `_error` with the value `out of range`, and no `_time` field. Kangal writes every plist date inside `entry` and `receipt` as UTC RFC 3339 text. Only a date outside the range gets an `entry_values` or `receipt_values` item. A binary plist stores a date as a 64-bit float of seconds. For the year 2026, the float is exact to about 0.12 microseconds, so the last digits of a nanosecond value are noise.
-- **Permission bits**: `file_mode` and `receipt_mode` are the permission bits of `st_mode` as a decimal number, without the file type. Decimal 436 is octal 0664. The fields have no `_label` field.
+- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits. Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC. File times are in the file metadata objects `file`, `receipt_file` and `bom_file`: `modified_time` and `modified_time_raw` (`"<seconds>.<nanoseconds>"`). A plist date outside the years 0 to 9999 has `_raw` with the RFC 3339 text and `_error` with the value `out of range`, and no `_time` field. Kangal writes every plist date inside `entry` and `receipt` as UTC RFC 3339 text. Only a date outside the range gets an `entry_values` or `receipt_values` item. A binary plist stores a date as a 64-bit float of seconds. For the year 2026, the float is exact to about 0.12 microseconds, so the last digits of a nanosecond value are noise.
+- **Permission bits**: in a file metadata object, `mode` is the full `st_mode` and `access_mask` is the permission bits without the file type, as decimal numbers. Decimal 436 is octal 0664.
 - **Source containers**: `entry` and `receipt` keep the source keys at the source depth. Kangal adds no key inside them. A leaf that JSON cannot carry becomes a stand-in at the same place: `<data>` bytes become a base64 string, a NaN or infinite real becomes `NaN`, `+Inf` or `-Inf`, and a date outside years 0 to 9999 becomes its RFC 3339 text. The `entry_values` and `receipt_values` fields hold the details of each stand-in, keyed by JSON Pointer (RFC 6901).
 - **Raw bytes**: when Kangal cannot decode a plist, the record keeps the whole file as base64, with `parse_error`, the SHA-1 and the length. Kangal also keeps the bytes when it decoded the plist only after a repair of the XML header (`plist_normalized`). A record with kept bytes is not partial.
 - **Large records**: the module does not cut or split a record. The output writer splits a record that is larger than 920 KiB into `evidence_chunk` records.
@@ -89,14 +89,14 @@ Names the source of `event_time`:
 
 | Record kind | `event_time` | `event_time_desc` |
 |---|---|---|
-| `install_history_file` | `file_modified_time` | `InstallHistory.plist modification time; usually the last recorded install, not proven` |
+| `install_history_file` | `file.modified_time` | `InstallHistory.plist modification time; usually the last recorded install, not proven` |
 | `install_history_entry` | `date_time` | `InstallHistory entry date: when macOS recorded this install (UTC)` |
 | `install_history_entry`, no valid date | Collection time | `collection_time (InstallHistory entry has no valid date)` |
 | `package_receipt` | `install_date_time` | `receipt InstallDate: when the installer wrote this package receipt (UTC)` |
-| `package_receipt`, no plist | `bom_modified_time` | `BOM modification time; receipt plist absent; not proven install time` |
-| `package_receipt`, plist is an `excluded_entry` | `bom_modified_time` | `BOM modification time; receipt plist not collected (<reason>); not proven install time`. `<reason>` is the `reason` of the `excluded_entry` record of the plist. |
-| `package_receipt`, plist has no valid `InstallDate`, regular `.bom` | `bom_modified_time` | `BOM modification time; receipt has no valid InstallDate; not proven install time` |
-| `package_receipt`, plist has no valid `InstallDate`, no regular `.bom` | `receipt_modified_time` | `receipt plist modification time; receipt has no valid InstallDate; not proven install time` |
+| `package_receipt`, no plist | `bom_file.modified_time` | `BOM modification time; receipt plist absent; not proven install time` |
+| `package_receipt`, plist is an `excluded_entry` | `bom_file.modified_time` | `BOM modification time; receipt plist not collected (<reason>); not proven install time`. `<reason>` is the `reason` of the `excluded_entry` record of the plist. |
+| `package_receipt`, plist has no valid `InstallDate`, regular `.bom` | `bom_file.modified_time` | `BOM modification time; receipt has no valid InstallDate; not proven install time` |
+| `package_receipt`, plist has no valid `InstallDate`, no regular `.bom` | `receipt_file.modified_time` | `receipt plist modification time; receipt has no valid InstallDate; not proven install time` |
 
 A receipt has no valid `InstallDate` when the plist has no `InstallDate` key, when the value is not a date, when the date is outside years 0 to 9999 (`install_date_error`), when Kangal could not decode the plist (`parse_error`), or when Kangal could not read the plist (`read_error`). When both files are regular files, Kangal uses the `.bom` time. A `package_receipt` record always has a regular `.plist` or `.bom` file, so it never uses the collection time.
 
@@ -120,23 +120,11 @@ The identity of the file at collection time. Use it to find out if two collectio
 
 The length of the file in bytes.
 
-### `data.file_mode`
+### `data.file`
 
-**Source:** `fstat` — `st_mode` of `InstallHistory.plist`.
+**Source:** `fstat` of the descriptor that Kangal read `InstallHistory.plist` from.
 
-The permission bits as a decimal number. On a default macOS the file is `root:admin` with mode octal 0664 (decimal 436). This means that any administrator can change the file.
-
-### `data.file_uid`, `data.file_gid`
-
-**Source:** `fstat` — `st_uid` and `st_gid`.
-
-The numeric owner and group of the file.
-
-### `data.file_modified_time`, `data.file_modified_raw`
-
-**Source:** `fstat` — `st_mtime`.
-
-The modification time of the file. `file_modified_raw` is Unix nanoseconds, as an integer. The file time is usually the time of the last install that macOS recorded. An administrator can change it.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the history file. On a default macOS the file is `root:admin` with `access_mask` octal 0664 (decimal 436). This means that any administrator can change the file. The modification time is usually the time of the last install that macOS recorded. An administrator can change it.
 
 ### `data.entry_count`
 
@@ -198,17 +186,11 @@ Present only when `entry` or `receipt` has a stand-in. The map has a JSON Pointe
 
 The package ID as the file name gives it. It can differ from `PackageIdentifier` inside the receipt.
 
-### `data.receipt_path`
+### `data.receipt_file`
 
-**Source:** Derived — the path of the receipt plist.
+**Source:** `fstat` of the file that Kangal opened at the receipt plist path (source `fstat`). When the read gave no descriptor information, the `lstat` of the plist entry in the open receipt folder (source `fstatat`).
 
-Absent when the name has only a `.bom` file.
-
-### `data.receipt_mode`, `data.receipt_uid`, `data.receipt_gid`, `data.receipt_modified_time`, `data.receipt_modified_raw`
-
-**Source:** `fstat` of the file that Kangal opened at the receipt plist path. When Kangal could not open the file, `lstat` of the plist path.
-
-The same shape as the `file_*` fields of the history file. A receipt that an installer wrote usually has the time of the install. Absent when there is no plist.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the receipt plist. A receipt that an installer wrote usually has the time of the install. Absent when the name has only a `.bom` file.
 
 ### `data.receipt_sha1`, `data.receipt_original_length`
 
@@ -238,19 +220,19 @@ The whole receipt file, base64-encoded. Present when the receipt could not be de
 
 **Source:** Derived — the text of the error.
 
-Present when Kangal could not read the receipt plist, or when the file that it read was not the file that it listed. The record then has `evidence_partial: true`. The record keeps the `.bom` fields. The run is partial.
+Present when Kangal could not read the receipt plist, or when the file that it read was not the file that it listed. The record then has `evidence_partial: true`. The record keeps `bom_file`. The run is partial.
 
-### `data.bom_path`, `data.bom_original_length`, `data.bom_modified_time`, `data.bom_modified_raw`
+### `data.bom_file`
 
-**Source:** `lstat` of the `.bom` file.
+**Source:** `lstat` of the `.bom` entry in the open receipt folder (source `fstatat`).
 
-Present when the name has a regular `.bom` file. The length is the size of the file in bytes. `bom_modified_raw` is Unix nanoseconds. Kangal does not read the contents. A `.bom` file with no receipt plist can show that someone removed the receipt.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the `.bom` file. Present when the name has a regular `.bom` file. Kangal does not read the contents. A `.bom` file with no receipt plist can show that someone removed the receipt.
 
 ### `data.bom_excluded`
 
 **Source:** Derived — the `reason` of the `excluded_entry` record of the `.bom` file.
 
-Present when the `.bom` file of the name is a symbolic link or another non-regular file. The value is `symbolic link; not followed` or `not a regular file`. The record then has no other `bom_*` field. It does not set `partial`.
+Present when the `.bom` file of the name is a symbolic link or another non-regular file. The value is `symbolic link; not followed` or `not a regular file`. The record then has no `bom_file`. It does not set `partial`.
 
 ### `data.evidence_partial`
 
@@ -324,7 +306,7 @@ Further research needed. No source describes pruning of `InstallHistory.plist` o
 
 ## Example output
 
-Excerpts of live records from one macOS host. The host name is anonymised. Other fields are as Kangal wrote them.
+Live records from one macOS host. The host name is anonymised. Other fields are as Kangal wrote them. The `install_history_file` and `package_receipt` records are from a later run (2026-11-24) than the other two, and their collection ID is replaced.
 
 The `install_history_file` record:
 
@@ -332,10 +314,10 @@ The `install_history_file` record:
 {
   "module": "install_history",
   "category": "system",
-  "collection_id": "6f41b92d-2886-48f3-b41e-394007b0975c",
-  "hostname": "john-mac",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "",
-  "collected": "2026-11-23T20:07:42.621717Z",
+  "collected": "2026-11-24T11:52:00.553653Z",
   "event_time": "2026-11-20T22:26:53.240848268Z",
   "event_time_desc": "InstallHistory.plist modification time; usually the last recorded install, not proven",
   "source_path": "/Library/Receipts/InstallHistory.plist",
@@ -343,11 +325,32 @@ The `install_history_file` record:
   "tool_version": "dev",
   "data": {
     "entry_count": 518,
-    "file_gid": 80,
-    "file_mode": 436,
-    "file_modified_raw": 1795213613240848268,
-    "file_modified_time": "2026-11-20T22:26:53.240848268Z",
-    "file_uid": 0,
+    "file": {
+      "access_mask": 436,
+      "accessed_time": "2026-11-20T22:26:53.272263802Z",
+      "accessed_time_raw": "1795213613.272263802",
+      "birth_time": "2026-11-20T22:26:53.240778393Z",
+      "birth_time_raw": "1795213613.240778393",
+      "changed_time": "2026-11-20T22:26:53.243115267Z",
+      "changed_time_raw": "1795213613.243115267",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 80,
+      "inode": 222305169,
+      "link_count": 1,
+      "logical_size": 188607,
+      "mode": 33204,
+      "modified_time": "2026-11-20T22:26:53.240848268Z",
+      "modified_time_raw": "1795213613.240848268",
+      "object_type": "regular",
+      "owner_group": "admin",
+      "owner_user": "root",
+      "path": "/Library/Receipts/InstallHistory.plist",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "install_history_original_length": 188607,
     "install_history_sha1": "b98722b0028078b1a93ac963d480d7b74c71369a",
     "record_kind": "install_history_file"
@@ -395,20 +398,42 @@ A `package_receipt` record, an Apple package:
 {
   "module": "install_history",
   "category": "system",
-  "collection_id": "6f41b92d-2886-48f3-b41e-394007b0975c",
-  "hostname": "john-mac",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "",
-  "collected": "2026-11-23T20:07:42.621717Z",
+  "collected": "2026-11-24T11:52:00.553653Z",
   "event_time": "2026-09-17T22:31:36.909199953Z",
   "event_time_desc": "receipt InstallDate: when the installer wrote this package receipt (UTC)",
   "source_path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.plist",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "bom_modified_raw": 1789684296909979412,
-    "bom_modified_time": "2026-09-17T22:31:36.909979412Z",
-    "bom_original_length": 35288,
-    "bom_path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.bom",
+    "bom_file": {
+      "access_mask": 420,
+      "accessed_time": "2026-03-02T09:30:35.494288397Z",
+      "accessed_time_raw": "1772443835.494288397",
+      "birth_time": "2026-03-02T09:30:35.494288397Z",
+      "birth_time_raw": "1772443835.494288397",
+      "changed_time": "2026-11-05T17:26:56.075604728Z",
+      "changed_time_raw": "1793899616.075604728",
+      "device": 16777231,
+      "flags": 524288,
+      "gid": 0,
+      "inode": 87114698,
+      "link_count": 1,
+      "logical_size": 35288,
+      "mode": 33188,
+      "modified_time": "2026-09-17T22:31:36.909979412Z",
+      "modified_time_raw": "1789684296.909979412",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.bom",
+      "source": "fstatat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "install_date_raw": "2026-09-17T22:31:36.909199953Z",
     "install_date_time": "2026-09-17T22:31:36.909199953Z",
     "receipt": {
@@ -422,15 +447,35 @@ A `package_receipt` record, an Apple package:
       "PackageIdentifier": "com.apple.pkg.CLTools_SDK_macOS14",
       "PackageVersion": "27.0.0.0.1788430630"
     },
-    "receipt_gid": 0,
-    "receipt_mode": 420,
-    "receipt_modified_raw": 1789684296910110745,
-    "receipt_modified_time": "2026-09-17T22:31:36.910110745Z",
+    "receipt_file": {
+      "access_mask": 420,
+      "accessed_time": "2026-03-02T09:30:35.494875933Z",
+      "accessed_time_raw": "1772443835.494875933",
+      "birth_time": "2026-03-02T09:30:35.494875933Z",
+      "birth_time_raw": "1772443835.494875933",
+      "changed_time": "2026-11-05T17:26:56.075234816Z",
+      "changed_time_raw": "1793899616.075234816",
+      "device": 16777231,
+      "flags": 524288,
+      "gid": 0,
+      "inode": 87114699,
+      "link_count": 1,
+      "logical_size": 376,
+      "mode": 33188,
+      "modified_time": "2026-09-17T22:31:36.910110745Z",
+      "modified_time_raw": "1789684296.910110745",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.plist",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "receipt_original_length": 376,
-    "receipt_path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.plist",
     "receipt_sha1": "67831e40864bf5d89d21f13a73d3b1d49d9ee1e4",
     "receipt_stem": "com.apple.pkg.CLTools_SDK_macOS14",
-    "receipt_uid": 0,
     "record_kind": "package_receipt",
     "source_type": "library_apple_receipts"
   }
