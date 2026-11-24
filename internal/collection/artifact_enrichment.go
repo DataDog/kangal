@@ -35,11 +35,13 @@ func (r CodeSignResult) Clone() CodeSignResult {
 // CodeSignHandle performs collection-scoped code-signing inspection. Inspect
 // accepts a verified regular-file reference. InspectBundle accepts an absolute,
 // canonical bundle path because a bundle is a directory tree and cannot use a
-// regular-file reference.
+// regular-file reference. VerifyAppleBundle and VerifyAppleFile run
+// codesign --verify and then codesign --verify -R=anchor apple.
 type CodeSignHandle interface {
 	Inspect(context.Context, FileReference) (CodeSignResult, error)
 	InspectBundle(context.Context, string) (CodeSignResult, error)
 	VerifyAppleBundle(context.Context, string) (AppleSignatureResult, error)
+	VerifyAppleFile(context.Context, FileReference) (AppleSignatureResult, error)
 }
 
 type codeSignHandleOption struct {

@@ -1,6 +1,3 @@
----
-new: true
----
 # Safari Downloads 
 
 **Category**: Browser<br>
@@ -40,8 +37,7 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/Dow
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
-- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
@@ -58,7 +54,7 @@ The record uses the time at which the run starts as `event_time` and `collected`
 
 ### `collection_status`
 
-The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+The module ends with one standard status record. See [Status record](../../output/status-record.md) for the standard fields. This module adds:
 
 - `homes_count`: the number of candidate home directories.
 - `artifacts_excluded`: the number of `Downloads.plist` files that do not exist.
@@ -193,17 +189,11 @@ Any plist leaf; see Data formatting. No source leaf has a fixed type enforced by
 
 Artifact path; metadata-only records.
 
-### `data.size_bytes`
+### `data.file`
 
-**Source:** Kangal record construction
+**Source:** `lstat` of the plist
 
-File size from `Stat`; metadata-only records.
-
-### `data.mod_time`
-
-**Source:** Kangal record construction
-
-File modification time in UTC RFC3339Nano; metadata-only records.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of `Downloads.plist`, from the `lstat` that Kangal runs before the read; metadata-only records. Its `modified_time` is the `event_time`.
 
 ### `data.plist_base64`
 
@@ -227,7 +217,7 @@ The number of file bytes that Kangal read. It is on the same records as `plist_b
 
 **Source:** `Downloads.plist` file metadata
 
-The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only.
+The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.plist_truncated`
 
@@ -417,7 +407,7 @@ Bookmark and resume fields contain synthetic bytes, not macOS bookmark or resume
 
 **Status example provenance:** Built from a test fixture run, with the host name and paths replaced. It is not a collection result from a live host.
 
-A file metadata record for a `Downloads.plist` that Kangal cannot decode:
+A file metadata record for a `Downloads.plist` that Kangal cannot decode. It comes from a test fixture run, with the host name, the account, the uid and the paths replaced:
 
 ```json
 {
@@ -426,25 +416,49 @@ A file metadata record for a `Downloads.plist` that Kangal cannot decode:
   "collection_id": "",
   "hostname": "john-mac",
   "username": "john.doe",
-  "collected": "2026-11-21T10:20:59.826919Z",
-  "event_time": "2026-11-21T10:20:57.641227186Z",
+  "collected": "2026-11-24T11:54:18.853357Z",
+  "event_time": "2026-11-24T11:54:18.851584184Z",
   "event_time_desc": "artifact file mtime",
   "source_path": "/Users/john.doe/Library/Safari/Downloads.plist",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
-    "mod_time": "2026-11-21T10:20:57.641227186Z",
+    "file": {
+      "access_mask": 384,
+      "accessed_time": "2026-11-24T11:54:18.851523309Z",
+      "accessed_time_raw": "1795521258.851523309",
+      "birth_time": "2026-11-24T11:54:18.851523309Z",
+      "birth_time_raw": "1795521258.851523309",
+      "changed_time": "2026-11-24T11:54:18.851584184Z",
+      "changed_time_raw": "1795521258.851584184",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 20,
+      "inode": 239125737,
+      "link_count": 1,
+      "logical_size": 11,
+      "mode": 33152,
+      "modified_time": "2026-11-24T11:54:18.851584184Z",
+      "modified_time_raw": "1795521258.851584184",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/Library/Safari/Downloads.plist",
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
+    },
     "parse_error": "plist: error parsing text property list: missing = in dictionary at line 0 character 5",
     "path": "/Users/john.doe/Library/Safari/Downloads.plist",
     "plist_base64": "bm90IGEgcGxpc3Q=",
     "plist_original_length": 11,
-    "plist_sha1": "b25a2c2cc5eb58190e86879dda7f07f7f519c6d6",
-    "size_bytes": 11
+    "plist_sha1": "b25a2c2cc5eb58190e86879dda7f07f7f519c6d6"
   }
 }
 ```
 
-The status record of the same run. The record keeps the file bytes, so `partial` is `false`:
+The status record of an earlier run of the same fixture. The record keeps the file bytes, so `partial` is `false`:
 
 ```json
 {

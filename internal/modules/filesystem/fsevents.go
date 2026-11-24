@@ -122,20 +122,22 @@ type seenStore struct {
 	incomplete bool
 }
 
+// fileMeta is one stat of a store, store entry or journal. The typed fields
+// drive the module logic and the event time; Metadata is the complete stat
+// that the record writes as the shared file object.
 type fileMeta struct {
 	Path         string
-	Name         string
 	Mode         os.FileMode
 	Size         int64
 	ModTime      time.Time
-	BirthTime    time.Time
-	UID          uint32
-	GID          uint32
 	Dev          uint64
 	Ino          uint64
-	Links        uint64
 	Symlink      string
 	SymlinkError string
+	// Source is the stat that produced the metadata, one of the
+	// collection.FileSource constants. An empty source means no stat.
+	Source   string
+	Metadata collection.FilesystemMetadata
 }
 
 type storeInfo struct {
@@ -159,9 +161,9 @@ type journalInfo struct {
 	// Rejected entries retain their numeric position as date-anchor gaps. Their
 	// inspection diagnostic was already emitted; do not open or count them.
 	Rejected bool
-	// ModTimeText is Meta.ModTime preformatted once per journal, because every
-	// emitted record repeats it and formatting per record allocates.
-	ModTimeText string
+	// file is the file object of Meta, built once per journal because every
+	// emitted record repeats it. Records share the map and do not change it.
+	file map[string]any
 	// QueuedIdentity is the identity captured by the single Fstatat call that
 	// discovered this journal. collectJournal validates the dirfd-relative
 	// open against it instead of re-lstat'ing the pathname.
@@ -337,7 +339,7 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 		}
 		return c.storeFailure(storePath, "store_lstat", err, nil)
 	}
-	meta := buildFileMeta(storePath, info)
+	meta := buildFileMeta(storePath, collection.FileSourceLstat, info)
 	if info.Mode()&os.ModeSymlink != 0 {
 		return c.storeFailure(storePath, "store_symlink", errors.New("store is a symbolic link, target not followed"), &meta)
 	}
@@ -368,7 +370,7 @@ func (c *collector) collectStore(ctx context.Context, storePath string) error {
 	c.seenStores[id] = seenStore{path: storePath}
 	c.stats.storesFound++
 	defer closeDebug(dir, storePath)
-	meta = buildFileMeta(storePath, openedInfo)
+	meta = buildFileMeta(storePath, collection.FileSourceFstat, openedInfo)
 	log.Debug().
 		Str("store", storePath).
 		Str("volume_root", storeVolumeRoot(storePath)).
@@ -548,7 +550,7 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 		return "", c.entryFailure(path, "uuid_open", err, &meta)
 	}
 	defer closeDebug(file, path)
-	meta = buildFileMeta(path, openedInfo)
+	meta = buildFileMeta(path, collection.FileSourceFstat, openedInfo)
 	content, evidence, readErr := readBoundedEvidence(ctx, io.NewSectionReader(file, 0, meta.Size), fseventsUUIDLimit)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -559,7 +561,7 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 		readStage = "uuid_post_stat"
 		readErr = errors.Join(readErr, fmt.Errorf("post-read fstat: %w", statErr))
 	} else {
-		after := buildFileMeta(path, afterInfo)
+		after := buildFileMeta(path, collection.FileSourceFstat, afterInfo)
 		if after.Size != meta.Size || !after.ModTime.Equal(meta.ModTime) ||
 			after.Dev != meta.Dev || after.Ino != meta.Ino {
 			readStage = "uuid_changed_during_read"
@@ -632,7 +634,6 @@ func (c *collector) inspectJournal(store *storeInfo, name string) (journalInfo, 
 		Meta:           meta,
 		MaxID:          maxID,
 		IDOK:           true,
-		ModTimeText:    meta.ModTime.Format(time.RFC3339Nano),
 		QueuedIdentity: identity,
 	}, true, nil
 }
@@ -653,8 +654,8 @@ func (c *collector) collectJournal(ctx context.Context, store *storeInfo, journa
 		return false, c.entryFailure(journal.Path, "journal_open", err, &journal.Meta)
 	}
 	defer closeDebug(file, journal.Path)
-	journal.Meta = buildFileMeta(journal.Path, openedInfo)
-	journal.ModTimeText = journal.Meta.ModTime.Format(time.RFC3339Nano)
+	journal.Meta = buildFileMeta(journal.Path, collection.FileSourceFstat, openedInfo)
+	journal.file = nil
 	c.stats.journalsOpened++
 
 	parsed, err := c.parseJournal(ctx, store, journal, previous, file)
@@ -667,7 +668,7 @@ func (c *collector) collectJournal(ctx context.Context, store *storeInfo, journa
 		c.stats.journalErrors++
 		return false, c.entryFailure(journal.Path, "journal_post_stat", statErr, &journal.Meta)
 	}
-	afterMeta := buildFileMeta(journal.Path, after)
+	afterMeta := buildFileMeta(journal.Path, collection.FileSourceFstat, after)
 	if afterMeta.Size != journal.Meta.Size || !afterMeta.ModTime.Equal(journal.Meta.ModTime) ||
 		afterMeta.Dev != journal.Meta.Dev || afterMeta.Ino != journal.Meta.Ino {
 		c.stats.journalChanges++
@@ -754,7 +755,7 @@ func (c *collector) emitGZIPMember(store *storeInfo, journal *journalInfo, membe
 		"volume_root":         store.VolumeRoot,
 		"volume_uuid":         store.UUID,
 		"no_log":              store.NoLog,
-		"journal_size":        journal.Meta.Size,
+		"file":                journal.fileObject(),
 		"member_index":        member.Index,
 		"compressed_offset":   member.CompressedOffset,
 		"compressed_length":   member.CompressedLength,
@@ -770,11 +771,12 @@ func (c *collector) emitGZIPMember(store *storeInfo, journal *journalInfo, membe
 func (c *collector) emitFSEvent(store *storeInfo, journal *journalInfo, event *parsedEvent, anchors []dateAnchor) error {
 	flags := decodeEventFlags(event.Flags)
 	data := map[string]any{
-		"record_kind":      "fsevent",
-		"volume_root":      store.VolumeRoot,
-		"volume_uuid":      store.UUID,
-		"no_log":           store.NoLog,
-		"journal_size":     journal.Meta.Size,
+		"record_kind": "fsevent",
+		"volume_root": store.VolumeRoot,
+		"volume_uuid": store.UUID,
+		"no_log":      store.NoLog,
+		// No journal file object: the journal_page and gzip_member records
+		// of the same journal (source_path) carry it once.
 		"dls_version":      int(event.DLSVersion),
 		"page_index":       event.PageIndex,
 		"record_offset":    event.DecompressedOffset,
@@ -812,10 +814,9 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 		"volume_root":          store.VolumeRoot,
 		"volume_uuid":          store.UUID,
 		"no_log":               store.NoLog,
-		"journal_file":         journal.Path,
+		"journal_path":         journal.Path,
 		"journal_name":         journal.Name,
-		"journal_size":         journal.Meta.Size,
-		"source_modified_time": journal.ModTimeText,
+		"file":                 journal.fileObject(),
 		"page_index":           page.Index,
 		"dls_version":          int(page.Version),
 		"magic":                page.Magic,
@@ -873,21 +874,20 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 		c.stats.malformedTruncated++
 	}
 	data := map[string]any{
-		"parser_pass":          pass,
-		"record_kind":          issue.RecordKind,
-		"source_type":          "parser_diagnostic",
-		"volume_root":          store.VolumeRoot,
-		"volume_uuid":          store.UUID,
-		"no_log":               store.NoLog,
-		"journal_file":         journal.Path,
-		"journal_name":         journal.Name,
-		"journal_size":         journal.Meta.Size,
-		"source_modified_time": journal.ModTimeText,
-		"stage":                issue.Stage,
-		"error":                issue.Message,
-		"page_index":           issue.PageIndex,
-		"decompressed_offset":  issue.DecompressedOffset,
-		"raw_length":           issue.RawTotalLength,
+		"parser_pass":         pass,
+		"record_kind":         issue.RecordKind,
+		"source_type":         "parser_diagnostic",
+		"volume_root":         store.VolumeRoot,
+		"volume_uuid":         store.UUID,
+		"no_log":              store.NoLog,
+		"journal_path":        journal.Path,
+		"journal_name":        journal.Name,
+		"file":                journal.fileObject(),
+		"stage":               issue.Stage,
+		"error":               issue.Message,
+		"page_index":          issue.PageIndex,
+		"decompressed_offset": issue.DecompressedOffset,
+		"raw_length":          issue.RawTotalLength,
 	}
 	if issue.RawSHA256 != "" {
 		data["raw_sha256"] = issue.RawSHA256
@@ -1268,20 +1268,14 @@ func readEntryMeta(dirFD int, name, path string, readlink func(int, string, []by
 	}
 	mode := decodeFileMode(uint32(raw.Mode))
 	meta := fileMeta{
-		Path:    path,
-		Name:    name,
-		Mode:    mode,
-		Size:    raw.Size,
-		ModTime: time.Unix(raw.Mtim.Sec, raw.Mtim.Nsec).UTC(),
-		UID:     raw.Uid,
-		GID:     raw.Gid,
-		Dev:     uint64(raw.Dev),
-		Ino:     raw.Ino,
-		Links:   uint64(raw.Nlink),
-	}
-	// Darwin uses zero seconds when birth time is unavailable.
-	if raw.Btim.Sec > 0 {
-		meta.BirthTime = time.Unix(raw.Btim.Sec, raw.Btim.Nsec).UTC()
+		Path:     path,
+		Mode:     mode,
+		Size:     raw.Size,
+		ModTime:  time.Unix(raw.Mtim.Sec, raw.Mtim.Nsec).UTC(),
+		Dev:      uint64(raw.Dev),
+		Ino:      raw.Ino,
+		Source:   collection.FileSourceFstatat,
+		Metadata: fstatatMetadata(&raw),
 	}
 	if mode&os.ModeSymlink != 0 {
 		buf := make([]byte, unix.PathMax)
@@ -1302,6 +1296,30 @@ func readEntryMeta(dirFD int, name, path string, readlink func(int, string, []by
 		size: raw.Size,
 	}
 	return meta, identity, nil
+}
+
+// fstatatMetadata returns the metadata of one Fstatat result. A stat has no
+// Darwin write generation, so that field is not available.
+func fstatatMetadata(raw *unix.Stat_t) collection.FilesystemMetadata {
+	identity := collection.FileIdentity{
+		Device: uint64(raw.Dev), Inode: raw.Ino, Generation: raw.Gen, Mode: uint32(raw.Mode),
+		LinkCount: uint64(raw.Nlink), UID: raw.Uid, GID: raw.Gid, Size: raw.Size, Flags: raw.Flags,
+		ATimeSec: raw.Atim.Sec, ATimeNsec: raw.Atim.Nsec,
+		MTimeSec: raw.Mtim.Sec, MTimeNsec: raw.Mtim.Nsec,
+		CTimeSec: raw.Ctim.Sec, CTimeNsec: raw.Ctim.Nsec,
+		BTimeSec: raw.Btim.Sec, BTimeNsec: raw.Btim.Nsec,
+	}
+	available := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+		collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+		collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+		collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+		collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+		collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+		collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+	// The only possible error is a missing source or invalid bits, and both
+	// are constant here.
+	metadata, _ := collection.NewFilesystemMetadata(collection.FileSourceFstatat, identity, 0, 0, available)
+	return metadata
 }
 
 // decodeFileMode translates a raw POSIX st_mode into os.FileMode,
@@ -1336,24 +1354,19 @@ func decodeFileMode(rawMode uint32) os.FileMode {
 	return mode
 }
 
-func buildFileMeta(path string, info os.FileInfo) fileMeta {
+// buildFileMeta keeps info, the result of the stat that source names.
+func buildFileMeta(path, source string, info os.FileInfo) fileMeta {
 	meta := fileMeta{
-		Path:    path,
-		Name:    info.Name(),
-		Mode:    info.Mode(),
-		Size:    info.Size(),
-		ModTime: info.ModTime().UTC(),
+		Path:     path,
+		Mode:     info.Mode(),
+		Size:     info.Size(),
+		ModTime:  info.ModTime().UTC(),
+		Source:   source,
+		Metadata: collection.FilesystemMetadataFromInfo(source, info),
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		meta.UID = stat.Uid
-		meta.GID = stat.Gid
 		meta.Dev = uint64(stat.Dev)
 		meta.Ino = stat.Ino
-		meta.Links = uint64(stat.Nlink)
-		// Darwin uses zero seconds when birth time is unavailable.
-		if stat.Birthtimespec.Sec > 0 {
-			meta.BirthTime = time.Unix(stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec).UTC()
-		}
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		if target, err := os.Readlink(path); err == nil {
@@ -1366,30 +1379,23 @@ func buildFileMeta(path string, info os.FileInfo) fileMeta {
 	return meta
 }
 
+// toMap returns the shared file metadata object of the stat.
 func (m fileMeta) toMap() map[string]any {
-	data := map[string]any{
-		"path":      m.Path,
-		"name":      m.Name,
-		"mode":      m.Mode.String(),
-		"mode_perm": fmt.Sprintf("%#o", m.Mode.Perm()),
-		"size":      m.Size,
-		"mod_time":  m.ModTime.Format(time.RFC3339Nano),
-		"uid":       m.UID,
-		"gid":       m.GID,
-		"device":    m.Dev,
-		"inode":     m.Ino,
-		"links":     m.Links,
+	if m.Source == "" {
+		return collection.FileObjectNotObserved(m.Path)
 	}
-	if !m.BirthTime.IsZero() {
-		data["birth_time"] = m.BirthTime.Format(time.RFC3339Nano)
+	return collection.FileObject(m.Path, m.Source, m.Metadata, collection.FileObjectOptions{
+		SymlinkTarget:      m.Symlink,
+		SymlinkTargetError: m.SymlinkError,
+	})
+}
+
+// fileObject returns the file object of the journal, built once from Meta.
+func (j *journalInfo) fileObject() map[string]any {
+	if j.file == nil {
+		j.file = j.Meta.toMap()
 	}
-	if m.Symlink != "" {
-		data["symlink_target"] = m.Symlink
-	}
-	if m.SymlinkError != "" {
-		data["symlink_read_error"] = m.SymlinkError
-	}
-	return data
+	return j.file
 }
 
 func storeVolumeRoot(storePath string) string {

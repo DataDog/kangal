@@ -71,6 +71,47 @@ func TestVSCodeExtensionsEmitsExtensionWithIndex(t *testing.T) {
 	if status["extensions_emitted"] != 1 || status["artifacts_excluded"] != 0 || status["partial"] != false {
 		t.Errorf("status = %v, want extensions_emitted 1, artifacts_excluded 0, partial false", status)
 	}
+	extDir := filepath.Join(root, "acme.tool-1.0.0")
+	file := requireFileObject(t, recs[0].Data, "file", extDir, collection.FileSourceStat)
+	fi, err := os.Stat(extDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantModified := fi.ModTime().UTC().Format(time.RFC3339Nano)
+	if file["object_type"] != "directory" || file["modified_time"] != wantModified || file["birth_time"] == nil {
+		t.Errorf("file = %#v, want a directory object with modified_time %s and a birth_time", file, wantModified)
+	}
+	forbidStatKeys(t, recs[0].Data, "dir_created", "dir_modified")
+}
+
+// A package.json top-level "file" key does not lose its value to the file
+// object: the record keeps it in manifest_file_key.
+func TestVSCodeExtensionsManifestFileKeyKept(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".vscode", "extensions")
+	writeTestFile(t, filepath.Join(root, "acme.tool-1.0.0", "package.json"), `{"name":"tool","publisher":"acme","version":"1.0.0","file":"payload.js"}`)
+	withExtensionHomes(t, home)
+
+	recs, _ := collectExtensions(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %v, want one extension record", recs)
+	}
+	requireFileObject(t, recs[0].Data, "file", filepath.Join(root, "acme.tool-1.0.0"), collection.FileSourceStat)
+	if recs[0].Data["manifest_file_key"] != "payload.js" {
+		t.Errorf("manifest_file_key = %#v, want the package.json file value payload.js", recs[0].Data["manifest_file_key"])
+	}
+}
+
+func TestVSCodeExtensionsNoManifestFileKeyWithoutCollision(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".vscode", "extensions")
+	writeTestFile(t, filepath.Join(root, "acme.tool-1.0.0", "package.json"), `{"name":"tool","publisher":"acme","version":"1.0.0"}`)
+	withExtensionHomes(t, home)
+
+	recs, _ := collectExtensions(t)
+	if _, ok := recs[0].Data["manifest_file_key"]; ok {
+		t.Errorf("manifest_file_key = %#v, want it only when package.json has a file key", recs[0].Data["manifest_file_key"])
+	}
 }
 
 // TestVSCodeExtensionsFailedSources checks that an invalid extensions.json
@@ -244,10 +285,9 @@ func TestEditorExtensionsDanglingDirectoryTimestamp(t *testing.T) {
 			if rec.EventTime.IsZero() || !rec.EventTime.Equal(rec.Collected) || rec.EventTimeDesc != "collection_time (directory timestamps unavailable)" {
 				t.Errorf("event time = %v (%q), collected = %v", rec.EventTime, rec.EventTimeDesc, rec.Collected)
 			}
-			for _, key := range []string{"dir_created", "dir_modified"} {
-				if _, ok := rec.Data[key]; ok {
-					t.Errorf("unavailable %s is present", key)
-				}
+			forbidStatKeys(t, rec.Data, "dir_created", "dir_modified")
+			if file := requireFileObject(t, rec.Data, "file", link, collection.FileSourceNotObserved); file["modified_time"] != nil {
+				t.Errorf("file = %#v, want a not_observed object for a dangling link", file)
 			}
 			if rec.SourcePath != link || rec.Data["manifest_error"] == nil || rec.Data["evidence_partial"] != true || recs[1].Data["partial"] != true {
 				t.Errorf("failure evidence or partial status missing: %v", recs)

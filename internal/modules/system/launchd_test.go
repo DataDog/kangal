@@ -119,8 +119,18 @@ func TestEmitLaunchdRecordUsesSharedArtifactEnrichment(t *testing.T) {
 	if !ok {
 		t.Fatalf("binary = %#v, want map", records[0].Data["binary"])
 	}
-	if got := binary["sha1"]; got != sha1Sum(binaryRaw) {
-		t.Errorf("binary SHA-1 = %v, want %s", got, sha1Sum(binaryRaw))
+	for _, key := range []string{"size", "sha1"} {
+		if value, ok := binary[key]; ok {
+			t.Errorf("binary[%q] = %v, want the key only in binary_file", key, value)
+		}
+	}
+	binaryFile, ok := records[0].Data["binary_file"].(map[string]any)
+	if !ok {
+		t.Fatalf("binary_file = %#v, want the file metadata object", records[0].Data["binary_file"])
+	}
+	assertSystemFileObjectKeys(t, "binary_file", binaryFile, "sha1")
+	if binaryFile["sha1"] != sha1Sum(binaryRaw) || binaryFile["source"] != "fstat" || binaryFile["path"] != canonicalBinaryPath || binaryFile["logical_size"] != int64(len(binaryRaw)) {
+		t.Errorf("binary_file = %#v, want the fstat object of %s with its SHA-1 and size", binaryFile, canonicalBinaryPath)
 	}
 	signing, ok := binary["signing"].(map[string]any)
 	if !ok {
@@ -1663,5 +1673,110 @@ func TestEmitLaunchdRecordLstatFailure(t *testing.T) {
 	var statErr *launchdPlistStatError
 	if !errors.As(err, &statErr) || !errors.Is(err, fs.ErrNotExist) || len(got) != 0 {
 		t.Fatalf("emitLaunchdRecord = %v, records %v; want a *launchdPlistStatError and no record", err, got)
+	}
+}
+
+// A custom plist that is a symbolic link has a symlink file object, and the
+// SHA-1 of the target content is only in data.plist_raw_sha1: the sha1 of a
+// file object is the hash of the file that the object describes.
+func TestEmitLaunchdRecordSymlinkPlistHasNoLinkSHA1(t *testing.T) {
+	root := t.TempDir()
+	targetPath := filepath.Join(root, "target.plist")
+	file, err := os.Create(targetPath) // #nosec G304 -- the test controls the temporary path.
+	if err != nil {
+		t.Fatalf("create test plist: %v", err)
+	}
+	if err := plist.NewEncoder(file).Encode(map[string]any{"Label": "com.example.linked", "RunAtLoad": false}); err != nil {
+		_ = file.Close()
+		t.Fatalf("encode test plist: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close test plist: %v", err)
+	}
+	raw, err := os.ReadFile(targetPath) // #nosec G304 -- the test controls the temporary path.
+	if err != nil {
+		t.Fatalf("read test plist: %v", err)
+	}
+	linkPath := filepath.Join(root, "com.example.linked.plist")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("create plist symlink: %v", err)
+	}
+
+	var records []types.Record
+	err = emitLaunchdRecord(t.Context(), linkPath, launchdTarget{Kind: launchdAgent, Domain: "gui/501", UID: 501},
+		launchdOverrides{disabled: make(map[string]struct{})}, nil, nil, nil, resolveStatusWithLaunchctl,
+		func(record types.Record) error { records = append(records, record); return nil })
+	if err != nil || len(records) != 1 {
+		t.Fatalf("emitLaunchdRecord() = %v, %d records; want one record", err, len(records))
+	}
+	data := records[0].Data
+	if data["tag"] != "custom" {
+		t.Fatalf("tag = %v, want custom", data["tag"])
+	}
+	fileObject := data["file"].(map[string]any)
+	if fileObject["object_type"] != "symlink" || fileObject["symlink_target"] != targetPath {
+		t.Fatalf("file = %v, want a symlink object with the target text", fileObject)
+	}
+	if digest, ok := fileObject["sha1"]; ok {
+		t.Fatalf("file.sha1 = %v, want no sha1 in the object of the link", digest)
+	}
+	if data["plist_raw_sha1"] != sha1Sum(raw) {
+		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the target content", data["plist_raw_sha1"])
+	}
+}
+
+// The sha1 of the file object of a custom plist is the hash of the inode that
+// the lstat saw. A plist that is replaced between the lstat and the read
+// keeps the SHA-1 of the bytes read only in data.plist_raw_sha1.
+func TestEmitLaunchdRecordReplacedPlistHasNoObjectSHA1(t *testing.T) {
+	writePlist := func(path, label string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := plist.NewEncoder(&buf).Encode(map[string]any{"Label": label, "RunAtLoad": false}); err != nil {
+			t.Fatalf("encode test plist: %v", err)
+		}
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write test plist: %v", err)
+		}
+		return buf.Bytes()
+	}
+	emit := func(path string) map[string]any {
+		t.Helper()
+		var records []types.Record
+		err := emitLaunchdRecord(t.Context(), path, launchdTarget{Kind: launchdAgent, Domain: "gui/501", UID: 501},
+			launchdOverrides{disabled: make(map[string]struct{})}, nil, nil, nil, resolveStatusWithLaunchctl,
+			func(record types.Record) error { records = append(records, record); return nil })
+		if err != nil || len(records) != 1 {
+			t.Fatalf("emitLaunchdRecord() = %v, %d records; want one record", err, len(records))
+		}
+		if records[0].Data["tag"] != "custom" {
+			t.Fatalf("tag = %v, want custom", records[0].Data["tag"])
+		}
+		return records[0].Data
+	}
+
+	root := t.TempDir()
+	path := filepath.Join(root, "com.example.item.plist")
+	original := writePlist(path, "com.example.item")
+	data := emit(path)
+	if got := data["file"].(map[string]any)["sha1"]; got != sha1Sum(original) {
+		t.Fatalf("unchanged plist: file.sha1 = %v, want %s", got, sha1Sum(original))
+	}
+
+	replacement := filepath.Join(root, "replacement.tmp")
+	replaced := writePlist(replacement, "com.example.replaced.with.longer.label")
+	launchdAfterLstat = func(p string) {
+		if err := os.Rename(replacement, p); err != nil {
+			t.Errorf("replace plist: %v", err)
+		}
+	}
+	t.Cleanup(func() { launchdAfterLstat = nil })
+	data = emit(path)
+	fileObject := data["file"].(map[string]any)
+	if digest, ok := fileObject["sha1"]; ok {
+		t.Fatalf("replaced plist: file.sha1 = %v, want no sha1 for bytes of another inode", digest)
+	}
+	if data["plist_raw_sha1"] != sha1Sum(replaced) {
+		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the bytes read", data["plist_raw_sha1"])
 	}
 }

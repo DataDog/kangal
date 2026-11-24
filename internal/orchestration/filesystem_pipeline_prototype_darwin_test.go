@@ -284,7 +284,7 @@ func stripFilesystemTiming(value any) {
 	case map[string]any:
 		for key, child := range value {
 			switch key {
-			case "atime_sec", "atime_nsec", "atime_formatted", "backpressure_events", "backpressure_duration_ms":
+			case "accessed_time", "accessed_time_raw", "atime_sec", "atime_nsec", "backpressure_events", "backpressure_duration_ms":
 				delete(value, key)
 			default:
 				stripFilesystemTiming(child)

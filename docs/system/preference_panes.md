@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Preference Panes
 
 **Category**: System<br>
 **Evidence type**: Bundle files, property lists, file identity, and reported code-signing metadata<br>
 **Default paths**: `/System/Library/PreferencePanes/`, `/Library/PreferencePanes/`, and each discovered local user's `~/Library/PreferencePanes/`<br>
 **Source code**: `internal/modules/system/preference_panes.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -44,11 +41,11 @@ The error text starts with the stage that failed:
 
 An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
 
-The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record keeps the observation.
+The [status record](../output/status-record.md) section describes this record. The matching `source_status` record keeps the observation.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
 
 This module adds:
 
@@ -65,7 +62,7 @@ This module adds:
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash, code signing or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
-| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
@@ -83,7 +80,7 @@ Plist dates outside years 0000–9999 use an object with string fields `type: "p
 
 `info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes, which can be an 8 MiB prefix.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.
-Raw metadata times use Unix seconds and nanoseconds. Formatted times use UTC and RFC3339Nano. Zero is a value that is not missing.
+File times are in the file metadata objects, as `<name>_time` (UTC, RFC3339Nano) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). Zero is a value that is not missing.
 SHA-1 supports content comparison; it does not prove authenticity. Output order is unspecified.
 
 ## Field reference
@@ -178,11 +175,19 @@ Record fields described below.
 
 Bundle entry; also included on some root failures.
 
+It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`.
+
 ### `data.evidence_partial`
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, or a bundle symbolic link that Kangal does not follow does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see `data.bundle_incomplete`) does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist and executable open
+
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component. On current macOS, many `/System/Library/PreferencePanes` bundles are stubs without `Contents`.
 
 ### `data.errors`
 
@@ -198,9 +203,9 @@ Full decoded source value, including unknown keys. A non-dictionary root is kept
 
 ### `data.info_plist_file`
 
-**Source:** Opened plist metadata
+**Source:** Opened plist
 
-File metadata. Null when safe observation is unavailable. Unavailable values inside the object are null; zero is a valid observed value.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is the same value as `data.info_plist_sha1`, only when that digest is present.
 
 ### `data.info_plist_sha1`
 
@@ -220,11 +225,23 @@ Optional `relaxed_apple_xml`; only the header changes for decoding, not source b
 
 Optional diagnostic object; shape below. No target read.
 
-### `data.executable_file`
+### `data.binary_file`
 
 **Source:** Shared SHA-1 observation
 
-Observed file reference. Null until Kangal tries to observe the source. A refused final link uses this object; a refused ancestor uses `data.executable_observation`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
+
+### `data.executable_original_path`
+
+**Source:** Shared SHA-1 observation
+
+The path that Kangal gave to the SHA-1 service, only when it is different from `binary_file.path`.
+
+### `data.executable_integrity_issues`
+
+**Source:** Shared SHA-1 observation
+
+Identity issues that the SHA-1 service reported for the executable, or `null` when it reported none.
 
 ### `data.executable_observation`
 
@@ -298,35 +315,23 @@ Optional true when more than 8 MiB is read; parsing is not attempted.
 
 Final name.
 
-### `data.source_entry.entry_type`
-
-**Source:** Stat or directory entry
-
-Observed type; observation failures can keep an unknown value, directory-entry type text, or null.
-
-### `data.source_entry.symlink_target`
-
-**Source:** Link text
-
-No target read; null for an ordinary source entry.
-
 ### `data.source_entry.observation_error`
 
 **Source:** Observation
 
 Failure text, null in other cases.
 
-### `data.source_entry.metadata`
+### `data.source_entry.file`
 
-**Source:** Stat
+**Source:** `fstatat`
 
-Full metadata shape below.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. An object with source `not_observed` when the stat failed (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
 
-### `data.source_entry.refused_component`
+### `data.source_entry.refused_component_file`
 
 **Source:** Refused ancestor
 
-Optional object with `path` (string), `symlink_target` (string), and `metadata` (object). Identity belongs to the ancestor.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.info_plist_observation.path`
 
@@ -340,971 +345,17 @@ Requested file path.
 
 Requested file path.
 
-### `data.info_plist_observation.refused_component`
+### `data.info_plist_observation.refused_component_file`
 
 **Source:** Refused link
 
-Refused component path.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested plist. Kangal does not read the link target.
 
-### `data.executable_observation.refused_component`
-
-**Source:** Refused link
-
-Refused component path.
-
-### `data.info_plist_observation.symlink_target`
+### `data.executable_observation.refused_component_file`
 
 **Source:** Refused link
 
-Link text; target is not read.
-
-### `data.executable_observation.symlink_target`
-
-**Source:** Refused link
-
-Link text; target is not read.
-
-### `data.info_plist_observation.metadata`
-
-**Source:** Refused link
-
-Refused component identity; not the requested file identity.
-
-### `data.executable_observation.metadata`
-
-**Source:** Refused link
-
-Refused component identity; not the requested file identity.
-
-### `data.executable_file.path`
-
-**Source:** Shared SHA-1 observation
-
-Observed path; can be empty after observation failure.
-
-### `data.executable_file.original_path`
-
-**Source:** Shared SHA-1 observation
-
-Optional when different from path; can be empty on a reference failure.
-
-### `data.executable_file.symlink_target`
-
-**Source:** Shared SHA-1 observation
-
-Link text for a refused final link; empty in other cases.
-
-### `data.executable_file.metadata`
-
-**Source:** Shared SHA-1 observation
-
-Observed identity, or source `not_observed` with null values.
-
-### `data.executable_file.integrity_issues`
-
-**Source:** Shared file observation
-
-Observation diagnostics. Can be null when no issue is reported.
-
-### `data.source_entry.metadata.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.source_entry.refused_component.metadata.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.info_plist_file.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.info_plist_observation.metadata.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.executable_file.metadata.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.executable_observation.metadata.source`
-
-**Source:** Observation method
-
-`fstat`, `fstatat`, or `not_observed`.
-
-### `data.source_entry.metadata.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.source_entry.refused_component.metadata.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.info_plist_file.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.info_plist_observation.metadata.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.executable_file.metadata.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.executable_observation.metadata.object_type`
-
-**Source:** Not acquired by stat
-
-Always null; entry_type is separate.
-
-### `data.source_entry.metadata.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.source_entry.refused_component.metadata.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.info_plist_file.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.info_plist_observation.metadata.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.executable_file.metadata.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.executable_observation.metadata.write_generation`
-
-**Source:** Not acquired by stat
-
-Always null.
-
-### `data.source_entry.metadata.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.device`
-
-**Source:** Darwin stat
-
-Filesystem device identity. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.inode`
-
-**Source:** Darwin stat
-
-Inode identity; compare with device. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.stat_generation`
-
-**Source:** Darwin stat
-
-Darwin stat generation. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.access_mask`
-
-**Source:** Darwin stat
-
-Permission bits. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.mode`
-
-**Source:** Darwin stat
-
-Full Unix mode, including type bits. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.link_count`
-
-**Source:** Darwin stat
-
-Hard-link count. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.uid`
-
-**Source:** Darwin stat
-
-Numeric owner ID. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.gid`
-
-**Source:** Darwin stat
-
-Numeric group ID. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.logical_size`
-
-**Source:** Darwin stat
-
-Stat size; directory size is not total contents size. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.flags`
-
-**Source:** Darwin stat
-
-Filesystem flags. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.atime_sec`
-
-**Source:** Darwin stat
-
-Access time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.atime_nsec`
-
-**Source:** Darwin stat
-
-Access time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.atime_formatted`
-
-**Source:** Darwin stat
-
-Access time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.mtime_sec`
-
-**Source:** Darwin stat
-
-Modification time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.mtime_nsec`
-
-**Source:** Darwin stat
-
-Modification time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.mtime_formatted`
-
-**Source:** Darwin stat
-
-Modification time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.ctime_sec`
-
-**Source:** Darwin stat
-
-Metadata change time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.ctime_nsec`
-
-**Source:** Darwin stat
-
-Metadata change time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.ctime_formatted`
-
-**Source:** Darwin stat
-
-Metadata change time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.btime_sec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Unix seconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.btime_nsec`
-
-**Source:** Darwin stat
-
-Filesystem birth time: Nanoseconds. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.metadata.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.source_entry.refused_component.metadata.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_file.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.info_plist_observation.metadata.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_file.metadata.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
-
-### `data.executable_observation.metadata.btime_formatted`
-
-**Source:** Darwin stat
-
-Filesystem birth time: UTC RFC3339Nano text. Null when not available; zero is a valid observed value.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested executable. Kangal does not read the link target.
 
 ### `data.code_signing.authority_chain_present`
 
@@ -1468,29 +519,11 @@ Child: decoded byte count.
 
 Child: initial data byte count.
 
-### `data.source_entry.refused_component.path`
-
-**Source:** Refused ancestor observation
-
-Refused ancestor path. Included only for this refusal case.
-
-### `data.source_entry.refused_component.symlink_target`
-
-**Source:** Refused ancestor observation
-
-Literal ancestor link text; no target read. Included only for this refusal case.
-
-### `data.source_entry.refused_component.metadata`
-
-**Source:** Refused ancestor observation
-
-Refused ancestor identity, not the requested entry identity. Included only for this refusal case.
-
 ## Example output
 
 The examples use `record_kind` in place of the earlier `record_type` field.
 
-These are selected-field excerpts from existing examples. No current same-run provenance record is available for these examples.
+The bundle records are full records from a live run on macOS 26.7.2 as a user without privileges (2026-11-24). The host name and the collection ID are replaced. The status example is from an earlier run.
 
 ### Built-in bundle
 
@@ -1498,9 +531,11 @@ These are selected-field excerpts from existing examples. No current same-run pr
 {
   "module": "preference_panes",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-06T14:01:06.096461Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:01.041797Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/PreferencePanes/Security.prefPane",
   "tool": "kangal",
@@ -1521,40 +556,36 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "errors": [
       "spctl assessment for \"/System/Library/PreferencePanes/Security.prefPane\": exit status 3: /System/Library/PreferencePanes/Security.prefPane: rejected (the code is valid but does not seem to be an app)"
     ],
-    "evidence_partial": true,
-    "executable_file": {
-      "integrity_issues": null,
-      "metadata": {
-        "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
-        "flags": 524320,
-        "gid": 0,
-        "inode": 1152921500312240709,
-        "link_count": 1,
-        "logical_size": 1293888,
-        "mode": 33261,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
-        "source": "fstat",
-        "stat_generation": 0,
-        "uid": 0,
-        "write_generation": null
-      },
+    "evidence_partial": false,
+    "binary_file": {
+      "access_mask": 493,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
+      "flags": 524320,
+      "gid": 0,
+      "inode": 1152921500312240712,
+      "link_count": 1,
+      "logical_size": 1293888,
+      "mode": 33261,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
       "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/MacOS/Security",
-      "symlink_target": ""
+      "sha1": "610e52d34d84da057384bd580e20a0e39f90b9b0",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
-    "executable_sha1": "56747015d7ba5c18a80f2d465a73333cca285ff0",
+    "executable_integrity_issues": null,
+    "executable_sha1": "610e52d34d84da057384bd580e20a0e39f90b9b0",
     "info_plist": {
       "BuildMachineOSBuild": "23A344017",
       "CFBundleDevelopmentRegion": "English",
@@ -1576,8 +607,8 @@ These are selected-field excerpts from existing examples. No current same-run pr
       "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
       "DTPlatformBuild": "",
       "DTPlatformName": "macosx",
-      "DTPlatformVersion": "26.7",
-      "DTSDKBuild": "25G221",
+      "DTPlatformVersion": "26.7.2",
+      "DTSDKBuild": "25G325",
       "DTSDKName": "macosx26.7.internal",
       "DTXcode": "2630",
       "DTXcodeBuild": "17E6107",
@@ -1593,32 +624,32 @@ These are selected-field excerpts from existing examples. No current same-run pr
     },
     "info_plist_file": {
       "access_mask": 420,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312240706,
+      "inode": 1152921500312240709,
       "link_count": 1,
-      "logical_size": 2039,
+      "logical_size": 2041,
       "mode": 33188,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/Info.plist",
+      "sha1": "4149346d1429a8c734ae3e79f49d20e56363f6fa",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
       "write_generation": null
     },
-    "info_plist_sha1": "2dbd3e3c2e9a0c2f14ffc416bc60379ce0294256",
+    "info_plist_sha1": "4149346d1429a8c734ae3e79f49d20e56363f6fa",
     "notarization": {
       "assessment_kind": "execute",
       "assessment_status": "unsupported_target",
@@ -1627,37 +658,34 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312240704,
+        "inode": 1152921500312240707,
         "link_count": 3,
         "logical_size": 96,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/PreferencePanes/Security.prefPane",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "Security.prefPane",
-      "observation_error": null,
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }
@@ -1669,22 +697,25 @@ These are selected-field excerpts from existing examples. No current same-run pr
 {
   "module": "preference_panes",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-06T14:01:05.48878Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:00.648752Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/PreferencePanes/Bluetooth.prefPane",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
+    "bundle_incomplete": true,
     "code_signing": null,
     "enrichment_integrity_valid": false,
     "enrichment_skipped": "incomplete_primary_evidence",
     "errors": [
       "open plugin path component \"Contents\": no such file or directory"
     ],
-    "evidence_partial": true,
-    "executable_file": null,
+    "evidence_partial": false,
+    "binary_file": null,
     "executable_sha1": null,
     "info_plist": null,
     "info_plist_file": null,
@@ -1693,37 +724,34 @@ These are selected-field excerpts from existing examples. No current same-run pr
     "record_kind": "bundle",
     "scope": "builtin",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312240040,
+        "inode": 1152921500312240043,
         "link_count": 2,
         "logical_size": 64,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/PreferencePanes/Bluetooth.prefPane",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "Bluetooth.prefPane",
-      "observation_error": null,
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }

@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Chrome Cookies
 
 **Category**: Browser<br>
@@ -542,7 +539,7 @@ Known label or `unknown(N)`
 ### `collection_error` records
 
 One record for each source that failed. The record has the shape of the
-shared [`collection_error` record](../../ARCHITECTURE.md#status-record).
+shared [`collection_error` record](../../output/status-record.md).
 `source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
 The record has no `username` and no `chrome_profile`: the path identifies the
@@ -578,13 +575,12 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
-| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
 
 ### `collection_status`
 
-The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
 
 This module adds:
 

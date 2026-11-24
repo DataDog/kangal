@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/DataDog/kangal/internal/modules/activity"
 	_ "github.com/DataDog/kangal/internal/modules/ai/claude"
+	_ "github.com/DataDog/kangal/internal/modules/ai/codex"
 	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
 	_ "github.com/DataDog/kangal/internal/modules/browser/chrome"
 	_ "github.com/DataDog/kangal/internal/modules/browser/safari"
@@ -168,6 +169,7 @@ var wantForensicPersistence = []string{
 	"kernel_extensions",
 	"launch_items",
 	"login_hooks",
+	"pam_modules",
 	"preference_panes",
 	"quicklook_plugins",
 	"directory_service_plugins",
@@ -177,6 +179,7 @@ var wantForensicPersistence = []string{
 	"spotlight_importers",
 	"system_extensions",
 	"tal_apps_relaunch",
+	"tcc_grants",
 	"vscode_extensions",
 }
 
@@ -185,7 +188,6 @@ var wantLive = []string{
 	"network_connections",
 	"neighbor_cache",
 	"utmpx",
-	"connected_devices",
 }
 
 func TestLiveGroupMembers(t *testing.T) {
@@ -244,6 +246,8 @@ func TestTriageGroupListsModulesInOrder(t *testing.T) {
 		want = append(want, name)
 	}
 	want = append(want,
+		"install_history",
+		"firewall",
 		"chrome_cookies",
 		"chrome_downloads",
 		"chrome_history",
@@ -285,5 +289,91 @@ func TestCategoriesAreModulePackageGroups(t *testing.T) {
 	}
 	if !registry.IsCategory("browser/chrome") {
 		t.Error("IsCategory(browser/chrome) = false, want true")
+	}
+}
+
+func TestTCCSplitRegistration(t *testing.T) {
+	for _, tc := range []struct {
+		module, category string
+		groups           []string
+		notGroups        []string
+	}{
+		{"tcc_grants", "system", []string{"all", "system", "forensic/persistence", "triage"}, nil},
+		{"sudo_history", "execution", []string{"all", "execution"}, []string{"triage", "forensic/persistence"}},
+	} {
+		m, ok := registry.Get(tc.module)
+		if !ok {
+			t.Fatalf("module %q is not registered", tc.module)
+		}
+		if m.Category() != tc.category {
+			t.Errorf("%s category = %q, want %q", tc.module, m.Category(), tc.category)
+		}
+		for _, g := range tc.groups {
+			if members, _ := registry.GroupMembers(g); !slices.Contains(members, tc.module) {
+				t.Errorf("group %q lacks %s", g, tc.module)
+			}
+		}
+		for _, g := range tc.notGroups {
+			if members, _ := registry.GroupMembers(g); slices.Contains(members, tc.module) {
+				t.Errorf("group %q has %s, want none", g, tc.module)
+			}
+		}
+	}
+	if _, ok := registry.Get("tcc_sudo"); ok {
+		t.Error("tcc_sudo is registered, want it removed with no alias")
+	}
+	for _, g := range registry.AllGroups() {
+		if members, _ := registry.GroupMembers(g); slices.Contains(members, "tcc_sudo") {
+			t.Errorf("group %q has tcc_sudo, want none", g)
+		}
+	}
+}
+
+func TestCodexTranscriptsRegisteredInSourceGroupsOnly(t *testing.T) {
+	module, ok := registry.Get("codex_transcripts")
+	if !ok {
+		t.Fatal("codex_transcripts is not registered")
+	}
+	if module.Category() != "ai" {
+		t.Errorf("codex_transcripts category = %q, want ai", module.Category())
+	}
+	for _, group := range []string{"ai", "ai/codex", "all"} {
+		members, ok := registry.GroupMembers(group)
+		if !ok || !slices.Contains(members, "codex_transcripts") {
+			t.Errorf("group %q members = %v, want codex_transcripts", group, members)
+		}
+	}
+	// The transcripts are large, so no static group lists the module, as for
+	// claude_transcripts.
+	for _, group := range []string{"forensic/persistence", "forensic/peripherals", "live", "triage"} {
+		members, _ := registry.GroupMembers(group)
+		if slices.Contains(members, "codex_transcripts") {
+			t.Errorf("static group %q lists codex_transcripts", group)
+		}
+	}
+	if got := registry.ShortName("ai/codex"); got != "codex" {
+		t.Errorf("ShortName(ai/codex) = %q, want codex", got)
+	}
+}
+
+// firewall is in its package category, in all and in triage. No other named
+// group lists it.
+func TestFirewallRegistration(t *testing.T) {
+	m, ok := registry.Get("firewall")
+	if !ok {
+		t.Fatal("module firewall is not registered")
+	}
+	if m.Category() != "network" {
+		t.Errorf("firewall category = %q, want network", m.Category())
+	}
+	for _, group := range []string{"all", "network", "triage"} {
+		if members, _ := registry.GroupMembers(group); !slices.Contains(members, "firewall") {
+			t.Errorf("group %q lacks firewall", group)
+		}
+	}
+	for _, group := range []string{"live", "forensic/persistence", "forensic/peripherals"} {
+		if members, _ := registry.GroupMembers(group); slices.Contains(members, "firewall") {
+			t.Errorf("group %q has firewall, want none", group)
+		}
 	}
 }

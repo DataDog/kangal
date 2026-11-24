@@ -1,13 +1,10 @@
----
-new: true
----
 # Authorization Plugins
 
 **Category**: system<br>
 **Evidence type**: Directory enumeration + codesign + SQLite (authorization database)<br>
 **Default paths**: `/Library/Security/SecurityAgentPlugins/`, `/System/Library/CoreServices/SecurityAgentPlugins/`, `/var/db/auth.db`, `/System/Library/Security/authorization.plist`<br>
 **Source code**: `internal/modules/system/authorization_plugins.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -57,11 +54,11 @@ One plugin label whose bundle lookup failed. `plugin` is the label, `path` is th
 
 ### `collection_error`
 
-One failed whole source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
+One failed whole source, in the standard [`collection_error` shape](../output/status-record.md): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 
@@ -210,8 +207,7 @@ True for the system directory; not signature verification.
 `true` for Apple's SIP-protected baseline
 (`/System/Library/CoreServices/SecurityAgentPlugins/`), `false` for the
 root-writable `/Library/Security/SecurityAgentPlugins/`. Location-based, not
-signature-based — check `signing_status` for the reported signing metadata,
-not a verified signature verdict.
+signature-based — check `signing_status` for the signing classification.
 
 ### `data.entry_type`
 
@@ -230,12 +226,7 @@ Non-bundle entries do not carry an installed-plugin `join_state`.
 
 **Source:** Lstat
 
-Metadata in this reference; Kangal does not include this field on unreadable-entry records.
-
-Standard file metadata map (path, mode, size, uid, gid, owner_user,
-owner_group, mod_time, birth_time, hostname). `birth_time` is omitted when
-the filesystem does not report one. For symlink entries, `file.symlink_target` appears only when the link text was read and is not empty.
-A missing link target does not mean that the entry is not a symlink.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from its `lstat`. Unreadable-entry records do not have this field. For a symbolic link, `symlink_target` is `null` when Kangal could not read the link text.
 
 ### `data.integrity_issues`
 
@@ -265,12 +256,31 @@ Kangal includes this field for non-bundle files and directories.
 
 Signing classification; only for real bundle directories.
 
-One of `signed-apple` (Apple platform signing leaf), `signed-third-party`
-(any other authority chain, e.g. Developer ID), `adhoc`, `unsigned`, or
-`signing-check-failed`. Strict enum for filtering; a signal, not a verdict.
-These statuses are **embedded signature metadata, not integrity verdicts**:
-`codesign --display` does not cryptographically verify the bundle, so a
-bundle modified after signing still reports the status it was signed with.
+One of `signed-apple` (Apple platform signing leaf that satisfies the Apple
+anchor), `signed-third-party` (any other authority chain, e.g. Developer ID),
+`signed-invalid` (Apple platform signing leaf with a signature that was
+changed after signing), `adhoc`, `unsigned`, or `signing-check-failed`. Strict enum for filtering; a
+signal, not a verdict.
+`signed-apple` comes from `codesign --verify` and then
+`codesign --verify -R=anchor apple`. Kangal runs this check only when the
+leaf authority is `Apple Software Signing`, `macOS Software Signing` or
+`Software Signing` (exact match). `codesign --display` does not validate the
+chain, so a self-signed certificate can have one of these names. A bundle
+with such a name and a valid signature that does not satisfy the Apple anchor
+is `signed-third-party`. When `codesign --verify` says that the code or the
+signature was changed after signing, or that a sealed resource is missing or
+not valid, the status is `signed-invalid`. This is a result of the check, not
+a failed check, so `signing_failed_count` does not count it. When
+`codesign --verify` says that the bundle has no signature, the status is
+`unsigned`. Only when the Apple anchor check failed, for example on a timeout,
+on `codesign` output that was too long or on a bundle that changed during the
+check, is the status `signing-check-failed`. Then `signing_detail` has the
+error and the `codesign` output that Kangal read. This failure does not set
+`evidence_partial`. See [`data.apple_signature_status`](#dataapple_signature_status-dataapple_signature_diagnostic).
+The other statuses are **embedded signature metadata, not integrity
+verdicts**: `codesign --display` does not cryptographically verify the
+bundle, so a bundle modified after signing still reports the status it was
+signed with.
 `unsigned` is reported only when the codesign assessment itself said so; an
 error joined with a directory-integrity failure stays
 `signing-check-failed` with the full `signing_detail`.
@@ -279,7 +289,13 @@ error joined with a directory-integrity failure stays
 
 **Source:** Collector
 
-False on every real bundle record, including unsigned and failed-inspection results. This module does not do cryptographic signature verification.
+On every real bundle record. `true` only when Kangal ran the Apple anchor check (`codesign --verify` and `codesign --verify -R=anchor apple`) and the bundle passed it. Then `signing_status` is `signed-apple`. `false` on all other bundle records, including `signed-invalid`, unsigned and failed-inspection results. A `false` value means that the bundle did not pass the Apple anchor check. When `apple_signature_status` is present, the check ran, and that key holds its result (for example `invalid` for a modified signature). When it is absent, the record has only the `codesign --display` metadata, which is not a cryptographic check. See [`data.signing_status`](#datasigning_status).
+
+### `data.apple_signature_status`, `data.apple_signature_diagnostic`
+
+**Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
+
+The result of the Apple anchor check. Kangal runs this check only for a bundle with an Apple platform leaf name. `apple_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or not valid), `unsigned` or `unknown` (the check failed). `apple_signature_diagnostic` is the `codesign` output. It is present only when `codesign` gave output. After a failed check, `signing_detail` has the error and the `codesign` output that Kangal read. Both keys are absent when Kangal did not run the check.
 
 ### `data.signing_source`
 
@@ -293,9 +309,10 @@ Command provenance, usually `codesign --display --verbose=4`. Kangal does not in
 
 Kangal includes this field only when the result is not empty.
 
-Present on `signing-check-failed` and `unsigned`: why codesign could not
+Present on `signing-check-failed` and on `unsigned` from `codesign --display`: why codesign could not
 conclude — or concluded unsigned — including any joined
-directory-integrity failure.
+directory-integrity failure. After a failed Apple anchor check, it also has
+the `codesign` output that Kangal read.
 
 ### `data.bundle_identifier`
 
@@ -504,7 +521,7 @@ Status only. Symlink entries.
 
 **Source:** Collection counters
 
-Status only. Bundle signing checks that failed. Code signing is enrichment, so this counter does not set `partial`. The `plugin` record keeps the error in `signing_detail`.
+Status only. Bundle signing checks that failed. A `signed-invalid` result is not a failed check, so this counter does not count it. Code signing is enrichment, so this counter does not set `partial`. The `plugin` record keeps the error in `signing_detail`.
 
 ### `data.entry_read_errors`
 
@@ -583,72 +600,6 @@ Status only. Successfully read labels. Kangal does not include this field when e
 **Source:** Source diagnostics
 
 Status only. Kangal includes this field when not empty; shapes below.
-
-### `data.file.path`
-
-**Source:** Lstat / owner lookup
-
-File path.
-
-### `data.file.mode`
-
-**Source:** Lstat / owner lookup
-
-File permissions in octal text.
-
-### `data.file.mod_time`
-
-**Source:** Lstat / owner lookup
-
-File modification timestamp.
-
-### `data.file.owner_user`
-
-**Source:** Lstat / owner lookup
-
-Owner user name.
-
-### `data.file.owner_group`
-
-**Source:** Lstat / owner lookup
-
-Owner group name.
-
-### `data.file.hostname`
-
-**Source:** Lstat / owner lookup
-
-Host name.
-
-### `data.file.size`
-
-**Source:** Lstat / owner lookup
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Lstat / owner lookup
-
-Numeric owner user ID.
-
-### `data.file.gid`
-
-**Source:** Lstat / owner lookup
-
-Numeric owner group ID.
-
-### `data.file.birth_time`
-
-**Source:** Lstat / owner lookup
-
-Birth timestamp, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Lstat / owner lookup
-
-Link text, only when read and not empty.
 
 ### `data.mechanism_refs[]`
 
@@ -1142,20 +1093,35 @@ right. First-party bundle; hostname anonymised:
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
+    "apple_signature_status": "apple",
     "bundle_identifier": "com.apple.securityAgentPlugins.CryptoTokenKit",
     "coverage_mode": "full",
     "entry_type": "bundle",
     "file": {
-      "birth_time": "2026-08-13T02:51:55Z",
-      "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2026-08-13T02:51:55Z",
-      "mode": "0755",
-      "owner_group": "wheel",
-      "owner_user": "root",
       "path": "/System/Library/CoreServices/SecurityAgentPlugins/CryptoTokenKit.bundle",
-      "size": 96,
-      "uid": 0
+      "source": "lstat",
+      "object_type": "directory",
+      "mode": 16877,
+      "access_mask": 493,
+      "uid": 0,
+      "gid": 0,
+      "owner_user": "root",
+      "owner_group": "wheel",
+      "device": 16777231,
+      "inode": 1152921500312100092,
+      "link_count": 3,
+      "logical_size": 96,
+      "flags": 524288,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-08-13T02:51:55Z",
+      "modified_time_raw": "1786589515.000000000",
+      "changed_time": "2026-08-13T02:51:55Z",
+      "changed_time_raw": "1786589515.000000000",
+      "accessed_time": "2026-08-13T02:51:55Z",
+      "accessed_time_raw": "1786589515.000000000",
+      "birth_time": "2026-08-13T02:51:55Z",
+      "birth_time_raw": "1786589515.000000000"
     },
     "first_party": true,
     "join_state": "referenced",
@@ -1221,7 +1187,7 @@ right. First-party bundle; hostname anonymised:
     ],
     "signing_source": "codesign --display --verbose=4",
     "signing_status": "signed-apple",
-    "signing_verified": false
+    "signing_verified": true
   }
 }
 ```

@@ -414,7 +414,7 @@ func inspectNPMCandidate(
 		data["resolved_package_path"] = access.resolvedTargetPath
 		data["target_followed"] = true
 	}
-	addNPMDirectoryMetadata(data, access.directoryBefore)
+	data["file"] = npmDirectoryFileObject(access)
 	username := npmUsername(access.directoryBefore.UID, usernames)
 
 	isDependency, installedByPath := npmDependencyContext(candidate, anchor)
@@ -931,9 +931,7 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"symlink_target",
 		"resolved_package_path",
 		"target_followed",
-		"dir_created",
-		"dir_modified",
-		"directory_identity",
+		"file",
 		"is_dependency",
 		"installed_by",
 		"installed_by_lookup_error",
@@ -1121,17 +1119,31 @@ func npmIdentityFromStat(stat unix.Stat_t) collection.FileIdentity {
 	}
 }
 
-func addNPMDirectoryMetadata(data map[string]any, identity collection.FileIdentity) {
-	data["dir_created"] = time.Unix(identity.BTimeSec, identity.BTimeNsec).UTC().Format(time.RFC3339Nano)
-	data["dir_modified"] = time.Unix(identity.MTimeSec, identity.MTimeNsec).UTC().Format(time.RFC3339Nano)
-	data["directory_identity"] = npmIdentityData(identity)
-}
+// npmStatFields are the metadata fields of an fstat: every field except the
+// Darwin write generation and the vnode type (the mode has the type bits).
+const npmStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+	collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+	collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+	collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+	collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+	collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+	collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
 
-func npmIdentityData(i collection.FileIdentity) map[string]any {
-	return map[string]any{"device": i.Device, "inode": i.Inode, "generation": i.Generation, "mode": i.Mode,
-		"link_count": i.LinkCount, "uid": i.UID, "gid": i.GID, "size": i.Size, "flags": i.Flags,
-		"atime_sec": i.ATimeSec, "atime_nsec": i.ATimeNsec, "mtime_sec": i.MTimeSec, "mtime_nsec": i.MTimeNsec,
-		"ctime_sec": i.CTimeSec, "ctime_nsec": i.CTimeNsec, "btime_sec": i.BTimeSec, "btime_nsec": i.BTimeNsec}
+// npmDirectoryFileObject returns the file object of the package directory
+// that the module opened: the fstat of that descriptor (access.directoryBefore).
+// The path is the directory that the descriptor opened: the resolved target
+// of a package symlink, or the package directory of a node_modules anchor.
+func npmDirectoryFileObject(access *npmPackageAccess) map[string]any {
+	path := access.displayPath
+	if access.symlink {
+		path = access.resolvedTargetPath
+	}
+	metadata, err := collection.NewFilesystemMetadata(collection.FileSourceFstat, access.directoryBefore, 0, 0, npmStatFields)
+	if err != nil {
+		// The source is set and the fields are valid, so this does not occur.
+		return collection.FileObjectNotObserved(path)
+	}
+	return collection.FileObject(path, collection.FileSourceFstat, metadata, collection.FileObjectOptions{})
 }
 
 func npmUsername(uid uint32, cache *npmBoundedCache[string]) string {

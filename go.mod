@@ -3,6 +3,7 @@ module github.com/DataDog/kangal
 go 1.27.4
 
 require (
+	github.com/golang/snappy v0.0.4
 	github.com/google/uuid v1.6.0
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2

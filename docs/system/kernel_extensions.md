@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + `kmutil showloaded` + KextPolicy SQLite + codesign/notarization<br>
 **Default paths**: `/Library/Extensions`, `/Library/StagedExtensions`, `/System/Library/Extensions`<br>
 **Source code**: `internal/modules/system/kernel_extensions.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -34,7 +34,7 @@ One extension bundle with file, plist, load, policy, and assessment evidence.
 
 ### Stat-failure placeholder
 
-One bundle whose metadata could not be read. The record keeps the failure and null source fields, and has `evidence_partial: true`.
+One bundle whose metadata could not be read. The record keeps the failure and null source fields, a `not_observed` file object in `data.file`, and has `evidence_partial: true`.
 
 ### Policy anomaly record
 
@@ -42,7 +42,7 @@ One policy row with a scan error or unusable bundle identifier. Its data contain
 
 ### `collection_error`
 
-One failed source, in the standard [`collection_error` shape](../ARCHITECTURE.md#status-record). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
+One failed source, in the standard [`collection_error` shape](../output/status-record.md). `data.source` is `kmutil`, the scan directory or the KextPolicy database path. `data.path` is the source path (`/usr/bin/kmutil` for `kmutil`).
 
 `data.error` starts with the stage:
 
@@ -71,7 +71,7 @@ One bundle path that Kangal does not collect, because it resolves to a bundle th
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 
@@ -112,7 +112,7 @@ Devices and FIFOs cause a read error without a content read.
 Failed reads keep the available prefix. Failed parses keep all bytes read.
 When the decoded plist makes the record too large, Kangal sets `plist` to `null`
 and keeps the file bytes instead. Large records use
-[linked chunk events](../ARCHITECTURE.md#large-output-records).
+[linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -194,9 +194,9 @@ Command or missing-ID diagnostic. `null` when no error applies. A stat placehold
 
 ### `data.file`
 
-**Source:** Bundle-path `Lstat`
+**Source:** Bundle-path `lstat`
 
-Bundle path metadata. `null` on stat failure. See File metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle path, from its `lstat`. A stat-failure placeholder has an object with `source: not_observed`.
 
 ### `data.signing`
 
@@ -234,6 +234,12 @@ Each `data.mdm_approval[]` item is a source row. Collected source policy rows. K
 
 Inner executable data. `null` if `CFBundleExecutable` is missing, empty, or rejected for a separator or `..`.
 
+### `data.binary_file`
+
+**Source:** Validated `CFBundleExecutable`, `fstat` of the descriptor that the shared SHA-1 service opened
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the inner executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. When the observation fails, the object has `source: not_observed` and `data.binary.stat_error` has the error. `null` when `data.binary` is `null`.
+
 ### `data.plist`
 
 **Source:** Full decoded `Info.plist`
@@ -257,72 +263,6 @@ Plist read/decode error. Otherwise `null`.
 **Source:** Bundle-path `Lstat`
 
 Only on a bundle stat failure placeholder. An access change or deletion can cause this error. It does not show a rootkit.
-
-### `data.file.path`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Path of the observed file. Included when file metadata is available.
-
-### `data.file.mode`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-File mode bits. Included when file metadata is available.
-
-### `data.file.hostname`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Host name for the metadata observation. Included when file metadata is available.
-
-### `data.file.size`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-File size in bytes. Included when file metadata is available.
-
-### `data.file.uid`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Numeric file-owner user ID. Included when file metadata is available.
-
-### `data.file.gid`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Numeric file-owner group ID. Included when file metadata is available.
-
-### `data.file.owner_user`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Included when file metadata is available.
-
-### `data.file.owner_group`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Included when file metadata is available.
-
-### `data.file.mod_time`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-UTC RFC3339Nano modification time. Always. Included when file metadata is available.
-
-### `data.file.birth_time`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-UTC RFC3339Nano creation time. Only if available.
-
-### `data.file.symlink_target`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
 
 ### `data.signing.signed`
 
@@ -419,18 +359,6 @@ Assessment diagnostic, when non-empty.
 **Source:** Validated `CFBundleExecutable` and shared executable services
 
 Attempted executable path. Always in a non-null object.
-
-### `data.binary.size`
-
-**Source:** Validated `CFBundleExecutable` and shared executable services
-
-File bytes. Only when greater than zero.
-
-### `data.binary.sha1`
-
-**Source:** Validated `CFBundleExecutable` and shared executable services
-
-SHA-1 hex digest. Only when available.
 
 ### `data.binary.stat_error`
 
@@ -630,7 +558,14 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 **Source:** Plist read or parse error, or bundle-path `Lstat`
 
 `true` when Kangal cannot read or parse the full plist, and on a stat-failure placeholder.
+An `Info.plist` that does not exist does not set this field: see `data.bundle_incomplete`.
 Splitting a full record into chunks does not set this field.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist file open and bundle `Lstat`
+
+`true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact, not lost evidence, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
 
 ### `data.plist_truncated`
 
@@ -680,16 +615,30 @@ The excerpts do not show all fields, such as `collection_id`.
     "load_status": "loaded",
     "kmutil_error": null,
     "file": {
+      "access_mask": 493,
+      "accessed_time": "2026-01-15T09:03:44Z",
+      "accessed_time_raw": "1768467824.000000000",
       "birth_time": "2026-01-15T09:03:44Z",
+      "birth_time_raw": "1768467824.000000000",
+      "changed_time": "2026-01-15T09:03:44Z",
+      "changed_time_raw": "1768467824.000000000",
+      "device": 16777234,
+      "flags": 0,
       "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2026-01-15T09:03:44Z",
-      "mode": "0755",
+      "inode": 13539565,
+      "link_count": 3,
+      "logical_size": 96,
+      "mode": 16877,
+      "modified_time": "2026-01-15T09:03:44Z",
+      "modified_time_raw": "1768467824.000000000",
+      "object_type": "directory",
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/Library/Extensions/com.vendor.SensorKext.kext",
-      "size": 4096,
-      "uid": 0
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
     "signing": {
       "signed": true,
@@ -714,7 +663,10 @@ The excerpts do not show all fields, such as `collection_id`.
       "wired": "0x12000",
       "version": "4.2.1",
       "uuid": "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
-      "linked_against": ["com.apple.kpi.bsd", "com.apple.kpi.iokit"],
+      "linked_against": [
+        "com.apple.kpi.bsd",
+        "com.apple.kpi.iokit"
+      ],
       "source": "kmutil showloaded",
       "load_time_note": "macOS exposes no per-kext load timestamp"
     },
@@ -733,8 +685,6 @@ The excerpts do not show all fields, such as `collection_id`.
     "mdm_approval": [],
     "binary": {
       "path": "/Library/Extensions/com.vendor.SensorKext.kext/Contents/MacOS/SensorKext",
-      "size": 98304,
-      "sha1": "a3f5d2e1b4c7890f2a3d4e5f6a7b8c9d0e1f2a3b",
       "signing": {
         "signed": true,
         "authorities": [
@@ -746,6 +696,33 @@ The excerpts do not show all fields, such as `collection_id`.
         "team_id": "TEAMID12345",
         "source": "codesign --display --verbose=4"
       }
+    },
+    "binary_file": {
+      "access_mask": 493,
+      "accessed_time": "2026-01-15T09:03:44Z",
+      "accessed_time_raw": "1768467824.000000000",
+      "birth_time": "2026-01-15T09:03:44Z",
+      "birth_time_raw": "1768467824.000000000",
+      "changed_time": "2026-01-15T09:03:44Z",
+      "changed_time_raw": "1768467824.000000000",
+      "device": 16777234,
+      "flags": 0,
+      "gid": 0,
+      "inode": 3655832,
+      "link_count": 1,
+      "logical_size": 98304,
+      "mode": 33261,
+      "modified_time": "2026-01-15T09:03:44Z",
+      "modified_time_raw": "1768467824.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/Extensions/com.vendor.SensorKext.kext/Contents/MacOS/SensorKext",
+      "sha1": "a3f5d2e1b4c7890f2a3d4e5f6a7b8c9d0e1f2a3b",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
     "plist": {
       "CFBundleExecutable": "SensorKext",

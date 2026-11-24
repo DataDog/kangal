@@ -562,8 +562,10 @@ func TestKernelExtensionsDataFields(t *testing.T) {
 	}
 
 	// File metadata present.
-	if data["file"] == nil {
-		t.Errorf(`Data["file"] = nil, want non-nil map`)
+	file, _ := data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "file", file)
+	if file["source"] != "lstat" || file["object_type"] != "directory" {
+		t.Errorf("file = %#v, want the lstat object of the bundle directory", file)
 	}
 
 	// Signing and notarization present (even if empty from stubs).
@@ -689,6 +691,10 @@ func TestKernelExtensionsMissingPlist(t *testing.T) {
 	}
 	if data["bundle_id"] != "" {
 		t.Errorf("bundle_id should be empty without plist, got %v", data["bundle_id"])
+	}
+	// A missing Info.plist is an observed fact, not lost evidence.
+	if data["evidence_partial"] == true || data["bundle_incomplete"] != true || data["load_status"] != "unknown" {
+		t.Errorf("evidence_partial = %v, want not true; bundle_incomplete = %v, want true; load_status = %v, want unknown", data["evidence_partial"], data["bundle_incomplete"], data["load_status"])
 	}
 }
 
@@ -921,6 +927,16 @@ func TestKextRecordBundleReadsUseCanonicalBundlePath(t *testing.T) {
 	if binPath, _ := binary["path"].(string); binPath != filepath.Join(canonical, "Contents", "MacOS", "GenA") {
 		t.Fatalf("binary path = %q, want the canonical generation-a executable", binPath)
 	}
+	binaryFile, _ := data["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", binaryFile, "sha1")
+	if binaryFile["path"] != filepath.Join(canonical, "Contents", "MacOS", "GenA") || binaryFile["source"] != "fstat" {
+		t.Fatalf("binary_file = %#v, want the fstat object of the canonical generation-a executable", binaryFile)
+	}
+	for _, key := range []string{"size", "sha1"} {
+		if value, ok := binary[key]; ok {
+			t.Errorf("binary[%q] = %v, want the key only in binary_file", key, value)
+		}
+	}
 	if !slices.Equal(handles.CodeSign.BundleCalls, []string{canonical}) {
 		t.Fatalf("bundle code-sign calls = %#v, want only %q", handles.CodeSign.BundleCalls, canonical)
 	}
@@ -1109,7 +1125,7 @@ func verifyKextRecord(t *testing.T, rec types.Record) {
 		"bundle_id", "bundle_name", "bundle_version", "path", "tag", "load_status", "kmutil_error",
 		"file", "signing", "notarization",
 		"kmutil", "user_approval", "mdm_approval",
-		"binary", "plist", "plist_sha1", "plist_error",
+		"binary", "binary_file", "plist", "plist_sha1", "plist_error",
 	} {
 		if _, ok := rec.Data[key]; !ok {
 			t.Errorf("Record.Data missing key %q; present keys: %v", key, sortedKeys(rec.Data))
@@ -2102,6 +2118,14 @@ func TestKernelExtensionsStatPlaceholderIsEvidencePartial(t *testing.T) {
 	}
 	if got[0].Data["stat_error"] == nil || got[0].Data["evidence_partial"] != true {
 		t.Errorf("placeholder data = %v, want stat_error and evidence_partial true", got[0].Data)
+	}
+	file, _ := got[0].Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "placeholder file", file)
+	if file["path"] != missing || file["source"] != "not_observed" {
+		t.Errorf("placeholder file = %#v, want the not_observed object of %s", file, missing)
+	}
+	if value, ok := got[0].Data["binary_file"]; !ok || value != nil {
+		t.Errorf("placeholder binary_file = %#v (present %v), want null", value, ok)
 	}
 	// OUT-1, OUT-2: the run hostname and the run collection time; the event
 	// time is never zero.

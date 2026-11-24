@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -161,9 +162,14 @@ func TestRecordSidecarCopyErrorsExcludesLinks(t *testing.T) {
 			if !tc.partial {
 				rec := recs[0]
 				if status["symlinks_excluded"] != 1 || status["sidecar_copy_errors"] != 0 || rec.Data["record_kind"] != collection.ExcludedRecordKind ||
-					rec.Data["symlink_target"] != "target" || rec.Data["reason"] != SymlinkExcludedReason || rec.Username != "user" || rec.Data["extra"] != 1 {
+					rec.Data["reason"] != SymlinkExcludedReason || rec.Username != "user" || rec.Data["extra"] != 1 {
 					t.Errorf("records = %v, want one excluded_entry for the link", recs)
 				}
+				file := browsertest.RequireFileObject(t, rec.Data["file"], link, collection.FileSourceLstat, "symlink")
+				if file["symlink_target"] != "target" || file["logical_size"] != fi.Size() {
+					t.Errorf("file = %v, want the link target and the Lstat size of the link", file)
+				}
+				browsertest.RequireNoKeys(t, rec.Data, "symlink_target", "link_mode", "link_mod_time", "link_size_bytes")
 			} else if status["sidecar_copy_errors"] != 1 || status["symlinks_excluded"] != 0 {
 				t.Errorf("status = %v, want sidecar_copy_errors 1", status)
 			}

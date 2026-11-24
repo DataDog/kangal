@@ -36,7 +36,10 @@ Review the requested docs target plus required context:
   `docs/assets/collection-lazy-concurrency.svg`,
   `docs/assets/collection-output.svg`,
   `docs/assets/filesystem-timeline-scope.svg`,
-  `docs/assets/filesystem-timeline-stream.svg`, `docs/index.md`,
+  `docs/assets/filesystem-timeline-stream.svg`, `docs/guide/quick-start.md`,
+  `docs/guide/modules-and-groups.md`, `docs/guide/output.md`, `docs/output/coverage.md`,
+  `docs/output/status-record.md`, `docs/output/collection-manifest.md`,
+  `docs/output/record-schema.md`,
   `ai-runbooks/references/kangal-collection-orchestration.md` with every file
   in `ai-runbooks/references/kangal-collection-orchestration/`, and the module
   implementation/testing skills

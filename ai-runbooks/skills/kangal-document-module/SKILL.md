@@ -105,7 +105,7 @@ definitions and detailed status conditions in Field reference.>
 
 ### `collection_status`
 
-The last record of the module. It uses the standard fields of the [status record](<../ per directory level>ARCHITECTURE.md#status-record).
+The last record of the module. It uses the standard fields of the [status record](<../ per directory level>output/status-record.md).
 
 This module adds: <each status field that the module adds, as a link to its
 Field reference entry, for example [`data.parse_errors`](#dataparse_errors)>.
@@ -248,19 +248,23 @@ other `<stage>_error` keys, raw-evidence and `_truncated` keys,
 `<container>_values`), taken from the module source and tests. Document a
 source container by its key and its known source keys, and state that other
 source keys are kept verbatim; a nested source key needs no entry of its own.
+Document a file object as one `data.file` or `data.<role>_file` entry with a
+one-line meaning and a link to the shared
+[file metadata object](../../../docs/output/record-schema.md#file-metadata-object)
+section; do not repeat its keys.
 Remove a documented field the module cannot emit.
 
 #### Status record fields
 
-The [status record](../../../docs/ARCHITECTURE.md#status-record) section of
-`docs/ARCHITECTURE.md` owns the standard status fields and the
-`collection_error` and `excluded_entry` fields. The "Status keys" tables in
-the [Shared Darwin filesystem walker](../../../docs/ARCHITECTURE.md#shared-darwin-filesystem-walker)
-and [Shared Unified Log provider](../../../docs/ARCHITECTURE.md#shared-unified-log-provider)
+The [status record](../../../docs/output/status-record.md) page,
+`docs/output/status-record.md`, owns the standard status fields and the
+`collection_error` and `excluded_entry` fields. The tables in its
+[Filesystem walker status keys](../../../docs/output/status-record.md#filesystem-walker-status-keys)
+and [Unified Log status keys](../../../docs/output/status-record.md#unified-log-status-keys)
 sections own the walker and Unified Log key sets. The module page does not
 repeat them. Its sections for these three kinds each give one sentence
-and a link to that section (`../ARCHITECTURE.md#status-record`, or
-`../../ARCHITECTURE.md#status-record` one level deeper). Then they list only
+and a link to that section (`../output/status-record.md`, or
+`../../output/status-record.md` one level deeper). Then they list only
 the module's own status fields (each in Field reference), its sources with
 their `source_errors` keys, or its reasons. Call a record incomplete only
 when it has `evidence_partial: true`.
@@ -396,30 +400,35 @@ criteria are in
 
 After creating the documentation file, add it to the `nav` section in `mkdocs.yml` at the project root. Without this, the page will not appear in the site navigation.
 
-Find the category section in `nav` and add the new entry in alphabetical order within that section:
+Find the category section under `Modules` in `nav` and add the new entry in alphabetical order within that section:
 
 ```yaml
 nav:
     - Overview: index.md
     # ...
-    - Browser:
-      - Chrome History: browser/chrome/history.md
-      - Safari Downloads: browser/safari/downloads.md
-      - Safari Extensions: browser/safari/extensions.md
-      - Safari History: browser/safari/history.md
-      - Safari Notifications: browser/safari/notifications.md
-      - <New Module Name>: browser/<subcategory>/<module>.md    # <-- add here
-    - System:
-      - Launch Items: system/launch_items.md
-    - Packages:
-      - npm: packages/npm.md
+    - Modules:
+      # ...
+      - Browser:
+        - Chrome History: browser/chrome/history.md
+        - Safari Downloads: browser/safari/downloads.md
+        - Safari Extensions: browser/safari/extensions.md
+        - Safari History: browser/safari/history.md
+        - Safari Notifications: browser/safari/notifications.md
+        - <New Module Name>: browser/<subcategory>/<module>.md    # <-- add here
+      # ...
+      - Packages:
+        - npm: packages/npm.md
+      - System:
+        - Launch Items: system/launch_items.md
+        # ...
+    - Contributing:
       # ...
 ```
 
 **Rules:**
 - The nav label is the human-readable display name (e.g., `Safari History`, `Launch Items`, `npm`)
 - The path is relative to `docs/`
-- If the category section doesn't exist yet, create it in the nav matching the module's `Category()` value
+- If the category section doesn't exist yet, create it under `Modules` in the nav, with the name of the module's `Category()` value
 - Keep entries alphabetically sorted within each category section
 
 ## Verification Checklist

@@ -5,6 +5,7 @@ package collection
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -294,4 +295,28 @@ func (r *Run) UnifiedLog(moduleName string) (UnifiedLogHandle, error) {
 		return nil, fmt.Errorf("shared Unified Log stream for module %q is unavailable", moduleName)
 	}
 	return handle, nil
+}
+
+// UnifiedLogFailure returns the failed phases of a shared log show source as
+// OUT-7 `<phase>: <error>` text, or consumeErr when the summary records none.
+// It returns nil when the source completed.
+func UnifiedLogFailure(summary UnifiedLogSummary, consumeErr error) error {
+	var failures []error
+	for _, phase := range []struct {
+		name    string
+		message string
+	}{
+		{name: "prepare", message: summary.PrepareError},
+		{name: "start", message: summary.StartError},
+		{name: "read", message: summary.ReadError},
+		{name: "wait", message: summary.WaitError},
+	} {
+		if phase.message != "" {
+			failures = append(failures, fmt.Errorf("%s: %s", phase.name, phase.message))
+		}
+	}
+	if len(failures) == 0 {
+		return consumeErr
+	}
+	return errors.Join(failures...)
 }

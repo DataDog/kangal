@@ -1,6 +1,3 @@
----
-alpha: true
----
 # VS Code extensions
 
 **Category**: Apps<br>
@@ -41,16 +38,15 @@ One record for each failed source. The run continues with the next source. Sourc
 - `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure or for a file above the read limit.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
-- `content_file_size`: the file size in bytes. It is present only when `extensions.json` is larger than the read limit of 8 MiB.
+- `content_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. It is present only when `extensions.json` is larger than the read limit of 8 MiB. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 - `content_truncated`: `true` when `extensions.json` is larger than the read limit. `content_base64` then holds the first 8 MiB only.
-- `file_mode`: the entry mode, such as `Lrwxr-xr-x`. It is present only when `extensions.json` is a symbolic link or another entry that is not a regular file. Kangal does not read such an entry.
-- `link_target`: the target of a symbolic link `extensions.json`. Kangal does not read the target.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `collection_status`
 
-The module ends with one standard status record. See [Status record](../../ARCHITECTURE.md#status-record) for the standard fields. This module adds:
+The module ends with one standard status record. See [Status record](../../output/status-record.md) for the standard fields. This module adds:
 
 - `homes_count`: the number of candidate home directories.
 - `extensions_emitted`: the number of extension records.
@@ -64,7 +60,7 @@ The module ends with one standard status record. See [Status record](../../ARCHI
 
 The module copies all manifest keys into `data`, then adds the fields described below.
 Other source keys keep their names and decoded JSON values.
-Collector assignments replace source values with the same names.
+Collector assignments replace source values with the same names. The one exception is a top-level `file` key: its value is kept in `data.manifest_file_key`.
 Index matching is case-sensitive and uses `identifier.id` with the computed extension identifier.
 
 A matching index entry replaces both `vscode_metadata` and `__metadata` with the same full object.
@@ -75,7 +71,7 @@ The types below distinguish these source values from collector values.
 
 The module interprets numeric `metadata.installedTimestamp` values as Unix milliseconds.
 It formats derived times as UTC RFC3339Nano strings.
-Unavailable directory times use the zero time, `0001-01-01T00:00:00Z`.
+When the stat of the extension directory fails, `data.file` has source `not_observed`. The `event_time` of an extension record then uses the zero time, `0001-01-01T00:00:00Z`.
 
 ## Field reference
 
@@ -87,7 +83,7 @@ The directory owner name. The value is an empty string if file metadata or accou
 
 ### `event_time`
 
-**Source:** Derived — `extensions.json.metadata.installedTimestamp`, `data.dir_created` or `data.dir_modified`
+**Source:** Derived — `extensions.json.metadata.installedTimestamp`, `data.file.birth_time` or `data.file.modified_time`
 
 Canonical event timestamp. Precedence:
 
@@ -117,17 +113,17 @@ For a record with `manifest_error`, unavailable directory timestamps are omitted
 
 Absolute path to the extension directory on disk.
 
-### `data.dir_created`
+### `data.file`
 
-**Source:** Derived — directory creation time (birth time)
+**Source:** Directory metadata (`os.Stat`)
 
-Directory creation timestamp retrieved from the filesystem (birth time) when available. Emitted as UTC RFC3339Nano. May be zero/unavailable on some systems.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object; its value is in `data.manifest_file_key`.
 
-### `data.dir_modified`
+### `data.manifest_file_key`
 
-**Source:** Derived — directory modification time
+**Source:** `package.json` top-level `file` key
 
-Directory modification timestamp from filesystem metadata. Emitted as UTC RFC3339Nano.
+Only when `package.json` has a top-level `file` key: its value, with its JSON type. `data.file` is the file metadata object, so the manifest value moves to this key.
 
 ### `data.extension_id`
 
@@ -169,7 +165,7 @@ The full matching index object. Kangal keeps other source keys unchanged. Known 
 
 **Source:** Derived
 
-Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `dir_created`, `dir_modified`, `extension_id`) and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`. The failure record omits unavailable `dir_created` and `dir_modified` fields.
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `file`, `extension_id`), `manifest_file` and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`.
 
 ### `data.manifest_raw`
 
@@ -185,21 +181,15 @@ Present only when `package.json` is larger than the read limit of 8 MiB. The fir
 
 - `manifest_sha1`: the SHA-1 hex digest of the bytes that Kangal kept.
 - `manifest_original_length`: the number of bytes that Kangal kept.
-- `manifest_file_size`: the file size in bytes.
+- `manifest_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. `manifest_file.logical_size` is the size from the `fstat`. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 - `manifest_truncated`: `true`.
 - `skip_reason`: a sentence that gives the read limit.
 
-### `data.manifest_file_mode`
+### `data.manifest_file`
 
-**Source:** Derived — filesystem metadata
+**Source:** `package.json` metadata
 
-Present only when `package.json` is a symbolic link or another entry that is not a regular file, such as a FIFO. Kangal does not read it. The value is the entry mode, such as `Lrwxr-xr-x` for a link.
-
-### `data.manifest_link_target`
-
-**Source:** Derived — symbolic link
-
-Present only when `package.json` is a symbolic link. The value is the link target as the link stores it. Kangal does not read the target.
+Present only with `manifest_error`. The [file metadata object](../../output/record-schema.md#file-metadata-object) of `package.json`. For a symbolic link or another entry that is not a regular file, such as a FIFO, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry or its target. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 ### `data.evidence_partial`
 
@@ -245,7 +235,7 @@ Contributions the extension makes to VS Code (views, commands, languages, etc.) 
 
 ## Example output
 
-This illustrative record corrects the earlier example structure. Its live provenance is unverified.
+This illustrative record corrects the earlier example structure. The `data.file` object is from a live run on 2026-11-24, with the user name, `uid` and paths changed.
 
 ```json
 {
@@ -304,13 +294,37 @@ This illustrative record corrects the earlier example structure. Its live proven
       "typescript": "^4.0.5",
       "vsce": "^2.15.0"
     },
-    "dir_created": "2024-11-28T11:01:07.163831492Z",
-    "dir_modified": "2024-11-28T11:01:07.182730288Z",
     "displayName": "JSON formatter",
     "engines": {
       "vscode": "^1.44.0"
     },
     "extension_id": "ClemensPeters.format-json",
+    "file": {
+      "path": "/Users/john.doe/.vscode/extensions/clemenspeters.format-json-1.0.3",
+      "source": "stat",
+      "object_type": "directory",
+      "mode": 16877,
+      "access_mask": 493,
+      "uid": 501,
+      "gid": 20,
+      "owner_user": "john.doe",
+      "owner_group": "staff",
+      "device": 16777231,
+      "inode": 11530945,
+      "link_count": 11,
+      "logical_size": 352,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2024-11-28T11:01:07.182730288Z",
+      "modified_time_raw": "1732791667.182730288",
+      "changed_time": "2024-11-28T11:01:07.190588799Z",
+      "changed_time_raw": "1732791667.190588799",
+      "accessed_time": "2024-11-28T11:01:07.191198262Z",
+      "accessed_time_raw": "1732791667.191198262",
+      "birth_time": "2024-11-28T11:01:07.163831492Z",
+      "birth_time_raw": "1732791667.163831492"
+    },
     "galleryBanner": {
       "color": "#C80000",
       "theme": "dark"

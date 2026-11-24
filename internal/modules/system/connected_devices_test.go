@@ -825,6 +825,14 @@ func TestConnectedDevicesDisplayHistory(t *testing.T) {
 	if rec.Data["display_count"] != 2 {
 		t.Errorf("display_count = %v, want 2", rec.Data["display_count"])
 	}
+	if value, ok := rec.Data["source_file_bytes"]; ok {
+		t.Errorf("source_file_bytes = %v, want the size only in file", value)
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "display_history file", file)
+	if file["path"] != path || file["source"] != "fstat" || file["logical_size"] != fi.Size() {
+		t.Errorf("display_history file = %#v, want the fstat object of %s", file, path)
+	}
 	displays, ok := rec.Data["displays"].([]map[string]any)
 	if !ok {
 		t.Fatalf("displays has type %T, want []map[string]any", rec.Data["displays"])
@@ -1187,7 +1195,7 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 		},
 	}
 
-	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", 123, root, stats, func(r types.Record) error {
+	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
@@ -1225,7 +1233,7 @@ func TestConnectedDevicesDisplayHistoryOversizeRecordIsBounded(t *testing.T) {
 	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	mtime := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
-	err := (connectedDevicesModule{}).emitSizedHistoryRecord(at, mtime, "/tmp/display-history.plist", map[string]any{
+	err := (connectedDevicesModule{}).emitSizedHistoryRecord(at, mtime, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), map[string]any{
 		"record_kind": "display_history_config",
 		"oversized":   strings.Repeat("A", maxRecordEncodedBytes),
 	}, stats, func(r types.Record) error {
@@ -1290,8 +1298,13 @@ func TestConnectedDevicesDisplayHistoryRejectsSymlink(t *testing.T) {
 	if !cdHasSourceFailure(recs, linkPath) {
 		t.Fatalf("expected collection_error for symlinked display-history plist, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	if rec, ok := cdSourceEvidence(recs, linkPath); !ok || rec.Data["integrity_issues"] == nil {
+	rec, ok := cdSourceEvidence(recs, linkPath)
+	if !ok || rec.Data["integrity_issues"] == nil {
 		t.Fatalf("source_evidence missing integrity_issues: %v", rec.Data)
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	if file["object_type"] != "symlink" || file["symlink_target"] != realPath {
+		t.Errorf("file object_type, symlink_target = %#v, %#v; want symlink and the link text %s", file["object_type"], file["symlink_target"], realPath)
 	}
 }
 
@@ -1316,6 +1329,9 @@ func TestConnectedDevicesDisplayHistoryRejectsNonRegularPath(t *testing.T) {
 		t.Fatalf("expected collection_error for non-regular display-history path, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
 	rec, _ := cdSourceEvidence(recs, path)
+	if file, _ := rec.Data["file"].(map[string]any); file["source"] != "lstat" || file["object_type"] != "directory" {
+		t.Errorf("file = %#v, want the lstat object of the directory", rec.Data["file"])
+	}
 	issues, ok := rec.Data["integrity_issues"].([]string)
 	if !ok || !slices.Contains(issues, "source_not_regular_file") {
 		t.Fatalf("integrity_issues = %T %v, want source_not_regular_file", rec.Data["integrity_issues"], rec.Data["integrity_issues"])
@@ -1350,11 +1366,18 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *
 		if rec.EventTime.Before(at) || rec.EventTime.Equal(mtime) {
 			t.Fatalf("oversized source source_evidence event_time = %v, want collection time", rec.EventTime)
 		}
-		if rec.Data["source_mtime"] != mtime.Format(time.RFC3339Nano) {
-			t.Fatalf("source_mtime = %v, want %s", rec.Data["source_mtime"], mtime.Format(time.RFC3339Nano))
+		file, _ := rec.Data["file"].(map[string]any)
+		assertSystemFileObjectKeys(t, "source_evidence file", file)
+		if file["modified_time"] != mtime.Format(time.RFC3339Nano) || file["source"] != "fstat" {
+			t.Fatalf("file = %v, want the fstat object with modified_time %s", file, mtime.Format(time.RFC3339Nano))
 		}
-		if rec.Data["source_file_bytes"] != int64(largeDisplayHistoryFixtureBytes) {
+		if file["logical_size"] != int64(largeDisplayHistoryFixtureBytes) {
 			t.Fatalf("large source metadata missing: %v", rec.Data)
+		}
+		for _, key := range []string{"source_mtime", "source_file_bytes"} {
+			if value, ok := rec.Data[key]; ok {
+				t.Errorf("%s = %v, want the value only in file", key, value)
+			}
 		}
 		assertFilePrefixPreview(t, rec.Data, "raw", bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes))
 		if rec.Data["evidence_partial"] != true {
@@ -1396,7 +1419,8 @@ func TestConnectedDevicesDisplayHistoryOversizedSourceIsCappedBeforeDecode(t *te
 		t.Fatalf("expected collection_error for oversized display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
 	if rec, ok := cdSourceEvidence(recs, path); ok {
-		if rec.Data["source_file_bytes"] != int64(maxDisplayHistoryBytes+1) || rec.Data["source_file_read_cap"] != maxDisplayHistoryBytes {
+		file, _ := rec.Data["file"].(map[string]any)
+		if file["logical_size"] != int64(maxDisplayHistoryBytes+1) || rec.Data["source_file_read_cap"] != maxDisplayHistoryBytes {
 			t.Fatalf("oversized source metadata missing: %v", rec.Data)
 		}
 		issues, ok := rec.Data["integrity_issues"].([]string)
@@ -1417,7 +1441,7 @@ func TestConnectedDevicesDisplayHistoryReadErrorPreservesRawPrefix(t *testing.T)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	raw := []byte("partial plist bytes")
 	err := (connectedDevicesModule{}).sourceFailure("/tmp/display-history.plist", "/tmp/display-history.plist", "read", errors.New("read failed"), raw,
-		map[string]any{"source_mtime": at.Format(time.RFC3339Nano)}, at, stats, func(r types.Record) error {
+		map[string]any{"file": collection.FileObjectNotObserved("/tmp/display-history.plist")}, at, stats, func(r types.Record) error {
 			recs = append(recs, r)
 			return nil
 		})
@@ -1553,9 +1577,11 @@ func TestConnectedDevicesDisplayHistoryErrorUsesCollectionTime(t *testing.T) {
 		}
 	}
 	rec, ok := cdSourceEvidence(recs, path)
-	if !ok || rec.Data["source_mtime"] != mtime.Format(time.RFC3339Nano) {
-		t.Fatalf("source_mtime = %v, want %s", rec.Data["source_mtime"], mtime.Format(time.RFC3339Nano))
+	file, _ := rec.Data["file"].(map[string]any)
+	if !ok || file["modified_time"] != mtime.Format(time.RFC3339Nano) {
+		t.Fatalf("file = %v, want modified_time %s", rec.Data["file"], mtime.Format(time.RFC3339Nano))
 	}
+	assertSystemFileObjectKeys(t, "source_evidence file", file)
 }
 
 // TestConnectedDevicesSourceIsolation: one failing source emits a

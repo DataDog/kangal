@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Shell Startup Files
 
 **Category**: System<br>
 **Evidence type**: Directory enumeration + file content + source/env-directive resolution<br>
 **Default paths**: per-user `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.zlogin`, `~/.zlogout` (under `$ZDOTDIR`), `~/.bash_profile`, `~/.bash_login`, `~/.bashrc`, `~/.bash_logout`, `~/.profile`, `~/.cshrc`, `~/.tcshrc`, `~/.login`, `~/.logout`; system-wide `/etc/zshenv`, `/etc/zprofile`, `/etc/zshrc`, `/etc/zlogin`, `/etc/zlogout`, `/etc/bashrc`, `/etc/profile`, `/etc/csh.cshrc`, `/etc/csh.login`, `/etc/csh.logout`, `/etc/paths`, `/etc/paths.d/*`, `/etc/profile.d/*`, and `/etc/{zshrc,bashrc,…}_$TERM_PROGRAM` variants; plus any file reached via a `source`/`.` directive.<br>
 **Source code**: `internal/modules/system/shell_startup_files.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -33,7 +30,7 @@ One startup candidate or referenced file. Some paths have a file record although
 
 ### `collection_error`
 
-A whole source that Kangal could not read. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. There are two types:
+A whole source that Kangal could not read. The record has the standard shape of the [status record section](../output/status-record.md): `source`, `error` and an optional `path`. There are two types:
 
 - A home-discovery source failed: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Collection continues with the homes that the other sources give.
 - A path source failed. The source is a home that is not searchable, a directory, a `zshenv` file for the `ZDOTDIR` lookup, or the pattern for the terminal-program variants. `source` and `path` are the path. The error text starts with the stage. See [`data.error`](#dataerror) for the stages.
@@ -48,7 +45,7 @@ A startup directory that is a symbolic link to a file or to no file. A shell doe
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record).
+The last record of each run uses the standard fields of the [status record](../output/status-record.md).
 
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
@@ -59,7 +56,7 @@ This module adds these fields. The [field reference](#field-reference) describes
 - Exclusion and skip counters: `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_excluded`, `symlink_dirs_excluded`, `depth_limit_skipped`, `files_excluded` and `truncated_files_skipped`.
 - Error counters: `read_errors`, `readlink_errors` and `home_read_errors`.
 
-The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../ARCHITECTURE.md#home-discovery)) and these kinds:
+The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../output/coverage.md#home-discovery)) and these kinds:
 
 - `read`: the file record has `read_error`.
 - `readlink`: the link target is unknown.
@@ -72,7 +69,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 ## Data formatting
 
 - **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set) carry no `content_*` fields. UTF-8 content (the normal case) is emitted verbatim in `content_raw`; non-UTF-8 content as `content_base64` with `content_binary: true`. Over the 640 KiB cap, `content_truncated: true` and the hash/content cover only the captured prefix.
-- **Timestamps**: `event_time`, and `file.mod_time` / `file.birth_time`, are RFC3339Nano UTC.
+- **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 ## Field reference
 
@@ -314,79 +311,7 @@ Why Kangal left a directory link out, with the link target. Only `excluded_entry
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Filesystem metadata. Not included on home-level or metadata failures.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Home-level records and metadata failures do not have this field. `sha1` in the object is the same value as `data.content_sha1`, only when Kangal read the whole file and the opened file matched the `lstat`.
 
 ### `data.homes`
 
@@ -633,15 +558,30 @@ Shell startup files persist on disk indefinitely until removed or edited. There 
         "content_size": 77,
         "file": {
             "path": "/Users/john.doe/.privilegesalias",
-            "mode": "0644",
-            "size": 77,
+            "source": "lstat",
+            "object_type": "regular",
+            "mode": 33188,
+            "access_mask": 420,
             "uid": 502,
             "gid": 20,
             "owner_user": "john.doe",
             "owner_group": "staff",
-            "mod_time": "2025-10-20T12:19:04.970973378Z",
+            "device": 16777231,
+            "inode": 140628948,
+            "link_count": 1,
+            "logical_size": 77,
+            "flags": 0,
+            "stat_generation": 0,
+            "write_generation": null,
+            "modified_time": "2025-10-20T12:19:04.970973378Z",
+            "modified_time_raw": "1760962744.970973378",
+            "changed_time": "2025-10-20T12:19:04.970973378Z",
+            "changed_time_raw": "1760962744.970973378",
+            "accessed_time": "2025-10-20T12:19:04.970973378Z",
+            "accessed_time_raw": "1760962744.970973378",
             "birth_time": "2025-10-20T12:19:04.954973298Z",
-            "hostname": "john-mac"
+            "birth_time_raw": "1760962744.954973298",
+            "sha1": "6d056f8dce9029453845083414e9713088d1ef19"
         }
     }
 }

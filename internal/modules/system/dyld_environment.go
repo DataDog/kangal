@@ -281,6 +281,7 @@ func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string,
 	data["path"] = path
 	data["error"] = errMsg
 	data["record_kind"] = "plist_error"
+	data["file"] = meta.toMap()
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
@@ -1234,6 +1235,9 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 		}
 		return data, reasons
 	}
+	// os.Stat follows links, so the object has source stat.
+	file := buildFileMetadata(canon, fi).withSource(collection.FileSourceStat).toMap()
+	data["file"] = file
 	if !fi.Mode().IsRegular() {
 		data["stat_error"] = "path is not a regular file"
 		if fi.IsDir() {
@@ -1243,7 +1247,6 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 		}
 		return data, reasons
 	}
-	data["file"] = buildFileMetadata(canon, fi).toMap()
 
 	reference, err := w.sha1.Observe(ctx, canon)
 	referenceReady := err == nil
@@ -1251,7 +1254,7 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 		var result collection.SHA1Result
 		result, err = w.sha1.Digest(ctx, reference)
 		if err == nil {
-			data["sha1"] = result.Digest
+			file["sha1"] = result.Digest
 		}
 	}
 	if collection.CancelledFailure(ctx, err) {

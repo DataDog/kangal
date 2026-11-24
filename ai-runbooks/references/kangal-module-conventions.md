@@ -28,10 +28,9 @@ deviations that new code must not reuse:
   `CandidateHomes` in `apps/ide/common.go` (`/Users` only) and
   `resolveShellHistoryHomesWith` in `execution/shell_history.go` (`dscl` or a
   filesystem fallback, never merged) for home discovery (use ACQ-6);
-- `fileMetadata.toMap` and `buildFileMetadata` in `system/shared.go`
-  (`os.Readlink`, `mod_time` without `_raw`; use ACQ-2 and FIELD), and its
-  `canonicalPath` (`filepath.EvalSymlinks`; use ACQ-2) and `copyFile` /
-  `copyDBWithSidecars` (`os.Open`, no `O_EXCL`; use ACQ-3);
+- `canonicalPath` in `system/shared.go` (`filepath.EvalSymlinks`; use
+  ACQ-2) and its `copyFile` / `copyDBWithSidecars` (`os.Open`, no `O_EXCL`;
+  use ACQ-3);
 - the `browser` copy helpers `CopyFile` and its sidecar variant (`os.Open`;
   use ACQ-3);
 - `browser.RecordBuilder.BuildRecord` (`time.Now()` per record; use OUT-1);
@@ -39,11 +38,9 @@ deviations that new code must not reuse:
   (pitfall C1; never add one);
 - module-specific prefixes on source keys (for example `hi_`, `hv_`; use
   FIELD);
-- the file-metadata copies in `ai/claude/transcripts.go` and
-  `fileMeta.toMap` in `filesystem/fsevents.go` (`os.Readlink`, `mod_time`;
-  use ACQ-2 and FIELD), and in `transcripts.go` `applyEnvelope` (Kangal keys
-  inside the source map; use FIELD), `candidateHomes` (`/Users` only,
-  basenames, `os.UserHomeDir`; use ACQ-6) and the `testHomeDirs` seam (also in
+- in `ai/claude/transcripts.go`: `applyEnvelope` (Kangal keys inside the
+  source map; use FIELD), `candidateHomes` (`/Users` only, basenames,
+  `os.UserHomeDir`; use ACQ-6) and the `testHomeDirs` seam (also in
   `system/tal_apps_relaunch.go`), whose name carries no stem (use ACQ-8 and
   NAME);
 - `discoverPluginHomes` in `system/plugin_users.go` (basename usernames; use
@@ -113,8 +110,30 @@ Rules:
   (RFC 6901, for example `/items/3/lastUsed`) to an entry with `value_type`
   (`"bytes"`, `"float"` or `"date"`), plus `sha1` and `original_length` of
   the bytes (OUT-6 values), or `error: "out of range"` (OUT-2). This map is
-  the one nested shape FIELD allows. An in-range date stays a date string (RFC 3339
+  the one nested shape that FIELD allows for stand-in details. The file
+  metadata object below is a second fixed shape, for stat facts; FIELD
+  allows both. An in-range date stays a date string (RFC 3339
   with nanoseconds, UTC).
+- File metadata from a stat (an `fstat`, `fstatat`, `lstat` or the shared
+  walker) goes in one file metadata object that `collection.FileObject` or
+  `collection.FileObjectFromInfo` builds. Do not write stat keys by hand or
+  outside the object. Put the object in `file` for the main file of a record,
+  in `<role>_file` for another file of the same record (for example
+  `receipt_file`, `binary_file`), and in `file` of each item of a list. The
+  object has a fixed key set: `path`, `source`, `object_type`, `mode`,
+  `access_mask`, `uid`, `gid`, `owner_user`, `owner_group`, `device`,
+  `inode`, `link_count`, `logical_size`, `flags`, `stat_generation`,
+  `write_generation`, and `<name>_time` with `<name>_time_raw` for
+  `modified`, `changed`, `accessed` and `birth`; conditionally
+  `<name>_time_error`, `symlink_target`, `symlink_target_error` and `sha1`.
+  An unavailable value is `null`. `_raw` is `"<seconds>.<nanoseconds>"` with
+  nine nanosecond digits. A failed owner-name lookup gives `null` and is an
+  enrichment, never partial evidence. The
+  [record schema](../../docs/output/record-schema.md#file-metadata-object)
+  documents the object.
+- Exception, by user decision: the raw keys of the file metadata object are
+  `<name>_time_raw` (`modified_time_raw`, not `modified_raw`), so all four
+  times use one pattern. Do not rename them to the `<name>_raw` form.
 - Source structures stay verbatim: never add Kangal keys inside them. Convert
   only the source values the specification promotes to the record's top
   level; `<name>` is the source key in `snake_case` (`lastUsed` →
@@ -170,7 +189,7 @@ Rules:
 
 ### OUT-4 Terminal status record
 
-Analysts read the [status record](../../docs/ARCHITECTURE.md#status-record)
+Analysts read the [status record](../../docs/output/status-record.md)
 section.
 
 **Use the helper.** Build the status with `collection.NewStatus`

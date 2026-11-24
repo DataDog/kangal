@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Configuration Profiles
 
 **Category**: System<br>
@@ -27,7 +24,7 @@ One profile dictionary from a device or user scope. Payload errors can leave som
 
 ### `collection_error`
 
-The command failed and printed no output that decodes. The record has the standard [`collection_error` shape](../ARCHITECTURE.md#status-record): `source` is `profiles`, `path` is `/usr/bin/profiles`, and `error` starts with `run: `. A cancellation does not give this record. When the command fails but prints a plist, Kangal parses the plist and puts the error only in `source_errors["profiles"]`.
+The command failed and printed no output that decodes. The record has the standard [`collection_error` shape](../output/status-record.md): `source` is `profiles`, `path` is `/usr/bin/profiles`, and `error` starts with `run: `. A cancellation does not give this record. When the command fails but prints a plist, Kangal parses the plist and puts the error only in `source_errors["profiles"]`.
 
 ### `unparsed_output`
 
@@ -35,7 +32,7 @@ The command output does not decode as a plist. The record keeps all the output: 
 
 ### `collection_status`
 
-The last record of each run is the standard [status record](../ARCHITECTURE.md#status-record).
+The last record of each run is the standard [status record](../output/status-record.md).
 
 This module adds:
 

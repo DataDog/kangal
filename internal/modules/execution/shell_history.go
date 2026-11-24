@@ -103,6 +103,73 @@ type shellHistoryHomeResolver func(context.Context) ([]shellHistoryHome, string,
 
 type shellHistoryModule struct {
 	resolveHomes shellHistoryHomeResolver
+	access       shellHistoryAccess
+}
+
+// shellHistoryAccess holds the filesystem and privacy functions that the
+// module uses for a home. A zero field uses the default. Tests replace them.
+type shellHistoryAccess struct {
+	openDirectory  func(context.Context, string) (*os.File, error)
+	openHomeAt     func(dirfd int, name string, flags int, mode uint32) (int, error)
+	fullDiskAccess func() bool
+	usersRoot      string
+}
+
+func (access shellHistoryAccess) withDefaults() shellHistoryAccess {
+	if access.openDirectory == nil {
+		access.openDirectory = openShellHistoryDirectoryPath
+	}
+	if access.openHomeAt == nil {
+		access.openHomeAt = unix.Openat
+	}
+	if access.fullDiskAccess == nil {
+		access.fullDiskAccess = collection.HasFullDiskAccess
+	}
+	if access.usersRoot == "" {
+		access.usersRoot = "/Users"
+	}
+	return access
+}
+
+const (
+	// shellHistoryServiceMaxUID is the first UID of a macOS user account.
+	// An account with a lower UID is a service account.
+	shellHistoryServiceMaxUID = 500
+)
+
+// isShellHistoryServiceHome tells if a home belongs to a service account: the
+// home is outside the users root, or an account of the home has a UID below
+// 500.
+func isShellHistoryServiceHome(home shellHistoryHome, usersRoot string) bool {
+	root := filepath.Clean(usersRoot) + string(filepath.Separator)
+	if !strings.HasPrefix(filepath.Clean(home.path)+string(filepath.Separator), root) {
+		return true
+	}
+	for _, name := range home.accountNames {
+		account, err := user.Lookup(name)
+		if err != nil {
+			continue
+		}
+		if uid, err := strconv.Atoi(account.Uid); err == nil && uid < shellHistoryServiceMaxUID {
+			return true
+		}
+	}
+	return false
+}
+
+// excludeShellHistoryDataVaultHome records a data-vault home as an
+// excluded_entry. sourceErr is the error of the read attempt or nil.
+func excludeShellHistoryDataVaultHome(home shellHistoryHome, sourceErr error, state *shellHistoryRunState) error {
+	fields := map[string]any{}
+	if len(home.accountNames) > 0 {
+		fields["account_names"] = slices.Clone(home.accountNames)
+	}
+	if sourceErr != nil {
+		fields["read_error"] = sourceErr.Error()
+	}
+	return state.st.Exclude(collection.Exclusion{
+		Counter: collection.DataVaultCounter, Path: home.path, Reason: collection.DataVaultReason, Username: home.recordUsername(), Fields: fields,
+	})
 }
 
 var _ registry.Module = shellHistoryModule{}
@@ -136,6 +203,7 @@ type shellHistoryStats struct {
 type shellHistoryRunState struct {
 	collectedAt time.Time
 	hostname    string
+	access      shellHistoryAccess
 	stats       shellHistoryStats
 	// st counts every record and writes the collection status.
 	st *collection.Status
@@ -149,6 +217,7 @@ func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, 
 	state := &shellHistoryRunState{
 		collectedAt: time.Now().UTC(),
 		hostname:    hostname,
+		access:      module.access.withDefaults(),
 	}
 	state.st = collection.NewStatus(collection.StatusEnvelope{
 		Module:      shellHistoryModuleName,
@@ -242,13 +311,16 @@ func (module shellHistoryModule) run(ctx context.Context, state *shellHistoryRun
 }
 
 func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *shellHistoryRunState, emit func(types.Record) error) error {
+	if collection.IsDataVaultHome(home.path) {
+		return excludeShellHistoryDataVaultHome(home, nil, state)
+	}
 	if !filepath.IsAbs(home.path) {
 		err := fmt.Errorf("home path is not absolute: %q", home.path)
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, nil, "invalid_path", err, state, emit)
 	}
 	parentPath := filepath.Dir(home.path)
 	name := filepath.Base(home.path)
-	parentDir, err := openShellHistoryDirectoryPath(ctx, parentPath)
+	parentDir, err := state.access.openDirectory(ctx, parentPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return excludeShellHistoryHome(home, "the parent directory of the home does not exist", state)
 	}
@@ -277,7 +349,7 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 	if statErr != nil {
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, nil, "stat_error", statErr, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(home.path, before)
+	metadata := newShellHistoryFileMetadata(home.path, collection.FileSourceFstatat, before)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(parentDir, name)
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, &metadata, "symlink", nil, state, emit)
@@ -286,7 +358,7 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, &metadata, "non_regular", nil, state, emit)
 	}
 
-	homeFD, openErr := unix.Openat(int(parentDir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	homeFD, openErr := state.access.openHomeAt(int(parentDir.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if openErr != nil {
 		reason := "open_error"
 		if errors.Is(openErr, unix.ELOOP) {
@@ -352,20 +424,11 @@ func (err *shellHistoryDirectoryIdentityError) Error() string {
 	return fmt.Sprintf("directory identity changed while opening %q: %s", err.path, strings.Join(err.issues, ", "))
 }
 
-func shellHistoryCanonicalDirectoryPath(path string) string {
-	for _, alias := range []string{"/var", "/tmp", "/etc"} {
-		if path == alias || strings.HasPrefix(path, alias+string(filepath.Separator)) {
-			return "/private" + path
-		}
-	}
-	return path
-}
-
 func openShellHistoryDirectoryPath(ctx context.Context, path string) (*os.File, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("directory path is not absolute: %q", path)
 	}
-	path = shellHistoryCanonicalDirectoryPath(filepath.Clean(path))
+	path = collection.PrivateAliasPath(filepath.Clean(path))
 	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	rootFD, err := unix.Open(string(filepath.Separator), flags, 0)
 	if err != nil {
@@ -449,7 +512,7 @@ func collectShellHistorySessionDirectory(ctx context.Context, homeDir *os.File, 
 	if err != nil {
 		return emitShellHistorySkipped(home, source.shell, source.sourceType, path, nil, "stat_error", err, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(path, stat)
+	metadata := newShellHistoryFileMetadata(path, collection.FileSourceFstatat, stat)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(homeDir, source.name)
 		return emitShellHistorySkipped(home, source.shell, source.sourceType, path, &metadata, "symlink", nil, state, emit)
@@ -541,34 +604,26 @@ func statShellHistoryAt(parent *os.File, name string) (unix.Stat_t, error) {
 	return stat, err
 }
 
+// shellHistoryFileMetadata keeps one stat of a history source. source is the
+// collection.FileSource constant of that stat.
 type shellHistoryFileMetadata struct {
 	path               string
+	source             string
 	fileType           string
-	mode               uint32
-	size               int64
+	identity           collection.FileIdentity
 	modTime            time.Time
 	birthTime          time.Time
-	uid                uint32
-	gid                uint32
-	device             uint64
-	inode              uint64
-	linkCount          uint64
 	symlinkTarget      string
 	symlinkTargetError string
 }
 
-func newShellHistoryFileMetadata(path string, stat unix.Stat_t) shellHistoryFileMetadata {
+func newShellHistoryFileMetadata(path, source string, stat unix.Stat_t) shellHistoryFileMetadata {
 	metadata := shellHistoryFileMetadata{
-		path:      path,
-		fileType:  shellHistoryFileType(stat.Mode),
-		mode:      uint32(stat.Mode) & 0o7777,
-		size:      stat.Size,
-		modTime:   time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC(),
-		uid:       stat.Uid,
-		gid:       stat.Gid,
-		device:    uint64(stat.Dev),
-		inode:     stat.Ino,
-		linkCount: uint64(stat.Nlink),
+		path:     path,
+		source:   source,
+		fileType: shellHistoryFileType(stat.Mode),
+		identity: fileIdentityFromUnixStat(stat),
+		modTime:  time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC(),
 	}
 	if stat.Btim.Sec > 0 {
 		metadata.birthTime = time.Unix(stat.Btim.Sec, stat.Btim.Nsec).UTC()
@@ -621,29 +676,14 @@ func (metadata shellHistoryFileMetadata) eventTime() (time.Time, string) {
 	return metadata.modTime, "history source modification time"
 }
 
-func (metadata shellHistoryFileMetadata) toMap() map[string]any {
-	fields := map[string]any{
-		"path":       metadata.path,
-		"file_type":  metadata.fileType,
-		"mode":       fmt.Sprintf("%#o", metadata.mode),
-		"size":       metadata.size,
-		"mod_time":   metadata.modTime.Format(time.RFC3339Nano),
-		"uid":        metadata.uid,
-		"gid":        metadata.gid,
-		"device":     metadata.device,
-		"inode":      metadata.inode,
-		"link_count": metadata.linkCount,
-	}
-	if !metadata.birthTime.IsZero() {
-		fields["birth_time"] = metadata.birthTime.Format(time.RFC3339Nano)
-	}
-	if metadata.symlinkTarget != "" {
-		fields["symlink_target"] = metadata.symlinkTarget
-	}
-	if metadata.symlinkTargetError != "" {
-		fields["symlink_target_error"] = metadata.symlinkTargetError
-	}
-	return fields
+// toMap returns the shared file metadata object of the stat. sha1 is the
+// SHA-1 of the whole content, or "" when the module did not read all of it.
+func (metadata shellHistoryFileMetadata) toMap(sha1 string) map[string]any {
+	return fileObjectFromIdentity(metadata.path, metadata.source, metadata.identity, collection.FileObjectOptions{
+		SHA1:               sha1,
+		SymlinkTarget:      metadata.symlinkTarget,
+		SymlinkTargetError: metadata.symlinkTargetError,
+	})
 }
 
 type shellHistoryStatSnapshot struct {
@@ -728,7 +768,7 @@ func collectShellHistoryFileAt(ctx context.Context, parent *os.File, name, path 
 	if statErr != nil {
 		return emitShellHistorySkipped(home, shell, sourceType, path, nil, "stat_error", statErr, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(path, before)
+	metadata := newShellHistoryFileMetadata(path, collection.FileSourceFstatat, before)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(parent, name)
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "symlink", nil, state, emit)
@@ -757,7 +797,7 @@ func collectShellHistoryFileAt(ctx context.Context, parent *os.File, name, path 
 		_ = file.Close()
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "stat_error", fstatErr, state, emit)
 	}
-	metadata = newShellHistoryFileMetadata(path, after)
+	metadata = newShellHistoryFileMetadata(path, collection.FileSourceFstat, after)
 	if metadata.fileType != "regular" {
 		_ = file.Close()
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "non_regular", nil, state, emit)
@@ -825,6 +865,13 @@ func parseShellHistoryContext(ctx context.Context, shell string, data []byte, vi
 // gets a collection_error record. A failed history file is one item and gets
 // an issue.
 func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path string, metadata *shellHistoryFileMetadata, reason string, sourceErr error, state *shellHistoryRunState, emit func(types.Record) error) error {
+	// With Full Disk Access, EPERM on a service-account home comes from a
+	// macOS data vault. Without Full Disk Access it is a privacy denial and
+	// stays a failure.
+	if sourceType == shellHistorySourceHomeDirectory && collection.IsDataVaultDenial(sourceErr,
+		func() bool { return isShellHistoryServiceHome(home, state.access.usersRoot) }, state.access.fullDiskAccess) {
+		return excludeShellHistoryDataVaultHome(home, sourceErr, state)
+	}
 	state.stats.filesEmitted++
 	data := map[string]any{
 		"record_kind":      shellHistoryKindFile,
@@ -835,7 +882,7 @@ func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path stri
 		"skip_reason":      reason,
 	}
 	if metadata != nil {
-		data["file"] = metadata.toMap()
+		data["file"] = metadata.toMap("")
 	}
 	if sourceErr != nil {
 		data["read_error"] = sourceErr.Error()
@@ -903,12 +950,19 @@ func (stats *shellHistoryFileStats) add(entry shellHistoryEntry) {
 
 func newShellHistoryFileRecord(home shellHistoryHome, shell, sourceType, path string, metadata shellHistoryFileMetadata, sha1Value string, parsed shellHistoryParseResult, readResult shellHistoryReadResult, integrityIssues []string, state *shellHistoryRunState) types.Record {
 	stats := parsed.stats
+	// file.sha1 is only the SHA-1 of the whole file. After a read that
+	// failed partway, sha1Value covers only the recovered prefix: it stays
+	// in data.sha1, beside content_partial and read_error.
+	fileSHA1 := ""
+	if readResult.err == nil {
+		fileSHA1 = sha1Value
+	}
 	data := map[string]any{
 		"record_kind": shellHistoryKindFile,
 		"shell":       shell,
 		"source_type": sourceType,
 		"path":        path,
-		"file":        metadata.toMap(),
+		"file":        metadata.toMap(fileSHA1),
 	}
 	if sha1Value != "" {
 		data["sha1"] = sha1Value
@@ -1123,6 +1177,7 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 	st.Add("symlinks_excluded", 0)
 	st.Add("non_regular_excluded", 0)
 	st.Add("homes_excluded", 0)
+	st.Add(collection.DataVaultCounter, 0)
 }
 
 // excludeShellHistoryHome records a home that does not exist as an

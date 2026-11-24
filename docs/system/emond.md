@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Emond (Event Monitor)
 
 **Category**: System<br>
 **Evidence type**: Directory enumeration + plist (rule files) + client markers<br>
 **Default paths**: `/etc/emond.d/rules`, `/private/var/db/emondClients`<br>
 **Source code**: `internal/modules/system/emond.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -27,7 +24,7 @@ One entry under a rule or client directory. `source_type` is `rule_file` or `cli
 
 ### `collection_error`
 
-One directory that Kangal could not read. The cause is a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
+One directory that Kangal could not read. The cause is a read failure, a subdirectory that disappeared during the walk, or a configured path that is not a directory. The record has the standard shape of the [status record section](../output/status-record.md): `source` and `path` (the directory) and `error`. The error text starts with the stage: `lstat: …` or `read_dir: …`. Each record also has an entry in the status `source_errors`.
 
 ### `excluded_entry`
 
@@ -35,7 +32,7 @@ One configured directory that is a symbolic link. Kangal does not follow it by d
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
+The last record of each run uses the standard fields of the [status record](../output/status-record.md). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
 
 This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `depth_limit_skipped`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
 
@@ -45,7 +42,7 @@ The module adds three issue kinds to `source_issues`. `read` is an entry that Ka
 
 - **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (capped at 256 KiB with `truncated: true` when exceeded). `<date>` values are emitted as RFC3339Nano UTC strings.
 - **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. When a file exceeds the read cap, `content_truncated: true` is set and the hash/content cover only the captured prefix.
-- **Timestamps**: `event_time`, and `file.mod_time` / `file.birth_time`, are RFC3339Nano UTC.
+- **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 Forensic considerations:
 
@@ -120,9 +117,9 @@ The client identifier whose presence arms the emond daemon (e.g. `com.apple.emon
 
 ### `data.file`
 
-**Source:** Filesystem `lstat`/`stat`.
+**Source:** Filesystem `lstat`
 
-Kangal includes this field only when entry metadata is available. File metadata object: `path`, `mode`, `size`, `uid`, `gid`, `owner_user`, `owner_group`, `mod_time`, `birth_time`, `hostname`, and `symlink_target` (symlinks only).
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available. `sha1` in the object is the same value as `data.content_sha1`, only when Kangal read the whole file and the opened file matched the `lstat`.
 
 ### `data.content_raw`
 
@@ -302,72 +299,6 @@ Failure description. It starts with the stage. `lstat` means that the directory 
 
 Why Kangal left the directory out, with the symbolic link target.
 
-### `data.file.path`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem path.
-
-### `data.file.mode`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner user ID.
-
-### `data.file.gid`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner group ID.
-
-### `data.file.owner_user`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.file.hostname`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Host name at collection.
-
-### `data.file.mod_time`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.file.birth_time`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Link text, only when available.
-
 ### `data.plist.<binary_value>.length`
 
 **Source:** Rule file, client entry or Kangal derivation
@@ -428,14 +359,29 @@ The file example shows selected fields. Live-test notes for the file example are
         "rule_count": 1,
         "file": {
             "path": "/etc/emond.d/rules/sample.plist",
-            "mode": "0644",
+            "source": "lstat",
+            "object_type": "regular",
+            "mode": 33188,
+            "access_mask": 420,
             "uid": 0,
             "gid": 0,
             "owner_user": "root",
             "owner_group": "wheel",
-            "mod_time": "2026-06-10T08:25:02.163427452Z",
+            "device": 16777231,
+            "inode": 136135809,
+            "link_count": 1,
+            "logical_size": 586,
+            "flags": 0,
+            "stat_generation": 0,
+            "write_generation": null,
+            "modified_time": "2026-06-10T08:25:02.163427452Z",
+            "modified_time_raw": "1781079902.163427452",
+            "changed_time": "2026-06-10T08:25:02.163427452Z",
+            "changed_time_raw": "1781079902.163427452",
+            "accessed_time": "2026-06-10T08:25:02.163427452Z",
+            "accessed_time_raw": "1781079902.163427452",
             "birth_time": "2026-06-10T08:25:02.160884971Z",
-            "hostname": "john-mac"
+            "birth_time_raw": "1781079902.160884971"
         },
         "plist": [
             {

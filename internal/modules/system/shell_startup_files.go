@@ -841,6 +841,10 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 	}
 
 	setShellStartupContent(data, content, truncated)
+	if !truncated && len(openIssues) == 0 {
+		// The whole content of the file that the object describes.
+		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
+	}
 	if truncated {
 		w.stats.truncatedFiles++
 		// The record keeps only a prefix of the file (R5).

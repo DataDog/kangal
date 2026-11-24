@@ -844,12 +844,13 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 				"user_approval":    nil,
 				"mdm_approval":     nil,
 				"binary":           nil,
+				"binary_file":      nil,
 				"plist":            nil,
 				"plist_sha1":       nil,
 				"plist_error":      nil,
 				"signing":          map[string]any{"error": "stat failed, signing assessment skipped"},
 				"notarization":     map[string]any{"error": "stat failed, notarization assessment skipped"},
-				"file":             nil,
+				"file":             collection.FileObjectNotObserved(kextPath),
 			},
 		}
 		return true, fn(placeholder)
@@ -1005,8 +1006,10 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		bm := binInfo.toMap()
 		delete(bm, "notarization")
 		data["binary"] = bm
+		data["binary_file"] = binInfo.fileObject()
 	} else {
 		data["binary"] = nil
+		data["binary_file"] = nil
 	}
 
 	// plist, plist_sha1, plist_error: always present.
@@ -1029,7 +1032,15 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		data["plist_error"] = nil
 	}
 
-	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	// An Info.plist that does not exist on disk is an observed fact, not lost
+	// evidence: the record keeps plist_error and bundle_incomplete, without
+	// evidence_partial. Some built-in kexts, for example iPodDriver.kext, have
+	// no Info.plist. A dangling Info.plist symlink exists, so it stays partial.
+	if _, lstatErr := os.Lstat(plistPath); errors.Is(plistErr, fs.ErrNotExist) && errors.Is(lstatErr, fs.ErrNotExist) {
+		data["bundle_incomplete"] = true
+	} else {
+		addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	}
 
 	log.Debug().Str("path", kextPath).Msg("kernel_extensions: collected kext")
 

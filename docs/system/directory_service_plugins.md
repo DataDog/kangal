@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Directory Service Plug-ins
 
 **Category**: System<br>
 **Evidence type**: Native and legacy module bundles, property lists, reported signing, and current loaded-module diagnostics<br>
 **Default paths**: `/System/Library/OpenDirectory/Modules/`, `/Library/OpenDirectory/Modules/`, `/Library/DirectoryServices/PlugIns/`<br>
 **Source code**: `internal/modules/system/directory_service_plugins.go`, `internal/modules/system/directory_modules_report.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -38,11 +35,11 @@ Raw output from the current odutil diagnostic, with capture and command errors.
 
 ### `collection_error`
 
-One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../ARCHITECTURE.md#status-record) section describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
+One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../output/status-record.md) section describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../ARCHITECTURE.md#status-record) section describes the standard fields.
+The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
 
 This module adds:
 
@@ -59,7 +56,7 @@ This module adds:
 | `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
-| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry` has `entry_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+| `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 ### `evidence_chunk`
 
@@ -71,7 +68,7 @@ A linked part of a large record. The parent summary keeps the original record ty
 - `info_plist` keeps the complete decoded source structure. Unknown and nested keys remain present. Source keys cannot replace Kangal envelope fields.
 - Plist byte values become Base64 strings. Ordinary plist dates become timestamp strings.
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
-- Timestamps use UTC and RFC3339Nano. Raw seconds and nanoseconds remain in metadata.
+- Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
 - A plist read retains at most 8 MiB. Larger files keep a prefix in `info_plist_raw`, a complete-stream SHA-1 when the read succeeds, and an explicit truncation error. Kangal does not parse the incomplete prefix.
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
@@ -123,7 +120,7 @@ Unresolved immediate entry path, on bundle records only. It does not prove that 
 
 Source entry, including observation failures. On source_status records, Kangal includes this field only when an observation exists.
 
-An unavailable source root can also have `source_entry`. An optional `refused_component` has `path`, `symlink_target`, and `metadata` for a refused ancestor link. Its identity belongs to that ancestor, not the requested root. This keeps root symbolic-link evidence when the parent can be opened safely.
+An unavailable source root can also have `source_entry`. It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`. The identity in `refused_component_file` belongs to that ancestor, not the requested root. This keeps root symbolic-link evidence when the parent can be opened safely.
 
 ### `data.info_plist`
 
@@ -137,9 +134,7 @@ If standard decoding fails, Kangal can normalise supported relaxed Apple XML hea
 
 **Source:** Opened plist
 
-Metadata for the safely opened plist. For a refused plist link, this field is null.
-
-`info_plist_observation` keeps the path, refused component, link target and refused-component metadata. That observation is diagnostic identity, not a safely read plist.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is the same value as `data.info_plist_sha1`, only when that digest is present.
 
 ### `data.info_plist_sha1`
 
@@ -151,7 +146,7 @@ SHA-1 of the full original byte stream. Null unless the read and integrity check
 
 **Source:** Hash service
 
-SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.executable_file`](#dataexecutable_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
+SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.binary_file`](#databinary_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.info_plist_decode_mode`
 
@@ -159,43 +154,25 @@ SHA-1 of the full executable byte stream; null when unavailable. See the safe-fi
 
 relaxed_apple_xml only when the retry succeeds
 
-### `data.executable_file`
+### `data.binary_file`
 
-**Source:** Hash service observation
+**Source:** Shared SHA-1 observation
 
-Shared-service file observation, with `path`, `original_path`, `symlink_target`, `metadata` and `integrity_issues`. A failed observation can keep a refused link and its identity.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
-The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Missing, linked, non-regular or changed executables produce partial evidence.
+The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
-### `data.executable_file.path`
+### `data.executable_original_path`
 
-**Source:** Hash service reference
+**Source:** Shared SHA-1 observation
 
-Recorded path; can be empty.
+The path that Kangal gave to the SHA-1 service, only when it is different from `binary_file.path`.
 
-### `data.executable_file.symlink_target`
+### `data.executable_integrity_issues`
 
-**Source:** Hash service reference
+**Source:** Shared SHA-1 observation
 
-Link text; can be empty.
-
-### `data.executable_file.original_path`
-
-**Source:** Hash service reference
-
-Original path only when different from path
-
-### `data.executable_file.metadata`
-
-**Source:** Hash service reference
-
-Full metadata map, including unavailable values
-
-### `data.executable_file.integrity_issues`
-
-**Source:** Hash service
-
-Identity issues, or null when none were supplied
+Identity issues that the SHA-1 service reported for the executable, or `null` when it reported none.
 
 ### `data.code_signing`
 
@@ -220,7 +197,13 @@ This does not prove cryptographic signature validity or full parsing. Raw assess
 
 **Source:** Derived
 
-True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, or a bundle symbolic link that Kangal does not follow does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see [`data.bundle_incomplete`](#databundle_incomplete)) does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+
+### `data.bundle_incomplete`
+
+**Source:** Plist and executable open
+
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
 
 ### `data.errors`
 
@@ -278,23 +261,11 @@ Optional diagnostic for a refused component; not proof that the requested file w
 
 Requested file path.
 
-### `data.info_plist_observation.refused_component`
+### `data.info_plist_observation.refused_component_file`
 
-**Source:** Refused symlink
+**Source:** Refused link
 
-Path of the refused component.
-
-### `data.info_plist_observation.symlink_target`
-
-**Source:** Refused symlink
-
-Text of the refused link.
-
-### `data.info_plist_observation.metadata`
-
-**Source:** Refused symlink
-
-Identity of the refused component; not the requested executable or plist
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested plist. Kangal does not read the link target.
 
 ### `data.executable_observation`
 
@@ -308,47 +279,17 @@ Optional diagnostic for a refused component; not proof that the requested file w
 
 Requested file path.
 
-### `data.executable_observation.refused_component`
+### `data.executable_observation.refused_component_file`
 
-**Source:** Refused symlink
+**Source:** Refused link
 
-Path of the refused component.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested executable. Kangal does not read the link target.
 
-### `data.executable_observation.symlink_target`
-
-**Source:** Refused symlink
-
-Text of the refused link.
-
-### `data.executable_observation.metadata`
-
-**Source:** Refused symlink
-
-Identity of the refused component; not the requested executable or plist
-
-### `data.source_entry.refused_component`
+### `data.source_entry.refused_component_file`
 
 **Source:** Refused ancestor
 
-Optional source ancestor observation
-
-### `data.source_entry.refused_component.path`
-
-**Source:** Refused ancestor
-
-Path of the refused ancestor.
-
-### `data.source_entry.refused_component.symlink_target`
-
-**Source:** Refused ancestor
-
-Text of the refused ancestor link.
-
-### `data.source_entry.refused_component.metadata`
-
-**Source:** Refused ancestor
-
-Ancestor metadata
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.evidence_chunked`
 
@@ -434,29 +375,11 @@ Length of this chunk in bytes.
 
 Total original data length in bytes.
 
-### `data.source_entry.path`
-
-**Source:** Bundle, source observation or odutil report
-
-Unresolved path and final entry name.
-
 ### `data.source_entry.name`
 
 **Source:** Bundle, source observation or odutil report
 
 Unresolved path and final entry name.
-
-### `data.source_entry.entry_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Observed type, such as `directory`, `regular`, `symlink`, `fifo`, `socket`, or `other`; an unobserved immediate entry uses `unknown`; an unobserved source root uses null.
-
-### `data.source_entry.symlink_target`
-
-**Source:** Bundle, source observation or odutil report
-
-Link text, without a target read; `null` for an ordinary entry.
 
 ### `data.source_entry.observation_error`
 
@@ -464,1215 +387,11 @@ Link text, without a target read; `null` for an ordinary entry.
 
 Metadata or link-text observation failure, otherwise `null`.
 
-### `data.source_entry.metadata`
+### `data.source_entry.file`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** `fstatat`
 
-Complete metadata shape below.
-
-`source_entry.metadata`, `info_plist_file`, and `executable_file.metadata` use the following shape:
-
-Integrity checks compare stable identity fields before and after reads. They exclude access time. A failure remains in `errors`; it cannot establish that all emitted fields came from one stable generation.
-
-### `data.source_entry.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.info_plist_file.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.executable_file.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.info_plist_observation.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.executable_observation.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.source_entry.refused_component.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.command_metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.command_observation.metadata.source`
-
-**Source:** Bundle, source observation or odutil report
-
-Observation method: `fstatat` for directory entries and `fstat` for opened files. An unavailable observation has source not_observed. Its other keys are null.
-
-### `data.source_entry.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.info_plist_file.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.executable_file.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.info_plist_observation.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.executable_observation.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.source_entry.refused_component.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.command_metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.command_observation.metadata.device`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.source_entry.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.info_plist_file.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.executable_file.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.info_plist_observation.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.executable_observation.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.source_entry.refused_component.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.command_metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.command_observation.metadata.inode`
-
-**Source:** Bundle, source observation or odutil report
-
-Recorded filesystem identity. Use both when comparing files.
-
-### `data.source_entry.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.info_plist_file.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.executable_file.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.info_plist_observation.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.executable_observation.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.source_entry.refused_component.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.command_metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.command_observation.metadata.stat_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Darwin stat generation value.
-
-### `data.source_entry.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.info_plist_file.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.executable_file.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.info_plist_observation.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.executable_observation.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.source_entry.refused_component.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.command_metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.command_observation.metadata.write_generation`
-
-**Source:** Bundle, source observation or odutil report
-
-Unavailable from this observation; `null`.
-
-### `data.source_entry.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.info_plist_file.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.executable_file.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.info_plist_observation.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.executable_observation.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.source_entry.refused_component.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.command_metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.command_observation.metadata.object_type`
-
-**Source:** Bundle, source observation or odutil report
-
-Native vnode type is not available from stat; `null`. Entry type is separate, and `mode` keeps stat type bits.
-
-### `data.source_entry.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.info_plist_file.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.executable_file.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.info_plist_observation.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.executable_observation.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.source_entry.refused_component.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.command_metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.command_observation.metadata.access_mask`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.source_entry.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.info_plist_file.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.executable_file.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.info_plist_observation.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.executable_observation.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.source_entry.refused_component.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.command_metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.command_observation.metadata.mode`
-
-**Source:** Bundle, source observation or odutil report
-
-Permission bits and complete Unix mode value.
-
-### `data.source_entry.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.info_plist_file.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.executable_file.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.info_plist_observation.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.executable_observation.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.source_entry.refused_component.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.command_metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.command_observation.metadata.link_count`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat link count.
-
-### `data.source_entry.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.info_plist_file.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.executable_file.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.info_plist_observation.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.executable_observation.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.source_entry.refused_component.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.command_metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.command_observation.metadata.uid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.source_entry.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.info_plist_file.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.executable_file.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.info_plist_observation.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.executable_observation.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.source_entry.refused_component.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.command_metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.command_observation.metadata.gid`
-
-**Source:** Bundle, source observation or odutil report
-
-Numeric owner and group IDs.
-
-### `data.source_entry.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.info_plist_file.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.executable_file.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.info_plist_observation.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.executable_observation.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.source_entry.refused_component.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.command_metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.command_observation.metadata.logical_size`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.source_entry.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.info_plist_file.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.executable_file.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.info_plist_observation.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.executable_observation.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.source_entry.refused_component.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.command_metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.command_observation.metadata.flags`
-
-**Source:** Bundle, source observation or odutil report
-
-Stat size and file flags. Directory size is not the sum of bundle contents.
-
-### `data.source_entry.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_file.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_file.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_observation.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_observation.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.refused_component.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_observation.metadata.atime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_file.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_file.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_observation.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_observation.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.refused_component.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_observation.metadata.atime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_file.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_file.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.info_plist_observation.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.executable_observation.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.refused_component.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.command_observation.metadata.atime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Access time, raw and formatted. A read can change this value.
-
-### `data.source_entry.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_file.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_file.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_observation.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_observation.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_observation.metadata.mtime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_file.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_file.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_observation.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_observation.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_observation.metadata.mtime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_file.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_file.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.info_plist_observation.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.executable_observation.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.command_observation.metadata.mtime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Modification time, raw and formatted.
-
-### `data.source_entry.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_file.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_file.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_observation.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_observation.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_observation.metadata.ctime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_file.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_file.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_observation.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_observation.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_observation.metadata.ctime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_file.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_file.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.info_plist_observation.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.executable_observation.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.refused_component.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.command_observation.metadata.ctime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Metadata change time, raw and formatted.
-
-### `data.source_entry.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_file.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_file.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_observation.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_observation.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.source_entry.refused_component.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_observation.metadata.btime_sec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.source_entry.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_file.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_file.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_observation.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_observation.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.source_entry.refused_component.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_observation.metadata.btime_nsec`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.source_entry.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_file.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_file.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.info_plist_observation.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.executable_observation.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.source_entry.refused_component.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
-
-### `data.command_observation.metadata.btime_formatted`
-
-**Source:** Bundle, source observation or odutil report
-
-Filesystem birth time, raw and formatted. It does not establish plug-in installation time.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. An object with source `not_observed` when the stat failed (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
 
 ### `data.code_signing.authority_chain_present`
 
@@ -1717,7 +436,7 @@ The module writes one `collection_status` record as its last record, also after 
 The standard `username` field identifies the observed source owner when a UID lookup succeeds. Fixed system-root status records identify the system source owner. The loaded-module report and the `collection_status` record have no account attribution. This field does not identify an actor.
 
 Field paths in the tables below are relative to the named container unless they start with `data.`.
-Metadata also applies to refused-component observations and command metadata.
+The file metadata object also applies to refused-component observations and `command_file`.
 
 ### `data.source`
 
@@ -1767,17 +486,17 @@ Five-second context timeout.
 
 Combined stdout and stderr retention budget: 8 MiB. Streams continue to be hashed after retention fills.
 
-### `data.command_metadata`
+### `data.command_file`
 
-**Source:** Bundle, source observation or odutil report
+**Source:** odutil report
 
-Safely observed command executable metadata in the shape above. The command must be a root-owned executable regular file without group or other write permissions.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of `/usr/bin/odutil`, from `fstat` of the descriptor that Kangal opened. The command must be a root-owned executable regular file without group or other write permissions. `null` when Kangal could not open it.
 
 ### `data.command_observation`
 
 **Source:** Bundle, source observation or odutil report
 
-Optional original failed-acquisition observation. It uses the `source_entry` object fields, including refused link metadata.
+Optional original failed-acquisition observation. It has the `source_entry` fields: `name`, `observation_error`, `file` and `refused_component_file`.
 
 ### `data.exit_code`
 
@@ -1909,8 +628,7 @@ The path of the failed source in a `collection_error` record.
 
 The examples use `record_kind` in place of the earlier `record_type` field.
 
-These examples show selected fields from historical samples, with schema corrections. Host and collection identifiers are not shown.
-Current live-test notes for these samples are unavailable. The examples show bundle data, a raw diagnostic report, and status.
+The bundle and report records are full records from a live run on macOS 26.7.2 as a user without privileges (2026-11-24). The host name and the collection ID are replaced. The status example is from an earlier run.
 
 ### Native bundle
 
@@ -1918,9 +636,11 @@ Current live-test notes for these samples are unavailable. The examples show bun
 {
   "module": "directory_service_plugins",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "root",
-  "collected": "2026-10-02T13:09:53.030723Z",
-  "event_time": "2026-09-03T06:29:42Z",
+  "collected": "2026-11-24T11:52:00.604451Z",
+  "event_time": "2026-10-22T10:38:16Z",
   "event_time_desc": "bundle entry modification time; not installation or execution time",
   "source_path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
   "tool": "kangal",
@@ -1941,40 +661,35 @@ Current live-test notes for these samples are unavailable. The examples show bun
     "enrichment_integrity_valid": true,
     "errors": [],
     "evidence_partial": false,
-    "executable_file": {
-      "integrity_issues": null,
-      "metadata": {
-        "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
-        "flags": 524320,
-        "gid": 0,
-        "inode": 1152921500312223450,
-        "link_count": 1,
-        "logical_size": 121360,
-        "mode": 33261,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
-        "source": "fstat",
-        "stat_generation": 0,
-        "uid": 0,
-        "write_generation": null
-      },
-      "original_path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/MacOS/NetLogon",
+    "binary_file": {
+      "access_mask": 493,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
+      "flags": 524320,
+      "gid": 0,
+      "inode": 1152921500312223453,
+      "link_count": 1,
+      "logical_size": 121360,
+      "mode": 33261,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
       "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/MacOS/NetLogon",
-      "symlink_target": ""
+      "sha1": "eb75890329e488a0e43f7cf6830d53a1917d24d0",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
-    "executable_sha1": "99c99770ec5b0b139b9369e95678aab6fc3360f9",
+    "executable_integrity_issues": null,
+    "executable_sha1": "eb75890329e488a0e43f7cf6830d53a1917d24d0",
     "info_plist": {
       "BuildMachineOSBuild": "23A344017",
       "CFBundleDevelopmentRegion": "English",
@@ -1990,10 +705,10 @@ Current live-test notes for these samples are unavailable. The examples show bun
       ],
       "CFBundleVersion": "114",
       "DTCompiler": "com.apple.compilers.llvm.clang.1_0",
-      "DTPlatformBuild": "",
+      "DTPlatformBuild": "25G325",
       "DTPlatformName": "macosx",
-      "DTPlatformVersion": "26.7",
-      "DTSDKBuild": "25G221",
+      "DTPlatformVersion": "26.7.1",
+      "DTSDKBuild": "25G325",
       "DTSDKName": "macosx26.7.internal",
       "DTXcode": "2630",
       "DTXcodeBuild": "17E6107",
@@ -2001,67 +716,63 @@ Current live-test notes for these samples are unavailable. The examples show bun
     },
     "info_plist_file": {
       "access_mask": 420,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312223447,
+      "inode": 1152921500312223450,
       "link_count": 1,
-      "logical_size": 1368,
+      "logical_size": 1376,
       "mode": 33188,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/Info.plist",
+      "sha1": "b9722e69fa223f292996b45b2f54e0c819f12940",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
       "write_generation": null
     },
-    "info_plist_sha1": "e51b00f6affcbeb6a5ab1c4b41259e0e51972b82",
+    "info_plist_sha1": "b9722e69fa223f292996b45b2f54e0c819f12940",
     "record_kind": "bundle",
     "scope": "builtin_modern",
     "source_entry": {
-      "entry_type": "directory",
-      "metadata": {
+      "file": {
         "access_mask": 493,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "atime_nsec": 0,
-        "atime_sec": 1788416982,
-        "btime_formatted": "2026-09-03T06:29:42Z",
-        "btime_nsec": 0,
-        "btime_sec": 1788416982,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_nsec": 0,
-        "ctime_sec": 1788416982,
-        "device": 16777229,
+        "accessed_time": "2026-10-22T10:38:16Z",
+        "accessed_time_raw": "1792665496.000000000",
+        "birth_time": "2026-10-22T10:38:16Z",
+        "birth_time_raw": "1792665496.000000000",
+        "changed_time": "2026-10-22T10:38:16Z",
+        "changed_time_raw": "1792665496.000000000",
+        "device": 16777231,
         "flags": 524288,
         "gid": 0,
-        "inode": 1152921500312223445,
+        "inode": 1152921500312223448,
         "link_count": 3,
         "logical_size": 96,
         "mode": 16877,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_nsec": 0,
-        "mtime_sec": 1788416982,
-        "object_type": null,
+        "modified_time": "2026-10-22T10:38:16Z",
+        "modified_time_raw": "1792665496.000000000",
+        "object_type": "directory",
+        "owner_group": "wheel",
+        "owner_user": "root",
+        "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
         "source": "fstatat",
         "stat_generation": 0,
         "uid": 0,
         "write_generation": null
       },
       "name": "NetLogon.bundle",
-      "observation_error": null,
-      "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle",
-      "symlink_target": null
+      "observation_error": null
     }
   }
 }
@@ -2073,9 +784,11 @@ Current live-test notes for these samples are unavailable. The examples show bun
 {
   "module": "directory_service_plugins",
   "category": "system",
+  "collection_id": "00000000-0000-0000-0000-000000000000",
+  "hostname": "example-host",
   "username": "",
-  "collected": "2026-10-02T13:09:53.41474Z",
-  "event_time": "2026-10-02T13:09:53.414733Z",
+  "collected": "2026-11-24T11:52:01.866942Z",
+  "event_time": "2026-11-24T11:52:01.866837Z",
   "event_time_desc": "current diagnostic report collection time; not module execution time",
   "source_path": "/usr/bin/odutil",
   "tool": "kangal",
@@ -2085,28 +798,27 @@ Current live-test notes for these samples are unavailable. The examples show bun
       "show",
       "modules"
     ],
-    "command_metadata": {
+    "command_file": {
       "access_mask": 493,
-      "atime_formatted": "2026-09-03T06:29:42Z",
-      "atime_nsec": 0,
-      "atime_sec": 1788416982,
-      "btime_formatted": "2026-09-03T06:29:42Z",
-      "btime_nsec": 0,
-      "btime_sec": 1788416982,
-      "ctime_formatted": "2026-09-03T06:29:42Z",
-      "ctime_nsec": 0,
-      "ctime_sec": 1788416982,
-      "device": 16777229,
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000",
+      "changed_time": "2026-10-22T10:38:16Z",
+      "changed_time_raw": "1792665496.000000000",
+      "device": 16777231,
       "flags": 524320,
       "gid": 0,
-      "inode": 1152921500312572469,
+      "inode": 1152921500312572472,
       "link_count": 1,
       "logical_size": 267856,
       "mode": 33261,
-      "mtime_formatted": "2026-09-03T06:29:42Z",
-      "mtime_nsec": 0,
-      "mtime_sec": 1788416982,
-      "object_type": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/usr/bin/odutil",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -2116,13 +828,13 @@ Current live-test notes for these samples are unavailable. The examples show bun
     "errors": [],
     "evidence_partial": false,
     "exit_code": 0,
-    "finished_at": "2026-10-02T13:09:53.41473Z",
+    "finished_at": "2026-11-24T11:52:01.866835Z",
     "interpretation": "current reported loaded-module snapshot; not execution or historical load proof",
     "record_kind": "loaded_modules_report",
     "retention_limit": 8388608,
     "scope": "loaded_snapshot",
     "source": "odutil show modules",
-    "started_at": "2026-10-02T13:09:53.395432Z",
+    "started_at": "2026-11-24T11:52:01.821989Z",
     "stderr": {
       "base64": "",
       "capture_completed": true,

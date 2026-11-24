@@ -152,7 +152,13 @@ manifest as context when they are not already targets:
 - `docs/assets/collection-output.svg`
 - `docs/assets/filesystem-timeline-scope.svg`
 - `docs/assets/filesystem-timeline-stream.svg`
-- `docs/index.md`
+- `docs/guide/quick-start.md`
+- `docs/guide/modules-and-groups.md`
+- `docs/guide/output.md`
+- `docs/output/coverage.md`
+- `docs/output/status-record.md`
+- `docs/output/collection-manifest.md`
+- `docs/output/record-schema.md`
 - `ai-runbooks/references/kangal-collection-orchestration.md` and every file in
   `ai-runbooks/references/kangal-collection-orchestration/`
 - `ai-runbooks/skills/kangal-implement-module/SKILL.md`

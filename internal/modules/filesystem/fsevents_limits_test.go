@@ -251,7 +251,7 @@ func TestOversizedUUID(t *testing.T) {
 		}
 		found = true
 		meta, ok := record.Data["file"].(map[string]any)
-		if !ok || meta["size"] != int64(len(raw)) {
+		if !ok || meta["logical_size"] != int64(len(raw)) {
 			t.Errorf("file metadata = %#v, want original size %d", record.Data["file"], len(raw))
 		}
 		sum := sha256.Sum256(raw[:fseventsUUIDLimit+1])

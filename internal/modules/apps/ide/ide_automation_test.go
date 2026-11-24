@@ -69,10 +69,13 @@ func TestParseFile(t *testing.T) {
 		if rec.Data["file_path"] != path {
 			t.Errorf("Data[file_path] = %v, want %q", rec.Data["file_path"], path)
 		}
-		for _, key := range []string{"sha1", "content", "content_raw"} {
+		for _, key := range []string{"file", "content", "content_raw"} {
 			if _, ok := rec.Data[key]; !ok {
 				t.Errorf("parseFile(%q) Data missing expected key %q for valid JSON", path, key)
 			}
+		}
+		if file := requireFileObject(t, rec.Data, "file", path, collection.FileSourceFstat); file["sha1"] == nil {
+			t.Errorf("parseFile(%q) Data[file] has no sha1 for a file that was read", path)
 		}
 		if _, ok := rec.Data["content_error"]; ok {
 			t.Errorf("parseFile(%q) Data has unexpected key %q for valid JSON", path, "content_error")
@@ -179,13 +182,15 @@ func TestParseFile(t *testing.T) {
 
 		// Pin the exact SHA-1 of `{}` to catch accidental changes to the hashing implementation.
 		const wantHash = "bf21a9e8fbc5a3846fb05b4fa0859e0917b2202f"
-		hashStr, ok := rec.Data["sha1"].(string)
+		file := requireFileObject(t, rec.Data, "file", path, collection.FileSourceFstat)
+		hashStr, ok := file["sha1"].(string)
 		if !ok {
-			t.Fatalf("Data[sha1] type = %T, want string", rec.Data["sha1"])
+			t.Fatalf("Data[file][sha1] type = %T, want string", file["sha1"])
 		}
 		if hashStr != wantHash {
-			t.Errorf("Data[sha1] = %q, want %q", hashStr, wantHash)
+			t.Errorf("Data[file][sha1] = %q, want %q", hashStr, wantHash)
 		}
+		forbidStatKeys(t, rec.Data, "sha1")
 	})
 
 	t.Run("preserves file timestamps without filtering", func(t *testing.T) {
@@ -215,12 +220,14 @@ func TestParseFile(t *testing.T) {
 		if rec.EventTimeDesc != "file modification time" {
 			t.Errorf("EventTimeDesc = %q, want file modification time", rec.EventTimeDesc)
 		}
-		if got := rec.Data["modified"]; got != wantMod.Format(time.RFC3339Nano) {
-			t.Errorf("Data[modified] = %v, want %q", got, wantMod.Format(time.RFC3339Nano))
+		file := requireFileObject(t, rec.Data, "file", path, collection.FileSourceFstat)
+		if got := file["modified_time"]; got != wantMod.Format(time.RFC3339Nano) {
+			t.Errorf("Data[file][modified_time] = %v, want %q", got, wantMod.Format(time.RFC3339Nano))
 		}
-		if got := rec.Data["created"]; got == "" {
-			t.Error("Data[created] is empty, want extracted creation timestamp")
+		if got := file["birth_time"]; got == nil {
+			t.Error("Data[file][birth_time] is null, want the creation timestamp")
 		}
+		forbidStatKeys(t, rec.Data, "modified", "created")
 	})
 
 	t.Run("returns error when file does not exist", func(t *testing.T) {
@@ -243,9 +250,8 @@ func TestParseFile(t *testing.T) {
 		}
 
 		expectedKeys := map[string]struct{}{
-			"file_type": {}, "file_path": {}, "file_size": {}, "file_mode": {},
-			"sha1": {}, "uid": {}, "gid": {}, "owner_user": {}, "owner_group": {},
-			"created": {}, "modified": {}, "content": {}, "content_raw": {}, "bytes_read": {},
+			"file_type": {}, "file_path": {}, "file": {},
+			"content": {}, "content_raw": {}, "bytes_read": {},
 			"filesystem_observation": {},
 		}
 		for key := range rec.Data {
@@ -257,6 +263,11 @@ func TestParseFile(t *testing.T) {
 			if _, ok := rec.Data[key]; !ok {
 				t.Errorf("parseFile(%q) Data missing expected key %q", path, key)
 			}
+		}
+
+		file := requireFileObject(t, rec.Data, "file", path, collection.FileSourceFstat)
+		if file["object_type"] != "regular" || file["logical_size"] != int64(len(`{"version": "2.0.0"}`)) || file["sha1"] == nil {
+			t.Errorf("Data[file] = %#v, want the fstat object of the regular file with its sha1", file)
 		}
 
 		// Verify content is parsed as structured JSON, not a raw string.
@@ -398,6 +409,9 @@ func TestIDEAutomationStreamSymlinkIsNotFollowed(t *testing.T) {
 	if _, ok := evidence["content"]; ok {
 		t.Error("symlink target content was parsed")
 	}
+	if file := requireFileObject(t, evidence, "file", link, collection.FileSourceWalker); file["object_type"] != "symlink" || file["symlink_target"] != target {
+		t.Errorf("symlink file object = %#v, want the walker object of a symlink to %s", file, target)
+	}
 	// The symlink record has evidence_partial: true, so the status is partial (R5).
 	if err := statustest.Validate(records); err != nil {
 		t.Fatalf("status record: %v", err)
@@ -462,14 +476,16 @@ func TestIDEAutomationStreamUsablePartialObservationReadsContent(t *testing.T) {
 	if parsed, ok := records[0].Data["content"].(map[string]any); !ok || parsed["version"] != "2.0.0" {
 		t.Errorf("content = %#v, want parsed JSON", records[0].Data["content"])
 	}
-	for _, key := range []string{"file_size", "file_mode", "uid", "gid"} {
-		if _, ok := records[0].Data[key]; !ok {
-			t.Errorf("partial observation record is missing descriptor field %q", key)
+	file := requireFileObject(t, records[0].Data, "file", path, collection.FileSourceFstat)
+	for _, key := range []string{"logical_size", "mode", "uid", "gid"} {
+		if file[key] == nil {
+			t.Errorf("partial observation record file object has no descriptor value %q", key)
 		}
 	}
+	forbidStatKeys(t, records[0].Data, "file_size", "file_mode", "uid", "gid", "sha1")
 	wantSHA1 := sha1.Sum(content) // #nosec G505 -- test pins the required SHA-1 contract.
-	if got, want := records[0].Data["sha1"], hex.EncodeToString(wantSHA1[:]); got != want {
-		t.Errorf("sha1 = %v, want %s", got, want)
+	if got, want := file["sha1"], hex.EncodeToString(wantSHA1[:]); got != want {
+		t.Errorf("file.sha1 = %v, want %s", got, want)
 	}
 	status := records[1].Data
 	if status["observation_errors"] != 1 || status["read_errors"] != 0 || status["partial"] != true {
@@ -494,6 +510,9 @@ func TestIDEAutomationStreamInsufficientPartialObservationStaysPlaceholder(t *te
 	evidence := records[0].Data
 	if evidence["observation_error"] != "insufficient bulk metadata" || evidence["evidence_partial"] != true {
 		t.Errorf("placeholder evidence = %#v", evidence)
+	}
+	if file := requireFileObject(t, evidence, "file", path, collection.FileSourceWalker); file["sha1"] != nil {
+		t.Errorf("placeholder file object has a sha1: %#v", file)
 	}
 	for _, key := range []string{"bytes_read", "content", "content_raw", "sha1"} {
 		if _, ok := evidence[key]; ok {
@@ -573,6 +592,9 @@ func TestIDEAutomationStreamDoesNotOpenNonRegularCandidate(t *testing.T) {
 	if _, ok := records[0].Data["content_raw"]; ok {
 		t.Error("non-regular candidate was read")
 	}
+	if file := requireFileObject(t, records[0].Data, "file", dir, collection.FileSourceWalker); file["object_type"] != "directory" {
+		t.Errorf("non-regular file object = %#v, want the walker object of a directory", file)
+	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
 
@@ -598,8 +620,9 @@ func TestIDEAutomationStreamBoundsRetainedContentAndHashesFullFile(t *testing.T)
 		t.Errorf("content_original_length = %v, want %d", got, len(content))
 	}
 	wantSHA1 := sha1.Sum(content) // #nosec G505 -- test pins the required SHA-1 contract.
-	if got, want := evidence["sha1"], hex.EncodeToString(wantSHA1[:]); got != want {
-		t.Errorf("sha1 = %v, want %s", got, want)
+	file := requireFileObject(t, evidence, "file", path, collection.FileSourceFstat)
+	if got, want := file["sha1"], hex.EncodeToString(wantSHA1[:]); got != want {
+		t.Errorf("file.sha1 = %v, want %s", got, want)
 	}
 	if _, ok := evidence["content"]; ok {
 		t.Error("truncated content must not be parsed as complete JSON")
@@ -626,7 +649,7 @@ func TestIDERegularFileDataDoesNotClaimOriginalLengthForPartialRead(t *testing.T
 	data, _ := ideRegularFileData(candidate, candidate.Identity(), ideArtifactReadResult{
 		retained:  []byte("partial"),
 		bytesRead: int64(len("partial")),
-	})
+	}, false)
 	if _, ok := data["content_original_length"]; ok {
 		t.Errorf("partial read data claims an exact original length: %#v", data)
 	}
@@ -642,17 +665,19 @@ func TestIDECandidateMetadataLeavesUnknownIdentityUnavailable(t *testing.T) {
 		"",
 		"lstat denied",
 	)
-	data, owner := ideDiscoveryCandidateMetadata(candidate)
+	data, username := ideDiscoveryCandidateMetadata(candidate)
 	if data["identity_unavailable"] != true {
 		t.Errorf("identity_unavailable = %v, want true", data["identity_unavailable"])
 	}
-	for _, key := range []string{"file_size", "file_mode", "uid", "gid", "owner_user", "owner_group", "created", "modified"} {
-		if _, ok := data[key]; ok {
-			t.Errorf("unknown identity unexpectedly contains %q: %#v", key, data)
+	forbidStatKeys(t, data, "file_size", "file_mode", "uid", "gid", "owner_user", "owner_group", "created", "modified")
+	file := requireFileObject(t, data, "file", "/Users/test/hooks.json", collection.FileSourceWalker)
+	for _, key := range []string{"mode", "uid", "gid", "owner_user", "owner_group", "logical_size", "modified_time", "birth_time"} {
+		if file[key] != nil {
+			t.Errorf("unknown identity file object has %q = %v, want null", key, file[key])
 		}
 	}
-	if owner != (FileOwnership{}) {
-		t.Errorf("unknown identity ownership = %+v, want empty", owner)
+	if username != "" {
+		t.Errorf("unknown identity username = %q, want empty", username)
 	}
 	record := ideCandidateRecord(candidate, "host", "", candidate.Identity(), data)
 	if record.EventTimeDesc != "collection time (file modification time unavailable)" || !record.EventTime.Equal(record.Collected) {
@@ -663,14 +688,15 @@ func TestIDECandidateMetadataLeavesUnknownIdentityUnavailable(t *testing.T) {
 func TestIDECandidateRecordPreservesUnixEpochTimestamp(t *testing.T) {
 	identity := collection.FileIdentity{Device: 1, MTimeSec: 0, MTimeNsec: 0}
 	candidate := newIDECandidate(t, "/Users/test", "/Users/test/tasks.json", 0, identity, "", "")
-	data, _ := ideOpenedCandidateMetadata(candidate, identity)
+	data, _ := ideOpenedCandidateMetadata(candidate, identity, "")
 	record := ideCandidateRecord(candidate, "host", "", identity, data)
 	want := time.Unix(0, 0).UTC()
 	if !record.EventTime.Equal(want) || record.EventTimeDesc != "file modification time" {
 		t.Errorf("epoch event time = %v (%q), want %v", record.EventTime, record.EventTimeDesc, want)
 	}
-	if got := data["modified"]; got != want.Format(time.RFC3339Nano) {
-		t.Errorf("modified = %v, want %s", got, want.Format(time.RFC3339Nano))
+	file := requireFileObject(t, data, "file", "/Users/test/tasks.json", collection.FileSourceFstat)
+	if got := file["modified_time"]; got != want.Format(time.RFC3339Nano) || file["modified_time_raw"] != "0.000000000" {
+		t.Errorf("file modified_time = %v (%v), want %s", got, file["modified_time_raw"], want.Format(time.RFC3339Nano))
 	}
 }
 
@@ -717,6 +743,20 @@ func TestIDEAutomationStreamRefusesChangedCandidateBeforeRead(t *testing.T) {
 	if _, ok := evidence["content_raw"]; ok {
 		t.Error("changed candidate bytes were read")
 	}
+	issues, _ := evidence["integrity_issues"].([]string)
+	if !slices.Contains(issues, "discovery_size_changed") {
+		t.Errorf("integrity_issues = %v, want discovery_size_changed", issues)
+	}
+	// The opened descriptor is the file object; the discovery values stay in
+	// filesystem_observation.metadata.
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file := requireFileObject(t, evidence, "file", path, collection.FileSourceFstat); file["logical_size"] != fi.Size() {
+		t.Errorf("file = %#v, want the fstat object of the opened file (size %d)", file, fi.Size())
+	}
+	forbidStatKeys(t, evidence, "discovery_identity", "opened_identity", "post_read_identity")
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
 
@@ -947,8 +987,14 @@ func assertIDEFilesystemObservation(t *testing.T, record types.Record, candidate
 	if !ok {
 		t.Fatalf("filesystem_observation.metadata type = %T, want map[string]any", got["metadata"])
 	}
-	if len(metadata) != len(candidate.Metadata().Evidence()) {
-		t.Errorf("filesystem_observation.metadata has %d fields, want %d", len(metadata), len(candidate.Metadata().Evidence()))
+	// Evidence() has no link facts, so a symlink object may have one more
+	// key: symlink_target_error.
+	wantFields := len(candidate.Metadata().Evidence())
+	if _, ok := metadata["symlink_target_error"]; ok {
+		wantFields++
+	}
+	if len(metadata) != wantFields {
+		t.Errorf("filesystem_observation.metadata has %d fields, want %d", len(metadata), wantFields)
 	}
 }
 
@@ -1129,4 +1175,34 @@ func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
 func TestIDEAutomationStatusContract(t *testing.T) {
 	statustest.Completed(t, "ide_automation", ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}))
 	statustest.SinkFailure(t, ideAutomation{}, newIDEAutomationTestRun(t, &fakeIDEFilesystemHandle{}), 1)
+}
+
+// ideFileMode returns the Go file mode of an st_mode value. The tests use it
+// to give a candidate its entry type.
+func ideFileMode(mode uint32) os.FileMode {
+	result := os.FileMode(mode & 0o777)
+	switch mode & uint32(unix.S_IFMT) {
+	case uint32(unix.S_IFDIR):
+		result |= os.ModeDir
+	case uint32(unix.S_IFLNK):
+		result |= os.ModeSymlink
+	case uint32(unix.S_IFIFO):
+		result |= os.ModeNamedPipe
+	case uint32(unix.S_IFSOCK):
+		result |= os.ModeSocket
+	case uint32(unix.S_IFBLK):
+		result |= os.ModeDevice
+	case uint32(unix.S_IFCHR):
+		result |= os.ModeDevice | os.ModeCharDevice
+	}
+	if mode&uint32(unix.S_ISUID) != 0 {
+		result |= os.ModeSetuid
+	}
+	if mode&uint32(unix.S_ISGID) != 0 {
+		result |= os.ModeSetgid
+	}
+	if mode&uint32(unix.S_ISVTX) != 0 {
+		result |= os.ModeSticky
+	}
+	return result
 }

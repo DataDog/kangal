@@ -222,8 +222,16 @@ func TestDyldEnvironmentUsesSharedSHA1RequestFlow(t *testing.T) {
 	if len(dylibs) != 1 {
 		t.Fatalf("dylibs = %d, want 1: %#v", len(dylibs), dylibs)
 	}
-	if got := dylibs[0]["sha1"]; got != "sentinel-shared-sha1" {
-		t.Errorf("dylib sha1 = %v, want shared-service result", got)
+	if value, ok := dylibs[0]["sha1"]; ok {
+		t.Errorf("dylib sha1 = %v, want the SHA-1 only in dylibs[].file", value)
+	}
+	file, _ := dylibs[0]["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "dylibs[].file", file, "sha1")
+	if file["sha1"] != "sentinel-shared-sha1" || file["path"] != wantPath {
+		t.Errorf("dylibs[].file = %#v, want the object of %s with the shared-service SHA-1", file, wantPath)
+	}
+	if file["source"] != "stat" {
+		t.Errorf("dylibs[].file.source = %v, want stat (os.Stat follows links)", file["source"])
 	}
 }
 
@@ -410,6 +418,11 @@ func TestDyldEnvironmentSurfacesSharedSHA1Errors(t *testing.T) {
 			if _, ok := dylib["sha1"]; ok {
 				t.Errorf("sha1 emitted after shared-service error: %#v", dylib)
 			}
+			if file, _ := dylib["file"].(map[string]any); file == nil {
+				t.Errorf("dylib file = %#v, want the file metadata object", dylib["file"])
+			} else if _, ok := file["sha1"]; ok {
+				t.Errorf("file.sha1 emitted after shared-service error: %#v", file)
+			}
 			wantDigestCalls := 1
 			if tt.observeErr != nil {
 				wantDigestCalls = 0
@@ -466,8 +479,15 @@ func TestDyldEnvironmentLaunchdInsertedLibraryVariable(t *testing.T) {
 	if len(dylibs) != 1 {
 		t.Fatalf("dylibs = %#v, want 1", dylibs)
 	}
-	if dylibs[0]["sha1"] != sha1Sum([]byte("test dylib")) {
-		t.Errorf("dylib sha1 = %v, want %s", dylibs[0]["sha1"], sha1Sum([]byte("test dylib")))
+	dylibFile, _ := dylibs[0]["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "dylibs[].file", dylibFile, "sha1")
+	if dylibFile["sha1"] != sha1Sum([]byte("test dylib")) {
+		t.Errorf("dylibs[].file.sha1 = %v, want %s", dylibFile["sha1"], sha1Sum([]byte("test dylib")))
+	}
+	file := mapData(t, rec, "file")
+	assertSystemFileObjectKeys(t, "file", file)
+	if file["path"] != plistPath || file["source"] != "lstat" {
+		t.Errorf("file = %#v, want the lstat object of %s", file, plistPath)
 	}
 }
 
@@ -994,6 +1014,11 @@ func TestDyldEnvironmentMalformedPlistSurfacedWithRaw(t *testing.T) {
 	}
 	if fileErrors[0]["raw_size"] != len(raw) {
 		t.Fatalf("file error raw_size = %v, want %d", fileErrors[0]["raw_size"], len(raw))
+	}
+	file, _ := fileErrors[0]["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "plist_error file", file)
+	if file["path"] != plistPath || file["logical_size"] != int64(len(raw)) {
+		t.Fatalf("plist_error file = %#v, want the lstat object of %s", file, plistPath)
 	}
 }
 

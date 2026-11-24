@@ -1,13 +1,10 @@
----
-new: true
----
 # Keychain Items
 
 **Category**: System<br>
 **Evidence type**: Security.framework item attributes + filesystem metadata<br>
 **Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
 **Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -31,7 +28,7 @@ One class query that failed for one store. The record has `item_class`, `os_stat
 
 ### `discovery_issue`
 
-One discovery item that failed. Examples are a keychain candidate that failed validation, a home entry that is not a directory, and a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `source_store_metadata` and `evidence_partial: true`.
+One discovery item that failed. Examples are a keychain candidate that failed validation, a home entry that is not a directory, and a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `file` and `evidence_partial: true`.
 
 ### `collection_partial`
 
@@ -43,7 +40,7 @@ One unsupported store that Kangal does not query by design: a data-protection or
 
 - `discovery_stage`: the discovery step that found the store, for example `filesystem_discovery`.
 - `source_user_uid`: the UID of that account.
-- `source_store_metadata`: the file metadata of the store, or null.
+- `file`: the [file metadata object](../output/record-schema.md#file-metadata-object) of the store path, or null.
 
 This record It does not set `partial`.
 
@@ -56,15 +53,15 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
 - `Security.framework`, when the configured search list of a user is not available
 
-A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `source_store_metadata`, `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
+A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `file`, `link_target_file` (only for a symbolic link), `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
 
-A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `source_store_metadata`.
+A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `file`.
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
 ### `collection_status`
 
-The module writes one standard status record as its last record. See [Status record](../ARCHITECTURE.md#status-record) for the standard fields.
+The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields.
 
 This module adds:
 
@@ -328,11 +325,17 @@ Non-string-key wrapper: converted key. Reserved-source-key wrapper: original key
 
 Directory-service UID associated with the store. Kangal includes this field on items, diagnostics and `excluded_entry` records. It is also on the `collection_error` record of a failed store or of a failed discovery source of one user.
 
-### `data.source_store_metadata`
+### `data.file`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Discovered filesystem metadata on items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. Can be null when discovery has no metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. On a `discovery_issue` record and a discovery `collection_error` record, the object is of the path that failed (for example a home directory). `null` when discovery has no metadata.
+
+### `data.link_target_file`
+
+**Source:** Source-store observation
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links (`source: stat`). Its `path` is the safely resolved path. Only when the configured store path is a symbolic link or passes through one. On the same records as `data.file` of a store.
 
 ### `data.source_store_aliases`
 
@@ -364,11 +367,17 @@ Discovery source for this alias.
 
 Whether this alias is a symlink.
 
-### `data.source_store_aliases[].metadata`
+### `data.source_store_aliases[].file`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Filesystem metadata for this alias. Kangal includes all five alias keys.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of this alias path, from its `lstat`.
+
+### `data.source_store_aliases[].link_target_file`
+
+**Source:** Source-store observation
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links (`source: stat`). Only when the alias is a symbolic link or passes through one.
 
 ### `data.source_was_symlink`
 
@@ -446,9 +455,6 @@ Conversion-partial source type name.
 
 **Source:** Source artifact
 
-The metadata table below applies to `data.source_store_metadata`, each `data.source_store_aliases[].metadata`, and their `resolved_target` objects.
-
-All metadata keys except the stated optional keys occur when a metadata object is available.
 Alias identity uses path plus provenance. Two discovery sources for the same path can therefore produce two aliases.
 
 The [record builders and converters](https://github.com/DataDog/kangal/blob/main/internal/modules/system/keychain_items.go) define these fields.
@@ -697,322 +703,6 @@ Processing outcome from the list below.
 
 Error/context diagnostic. Kangal does not include this field when empty.
 
-### `data.source_store_metadata.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_metadata.resolved_target.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_aliases[].metadata.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_aliases[].metadata.resolved_target.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_metadata.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_metadata.resolved_target.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_aliases[].metadata.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_aliases[].metadata.resolved_target.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_metadata.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_metadata.resolved_target.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_aliases[].metadata.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_aliases[].metadata.resolved_target.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_metadata.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_metadata.resolved_target.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_aliases[].metadata.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_aliases[].metadata.resolved_target.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_metadata.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_metadata.resolved_target.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_aliases[].metadata.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_aliases[].metadata.resolved_target.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_metadata.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_metadata.resolved_target.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_aliases[].metadata.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_aliases[].metadata.resolved_target.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_metadata.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when `data.source_store_metadata` contains filesystem metadata.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_metadata.resolved_target.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when the source metadata has a `resolved_target` object.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_aliases[].metadata.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field in the filesystem metadata for each store alias.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_aliases[].metadata.resolved_target.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when the alias metadata has a `resolved_target` object.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_metadata.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_metadata.resolved_target.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_aliases[].metadata.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_aliases[].metadata.resolved_target.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_metadata.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_metadata.resolved_target.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_aliases[].metadata.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_aliases[].metadata.resolved_target.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_metadata.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.resolved_target.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.resolved_target.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.resolved_target.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.resolved_target.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_metadata.resolved_target.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_target.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_metadata.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
-### `data.source_store_metadata.resolved_target.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_target.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
 ### `data.attributes.__kangal_item_sanitization_error`
 
 **Source:** Security.framework attributes or source-store observation
@@ -1072,16 +762,31 @@ This example uses example identifiers. No current live or fixture provenance rec
     "reference_requested": false,
     "persistent_reference_requested": false,
     "source_user_uid": 502,
-    "source_store_metadata": {
-      "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
-      "mode": "0644",
-      "size": 333944,
-      "mod_time": "2026-08-11T14:47:00Z",
-      "uid": 502,
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-08-11T14:47:00Z",
+      "accessed_time_raw": "1786459620.000000000",
+      "birth_time": null,
+      "birth_time_raw": null,
+      "changed_time": "2026-08-11T14:47:00Z",
+      "changed_time_raw": "1786459620.000000000",
+      "device": 16777234,
+      "flags": 0,
       "gid": 20,
-      "owner_user": "john.doe",
+      "inode": 16112048,
+      "link_count": 1,
+      "logical_size": 333944,
+      "mode": 33188,
+      "modified_time": "2026-08-11T14:47:00Z",
+      "modified_time_raw": "1786459620.000000000",
+      "object_type": "regular",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 502,
+      "write_generation": null
     },
     "source_store_aliases": [
       {
@@ -1089,21 +794,38 @@ This example uses example identifiers. No current live or fixture provenance rec
         "resolved_path": "/Users/john.doe/Library/Keychains/login.keychain-db",
         "provenance": "filesystem_scan",
         "is_symlink": false,
-        "metadata": {
-          "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
-          "mode": "0644",
-          "size": 333944,
-          "mod_time": "2026-08-11T14:47:00Z",
-          "uid": 502,
+        "file": {
+          "access_mask": 420,
+          "accessed_time": "2026-08-11T14:47:00Z",
+          "accessed_time_raw": "1786459620.000000000",
+          "birth_time": null,
+          "birth_time_raw": null,
+          "changed_time": "2026-08-11T14:47:00Z",
+          "changed_time_raw": "1786459620.000000000",
+          "device": 16777234,
+          "flags": 0,
           "gid": 20,
-          "owner_user": "john.doe",
+          "inode": 16112048,
+          "link_count": 1,
+          "logical_size": 333944,
+          "mode": 33188,
+          "modified_time": "2026-08-11T14:47:00Z",
+          "modified_time_raw": "1786459620.000000000",
+          "object_type": "regular",
           "owner_group": "staff",
-          "hostname": "john-mac"
+          "owner_user": "john.doe",
+          "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
+          "source": "lstat",
+          "stat_generation": 0,
+          "uid": 502,
+          "write_generation": null
         }
       }
     ],
     "source_was_symlink": false,
-    "source_discovery_provenance": ["filesystem_scan"],
+    "source_discovery_provenance": [
+      "filesystem_scan"
+    ],
     "source_integrity_verified": true
   }
 }

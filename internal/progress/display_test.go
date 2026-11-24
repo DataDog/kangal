@@ -30,7 +30,7 @@ func newTestDisplay(t *testing.T, term Terminal, verbose bool) (*Display, *bytes
 	t.Helper()
 	var out bytes.Buffer
 	d := New(&out, term, Header{Version: "abc123", Host: "host1", CollectionID: "run-1", Group: "test", Output: "x.tar"},
-		[]string{"filesystem"}, []string{"cron_jobs", "launch_items", "tcc_sudo"}, verbose)
+		[]string{"filesystem"}, []string{"cron_jobs", "launch_items", "tcc_grants"}, verbose)
 	clock := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	d.now = func() time.Time { return clock }
 	d.start = clock
@@ -71,8 +71,8 @@ func TestFrameShowsRowsAndBar(t *testing.T) {
 	d.ModuleDone("cron_jobs")
 	d.ModulePartial("launch_items", nil)
 	d.ModuleDone("launch_items") // partial shows when the module is done
-	d.ModuleFailed("tcc_sudo")
-	d.ModuleDone("tcc_sudo") // a failed module stays failed
+	d.ModuleFailed("tcc_grants")
+	d.ModuleDone("tcc_grants") // a failed module stays failed
 
 	frame := visible(strings.Join(d.frameLines(), "\n"))
 	for _, want := range []string{
@@ -81,7 +81,7 @@ func TestFrameShowsRowsAndBar(t *testing.T) {
 		"✓ cron_jobs",
 		"! launch_items",
 		"partial",
-		"✗ tcc_sudo",
+		"✗ tcc_grants",
 		"failed",
 		"test  3/3  100%  00:00  1 records",
 	} {
@@ -150,7 +150,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 	d.ModuleDone("cron_jobs")
 	d.ModulePartial("launch_items", nil)
 	d.ModuleDone("launch_items")
-	d.ModuleFailed("tcc_sudo")
+	d.ModuleFailed("tcc_grants")
 	d.Finish(Summary{Results: []string{"uploaded: x.tar (sha1 abc, verified; local file deleted)"}})
 	d.Finish(Summary{Results: []string{"second"}})
 
@@ -159,7 +159,7 @@ func TestFinishWritesFullListAndSummaryOnce(t *testing.T) {
 		"Kangal abc123", "macOS Forensics", "host       host1", "collection run-1",
 		"✓ 1 done   ! 1 partial   ✗ 1 failed",
 		"launch_items: partial (see its collection_status record)",
-		"tcc_sudo: failed (see the final manifest)",
+		"tcc_grants: failed (see the final manifest)",
 		"uploaded: x.tar (sha1 abc, verified; local file deleted)",
 	} {
 		if !strings.Contains(text, want) {
@@ -359,7 +359,7 @@ func TestSummaryCountsModulesThatDidNotFinish(t *testing.T) {
 
 	all, allOut := newTestDisplay(t, plainTerminal(100, 24), false)
 	all.Start()
-	for _, m := range []string{"cron_jobs", "launch_items", "tcc_sudo"} {
+	for _, m := range []string{"cron_jobs", "launch_items", "tcc_grants"} {
 		all.ModuleDone(m)
 	}
 	all.Finish(Summary{})
@@ -868,11 +868,11 @@ func TestPartialWhileRunningKeepsTheModuleRunning(t *testing.T) {
 	if r := d.byName["launch_items"]; r.state != statePartial {
 		t.Errorf("launch_items state = %s, want partial", stateNames[r.state])
 	}
-	d.ModuleStarted("tcc_sudo")
-	d.ModulePartial("tcc_sudo", nil)
-	d.ModuleFailed("tcc_sudo")
-	if r := d.byName["tcc_sudo"]; r.state != stateFailed {
-		t.Errorf("tcc_sudo state = %s, want failed", stateNames[r.state])
+	d.ModuleStarted("tcc_grants")
+	d.ModulePartial("tcc_grants", nil)
+	d.ModuleFailed("tcc_grants")
+	if r := d.byName["tcc_grants"]; r.state != stateFailed {
+		t.Errorf("tcc_grants state = %s, want failed", stateNames[r.state])
 	}
 	if got := visible(d.barLine()); !strings.Contains(got, "3/3") {
 		t.Errorf("bar = %q, want 3/3", got)

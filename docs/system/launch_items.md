@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + filesystem + codesign/notarization<br>
 **Default paths**: `/System/Library/LaunchDaemons`, `/System/Library/LaunchAgents`, `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`<br>
 **Source code**: `internal/modules/system/launchd.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -16,7 +16,7 @@ LaunchAgents and LaunchDaemons configure launchd jobs.[^launchd] File timestamps
 
 Kangal collects launchd plists from system and user paths and queries current status with `launchctl`.[^launchctl] It enriches referenced executables only for items tagged `custom`. An unreadable source has no item records. The status record names each one.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -33,7 +33,7 @@ One record for each failed source. Collection continues with the other sources. 
 - A plist that the directory lists but that Kangal cannot `Lstat`.
 - An override source under `/private/var/db/launchd.db` that Kangal cannot read or decode. Then `data.autorun` can be wrong for a job that an override disables.
 
-`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record).
+`data.source` names the source. `data.error` gives the failure text as `<stage>: <error>`, for example `list: open /var/root/Library/LaunchAgents: permission denied`. The record uses the collection time as `event_time`. The record has the shape of the shared [`collection_error` record](../output/status-record.md).
 
 ### `excluded_entry`
 
@@ -41,7 +41,7 @@ One record for each scan directory that does not exist. Most homes have no `Libr
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
 
 - `directories_count`: the scan directories, system and per-user.
 - `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.
@@ -81,7 +81,7 @@ Devices and FIFOs cause a read error without a content read.
 Failed reads keep the available prefix. Failed parses keep all bytes read.
 When the decoded plist makes the record too large, Kangal sets `plist` to `null`
 and keeps the file bytes instead. Large records use
-[linked chunk events](../ARCHITECTURE.md#large-output-records).
+[linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -205,7 +205,7 @@ Arguments converted to strings; null when no argument array is available.
 
 **Source:** Filesystem
 
-Plist metadata. See the full table below.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the plist, from its `lstat`. `sha1` is present only for a custom-tag plist that is a regular file, when the file that Kangal read is the same file (device, inode, and size) as the `lstat`. For a plist that is a symbolic link, the object describes the link and has no `sha1`; the SHA-1 of the target content is in `data.plist_raw_sha1`. For a plist that another file replaced between the `lstat` and the read, the object has no `sha1`; the SHA-1 of the bytes read is in `data.plist_raw_sha1`.
 
 ### `data.status`
 
@@ -219,6 +219,12 @@ Current status query result. Not a history of execution.
 
 Only for a custom item with a resolved executable path. See the full tables below.
 
+### `data.binary_file`
+
+**Source:** Referenced executable, `fstat` of the descriptor that the shared SHA-1 service opened
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. When the observation fails, the object has `source: not_observed` and `data.binary.stat_error` has the error. Present when `data.binary` is present.
+
 ### `data.plist`
 
 **Source:** Decoded plist
@@ -230,78 +236,6 @@ Only after successful decoding. Known keys include Label, Program, ProgramArgume
 **Source:** Read or decoder error
 
 Only when plist reading or decoding fails.
-
-### `data.file.path`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem path.
-
-### `data.file.mode`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner user ID.
-
-### `data.file.gid`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner group ID.
-
-### `data.file.owner_user`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.file.hostname`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Host name at collection.
-
-### `data.file.mod_time`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.file.birth_time`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Link text, only when available.
-
-### `data.file.sha1`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-SHA-1 of source plist bytes; only for custom items with non-empty bytes.
 
 ### `data.status.checked`
 
@@ -356,18 +290,6 @@ Query error, only when non-empty.
 **Source:** Launchd plist, source metadata or Kangal derivation
 
 Executable path.
-
-### `data.binary.size`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Observed size, only when positive.
-
-### `data.binary.sha1`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Executable SHA-1, only after a successful digest.
 
 ### `data.binary.stat_error`
 
@@ -549,16 +471,30 @@ This example shows the record structure. Live-test notes for this example are no
     "disabled": true,
     "domain": "system",
     "file": {
+      "access_mask": 420,
+      "accessed_time": "2025-11-22T08:17:57Z",
+      "accessed_time_raw": "1763799477.000000000",
       "birth_time": "2025-11-22T08:17:57Z",
+      "birth_time_raw": "1763799477.000000000",
+      "changed_time": "2025-11-22T08:17:57Z",
+      "changed_time_raw": "1763799477.000000000",
+      "device": 16777234,
+      "flags": 0,
       "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2025-11-22T08:17:57Z",
-      "mode": "0644",
+      "inode": 9562324,
+      "link_count": 1,
+      "logical_size": 715,
+      "mode": 33188,
+      "modified_time": "2025-11-22T08:17:57Z",
+      "modified_time_raw": "1763799477.000000000",
+      "object_type": "regular",
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/LaunchDaemons/tftp.plist",
-      "size": 715,
-      "uid": 0
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
     "keep_alive": null,
     "label": "com.apple.tftpd",

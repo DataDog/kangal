@@ -775,7 +775,7 @@ func enrichTarget(data map[string]any, hookPath string) {
 		return
 	}
 	targetMeta := buildFileMetadata(hookPath, fi)
-	data["referenced_target"] = targetMeta.toMap()
+	data["target_file"] = targetMeta.toMap()
 	if fi.Mode()&os.ModeSymlink != 0 {
 		appendIntegrity(data, "symbolic_link")
 		data["target_read_error"] = "hook target is a symbolic link; content not read"
@@ -797,8 +797,11 @@ func enrichTarget(data map[string]any, hookPath string) {
 		data["target_content_truncated"] = true
 	} else if len(openIssues) == 0 {
 		// target_sha1 is the verified whole-file hash; target_content_sha1 covers the captured prefix.
-		if sha, ok := data["target_content_sha1"]; ok {
+		// The read was whole and the descriptor matched the lstat, so the hash
+		// also goes in the file object of that lstat.
+		if sha, ok := data["target_content_sha1"].(string); ok {
 			data["target_sha1"] = sha
+			setFileObjectSHA1(data, "target_file", sha)
 		}
 	}
 }

@@ -282,12 +282,21 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 					}
 				}
 				entry := d["source_entry"].(map[string]any)
-				if _, exists := entry["path"]; exists {
-					t.Errorf("bundle %s: source_entry.path present, want it stripped from the entry", r.SourcePath)
+				for _, key := range []string{"path", "entry_type", "symlink_target", "metadata"} {
+					if _, exists := entry[key]; exists {
+						t.Errorf("bundle %s: source_entry.%s present, want it in source_entry.file", r.SourcePath, key)
+					}
 				}
-				executable := d["executable_file"].(map[string]any)
-				if _, exists := executable["original_path"]; exists {
-					t.Errorf("bundle %s: executable_file.original_path present, want it stripped from the reference", r.SourcePath)
+				if _, exists := d["executable_file"]; exists {
+					t.Errorf("bundle %s: old key executable_file present, want binary_file", r.SourcePath)
+				}
+				executable := d["binary_file"].(map[string]any)
+				assertSystemFileObjectKeys(t, "binary_file", executable, "sha1")
+				if executable["sha1"] != d["executable_sha1"] {
+					t.Errorf("bundle %s: binary_file.sha1 = %v, want executable_sha1 %v", r.SourcePath, executable["sha1"], d["executable_sha1"])
+				}
+				if _, exists := d["executable_original_path"]; exists {
+					t.Errorf("bundle %s: executable_original_path present, want it only when the path differs", r.SourcePath)
 				}
 				if d["evidence_partial"] != false || d["enrichment_integrity_valid"] != true {
 					t.Errorf("bundle %s: partial = %v, want false; enrichment_integrity_valid = %v, want true", r.SourcePath, d["evidence_partial"], d["enrichment_integrity_valid"])
@@ -306,9 +315,13 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 				if d["info_plist_sha1"] != sha1Sum(raw) {
 					t.Errorf("bundle %s: info_plist_sha1 = %v, want %v", r.SourcePath, d["info_plist_sha1"], sha1Sum(raw))
 				}
-				metadata := d["source_entry"].(map[string]any)["metadata"].(map[string]any)
-				if metadata["source"] != "fstatat" || metadata["write_generation"] != nil || metadata["inode"] == nil {
-					t.Errorf("bundle %s: source_entry.metadata.source = %v, want fstatat; write_generation = %v, want nil; inode = %v, want non-nil", r.SourcePath, metadata["source"], metadata["write_generation"], metadata["inode"])
+				if plistFile := d["info_plist_file"].(map[string]any); plistFile["sha1"] != sha1Sum(raw) {
+					t.Errorf("bundle %s: info_plist_file.sha1 = %v, want %v", r.SourcePath, plistFile["sha1"], sha1Sum(raw))
+				}
+				metadata := d["source_entry"].(map[string]any)["file"].(map[string]any)
+				assertSystemFileObjectKeys(t, "source_entry.file", metadata)
+				if metadata["source"] != "fstatat" || metadata["write_generation"] != nil || metadata["inode"] == nil || metadata["path"] != r.SourcePath || metadata["object_type"] != "directory" {
+					t.Errorf("bundle %s: source_entry.file = %v, want an fstatat directory object of the bundle with an inode and no write_generation", r.SourcePath, metadata)
 				}
 				if !strings.Contains(r.EventTimeDesc, "not installation") {
 					t.Errorf("bundle %s: EventTimeDesc = %q, want the modification-time scope", r.SourcePath, r.EventTimeDesc)
@@ -359,7 +372,8 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 		if filepath.Base(r.SourcePath) == "linked.prefPane" {
 			// A bundle symlink is excluded by design, not partial.
 			source, _ := r.Data["source_entry"].(map[string]any)
-			if r.Data["evidence_partial"] != false || source["entry_type"] != "symlink" || source["symlink_target"] != filepath.Join(outside, "outside.prefPane") {
+			file, _ := source["file"].(map[string]any)
+			if r.Data["evidence_partial"] != false || file["object_type"] != "symlink" || file["symlink_target"] != filepath.Join(outside, "outside.prefPane") {
 				t.Errorf("bundle %s = %v, want no evidence_partial and a symlink source_entry", r.SourcePath, r.Data)
 			}
 			continue
@@ -371,12 +385,12 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 	rootLinkSeen := false
 	for _, r := range records {
 		if r.SourcePath == link && r.Data["record_kind"] == "source_status" {
-			source := r.Data["source_entry"].(map[string]any)
-			rootLinkSeen = source["entry_type"] == "symlink" && source["symlink_target"] == root
+			file := r.Data["source_entry"].(map[string]any)["file"].(map[string]any)
+			rootLinkSeen = file["object_type"] == "symlink" && file["symlink_target"] == root && file["path"] == link
 		}
 	}
 	if !rootLinkSeen {
-		t.Errorf("no source_status for %q carried entry_type = symlink with symlink_target = %q", link, root)
+		t.Errorf("no source_status for %q carried a symlink source_entry.file with symlink_target = %q", link, root)
 	}
 	status := prefTestStatus(t, records)
 	if status["roots_count"] != 3 || status["roots_excluded"] != 1 || status["source_read_errors"] != 1 || status["home_discovery_errors"] != 2 || status["evidence_partial_emitted"] != 2 || status["symlinks_excluded"] != 1 || status["partial"] != true {
@@ -728,20 +742,24 @@ func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
 			if !ok {
 				t.Fatalf("root %q: source_entry = %#v, want observation map", root, source["source_entry"])
 			}
-			identityObservation := observation
+			identityFile, _ := observation["file"].(map[string]any)
 			if intermediate {
-				identityObservation, ok = observation["refused_component"].(map[string]any)
+				identityFile, ok = observation["refused_component_file"].(map[string]any)
 				if !ok {
-					t.Fatalf("root %q: refused_component = %#v, want observation map", root, observation["refused_component"])
+					t.Fatalf("root %q: refused_component_file = %#v, want a file object", root, observation["refused_component_file"])
 				}
-				if identityObservation["path"] != link {
-					t.Errorf("root %q: refused_component.path = %v, want %q", root, identityObservation["path"], link)
+				if file, _ := observation["file"].(map[string]any); file["source"] != "not_observed" || file["path"] != root {
+					t.Errorf("root %q: source_entry.file = %v, want a not_observed object of the root", root, file)
 				}
-			} else if observation["entry_type"] != "symlink" {
-				t.Errorf("root %q: entry_type = %v, want symlink", root, observation["entry_type"])
 			}
-			if want := pluginRefusedMetadata(original); !reflect.DeepEqual(identityObservation["metadata"], want) {
-				t.Errorf("link %q: metadata = %#v, want %#v", link, identityObservation["metadata"], want)
+			if want := pluginRefusedFile(&collection.FileSymlinkError{Component: link, Identity: original, ReadlinkError: unix.ENOENT}); !reflect.DeepEqual(identityFile, want) {
+				t.Errorf("link %q: file object = %#v, want %#v", link, identityFile, want)
+			}
+			if identityFile["symlink_target_error"] != unix.ENOENT.Error() {
+				t.Errorf("link %q: symlink_target_error = %v, want the readlink error %q", link, identityFile["symlink_target_error"], unix.ENOENT.Error())
+			}
+			if identityFile["path"] != link || identityFile["object_type"] != "symlink" {
+				t.Errorf("link %q: file object path = %v, object_type = %v; want the link and symlink", link, identityFile["path"], identityFile["object_type"])
 			}
 			if observation["observation_error"] == nil {
 				t.Errorf("root %q: observation_error = nil, want link refusal and readlink error", root)

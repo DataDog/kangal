@@ -160,12 +160,15 @@ func (e *FileIntegrityError) Unwrap() error {
 }
 
 // FileSymlinkError reports a refused final or intermediate symlink without
-// resolving or reading its target.
+// resolving its target. Target is the link text when a readlink succeeded.
+// ReadlinkError is the failure of a readlink that was tried; both are empty
+// when no readlink was tried.
 type FileSymlinkError struct {
-	Path      string
-	Component string
-	Target    string
-	Identity  FileIdentity
+	Path          string
+	Component     string
+	Target        string
+	Identity      FileIdentity
+	ReadlinkError error
 }
 
 func (e *FileSymlinkError) Error() string {

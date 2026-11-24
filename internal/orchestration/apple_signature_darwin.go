@@ -51,6 +51,43 @@ func (s *codeSignService) VerifyAppleBundle(ctx context.Context, path string) (c
 	return result, commandErr
 }
 
+// VerifyAppleFile is the regular-file form of VerifyAppleBundle. The file
+// identity is checked before and after the commands, as for Inspect.
+func (s *codeSignService) VerifyAppleFile(ctx context.Context, reference collection.FileReference) (collection.AppleSignatureResult, error) {
+	reference = reference.Clone()
+	result := collection.AppleSignatureResult{Status: "unknown", Source: "codesign --verify; codesign --verify -R=anchor apple"}
+	if err := s.ensureOpen(); err != nil {
+		return result, err
+	}
+	if err := validateFileForSecurityTool(ctx, reference, "apple-signature-file-preflight"); err != nil {
+		result.Error = err.Error()
+		return result, err
+	}
+	if err := s.acquire(ctx); err != nil {
+		result.Error = err.Error()
+		return result, err
+	}
+	defer s.limiter.release()
+	opened, _, err := openVerifiedFile(ctx, reference.Path, reference.Identity)
+	if err != nil {
+		result.Error = err.Error()
+		return result, err
+	}
+	result, commandErr := s.verifyAppleCommands(ctx, reference.Path, result)
+	validationErr := opened.validateAndClose("apple-signature-file-post-command")
+	if validationErr == nil {
+		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "apple-signature-file-post-command-full-path")
+	}
+	if validationErr != nil {
+		result.Status, result.SignatureValid, result.AppleAnchor = "unknown", nil, nil
+		commandErr = errors.Join(commandErr, validationErr)
+	}
+	if commandErr != nil {
+		result.Error = commandErr.Error()
+	}
+	return result, commandErr
+}
+
 func (s *codeSignService) verifyAppleCommands(ctx context.Context, path string, result collection.AppleSignatureResult) (collection.AppleSignatureResult, error) {
 	timeout := s.timeout
 	if timeout <= 0 {

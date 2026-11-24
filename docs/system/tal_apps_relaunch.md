@@ -1,13 +1,10 @@
----
-alpha: true
----
 # TAL Apps Relaunch
 
 **Category**: System<br>
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -19,7 +16,7 @@ The ByHost login-window plist can list applications to reopen after logout or re
 
 Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A ByHost directory that Kangal cannot list is a failed source, not zero matches.[^source]
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -37,7 +34,7 @@ One array member, including a malformed member with its source value.
 
 A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text as `<stage>: <error>`. Records other than `dscl` also have `data.path`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../ARCHITECTURE.md#status-record): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
 
 ### `excluded_entry`
 
@@ -45,7 +42,7 @@ One record for each home without a `Library/Preferences/ByHost` directory. No ev
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
 
 - `homes_count`: the number of discovered homes.
 - `byhost_directories_excluded`: homes without a `Library/Preferences/ByHost` directory. Each one is also an `excluded_entry` record.
@@ -61,7 +58,7 @@ In the field reference, "Always" means on every `file` and `entry` record.
 
 ## Data formatting
 
-File times are UTC RFC3339Nano strings. `mode` is an octal permission string.
+`data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 `data.entry` and `data.other_top_level` keep unknown source keys. Nested plist
 bytes become bare base64 strings. Dates become bare RFC3339 strings. The output
 has no source-type tag for these values. Ordinary text can look like base64 or
@@ -141,7 +138,7 @@ Filename suffix. Always, possibly empty. No host-UUID validation.
 
 **Source:** ByHost login-window plist or its collection result
 
-Source file metadata. Always. Failed stat has only path and hostname.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source plist. Always. When the `lstat` fails, the object has source `not_observed`.
 
 ### `data.entry_count`
 
@@ -165,7 +162,7 @@ All bytes of a plist that does not decode, in base64. A `file` record with a dec
 
 **Source:** Kangal derivation
 
-Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`.
+Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.skip_reason`
 
@@ -276,77 +273,11 @@ Non-dictionary member diagnostic. Only malformed members.
 
 Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed members.
 
-### `data.file.path`
-
-**Source:** Plist-path metadata
-
-Path of the observed file. Included even when stat fails.
-
-### `data.file.hostname`
-
-**Source:** Plist-path metadata
-
-Host name for the metadata observation. Included even when stat fails.
-
-### `data.file.mode`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Octal permission bits. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.size`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-File size in bytes. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.uid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner user ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.gid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner group ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_user`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_group`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.mod_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC RFC3339Nano modification time. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.birth_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.file.sha1`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-SHA-1 of raw plist bytes. Only when Kangal read the bytes: after a successful decode, a decode error, or a later TAL-array type error.
-
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** Plist-path `Lstat` and owner lookup
 
-Only for a plist path that is a symbolic link. `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, the record has neither field and has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
+Only for a plist path that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is `"changed after lstat"` and the record has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
 
 ## Retention period
 
@@ -384,15 +315,29 @@ path needs investigation. It does not show maliciousness.
     "entry_count": 2,
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
   }
 }
@@ -431,15 +376,29 @@ path needs investigation. It does not show maliciousness.
     },
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
   }
 }

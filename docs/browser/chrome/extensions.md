@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Chrome Extensions
 
 **Category**: Browser<br>
@@ -693,7 +690,7 @@ The number of manifest bytes that Kangal read.
 **Conditional:** only on a truncated manifest record
 
 The size of the manifest file in bytes. When the file grew during the read,
-it is the number of bytes that Kangal saw.
+it is the number of bytes that Kangal saw. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.manifest_truncated`
 
@@ -752,7 +749,7 @@ counts these records in `evidence_partial_emitted` and has `partial: true`.
 ### `collection_error` records
 
 One record for each whole source that failed. The record has the shape of the
-shared [`collection_error` record](../../ARCHITECTURE.md#status-record).
+shared [`collection_error` record](../../output/status-record.md).
 `source_path`, `data.source` and `data.path` are the path of the failed
 source. The status record has a `source_errors` entry under the same path.
 The record has no `username` and no `chrome_profile`: the path identifies the
@@ -783,7 +780,7 @@ collection time with `collection time`.
 | `data.preferences_sha1` | SHA-1 of the bytes in `preferences_base64`, as lower-case hex |
 | `data.preferences_original_length` | The number of file bytes that Kangal read |
 | `data.parse_error` | The parse error text; only when the file did not parse |
-| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit |
+| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object. |
 | `data.preferences_truncated` | `true`; only when the file is larger than the read limit |
 | `data.skip_reason` | The read limit text; only when the file is larger than the read limit |
 | `data.evidence_partial` | `true`; only when the file is larger than the read limit |
@@ -811,13 +808,12 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat` (`source: fstatat` for an entry of an open directory), not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
-| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
 
 ### `collection_status`
 
-The module writes the standard [status record](../../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
 
 This module adds:
 

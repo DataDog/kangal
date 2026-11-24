@@ -752,6 +752,11 @@ func readBTMStoreWithMetadata(path string, lstat os.FileInfo) (fileMetadata, []b
 		return meta, nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s changed after lstat; content not read: %v", path, changed)}
 	}
 	raw, err := readBTMStore(path, lstat)
+	if err == nil {
+		// readBTMStore read the whole file of the lstat baseline, so the
+		// file object can carry its SHA-1 (as archive.file_sha1 does).
+		meta.SHA1 = sha1Sum(raw)
+	}
 	return meta, raw, err
 }
 

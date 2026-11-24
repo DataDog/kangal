@@ -116,36 +116,57 @@ func (e *openedFileMismatchError) Unwrap() error { return e.err }
 
 // SymlinkExclusion describes one artifact path that is a symbolic link.
 // Target is the link target, or ReadlinkErr is the error of Readlink. Link
-// is the Lstat metadata of the link, or nil. Username is the account of the
-// artifact. Fields are more keys of the excluded_entry record.
+// is the Lstat metadata of the link, or nil. LinkSource is the stat that
+// gave Link (a collection.FileSource value); empty means lstat. File, when
+// set, is the file object of the link that the caller built from its own
+// stat, with the link target in it; Link, Target and ReadlinkErr are then
+// not used. Username is the account of the artifact. Fields are more keys
+// of the excluded_entry record.
 type SymlinkExclusion struct {
 	Path, Username, Target string
 	ReadlinkErr            error
 	Link                   os.FileInfo
+	LinkSource             string
+	File                   map[string]any
 	Fields                 map[string]any
 }
 
 // ExcludeSymlink records one artifact path that is a symbolic link, which
 // Kangal does not follow by design (R6, R18). It adds 1 to
 // symlinks_excluded and emits an excluded_entry record with the reason
-// SymlinkExcludedReason. The record has symlink_target, or
-// symlink_target_error when Readlink failed, and link_mode, link_mod_time
-// and link_size_bytes when e.Link is set. It does not set partial and does
-// not add to source_errors. It returns only a sink error.
+// SymlinkExcludedReason. The record has file, the file object of the link
+// (collection.FileObject) with symlink_target, or symlink_target_error when
+// Readlink failed. Without a stat of the link, file is a not_observed
+// object and the record keeps symlink_target or symlink_target_error at
+// its top level. It does not set partial and does not add to
+// source_errors. It returns only a sink error.
 func ExcludeSymlink(st *collection.Status, e SymlinkExclusion) error {
-	fields := make(map[string]any, len(e.Fields)+4)
+	fields := make(map[string]any, len(e.Fields)+2)
 	for k, v := range e.Fields {
 		fields[k] = v
 	}
-	if e.ReadlinkErr != nil {
-		fields["symlink_target_error"] = e.ReadlinkErr.Error()
-	} else {
-		fields["symlink_target"] = e.Target
-	}
-	if e.Link != nil {
-		fields["link_mode"] = e.Link.Mode().String()
-		fields["link_mod_time"] = e.Link.ModTime().UTC().Format(time.RFC3339Nano)
-		fields["link_size_bytes"] = e.Link.Size()
+	switch {
+	case e.File != nil:
+		fields["file"] = e.File
+	case e.Link != nil:
+		source := e.LinkSource
+		if source == "" {
+			source = collection.FileSourceLstat
+		}
+		options := collection.FileObjectOptions{SymlinkTarget: e.Target}
+		if e.ReadlinkErr != nil {
+			options = collection.FileObjectOptions{SymlinkTargetError: e.ReadlinkErr.Error()}
+		}
+		fields["file"] = collection.FileObjectFromInfo(e.Path, source, e.Link, options)
+	default:
+		// No stat of the link: the not_observed object has no
+		// symlink_target, so the record keeps the Readlink result.
+		fields["file"] = collection.FileObjectNotObserved(e.Path)
+		if e.ReadlinkErr != nil {
+			fields["symlink_target_error"] = e.ReadlinkErr.Error()
+		} else {
+			fields["symlink_target"] = e.Target
+		}
 	}
 	log.Debug().Str("path", e.Path).Msg("browser: artifact path is a symbolic link; not followed")
 	return st.Exclude(collection.Exclusion{
@@ -163,33 +184,36 @@ func ExcludeSymlink(st *collection.Status, e SymlinkExclusion) error {
 // returns only a sink error.
 func ExcludeSymlinkPath(st *collection.Status, path, username string, link os.FileInfo, fields map[string]any, failed func(error) error) error {
 	target, readlinkErr, changed := safefile.ReadlinkSame(path, link)
-	return excludeOrFail(st, path, username, link, fields, failed, target, readlinkErr, changed)
+	return excludeOrFail(st, path, username, link, collection.FileSourceLstat, fields, failed, target, readlinkErr, changed)
 }
 
 // ExcludeSymlinkAt is ExcludeSymlinkPath for the entry name of the open
-// directory dir. It reads the link target relative to dir
-// (safefile.ReadlinkSameAt), so the link is the link of that directory, also
-// when the path of dir changed.
+// directory dir, whose Lstat metadata link comes from an Lstat relative to
+// dir (safefile.LstatAt, an fstatat). It reads the link target relative to
+// dir (safefile.ReadlinkSameAt), so the link is the link of that directory,
+// also when the path of dir changed.
 func ExcludeSymlinkAt(st *collection.Status, dir *os.File, name, username string, link os.FileInfo, fields map[string]any, failed func(error) error) error {
 	target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, name, link)
-	return excludeOrFail(st, filepath.Join(dir.Name(), name), username, link, fields, failed, target, readlinkErr, changed)
+	return excludeOrFail(st, filepath.Join(dir.Name(), name), username, link, collection.FileSourceFstatat, fields, failed, target, readlinkErr, changed)
 }
 
 // excludeOrFail records a ReadlinkSame result for the link at path, as
 // ExcludeSymlinkPath describes.
-func excludeOrFail(st *collection.Status, path, username string, link os.FileInfo, fields map[string]any, failed func(error) error, target string, readlinkErr, changed error) error {
+func excludeOrFail(st *collection.Status, path, username string, link os.FileInfo, linkSource string, fields map[string]any, failed func(error) error, target string, readlinkErr, changed error) error {
 	if changed != nil {
 		log.Debug().Err(changed).Str("path", path).Msg("browser: symbolic link changed after lstat; recording the failed source")
 		return failed(ChangedAfterLstat(changed))
 	}
-	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: target, ReadlinkErr: readlinkErr, Link: link, Fields: fields})
+	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: target, ReadlinkErr: readlinkErr, Link: link, LinkSource: linkSource, Fields: fields})
 }
 
 // ExcludeLinkError is ExcludeSymlink for an error of
 // safefile.OpenRegularNoFollow whose Lstat saw a symbolic link (see
 // LinkAtLstat). link is the file info that safefile returned, or nil.
-func ExcludeLinkError(st *collection.Status, path, username string, link os.FileInfo, notRegular *safefile.NotRegularError, fields map[string]any) error {
-	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: notRegular.Target, ReadlinkErr: notRegular.ReadlinkErr, Link: link, Fields: fields})
+// linkSource is the stat that gave link: lstat for a path, fstatat for an
+// entry of an open directory (the *At functions of safefile).
+func ExcludeLinkError(st *collection.Status, path, username string, link os.FileInfo, linkSource string, notRegular *safefile.NotRegularError, fields map[string]any) error {
+	return ExcludeSymlink(st, SymlinkExclusion{Path: path, Username: username, Target: notRegular.Target, ReadlinkErr: notRegular.ReadlinkErr, Link: link, LinkSource: linkSource, Fields: fields})
 }
 
 // CopyFile copies the regular file src to the new file dst and syncs dst.
@@ -292,7 +316,7 @@ const SidecarCopyErrorsCounter = "sidecar_copy_errors"
 func RecordSidecarCopyErrors(st *collection.Status, username string, errs []SidecarCopyError, fields map[string]any) error {
 	for _, e := range errs {
 		if notRegular := LinkAtLstat(e.Err); e.Link != nil && notRegular != nil {
-			if err := ExcludeLinkError(st, e.Path, username, e.Link, notRegular, fields); err != nil {
+			if err := ExcludeLinkError(st, e.Path, username, e.Link, collection.FileSourceLstat, notRegular, fields); err != nil {
 				return err
 			}
 			continue
@@ -531,13 +555,14 @@ func (rb RecordBuilder) BuildRecord(sourcePath, hostname, username string, event
 	}
 }
 
-// BuildMetadataRecord creates a metadata-only record for when artifact cannot be decoded.
-func (rb RecordBuilder) BuildMetadataRecord(sourcePath, hostname, username string, fi os.FileInfo) types.Record {
-	mt := fi.ModTime().UTC()
-	return rb.BuildRecord(sourcePath, hostname, username, mt, "artifact file mtime", map[string]any{
-		"path":       sourcePath,
-		"size_bytes": fi.Size(),
-		"mod_time":   mt.Format(time.RFC3339Nano),
+// BuildMetadataRecord creates a metadata-only record for when artifact
+// cannot be decoded. fi is the stat of sourcePath, and source names that
+// stat (a collection.FileSource value). The record has path and file, the
+// file object of fi. The event time is the modification time of fi.
+func (rb RecordBuilder) BuildMetadataRecord(sourcePath, hostname, username, source string, fi os.FileInfo) types.Record {
+	return rb.BuildRecord(sourcePath, hostname, username, fi.ModTime().UTC(), "artifact file mtime", map[string]any{
+		"path": sourcePath,
+		"file": collection.FileObjectFromInfo(sourcePath, source, fi, collection.FileObjectOptions{}),
 	})
 }
 

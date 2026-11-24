@@ -167,6 +167,10 @@ func TestEmondHappyPath(t *testing.T) {
 	if ruleRec.Data["content_sha1"] == nil {
 		t.Error("expected content_sha1 for rule file")
 	}
+	if file, _ := ruleRec.Data["file"].(map[string]any); file["sha1"] == nil || file["sha1"] != ruleRec.Data["content_sha1"] {
+		t.Errorf("file.sha1 = %v, want content_sha1 %v", file["sha1"], ruleRec.Data["content_sha1"])
+	}
+	assertRecordFileObject(t, "rule file", ruleRec.Data, "file", rulePath, "sha1")
 	if got := ruleRec.Data["rule_count"]; got != 1 {
 		t.Errorf("rule_count = %v, want 1", got)
 	}
@@ -623,6 +627,9 @@ func TestEmondTruncatedFileIsPartial(t *testing.T) {
 	status, files := splitEmondRecords(t, collectEmond(t))
 	if len(files) != 1 || files[0].Data["content_truncated"] != true || files[0].Data["evidence_partial"] != true {
 		t.Fatalf("records = %d, want one file record with content_truncated and evidence_partial", len(files))
+	}
+	if file, _ := files[0].Data["file"].(map[string]any); file["sha1"] != nil {
+		t.Errorf("file.sha1 = %v, want none for a prefix hash", file["sha1"])
 	}
 	issues, _ := status.Data["source_issues"].([]map[string]any)
 	if len(issues) != 1 || issues[0]["kind"] != "file_truncated" || issues[0]["path"] != path || status.Data["partial"] != true {

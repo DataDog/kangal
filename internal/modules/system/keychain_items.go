@@ -99,7 +99,11 @@ type keychainStore struct {
 	ResolvedPath string
 	Username     string
 	UID          uint64
-	Metadata     map[string]any
+	// File is the file metadata object of Path (its lstat). ResolvedFile
+	// is the object of ResolvedPath when Path is or passes through a
+	// symbolic link, otherwise nil.
+	File         map[string]any
+	ResolvedFile map[string]any
 	WasSymlink   bool
 	ExpectedFile keychainFileIdentity
 	Provenance   []string
@@ -113,7 +117,8 @@ type keychainDiscoveryIssue struct {
 	Username string
 	UID      uint64
 	Message  string
-	Metadata map[string]any
+	// File is the file metadata object of Path, when Kangal has its stat.
+	File map[string]any
 	// Source is the source_errors key of a whole source that failed (a
 	// directory or a command). It is empty for a single item that failed.
 	Source string
@@ -496,8 +501,8 @@ type keychainUser struct {
 }
 
 func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidate, source string, owner keychainUser) *keychainDiscoveryIssue {
-	issue := func(path, message string, metadata map[string]any) *keychainDiscoveryIssue {
-		return &keychainDiscoveryIssue{Kind: "error", Stage: "store_validation", Path: path, Username: owner.Username, UID: owner.UID, Message: message, Metadata: metadata}
+	issue := func(path, message string, file map[string]any) *keychainDiscoveryIssue {
+		return &keychainDiscoveryIssue{Kind: "error", Stage: "store_validation", Path: path, Username: owner.Username, UID: owner.UID, Message: message, File: file}
 	}
 	if !filepath.IsAbs(candidate) {
 		return issue(candidate, "configured keychain path is not absolute", nil)
@@ -531,12 +536,12 @@ func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidat
 	if expected.Base.UID != owner.UID {
 		return issue(path, fmt.Sprintf("keychain target owner uid %d does not match source user uid %d", expected.Base.UID, owner.UID), meta.toMap())
 	}
-	metaMap := meta.toMap()
+	file := meta.toMap()
+	var resolvedFile map[string]any
 	if wasSymlink {
-		metaMap["resolved_path"] = resolved
-		metaMap["resolved_target"] = buildFileMetadata(resolved, resolvedInfo).toMap()
+		resolvedFile = buildFileMetadata(resolved, resolvedInfo).withSource(collection.FileSourceStat).toMap()
 	}
-	alias := keychainStoreAlias(path, resolved, source, wasSymlink, metaMap)
+	alias := keychainStoreAlias(path, resolved, source, wasSymlink, file, resolvedFile)
 	if index, exists := seen[resolved]; exists {
 		(*stores)[index].Provenance = appendUniqueString((*stores)[index].Provenance, source)
 		(*stores)[index].Aliases = appendUniqueAlias((*stores)[index].Aliases, alias)
@@ -546,7 +551,7 @@ func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidat
 	seen[resolved] = len(*stores)
 	*stores = append(*stores, keychainStore{
 		Path: path, ResolvedPath: resolved, Username: owner.Username, UID: owner.UID,
-		Metadata: metaMap, WasSymlink: wasSymlink, ExpectedFile: expected,
+		File: file, ResolvedFile: resolvedFile, WasSymlink: wasSymlink, ExpectedFile: expected,
 		Provenance: []string{source}, Aliases: []map[string]any{alias},
 	})
 	return nil
@@ -554,8 +559,8 @@ func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidat
 
 func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (string, []keychainDiscoveryIssue) {
 	path := filepath.Join(root, entry.Name())
-	issue := func(kind, message string, metadata map[string]any) []keychainDiscoveryIssue {
-		return []keychainDiscoveryIssue{{Kind: kind, Stage: "filesystem_discovery", Path: path, Username: owner.Username, UID: owner.UID, Message: message, Metadata: metadata}}
+	issue := func(kind, message string, file map[string]any) []keychainDiscoveryIssue {
+		return []keychainDiscoveryIssue{{Kind: kind, Stage: "filesystem_discovery", Path: path, Username: owner.Username, UID: owner.UID, Message: message, File: file}}
 	}
 	if entry.Type()&os.ModeSymlink != 0 && !isFileKeychainName(entry.Name()) {
 		info, err := os.Lstat(path)
@@ -572,8 +577,8 @@ func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (s
 		if err == nil {
 			return "", []keychainDiscoveryIssue{{
 				Kind: "unsupported", Stage: "filesystem_discovery", Path: dataPath, Username: owner.Username, UID: owner.UID,
-				Message:  "data-protection/iCloud keychain store is outside the proven file-based collection path",
-				Metadata: buildFileMetadata(dataPath, info).toMap(),
+				Message: "data-protection/iCloud keychain store is outside the proven file-based collection path",
+				File:    buildFileMetadata(dataPath, info).toMap(),
 			}}
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -661,11 +666,15 @@ func appendUniqueString(values []string, value string) []string {
 	return append(values, value)
 }
 
-func keychainStoreAlias(path, resolved, provenance string, symlink bool, metadata map[string]any) map[string]any {
-	return map[string]any{
+func keychainStoreAlias(path, resolved, provenance string, symlink bool, file, resolvedFile map[string]any) map[string]any {
+	alias := map[string]any{
 		"path": path, "resolved_path": resolved, "provenance": provenance,
-		"is_symlink": symlink, "metadata": metadata,
+		"is_symlink": symlink, "file": file,
 	}
+	if resolvedFile != nil {
+		alias["link_target_file"] = resolvedFile
+	}
+	return alias
 }
 
 func appendUniqueAlias(aliases []map[string]any, alias map[string]any) []map[string]any {
@@ -714,7 +723,7 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 			}
 			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 				complete = false
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: home, Message: "user home entry is not a non-symlink directory", Metadata: buildFileMetadata(home, info).toMap()})
+				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: home, Message: "user home entry is not a non-symlink directory", File: buildFileMetadata(home, info).toMap()})
 				continue
 			}
 			stat, ok := info.Sys().(*syscall.Stat_t)
@@ -737,7 +746,7 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 			users["/var/root"] = keychainUser{Home: "/var/root", UID: 0, Username: "root"}
 		} else {
 			complete = false
-			issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/var/root", Message: "root home is not a non-symlink directory", Metadata: buildFileMetadata("/var/root", info).toMap()})
+			issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/var/root", Message: "root home is not a non-symlink directory", File: buildFileMetadata("/var/root", info).toMap()})
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		complete = false
@@ -823,6 +832,26 @@ func RunKeychainHelper(args []string, output io.Writer) (bool, error) {
 	return true, writeSearchList(output)
 }
 
+// searchListCommand builds the search-list helper command for owner. For
+// another user it uses sudo -H, which sets HOME to that user's home. For
+// the user Kangal runs as, it sets HOME to owner's home: macOS sudo keeps
+// the caller's HOME, and Security.framework reads the search list from
+// HOME, so root would otherwise report the caller's keychains.
+func searchListCommand(ctx context.Context, executable string, euid uint64, owner keychainUser) *exec.Cmd {
+	if euid != owner.UID {
+		return exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
+	}
+	cmd := exec.CommandContext(ctx, executable, searchListArg)
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HOME=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env, "HOME="+owner.Home)
+	return cmd
+}
+
 func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSearchListResult, error) {
 	callCtx, cancel := context.WithTimeout(ctx, keychainDiscoveryTimeout)
 	defer cancel()
@@ -830,12 +859,7 @@ func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSe
 	if err != nil {
 		return configuredSearchListResult{}, fmt.Errorf("resolve kangal executable: %w", err)
 	}
-	var cmd *exec.Cmd
-	if uint64(os.Geteuid()) == owner.UID {
-		cmd = exec.CommandContext(callCtx, executable, searchListArg)
-	} else {
-		cmd = exec.CommandContext(callCtx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
-	}
+	cmd := searchListCommand(callCtx, executable, uint64(os.Geteuid()), owner)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1150,11 +1174,12 @@ func (m keychainItemsModule) itemRecord(store keychainStore, class keychainItemC
 		"reference_requested":            false,
 		"persistent_reference_requested": false,
 		"source_user_uid":                store.UID,
-		"source_store_metadata":          store.Metadata,
+		"file":                           store.File,
 		"source_store_aliases":           store.Aliases,
 		"source_was_symlink":             store.WasSymlink,
 		"source_discovery_provenance":    store.Provenance,
 	}
+	addKeychainResolvedFile(data, store)
 	if endpoint := internetPasswordEndpoint(class.Name, raw); endpoint != nil {
 		data["endpoint"] = endpoint
 	}
@@ -1342,16 +1367,27 @@ func keychainPort(value any) uint64 {
 // record of a failed store keeps (R10): the account UID, the store metadata,
 // the aliases and the discovery provenance.
 func keychainStoreFields(store keychainStore) map[string]any {
-	return map[string]any{
+	fields := map[string]any{
 		"source_user_uid":             store.UID,
-		"source_store_metadata":       store.Metadata,
+		"file":                        store.File,
 		"source_store_aliases":        store.Aliases,
 		"source_discovery_provenance": store.Provenance,
+	}
+	addKeychainResolvedFile(fields, store)
+	return fields
+}
+
+// addKeychainResolvedFile adds link_target_file, the file object of the
+// resolved store, when the configured path is or passes through a link.
+func addKeychainResolvedFile(data map[string]any, store keychainStore) {
+	if store.ResolvedFile != nil {
+		data["link_target_file"] = store.ResolvedFile
 	}
 }
 
 func baseKeychainRecord(kind string, store keychainStore, class keychainItemClass, collectedAt time.Time) types.Record {
-	data := map[string]any{"record_kind": kind, "item_class": class.Name, "source_user_uid": store.UID, "source_store_metadata": store.Metadata, "source_store_aliases": store.Aliases}
+	data := map[string]any{"record_kind": kind, "item_class": class.Name, "source_user_uid": store.UID, "file": store.File, "source_store_aliases": store.Aliases}
+	addKeychainResolvedFile(data, store)
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", store.Path, cachedHostname(), store.Username, data)
 }
 
@@ -1394,9 +1430,9 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 		return st.Exclude(collection.Exclusion{
 			Counter: "unsupported_stores_excluded", Path: issue.Path, Reason: issue.Message, Username: issue.Username,
 			Fields: map[string]any{
-				"discovery_stage":       stage,
-				"source_user_uid":       issue.UID,
-				"source_store_metadata": issue.Metadata,
+				"discovery_stage": stage,
+				"source_user_uid": issue.UID,
+				"file":            issue.File,
 			},
 		})
 	}
@@ -1417,11 +1453,11 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 		if issue.Username != "" {
 			fields = map[string]any{"source_user_uid": issue.UID}
 		}
-		if issue.Metadata != nil {
+		if issue.File != nil {
 			if fields == nil {
 				fields = map[string]any{}
 			}
-			fields["source_store_metadata"] = issue.Metadata
+			fields["file"] = issue.File
 		}
 		return st.Fail(collection.Failure{Source: issue.Source, Path: path, Stage: stage, Err: errors.New(issue.Message), Username: issue.Username, Fields: fields})
 	}
@@ -1431,12 +1467,12 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 
 func (m keychainItemsModule) discoveryIssueRecord(issue keychainDiscoveryIssue, stage string, collectedAt time.Time) types.Record {
 	data := map[string]any{
-		"record_kind":           keychainRecordDiscovery,
-		"stage":                 stage,
-		"discovery_error":       issue.Message,
-		"source_user_uid":       issue.UID,
-		"source_store_metadata": issue.Metadata,
-		"evidence_partial":      true,
+		"record_kind":      keychainRecordDiscovery,
+		"stage":            stage,
+		"discovery_error":  issue.Message,
+		"source_user_uid":  issue.UID,
+		"file":             issue.File,
+		"evidence_partial": true,
 	}
 	return newRecord(keychainItemsModuleName, keychainItemsCategory, "kangal", collectedAt, collectedAt, "collection time", issue.Path, cachedHostname(), issue.Username, data)
 }

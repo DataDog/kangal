@@ -163,3 +163,59 @@ func TestVerifyAppleBundleRetainsTruncatedDiagnostic(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyAppleFileStates(t *testing.T) {
+	tests := []struct {
+		name, second, want string
+		secondErr          bool
+		apple              *bool
+	}{
+		{name: "Apple", want: "apple", apple: boolPointer(true)},
+		{name: "self-signed leaf", second: "does not satisfy specified requirement(s)", secondErr: true, want: "non_apple", apple: boolPointer(false)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reference := enrichmentTestReference(t, []byte("module"))
+			service := newCodeSignService(0, newSecurityToolLimiter(1))
+			t.Cleanup(func() { _ = service.Close() })
+			calls := 0
+			service.run = func(_ context.Context, executable string, args ...string) (securityCommandOutput, error) {
+				calls++
+				expected := []string{"--verify", reference.Path}
+				if calls == 2 {
+					expected = []string{"--verify", "-R=anchor apple", reference.Path}
+				}
+				if executable != codeSignExecutable || !reflect.DeepEqual(args, expected) {
+					t.Fatalf("command = %s %#v", executable, args)
+				}
+				if calls == 2 && test.secondErr {
+					return securityCommandOutput{text: reference.Path + ": " + test.second}, errors.New("exit status 1")
+				}
+				return securityCommandOutput{}, nil
+			}
+			result, err := service.VerifyAppleFile(t.Context(), reference)
+			if err != nil || result.Status != test.want || !reflect.DeepEqual(result.SignatureValid, boolPointer(true)) || !reflect.DeepEqual(result.AppleAnchor, test.apple) || calls != 2 {
+				t.Fatalf("result=%+v calls=%d error=%v", result, calls, err)
+			}
+		})
+	}
+}
+
+func TestVerifyAppleFileReplacementIsUnknown(t *testing.T) {
+	reference := enrichmentTestReference(t, []byte("module"))
+	service := newCodeSignService(0, newSecurityToolLimiter(1))
+	t.Cleanup(func() { _ = service.Close() })
+	service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
+		if err := os.Rename(reference.Path, reference.Path+"-old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(reference.Path, []byte("planted"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return securityCommandOutput{}, nil
+	}
+	result, err := service.VerifyAppleFile(t.Context(), reference)
+	if err == nil || result.Status != "unknown" || result.SignatureValid != nil || result.AppleAnchor != nil || result.Error == "" {
+		t.Fatalf("result=%+v error=%v", result, err)
+	}
+}

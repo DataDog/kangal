@@ -115,7 +115,7 @@ func streamExtensionsPlist(r *safariRun, dir *os.File, username string) error {
 	root, raw, err := decodePlistAt(dir, name, fi)
 	if err != nil {
 		return r.plistFailure(plistPath, err, func(add func(data map[string]any)) error {
-			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, collection.FileSourceFstatat, fi)
 			add(rec.Data)
 			return r.emitCounted("metadata_emitted", rec)
 		})
@@ -125,7 +125,7 @@ func streamExtensionsPlist(r *safariRun, dir *os.File, username string) error {
 	dict, ok := root.(map[string]any)
 	if !ok {
 		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want a dictionary", root))
-		rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, fi)
+		rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, collection.FileSourceFstatat, fi)
 		browser.AddUnparsedBytes(rec.Data, "plist", raw, nil)
 		return r.emitCounted("metadata_emitted", rec)
 	}
@@ -161,6 +161,7 @@ func streamExtensionsDirectory(r *safariRun, dir *os.File, username string) erro
 			data := map[string]any{
 				"name":             e.Name(),
 				"is_dir":           e.IsDir(),
+				"file":             collection.FileObjectNotObserved(p),
 				"stat_error":       err.Error(),
 				"evidence_partial": true,
 			}
@@ -173,11 +174,17 @@ func streamExtensionsDirectory(r *safariRun, dir *os.File, username string) erro
 
 		mt := info.ModTime().UTC()
 
+		// A link entry keeps its link text. The module does not follow it.
+		var options collection.FileObjectOptions
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, e.Name(), info)
+			options.SymlinkTarget = target
+			options.SymlinkTargetError = collection.SymlinkTargetErrorText(readlinkErr, changed)
+		}
 		data := map[string]any{
-			"name":       e.Name(),
-			"is_dir":     e.IsDir(),
-			"size_bytes": info.Size(),
-			"mod_time":   mt.Format(time.RFC3339Nano),
+			"name":   e.Name(),
+			"is_dir": e.IsDir(),
+			"file":   collection.FileObjectFromInfo(p, collection.FileSourceFstatat, info, options),
 		}
 
 		rec := builder.buildRecord(p, r.hostname, username, mt, "artifact file mtime", data)

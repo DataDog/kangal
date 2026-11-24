@@ -80,8 +80,8 @@ func TestChromeExtensionsSymlinkedFilesAreNotRead(t *testing.T) {
 		switch {
 		case rec.SourcePath == manifestPath && rec.Data["record_kind"] == collection.ExcludedRecordKind:
 			excluded++
-			if rec.Data["symlink_target"] != secretManifest {
-				t.Errorf("manifest excluded_entry = %v, want symlink_target %s", rec.Data, secretManifest)
+			if file, _ := rec.Data["file"].(map[string]any); file["symlink_target"] != secretManifest {
+				t.Errorf("manifest excluded_entry = %v, want file.symlink_target %s", rec.Data, secretManifest)
 			}
 		case rec.SourcePath == manifestPath:
 			item = rec.Data

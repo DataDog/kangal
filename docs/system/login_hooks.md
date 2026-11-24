@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Login Hooks
 
 **Category**: System<br>
 **Evidence type**: plist + filesystem + `profiles` command output<br>
 **Default paths**: `/private/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Preferences/com.apple.loginwindow.plist`, per-user `~/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Managed Preferences/...`, `/usr/bin/profiles`<br>
 **Source code**: `internal/modules/system/login_hooks.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -19,7 +16,7 @@ Login and logout hooks, managed scripts and profile payloads can configure login
 
 Kangal reads preference plists, managed script payloads and configuration-profile output. Per-user paths use discovered homes.
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails.
 
 Kangal can read absolute hook targets through safe, no-follow reads. It never executes scripts. Output can contain credentials and script content.
 
@@ -33,7 +30,7 @@ When `Lstat` fails for a different reason, Kangal emits a placeholder `file` rec
 
 ### `hook`
 
-One string `LoginHook` or `LogoutHook` value. For an absolute path, Kangal adds `referenced_target` or `target_read_error`, or both.
+One string `LoginHook` or `LogoutHook` value. For an absolute path, Kangal adds `target_file` or `target_read_error`, or both.
 
 ### `managed_script`
 
@@ -49,13 +46,13 @@ One record per run with the `profiles` command result: `profiles_command_attempt
 
 ### `collection_error`
 
-A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../ARCHITECTURE.md#status-record), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users` or `profiles`. `data.error` gives the failure text as `<stage>: <error>`. A `/Users` record also has `data.path`. A `profiles` record has the [standard `collection_error` fields](../output/status-record.md), and `data.path` is `/usr/bin/profiles`. The status record also shows the failure in `source_errors`.
 
 A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
 ### `collection_status`
 
-The last record of the run. It uses the [standard status fields](../ARCHITECTURE.md#status-record).
+The last record of the run. It uses the [standard status fields](../output/status-record.md).
 
 This module adds:
 
@@ -70,7 +67,7 @@ This module adds:
 - `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
 - `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
 - `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
-- `accounts_excluded` and `homes_excluded`: from [home discovery](../ARCHITECTURE.md#home-discovery).
+- `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
@@ -80,7 +77,7 @@ This module adds:
 
 ## Data formatting
 
-- **File metadata** (`data.file`, `data.referenced_target`): timestamps as RFC3339Nano UTC strings; `mode` as a permission string (e.g. `0644`).
+- **File metadata** (`data.file`, `data.target_file`): each is a [file metadata object](../output/record-schema.md#file-metadata-object).
 - **Binary blobs:** `plist_raw` and `filedata` use full-input sizes and SHA-1 hashes, but their base64 can contain only the first 256 KiB.
   You cannot check those hashes from truncated base64 alone. `target_content_sha1` instead covers the captured target prefix.
   `profiles` stdout/stderr on the `profiles_output` record also have a 256 KiB cap.
@@ -263,12 +260,9 @@ Account name of the home on `root_user`, `user_preference` and `managed_user` fi
 
 ### `data.file`
 
-**Source:** Derived — `lstat` / ownership
+**Source:** Derived — `lstat`
 
-Map with `path`, `mode`, `size`, `uid`, `gid`, `owner_user`, `owner_group`, `hostname`, `mod_time`, optional `birth_time`, optional `symlink_target`.
-
-The following relative paths apply to both `data.file` and `data.referenced_target`.
-All occur when the metadata object exists, except the stated optional fields.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the preference plist, from its `lstat`.
 
 ### `data.plist`
 
@@ -359,11 +353,11 @@ Preference plist path on every `hook` and `managed_script` record.
 
 Preference plist scope on every `hook` and `managed_script` record, such as `system_global` or `root_user`.
 
-### `data.referenced_target`
+### `data.target_file`
 
 **Source:** Derived — hook target `lstat`
 
-File metadata map when `hook_path` is absolute and the path exists.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook script, from its `lstat`. Only when `hook_path` is absolute and the path exists. `sha1` in the object is the same value as `data.target_sha1`: it is present only when Kangal read the whole file and the opened descriptor matched the `lstat`.
 
 ### `data.target_content_base64`
 
@@ -547,143 +541,11 @@ Path in the decoded `profiles` tree. Included on every `profile_payload` record.
 
 UTC RFC3339Nano invocation time of the `profiles` command. Included on `profile_payload` only when the invocation time is non-zero.
 
-### `data.file.path`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Filesystem metadata source path
-
-### `data.referenced_target.path`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Filesystem metadata source path
-
-### `data.file.mode`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File permission bits in octal
-
-### `data.referenced_target.mode`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File permission bits in octal
-
-### `data.file.size`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File byte count
-
-### `data.referenced_target.size`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File byte count
-
-### `data.file.uid`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File owner UID
-
-### `data.referenced_target.uid`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File owner UID
-
-### `data.file.gid`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File owner GID
-
-### `data.referenced_target.gid`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-File owner GID
-
-### `data.file.owner_user`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Resolved owner name, or empty string
-
-### `data.referenced_target.owner_user`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Resolved owner name, or empty string
-
-### `data.file.owner_group`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Resolved group name, or empty string
-
-### `data.referenced_target.owner_group`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Resolved group name, or empty string
-
 ### `hostname`
 
 **Source:** Preference plist, profile payload or Kangal derivation
 
 Collection host name
-
-### `data.file.mod_time`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-UTC RFC3339Nano modification time
-
-### `data.referenced_target.mod_time`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-UTC RFC3339Nano modification time
-
-### `data.file.hostname`
-
-**Source:** Host name from the shared file-metadata service
-
-Host name at metadata collection. Included whenever `data.file` exists.
-
-### `data.file.birth_time`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Positive birth time in UTC RFC3339Nano, otherwise Kangal does not include this field
-
-### `data.referenced_target.hostname`
-
-**Source:** Host name from the shared file-metadata service
-
-Host name at metadata collection. Included whenever `data.referenced_target` exists.
-
-### `data.referenced_target.birth_time`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Positive birth time in UTC RFC3339Nano, otherwise Kangal does not include this field
-
-### `data.file.symlink_target`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Readlink result when available, otherwise Kangal does not include this field
-
-### `data.referenced_target.symlink_target`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Readlink result when available, otherwise Kangal does not include this field
 
 ### `data.plist_raw_size`
 
@@ -808,7 +670,7 @@ LoginHook/LogoutHook preferences and managed MCX script plists persist until rem
 ## Example output
 
 The file and hook excerpts have no live or fixture provenance record. The `profiles_output` and status excerpts come from one live run. All excerpts omit `collection_id`.
-The hook excerpt also omits the required target result: `referenced_target`, `target_read_error`, or both.
+The hook excerpt also omits the required target result: `target_file`, `target_read_error`, or both.
 The file and hook excerpts are not from that run.
 
 
@@ -834,15 +696,29 @@ The file and hook excerpts are not from that run.
     "canonical_source_path": "/Library/Preferences/com.apple.loginwindow.plist",
     "file": {
       "path": "/Library/Preferences/com.apple.loginwindow.plist",
-      "mode": "0644",
-      "size": 380,
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33188,
+      "access_mask": 420,
       "uid": 0,
       "gid": 0,
       "owner_user": "root",
       "owner_group": "wheel",
-      "hostname": "john-mac",
-      "mod_time": "2026-05-27T22:26:38.227891599Z",
-      "birth_time": "2026-05-27T22:26:38.227532106Z"
+      "device": 16777231,
+      "inode": 235050774,
+      "link_count": 1,
+      "logical_size": 380,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-05-27T22:26:38.227891599Z",
+      "modified_time_raw": "1779920798.227891599",
+      "changed_time": "2026-05-27T22:26:38.227891599Z",
+      "changed_time_raw": "1779920798.227891599",
+      "accessed_time": "2026-05-27T22:26:38.227891599Z",
+      "accessed_time_raw": "1779920798.227891599",
+      "birth_time": "2026-05-27T22:26:38.227532106Z",
+      "birth_time_raw": "1779920798.227532106"
     },
     "plist": {
       "GuestEnabled": false,

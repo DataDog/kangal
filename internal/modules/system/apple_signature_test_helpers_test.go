@@ -16,3 +16,7 @@ import (
 func (*prefTestSign) VerifyAppleBundle(context.Context, string) (collection.AppleSignatureResult, error) {
 	return collection.AppleSignatureResult{}, errors.New("unexpected parent Apple verification call")
 }
+
+func (*prefTestSign) VerifyAppleFile(context.Context, collection.FileReference) (collection.AppleSignatureResult, error) {
+	return collection.AppleSignatureResult{}, errors.New("unexpected file Apple verification call")
+}

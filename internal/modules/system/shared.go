@@ -16,16 +16,15 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -34,6 +33,9 @@ import (
 // File metadata
 // =============================================================================
 
+// fileMetadata is the stat of one file. toMap returns its shared file
+// metadata object (collection.FileObject). The other fields serve event
+// times and usernames.
 type fileMetadata struct {
 	Path       string
 	Mode       string
@@ -46,24 +48,29 @@ type fileMetadata struct {
 	OwnerGroup string
 	SHA1       string
 	Symlink    string
-	// SymlinkError is the Readlink error of a symbolic link. Only
-	// buildFileMetadataSame sets it.
+	// SymlinkError is the Readlink failure of a symbolic link: the error
+	// text, or "changed after lstat".
 	SymlinkError string
 	Hostname     string
+	// Source is the stat that produced info, as a collection.FileSource
+	// value. buildFileMetadata sets lstat.
+	Source string
+	// info is the stat result. A placeholder without it gives a
+	// not_observed object.
+	info os.FileInfo
 }
 
 // buildFileMetadata returns the metadata of fi, the Lstat of path. For a
 // symbolic link, Symlink is the target that safefile.ReadlinkSame read.
 // When the Readlink fails, or the path is not the same link after it,
-// Symlink is empty and the debug log keeps the error.
+// Symlink is empty and SymlinkError gives the reason.
 func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
 	meta, changed := buildFileMetadataSame(path, fi)
 	if changed != nil {
-		log.Debug().Err(changed).Str("path", path).Msg("system: symbolic link changed after lstat; symlink_target absent in record")
+		log.Debug().Err(changed).Str("path", path).Msg("system: symbolic link changed after lstat; symlink_target null in record")
 	}
 	if meta.SymlinkError != "" {
-		log.Debug().Str("error", meta.SymlinkError).Str("path", path).Msg("system: readlink failed; symlink_target absent in record")
-		meta.SymlinkError = ""
+		log.Debug().Str("error", meta.SymlinkError).Str("path", path).Msg("system: readlink failed; symlink_target null in record")
 	}
 	return meta
 }
@@ -72,14 +79,16 @@ func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
 // a symbolic link, it reads the target with safefile.ReadlinkSame: Symlink
 // is the target, or SymlinkError is the Readlink error. When the path is
 // not the same symbolic link after the Readlink, changed wraps
-// safefile.ErrLinkChanged and both fields are empty: the caller must record
-// opened_file_mismatch.
+// safefile.ErrLinkChanged, Symlink is empty and SymlinkError is
+// "changed after lstat": the caller must record opened_file_mismatch.
 func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, changed error) {
 	meta = fileMetadata{
 		Path:    path,
 		Mode:    fmt.Sprintf("%#o", fi.Mode().Perm()),
 		Size:    fi.Size(),
 		ModTime: fi.ModTime().UTC(),
+		Source:  collection.FileSourceLstat,
+		info:    fi,
 	}
 
 	if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
@@ -91,24 +100,22 @@ func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, chan
 		// birth time (some network mounts) report {0,0}, and a synthetic/networked
 		// FS can report a negative Sec — both would yield a false 1969/1970
 		// "file creation time". Requiring Sec > 0 leaves Birth as the zero Time
-		// in those cases, so eventTime() correctly falls back to mod_time.
+		// in those cases, so eventTime() correctly falls back to the modification time.
 		if stat.Birthtimespec.Sec > 0 {
 			meta.Birth = time.Unix(stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec).UTC()
 		}
-		if u, err := user.LookupId(strconv.FormatUint(uint64(stat.Uid), 10)); err == nil {
-			meta.OwnerUser = u.Username
+		if name, ok := collection.OwnerUserName(stat.Uid); ok {
+			meta.OwnerUser = name
 		}
-		if g, err := user.LookupGroupId(strconv.FormatUint(uint64(stat.Gid), 10)); err == nil {
-			meta.OwnerGroup = g.Name
+		if name, ok := collection.OwnerGroupName(stat.Gid); ok {
+			meta.OwnerGroup = name
 		}
 	}
 
 	if fi.Mode()&os.ModeSymlink != 0 {
 		var readlinkErr error
 		meta.Symlink, readlinkErr, changed = safefile.ReadlinkSame(path, fi)
-		if readlinkErr != nil {
-			meta.SymlinkError = readlinkErr.Error()
-		}
+		meta.SymlinkError = collection.SymlinkTargetErrorText(readlinkErr, changed)
 	}
 
 	meta.Hostname = cachedHostname()
@@ -122,31 +129,38 @@ func (m fileMetadata) eventTime() (time.Time, string) {
 	return m.ModTime, "file modification time"
 }
 
+// withSource returns m with the stat source set to source, for a caller
+// whose info does not come from an Lstat.
+func (m fileMetadata) withSource(source string) fileMetadata {
+	m.Source = source
+	return m
+}
+
+// toMap returns the shared file metadata object of m. A placeholder without
+// a stat gives a not_observed object.
 func (m fileMetadata) toMap() map[string]any {
-	out := map[string]any{
-		"path":        m.Path,
-		"mode":        m.Mode,
-		"size":        m.Size,
-		"mod_time":    m.ModTime.Format(time.RFC3339Nano),
-		"uid":         m.UID,
-		"gid":         m.GID,
-		"owner_user":  m.OwnerUser,
-		"owner_group": m.OwnerGroup,
-		"hostname":    m.Hostname,
+	if m.info == nil {
+		return collection.FileObjectNotObserved(m.Path)
 	}
-	if m.SHA1 != "" {
-		out["sha1"] = m.SHA1
+	source := m.Source
+	if source == "" {
+		source = collection.FileSourceLstat
 	}
-	if !m.Birth.IsZero() {
-		out["birth_time"] = m.Birth.Format(time.RFC3339Nano)
+	return collection.FileObjectFromInfo(m.Path, source, m.info, collection.FileObjectOptions{
+		SHA1:               m.SHA1,
+		SymlinkTarget:      m.Symlink,
+		SymlinkTargetError: m.SymlinkError,
+	})
+}
+
+// setFileObjectSHA1 sets sha1 in the file object data[key]: the SHA-1 of the
+// whole content of that file. A caller that hashed only a prefix, or read a
+// descriptor that does not match the stat of the object (open integrity
+// issues), does not call it.
+func setFileObjectSHA1(data map[string]any, key, digest string) {
+	if object, ok := data[key].(map[string]any); ok && digest != "" {
+		object["sha1"] = digest
 	}
-	if m.Symlink != "" {
-		out["symlink_target"] = m.Symlink
-	}
-	if m.SymlinkError != "" {
-		out["symlink_target_error"] = m.SymlinkError
-	}
-	return out
 }
 
 // =============================================================================

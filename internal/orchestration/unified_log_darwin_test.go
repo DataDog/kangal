@@ -1520,7 +1520,7 @@ func TestUnifiedLogQueryReturnsIndependentScopes(t *testing.T) {
 		},
 		end: time.Date(2026, 8, 27, 15, 0, 0, 0, time.UTC),
 		consumers: []sourceConsumer{{
-			moduleName:          "tcc_sudo",
+			moduleName:          "sudo_history",
 			unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands},
 		}},
 	}
@@ -1532,14 +1532,14 @@ func TestUnifiedLogQueryReturnsIndependentScopes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = source.Close() })
 
-	first := handles["tcc_sudo"].Query()
+	first := handles["sudo_history"].Query()
 	if len(first.Scopes) != 2 || first.Scope != 0 {
 		t.Fatalf("combined query scopes = %v, scope = %v, want 2 scopes and zero scope", first.Scopes, first.Scope)
 	}
 	// A consumer mutating the returned slice must not change provider
 	// routing state seen by later queries.
 	first.Scopes[0] = collection.UnifiedLogInterestAll
-	second := handles["tcc_sudo"].Query()
+	second := handles["sudo_history"].Query()
 	if second.Scopes[0] != collection.UnifiedLogInterestConnectedDevices {
 		t.Fatalf("mutated query leaked into provider state: %v", second.Scopes)
 	}
@@ -1593,7 +1593,7 @@ func runUnifiedLogSource(t *testing.T, stdout string, lineCap int, interests []c
 }
 
 func sudoConsumerForTest() sourceConsumer {
-	return sourceConsumer{moduleName: "tcc_sudo", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands}}
+	return sourceConsumer{moduleName: "sudo_history", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands}}
 }
 
 func devicesConsumerForTest() sourceConsumer {
@@ -1637,7 +1637,7 @@ func TestUnifiedLogSourceGapControlRecipients(t *testing.T) {
 			consumers: []sourceConsumer{devicesConsumerForTest(), sudoConsumerForTest(), both},
 			want: map[string]want{
 				"connected_devices": {kinds: []collection.UnifiedLogItemKind{malformed, entry}, routedMalformed: 1},
-				"tcc_sudo":          {kinds: []collection.UnifiedLogItemKind{entry, malformed, entry}, routedMalformed: 1},
+				"sudo_history":      {kinds: []collection.UnifiedLogItemKind{entry, malformed, entry}, routedMalformed: 1},
 				"both":              {kinds: []collection.UnifiedLogItemKind{entry, malformed, entry, entry}, routedMalformed: 1},
 			},
 		},
@@ -1652,7 +1652,7 @@ func TestUnifiedLogSourceGapControlRecipients(t *testing.T) {
 			want: map[string]want{
 				"unifiedlogs":       {kinds: []collection.UnifiedLogItemKind{entry, malformed, entry, entry, trailer}, routedMalformed: 1},
 				"connected_devices": {kinds: []collection.UnifiedLogItemKind{entry}, unroutable: 1},
-				"tcc_sudo":          {kinds: []collection.UnifiedLogItemKind{entry, gap, entry}, unroutable: 1},
+				"sudo_history":      {kinds: []collection.UnifiedLogItemKind{entry, gap, entry}, unroutable: 1},
 				"both":              {kinds: []collection.UnifiedLogItemKind{entry, gap, entry, entry}, unroutable: 1},
 			},
 		},
@@ -1775,7 +1775,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 		if s := devices.stats; s.routedLines != 1 || s.routedMalformed != 0 || s.unroutableMalformed != 0 {
 			t.Errorf("stopped consumer stats = %+v, want only the entry before its stop", s)
 		}
-		assertCombinedMalformed(t, source.byModule["tcc_sudo"], malformed, "not-json", collection.UnifiedLogRawEvidence{})
+		assertCombinedMalformed(t, source.byModule["sudo_history"], malformed, "not-json", collection.UnifiedLogRawEvidence{})
 	})
 	t.Run("canceled while first queue full", func(t *testing.T) {
 		source := combinedTestSource()
@@ -1843,7 +1843,7 @@ func combinedTestItem(t *testing.T, raw string, lineCap int) (collection.Unified
 // combinedTestSource is a combined focused source with a devices consumer and
 // a sudo consumer, in that order.
 func combinedTestSource() *unifiedLogSource {
-	devices, sudo := gapTestConsumer("connected_devices", 2), gapTestConsumer("tcc_sudo", 2)
+	devices, sudo := gapTestConsumer("connected_devices", 2), gapTestConsumer("sudo_history", 2)
 	devices.interests = []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices}
 	return &unifiedLogSource{
 		query: collection.UnifiedLogQuery{Scopes: []collection.UnifiedLogInterest{
@@ -1914,7 +1914,7 @@ func gapTestConsumer(name string, queueCapacity int) *unifiedLogConsumer {
 // A full queue delays the control; it never drops it. The wait is a
 // measured backpressure event, and the control is still not a routed line.
 func TestUnifiedLogRouteItemGapWaitsForQueue(t *testing.T) {
-	consumer := gapTestConsumer("tcc_sudo", 1)
+	consumer := gapTestConsumer("sudo_history", 1)
 	consumer.queue <- unifiedLogDelivery{}
 	source := gapTestSource(consumer)
 	backpressureStarted := make(chan struct{})
@@ -1954,7 +1954,7 @@ func TestUnifiedLogRouteItemGapWaitsForQueue(t *testing.T) {
 // consumer receives its control.
 func TestUnifiedLogRouteItemGapCancellationAndRelease(t *testing.T) {
 	t.Run("canceled while queue full", func(t *testing.T) {
-		consumer := gapTestConsumer("tcc_sudo", 1)
+		consumer := gapTestConsumer("sudo_history", 1)
 		consumer.queue <- unifiedLogDelivery{}
 		source := gapTestSource(consumer)
 		backpressureStarted := make(chan struct{})

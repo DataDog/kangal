@@ -41,8 +41,16 @@ func TestDirectoryReportRawSnapshotAndErrors(t *testing.T) {
 			if err != nil || string(bytes) != raw || out["stream_sha1"] != sha1Sum([]byte(raw)) || out["stream_length"] != int64(len(raw)) || out["truncated"] != false || out["capture_completed"] != true {
 				t.Fatalf("raw evidence=%v", out)
 			}
-			if data["evidence_partial"] != fail || data["command_metadata"] == nil || data["finished_at"] == nil {
+			if data["evidence_partial"] != fail || data["command_file"] == nil || data["finished_at"] == nil {
 				t.Fatalf("report=%v", data)
+			}
+			if _, old := data["command_metadata"]; old {
+				t.Fatal("report has the old key command_metadata")
+			}
+			command := data["command_file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "command_file", command)
+			if command["path"] != "/usr/bin/odutil" || command["source"] != "fstat" || command["object_type"] != "regular" {
+				t.Fatalf("command_file=%v", command)
 			}
 			if fail && (data["exit_code"] != -1 || len(data["errors"].([]string)) == 0) {
 				t.Fatal("failed command hidden")

@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Unified Logs
 
 **Category**: Logs<br>
@@ -44,7 +41,7 @@ The module could not get the shared Unified Log stream. The record gives `source
 
 ### `collection_status`
 
-The last record of the run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record). This module adds:
+The last record of the run uses the standard fields of the [status record](../output/status-record.md). This module adds:
 
 - `log_store`: the on-disk unified-log location (`/var/db/diagnostics`).
 - `lines_read_count`: source items, including blank and malformed lines.

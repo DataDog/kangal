@@ -32,7 +32,8 @@ const largeMarker = "!!!"
 
 // largeOutputModules are the modules that write tens of millions of records.
 // A live run gave: fsevents 113 M, unifiedlogs 37 M, filesystem_timeline
-// 11 M records; the next largest module gave 0.13 M.
+// 11 M records; the next largest modules gave 0.45 M (codex_transcripts)
+// and 0.13 M.
 var largeOutputModules = []string{"fsevents", "unifiedlogs", "filesystem_timeline"}
 
 // largeOutputNote gives the warning that kangal list shows for the
@@ -58,13 +59,14 @@ var groupPurposes = map[string]string{
 	"all":                  "All modules.",
 	"forensic/peripherals": "Attached devices, wireless devices, devices on the local network and open network connections.",
 	"forensic/persistence": "Items that start code or content again without a new user action: at startup, at login, on a schedule, when an app starts, or through browser push.",
-	"live":                 "Live system state: processes, sockets, neighbors, sessions and attached devices.",
-	"triage":               "First response. It lists live state, then persistence items, then user activity. The scheduler sets the start order.",
+	"live":                 "Live system state: processes, sockets, neighbors and sessions.",
+	"triage":               "First response. It lists live state, then persistence items, then install history and firewall settings, then user activity. The scheduler sets the start order.",
 
 	// Categories, from the module package paths.
 	"activity":       "Login and session records.",
 	"ai":             "AI tool data.",
 	"ai/claude":      "Claude Code data.",
+	"ai/codex":       "Codex CLI data.",
 	"apps":           "Application extensions and automation files.",
 	"apps/ide":       "IDE extensions and automation files.",
 	"browser":        "Browser history, downloads, cookies, extensions and notifications.",
@@ -73,7 +75,7 @@ var groupPurposes = map[string]string{
 	"execution":      "Processes, shell commands and Git hooks.",
 	"filesystem":     "File system metadata and change records.",
 	"logs":           "System logs.",
-	"network":        "Network sockets, neighbors and wireless history.",
+	"network":        "Network sockets, neighbors, wireless history and firewall settings.",
 	"packages":       "Installed software packages.",
 	"system":         "System configuration, persistence items and privacy settings.",
 }
@@ -91,6 +93,7 @@ var moduleSummaries = map[string]string{
 	"chrome_history":            "Chrome browsing history.",
 	"chrome_notifications":      "Chrome notification permissions and history.",
 	"claude_transcripts":        "Claude Code session transcripts.",
+	"codex_transcripts":         "Codex CLI session transcripts, prompt history and threads.",
 	"configuration_profiles":    "Installed configuration profiles.",
 	"connected_devices":         "Attached displays, audio, Thunderbolt and USB devices.",
 	"cron_jobs":                 "Cron tables and their configuration.",
@@ -99,9 +102,11 @@ var moduleSummaries = map[string]string{
 	"dyld_environment":          "DYLD environment variables that can insert code.",
 	"emond":                     "Event Monitor (emond) rules.",
 	"filesystem_timeline":       "Metadata and time stamps of all files on the startup disk.",
+	"firewall":                  "PF and Application Firewall settings and rules.",
 	"fsevents":                  "File system change records from FSEvents journals.",
 	"git_hooks":                 "Git hooks in all repositories.",
 	"ide_automation":            "IDE hooks.json and tasks.json files.",
+	"install_history":           "Installer history and package receipts.",
 	"kernel_extensions":         "Kernel extensions and their load status.",
 	"keychain_items":            "Keychain item metadata, without secret values.",
 	"launch_items":              "Launch agents and launch daemons.",
@@ -109,6 +114,7 @@ var moduleSummaries = map[string]string{
 	"neighbor_cache":            "ARP and NDP neighbor caches.",
 	"network_connections":       "Open TCP and UDP sockets and their processes.",
 	"npm_packages":              "Global and local npm packages.",
+	"pam_modules":               "PAM policy files, their rules and PAM module files.",
 	"preference_panes":          "Installed preference panes.",
 	"process":                   "Running processes and their open files.",
 	"quicklook_plugins":         "Quick Look plug-ins.",
@@ -119,9 +125,10 @@ var moduleSummaries = map[string]string{
 	"shell_history":             "Bash and zsh command history.",
 	"shell_startup_files":       "Shell startup files for each user and for the system.",
 	"spotlight_importers":       "Spotlight importers.",
+	"sudo_history":              "Commands run with sudo, from the Unified Log.",
 	"system_extensions":         "System extensions and their code signatures.",
 	"tal_apps_relaunch":         "Apps that macOS opens again after a restart.",
-	"tcc_sudo":                  "Privacy (TCC) permissions and sudo use.",
+	"tcc_grants":                "Privacy (TCC) grants to apps and tools.",
 	"unifiedlogs":               "All Unified Log entries.",
 	"utmpx":                     "Login, session and boot records.",
 	"vscode_extensions":         "VS Code extensions.",

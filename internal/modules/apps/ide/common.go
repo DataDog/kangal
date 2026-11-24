@@ -9,6 +9,7 @@ package ide
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -142,8 +144,9 @@ func buildExtensionRecord(
 	// Compute extension identifier: publisher.name if possible.
 	extID := computeExtensionID(dir, publisher, name)
 
-	// Filesystem times.
-	createTime, modTime := FileTimes(dir)
+	// Filesystem times and the file object come from one stat of dir.
+	dirInfo, dirErr := os.Stat(dir)
+	createTime, modTime := directoryTimes(dirInfo, dirErr)
 	// Try to get installed timestamp from extensions.json index.
 	var installedTime time.Time
 	var meta map[string]any
@@ -172,8 +175,12 @@ func buildExtensionRecord(
 	data := make(map[string]any, len(raw)+8)
 	maps.Copy(data, raw)
 	data["path_installed"] = dir
-	data["dir_created"] = createTime.UTC().Format(time.RFC3339Nano)
-	data["dir_modified"] = modTime.UTC().Format(time.RFC3339Nano)
+	// A package.json top-level "file" key keeps its value in
+	// manifest_file_key; data.file is the file object of dir.
+	if value, ok := raw["file"]; ok {
+		data["manifest_file_key"] = value
+	}
+	data["file"] = directoryFileObject(dir, dirInfo, dirErr)
 	data["extension_id"] = extID
 	data["version_pkg"] = version
 
@@ -208,15 +215,40 @@ func buildExtensionRecord(
 	}, nil
 }
 
-// FileTimes returns both creation time and modification time for a directory.
-// On macOS, creation time is retrieved via syscall (Birthtimespec).
-// Returns (createTime, modTime); either may be zero if unavailable.
-func FileTimes(dir string) (time.Time, time.Time) {
-	fi, err := os.Stat(dir)
+// directoryTimes returns the creation and modification times of an
+// extension directory from its os.Stat result. Both are zero when the stat
+// failed.
+func directoryTimes(fi os.FileInfo, err error) (time.Time, time.Time) {
 	if err != nil {
 		return time.Time{}, time.Time{}
 	}
 	return FileTimesFromFileInfo(fi)
+}
+
+// directoryFileObject returns the file object of an extension directory from
+// its os.Stat result. A failed stat gives a not_observed object.
+func directoryFileObject(dir string, fi os.FileInfo, err error) map[string]any {
+	if err != nil {
+		return collection.FileObjectNotObserved(dir)
+	}
+	return collection.FileObjectFromInfo(dir, collection.FileSourceStat, fi, collection.FileObjectOptions{})
+}
+
+// extensionFileObject returns the file object of a package.json or
+// extensions.json from the result of readExtensionJSON. For a symbolic link
+// or another entry that is not a regular file, fi is the Lstat of the entry
+// and the object keeps the link target. Otherwise fi is the fstat of the
+// opened file. No fi gives a not_observed object.
+func extensionFileObject(path string, fi os.FileInfo, err error) map[string]any {
+	var notRegular *safefile.NotRegularError
+	if errors.As(err, &notRegular) {
+		options := collection.FileObjectOptions{SymlinkTarget: notRegular.Target}
+		if notRegular.ReadlinkErr != nil {
+			options.SymlinkTargetError = notRegular.ReadlinkErr.Error()
+		}
+		return collection.FileObjectFromInfo(path, collection.FileSourceLstat, fi, options)
+	}
+	return collection.FileObjectFromInfo(path, collection.FileSourceFstat, fi, collection.FileObjectOptions{})
 }
 
 // FileTimesFromFileInfo returns creation and modification times from an existing

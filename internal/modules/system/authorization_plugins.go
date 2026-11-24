@@ -45,6 +45,7 @@ const (
 	signingAdhoc      = "adhoc"
 	signingUnsigned   = "unsigned"
 	signingFailed     = "signing-check-failed"
+	signingInvalid    = "signed-invalid"
 )
 
 const (
@@ -919,7 +920,15 @@ func (w *authPluginsWalk) processEntry(ctx context.Context, dir authPluginsDir, 
 			w.stats.signingFailed++
 		}
 		data["signing_status"] = signing.status
-		data["signing_verified"] = false // metadata inspection never performs cryptographic verification
+		// True only when the Apple anchor check ran and passed. When the
+		// check ran with another result, apple_signature_status holds it.
+		data["signing_verified"] = signing.verified
+		if signing.appleStatus != "" {
+			data["apple_signature_status"] = signing.appleStatus
+		}
+		if signing.appleDiagnostic != "" {
+			data["apple_signature_diagnostic"] = signing.appleDiagnostic
+		}
 		if signing.source != "" {
 			data["signing_source"] = signing.source
 		}
@@ -1297,6 +1306,12 @@ type bundleSigning struct {
 	teamID      string
 	detail      string
 	source      string
+	// appleStatus and appleDiagnostic are the codesign --verify -R=anchor
+	// apple result. They are empty when Kangal did not run the check.
+	appleStatus     string
+	appleDiagnostic string
+	// verified is true when the Apple anchor check ran and passed.
+	verified bool
 }
 
 // unsignedMarker is codesign's exact verdict string for a target
@@ -1350,12 +1365,47 @@ func checkBundleSigning(ctx context.Context, handle collection.CodeSignHandle, p
 		s.status = signingFailed
 		s.detail = "codesign succeeded but reported no signing identity"
 	case isPlatformSigner(s.authorities):
-		s.status = signingApple
+		verifyPlatformBundle(ctx, handle, path, &s)
 	default:
 		s.status = signingThirdParty
 	}
 	log.Debug().Err(err).Str("path", path).Str("signing_status", s.status).Str("signing_detail", s.detail).Msg("authorization_plugins: bundle signing metadata inspected")
 	return s
+}
+
+// verifyPlatformBundle checks a platform leaf name with codesign --verify
+// -R=anchor apple, because a self-signed certificate can have any name. A
+// valid signature without the Apple anchor is third-party, a modified
+// signature is signed-invalid, and no signature is unsigned. Only a check that
+// failed is signing-check-failed. It is enrichment (R20), never gives
+// signed-apple, and keeps the codesign output in the detail.
+func verifyPlatformBundle(ctx context.Context, handle collection.CodeSignHandle, path string, s *bundleSigning) {
+	verified, err := handle.VerifyAppleBundle(ctx, path)
+	s.appleStatus, s.appleDiagnostic = verified.Status, verified.Diagnostic
+	switch failure := serviceResultError(err, verified.Error); {
+	case failure != nil:
+		s.status, s.appleStatus = signingFailed, "unknown"
+		s.detail = "Apple anchor verification: " + failure.Error()
+		if verified.Diagnostic != "" {
+			s.detail += "; codesign output: " + verified.Diagnostic
+		}
+	case isVerifiedApple(verified):
+		s.status, s.verified = signingApple, true
+	case verified.Status == "non_apple":
+		s.status = signingThirdParty
+	case verified.Status == "invalid":
+		s.status = signingInvalid
+	case verified.Status == "unsigned":
+		s.status = signingUnsigned
+	default:
+		s.status = signingFailed
+		s.detail = fmt.Sprintf("Apple anchor verification: status %s: %s", verified.Status, verified.Diagnostic)
+	}
+}
+
+// isVerifiedApple reports a valid signature that satisfies the Apple anchor.
+func isVerifiedApple(result collection.AppleSignatureResult) bool {
+	return result.SignatureValid != nil && *result.SignatureValid && result.AppleAnchor != nil && *result.AppleAnchor
 }
 
 // platformSigningLeaves holds Apple's full platform leaf authority names

@@ -660,48 +660,51 @@ func readDisplayHistoryDirNoFollow(ctx context.Context, path string, maxNames in
 	return names, nil
 }
 
-func openDisplayHistoryPlistNoFollow(path string) (file *os.File, fi os.FileInfo, integrityIssues []string, err error) {
+// openDisplayHistoryPlistNoFollow opens path without following a link. fi
+// is the fstat of the opened descriptor, or the lstat when the open did not
+// get that far; source names which one (a collection.FileSource value).
+func openDisplayHistoryPlistNoFollow(path string) (file *os.File, fi os.FileInfo, source string, integrityIssues []string, err error) {
 	lstatInfo, err := os.Lstat(path)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, "", nil, err
 	}
 	if lstatInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, lstatInfo, []string{"source_is_symlink"}, fmt.Errorf("display-history plist is a symlink; refusing to follow")
+		return nil, lstatInfo, collection.FileSourceLstat, []string{"source_is_symlink"}, fmt.Errorf("display-history plist is a symlink; refusing to follow")
 	}
 	if !lstatInfo.Mode().IsRegular() {
-		return nil, lstatInfo, []string{"source_not_regular_file"}, fmt.Errorf("display-history plist is not a regular file")
+		return nil, lstatInfo, collection.FileSourceLstat, []string{"source_not_regular_file"}, fmt.Errorf("display-history plist is not a regular file")
 	}
 	var lstat unix.Stat_t
 	if err := unix.Lstat(path, &lstat); err != nil {
-		return nil, lstatInfo, nil, fmt.Errorf("lstat %s: %w", path, err)
+		return nil, lstatInfo, collection.FileSourceLstat, nil, fmt.Errorf("lstat %s: %w", path, err)
 	}
 	lstatSnap := displayHistoryFileStatSnapshotFromUnix(lstat)
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, lstatInfo, nil, fmt.Errorf("open %s without following symlinks: %w", path, err)
+		return nil, lstatInfo, collection.FileSourceLstat, nil, fmt.Errorf("open %s without following symlinks: %w", path, err)
 	}
 	f := os.NewFile(uintptr(fd), path)
 	openedInfo, err := f.Stat()
 	if err != nil {
 		closeDisplayHistoryFile(f, path)
-		return nil, lstatInfo, nil, fmt.Errorf("fstat %s: %w", path, err)
+		return nil, lstatInfo, collection.FileSourceLstat, nil, fmt.Errorf("fstat %s: %w", path, err)
 	}
 	if !openedInfo.Mode().IsRegular() {
 		closeDisplayHistoryFile(f, path)
-		return nil, openedInfo, []string{"opened_file_not_regular"}, fmt.Errorf("display-history plist is not a regular file after open")
+		return nil, openedInfo, collection.FileSourceFstat, []string{"opened_file_not_regular"}, fmt.Errorf("display-history plist is not a regular file after open")
 	}
 	var openedStat unix.Stat_t
 	if err := unix.Fstat(fd, &openedStat); err != nil {
 		closeDisplayHistoryFile(f, path)
-		return nil, openedInfo, nil, fmt.Errorf("fstat %s: %w", path, err)
+		return nil, openedInfo, collection.FileSourceFstat, nil, fmt.Errorf("fstat %s: %w", path, err)
 	}
 	openedSnap := displayHistoryFileStatSnapshotFromUnix(openedStat)
 	openIssues := openedDisplayHistoryFileIntegrityIssues(lstatSnap, openedSnap)
 	if len(openIssues) > 0 {
 		closeDisplayHistoryFile(f, path)
-		return nil, openedInfo, openIssues, fmt.Errorf("display-history plist changed identity while opening")
+		return nil, openedInfo, collection.FileSourceFstat, openIssues, fmt.Errorf("display-history plist changed identity while opening")
 	}
-	return f, openedInfo, nil, nil
+	return f, openedInfo, collection.FileSourceFstat, nil, nil
 }
 
 func closeDisplayHistoryFile(f *os.File, path string) {
@@ -812,19 +815,18 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		if ctx.Err() != nil {
 			return nil
 		}
-		f, fi, integrityIssues, err := openDisplayHistoryPlistNoFollow(path)
+		f, fi, fileSource, integrityIssues, err := openDisplayHistoryPlistNoFollow(path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue // a user who never configured a display is expected
 			}
-			eventTime := at
-			if fi != nil {
-				eventTime = fi.ModTime().UTC()
-			}
 			fields := map[string]any{}
-			if fi != nil {
-				fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
-				fields["source_file_bytes"] = fi.Size()
+			if fi != nil && fi.Mode()&os.ModeSymlink != 0 {
+				// The module refuses the link; the object keeps its link
+				// text, or symlink_target_error.
+				fields["file"] = buildFileMetadata(path, fi).withSource(fileSource).toMap()
+			} else if fi != nil {
+				fields["file"] = collection.FileObjectFromInfo(path, fileSource, fi, collection.FileObjectOptions{})
 			}
 			if len(integrityIssues) > 0 {
 				fields["integrity_issues"] = integrityIssues
@@ -835,10 +837,10 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 			continue
 		}
 		eventTime := fi.ModTime().UTC()
+		file := collection.FileObjectFromInfo(path, fileSource, fi, collection.FileObjectOptions{})
 		if fi.Size() > maxDisplayHistoryBytes {
 			fields := map[string]any{
-				"source_mtime":         eventTime.Format(time.RFC3339Nano),
-				"source_file_bytes":    fi.Size(),
+				"file":                 file,
 				"source_file_read_cap": maxDisplayHistoryBytes,
 				"integrity_issues":     []string{"source_exceeds_size_cap"},
 			}
@@ -855,10 +857,7 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		decodeReader := &cappedReadSeeker{rs: f, max: maxDisplayHistoryBytes}
 		decodeErr := plist.NewDecoder(decodeReader).Decode(&root)
 		if decodeErr != nil {
-			fields := map[string]any{
-				"source_mtime":      eventTime.Format(time.RFC3339Nano),
-				"source_file_bytes": fi.Size(),
-			}
+			fields := map[string]any{"file": file}
 			if decodeReader.exceeded || decodeReader.pos > maxDisplayHistoryBytes {
 				fields["source_file_read_cap"] = maxDisplayHistoryBytes
 				fields["integrity_issues"] = []string{"source_exceeds_size_cap"}
@@ -873,7 +872,7 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		}
 		closeDisplayHistoryFile(f, path)
 
-		if err := m.emitDisplayHistory(at, eventTime, path, fi.Size(), root, stats, fn); err != nil {
+		if err := m.emitDisplayHistory(at, eventTime, path, file, root, stats, fn); err != nil {
 			return err
 		}
 	}
@@ -904,7 +903,8 @@ type displayHistoryIdentity struct {
 // emitDisplayHistory emits display-history as semantic records: a source
 // summary, one row per historic display UUID, one row per identity tuple, one
 // row per display set's non-config fields, and one row per saved config.
-func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path string, sourceFileBytes int64, root map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
+// file is the file metadata object of the plist that root comes from.
+func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path string, file map[string]any, root map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	sets, setErr := m.displayHistorySets(path, eventTime, root, stats, fn)
 	if setErr != nil {
 		return setErr
@@ -920,17 +920,17 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 	}
 	displayRows := displayHistoryDisplayRows(displays)
 	summary := map[string]any{
-		"record_kind":       "display_history",
-		"top_level_keys":    sortedKeys(root),
-		"display_count":     len(displayRows),
-		"displays":          displayRows,
-		"set_count":         len(sets),
-		"config_count":      configCount,
-		"identity_count":    len(identities),
-		"metadata_fields":   displayHistoryMetadata(root),
-		"source_file_bytes": sourceFileBytes,
+		"record_kind":     "display_history",
+		"top_level_keys":  sortedKeys(root),
+		"display_count":   len(displayRows),
+		"displays":        displayRows,
+		"set_count":       len(sets),
+		"config_count":    configCount,
+		"identity_count":  len(identities),
+		"metadata_fields": displayHistoryMetadata(root),
+		"file":            file,
 	}
-	if err := m.emitSizedHistoryRecord(at, eventTime, path, summary, stats, fn); err != nil {
+	if err := m.emitSizedHistoryRecord(at, eventTime, path, file, summary, stats, fn); err != nil {
 		return err
 	}
 	if rawMappings, ok := root["DisplayUUIDMappings_v3"]; ok {
@@ -938,7 +938,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 			"record_kind":    "display_history_mappings",
 			"mapping_fields": encodePayloadValue(rawMappings),
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
+		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
 			return err
 		}
 	}
@@ -957,7 +957,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 			data["historical_external_candidate"] = candidate
 			data["physical_external"] = candidate
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
+		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
 			return err
 		}
 	}
@@ -976,12 +976,12 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 		if len(id.Tuple) > 2 {
 			data["tuple_index"] = encodePayloadValue(id.Tuple[2])
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
+		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
 			return err
 		}
 	}
 	for _, set := range sets {
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, map[string]any{
+		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, map[string]any{
 			"record_kind":  "display_history_set",
 			"set_name":     set.Name,
 			"config_count": len(set.Configs),
@@ -991,7 +991,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 		}
 		for i, cfg := range set.Configs {
 			data := displayHistoryConfigRecord(set.Name, i, cfg, displays)
-			if err := m.emitSizedHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
+			if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
 				return err
 			}
 		}
@@ -1272,12 +1272,14 @@ func displayHistoryConfigRecord(setName string, index int, cfg any, inventory ma
 	return data
 }
 
-func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, path string, data map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
+// emitSizedHistoryRecord emits one display-history record. file is the file
+// metadata object of the plist; an error record that replaces data keeps it.
+func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, path string, file map[string]any, data map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	rec := m.historyRecord(at, eventTime, path, data)
 	encoded, err := rec.JSONLine()
 	if err != nil {
 		fields := boundedHistoryFallbackErrorFields(data, 0)
-		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
+		fields["file"] = file
 		return m.itemErrorWithData(path, fmt.Errorf("encoding %s record: %w", data["record_kind"], err), at, stats, fn, fields)
 	}
 	if len(encoded) <= maxRecordEncodedBytes {
@@ -1292,12 +1294,12 @@ func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, 
 	boundedEncoded, boundedErr := rec.JSONLine()
 	if boundedErr != nil {
 		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
-		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
+		fields["file"] = file
 		return m.itemErrorWithData(path, fmt.Errorf("encoding bounded %s record: %w", data["record_kind"], boundedErr), at, stats, fn, fields)
 	}
 	if len(boundedEncoded) > maxRecordEncodedBytes {
 		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
-		fields["source_mtime"] = eventTime.Format(time.RFC3339Nano)
+		fields["file"] = file
 		return m.itemErrorWithData(path, fmt.Errorf("encoded bounded %s record remains %d bytes, above %d byte record cap", data["record_kind"], len(boundedEncoded), maxRecordEncodedBytes), at, stats, fn, fields)
 	}
 	if err := fn(rec); err != nil {
@@ -1859,7 +1861,7 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 		// A handle error is this module's own source failure.
 		return m.sourceFailure("unified_log", "", "consume", consumeErr, nil, nil, at, stats, fn)
 	}
-	failure := sharedLogFailure(summary, nil)
+	failure := collection.UnifiedLogFailure(summary, nil)
 	if failure == nil {
 		return nil
 	}
@@ -1871,30 +1873,6 @@ func (m connectedDevicesModule) collectDeviceLog(ctx context.Context, at time.Ti
 		Int("device_log_events_emitted", stats.deviceLogEvents).
 		Msg("connected_devices: shared Unified Log source failed")
 	return nil
-}
-
-// sharedLogFailure returns the failed phases of a shared log show source as
-// OUT-7 `<phase>: <error>` text, or consumeErr when the summary records none.
-// It returns nil when the source completed.
-func sharedLogFailure(summary collection.UnifiedLogSummary, consumeErr error) error {
-	var failures []error
-	for _, phase := range []struct {
-		name    string
-		message string
-	}{
-		{name: "prepare", message: summary.PrepareError},
-		{name: "start", message: summary.StartError},
-		{name: "read", message: summary.ReadError},
-		{name: "wait", message: summary.WaitError},
-	} {
-		if phase.message != "" {
-			failures = append(failures, fmt.Errorf("%s: %s", phase.name, phase.message))
-		}
-	}
-	if len(failures) == 0 {
-		return consumeErr
-	}
-	return errors.Join(failures...)
 }
 
 func (m connectedDevicesModule) handleDeviceLogItem(source string, scope collection.UnifiedLogInterest, item collection.UnifiedLogItem, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {

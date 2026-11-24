@@ -76,11 +76,14 @@ func usePolicyPlist(t *testing.T, content string) {
 }
 
 // authTestHandles builds enrichment handles whose shared code-signing
-// service returns result/err for every bundle inspection.
+// service returns result/err for every bundle inspection. Every bundle
+// passes the Apple anchor check unless a test sets AppleResult.
 func authTestHandles(result collection.CodeSignResult, err error) *systemTestEnrichmentHandles {
 	handles := newSystemTestEnrichmentHandles()
 	handles.CodeSign.BundleResult = result
 	handles.CodeSign.BundleErr = err
+	valid, anchored := true, true
+	handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "apple", SignatureValid: &valid, AppleAnchor: &anchored}
 	return handles
 }
 
@@ -288,19 +291,37 @@ func TestAuthPlugins_Canceled(t *testing.T) {
 
 func TestAuthPlugins_SigningStatusCases(t *testing.T) {
 	appleChain := []string{"Software Signing", "Apple Code Signing Certification Authority", "Apple Root CA"}
+	valid, anchored, notAnchored := true, true, false
+	appleVerified := collection.AppleSignatureResult{Status: "apple", SignatureValid: &valid, AppleAnchor: &anchored}
+	selfSigned := collection.AppleSignatureResult{Status: "non_apple", SignatureValid: &valid, AppleAnchor: &notAnchored}
+	verifyFailed := collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}
+	invalidSignature := false
+	verifyInvalid := collection.AppleSignatureResult{Status: "invalid", SignatureValid: &invalidSignature, Diagnostic: "test.bundle: invalid signature (code or signature have been modified)"}
+	verifyUnsigned := collection.AppleSignatureResult{Status: "unsigned", SignatureValid: &invalidSignature, Diagnostic: "test.bundle: code object is not signed at all"}
 	cases := []struct {
 		name       string
 		result     collection.CodeSignResult
 		err        error
+		apple      collection.AppleSignatureResult
+		appleErr   error
 		wantStatus string
+		// wantVerified is true only when the Apple anchor check ran and
+		// passed.
+		wantVerified bool
 	}{
-		{"adhoc", collection.CodeSignResult{Identifier: "com.test.adhoc", Adhoc: true}, nil, signingAdhoc},
-		{"unsigned", collection.CodeSignResult{}, errors.New("test.bundle: code object is not signed at all"), signingUnsigned},
-		{"check failure", collection.CodeSignResult{}, errors.New("test.bundle: bundle format unrecognized"), signingFailed},
-		{"bare Apple platform leaf", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, signingApple},
+		{"adhoc", collection.CodeSignResult{Identifier: "com.test.adhoc", Adhoc: true}, nil, appleVerified, nil, signingAdhoc, false},
+		{"unsigned", collection.CodeSignResult{}, errors.New("test.bundle: code object is not signed at all"), appleVerified, nil, signingUnsigned, false},
+		{"check failure", collection.CodeSignResult{}, errors.New("test.bundle: bundle format unrecognized"), appleVerified, nil, signingFailed, false},
+		{"bare Apple platform leaf", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, appleVerified, nil, signingApple, true},
+		// A self-signed certificate can have a platform leaf name. Only the
+		// Apple anchor check gives signed-apple.
+		{"self-signed platform leaf name", collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Identifier: "com.evil.auth"}, nil, selfSigned, nil, signingThirdParty, false},
+		{"Apple anchor check failed", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, verifyFailed, errors.New("fixture verify timeout"), signingFailed, false},
+		{"modified Apple bundle", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, verifyInvalid, nil, signingInvalid, false},
+		{"verify reports unsigned", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, verifyUnsigned, nil, signingUnsigned, false},
 		// An attacker-controlled leaf CN ending in "Software Signing" must not
 		// classify as Apple: the match is exact, never substring/suffix.
-		{"attacker suffix lookalike", collection.CodeSignResult{Signed: true, Authorities: []string{"Evil Software Signing", "Evil CA"}, Identifier: "com.evil.auth"}, nil, signingThirdParty},
+		{"attacker suffix lookalike", collection.CodeSignResult{Signed: true, Authorities: []string{"Evil Software Signing", "Evil CA"}, Identifier: "com.evil.auth"}, nil, appleVerified, nil, signingThirdParty, false},
 	}
 
 	for _, tc := range cases {
@@ -308,6 +329,7 @@ func TestAuthPlugins_SigningStatusCases(t *testing.T) {
 			thirdParty, _ := useFixtureDirs(t)
 			writeBundle(t, thirdParty, "Test")
 			handles := authTestHandles(tc.result, tc.err)
+			handles.CodeSign.AppleResult, handles.CodeSign.AppleErr = tc.apple, tc.appleErr
 
 			plugins := pluginRecords(collectWithHandles(t, handles))
 			if len(plugins) != 1 {
@@ -319,8 +341,8 @@ func TestAuthPlugins_SigningStatusCases(t *testing.T) {
 			if tc.wantStatus == signingFailed && plugins[0].Data["signing_detail"] == nil {
 				t.Error("signing-check-failed record must carry signing_detail")
 			}
-			if verified, ok := plugins[0].Data["signing_verified"].(bool); !ok || verified {
-				t.Error("every metadata inspection outcome must be explicitly unverified")
+			if verified, ok := plugins[0].Data["signing_verified"].(bool); !ok || verified != tc.wantVerified {
+				t.Errorf("signing_verified = %v, want %v", plugins[0].Data["signing_verified"], tc.wantVerified)
 			}
 			if _, ok := plugins[0].Data["signing_source"]; tc.result.Source == "" && ok {
 				t.Error("signing_source must not invent command provenance after a preflight failure")
@@ -362,6 +384,10 @@ func TestAuthPlugins_SymlinkMetadataOnly(t *testing.T) {
 	}
 	if symlinkRec.Data["read_error"] == nil {
 		t.Error("symlink record must explain why signing was not checked")
+	}
+	object := assertRecordFileObject(t, "symlink plugin", symlinkRec.Data, "file", link, "symlink_target")
+	if object["object_type"] != "symlink" || object["symlink_target"] != real {
+		t.Errorf("file object_type, symlink_target = %#v, %#v, want symlink, %q", object["object_type"], object["symlink_target"], real)
 	}
 }
 
@@ -1956,4 +1982,72 @@ func authPartialRows(records []types.Record) (rows []map[string]any, ok bool) {
 		rows = append(rows, rec.Data)
 	}
 	return rows, len(rows) > 0
+}
+
+// A modified Apple bundle is a result of the Apple anchor check, not a failed
+// check: it is signed-invalid, keeps the codesign diagnostic and does not
+// count in signing_failed_count.
+func TestAuthPlugins_ModifiedAppleBundleIsSignedInvalid(t *testing.T) {
+	thirdParty, _ := useFixtureDirs(t)
+	writeBundle(t, thirdParty, "Modified")
+	handles := authTestHandles(collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing", "Apple Code Signing Certification Authority", "Apple Root CA"}, Identifier: "com.apple.test"}, nil)
+	invalid := false
+	diagnostic := "Modified.bundle: invalid signature (code or signature have been modified)"
+	handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "invalid", SignatureValid: &invalid, Diagnostic: diagnostic}
+
+	records := collectWithHandles(t, handles)
+	d := pluginByName(t, records, "Modified.bundle").Data
+	if d["signing_status"] != signingInvalid || d["apple_signature_status"] != "invalid" || d["apple_signature_diagnostic"] != diagnostic {
+		t.Errorf("signing_status/apple_signature_status/apple_signature_diagnostic = %v/%v/%v, want %v/invalid/%q", d["signing_status"], d["apple_signature_status"], d["apple_signature_diagnostic"], signingInvalid, diagnostic)
+	}
+	if d["signing_verified"] != false || d["evidence_partial"] != nil {
+		t.Errorf("signing_verified/evidence_partial = %v/%v, want false/absent", d["signing_verified"], d["evidence_partial"])
+	}
+	status := statusRecord(t, records).Data
+	if status["signing_failed_count"] != 0 || status["partial"] != false {
+		t.Errorf("signing_failed_count/partial = %v/%v, want 0/false", status["signing_failed_count"], status["partial"])
+	}
+}
+
+// A verified Apple bundle records the Apple anchor check result.
+func TestAuthPlugins_VerifiedAppleBundleFields(t *testing.T) {
+	thirdParty, _ := useFixtureDirs(t)
+	writeBundle(t, thirdParty, "Apple")
+	handles := authTestHandles(collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Identifier: "com.apple.test"}, nil)
+
+	d := pluginByName(t, collectWithHandles(t, handles), "Apple.bundle").Data
+	if d["signing_status"] != signingApple || d["signing_verified"] != true || d["apple_signature_status"] != "apple" {
+		t.Errorf("signing_status/signing_verified/apple_signature_status = %v/%v/%v, want %v/true/apple", d["signing_status"], d["signing_verified"], d["apple_signature_status"], signingApple)
+	}
+	if _, ok := d["apple_signature_diagnostic"]; ok {
+		t.Errorf("apple_signature_diagnostic = %v, want absent for empty output", d["apple_signature_diagnostic"])
+	}
+}
+
+// A failed Apple anchor check is enrichment (R20). The record keeps the
+// codesign diagnostic in signing_detail, has apple_signature_status unknown,
+// counts in signing_failed_count and is not partial.
+func TestAuthPlugins_FailedAppleCheckKeepsDiagnostic(t *testing.T) {
+	thirdParty, _ := useFixtureDirs(t)
+	writeBundle(t, thirdParty, "Changed")
+	handles := authTestHandles(collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Identifier: "com.apple.test"}, nil)
+	valid := true
+	failure := "Apple anchor verification: security tool output truncated"
+	diagnostic := "Changed.bundle: partial codesign output"
+	handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "unknown", SignatureValid: &valid, Diagnostic: diagnostic, Error: failure}
+	handles.CodeSign.AppleErr = errors.New(failure)
+
+	records := collectWithHandles(t, handles)
+	d := pluginByName(t, records, "Changed.bundle").Data
+	detail, _ := d["signing_detail"].(string)
+	if d["signing_status"] != signingFailed || d["apple_signature_status"] != "unknown" || !strings.Contains(detail, failure) || !strings.Contains(detail, diagnostic) {
+		t.Errorf("signing_status/apple_signature_status/signing_detail = %v/%v/%q, want %v/unknown/error and diagnostic", d["signing_status"], d["apple_signature_status"], detail, signingFailed)
+	}
+	if d["signing_verified"] != false || d["evidence_partial"] != nil {
+		t.Errorf("signing_verified/evidence_partial = %v/%v, want false/absent", d["signing_verified"], d["evidence_partial"])
+	}
+	status := statusRecord(t, records).Data
+	if status["signing_failed_count"] != 1 || status["partial"] != false {
+		t.Errorf("signing_failed_count/partial = %v/%v, want 1/false", status["signing_failed_count"], status["partial"])
+	}
 }

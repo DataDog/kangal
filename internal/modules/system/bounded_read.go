@@ -28,26 +28,33 @@ func (e *partialFileReadError) retainedBytes() []byte { return e.raw }
 // It makes sure that the opened target is a regular file before reading bytes.
 // A read error keeps partial bytes separate from the full-file return value.
 func readRegularFile(path string, maxBytes int) ([]byte, error) {
+	content, _, err := readRegularFileInfo(path, maxBytes)
+	return content, err
+}
+
+// readRegularFileInfo is readRegularFile that also returns the fstat of the
+// opened descriptor, so that a caller can compare it with an earlier lstat.
+func readRegularFileInfo(path string, maxBytes int) ([]byte, os.FileInfo, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("read %s: target is not a regular file", path)
+		return nil, info, fmt.Errorf("read %s: target is not a regular file", path)
 	}
 	// Read one more byte to find a file that grows after Stat.
 	content, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
 	if err != nil {
-		return nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content[:min(len(content), maxBytes)], originalLength: info.Size()}
+		return nil, info, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content[:min(len(content), maxBytes)], originalLength: info.Size()}
 	}
 	if len(content) > maxBytes {
-		return nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w (%d bytes)", path, errFileTooLarge, maxBytes), raw: content[:maxBytes], originalLength: info.Size()}
+		return nil, info, &partialFileReadError{cause: fmt.Errorf("read %s: %w (%d bytes)", path, errFileTooLarge, maxBytes), raw: content[:maxBytes], originalLength: info.Size()}
 	}
-	return content, nil
+	return content, info, nil
 }

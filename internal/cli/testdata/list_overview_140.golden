@@ -2,14 +2,14 @@ Use -m with a group, a category or a module name. For a name with a "/", you can
 browser/chrome. Run kangal list <name> to see the details of one name.
 
 Groups:
-  all !!!               44 modules  All modules.
+  all !!!               49 modules  All modules.
   forensic/peripherals   4 modules  (-m peripherals) Attached devices, wireless devices, devices on the local network and open network
                                     connections.
-  forensic/persistence  25 modules  (-m persistence) Items that start code or content again without a new user action: at startup, at login,
+  forensic/persistence  27 modules  (-m persistence) Items that start code or content again without a new user action: at startup, at login,
                                     on a schedule, when an app starts, or through browser push.
-  live                   5 modules  Live system state: processes, sockets, neighbors, sessions and attached devices.
-  triage                35 modules  First response. It lists live state, then persistence items, then user activity. The scheduler sets the
-                                    start order.
+  live                   4 modules  Live system state: processes, sockets, neighbors and sessions.
+  triage                38 modules  First response. It lists live state, then persistence items, then install history and firewall settings,
+                                    then user activity. The scheduler sets the start order.
 
 Categories:
   activity  (-m activity)
@@ -17,6 +17,8 @@ Categories:
   ai  (-m ai)
     ai/claude  (-m claude)
       claude_transcripts       Claude Code session transcripts.
+    ai/codex  (-m codex)
+      codex_transcripts        Codex CLI session transcripts, prompt history and threads.
   apps  (-m apps)
     apps/ide  (-m ide)
       cursor_extensions        Cursor extensions.
@@ -38,12 +40,14 @@ Categories:
     git_hooks                  Git hooks in all repositories.
     process                    Running processes and their open files.
     shell_history              Bash and zsh command history.
+    sudo_history               Commands run with sudo, from the Unified Log.
   filesystem  (-m filesystem)
     filesystem_timeline !!!    Metadata and time stamps of all files on the startup disk.
     fsevents !!!               File system change records from FSEvents journals.
   logs  (-m logs)
     unifiedlogs !!!            All Unified Log entries.
   network  (-m network)
+    firewall                   PF and Application Firewall settings and rules.
     neighbor_cache             ARP and NDP neighbor caches.
     network_connections        Open TCP and UDP sockets and their processes.
     wireless_devices           Known Wi-Fi networks and Bluetooth devices.
@@ -59,17 +63,19 @@ Categories:
     directory_service_plugins  Directory service plug-ins.
     dyld_environment           DYLD environment variables that can insert code.
     emond                      Event Monitor (emond) rules.
+    install_history            Installer history and package receipts.
     kernel_extensions          Kernel extensions and their load status.
     keychain_items             Keychain item metadata, without secret values.
     launch_items               Launch agents and launch daemons.
     login_hooks                Login and logout hooks and login scripts.
+    pam_modules                PAM policy files, their rules and PAM module files.
     preference_panes           Installed preference panes.
     quicklook_plugins          Quick Look plug-ins.
     shell_startup_files        Shell startup files for each user and for the system.
     spotlight_importers        Spotlight importers.
     system_extensions          System extensions and their code signatures.
     tal_apps_relaunch          Apps that macOS opens again after a restart.
-    tcc_sudo                   Privacy (TCC) permissions and sudo use.
+    tcc_grants                 Privacy (TCC) grants to apps and tools.
 
 !!! Large output: fsevents, unifiedlogs and filesystem_timeline can write tens of GB. Keep compression on (do not use --no-compression) or
 send the output with --tcp.

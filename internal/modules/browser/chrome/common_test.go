@@ -15,6 +15,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -211,9 +212,13 @@ func requireExcludedLink(t *testing.T, recs []types.Record, path, target string)
 			found = append(found, rec.Data)
 		}
 	}
-	if len(found) != 1 || found[0]["path"] != path || found[0]["symlink_target"] != target || found[0]["reason"] != "symlink not followed" {
-		t.Fatalf("excluded_entry records for %s = %v, want one with symlink_target %s", path, found, target)
+	if len(found) != 1 || found[0]["path"] != path || found[0]["reason"] != "symlink not followed" {
+		t.Fatalf("excluded_entry records for %s = %v, want one", path, found)
 	}
+	if file := browsertest.RequireFileObject(t, found[0]["file"], path, "", "symlink"); file["symlink_target"] != target {
+		t.Fatalf("excluded_entry file = %v, want symlink_target %s", file, target)
+	}
+	browsertest.RequireNoKeys(t, found[0], "symlink_target", "link_mode", "link_mod_time", "link_size_bytes")
 	return found[0]
 }
 

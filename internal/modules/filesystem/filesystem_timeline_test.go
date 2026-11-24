@@ -274,12 +274,12 @@ func TestFilesystemTimelinePreservesAvailableZeroAndUnavailableValues(t *testing
 	}
 	observation := records[0].Data["filesystem_observation"].(map[string]any)
 	evidence := observation["metadata"].(map[string]any)
-	for _, key := range []string{"uid", "gid", "logical_size", "object_type", "mtime_sec", "mtime_nsec"} {
+	for _, key := range []string{"uid", "gid", "logical_size", "object_type", "modified_time", "modified_time_raw"} {
 		if evidence[key] == nil {
 			t.Errorf("metadata[%q] = nil, want available zero", key)
 		}
 	}
-	for _, key := range []string{"device", "inode", "stat_generation", "write_generation", "atime_sec", "btime_sec"} {
+	for _, key := range []string{"device", "inode", "stat_generation", "write_generation", "accessed_time_raw", "birth_time_raw"} {
 		if evidence[key] != nil {
 			t.Errorf("metadata[%q] = %#v, want nil", key, evidence[key])
 		}

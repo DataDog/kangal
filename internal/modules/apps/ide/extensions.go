@@ -119,12 +119,12 @@ func (r *extensionRun) collectRoot(root string) error {
 
 	// Load the index from extensions.json if present for this root.
 	indexPath := filepath.Join(root, "extensions.json")
-	index, indexRaw, _, err := loadExtensionsIndex(indexPath)
+	index, indexRaw, indexInfo, err := loadExtensionsIndex(indexPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		r.st.Add("artifacts_excluded", 1)
 	case err != nil:
-		if err := r.indexFailed(indexPath, indexRaw, err); err != nil {
+		if err := r.indexFailed(indexPath, indexRaw, indexInfo, err); err != nil {
 			return err
 		}
 	}
@@ -152,13 +152,13 @@ func (r *extensionRun) collectRoot(root string) error {
 		}
 
 		// Read package.json once. The failure record uses the same bytes.
-		raw, _, err := readExtensionJSON(filepath.Join(extDir, "package.json"))
+		raw, manifestInfo, err := readExtensionJSON(filepath.Join(extDir, "package.json"))
 		var rec types.Record
 		if err == nil {
 			rec, err = buildExtensionRecord(r.editor.module, extDir, r.hostname, raw, index, r.editor.prefix)
 		}
 		if err != nil {
-			rec = r.manifestFailureRecord(extDir, raw, err)
+			rec = r.manifestFailureRecord(extDir, raw, manifestInfo, err)
 		}
 		if err := r.st.Emit(rec); err != nil {
 			return err
@@ -172,15 +172,14 @@ func (r *extensionRun) collectRoot(root string) error {
 // parse as a failed source (R1, R10). The collection_error record keeps the
 // bytes that the module read (R16): content_base64, content_sha1 and
 // content_original_length. For a file above the read limit, it also has
-// content_file_size and content_truncated. For a symbolic link or another
-// entry that is not a regular file, it has file_mode, and link_target for a
-// link. The module does not read such an entry. It returns only a sink
-// error.
-func (r *extensionRun) indexFailed(indexPath string, raw []byte, err error) error {
+// content_file_size and content_truncated. It has file, the file object of
+// extensions.json: the fstat of the opened file, or the Lstat of a symbolic
+// link or another entry that is not a regular file (with the link target).
+// The module does not read such an entry. It returns only a sink error.
+func (r *extensionRun) indexFailed(indexPath string, raw []byte, fi os.FileInfo, err error) error {
 	stage, cause := "read", err
-	fields := map[string]any{}
+	fields := map[string]any{"file": extensionFileObject(indexPath, fi, err)}
 	var truncated *safefile.TruncatedError
-	var notRegular *safefile.NotRegularError
 	switch {
 	case isJSONError(err):
 		// The error text already starts with "parse: ".
@@ -190,26 +189,16 @@ func (r *extensionRun) indexFailed(indexPath string, raw []byte, err error) erro
 		safefile.AddUnparsedBytes(fields, "content", truncated.Raw, nil)
 		fields["content_file_size"] = truncated.Size
 		fields["content_truncated"] = true
-	case errors.As(err, &notRegular):
-		addNotRegularFields(fields, "", notRegular)
 	}
 	log.Debug().Err(cause).Str("source", indexPath).Str("stage", stage).Msg(r.editor.module + ": source failed")
 	return r.st.Fail(collection.Failure{Source: indexPath, Path: indexPath, Stage: stage, Err: cause, Fields: fields})
 }
 
-// addNotRegularFields writes <prefix>file_mode, and <prefix>link_target for
-// a symbolic link, to data.
-func addNotRegularFields(data map[string]any, prefix string, e *safefile.NotRegularError) {
-	data[prefix+"file_mode"] = e.Mode.String()
-	if e.IsSymlink() && e.ReadlinkErr == nil {
-		data[prefix+"link_target"] = e.Target
-	}
-}
-
 // manifestFailureRecord returns the extension record for an extension
 // whose package.json the module cannot read or parse (R2). raw holds the
-// bytes that the module read. The record has the directory data and
-// manifest_error.
+// bytes that the module read and fi the file information that the read
+// returned. The record has the directory data, manifest_error and
+// manifest_file, the file object of package.json.
 //
 //   - A file that does not parse: the record keeps the raw bytes
 //     (manifest_raw, or manifest_raw_base64 for bytes that are not UTF-8),
@@ -218,16 +207,17 @@ func addNotRegularFields(data map[string]any, prefix string, e *safefile.NotRegu
 //     (R11, R16) and has evidence_partial. manifest_truncated_skipped adds 1,
 //     with an issue of kind manifest_truncated.
 //   - A symbolic link or another entry that is not a regular file: the module
-//     does not read it (R18). The record has manifest_file_mode,
-//     manifest_link_target for a link, and evidence_partial.
+//     does not read it (R18). manifest_file is the Lstat of the entry, with
+//     the link target for a link. The record has evidence_partial.
 //     manifest_not_regular_skipped adds 1, with an issue of kind
 //     manifest_not_regular.
 //   - Another read failure: the record has evidence_partial.
 //     manifest_errors adds 1, with an issue of kind manifest.
-func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifestErr error) types.Record {
+func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifestInfo os.FileInfo, manifestErr error) types.Record {
 	collectedAt := time.Now().UTC()
 	manifest := filepath.Join(extDir, "package.json")
-	createTime, modTime := FileTimes(extDir)
+	dirInfo, dirErr := os.Stat(extDir)
+	createTime, modTime := directoryTimes(dirInfo, dirErr)
 	eventTime, eventDesc := createTime.UTC(), "directory creation time"
 	if createTime.IsZero() {
 		eventTime, eventDesc = modTime.UTC(), "directory modification time"
@@ -238,13 +228,8 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 	data := map[string]any{
 		"path_installed": extDir,
 		"extension_id":   computeExtensionID(extDir, "", ""),
-	}
-
-	if !createTime.IsZero() {
-		data["dir_created"] = createTime.UTC().Format(time.RFC3339Nano)
-	}
-	if !modTime.IsZero() {
-		data["dir_modified"] = modTime.UTC().Format(time.RFC3339Nano)
+		"file":           directoryFileObject(extDir, dirInfo, dirErr),
+		"manifest_file":  extensionFileObject(manifest, manifestInfo, manifestErr),
 	}
 
 	var truncated *safefile.TruncatedError
@@ -269,7 +254,6 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 	case errors.As(manifestErr, &notRegular):
 		text := "read: " + manifestErr.Error()
 		data["manifest_error"] = text
-		addNotRegularFields(data, "manifest_", notRegular)
 		data["evidence_partial"] = true
 		r.st.Add("manifest_not_regular_skipped", 1)
 		r.st.Issue(collection.Issue{Kind: "manifest_not_regular", Path: manifest, Error: text})

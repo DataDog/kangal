@@ -79,9 +79,6 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 	}()
 	record := func(root preferencePaneRoot, path, kind string, data map[string]any, event time.Time, description string) error {
 		delete(data, "bundle_path") // The record envelope owns the source path.
-		if entry, ok := data["source_entry"].(map[string]any); ok && entry["path"] == path {
-			delete(entry, "path")
-		}
 		data["record_kind"], data["scope"] = kind, root.Scope
 		r := types.Record{Module: m.Name(), Category: m.Category(), CollectionID: snapshot.CollectionID(), Hostname: snapshot.Hostname(), Username: root.Username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: description, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data}
 		return emitPluginRecord(ctx, st, r)
@@ -255,7 +252,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 	var stat unix.Stat_t
 	observeErr := unix.Fstatat(dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
 	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "notarization": nil}
-	observation := map[string]any{"name": name, "entry_type": "unknown", "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
+	observation := pluginEntryObservation(path, name)
 	data["source_entry"] = observation
 	event, description := time.Now().UTC(), "collection time; source modification time unavailable"
 	if observeErr != nil {
@@ -264,9 +261,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 		return data, event, description
 	}
 	entryIdentity := pluginIdentity(stat)
-	metadata := pluginMetadata(entryIdentity)
-	metadata["source"] = "fstatat"
-	observation["metadata"], observation["entry_type"] = metadata, pluginEntryType(entryIdentity.Mode)
+	observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, entryIdentity, "", nil)
 	event, description = time.Unix(entryIdentity.MTimeSec, entryIdentity.MTimeNsec).UTC(), "bundle entry modification time; not installation or execution time"
 	switch entryIdentity.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
@@ -286,7 +281,7 @@ func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, pa
 		maps.Copy(data, parsed)
 	case unix.S_IFLNK:
 		target, linkErr := pluginReadlinkAt(dirFd, name)
-		observation["symlink_target"] = target
+		observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, entryIdentity, target, linkErr)
 		// Kangal does not follow a bundle symlink, by design: the record
 		// keeps the link, and the status counts it (R20).
 		scan.st.Add("symlinks_excluded", 1)

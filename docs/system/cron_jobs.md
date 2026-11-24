@@ -1,13 +1,10 @@
----
-alpha: true
----
 # Cron Jobs
 
 **Category**: System<br>
 **Evidence type**: cron tab files + system crontab + cron.allow/deny + `crontab -l`<br>
 **Default paths**: `/private/var/at/tabs`, `/var/at/tabs`, `/usr/lib/cron/tabs`, `/etc/crontab`, `/etc/cron.d`, `/usr/lib/cron/cron.allow`, `/usr/lib/cron/cron.deny`<br>
 **Source code**: `internal/modules/system/cron_jobs.go`<br>
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -49,11 +46,11 @@ The full output of one `crontab -l` run. Kangal emits one record for each run th
 
 ### `collection_error`
 
-One cron source that Kangal could not read. The source is a directory, a configured path, a listed file, or the account lookup. It can also be a `crontab -l` run that failed with no output, for a user whose tab file Kangal did not read. The record has the standard shape of the [status record section](../ARCHITECTURE.md#status-record): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
+One cron source that Kangal could not read. The source is a directory, a configured path, a listed file, or the account lookup. It can also be a `crontab -l` run that failed with no output, for a user whose tab file Kangal did not read. The record has the standard shape of the [status record section](../output/status-record.md): `source`, `error` and an optional `path`. It also has `source_type`: `user_tab`, `system_crontab`, `access_control`, `crontab_command` or `account_lookup`. The record of a failed `crontab -l` run has the user of the run as `username` and `data.username`. The account lookup record has `uid` and `fallback_name`. The error text starts with the stage, for example `read_dir: …`. The `crontab_output` record keeps the output of a run.
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../ARCHITECTURE.md#status-record).
+The last record of each run uses the standard fields of the [status record](../output/status-record.md).
 
 This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `crontab_outputs_emitted`, `artifacts_excluded`, `read_errors`, `scan_unparsed_count`, `crontab_command_errors`, `crontab_enrichment_failed_count`, `crontab_commands_attempted_count`, `crontab_commands_succeeded_count` and `crontab_commands_empty_count`. The [field reference](#field-reference) describes each field. A `read_errors` or `crontab_command_errors` value above 0 sets `partial`. Each file record with `read_error` also adds a `read` issue. `scan_unparsed_count` and `crontab_enrichment_failed_count` do not set `partial`, because the records keep the evidence. Each `crontab_enrichment_failed_count` failure adds an `enrichment` issue. The issue has the command as `path`, the error text as `error` and the user as `account`.
 
@@ -64,7 +61,7 @@ This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `cro
 - **Schedules:** standard 5-field schedules are stored as both the joined `schedule` string and split fields (`minute`, `hour`, `day_of_month`, `month`, `day_of_week`). Special schedules (`@daily`, `@reboot`, `@every_second`, `@<seconds>`) are stored in `special_schedule`, with the numeric form additionally surfaced via `numeric_seconds`.
 - **Command options vs command:** leading `-n`/`-q`/`--` tokens are extracted into `command_options`; the remainder is the literal `command`. Unknown dash-prefixed tokens are preserved in `command`.
 - **Percent payloads:** the first unescaped `%` in the command splits into `command_before_percent` and `stdin_payload_after_percent`. An escaped `\%` stays in the command and does not split it.
-- **File metadata:** common fields (`path`, `mode`, `size`, `mod_time`, `birth_time`, `uid`, `gid`, `owner_user`, `owner_group`, `hostname`, optional `sha1`, `symlink_target`) are nested under `data.file`.
+- **File metadata:** `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 - **Access control content:** `cron.allow`/`cron.deny` records include `content_raw`, `sha1`, and parsed users.
 - **Command streams:** Kangal keeps the full `crontab -l` stdout and stderr, with no size limit. Each stream has `_base64`, `_sha1` and `_original_length` keys. The `_raw` key holds the text when it is valid UTF-8. The stdout keys start with `command_output`. The stderr keys start with `command_stderr`.
 
@@ -132,79 +129,7 @@ User associated with the source. This is not proof of the actor who wrote a job.
 
 **Source:** Cron source file or parsed command output
 
-Filesystem metadata on file-derived records.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the cron source file, from its `lstat`. On file-derived records. On a file record of a regular file, `sha1` in the object is the same value as `data.sha1`. A symbolic link object has no `sha1`, because the read follows the link.
 
 ### `data.content_raw`
 
@@ -670,15 +595,30 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
     "commented_job_count": 1,
     "file": {
       "path": "/private/var/at/tabs/john.doe",
-      "mode": "0600",
-      "size": 88,
+      "sha1": "70f56b66af34ce2cc5869fdf21316e62643006ce",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 0,
       "owner_user": "john.doe",
       "owner_group": "wheel",
-      "mod_time": "2026-04-21T08:12:55Z",
+      "device": 16777231,
+      "inode": 92630278,
+      "link_count": 1,
+      "logical_size": 88,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-04-21T08:12:55Z",
+      "modified_time_raw": "1776759175.000000000",
+      "changed_time": "2026-04-21T08:12:55Z",
+      "changed_time_raw": "1776759175.000000000",
+      "accessed_time": "2026-04-21T08:12:55Z",
+      "accessed_time_raw": "1776759175.000000000",
       "birth_time": "2026-04-21T08:12:55Z",
-      "hostname": "john-mac"
+      "birth_time_raw": "1776759175.000000000"
     }
   }
 }

@@ -339,6 +339,20 @@ func TestSystemExtensionsHappyPath(t *testing.T) {
 	if dbm["boot_uuid"] != "22222222-2222-4222-8222-222222222222" {
 		t.Errorf("database.boot_uuid = %#v", dbm["boot_uuid"])
 	}
+	dbFile, _ := dbm["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "database.file", dbFile, "sha1")
+	if dbFile["source"] != "lstat" || dbFile["object_type"] != "regular" {
+		t.Errorf("database.file = %#v, want the lstat object of db.plist", dbFile)
+	}
+	if sum, _ := dbFile["sha1"].(string); len(sum) != 40 {
+		t.Errorf("database.file.sha1 = %#v, want the SHA-1 of the db.plist bytes", dbFile["sha1"])
+	}
+	if value, ok := dbm["file_sha1"]; ok {
+		t.Errorf("database.file_sha1 = %#v, want the SHA-1 only in database.file", value)
+	}
+	if dbm["file_length"] == nil {
+		t.Error("database.file_length missing, want the length of the bytes read")
+	}
 }
 
 func TestSystemExtensionsActivationStates(t *testing.T) {
@@ -498,8 +512,20 @@ func TestSystemExtensionsSigningEnrichmentAndAppleSuppression(t *testing.T) {
 	if rec.Data["anomalous"] != false {
 		t.Errorf("anomalous = %#v, want false (Apple-signed)", rec.Data["anomalous"])
 	}
-	if sf, ok := rec.Data["staged_bundle_file"].(map[string]any); !ok || sf["path"] == nil {
-		t.Errorf("staged_bundle_file metadata missing: %#v", rec.Data["staged_bundle_file"])
+	sf, _ := rec.Data["staged_bundle_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "staged_bundle_file", sf)
+	if sf["path"] == nil || sf["object_type"] != "directory" {
+		t.Errorf("staged_bundle_file = %#v, want the object of the bundle directory", sf)
+	}
+	for _, key := range []string{"size", "sha1"} {
+		if value, ok := bin[key]; ok {
+			t.Errorf("binary[%q] = %v, want the key only in binary_file", key, value)
+		}
+	}
+	binaryFile, _ := rec.Data["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", binaryFile, "sha1")
+	if binaryFile["source"] != "fstat" || binaryFile["path"] != bin["path"] {
+		t.Errorf("binary_file = %#v, want the fstat object of %v", binaryFile, bin["path"])
 	}
 }
 
@@ -590,6 +616,11 @@ func TestSystemExtensionsOrphanStagedBundle(t *testing.T) {
 	}
 	if rec.Data["unique_id"] != "ORPHAN-UUID" {
 		t.Errorf("unique_id = %#v", rec.Data["unique_id"])
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "orphan file", file)
+	if file["source"] != "lstat" || file["object_type"] != "directory" {
+		t.Errorf("orphan file = %#v, want the lstat object of the bundle directory", file)
 	}
 }
 

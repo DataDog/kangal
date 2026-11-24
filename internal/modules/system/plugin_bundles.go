@@ -15,9 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -83,7 +83,7 @@ func openPathWalk(ctx context.Context, path string, directory, searchOnlyFinal b
 			if unix.Fstatat(fd, component, &stat, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(stat.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := readlink(fd, component)
 				_ = unix.Close(fd)
-				observedLink := &collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: pluginIdentity(stat)}
+				observedLink := &collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: pluginIdentity(stat), ReadlinkError: linkErr}
 				if linkErr != nil {
 					return nil, errors.Join(observedLink, openErr, linkErr)
 				}
@@ -143,14 +143,38 @@ func verifyPluginPath(ctx context.Context, path string, expected collection.File
 	}
 	return nil
 }
-func pluginMetadata(identity collection.FileIdentity) map[string]any {
-	fields := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask | collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount | collection.FilesystemMetadataUID | collection.FilesystemMetadataGID | collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags | collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime | collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
-	metadata, _ := collection.NewFilesystemMetadata("fstat", identity, 0, 0, fields)
-	return metadata.Evidence()
+
+// pluginStatFields are the fields that a plugin stat (FileIdentity) gives.
+// A Darwin stat has no write generation.
+const pluginStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode | collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask | collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount | collection.FilesystemMetadataUID | collection.FilesystemMetadataGID | collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags | collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime | collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// pluginFileObject returns the shared file object of one plugin stat. source
+// is the stat that gave identity (collection.FileSource*). target and
+// targetErr are the readlink result of a symlink; the object keeps them only
+// when identity is a symlink. A symlink with no link text and no readlink
+// error gets "not read": no readlink was tried, such as a final link that
+// the open refused with ELOOP.
+func pluginFileObject(path, source string, identity collection.FileIdentity, target string, targetErr error) map[string]any {
+	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, pluginStatFields)
+	options := collection.FileObjectOptions{SymlinkTarget: target}
+	if targetErr != nil {
+		options.SymlinkTargetError = targetErr.Error()
+	} else if target == "" {
+		options.SymlinkTargetError = collection.SymlinkTargetNotRead
+	}
+	return collection.FileObject(path, source, metadata, options)
 }
-func pluginUnavailableMetadata() map[string]any {
-	metadata, _ := collection.NewFilesystemMetadata("not_observed", collection.FileIdentity{}, 0, 0, 0)
-	return metadata.Evidence()
+
+// pluginRefusedFile returns the file object of a refused symlink: the
+// fstatat of the link itself, with its link text or its readlink error.
+func pluginRefusedFile(link *collection.FileSymlinkError) map[string]any {
+	return pluginFileObject(link.Component, collection.FileSourceFstatat, link.Identity, link.Target, link.ReadlinkError)
+}
+
+// pluginRefusedObservation records a requested path that Kangal did not open
+// because of a refused symlink in it.
+func pluginRefusedObservation(path string, link *collection.FileSymlinkError) map[string]any {
+	return map[string]any{"path": path, "refused_component_file": pluginRefusedFile(link)}
 }
 func pluginEntryType(mode uint32) string {
 	switch mode & unix.S_IFMT {
@@ -195,6 +219,36 @@ func pluginEvidenceError(module string, data map[string]any, err error) {
 	// The error text can quote plist or tool output (ACQ-9): it stays in the
 	// record's errors list, and the log gets a constant error.
 	log.Debug().Err(errPluginEvidenceLogged).Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin evidence is partial")
+}
+
+// pluginComponentMissing reports whether err says that a bundle component
+// (Contents, Info.plist, MacOS or the executable) does not exist on disk. A
+// symlink refusal, or a file that existed at the pre-open stat and then
+// disappeared, is not a missing component.
+func pluginComponentMissing(err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	var link *collection.FileSymlinkError
+	if errors.As(err, &link) {
+		return false
+	}
+	var integrity *collection.FileIntegrityError
+	return !errors.As(err, &integrity) || integrity.Stage != "open"
+}
+
+// pluginComponentError records an error on a bundle component. A missing
+// component is an observed fact, not lost evidence: the record keeps the
+// error text and bundle_incomplete, without evidence_partial. Any other error
+// sets evidence_partial.
+func pluginComponentError(module string, data map[string]any, err error) {
+	if !pluginComponentMissing(err) {
+		pluginEvidenceError(module, data, err)
+		return
+	}
+	data["bundle_incomplete"] = true
+	addPluginError(data, err.Error())
+	log.Debug().Str("source_path", fmt.Sprint(data["bundle_path"])).Msg(module + ": plugin bundle component does not exist")
 }
 
 // pluginEnrichmentError keeps the text of a failed enrichment step (code
@@ -264,9 +318,10 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // only when enrichment_integrity_valid is true after final checks. Code
 // signing, assess and the executable SHA-1 are enrichment (R20): their errors
 // go to the errors list without evidence_partial, and enrichmentFailed
-// reports them.
+// reports them. A missing bundle component sets bundle_incomplete, not
+// evidence_partial.
 func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) (data map[string]any, enrichmentFailed bool) {
-	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
+	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "binary_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
 		pluginEvidenceError(module, data, err)
 		return data, enrichmentFailed
@@ -278,17 +333,17 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 	var executableVerified bool
 	var plistVerified bool
 	if err != nil {
-		pluginEvidenceError(module, data, err)
+		pluginComponentError(module, data, err)
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
-			data["info_plist_observation"] = map[string]any{"path": plistPath, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			data["info_plist_observation"] = pluginRefusedObservation(plistPath, link)
 		}
 	} else {
 		plistIdentity, err = pluginDescriptorIdentity(file)
 		if err != nil {
 			pluginEvidenceError(module, data, err)
 		} else {
-			data["info_plist_file"] = pluginMetadata(plistIdentity)
+			data["info_plist_file"] = pluginFileObject(plistPath, collection.FileSourceFstat, plistIdentity, "", nil)
 			raw, digest, oversized, readErr := readPluginPlist(ctx, file)
 			if oversized {
 				data["info_plist_truncated"] = true
@@ -303,6 +358,9 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 				data["info_plist_raw"] = pluginRawData(raw)
 			} else {
 				data["info_plist_sha1"] = digest
+				// readPluginPlist hashes the whole stream, also past the
+				// retention limit.
+				setFileObjectSHA1(data, "info_plist_file", digest)
 				if oversized {
 					pluginEvidenceError(module, data, fmt.Errorf("Info.plist exceeds %d-byte retention limit; full stream hashed but parsing incomplete", pluginPlistLimit))
 					data["info_plist_raw"] = pluginRawData(raw)
@@ -395,22 +453,19 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 	}
 	executable := filepath.Join(path, "Contents", "MacOS", name)
 	reference, err := sha.Observe(ctx, executable)
-	metadata := pluginUnavailableMetadata()
-	if !reference.Identity.IsZero() {
-		metadata = pluginMetadata(reference.Identity)
-	}
-	data["executable_file"] = map[string]any{"path": reference.Path, "symlink_target": reference.SymlinkTarget, "metadata": metadata, "integrity_issues": reference.IntegrityIssues}
+	data["binary_file"] = pluginReferenceFile(executable, reference, err)
+	data["executable_integrity_issues"] = reference.IntegrityIssues
 	if reference.OriginalPath != reference.Path {
-		data["executable_file"].(map[string]any)["original_path"] = reference.OriginalPath
+		data["executable_original_path"] = reference.OriginalPath
 	}
 	if err != nil {
-		pluginEvidenceError(module, data, err)
+		pluginComponentError(module, data, err)
 		// A refused ancestor link, such as a linked Contents/MacOS, leaves the
 		// reference empty. Keep the link's identity as a diagnostic
 		// observation, separate from the unobserved executable.
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) && link.Component != link.Path {
-			data["executable_observation"] = map[string]any{"path": executable, "refused_component": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			data["executable_observation"] = pluginRefusedObservation(executable, link)
 		}
 		return reference, false, false
 	}
@@ -426,7 +481,45 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 		return reference, true, pluginEnrichmentError(module, data, err)
 	}
 	data["executable_sha1"] = digest.Digest
+	setFileObjectSHA1(data, "binary_file", digest.Digest)
 	return reference, true, false
+}
+
+// pluginReferenceFile returns the file object of a SHA-1 service reference.
+// An observed reference has the fstat of the descriptor that the service
+// opened. So has a reference whose check after the open failed (stage
+// observation or observation-path). Any other failed observation keeps the
+// fstatat that the service made before it refused the path or failed the
+// open, for example the lstat of a final symlink. A reference with no
+// identity is not_observed at the requested path.
+func pluginReferenceFile(requested string, reference collection.FileReference, observeErr error) map[string]any {
+	path := reference.Path
+	if path == "" {
+		path = requested
+	}
+	if reference.Identity.IsZero() {
+		return collection.FileObjectNotObserved(path)
+	}
+	source := collection.FileSourceFstat
+	if observeErr != nil && !pluginObservedDescriptor(observeErr) {
+		source = collection.FileSourceFstatat
+	}
+	// A refused final link keeps the readlink error of the service, when it
+	// tried one.
+	var readlinkErr error
+	var link *collection.FileSymlinkError
+	if errors.As(observeErr, &link) && link.Component == path {
+		readlinkErr = link.ReadlinkError
+	}
+	return pluginFileObject(path, source, reference.Identity, reference.SymlinkTarget, readlinkErr)
+}
+
+// pluginObservedDescriptor reports whether the SHA-1 service failed in the
+// check after the open, when the reference identity is already the fstat of
+// the opened descriptor.
+func pluginObservedDescriptor(err error) bool {
+	var integrity *collection.FileIntegrityError
+	return errors.As(err, &integrity) && strings.HasPrefix(integrity.Stage, "observation")
 }
 
 type pluginContextReader struct {
@@ -444,17 +537,15 @@ func (r pluginContextReader) Read(buffer []byte) (int, error) {
 // pluginSourceObservation records a fixed root entry without following its final
 // symlink. A refused ancestor remains an observation error rather than a target read.
 func pluginSourceObservation(ctx context.Context, path string, causes ...error) map[string]any {
-	out := map[string]any{"path": path, "name": filepath.Base(path), "entry_type": nil, "symlink_target": nil, "observation_error": nil, "metadata": pluginUnavailableMetadata()}
+	out := map[string]any{"name": filepath.Base(path), "observation_error": nil, "file": collection.FileObjectNotObserved(path)}
 	for _, cause := range causes {
 		var link *collection.FileSymlinkError
 		if errors.As(cause, &link) {
 			out["observation_error"] = cause.Error()
 			if link.Component == path {
-				out["entry_type"] = "symlink"
-				out["symlink_target"] = link.Target
-				out["metadata"] = pluginRefusedMetadata(link.Identity)
+				out["file"] = pluginRefusedFile(link)
 			} else {
-				out["refused_component"] = map[string]any{"path": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+				out["refused_component_file"] = pluginRefusedFile(link)
 			}
 			return out
 		}
@@ -464,7 +555,7 @@ func pluginSourceObservation(ctx context.Context, path string, causes ...error) 
 		out["observation_error"] = err.Error()
 		var link *collection.FileSymlinkError
 		if errors.As(err, &link) {
-			out["refused_component"] = map[string]any{"path": link.Component, "symlink_target": link.Target, "metadata": pluginRefusedMetadata(link.Identity)}
+			out["refused_component_file"] = pluginRefusedFile(link)
 		}
 		return out
 	}
@@ -475,32 +566,30 @@ func pluginSourceObservation(ctx context.Context, path string, causes ...error) 
 		return out
 	}
 	identity := pluginIdentity(stat)
-	metadata := pluginMetadata(identity)
-	metadata["source"] = "fstatat"
-	out["metadata"] = metadata
-	out["entry_type"] = pluginEntryType(identity.Mode)
+	var target string
+	var linkErr error
 	if identity.Mode&unix.S_IFMT == unix.S_IFLNK {
-		target, err := pluginReadlinkAt(int(parent.Fd()), filepath.Base(path))
-		out["symlink_target"] = target
-		if err != nil {
-			out["observation_error"] = err.Error()
+		target, linkErr = pluginReadlinkAt(int(parent.Fd()), filepath.Base(path))
+		if linkErr != nil {
+			out["observation_error"] = linkErr.Error()
 		}
 	}
+	out["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
 	return out
 }
 
-func pluginOwnerName(uid uint32) string {
-	owner, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
-	if err != nil {
-		return ""
-	}
-	return owner.Username
+// pluginEntryObservation returns the source_entry of a directory entry that
+// Kangal has not yet observed: its name, a null observation error and a
+// not_observed file object.
+func pluginEntryObservation(path, name string) map[string]any {
+	return map[string]any{"name": name, "observation_error": nil, "file": collection.FileObjectNotObserved(path)}
 }
 
-func pluginRefusedMetadata(identity collection.FileIdentity) map[string]any {
-	metadata := pluginMetadata(identity)
-	metadata["source"] = "fstatat"
-	return metadata
+// pluginOwnerName returns the account name of uid from the shared cached
+// lookup, or "" when the lookup fails.
+func pluginOwnerName(uid uint32) string {
+	name, _ := collection.OwnerUserName(uid)
+	return name
 }
 
 // readPluginPlist retains a bounded prefix and hashes the whole readable stream.

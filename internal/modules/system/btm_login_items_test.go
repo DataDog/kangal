@@ -266,6 +266,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	if got, ok := rec.Data["source_home"].(string); !ok || got != home {
 		t.Errorf("source_home = %#v, want %q", rec.Data["source_home"], home)
 	}
+	assertRecordFileObject(t, "item", rec.Data, "file", btmFixturePath(home), "sha1")
 }
 
 func TestBTMLoginItemsMissingArtifact(t *testing.T) {
@@ -1599,4 +1600,30 @@ func TestBTMStoreSymlinkReplacedAfterLstat(t *testing.T) {
 		t.Fatalf("readBTMStoreWithMetadata() = %+v, %q, %v, want opened_file_mismatch and no target", meta, raw, readErr)
 	}
 
+}
+
+// A store that Kangal read in full gets its SHA-1 in the file object, so a
+// search on file.sha1 finds it as in other modules. A store that was not
+// read gets no sha1.
+func TestReadBTMStoreWithMetadataSetsFileSHA1(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "BackgroundItems-v4.btm")
+	content := []byte("btm store content")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, raw, err := readBTMStoreWithMetadata(path, fi)
+	if err != nil {
+		t.Fatalf("readBTMStoreWithMetadata: %v", err)
+	}
+	if string(raw) != string(content) {
+		t.Fatalf("raw = %q, want %q", raw, content)
+	}
+	if got, want := meta.toMap()["sha1"], sha1Sum(content); got != want {
+		t.Errorf("file.sha1 = %v, want %s", got, want)
+	}
 }

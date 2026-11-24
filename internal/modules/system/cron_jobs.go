@@ -657,6 +657,11 @@ func emitAccessControlFiles(ctx context.Context, files []string, stats *cronStat
 		} else {
 			data["content_raw"] = string(content)
 			data["sha1"] = sha1Sum(content)
+			if fi.Mode().IsRegular() {
+				// The read follows a link, so only a regular file has
+				// the hash of the file that the object describes.
+				setFileObjectSHA1(data, "file", data["sha1"].(string))
+			}
 			users, scanErr := parseAccessControlUsers(string(content))
 			data["users"] = users
 			if scanErr != nil {
@@ -1350,6 +1355,11 @@ func buildFileRecord(collectedAt time.Time, bundle *fileBundle, activeJobs, comm
 	} else {
 		data["content_raw"] = string(bundle.content)
 		data["sha1"] = sha1Sum(bundle.content)
+		if bundle.meta.info != nil && bundle.meta.info.Mode().IsRegular() {
+			// The read follows a link, so only a regular file has the
+			// hash of the file that the object describes.
+			setFileObjectSHA1(data, "file", data["sha1"].(string))
+		}
 	}
 	if bundle.scanError != "" {
 		data["scan_error"] = bundle.scanError

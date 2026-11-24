@@ -1,13 +1,10 @@
----
-new: true
----
 # npm packages
 
 **Category**: Packages<br>
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -138,8 +135,9 @@ name packages below the blocked container.
 The module puts the complete parsed object in `data.manifest`. It also mirrors
 non-conflicting manifest keys at the `data` top level for compatibility.
 Collector-owned top-level keys always win. Thus, a manifest key such as
-`filesystem_observation` remains available in `data.manifest` but cannot replace
-the collector's evidence. If the collector has no value for a reserved
+`filesystem_observation` or `file` remains available in `data.manifest` (for
+example `data.manifest.file`) but cannot replace the collector's evidence or
+file metadata object. If the collector has no value for a reserved
 diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
 buffer, its complete byte length and SHA-1 remain available. The module does
@@ -186,7 +184,7 @@ A prepare or walk failure of the shared walker has no `collection_error` record.
 
 ### `collection_status`
 
-The module writes the standard [status record](../ARCHITECTURE.md#status-record) as its last record.
+The module writes the standard [status record](../output/status-record.md) as its last record.
 
 This module adds:
 
@@ -299,12 +297,10 @@ have no source path. JSON omits `source_path` when empty.
 
 **Source:** Shared Darwin filesystem provider
 
-Every package record has this object. The first table uses the
-`data.filesystem_observation` prefix. The metadata table uses the
-`data.filesystem_observation.metadata` prefix. The object has all observation keys.
-Unavailable metadata values are `null`. Returned zero values are valid.
+Every package record has this object. The object has all observation keys.
+`metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 The [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata)
-explains the shared metadata source rules.
+explains the walker values.
 
 ### `data.filesystem_observation.root`
 
@@ -354,168 +350,17 @@ Link text for a symlink, or `null`. The provider does not follow the target. An 
 
 Combined entry-observation problem, or `null`. This value identifies entry metadata errors.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata, for example `getattrlistbulk`, `getattrlistbulk+fstatat` or `fstat`. `null` when the walker has no metadata. See the [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata_source).
+
 ### `data.filesystem_observation.metadata`
 
-**Source:** Darwin metadata source
+**Source:** Shared walker
 
-Full metadata object, described below.
-
-The table uses the `data.filesystem_observation.metadata` prefix.
-The object has all keys. Values that are not available are `null`. Numeric zero is valid.
-
-The root record usually has source `fstat`. Child records usually have
-source `getattrlistbulk`. A rare object-type fallback has source
-`getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Derived
-
-Metadata acquisition method: usually `fstat`, `getattrlistbulk`, or `getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** `ATTR_CMN_DEVID` or `stat.st_dev`
-
-Device identity. Bulk child records request `FSOPT_RETURN_REALDEV` and identify the physical backing volume. Root `fstat` can show the logical APFS volume-group device. The device and inode pair identifies an object.
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** `ATTR_CMN_FILEID` or `stat.st_ino`
-
-Object identifier on the device. Two paths with the same device and inode can be hard links or namespace aliases to one object.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** `stat.st_gen`
-
-Stat generation when available. It is usually `null` for a bulk child entry.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** `ATTR_CMN_GEN_COUNT`
-
-Darwin write generation when available. Zero is invalid and becomes `null`. This value is not `stat_generation`.
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** `ATTR_CMN_OBJTYPE` or fallback stat type
-
-Raw Darwin vnode type. A no-follow `fstatat` can recover a missing type. Separate transition-target checks do not replace this bulk field.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** `ATTR_CMN_ACCESSMASK` or stat mode
-
-Permission bits without the object-type bits.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Derived from returned type and access bits, or stat mode
-
-Combined POSIX object type and permission bits when both parts are available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** `ATTR_FILE_LINKCOUNT`, `ATTR_DIR_LINKCOUNT`, or `stat.st_nlink`
-
-Source-native link count. APFS directory bulk counts exclude `.` and `..`. Native stat counts can differ.
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** `ATTR_CMN_OWNERID` or `stat.st_uid`
-
-Numeric owner ID from the provider. Package attribution uses the opened directory UID.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** `ATTR_CMN_GRPID` or `stat.st_gid`
-
-Numeric group ID. The module does not resolve a group name.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** `ATTR_FILE_DATALENGTH`, `ATTR_DIR_DATALENGTH`, or `stat.st_size`
-
-Logical byte size. This is not physical allocation.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** `ATTR_CMN_FLAGS` or `stat.st_flags`
-
-Numeric Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as Unix seconds.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as nanoseconds.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as UTC RFC3339Nano text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as Unix seconds. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as nanoseconds. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as UTC RFC3339Nano text. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as Unix seconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as nanoseconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as UTC RFC3339Nano text. This is not creation time.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as Unix seconds.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as nanoseconds.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as UTC RFC3339Nano text.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
 
 ### `data.manifest_sha1`
 
@@ -538,8 +383,8 @@ Every package record has `record_kind`, `discovery_role`, `path_installed`,
 `filesystem_observation`, and `evidence_partial`. Other fields occur only
 when the applicable operation supplies them. Missing optional keys are omitted,
 not set to `null`, except that a source JSON `null` gives `manifest: null`.
-An opened directory supplies `directory_identity`,
-`dir_created`, and `dir_modified`. Placeholder records omit these three keys.
+An opened directory supplies `file`. Placeholder records omit it; their
+walker metadata is in `filesystem_observation.metadata`.
 
 **package conditions**
 
@@ -630,16 +475,6 @@ Kept source bytes for a parse failure, partial read, or truncation. The encoding
 **Source:** `package.json` byte stream
 
 Original bytes kept for a truncated manifest. This number excludes base64 expansion.
-
-### `data.directory_identity`
-
-**Source:** Opened directory `fstat`
-
-Identity and timestamps from the opened directory. The nested table below names all fields.
-
-The table uses the `data.directory_identity` prefix. When a record has this
-object, the object has all these numeric keys. They do not use `null`. Their source is
-`fstat` on the opened package or project directory.
 
 ### `data.evidence_partial`
 
@@ -781,108 +616,6 @@ Candidate, target, or manifest identity changed before or during reading.
 
 Individual integrity diagnostics for the candidate, target, or manifest.
 
-### `data.directory_identity.device`
-
-**Source:** `stat.st_dev`
-
-Device identity for the opened directory.
-
-### `data.directory_identity.inode`
-
-**Source:** `stat.st_ino`
-
-Inode identity on that device.
-
-### `data.directory_identity.generation`
-
-**Source:** `stat.st_gen`
-
-Stat generation. This is not the bulk write-generation counter.
-
-### `data.directory_identity.mode`
-
-**Source:** `stat.st_mode`
-
-Full POSIX type and permission bits. This is not the Go entry-type mask.
-
-### `data.directory_identity.link_count`
-
-**Source:** `stat.st_nlink`
-
-Native stat link count. Can differ from a bulk directory count.
-
-### `data.directory_identity.uid`
-
-**Source:** `stat.st_uid`
-
-Numeric owner ID.
-
-### `data.directory_identity.gid`
-
-**Source:** `stat.st_gid`
-
-Numeric group ID.
-
-### `data.directory_identity.size`
-
-**Source:** `stat.st_size`
-
-Logical byte size.
-
-### `data.directory_identity.flags`
-
-**Source:** `stat.st_flags`
-
-Darwin file flags.
-
-### `data.directory_identity.atime_sec`
-
-**Source:** `unix.Stat_t.Atim.Sec`
-
-Access time as Unix seconds.
-
-### `data.directory_identity.atime_nsec`
-
-**Source:** `unix.Stat_t.Atim.Nsec`
-
-Access time as nanoseconds.
-
-### `data.directory_identity.mtime_sec`
-
-**Source:** `unix.Stat_t.Mtim.Sec`
-
-Modification time as Unix seconds.
-
-### `data.directory_identity.mtime_nsec`
-
-**Source:** `unix.Stat_t.Mtim.Nsec`
-
-Modification time as nanoseconds.
-
-### `data.directory_identity.ctime_sec`
-
-**Source:** `unix.Stat_t.Ctim.Sec`
-
-Metadata-change time as Unix seconds.
-
-### `data.directory_identity.ctime_nsec`
-
-**Source:** `unix.Stat_t.Ctim.Nsec`
-
-Metadata-change time as nanoseconds.
-
-### `data.directory_identity.btime_sec`
-
-**Source:** `unix.Stat_t.Btim.Sec`
-
-Birth time as Unix seconds.
-
-### `data.directory_identity.btime_nsec`
-
-**Source:** `unix.Stat_t.Btim.Nsec`
-
-Birth time as nanoseconds.
-
 ### `username`
 
 **Source:** Derived — filesystem ownership
@@ -943,24 +676,13 @@ and identifies the parent project. After that point, this field uses the project
 operation fails. The anchor path stays in `data.node_modules_path`. This field
 identifies the evidence path. It does not prove package installation.
 
-### `data.dir_created`
+### `data.file`
 
-**Source:** Derived — directory creation time (birth time)
+**Source:** Opened directory `fstat`
 
-Directory birth time from the safely observed package or project directory,
-emitted as UTC RFC3339Nano. It often correlates with package installation, but
-`npm ci`, reinstall, copy, or move operations can reset it. When the filesystem
-returns a zero timestamp through the opened Darwin descriptor, it remains the
-valid Unix epoch value rather than being treated as unavailable.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the package or project directory that the module opened, from the `fstat` of that descriptor (source `fstat`). Present only after the module opens the directory. For a package-slot link, the object describes the resolved target directory, and its `path` is `resolved_package_path`. For a local `node_modules` anchor, it describes the project directory.
 
-### `data.dir_modified`
-
-**Source:** Derived — directory modification time
-
-Directory modification time from the safely observed package or project
-directory, emitted as UTC RFC3339Nano. Package rebuilds, updates, and other
-directory changes can update it, so it is less stable than `dir_created` as an
-installation indicator.
+`birth_time` often correlates with package installation, but `npm ci`, reinstall, copy, or move operations can reset it. `modified_time` changes on package rebuilds, updates and other directory changes, so it is a less stable installation indicator. A zero timestamp from the descriptor is the valid Unix epoch value, not an unavailable value.
 
 ### `data.is_dependency`
 
@@ -1054,7 +776,7 @@ Source directory hints. Kangal keeps the source value without a type check.
 
 ## Example output
 
-This example shows the output structure. No live provenance record is available for this example.
+This example shows the output structure. No live provenance record is available for this example. Its file objects have the key set of a live run on 2026-11-24.
 A live `collection_status` record from the same run is not available.
 The status example is missing.
 
@@ -1083,59 +805,64 @@ The status example is missing.
       "interests": ["npm_manifests"],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777234,
-        "inode": 48151623,
-        "stat_generation": null,
-        "write_generation": 41,
-        "object_type": 2,
-        "access_mask": 493,
+        "path": "/opt/homebrew/lib/node_modules/npm/node_modules/yallist",
+        "source": "walker",
+        "object_type": "directory",
         "mode": 16877,
-        "link_count": 1,
+        "access_mask": 493,
         "uid": 501,
         "gid": 20,
+        "owner_user": "john.doe",
+        "owner_group": "staff",
+        "device": 16777234,
+        "inode": 48151623,
+        "link_count": 1,
         "logical_size": 192,
         "flags": 0,
-        "atime_sec": 1735827183,
-        "atime_nsec": 266275358,
-        "atime_formatted": "2025-01-02T14:13:03.266275358Z",
-        "mtime_sec": 1735827183,
-        "mtime_nsec": 266721398,
-        "mtime_formatted": "2025-01-02T14:13:03.266721398Z",
-        "ctime_sec": 1735827183,
-        "ctime_nsec": 266721398,
-        "ctime_formatted": "2025-01-02T14:13:03.266721398Z",
-        "btime_sec": 1735827183,
-        "btime_nsec": 266275358,
-        "btime_formatted": "2025-01-02T14:13:03.266275358Z"
+        "stat_generation": null,
+        "write_generation": 41,
+        "modified_time": "2025-01-02T14:13:03.266721398Z",
+        "modified_time_raw": "1735827183.266721398",
+        "changed_time": "2025-01-02T14:13:03.266721398Z",
+        "changed_time_raw": "1735827183.266721398",
+        "accessed_time": "2025-01-02T14:13:03.266275358Z",
+        "accessed_time_raw": "1735827183.266275358",
+        "birth_time": "2025-01-02T14:13:03.266275358Z",
+        "birth_time_raw": "1735827183.266275358"
       }
     },
     "path_installed": "/opt/homebrew/lib/node_modules/npm/node_modules/yallist",
     "manifest_path": "/opt/homebrew/lib/node_modules/npm/node_modules/yallist/package.json",
     "manifest_bytes": 812,
     "manifest_sha1": "0123456789abcdef0123456789abcdef01234567",
-    "directory_identity": {
-      "device": 16777234,
-      "inode": 48151623,
-      "generation": 0,
+    "file": {
+      "path": "/opt/homebrew/lib/node_modules/npm/node_modules/yallist",
+      "source": "fstat",
+      "object_type": "directory",
       "mode": 16877,
-      "link_count": 3,
+      "access_mask": 493,
       "uid": 501,
       "gid": 20,
-      "size": 192,
+      "owner_user": "john.doe",
+      "owner_group": "staff",
+      "device": 16777234,
+      "inode": 48151623,
+      "link_count": 3,
+      "logical_size": 192,
       "flags": 0,
-      "atime_sec": 1735827183,
-      "atime_nsec": 266275358,
-      "mtime_sec": 1735827183,
-      "mtime_nsec": 266721398,
-      "ctime_sec": 1735827183,
-      "ctime_nsec": 266721398,
-      "btime_sec": 1735827183,
-      "btime_nsec": 266275358
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2025-01-02T14:13:03.266721398Z",
+      "modified_time_raw": "1735827183.266721398",
+      "changed_time": "2025-01-02T14:13:03.266721398Z",
+      "changed_time_raw": "1735827183.266721398",
+      "accessed_time": "2025-01-02T14:13:03.266275358Z",
+      "accessed_time_raw": "1735827183.266275358",
+      "birth_time": "2025-01-02T14:13:03.266275358Z",
+      "birth_time_raw": "1735827183.266275358"
     },
-    "dir_created": "2025-01-02T14:13:03.266275358Z",
-    "dir_modified": "2025-01-02T14:13:03.266721398Z",
     "is_dependency": true,
     "installed_by": "npm",
     "evidence_partial": false,
