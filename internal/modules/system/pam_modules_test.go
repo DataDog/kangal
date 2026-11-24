@@ -1106,19 +1106,24 @@ func TestPamModulesFailedObservationIsCountedOnce(t *testing.T) {
 // comes from the Apple anchor check, not from the displayed name.
 func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
 	valid, notAnchored := true, false
+	invalidSignature := false
 	selfSigned := collection.AppleSignatureResult{Status: "non_apple", SignatureValid: &valid, AppleAnchor: &notAnchored}
+	modified := collection.AppleSignatureResult{Status: "invalid", Diagnostic: "invalid signature (code or signature have been modified)", SignatureValid: &invalidSignature}
 	tests := []struct {
-		name     string
-		verify   func(string) (collection.AppleSignatureResult, error)
-		platform any
-		present  bool
-		issues   int
+		name       string
+		verify     func(string) (collection.AppleSignatureResult, error)
+		platform   any
+		present    bool
+		status     any
+		diagnostic any
+		issues     int
 	}{
-		{"verified Apple file", func(string) (collection.AppleSignatureResult, error) { return pamVerifiedApple(), nil }, true, true, 0},
-		{"self-signed platform leaf name", func(string) (collection.AppleSignatureResult, error) { return selfSigned, nil }, false, true, 0},
+		{"verified Apple file", func(string) (collection.AppleSignatureResult, error) { return pamVerifiedApple(), nil }, true, true, "apple", nil, 0},
+		{"self-signed platform leaf name", func(string) (collection.AppleSignatureResult, error) { return selfSigned, nil }, false, true, "non_apple", nil, 0},
+		{"modified Apple file", func(string) (collection.AppleSignatureResult, error) { return modified, nil }, false, true, "invalid", modified.Diagnostic, 0},
 		{"verification failed", func(string) (collection.AppleSignatureResult, error) {
 			return collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}, errors.New("fixture verify timeout")
-		}, nil, false, 1},
+		}, nil, false, nil, nil, 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1135,6 +1140,12 @@ func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
 			d := res.module(t, module).Data
 			if got, present := d["platform_signed"]; present != test.present || got != test.platform {
 				t.Errorf("platform_signed = %v (present %v), want %v (present %v)", got, present, test.platform, test.present)
+			}
+			if got := d["platform_signature_status"]; got != test.status {
+				t.Errorf("platform_signature_status = %v, want %v", got, test.status)
+			}
+			if got := d["platform_signature_diagnostic"]; got != test.diagnostic {
+				t.Errorf("platform_signature_diagnostic = %v, want %v", got, test.diagnostic)
 			}
 			if !reflect.DeepEqual(d["signing"].(map[string]any)["authorities"], []string{"Software Signing"}) {
 				t.Errorf("signing = %v, want the displayed authorities", d["signing"])

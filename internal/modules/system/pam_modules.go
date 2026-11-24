@@ -819,12 +819,20 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 		r.enrichmentFailed(path, errors.New(info.Error))
 	}
 	if len(result.Authorities) > 0 {
-		platform, known, err := r.platformSigned(ctx, reference, result.Authorities)
+		platform, verified, known, err := r.platformSigned(ctx, reference, result.Authorities)
 		if err != nil {
 			return nil, collection.FileIdentity{}, err
 		}
 		if known {
 			data["platform_signed"] = platform
+		}
+		// Keep the codesign --verify verdict, so that a modified Apple module
+		// (invalid) is different from a self-signed name (non_apple).
+		if verified.Status != "" {
+			data["platform_signature_status"] = verified.Status
+		}
+		if verified.Diagnostic != "" {
+			data["platform_signature_diagnostic"] = verified.Diagnostic
 		}
 	}
 	return data, reference.Identity, nil
@@ -834,20 +842,21 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 // self-signed certificate can have any name. A platform leaf name must also
 // pass codesign --verify -R=anchor apple. A failed verification is enrichment
 // (R20): it gives an issue, does not set partial, and leaves the value
-// unknown.
-func (r *pamRun) platformSigned(ctx context.Context, reference collection.FileReference, authorities []string) (platform, known bool, err error) {
+// unknown. verified is the codesign --verify result, and is empty when Kangal
+// did not run the check or the check failed.
+func (r *pamRun) platformSigned(ctx context.Context, reference collection.FileReference, authorities []string) (platform bool, verified collection.AppleSignatureResult, known bool, err error) {
 	if !isPlatformSigner(authorities) {
-		return false, true, nil
+		return false, collection.AppleSignatureResult{}, true, nil
 	}
 	verified, verifyErr := r.sign.VerifyAppleFile(ctx, reference)
 	if collection.CancelledFailure(ctx, verifyErr) {
-		return false, false, context.Cause(ctx)
+		return false, collection.AppleSignatureResult{}, false, context.Cause(ctx)
 	}
 	if failure := serviceResultError(verifyErr, verified.Error); failure != nil {
 		r.enrichmentFailed(reference.Path, failure)
-		return false, false, nil
+		return false, collection.AppleSignatureResult{}, false, nil
 	}
-	return isVerifiedApple(verified), true, nil
+	return isVerifiedApple(verified), verified, true, nil
 }
 
 // pamLine is one logical line of a policy file: the text that OpenPAM

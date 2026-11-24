@@ -50,7 +50,7 @@ Full Disk Access was not necessary on the tested host.
 - **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
 - **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
 - **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false` loads code from a place that root can change, for example `/usr/local/lib/pam`. An absolute module path in `/usr/lib/pam` has `module_in_standard_directory: true`. The stock rules use bare names, so an absolute path is unusual but is not a lead alone.
-- **Signing.** Read `signing.error` first. When it is present, the check failed, and `signing.signed` and `signing.adhoc` are absent. A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. `platform_signed` comes from `codesign --verify -R=anchor apple`, not from the authority names. A self-signed certificate can have the name `Software Signing`. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
+- **Signing.** Read `signing.error` first. When it is present, the check failed, and `signing.signed` and `signing.adhoc` are absent. A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. `platform_signed` comes from `codesign --verify -R=anchor apple`, not from the authority names. A self-signed certificate can have the name `Software Signing`. `platform_signature_status` tells the two cases apart: `invalid` is a file that was changed after it was signed, and `non_apple` is a valid signature without the Apple anchor. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
 - **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
 - **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
 - **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
@@ -61,6 +61,7 @@ Full Disk Access was not necessary on the tested host.
 |---|---|---|
 | A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
 | A loaded module has `platform_signed: false` (it does not satisfy `codesign --verify -R=anchor apple`), is ad hoc signed or has no signature. | A third-party or planted module. | That a process loaded it. |
+| A module with an Apple platform leaf name has `platform_signature_status: invalid`. | An Apple module that was changed after Apple signed it. | Who changed it, and that a process loaded it. |
 | A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
 | `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
 | A module is staged and unreferenced. | A module that is ready for use. | That a rule ever used it. |
@@ -438,6 +439,12 @@ An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `sourc
 
 `true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display` and the chain is not validated there, so a self-signed certificate can have one of these names. Such a file is `false`. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. When the Apple anchor check failed, for example on a timeout, the key is absent. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
 
+### `data.platform_signature_status`, `data.platform_signature_diagnostic`
+
+**Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
+
+The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`. It is present only when `codesign` gave output. Both keys are present only when `platform_signed` comes from the Apple anchor check. They are absent for a leaf name that is not a platform name, because Kangal does not run the check. They are also absent when the check failed. Then the `collection_status` record has an issue of kind `enrichment`.
+
 ### `data.policy_roots_count`
 
 **Source:** Root list
@@ -579,6 +586,7 @@ An excerpt of the `pam_module` record that the rule above resolves to. The `meta
     "file_type": "regular",
     "in_standard_directory": true,
     "path": "/usr/lib/pam/pam_tid.so.2",
+    "platform_signature_status": "apple",
     "platform_signed": true,
     "record_kind": "pam_module",
     "referenced": true,
