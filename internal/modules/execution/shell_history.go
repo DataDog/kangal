@@ -424,20 +424,11 @@ func (err *shellHistoryDirectoryIdentityError) Error() string {
 	return fmt.Sprintf("directory identity changed while opening %q: %s", err.path, strings.Join(err.issues, ", "))
 }
 
-func shellHistoryCanonicalDirectoryPath(path string) string {
-	for _, alias := range []string{"/var", "/tmp", "/etc"} {
-		if path == alias || strings.HasPrefix(path, alias+string(filepath.Separator)) {
-			return "/private" + path
-		}
-	}
-	return path
-}
-
 func openShellHistoryDirectoryPath(ctx context.Context, path string) (*os.File, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("directory path is not absolute: %q", path)
 	}
-	path = shellHistoryCanonicalDirectoryPath(filepath.Clean(path))
+	path = collection.PrivateAliasPath(filepath.Clean(path))
 	flags := unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	rootFD, err := unix.Open(string(filepath.Separator), flags, 0)
 	if err != nil {

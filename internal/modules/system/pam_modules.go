@@ -51,10 +51,12 @@ const (
 	pamFormAbsolute = "absolute"
 	pamFormRelative = "relative"
 
-	pamPolicyFileDesc = "policy file modification time (st_mtime); last content change, not when PAM read it"
-	pamRuleDesc       = "policy file modification time (st_mtime); the line may be older"
-	pamModuleDesc     = "module file modification time (st_mtime); not load or install time"
-	pamModuleLinkDesc = "symbolic link modification time (st_mtime from lstat); not the target, load or install time"
+	pamPolicyFileDesc  = "policy file modification time (st_mtime); last content change, not when PAM read it"
+	pamPolicyLinkDesc  = "symbolic link modification time (st_mtime from lstat); not the target or when PAM read it"
+	pamPolicyEntryDesc = "entry modification time (st_mtime from lstat); not a file that PAM reads"
+	pamRuleDesc        = "policy file modification time (st_mtime); the line may be older"
+	pamModuleDesc      = "module file modification time (st_mtime); not load or install time"
+	pamModuleLinkDesc  = "symbolic link modification time (st_mtime from lstat); not the target, load or install time"
 )
 
 // pamFacilities and pamControls are the words that OpenPAM accepts. OpenPAM
@@ -424,7 +426,15 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 		lines = parsePamLines(content)
 		data["rule_count"] = len(lines)
 	}
-	eventTime, desc := r.eventTime(identity, pamPolicyFileDesc, "policy file metadata unavailable")
+	desc := pamPolicyFileDesc
+	switch {
+	case identity.IsZero():
+	case info.Mode()&fs.ModeSymlink != 0:
+		desc = pamPolicyLinkDesc
+	case !info.Mode().IsRegular():
+		desc = pamPolicyEntryDesc
+	}
+	eventTime, desc := r.eventTime(identity, desc, "policy file metadata unavailable")
 	if err := r.st.Emit(r.record(path, eventTime, desc, data)); err != nil {
 		return err
 	}
@@ -471,7 +481,10 @@ func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, d
 
 // emitRule builds and emits the pam_rule record of one logical line.
 func (r *pamRun) emitRule(ctx context.Context, path, name string, root pamPolicyRoot, eventTime time.Time, line pamLine) error {
-	rule := parsePamRule(line.logical, root.style)
+	// OpenPAM keeps a NUL byte in the line, but its C string ends there. The
+	// rule is parsed from the text before the first NUL.
+	text, _, nul := strings.Cut(line.logical, "\x00")
+	rule := parsePamRule(strings.TrimRight(text, " "), root.style)
 	service := rule.service
 	if root.style == pamStyleDir {
 		service = name
@@ -488,6 +501,9 @@ func (r *pamRun) emitRule(ctx context.Context, path, name string, root pamPolicy
 		"logical_line":        line.logical,
 	}
 	addPamBytes(data, "raw_line", line.raw)
+	if nul {
+		data["nul_in_line"] = true
+	}
 	if rule.facility != "" {
 		data["facility"] = rule.facility
 	}
@@ -578,7 +594,9 @@ func pamModuleForm(name string) string {
 // openpam_dynamic.c). Each directory gets the name with ".2" first, then the
 // name alone. An absolute name has no directory. A name with a slash that is
 // not absolute is not resolved. The kernel accepts "//" and "/./" in an
-// absolute name, so Kangal removes them; the rule keeps the name as written.
+// absolute name, so Kangal removes them. The SHA-1 service does not follow
+// the system symlinks /etc, /tmp and /var, so Kangal uses the /private form of
+// a name under them. The rule keeps the name as written.
 // Kangal does not resolve an absolute name with "..": the kernel follows the
 // component before "..", and text cleaning can name a different file. The
 // result is cached by name.
@@ -598,6 +616,7 @@ func (r *pamRun) resolve(ctx context.Context, name string) (*pamResolution, erro
 			res.state = pamStateDotDot
 			return res, nil
 		}
+		clean = collection.PrivateAliasPath(clean)
 		res.candidates = []string{clean + ".2", clean}
 	default:
 		for _, dir := range r.moduleDirs {

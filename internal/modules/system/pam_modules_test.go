@@ -30,7 +30,8 @@ import (
 
 // pamTestSHA is a SHA-1 handle that follows the contract of the production
 // service: Observe rejects a path that is not canonical, never follows a
-// symlink, a final symlink gives a
+// symlink (a symlink in a folder above the path gives a FileSymlinkError with
+// that folder as the component), a final symlink gives a
 // FileSymlinkError with the link identity, and a path that is not a regular
 // file gives a FileIntegrityError.
 type pamTestSHA struct {
@@ -54,6 +55,18 @@ func (h *pamTestSHA) Observe(ctx context.Context, path string) (collection.FileR
 		if err := h.observeErr(path); err != nil {
 			return reference, err
 		}
+	}
+	for dir := "/"; ; {
+		next, _, _ := strings.Cut(strings.TrimPrefix(path, dir), "/")
+		if next == "" || dir+next == path {
+			break
+		}
+		dir += next
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+			target, _ := os.Readlink(dir)
+			return reference, &collection.FileSymlinkError{Path: path, Component: dir, Target: target}
+		}
+		dir += "/"
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -1203,6 +1216,110 @@ func TestPamModulesModuleEventTimes(t *testing.T) {
 		}
 		if metadata, _ := rec.Data["metadata"].(map[string]any); metadata["source"] != test.source {
 			t.Errorf("%s metadata.source = %v, want %s", filepath.Base(test.path), metadata["source"], test.source)
+		}
+	}
+}
+
+// The SHA-1 service does not follow the system symlinks /etc, /tmp and /var.
+// OpenPAM loads an absolute module name through them, so Kangal resolves the
+// name in the /private form. The rule keeps the name as written.
+func TestPamModulesAbsoluteModuleNameUnderTmpResolves(t *testing.T) {
+	f := newPamFixture(t)
+	dir, err := os.MkdirTemp("/tmp", "kangal-pam-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	f.write(filepath.Join(dir, "pam_evil.so"), "planted module")
+	raw := "/tmp/" + filepath.Base(dir) + "/pam_evil.so"
+	resolved := "/private" + raw
+	f.policyFile("svc", "auth sufficient "+raw+"\n")
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	d := res.rules[0].Data
+	if d["module"] != raw || d["module_resolution_state"] != "found" || d["module_resolved_path"] != resolved {
+		t.Errorf("module/state/path = %v/%v/%v, want %s/found/%s", d["module"], d["module_resolution_state"], d["module_resolved_path"], raw, resolved)
+	}
+	if got, _ := d["module_candidate_paths"].([]string); !slices.Equal(got, []string{resolved + ".2", resolved}) {
+		t.Errorf("module_candidate_paths = %q", got)
+	}
+	m := res.module(t, resolved).Data
+	if m["referenced"] != true || m["sha1"] != pamTestSum([]byte("planted module")) || m["signing"] == nil {
+		t.Errorf("referenced/sha1/signing = %v/%v/%v", m["referenced"], m["sha1"], m["signing"])
+	}
+	pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": 0, "modules_not_found_count": 0, "partial": false})
+}
+
+// OpenPAM keeps a NUL byte in the line buffer, but its C string ends at the
+// NUL. The module and arguments come from the text before the NUL. The raw
+// line and the logical line keep the hidden tail, and nul_in_line flags it.
+func TestPamModulesNulInLineEndsTheParsedText(t *testing.T) {
+	f := newPamFixture(t)
+	f.lib("pam_a.so")
+	f.lib("pam_evil.so")
+	content := "auth required pam_a.so x=1 \x00 pam_evil.so y\nauth required pam_evil.so\n"
+	f.policyFile("svc", content)
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	if len(res.rules) != 2 {
+		t.Fatalf("rules = %d, want 2", len(res.rules))
+	}
+	d := res.rules[0].Data
+	if d["module"] != "pam_a.so" || !reflect.DeepEqual(d["arguments"], []string{"x=1"}) || d["nul_in_line"] != true {
+		t.Errorf("module/arguments/nul_in_line = %v/%q/%v, want pam_a.so/[x=1]/true", d["module"], d["arguments"], d["nul_in_line"])
+	}
+	if d["logical_line"] != "auth required pam_a.so x=1 \x00 pam_evil.so y" {
+		t.Errorf("logical_line = %q, want the whole line", d["logical_line"])
+	}
+	if d["raw_line_base64"] != base64.StdEncoding.EncodeToString([]byte("auth required pam_a.so x=1 \x00 pam_evil.so y")) {
+		t.Errorf("raw_line_base64 = %v, want the whole line", d["raw_line_base64"])
+	}
+	if _, ok := res.rules[1].Data["nul_in_line"]; ok {
+		t.Error("nul_in_line is present on a line without a NUL byte")
+	}
+	if refs := res.module(t, filepath.Join(f.libA, "pam_evil.so")).Data["references"].([]map[string]any); len(refs) != 1 || refs[0]["line_number"] != 2 {
+		t.Errorf("pam_evil.so references = %v, want only line 2", refs)
+	}
+}
+
+// A policy symlink and a policy entry that is not a file have the time of the
+// entry from lstat, with a description that says so.
+func TestPamModulesPolicyLinkAndEntryEventTimes(t *testing.T) {
+	f := newPamFixture(t)
+	link := filepath.Join(f.policy, "linked")
+	if err := os.Symlink("/not/read/target", link); err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(f.policy, "subdir")
+	if err := os.Mkdir(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkTime := time.Unix(1_500_000_000, 0)
+	if err := unix.Lutimes(link, []unix.Timeval{unix.NsecToTimeval(linkTime.UnixNano()), unix.NsecToTimeval(linkTime.UnixNano())}); err != nil {
+		t.Fatal(err)
+	}
+	dirTime := time.Unix(1_400_000_000, 0)
+	if err := os.Chtimes(subdir, dirTime, dirTime); err != nil {
+		t.Fatal(err)
+	}
+	res := f.collect()
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	for _, test := range []struct {
+		name, desc string
+		time       time.Time
+	}{
+		{"linked", pamPolicyLinkDesc, linkTime},
+		{"subdir", pamPolicyEntryDesc, dirTime},
+	} {
+		rec := res.file(t, test.name)
+		if !rec.EventTime.Equal(test.time) || rec.EventTimeDesc != test.desc {
+			t.Errorf("%s event time = %v (%q), want %v (%q)", test.name, rec.EventTime, rec.EventTimeDesc, test.time, test.desc)
 		}
 	}
 }

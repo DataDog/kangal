@@ -6,7 +6,6 @@ package collection
 import (
 	"errors"
 	"path/filepath"
-	"strings"
 	"syscall"
 )
 
@@ -30,13 +29,7 @@ const (
 // IsDataVaultHome tells if path is a data-vault home. It maps the /var, /tmp
 // and /etc aliases to /private first.
 func IsDataVaultHome(path string) bool {
-	path = filepath.Clean(path)
-	for _, alias := range []string{"/var", "/tmp", "/etc"} {
-		if path == alias || strings.HasPrefix(path, alias+string(filepath.Separator)) {
-			path = "/private" + path
-			break
-		}
-	}
+	path = PrivateAliasPath(filepath.Clean(path))
 	for _, vault := range dataVaultHomes {
 		if path == vault {
 			return true

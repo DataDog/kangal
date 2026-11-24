@@ -40,7 +40,7 @@ A `pam_d` root is a directory. Each entry is a service, and the file name is the
 
 ### Requirements
 
-Root is not necessary on the tested host. A user without privileges read `/private/etc/pam.d`, `/usr/lib/pam` and every module file, and ran the code-signing check. The managed path can need root on other hosts. When Kangal cannot open or list an existing directory, the run is partial. A path that does not exist is not an error.
+Root is not necessary on the tested host. A user without privileges read `/private/etc/pam.d`, `/usr/lib/pam` and every module file, and ran the code-signing check. The managed path can need root on other hosts. When Kangal cannot open or list an existing root or module directory, the run is partial. A root or module directory with a symbolic link in its path is excluded and does not make the run partial. A path that does not exist is not an error.
 
 Full Disk Access was not necessary on the tested host.
 
@@ -93,11 +93,11 @@ One record for each different module path. The set of paths is every `module_res
 
 ### `excluded_entry`
 
-One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. `data.path` gives the path, `data.reason` gives the reason, and `data.symlink_component` and `data.symlink_target` give the link. The record adds to `symlinks_excluded`. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
+One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. [`data.path`](#datapath) gives the path, [`data.reason`](#datareason) gives the reason, and [`data.symlink_component`](#datasymlink_component) and [`data.symlink_target`](#datasymlink_target) give the link. The record adds to `symlinks_excluded`. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
 
 ### `collection_error`
 
-One record for a root or a module directory that exists and that Kangal cannot open or list. `data.source` and `data.path` give the path. `data.error` gives the error text. The text starts with the stage: `open` or `list`. A policy file that exists but cannot be read is not a `collection_error`. It is a `pam_policy_file` record with `read_error`.
+One record for a root or a module directory that exists and that Kangal cannot open or list. [`data.source`](#datasource) and [`data.path`](#datapath) give the path. [`data.error`](#dataerror) gives the error text. The text starts with the stage: `open` or `list`. A policy file that exists but cannot be read is not a `collection_error`. It is a `pam_policy_file` record with `read_error`.
 
 ### `collection_status`
 
@@ -119,17 +119,22 @@ This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.a
 
 **Source:** Derived: `stat` modification time
 
-For `pam_policy_file` and `pam_rule`: the modification time of the policy file. For `pam_module`: the modification time of the module file, or of the link for a symbolic link. When Kangal has no usable time, the value is the collection time. The `collection_error` and `collection_status` records use the time the module started.
+For `pam_policy_file` and `pam_rule`: the modification time of the policy file. For a `pam_policy_file` record of a symbolic link, a directory or another entry that is not a file: the modification time of the entry from `lstat`. For `pam_module`: the modification time of the module file, or of the link for a symbolic link. When Kangal has no usable time, the value is the collection time. The `excluded_entry`, `collection_error` and `collection_status` records use the time the module started.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
 - `pam_policy_file`: `policy file modification time (st_mtime); last content change, not when PAM read it`.
+- `pam_policy_file` for a symbolic link: `symbolic link modification time (st_mtime from lstat); not the target or when PAM read it`.
+- `pam_policy_file` for a directory or another entry that is not a file: `entry modification time (st_mtime from lstat); not a file that PAM reads`.
 - `pam_rule`: `policy file modification time (st_mtime); the line may be older`.
 - `pam_module`: `module file modification time (st_mtime); not load or install time`.
 - `pam_module` for a symbolic link: `symbolic link modification time (st_mtime from lstat); not the target, load or install time`.
 - With no usable time: `collection_time (policy file metadata unavailable)` or `collection_time (module file metadata unavailable)`.
+- `excluded_entry`: `collection_time (excluded entry)`.
+- `collection_error`: `collection_time (source error)`.
+- `collection_status`: `collection_time (status record)`.
 
 ### `username`
 
@@ -141,13 +146,43 @@ Always empty. The artifact is system-wide, not per user.
 
 **Source:** Record construction
 
-The policy file for `pam_policy_file` and `pam_rule`. The module file for `pam_module`. The root path for `collection_error`.
+The policy file for `pam_policy_file` and `pam_rule`. The module file for `pam_module`. The root or module directory path for `excluded_entry` and `collection_error`.
+
+### `data.record_kind`
+
+**Source:** Derived
+
+`pam_policy_file`, `pam_rule`, `pam_module`, `excluded_entry`, `collection_error` or `collection_status`.
 
 ### `data.path`
 
 **Source:** Derived: root and entry name
 
-The absolute path of the policy file (`pam_policy_file`) or of the module file (`pam_module`), in the `/private/etc/...` form.
+The absolute path of the policy file (`pam_policy_file`) or of the module file (`pam_module`), in the `/private/etc/...` form. On `excluded_entry` and `collection_error`: the policy root or the module directory.
+
+### `data.source`
+
+**Source:** Root list
+
+On `collection_error`: the policy root or the module directory that failed. It is the key in `source_errors`.
+
+### `data.error`
+
+**Source:** Open or list failure
+
+On `collection_error`: the stage and the error text, for example `open: …` or `list: …`.
+
+### `data.reason`
+
+**Source:** Derived
+
+On `excluded_entry`: `symlink in path; Kangal does not follow it`.
+
+### `data.symlink_component`
+
+**Source:** Open result
+
+On `excluded_entry`: the symbolic link in the path of the policy root or the module directory. `symlink_target` gives its target.
 
 ### `data.policy_root_path`
 
@@ -183,7 +218,7 @@ The service name. A `pam_policy_file` record for a `pam_conf` file has no `servi
 
 **Source:** `readlink`
 
-Where a symbolic link points. Kangal reads the link text and does not follow it. It does not read the content of the target. This is true for a policy file and for a module file.
+Where a symbolic link points. Kangal reads the link text and does not follow it. It does not read the content of the target. This is true for a policy file, a module file and an `excluded_entry` record.
 
 ### `data.metadata`
 
@@ -251,6 +286,12 @@ The physical lines of the rule exactly as read, without the last line feed. Thes
 
 The text that OpenPAM tokenizes. A `#` starts a comment anywhere in a line. Kangal removes the comment, trims the line, replaces each run of white space with one space and joins the continuation lines. White space is space, tab, line feed, vertical tab, form feed and carriage return.
 
+### `data.nul_in_line`
+
+**Source:** Derived: OpenPAM line reader
+
+`true` when the logical line has a NUL byte. OpenPAM reads the line as a C string, so it ignores the text from the first NUL. Kangal parses `facility`, `control`, `module`, `include_target` and `arguments` from the text before the first NUL, as OpenPAM does. `logical_line` and `raw_line` keep the full line with the hidden text. Absent when the line has no NUL byte.
+
 ### `data.facility`
 
 **Source:** First word (second for `pam_conf`)
@@ -297,7 +338,7 @@ The reason that OpenPAM rejects the line: an invalid facility, an invalid contro
 
 **Source:** OpenPAM search rules
 
-The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//` and `/./` from an absolute name first. `module` keeps the name as written. The key is absent for a relative name and for an absolute name with `..`.
+The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//` and `/./` from an absolute name first. `/etc`, `/tmp` and `/var` are symbolic links to `/private`, so an absolute name under them uses the `/private` form, for example `/private/var/tmp/pam_x.so` for `/var/tmp/pam_x.so`. `module` keeps the name as written. The key is absent for a relative name and for an absolute name with `..`.
 
 ### `data.module_resolved_path`
 
