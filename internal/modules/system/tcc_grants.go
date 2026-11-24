@@ -1138,7 +1138,7 @@ func (m tccGrantsModule) collectScope(
 			return errTCCRowsInterrupted
 		}
 		if acqMap == nil {
-			sourceMetadata = buildFileMetadata(scope.path, fi).toMap()
+			sourceMetadata = buildFileMetadata(scope.path, fi).withSource(collection.FileSourceFstatat).toMap()
 			// The table inventory is per-scope evidence: it stays on the
 			// scope outcome and is never multiplied onto row records.
 			acqMap = acq.toMap()

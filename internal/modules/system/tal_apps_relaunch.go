@@ -182,17 +182,14 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 		// a routine permission miss. Surface it as a file-record anomaly in the same
 		// family as the symlink/non-regular/oversize/decode read-failure paths below,
 		// rather than silently skipping. No stat is available, so event_time is zero
-		// and the file map carries only path + hostname.
+		// and the file object is not_observed.
 		log.Debug().Err(err).Str("path", plistPath).Msg("tal_apps_relaunch: cannot stat plist; emitting placeholder record")
 		uuid := talUUIDFromPath(plistPath)
 		fileData := map[string]any{
-			"source_type": talSourceType,
-			"record_kind": talKindFile,
-			"uuid":        uuid,
-			"file": map[string]any{
-				"path":     plistPath,
-				"hostname": cachedHostname(),
-			},
+			"source_type":      talSourceType,
+			"record_kind":      talKindFile,
+			"uuid":             uuid,
+			"file":             collection.FileObjectNotObserved(plistPath),
 			"entry_count":      0,
 			"plist_error":      fmt.Sprintf("lstat %s: %v", plistPath, err),
 			"evidence_partial": true,

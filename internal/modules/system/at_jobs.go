@@ -2022,15 +2022,10 @@ func fileOwnerIDs(fi os.FileInfo) (uint64, uint64, bool) {
 	return uint64(stat.Uid), uint64(stat.Gid), true
 }
 
+// atJobFileMetadataMap returns the file metadata object of entry. Its
+// link_count and symlink_target come from the same Lstat.
 func atJobFileMetadataMap(entry *atFileEntry) map[string]any {
-	out := entry.Meta.toMap()
-	if entry.LinkCount > 0 {
-		out["nlink"] = entry.LinkCount
-	}
-	if entry.IsSymlink && entry.Meta.Symlink != "" {
-		out["symlink_target"] = entry.Meta.Symlink
-	}
-	return out
+	return entry.Meta.toMap()
 }
 
 func atExecutionStateFields(data map[string]any, entry *atFileEntry, collectedAt time.Time) {

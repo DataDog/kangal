@@ -16,16 +16,15 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -34,6 +33,9 @@ import (
 // File metadata
 // =============================================================================
 
+// fileMetadata is the stat of one file. toMap returns its shared file
+// metadata object (collection.FileObject). The other fields serve event
+// times and usernames.
 type fileMetadata struct {
 	Path       string
 	Mode       string
@@ -50,6 +52,12 @@ type fileMetadata struct {
 	// buildFileMetadataSame sets it.
 	SymlinkError string
 	Hostname     string
+	// Source is the stat that produced info, as a collection.FileSource
+	// value. buildFileMetadata sets lstat.
+	Source string
+	// info is the stat result. A placeholder without it gives a
+	// not_observed object.
+	info os.FileInfo
 }
 
 // buildFileMetadata returns the metadata of fi, the Lstat of path. For a
@@ -80,6 +88,8 @@ func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, chan
 		Mode:    fmt.Sprintf("%#o", fi.Mode().Perm()),
 		Size:    fi.Size(),
 		ModTime: fi.ModTime().UTC(),
+		Source:  collection.FileSourceLstat,
+		info:    fi,
 	}
 
 	if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
@@ -95,11 +105,11 @@ func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, chan
 		if stat.Birthtimespec.Sec > 0 {
 			meta.Birth = time.Unix(stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec).UTC()
 		}
-		if u, err := user.LookupId(strconv.FormatUint(uint64(stat.Uid), 10)); err == nil {
-			meta.OwnerUser = u.Username
+		if name, ok := collection.OwnerUserName(stat.Uid); ok {
+			meta.OwnerUser = name
 		}
-		if g, err := user.LookupGroupId(strconv.FormatUint(uint64(stat.Gid), 10)); err == nil {
-			meta.OwnerGroup = g.Name
+		if name, ok := collection.OwnerGroupName(stat.Gid); ok {
+			meta.OwnerGroup = name
 		}
 	}
 
@@ -122,31 +132,28 @@ func (m fileMetadata) eventTime() (time.Time, string) {
 	return m.ModTime, "file modification time"
 }
 
+// withSource returns m with the stat source set to source, for a caller
+// whose info does not come from an Lstat.
+func (m fileMetadata) withSource(source string) fileMetadata {
+	m.Source = source
+	return m
+}
+
+// toMap returns the shared file metadata object of m. A placeholder without
+// a stat gives a not_observed object.
 func (m fileMetadata) toMap() map[string]any {
-	out := map[string]any{
-		"path":        m.Path,
-		"mode":        m.Mode,
-		"size":        m.Size,
-		"mod_time":    m.ModTime.Format(time.RFC3339Nano),
-		"uid":         m.UID,
-		"gid":         m.GID,
-		"owner_user":  m.OwnerUser,
-		"owner_group": m.OwnerGroup,
-		"hostname":    m.Hostname,
+	if m.info == nil {
+		return collection.FileObjectNotObserved(m.Path)
 	}
-	if m.SHA1 != "" {
-		out["sha1"] = m.SHA1
+	source := m.Source
+	if source == "" {
+		source = collection.FileSourceLstat
 	}
-	if !m.Birth.IsZero() {
-		out["birth_time"] = m.Birth.Format(time.RFC3339Nano)
-	}
-	if m.Symlink != "" {
-		out["symlink_target"] = m.Symlink
-	}
-	if m.SymlinkError != "" {
-		out["symlink_target_error"] = m.SymlinkError
-	}
-	return out
+	return collection.FileObjectFromInfo(m.Path, source, m.info, collection.FileObjectOptions{
+		SHA1:               m.SHA1,
+		SymlinkTarget:      m.Symlink,
+		SymlinkTargetError: m.SymlinkError,
+	})
 }
 
 // =============================================================================

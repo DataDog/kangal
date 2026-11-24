@@ -301,12 +301,12 @@ func TestShellStartupHappyPath(t *testing.T) {
 	if !ok {
 		t.Fatalf("zshrc file metadata should be a map, got %T", zshrc.Data["file"])
 	}
-	for _, key := range []string{"path", "mode", "size", "mod_time", "uid", "gid", "owner_user"} {
+	for _, key := range []string{"path", "source", "object_type", "mode", "access_mask", "logical_size", "modified_time", "modified_time_raw", "uid", "gid", "inode", "device"} {
 		if fileMeta[key] == nil {
 			t.Errorf("zshrc file metadata[%q] = nil, want non-nil; full map: %v", key, fileMeta)
 		}
 	}
-	// birth_time is conditionally present; some filesystems (e.g. Docker-mounted) do not report it.
+	// birth_time is null when the volume gives no birth time.
 
 	// New families/phases.
 	checkField(t, findShellRecord(t, files, filepath.Join(home, ".zlogin")), "load_phase", phaseLogin)
