@@ -90,22 +90,22 @@ func openFirewallComponent(dir *os.File, name string) (*os.File, error) {
 }
 
 // firewallSymlinkTarget returns the target of path when path is a symbolic
-// link. It does not follow the link.
-func firewallSymlinkTarget(path string) (string, bool) {
+// link, and the Lstat of the link. It does not follow the link.
+func firewallSymlinkTarget(path string) (string, fs.FileInfo, bool) {
 	dir, err := openFirewallDir(filepath.Dir(path))
 	if err != nil {
-		return "", false
+		return "", nil, false
 	}
 	defer dir.Close()
 	baseline, err := safefile.LstatAt(dir, filepath.Base(path))
 	if err != nil || baseline.Mode()&fs.ModeSymlink == 0 {
-		return "", false
+		return "", nil, false
 	}
 	target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, filepath.Base(path), baseline)
 	if errors.Join(readlinkErr, changed) != nil {
-		return "", false
+		return "", nil, false
 	}
-	return target, true
+	return target, baseline, true
 }
 
 // readFirewallPath reads the file at path without following a symbolic link.

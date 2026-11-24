@@ -223,9 +223,11 @@ func (r *firewallRun) listPFAnchors(files []*firewallFile) ([]*firewallFile, err
 			r.st.Add("artifacts_excluded", 1)
 			return files, nil
 		}
-		if target, ok := firewallSymlinkTarget(dirPath); ok {
+		if target, info, ok := firewallSymlinkTarget(dirPath); ok {
+			fields := map[string]any{"symlink_target": target}
+			addFirewallStat(fields, info)
 			return files, r.st.ExcludedWith("symlinks_excluded", dirPath,
-				"Kangal does not follow a symbolic link; /etc/pf.anchors is a symbolic link", map[string]any{"symlink_target": target})
+				"Kangal does not follow a symbolic link; /etc/pf.anchors is a symbolic link", fields)
 		}
 		return files, r.st.Fail(collection.Failure{Source: dirPath, Path: dirPath, Stage: "open", Err: err})
 	}
@@ -306,8 +308,9 @@ func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile
 				// exclusion, not a read failure.
 				entry["outcome"] = "symlink_ancestor"
 				entry["symlink_ancestor_path"] = read.symlinkAncestor
-				if target, ok := firewallSymlinkTarget(read.symlinkAncestor); ok {
+				if target, info, ok := firewallSymlinkTarget(read.symlinkAncestor); ok {
 					entry["symlink_target"] = target
+					addFirewallStat(entry, info)
 				}
 				r.st.Add("pf_references_excluded", 1)
 				continue

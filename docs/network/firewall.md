@@ -53,7 +53,7 @@ One ALF property list: `legacy_alf_preferences` or `managed_firewall_policy`.
 A source failed and gave no usable output. Kangal writes the standard `collection_error` record (see the [status record](../output/status-record.md)). The sources and their `source_errors` keys are:
 
 - `socketfilterfw`: a call that failed and printed no stdout. A call that failed is a call with an exit code that is not 0, a timeout, or a start error.
-- `pfctl`: a call that failed and printed no stdout. Without root, the text includes `/dev/pf: Permission denied`. A stderr line that starts with `pfctl: ` is also a source error, when the exit code is 0 and the call printed stdout. An example is `pfctl: DIOCGETRULES: Invalid argument`. Such a call has its `pf_query` record and no `collection_error` record.
+- `pfctl`: a call that failed and printed no stdout. Without root, the text includes `/dev/pf: Permission denied`. A stderr line that starts with `pfctl: ` is also a source error when the exit code is 0. An example is `pfctl: DIOCGETRULES: Invalid argument`. Such a call has its `pf_query` record and no `collection_error` record.
 - `/private/etc/pf.conf`: Kangal could not read the file, the path is not a regular file or a symbolic link, or an ancestor folder is a symbolic link.
 - `/private/etc/pf.anchors`: Kangal could not open or list the directory.
 
@@ -63,7 +63,7 @@ The record also has `socketfilterfw_output` and `socketfilterfw_stderr`, or `pfc
 
 An entry in `pf.anchors` that is a directory or another type that is not a regular file or a symbolic link. The standard `excluded_entry` fields apply (see the [status record](../output/status-record.md)). PF loads only the files that a ruleset names, so Kangal does not collect such an entry.
 
-When `/private/etc/pf.anchors` is a symbolic link, Kangal does not follow it. The `excluded_entry` record for the directory has `symlink_target`, and the link adds to [`symlinks_excluded`](#datasymlinks_excluded).
+When `/private/etc/pf.anchors` is a symbolic link, Kangal does not follow it. The `excluded_entry` record for the directory has `symlink_target` and the `lstat` metadata of the link: `device`, `inode`, `uid`, `gid`, `mode`, `mode_label`, and the [timestamps](#datamodified_time-datamodified_raw-datachanged_time-datachanged_raw-databirth_time-databirth_raw). The link adds to [`symlinks_excluded`](#datasymlinks_excluded).
 
 ### `collection_status`
 
@@ -161,6 +161,7 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 | `outcome` | `collected`, `absent`, `symlink`, `symlink_ancestor`, `not_absolute`, `duplicate`, `depth_limit` or `read_error` |
 | `symlink_ancestor_path` | The ancestor folder that is a symbolic link. Only with the outcome `symlink_ancestor` |
 | `symlink_target` | The target of that ancestor link. Only with the outcome `symlink_ancestor`, and absent when Kangal cannot read the link |
+| `device`, `inode`, `uid`, `gid`, `mode`, `mode_label`, `modified_*`, `changed_*`, `birth_*` | The `lstat` metadata of that ancestor link, not of the referenced path. Only when `symlink_target` is present. The times have the same format as the [file times](#datamodified_time-datamodified_raw-datachanged_time-datachanged_raw-databirth_time-databirth_raw) |
 
 `duplicate` means that Kangal already has a record for the path. `absent` means that the path does not exist. `symlink` means that Kangal made a record of the link and did not follow it. `symlink_ancestor` means that an ancestor folder of the path is a symbolic link, for example a linked `/etc/pf.anchors`. Kangal does not follow the ancestor link and makes no record for the path. `read_error` means that Kangal made a record with a `stat_error` or `read_error`.
 

@@ -756,6 +756,7 @@ func TestFirewallSymlinks(t *testing.T) {
 		refs[1]["symlink_ancestor_path"] != filepath.Join(dir, "linkdir") || refs[1]["symlink_target"] != filepath.Join(dir, "real") {
 		t.Errorf("pf.conf references = %#v, want symlink and symlink_ancestor with the linkdir link and target", refs)
 	}
+	fwRequireLinkStat(t, refs[1], filepath.Join(dir, "linkdir"))
 	for _, r := range recordsByKind(recs, "pf_config_file") {
 		if r.Data["path"] == filepath.Join(dir, "linkdir", "inner.conf") || r.Data["path"] == filepath.Join(dir, "real", "inner.conf") {
 			t.Errorf("record %v, want no record through the symlinked ancestor", r.Data["path"])
@@ -1663,6 +1664,8 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 		excluded[0].Data["symlink_target"] != target || excluded[0].Data["reason"] == "" {
 		t.Fatalf("excluded_entry records = %#v, want one for pf.anchors with symlink_target", excluded)
 	}
+	fwRequireLinkStat(t, refs[0], firewallPaths.pfAnchors)
+	fwRequireLinkStat(t, excluded[0].Data, firewallPaths.pfAnchors)
 	status := requireStatus(t, recs, collection.TerminationCompleted)
 	fwRequireCounters(t, status, map[string]int{
 		"symlinks_excluded": 1, "pf_config_files_emitted": 1, "pf_references_excluded": 1, "pf_config_file_errors": 0,
@@ -1672,5 +1675,27 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 			r.Source == "symlinks_excluded" || r.Source == "pf_config_file_errors"
 	}) {
 		t.Errorf("partial reasons = %#v, want none for the symlink or the reference through it", reasons)
+	}
+}
+
+// fwRequireLinkStat checks that data has the lstat metadata of the symbolic
+// link at link: the inode, the link mode and the times.
+func fwRequireLinkStat(t *testing.T, data map[string]any, link string) {
+	t.Helper()
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := firewallStatOf(info)
+	if !ok {
+		t.Fatal("no stat of the link")
+	}
+	if data["inode"] != stat.ino || data["mode_label"] != info.Mode().String() {
+		t.Errorf("link stat = inode %v mode_label %v, want inode %v mode_label %v", data["inode"], data["mode_label"], stat.ino, info.Mode().String())
+	}
+	for _, key := range []string{"device", "uid", "gid", "mode", "modified_time", "modified_raw", "changed_time", "changed_raw", "birth_time", "birth_raw"} {
+		if _, ok := data[key]; !ok {
+			t.Errorf("link stat has no %q; data %#v", key, data)
+		}
 	}
 }
