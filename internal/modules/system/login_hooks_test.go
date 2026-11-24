@@ -1165,7 +1165,14 @@ func TestLoginHooksHookTargetContentWhenPresent(t *testing.T) {
 		t.Fatalf("target_sha1 = %v, target_content_sha1 = %v; want at least one non-nil",
 			hooks[0].Data["target_sha1"], hooks[0].Data["target_content_sha1"])
 	}
-	assertRecordFileObject(t, "hook", hooks[0].Data, "target_file", target)
+	assertRecordFileObject(t, "hook", hooks[0].Data, "target_file", target, "sha1")
+	wantSHA1 := sha1Sum(readLoginHooksFixture(t, "hook_target.sh"))
+	if hooks[0].Data["target_sha1"] != wantSHA1 {
+		t.Fatalf("target_sha1 = %v, want %s", hooks[0].Data["target_sha1"], wantSHA1)
+	}
+	if got := hooks[0].Data["target_file"].(map[string]any)["sha1"]; got != wantSHA1 {
+		t.Fatalf("target_file.sha1 = %v, want the verified whole-file hash %s", got, wantSHA1)
+	}
 	if _, ok := hooks[0].Data["referenced_target"]; ok {
 		t.Errorf("referenced_target = %#v, want absent (the role key is target_file)", hooks[0].Data["referenced_target"])
 	}
@@ -1550,6 +1557,9 @@ func TestLoginHooksOversizedHookTargetTruncated(t *testing.T) {
 	}
 	if hook.Data["target_sha1"] != nil {
 		t.Fatalf("target_sha1 = %v, want nil when truncated", hook.Data["target_sha1"])
+	}
+	if got, ok := hook.Data["target_file"].(map[string]any)["sha1"]; ok {
+		t.Fatalf("target_file.sha1 = %v, want absent when truncated", got)
 	}
 	if hook.Data["target_content_sha1"] == nil {
 		t.Fatal("expected target_content_sha1 hash of emitted prefix")

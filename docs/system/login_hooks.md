@@ -357,7 +357,7 @@ Preference plist scope on every `hook` and `managed_script` record, such as `sys
 
 **Source:** Derived — hook target `lstat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook script, from its `lstat`. Only when `hook_path` is absolute and the path exists.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook script, from its `lstat`. Only when `hook_path` is absolute and the path exists. `sha1` in the object is the same value as `data.target_sha1`: it is present only when Kangal read the whole file and the opened descriptor matched the `lstat`.
 
 ### `data.target_content_base64`
 
