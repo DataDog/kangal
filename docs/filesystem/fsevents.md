@@ -187,95 +187,21 @@ Candidate text retained even when malformed. Check `valid` before using it as a 
 
 ### `data.file`
 
-**Source:** Filesystem metadata
+**Source:** `lstat(2)` / `fstatat(2)` / `fstat(2)` of the store, store entry or journal
 
-Metadata for a store or source entry. Included on `volume_store` records and on collection errors when metadata is available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `fsevent`, `journal_page` and parser-diagnostic records it describes the journal. It is metadata of the collected store file, not of the historical file named in an FSEvent.
 
-### `data.file.path`
+`source` tells which stat gave the values:
 
-**Source:** Filesystem directory entry
+- `fstat`: the opened store directory, `fseventsd-uuid` file or journal. For a journal, `logical_size` is the initial size of the fixed-size, read-only snapshot, and `modified_time` is the top-level `event_time` of every record from that journal.
+- `fstatat`: a store entry that Kangal does not open (`no_log`, an unrecognized entry, or a journal or UUID file rejected before the open). The stat does not follow a symbolic link.
+- `lstat`: a store path that Kangal could not open, or that is a symbolic link or not a directory.
 
-Absolute path and final component recorded from the source entry.
+Anchor discovery and event emission are separate reads of the same journal snapshot. A concurrent same-size, same-mtime in-place rewrite could therefore produce mismatched anchor context; Kangal emits `journal_changed_during_read` when size, modification time, device, or inode changes between the reads. Kangal compares `device` and `inode` to reject source substitution and duplicate stores.
 
-### `data.file.name`
+`symlink_target` is the target text of a listed symbolic link; Kangal does not open the target. When Kangal could not read the target text, `symlink_target` is `null` and `symlink_target_error` has the error. Store-entry failures count in `store_errors`; rejected journal symlinks count in `journal_errors`.
 
-**Source:** Filesystem directory entry
-
-Absolute path and final component recorded from the source entry.
-
-### `data.file.mode`
-
-**Source:** `lstat(2)` / `fstat(2)` metadata
-
-Go file-mode string. It includes symlink and file-type information.
-
-### `data.file.mode_perm`
-
-**Source:** `lstat(2)` / `fstat(2)` metadata
-
-Octal permission bits for the source entry.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-Source size in bytes: at the verified open snapshot when the source was opened, or the initial lstat otherwise.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem modification time
-
-String containing the last modification time (`mtime`) of the source entry named by `data.file.path`. This is metadata about the collected store or companion file, not the historical file named in an FSEvent. Journal modification times are carried in `source_modified_time`.
-
-### `data.file.birth_time`
-
-**Source:** Darwin filesystem birth time
-
-RFC3339Nano UTC creation time when the filesystem reports a positive value. Omitted otherwise.
-
-### `data.file.uid`
-
-**Source:** Filesystem ownership metadata
-
-Numeric owner UID of the source entry named by `data.file.path`.
-
-These IDs do not identify the owner of the historical event path or the actor who changed it. This module does not emit owner names. To resolve an ID, use account and group records from the collected host or its directory service, not the analyst's workstation. A present-day name lookup is not proof of historical ownership.
-
-### `data.file.gid`
-
-**Source:** Filesystem ownership metadata
-
-Numeric group GID of the source entry named by `data.file.path`. This ID has the same [interpretation limits as the UID](#datafileuid).
-
-### `data.file.device`
-
-**Source:** Darwin stat metadata
-
-Device number for the source entry. Kangal compares device and inode numbers to reject source substitution and duplicate stores.
-
-### `data.file.inode`
-
-**Source:** Darwin stat metadata
-
-Inode number for the source entry. It forms a filesystem identity with `data.file.device`.
-
-### `data.file.links`
-
-**Source:** Darwin stat metadata
-
-Link count for the source entry.
-
-### `data.file.symlink_target`
-
-**Source:** `readlink(2)` on a listed symlink
-
-Target text surfaced for analyst context. The target is not opened or parsed.
-
-### `data.file.symlink_read_error`
-
-**Source:** Failed symlink target-text read
-
-Error message when Kangal obtained symlink metadata but could not read the target text. The original metadata remains present. Kangal does not open the target. Store-entry failures contribute to `store_errors`; rejected journal symlinks contribute to `journal_errors`.
+`uid`, `gid`, `owner_user` and `owner_group` describe the store file, not the owner of the historical event path or the actor who changed it. The owner names come from the collecting host at collection time and are not proof of historical ownership.
 
 **Journal provenance**
 
@@ -283,25 +209,13 @@ Error message when Kangal obtained symlink metadata but could not read the targe
 
 **Source:** `.fseventsd` journal entry
 
-Absolute journal source path on page and parser-diagnostic records. A `fsevent` or `gzip_member` uses top-level `source_path` instead.
+Absolute journal source path on page and parser-diagnostic records. A `fsevent` or `gzip_member` uses top-level `source_path` and `data.file.path` instead.
 
 ### `data.journal_name`
 
 **Source:** `.fseventsd` journal entry
 
 Journal filename of 16 hexadecimal digits, on page and parser-diagnostic records. It encodes a journal boundary event ID for the approximate-date heuristic.[^4]
-
-### `data.journal_size`
-
-**Source:** Verified journal `fstat(2)` size
-
-Initial file size used for the fixed-size, read-only snapshot. It appears on every record tied to a journal, including `gzip_member` and `fsevent`. Anchor discovery and event emission are separate reads of that snapshot. A concurrent same-size, same-mtime in-place rewrite could therefore produce mismatched anchor context; Kangal emits `journal_changed_during_read` when size, modification time, device, or inode changes between the reads.
-
-### `data.source_modified_time`
-
-**Source:** Journal filesystem modification time
-
-RFC3339Nano UTC value copied into `data` on page and parser-diagnostic records. This is also the top-level `event_time` for all journal-derived records. It is not duplicated in `fsevent` or `gzip_member` data.
 
 **Source gzip member fields**
 
@@ -662,7 +576,7 @@ For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offse
 
 UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
 
-For `gzip_header` and `gzip_stream`, the evidence is the compressed journal from its start. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file, up to the 64 KiB raw diagnostic excerpt limit. Kangal does not read past that limit. A journal of 64 KiB or less is complete: `raw_length` equals `journal_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. A larger journal keeps its first 64 KiB: `raw_length` is 65,536, `raw_sha256` and `raw_b64` cover only those bytes, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue that gives the number of bytes not read. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
+For `gzip_header` and `gzip_stream`, the evidence is the compressed journal from its start. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file, up to the 64 KiB raw diagnostic excerpt limit. Kangal does not read past that limit. A journal of 64 KiB or less is complete: `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. A larger journal keeps its first 64 KiB: `raw_length` is 65,536, `raw_sha256` and `raw_b64` cover only those bytes, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue that gives the number of bytes not read. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
 
 For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic hashes the full remaining decompressed span and retains a bounded preview. It does not claim that a valid-looking later page was safely resynchronized or parsed.
 
@@ -698,7 +612,7 @@ True when the preview is shorter than the captured evidence. Otherwise, Kangal d
 
 Base64 string for captured bytes when the collector marks them untruncated and they fit the preview. It duplicates `raw_preview_b64` in that case. The two fields serve different uses: bounded display versus extraction of the captured value. Absence means a complete captured-value export is not available.
 
-On a `gzip_header` or `gzip_stream` record, `raw_b64` holds the journal bytes that Kangal read, at most 64 KiB. If `raw_length` is less than `journal_size`, `raw_b64` holds only the start of the journal and the record has `evidence_partial: true`.
+On a `gzip_header` or `gzip_stream` record, `raw_b64` holds the journal bytes that Kangal read, at most 64 KiB. If `raw_length` is less than `file.logical_size`, `raw_b64` holds only the start of the journal and the record has `evidence_partial: true`.
 
 **Collection status**
 
@@ -903,6 +817,8 @@ The event and gzip-member examples come from a privileged collection on 2026-10-
 
 Host, collection, stream, and event-path identifiers are anonymized with `jq`. The resulting JSON was validated. In the event example, `record_length` matches the anonymized path: 36 UTF-8 bytes, one NUL byte, and 24 bytes of DLS3 fields, for 61 bytes total.
 
+The `file` object in the event and gzip-member examples is the journal. Its path, `logical_size` and `modified_time` come from the 2026-10-06 run; its other stat values show the shape and are not from that run.
+
 The event preserves one path and the `mount` and `unmount` flags. These flags do not identify the actor or establish a precise sequence of separate operations. The date estimate uses the current journal's modification date. Top-level `event_time` remains the journal's own modification time.
 
 ```json
@@ -939,7 +855,32 @@ The event preserves one path and the `mount` and `unmount` flags. These flags do
       "value": 100663296
     },
     "event_id_hex": "0x00000000191C59EE",
-    "journal_size": 28493,
+    "file": {
+      "access_mask": 384,
+      "accessed_time": "2026-10-06T16:18:47.120554032Z",
+      "accessed_time_raw": "1791303527.120554032",
+      "birth_time": "2026-09-15T09:08:20.155210375Z",
+      "birth_time_raw": "1789463300.155210375",
+      "changed_time": "2026-09-15T09:08:50.398775701Z",
+      "changed_time_raw": "1789463330.398775701",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 0,
+      "inode": 84132907,
+      "link_count": 1,
+      "logical_size": 28493,
+      "mode": 33152,
+      "modified_time": "2026-09-15T09:08:50.398775701Z",
+      "modified_time_raw": "1789463330.398775701",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Volumes/Data/.fseventsd/00000000191c9fc5",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "no_log": false,
     "node_id": 0,
     "page_index": 0,
@@ -974,13 +915,38 @@ This live `gzip_member` is the second member of the same anonymized journal. Its
     "compressed_offset": 26518,
     "decompressed_length": 12396,
     "decompressed_offset": 262032,
+    "file": {
+      "access_mask": 384,
+      "accessed_time": "2026-10-06T16:18:47.120554032Z",
+      "accessed_time_raw": "1791303527.120554032",
+      "birth_time": "2026-09-15T09:08:20.155210375Z",
+      "birth_time_raw": "1789463300.155210375",
+      "changed_time": "2026-09-15T09:08:50.398775701Z",
+      "changed_time_raw": "1789463330.398775701",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 0,
+      "inode": 84132907,
+      "link_count": 1,
+      "logical_size": 28493,
+      "mode": 33152,
+      "modified_time": "2026-09-15T09:08:50.398775701Z",
+      "modified_time_raw": "1789463330.398775701",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Volumes/Data/.fseventsd/00000000191c9fc5",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "header": {
       "extra_flags": 0,
       "flags": 0,
       "mtime": 0,
       "os": 19
     },
-    "journal_size": 28493,
     "member_index": 1,
     "no_log": false,
     "record_kind": "gzip_member",
@@ -990,7 +956,7 @@ This live `gzip_member` is the second member of the same anonymized journal. Its
 }
 ```
 
-This `collection_error` shows the failure shape when the protected Data-volume store is present but inaccessible. The values come from the 2026-10-06 unprivileged run. A `volume_store` record with `entry_kind: store_open_error` comes before it and keeps the file metadata.
+This `volume_store` record and the `collection_error` after it show the failure shape when the protected Data-volume store is present but inaccessible. The values come from an unprivileged run on 2026-11-24. The `volume_store` record with `entry_kind: store_open_error` keeps the `lstat` file object of the store.
 
 ```json
 {
@@ -999,8 +965,58 @@ This `collection_error` shows the failure shape when the protected Data-volume s
   "collection_id": "00000000-0000-4000-8000-000000000001",
   "hostname": "john-mac",
   "username": "",
-  "collected": "2026-10-06T15:49:28.105106Z",
-  "event_time": "2026-10-06T15:49:28.105106Z",
+  "collected": "2026-11-24T11:44:55.114187Z",
+  "event_time": "2026-11-24T11:43:36.582033972Z",
+  "event_time_desc": "FSEvents store modification time",
+  "source_path": "/System/Volumes/Data/.fseventsd",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "entry_kind": "store_open_error",
+    "evidence_partial": true,
+    "file": {
+      "access_mask": 448,
+      "accessed_time": "2026-11-22T03:54:22.637399591Z",
+      "accessed_time_raw": "1795319662.637399591",
+      "birth_time": "2024-07-01T21:17:29.413061874Z",
+      "birth_time_raw": "1719868649.413061874",
+      "changed_time": "2026-11-24T11:43:36.582033972Z",
+      "changed_time_raw": "1795520616.582033972",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 0,
+      "inode": 17043,
+      "link_count": 49246,
+      "logical_size": 1575872,
+      "mode": 16832,
+      "modified_time": "2026-11-24T11:43:36.582033972Z",
+      "modified_time_raw": "1795520616.582033972",
+      "object_type": "directory",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/System/Volumes/Data/.fseventsd",
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
+    "read_error": "open directory /System/Volumes/Data/.fseventsd without following symlinks: permission denied",
+    "record_kind": "volume_store",
+    "source_type": "store",
+    "volume_root": "/System/Volumes/Data"
+  }
+}
+```
+
+```json
+{
+  "module": "fsevents",
+  "category": "filesystem",
+  "collection_id": "00000000-0000-4000-8000-000000000001",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-11-24T11:44:55.114187Z",
+  "event_time": "2026-11-24T11:44:55.114187Z",
   "event_time_desc": "collection_time (source error)",
   "source_path": "/System/Volumes/Data/.fseventsd",
   "tool": "kangal",

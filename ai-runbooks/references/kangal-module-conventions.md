@@ -39,8 +39,8 @@ deviations that new code must not reuse:
 - module-specific prefixes on source keys (for example `hi_`, `hv_`; use
   FIELD);
 - module file-metadata maps that do not use `collection.FileObject` yet:
-  the copy in `ai/claude/transcripts.go`, `fileMeta.toMap` in
-  `filesystem/fsevents.go`, and the other hand-written stat keys that the
+  the copy in `ai/claude/transcripts.go` and the other hand-written stat
+  keys that the
   file-metadata PR lists (use the FIELD file metadata object; the
   file-metadata PR removes them), and in `transcripts.go` `applyEnvelope` (Kangal keys
   inside the source map; use FIELD), `candidateHomes` (`/Users` only,
