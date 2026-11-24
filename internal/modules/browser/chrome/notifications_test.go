@@ -2657,6 +2657,36 @@ func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
 	}
 }
 
+// A path that was a link at the Lstat and is not the same link after the
+// Readlink gives a symlink object with symlink_target_error.
+func TestChromeNotificationsChangedLinkHasSymlinkTargetError(t *testing.T) {
+	var records []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: "browser"}, func(rec types.Record) error {
+		records = append(records, rec)
+		return nil
+	})
+	stats := collectionStats{st: st}
+	link := filepath.Join(t.TempDir(), "000003.ldb")
+	if err := os.Symlink("first", link); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := profileInfo{username: "john.doe", profilePath: "/Users/john.doe/Default", profileName: "Default", browserName: "Chrome"}
+	if err := stats.failChangedLink(info, link, "sstable_open", fi, errors.New("link changed")); err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %v, want one collection_error", records)
+	}
+	file := browsertest.RequireFileObject(t, records[0].Data["file"], link, collection.FileSourceFstatat, "symlink")
+	if file["symlink_target"] != nil || file["symlink_target_error"] != collection.SymlinkTargetChangedAfterLstat {
+		t.Errorf("file symlink_target, symlink_target_error = %#v, %#v; want nil, changed after lstat", file["symlink_target"], file["symlink_target_error"])
+	}
+}
+
 // TestChromeNotificationsPlatformLogAbortKeepsCount checks that a WAL log
 // whose parse stopped after it gave records keeps the count, the size and
 // the mtime in a parser_diagnostic record.

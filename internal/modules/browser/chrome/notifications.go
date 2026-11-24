@@ -159,7 +159,17 @@ func notificationProfileData(info profileInfo) map[string]any {
 // the failure status, file (the file object of fi, the stat of path from
 // source; a not_observed object when fi is nil) and the integrity issues.
 func notificationSourceFields(status, path string, fi os.FileInfo, source string, integrityIssues []string) map[string]any {
-	fields := map[string]any{"file": collection.FileObjectFromInfo(path, source, fi, collection.FileObjectOptions{})}
+	return notificationSourceFieldsWith(status, path, fi, source, integrityIssues, collection.FileObjectOptions{})
+}
+
+// notificationSourceFieldsWith is notificationSourceFields with the options
+// of the file object. A symbolic link with no link text and no reason gets
+// symlink_target_error "not read".
+func notificationSourceFieldsWith(status, path string, fi os.FileInfo, source string, integrityIssues []string, options collection.FileObjectOptions) map[string]any {
+	if fi != nil && fi.Mode()&os.ModeSymlink != 0 && options.SymlinkTarget == "" && options.SymlinkTargetError == "" {
+		options.SymlinkTargetError = collection.SymlinkTargetNotRead
+	}
+	fields := map[string]any{"file": collection.FileObjectFromInfo(path, source, fi, options)}
 	if status != "" {
 		fields["status"] = status
 	}
@@ -867,7 +877,9 @@ func linkOrChanged(path string, fi os.FileInfo, source string) func(string, erro
 // a callback error.
 func (stats *collectionStats) failChangedLink(info profileInfo, path, stage string, link os.FileInfo, changed error) error {
 	issues := []string{"opened_file_mismatch"}
-	return stats.failSource(info, path, stage, notificationSourceError("opened_file_mismatch", changed, link, issues), notificationSourceFields("opened_file_mismatch", path, link, collection.FileSourceFstatat, issues))
+	fields := notificationSourceFieldsWith("opened_file_mismatch", path, link, collection.FileSourceFstatat, issues,
+		collection.FileObjectOptions{SymlinkTargetError: collection.SymlinkTargetChangedAfterLstat})
+	return stats.failSource(info, path, stage, notificationSourceError("opened_file_mismatch", changed, link, issues), fields)
 }
 
 // excludeNotificationLink records the symbolic link at path, which Kangal

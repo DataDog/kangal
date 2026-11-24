@@ -821,7 +821,11 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 				continue // a user who never configured a display is expected
 			}
 			fields := map[string]any{}
-			if fi != nil {
+			if fi != nil && fi.Mode()&os.ModeSymlink != 0 {
+				// The module refuses the link; the object keeps its link
+				// text, or symlink_target_error.
+				fields["file"] = buildFileMetadata(path, fi).withSource(fileSource).toMap()
+			} else if fi != nil {
 				fields["file"] = collection.FileObjectFromInfo(path, fileSource, fi, collection.FileObjectOptions{})
 			}
 			if len(integrityIssues) > 0 {

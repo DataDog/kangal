@@ -72,6 +72,30 @@ func TestFileMetadataToMapIsTheFileObject(t *testing.T) {
 	}
 }
 
+// A symbolic link that another link replaces after the Lstat gives a symlink
+// object with a null target and the reason in symlink_target_error.
+func TestFileMetadataToMapSymlinkChangedAfterLstat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink("first", path); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("second", path); err != nil {
+		t.Fatal(err)
+	}
+	object := buildFileMetadata(path, baseline).toMap()
+	if object["object_type"] != "symlink" || object["symlink_target"] != nil || object["symlink_target_error"] != "changed after lstat" {
+		t.Errorf("toMap() object_type, symlink_target, symlink_target_error = %#v, %#v, %#v; want symlink, nil, changed after lstat",
+			object["object_type"], object["symlink_target"], object["symlink_target_error"])
+	}
+}
+
 func TestFileMetadataToMapSymlinkAndPlaceholder(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")

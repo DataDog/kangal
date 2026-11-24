@@ -987,8 +987,14 @@ func assertIDEFilesystemObservation(t *testing.T, record types.Record, candidate
 	if !ok {
 		t.Fatalf("filesystem_observation.metadata type = %T, want map[string]any", got["metadata"])
 	}
-	if len(metadata) != len(candidate.Metadata().Evidence()) {
-		t.Errorf("filesystem_observation.metadata has %d fields, want %d", len(metadata), len(candidate.Metadata().Evidence()))
+	// Evidence() has no link facts, so a symlink object may have one more
+	// key: symlink_target_error.
+	wantFields := len(candidate.Metadata().Evidence())
+	if _, ok := metadata["symlink_target_error"]; ok {
+		wantFields++
+	}
+	if len(metadata) != wantFields {
+		t.Errorf("filesystem_observation.metadata has %d fields, want %d", len(metadata), wantFields)
 	}
 }
 

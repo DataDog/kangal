@@ -174,10 +174,17 @@ func streamExtensionsDirectory(r *safariRun, dir *os.File, username string) erro
 
 		mt := info.ModTime().UTC()
 
+		// A link entry keeps its link text. The module does not follow it.
+		var options collection.FileObjectOptions
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, e.Name(), info)
+			options.SymlinkTarget = target
+			options.SymlinkTargetError = collection.SymlinkTargetErrorText(readlinkErr, changed)
+		}
 		data := map[string]any{
 			"name":   e.Name(),
 			"is_dir": e.IsDir(),
-			"file":   collection.FileObjectFromInfo(p, collection.FileSourceFstatat, info, collection.FileObjectOptions{}),
+			"file":   collection.FileObjectFromInfo(p, collection.FileSourceFstatat, info, options),
 		}
 
 		rec := builder.buildRecord(p, r.hostname, username, mt, "artifact file mtime", data)

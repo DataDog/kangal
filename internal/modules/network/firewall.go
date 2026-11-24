@@ -224,7 +224,7 @@ func (r *firewallRun) listPFAnchors(files []*firewallFile) ([]*firewallFile, err
 			return files, nil
 		}
 		if target, info, ok := firewallSymlinkTarget(dirPath); ok {
-			fields := map[string]any{"file": firewallFileObject(dirPath, collection.FileSourceFstatat, info, target)}
+			fields := map[string]any{"file": firewallFileObject(dirPath, collection.FileSourceFstatat, info, target, "")}
 			return files, r.st.ExcludedWith("symlinks_excluded", dirPath,
 				"Kangal does not follow a symbolic link; /etc/pf.anchors is a symbolic link", fields)
 		}
@@ -308,7 +308,7 @@ func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile
 				entry["outcome"] = "symlink_ancestor"
 				entry["symlink_ancestor_path"] = read.symlinkAncestor
 				if target, info, ok := firewallSymlinkTarget(read.symlinkAncestor); ok {
-					entry["symlink_ancestor_file"] = firewallFileObject(read.symlinkAncestor, collection.FileSourceFstatat, info, target)
+					entry["symlink_ancestor_file"] = firewallFileObject(read.symlinkAncestor, collection.FileSourceFstatat, info, target, "")
 				}
 				r.st.Add("pf_references_excluded", 1)
 				continue
@@ -349,7 +349,7 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 		data["reference_line_number"] = file.parentLine
 	}
 	read := file.read
-	data["file"] = firewallFileObject(file.path, read.source, read.info, read.target)
+	data["file"] = firewallFileObject(file.path, read.source, read.info, read.target, read.targetErr)
 	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:
@@ -403,7 +403,7 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 		return nil
 	}
 	data := map[string]any{"path": path, "source_type": sourceType}
-	data["file"] = firewallFileObject(path, read.source, read.info, read.target)
+	data["file"] = firewallFileObject(path, read.source, read.info, read.target, read.targetErr)
 	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:

@@ -560,7 +560,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** BTM archive or Kangal derivation
 
-Only for a store that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is absent and the record has `integrity_issues: ["opened_file_mismatch"]`.
+Only for a store that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is `"changed after lstat"` and the record has `integrity_issues: ["opened_file_mismatch"]`.
 
 ### `data.team_id`
 

@@ -265,13 +265,22 @@ func (m FilesystemMetadata) Evidence() map[string]any {
 // filesystem walker. Path is the absolute, lexically canonical discovery path.
 // A symlink target is evidence only; the walker does not follow it.
 type FilesystemCandidate struct {
-	root             string
-	path             string
-	entryType        fs.FileMode
-	metadata         FilesystemMetadata
-	symlinkTarget    string
-	observationError string
-	interestMask     uint8
+	root          string
+	path          string
+	entryType     fs.FileMode
+	metadata      FilesystemMetadata
+	symlinkTarget string
+	// symlinkTargetError is the readlink error of a symlink entry.
+	symlinkTargetError string
+	observationError   string
+	interestMask       uint8
+}
+
+// WithSymlinkTargetError returns a copy of c whose file object has the
+// readlink error text in symlink_target_error.
+func (c FilesystemCandidate) WithSymlinkTargetError(text string) FilesystemCandidate {
+	c.symlinkTargetError = text
+	return c
 }
 
 // NewFilesystemCandidate validates and creates one immutable filesystem
@@ -454,8 +463,18 @@ func (c FilesystemCandidate) ObservationData() map[string]any {
 		"symlink_target":    symlinkTarget,
 		"observation_error": observationError,
 		"metadata_source":   metadataSource,
-		"metadata":          fileObject(c.path, FileSourceWalker, c.metadata, FileObjectOptions{SymlinkTarget: c.symlinkTarget}, &entryType),
+		"metadata":          fileObject(c.path, FileSourceWalker, c.metadata, c.fileObjectOptions(), &entryType),
 	}
+}
+
+// fileObjectOptions returns the link facts of the file object. A symlink
+// with no link text gets the readlink error, or "not read".
+func (c FilesystemCandidate) fileObjectOptions() FileObjectOptions {
+	options := FileObjectOptions{SymlinkTarget: c.symlinkTarget, SymlinkTargetError: c.symlinkTargetError}
+	if options.SymlinkTarget == "" && options.SymlinkTargetError == "" {
+		options.SymlinkTargetError = SymlinkTargetNotRead
+	}
+	return options
 }
 
 // FilesystemIssueKind identifies one bounded coverage or observation issue

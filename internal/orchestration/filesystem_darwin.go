@@ -740,6 +740,9 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 			if err != nil {
 				return fmt.Errorf("create filesystem candidate for %q: %w", path, err)
 			}
+			if readlinkErr != nil {
+				candidate = candidate.WithSymlinkTargetError(readlinkErr.Error())
+			}
 			if err := s.sendCandidate(ctx, consumer, candidate); err != nil {
 				if errors.Is(err, errFilesystemReleased) {
 					continue

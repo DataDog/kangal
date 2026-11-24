@@ -1739,3 +1739,21 @@ func (i fwStatInfo) ModTime() time.Time {
 }
 func (i fwStatInfo) IsDir() bool { return false }
 func (i fwStatInfo) Sys() any    { return &i.stat }
+
+// A symbolic link whose link text Kangal could not read gives a symlink
+// object with a null symlink_target and the reason in symlink_target_error.
+func TestFirewallFileObjectSymlinkTargetError(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "pf.conf")
+	if err := os.Symlink("target", link); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := firewallFileObject(link, collection.FileSourceFstatat, info, "", collection.SymlinkTargetChangedAfterLstat)
+	if object["object_type"] != "symlink" || object["symlink_target"] != nil || object["symlink_target_error"] != "changed after lstat" {
+		t.Errorf("object_type, symlink_target, symlink_target_error = %#v, %#v, %#v; want symlink, nil, changed after lstat",
+			object["object_type"], object["symlink_target"], object["symlink_target_error"])
+	}
+}

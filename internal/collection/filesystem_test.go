@@ -813,3 +813,35 @@ func TestRunFilesystemAccess(t *testing.T) {
 		t.Errorf("Filesystem(ide_automation) = %#v, want %#v", got, handle)
 	}
 }
+
+// A walker symlink object with no link text has symlink_target_error: the
+// readlink error that the walker recorded, or "not read".
+func TestFilesystemCandidateSymlinkTargetError(t *testing.T) {
+	metadata, err := NewFilesystemMetadata("getattrlistbulk", FileIdentity{Device: 1, Inode: 2}, 5, 0,
+		FilesystemMetadataDevice|FilesystemMetadataInode|FilesystemMetadataObjectType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := NewFilesystemCandidateWithMetadata("/Users/alice", "/Users/alice/link", fs.ModeSymlink, metadata, "",
+		"readlink: permission denied", []FilesystemInterest{FilesystemInterestTimeline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := candidate.ObservationData()["metadata"].(map[string]any)
+	if object["object_type"] != "symlink" || object["symlink_target"] != nil || object["symlink_target_error"] != SymlinkTargetNotRead {
+		t.Errorf("without a readlink error: object_type, symlink_target, symlink_target_error = %#v, %#v, %#v; want symlink, nil, not read",
+			object["object_type"], object["symlink_target"], object["symlink_target_error"])
+	}
+	object = candidate.WithSymlinkTargetError("permission denied").ObservationData()["metadata"].(map[string]any)
+	if object["symlink_target_error"] != "permission denied" {
+		t.Errorf("symlink_target_error = %#v, want the readlink error", object["symlink_target_error"])
+	}
+	linked, err := NewFilesystemCandidateWithMetadata("/Users/alice", "/Users/alice/link", fs.ModeSymlink, metadata, "target", "",
+		[]FilesystemInterest{FilesystemInterestTimeline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := linked.ObservationData()["metadata"].(map[string]any)["symlink_target_error"]; ok {
+		t.Errorf("a link with link text has symlink_target_error")
+	}
+}

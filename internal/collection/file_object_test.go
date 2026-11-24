@@ -343,3 +343,21 @@ func TestEvidenceHasTheFileObjectKeys(t *testing.T) {
 		t.Errorf("Evidence() path, source, modified_time_raw = %#v, %#v, %#v", evidence["path"], evidence["source"], evidence["modified_time_raw"])
 	}
 }
+
+func TestSymlinkTargetErrorText(t *testing.T) {
+	readErr := errors.New("readlink /x: permission denied")
+	changed := errors.New("link changed")
+	for _, test := range []struct {
+		readlinkErr, changed error
+		want                 string
+	}{
+		{want: ""},
+		{readlinkErr: readErr, want: "readlink /x: permission denied"},
+		{changed: changed, want: SymlinkTargetChangedAfterLstat},
+		{readlinkErr: readErr, changed: changed, want: SymlinkTargetChangedAfterLstat},
+	} {
+		if got := SymlinkTargetErrorText(test.readlinkErr, test.changed); got != test.want {
+			t.Errorf("SymlinkTargetErrorText(%v, %v) = %q, want %q", test.readlinkErr, test.changed, got, test.want)
+		}
+	}
+}

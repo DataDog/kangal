@@ -51,6 +51,9 @@ type firewallRead struct {
 	source string
 	raw    []byte
 	target string
+	// targetErr is the symlink_target_error of a symbolic link whose
+	// readlink failed.
+	targetErr string
 	// stage and err describe a failure: stage is "stat" or "read".
 	stage string
 	err   error
@@ -142,7 +145,10 @@ func readFirewallEntry(dir *os.File, name string) firewallRead {
 	case baseline.Mode()&fs.ModeSymlink != 0:
 		target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, name, baseline)
 		if err := errors.Join(changed, readlinkErr); err != nil {
-			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err}
+			return firewallRead{
+				state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err,
+				targetErr: collection.SymlinkTargetErrorText(readlinkErr, changed),
+			}
 		}
 		return firewallRead{state: firewallReadSymlink, info: baseline, source: collection.FileSourceFstatat, target: target}
 	case baseline.Mode().IsRegular():
@@ -161,9 +167,10 @@ func readFirewallEntry(dir *os.File, name string) firewallRead {
 
 // firewallFileObject returns the file metadata object of the file at path.
 // info is its stat, which source names, and target is the link target of a
-// symbolic link. A nil info gives a not_observed object.
-func firewallFileObject(path, source string, info fs.FileInfo, target string) map[string]any {
-	return collection.FileObjectFromInfo(path, source, info, collection.FileObjectOptions{SymlinkTarget: target})
+// symbolic link, or targetErr the reason that the link text is missing. A
+// nil info gives a not_observed object.
+func firewallFileObject(path, source string, info fs.FileInfo, target, targetErr string) map[string]any {
+	return collection.FileObjectFromInfo(path, source, info, collection.FileObjectOptions{SymlinkTarget: target, SymlinkTargetError: targetErr})
 }
 
 // firewallModifiedTime returns the modification time of info when it is in

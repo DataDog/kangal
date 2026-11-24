@@ -1298,8 +1298,13 @@ func TestConnectedDevicesDisplayHistoryRejectsSymlink(t *testing.T) {
 	if !cdHasSourceFailure(recs, linkPath) {
 		t.Fatalf("expected collection_error for symlinked display-history plist, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	if rec, ok := cdSourceEvidence(recs, linkPath); !ok || rec.Data["integrity_issues"] == nil {
+	rec, ok := cdSourceEvidence(recs, linkPath)
+	if !ok || rec.Data["integrity_issues"] == nil {
 		t.Fatalf("source_evidence missing integrity_issues: %v", rec.Data)
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	if file["object_type"] != "symlink" || file["symlink_target"] != realPath {
+		t.Errorf("file object_type, symlink_target = %#v, %#v; want symlink and the link text %s", file["object_type"], file["symlink_target"], realPath)
 	}
 }
 

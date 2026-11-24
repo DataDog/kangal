@@ -364,6 +364,35 @@ func TestSafariExtensionsDecodeFailureKeepsBytes(t *testing.T) {
 	}
 }
 
+// A symbolic link entry of the Extensions directory gives a symlink object
+// with its link text. The module does not follow it.
+func TestSafariExtensionsDirectoryLinkEntryKeepsLinkText(t *testing.T) {
+	home := t.TempDir()
+	writeSafariFile(t, home, "Safari/Extensions/Extensions.plist", "not a plist")
+	target := filepath.Join(home, "elsewhere.safariextz")
+	link := filepath.Join(home, "Library", "Safari", "Extensions", "evil.safariextz")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	withSafariHomes(t, home)
+
+	recs, _ := collectValid(t, extensionsModule{})
+	var found bool
+	for _, r := range recs {
+		if r.Data["name"] != "evil.safariextz" {
+			continue
+		}
+		found = true
+		file := browsertest.RequireFileObject(t, r.Data["file"], link, collection.FileSourceFstatat, "symlink")
+		if file["symlink_target"] != target {
+			t.Errorf("file.symlink_target = %#v, want %s", file["symlink_target"], target)
+		}
+	}
+	if !found {
+		t.Fatalf("no directory entry record for the link entry: %v", recs)
+	}
+}
+
 func TestSafariNotificationsDecodeFailureKeepsBytes(t *testing.T) {
 	home := t.TempDir()
 	content := "not a plist \x00\x01"

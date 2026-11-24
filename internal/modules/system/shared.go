@@ -48,8 +48,8 @@ type fileMetadata struct {
 	OwnerGroup string
 	SHA1       string
 	Symlink    string
-	// SymlinkError is the Readlink error of a symbolic link. Only
-	// buildFileMetadataSame sets it.
+	// SymlinkError is the Readlink failure of a symbolic link: the error
+	// text, or "changed after lstat".
 	SymlinkError string
 	Hostname     string
 	// Source is the stat that produced info, as a collection.FileSource
@@ -63,15 +63,14 @@ type fileMetadata struct {
 // buildFileMetadata returns the metadata of fi, the Lstat of path. For a
 // symbolic link, Symlink is the target that safefile.ReadlinkSame read.
 // When the Readlink fails, or the path is not the same link after it,
-// Symlink is empty and the debug log keeps the error.
+// Symlink is empty and SymlinkError gives the reason.
 func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
 	meta, changed := buildFileMetadataSame(path, fi)
 	if changed != nil {
-		log.Debug().Err(changed).Str("path", path).Msg("system: symbolic link changed after lstat; symlink_target absent in record")
+		log.Debug().Err(changed).Str("path", path).Msg("system: symbolic link changed after lstat; symlink_target null in record")
 	}
 	if meta.SymlinkError != "" {
-		log.Debug().Str("error", meta.SymlinkError).Str("path", path).Msg("system: readlink failed; symlink_target absent in record")
-		meta.SymlinkError = ""
+		log.Debug().Str("error", meta.SymlinkError).Str("path", path).Msg("system: readlink failed; symlink_target null in record")
 	}
 	return meta
 }
@@ -80,8 +79,8 @@ func buildFileMetadata(path string, fi os.FileInfo) fileMetadata {
 // a symbolic link, it reads the target with safefile.ReadlinkSame: Symlink
 // is the target, or SymlinkError is the Readlink error. When the path is
 // not the same symbolic link after the Readlink, changed wraps
-// safefile.ErrLinkChanged and both fields are empty: the caller must record
-// opened_file_mismatch.
+// safefile.ErrLinkChanged, Symlink is empty and SymlinkError is
+// "changed after lstat": the caller must record opened_file_mismatch.
 func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, changed error) {
 	meta = fileMetadata{
 		Path:    path,
@@ -116,9 +115,7 @@ func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, chan
 	if fi.Mode()&os.ModeSymlink != 0 {
 		var readlinkErr error
 		meta.Symlink, readlinkErr, changed = safefile.ReadlinkSame(path, fi)
-		if readlinkErr != nil {
-			meta.SymlinkError = readlinkErr.Error()
-		}
+		meta.SymlinkError = collection.SymlinkTargetErrorText(readlinkErr, changed)
 	}
 
 	meta.Hostname = cachedHostname()

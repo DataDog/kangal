@@ -277,7 +277,7 @@ Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed
 
 **Source:** Plist-path `Lstat` and owner lookup
 
-Only for a plist path that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is absent and the record has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
+Only for a plist path that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is `"changed after lstat"` and the record has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
 
 ## Retention period
 

@@ -46,6 +46,31 @@ type FileObjectOptions struct {
 	SymlinkTargetError string
 }
 
+// symlink_target_error values that are not a readlink error text.
+const (
+	// SymlinkTargetChangedAfterLstat is the symlink_target_error of a link
+	// that was not the same link after the readlink.
+	SymlinkTargetChangedAfterLstat = "changed after lstat"
+	// SymlinkTargetNotRead is the symlink_target_error of a link whose text
+	// the module does not read.
+	SymlinkTargetNotRead = "not read"
+)
+
+// SymlinkTargetErrorText returns the symlink_target_error of a readlink
+// that safefile.ReadlinkSame or safefile.ReadlinkSameAt returned: "changed
+// after lstat" when changed is not nil, otherwise the readlink error text.
+// It is empty when the readlink succeeded.
+func SymlinkTargetErrorText(readlinkErr, changed error) string {
+	switch {
+	case changed != nil:
+		return SymlinkTargetChangedAfterLstat
+	case readlinkErr != nil:
+		return readlinkErr.Error()
+	default:
+		return ""
+	}
+}
+
 const fileObjectCapacity = 28
 
 // FileObject returns the file metadata object for one stat result. Every key
