@@ -492,9 +492,12 @@ type tccTableResult struct {
 // sourceErr is set when the database is a failed source (OUT-7): the text of
 // its collection_error record and source_errors entry.
 type tccScopeOutcome struct {
-	scope       tccGrantsScope
-	state       string
-	linkTarget  string
+	scope      tccGrantsScope
+	state      string
+	linkTarget string
+	// file is the file metadata object of a database path that is a
+	// symbolic link (the fstatat and the readlink), otherwise nil.
+	file        map[string]any
 	acquisition *tccGrantsAcquisition
 	errors      []string
 	sourceErr   string
@@ -695,7 +698,7 @@ func (tccGrantsModule) emitCollectionError(failure tccSourceFailure, stats *tccG
 
 // tccEnvelopePath is the record envelope's source path: the database path's
 // 4 KiB preview. Every record that uses it also carries the full path in
-// data (path, or source_metadata.path on rows, which exist only for a path
+// data (path, or file.path on rows, which exist only for a path
 // the module could open), so the envelope keeps only the preview.
 func tccEnvelopePath(path string) string {
 	preview, _ := tccPreview(path)
@@ -1110,11 +1113,15 @@ func (m tccGrantsModule) collectScope(
 		// resolved target is never read under this contract.
 		outcome.state = tccSymlinkRefused
 		outcome.failSource("the module refused acquisition because the database path is a symlink and it does not follow symlinks")
+		var linkOptions collection.FileObjectOptions
 		if target, rlErr := tccReadlink(ctx, scope.path); rlErr == nil {
 			outcome.linkTarget = target
+			linkOptions.SymlinkTarget = target
 		} else {
 			outcome.errors = append(outcome.errors, "readlink: "+rlErr.Error())
+			linkOptions.SymlinkTargetError = rlErr.Error()
 		}
+		outcome.file = collection.FileObjectFromInfo(scope.path, collection.FileSourceFstatat, fi, linkOptions)
 		// The symlink target is durable record evidence, never a log
 		// field: it can name an arbitrary private location.
 		log.Debug().
@@ -1131,21 +1138,21 @@ func (m tccGrantsModule) collectScope(
 
 	// Rows are emitted as they are read, so memory holds one row, not the
 	// database. The scope outcome still comes last.
-	var sourceMetadata, acqMap, stagedFiles map[string]any
+	var databaseFile, acqMap, stagedFiles map[string]any
 	var emitErr error
 	emitRow := func(acq *tccGrantsAcquisition, table string, row, columnNames, columnValues map[string]any) error {
 		if ctx.Err() != nil {
 			return errTCCRowsInterrupted
 		}
 		if acqMap == nil {
-			sourceMetadata = buildFileMetadata(scope.path, fi).withSource(collection.FileSourceFstatat).toMap()
+			databaseFile = buildFileMetadata(scope.path, fi).withSource(collection.FileSourceFstatat).toMap()
 			// The table inventory is per-scope evidence: it stays on the
 			// scope outcome and is never multiplied onto row records.
 			acqMap = acq.toMap()
 			delete(acqMap, "tables")
 			stagedFiles = maps.Clone(acq.StagedFiles)
 		}
-		if err := m.emitGrant(collectedAt, snapshot, scope, table, row, columnNames, columnValues, sourceMetadata, acqMap, stagedFiles, &outcome, fn); err != nil {
+		if err := m.emitGrant(collectedAt, snapshot, scope, table, row, columnNames, columnValues, databaseFile, acqMap, stagedFiles, &outcome, fn); err != nil {
 			emitErr = err
 			return err
 		}
@@ -1304,8 +1311,8 @@ func (m tccGrantsModule) finishScope(
 			data["username_resolution_error"] = outcome.scope.usernameError
 		}
 	}
-	if outcome.linkTarget != "" {
-		data["symlink_target"] = outcome.linkTarget
+	if outcome.file != nil {
+		data["file"] = outcome.file
 	}
 	if outcome.acquisition != nil {
 		data["acquisition"] = outcome.acquisition.toMap()
@@ -1790,7 +1797,7 @@ func (m tccGrantsModule) emitGrant(
 	row map[string]any,
 	columnNames map[string]any,
 	columnValues map[string]any,
-	sourceMetadata map[string]any,
+	databaseFile map[string]any,
 	acquisition map[string]any,
 	stagedFiles map[string]any,
 	outcome *tccScopeOutcome,
@@ -1842,7 +1849,7 @@ func (m tccGrantsModule) emitGrant(
 		// Every other table is emitted verbatim: grant labels apply only to
 		// grant rows.
 		data["evidence_kind"] = "tcc_table_row"
-		data["source_metadata"] = maps.Clone(sourceMetadata)
+		data["file"] = maps.Clone(databaseFile)
 		data["acquisition"] = maps.Clone(acquisition)
 		outcome.tableRows++
 		rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
@@ -1855,7 +1862,7 @@ func (m tccGrantsModule) emitGrant(
 	data["allowed_label"] = tccAllowedLabel(columns["allowed"])
 	data["auth_reason_label"] = tccReasonLabel(columns["auth_reason"])
 	data["client_type_label"] = tccClientLabel(columns["client_type"])
-	data["source_metadata"] = maps.Clone(sourceMetadata)
+	data["file"] = maps.Clone(databaseFile)
 	data["acquisition"] = maps.Clone(acquisition)
 
 	outcome.grantRows++

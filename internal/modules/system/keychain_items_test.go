@@ -53,7 +53,7 @@ func TestKeychainItemsVerticalSliceAllModernClasses(t *testing.T) {
 	modified := time.Date(2026, 8, 11, 11, 33, 52, 0, time.UTC)
 	stores := []keychainStore{{
 		Path: "/Users/analyst/Library/Keychains/locked.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/locked.keychain-db",
-		Username: "analyst", UID: 502, Metadata: map[string]any{"mode": "0644"},
+		Username: "analyst", UID: 502, File: map[string]any{"mode": uint32(0o100644)},
 	}}
 	items := map[string]map[string]any{
 		"generic_password":  {"class": "genp", "acct": "account", "svce": "service", "mdat": modified, "dynamic": "preserved", "dynamic_dict": map[string]any{"nested": uint64(7)}},
@@ -811,6 +811,24 @@ func TestAddKeychainCandidatePreservesSymlinkAliases(t *testing.T) {
 	if stores[0].Aliases[1]["is_symlink"] != true {
 		t.Fatalf("symlink alias metadata = %#v", stores[0].Aliases[1])
 	}
+	aliasFile, _ := stores[0].Aliases[1]["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "aliases[1].file", aliasFile, "symlink_target")
+	if aliasFile["path"] != alias || aliasFile["object_type"] != "symlink" || aliasFile["symlink_target"] != target {
+		t.Errorf("aliases[1].file = %#v, want the lstat object of the symlink %s", aliasFile, alias)
+	}
+	resolvedFile, _ := stores[0].Aliases[1]["resolved_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "aliases[1].resolved_file", resolvedFile)
+	if resolvedFile["path"] != canonicalPath(target) || resolvedFile["object_type"] != "regular" {
+		t.Errorf("aliases[1].resolved_file = %#v, want the object of the resolved target", resolvedFile)
+	}
+	if _, ok := stores[0].Aliases[1]["metadata"]; ok {
+		t.Errorf("aliases[1].metadata = %#v, want the object only in file", stores[0].Aliases[1]["metadata"])
+	}
+	regularFile, _ := stores[0].Aliases[0]["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "aliases[0].file", regularFile)
+	if regularFile["path"] != target || regularFile["object_type"] != "regular" {
+		t.Errorf("aliases[0].file = %#v, want the lstat object of %s", regularFile, target)
+	}
 }
 
 func TestAddKeychainCandidateRejectsUnsafeTargets(t *testing.T) {
@@ -864,8 +882,18 @@ func TestAddKeychainCandidateSurfacesAncestorSymlink(t *testing.T) {
 	if issue != nil || len(stores) != 1 {
 		t.Fatalf("issue=%#v stores=%#v", issue, stores)
 	}
-	if !stores[0].WasSymlink || stores[0].ResolvedPath == candidate || stores[0].Metadata["resolved_target"] == nil {
+	if !stores[0].WasSymlink || stores[0].ResolvedPath == candidate || stores[0].ResolvedFile == nil {
 		t.Fatalf("ancestor symlink metadata = %#v", stores[0])
+	}
+	assertSystemFileObjectKeys(t, "store file", stores[0].File)
+	assertSystemFileObjectKeys(t, "store resolved file", stores[0].ResolvedFile)
+	if stores[0].ResolvedFile["path"] != stores[0].ResolvedPath {
+		t.Errorf("resolved file path = %v, want %s", stores[0].ResolvedFile["path"], stores[0].ResolvedPath)
+	}
+	for _, key := range []string{"resolved_path", "resolved_target"} {
+		if value, ok := stores[0].File[key]; ok {
+			t.Errorf("file[%q] = %#v, want no extra key inside the file object", key, value)
+		}
 	}
 }
 
@@ -887,9 +915,10 @@ func TestInspectKeychainEntrySurfacesDirectorySymlink(t *testing.T) {
 	if candidate != "" || len(issues) != 1 || issues[0].Kind != "unsupported" {
 		t.Fatalf("candidate=%q issues=%#v", candidate, issues)
 	}
-	if issues[0].Metadata["symlink_target"] == "" {
-		t.Fatalf("symlink metadata = %#v", issues[0].Metadata)
+	if issues[0].File["symlink_target"] != target {
+		t.Fatalf("symlink metadata = %#v", issues[0].File)
 	}
+	assertSystemFileObjectKeys(t, "issue file", issues[0].File, "symlink_target")
 }
 
 func keychainStatus(t *testing.T, records []types.Record) types.Record {
@@ -997,16 +1026,16 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 	aliases := []map[string]any{{"path": "/Users/analyst/Library/Keychains/alias.keychain-db"}}
 	openStore := keychainStore{
 		Path: "/Users/analyst/Library/Keychains/login.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/login.keychain-db",
-		Username: "analyst", UID: 502, Metadata: metadata, Aliases: aliases, Provenance: []string{"configured_search_list"},
+		Username: "analyst", UID: 502, File: metadata, Aliases: aliases, Provenance: []string{"configured_search_list"},
 	}
 	cleanStore := keychainStore{
 		Path: "/Users/analyst/Library/Keychains/other.keychain-db", ResolvedPath: "/Users/analyst/Library/Keychains/other.keychain-db",
-		Username: "analyst", UID: 502, Metadata: metadata, Aliases: aliases, Provenance: []string{"filesystem_discovery"},
+		Username: "analyst", UID: 502, File: metadata, Aliases: aliases, Provenance: []string{"filesystem_discovery"},
 	}
 	unsupportedPath := "/Users/analyst/Library/Keychains/UUID/keychain-2.db"
 	fsRoot := "/Users/analyst/Library/Keychains"
 	issues := []keychainDiscoveryIssue{
-		{Kind: "unsupported", Stage: "filesystem_discovery", Path: unsupportedPath, Username: "analyst", UID: 502, Message: "outside the collection path", Metadata: metadata},
+		{Kind: "unsupported", Stage: "filesystem_discovery", Path: unsupportedPath, Username: "analyst", UID: 502, Message: "outside the collection path", File: metadata},
 		{Kind: "error", Stage: "filesystem_discovery", Path: fsRoot, Username: "analyst", UID: 502, Message: "operation not permitted", Source: fsRoot},
 	}
 	m := keychainTestModule(t, []keychainStore{openStore, cleanStore}, issues, func(context.Context, string, keychainItemClass, keychainQueryPolicy) (keychainQueryResult, error) {
@@ -1034,8 +1063,11 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 		if record.Data["source_user_uid"] != uint64(502) {
 			t.Errorf("source_user_uid = %#v, want 502", record.Data["source_user_uid"])
 		}
-		if !reflect.DeepEqual(record.Data["source_store_metadata"], metadata) {
-			t.Errorf("source_store_metadata = %#v", record.Data["source_store_metadata"])
+		if !reflect.DeepEqual(record.Data["file"], metadata) {
+			t.Errorf("file = %#v", record.Data["file"])
+		}
+		if value, ok := record.Data["source_store_metadata"]; ok {
+			t.Errorf("source_store_metadata = %#v, want the object only in file", value)
 		}
 		if !reflect.DeepEqual(record.Data["source_store_aliases"], aliases) {
 			t.Errorf("source_store_aliases = %#v", record.Data["source_store_aliases"])
@@ -1077,8 +1109,8 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 		if _, ok := data["source_username"]; ok || data["source_user_uid"] != uint64(502) || data["discovery_stage"] != "filesystem_discovery" {
 			t.Errorf("excluded_entry data = %#v, want source_user_uid and discovery_stage and no source_username", data)
 		}
-		if !reflect.DeepEqual(data["source_store_metadata"], metadata) {
-			t.Errorf("source_store_metadata = %#v", data["source_store_metadata"])
+		if !reflect.DeepEqual(data["file"], metadata) {
+			t.Errorf("file = %#v", data["file"])
 		}
 	})
 	t.Run("discovery source", func(t *testing.T) {

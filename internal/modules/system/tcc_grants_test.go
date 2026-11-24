@@ -495,8 +495,13 @@ func TestTCCDynamicColumns(t *testing.T) {
 			t.Errorf("outcome acquisition tables = %v, want access and unrelated_table listed", tables)
 		}
 	}
-	if pathGrant["source_metadata"] == nil {
-		t.Error("source_metadata missing from grant record")
+	if value, ok := pathGrant["source_metadata"]; ok {
+		t.Errorf("source_metadata = %#v, want the object only in file", value)
+	}
+	grantFile, _ := pathGrant["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "grant file", grantFile)
+	if grantFile["source"] != "fstatat" || grantFile["object_type"] != "regular" {
+		t.Errorf("grant file = %#v, want the fstatat object of the database", grantFile)
 	}
 
 	if bundleGrant["client_type_label"] != "bundle_id" {
@@ -585,8 +590,14 @@ func TestTCCScopeAdmission(t *testing.T) {
 		if outcome.linkTarget != target {
 			t.Errorf("linkTarget = %q, want %q", outcome.linkTarget, target)
 		}
-		if got := tccRecords(records, "tcc_scope_outcome")[0].Data["symlink_target"]; got != target {
-			t.Errorf("scope outcome symlink_target = %v, want %q", got, target)
+		outcomeData := tccRecords(records, "tcc_scope_outcome")[0].Data
+		if value, ok := outcomeData["symlink_target"]; ok {
+			t.Errorf("scope outcome symlink_target = %v, want the target only in file", value)
+		}
+		file, _ := outcomeData["file"].(map[string]any)
+		assertSystemFileObjectKeys(t, "scope outcome file", file, "symlink_target")
+		if file["symlink_target"] != target || file["path"] != link || file["source"] != "fstatat" || file["object_type"] != "symlink" {
+			t.Errorf("scope outcome file = %#v, want the fstatat object of the link with target %q", file, target)
 		}
 		if grants := tccRecords(records, "tcc_grant"); len(grants) != 0 {
 			t.Errorf("grant records = %d, want 0 for refused scope", len(grants))
