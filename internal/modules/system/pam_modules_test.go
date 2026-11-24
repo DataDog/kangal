@@ -1123,7 +1123,11 @@ func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
 		{"modified Apple file", func(string) (collection.AppleSignatureResult, error) { return modified, nil }, false, true, "invalid", modified.Diagnostic, 0},
 		{"verification failed", func(string) (collection.AppleSignatureResult, error) {
 			return collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}, errors.New("fixture verify timeout")
-		}, nil, false, nil, nil, 1},
+		}, nil, false, "unknown", nil, 1},
+		// A failed check keeps the codesign output that Kangal read.
+		{"verification output truncated", func(string) (collection.AppleSignatureResult, error) {
+			return collection.AppleSignatureResult{Status: "unknown", Diagnostic: "partial codesign output", SignatureValid: &valid, Error: "fixture output truncated"}, errors.New("fixture output truncated")
+		}, nil, false, "unknown", "partial codesign output", 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1146,6 +1150,12 @@ func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
 			}
 			if got := d["platform_signature_diagnostic"]; got != test.diagnostic {
 				t.Errorf("platform_signature_diagnostic = %v, want %v", got, test.diagnostic)
+			}
+			if got, present := d["platform_signature_error"]; present != (test.issues > 0) {
+				t.Errorf("platform_signature_error = %v (present %v), want present %v", got, present, test.issues > 0)
+			}
+			if d["evidence_partial"] != nil {
+				t.Errorf("evidence_partial = %v, want absent for a failed enrichment", d["evidence_partial"])
 			}
 			if !reflect.DeepEqual(d["signing"].(map[string]any)["authorities"], []string{"Software Signing"}) {
 				t.Errorf("signing = %v, want the displayed authorities", d["signing"])

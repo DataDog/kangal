@@ -834,6 +834,9 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 		if verified.Diagnostic != "" {
 			data["platform_signature_diagnostic"] = verified.Diagnostic
 		}
+		if verified.Error != "" {
+			data["platform_signature_error"] = verified.Error
+		}
 	}
 	return data, reference.Identity, nil
 }
@@ -843,7 +846,8 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 // pass codesign --verify -R=anchor apple. A failed verification is enrichment
 // (R20): it gives an issue, does not set partial, and leaves the value
 // unknown. verified is the codesign --verify result, and is empty when Kangal
-// did not run the check or the check failed.
+// did not run the check. After a failed check, verified has status unknown,
+// the codesign output that Kangal read and the error.
 func (r *pamRun) platformSigned(ctx context.Context, reference collection.FileReference, authorities []string) (platform bool, verified collection.AppleSignatureResult, known bool, err error) {
 	if !isPlatformSigner(authorities) {
 		return false, collection.AppleSignatureResult{}, true, nil
@@ -854,7 +858,8 @@ func (r *pamRun) platformSigned(ctx context.Context, reference collection.FileRe
 	}
 	if failure := serviceResultError(verifyErr, verified.Error); failure != nil {
 		r.enrichmentFailed(reference.Path, failure)
-		return false, collection.AppleSignatureResult{}, false, nil
+		verified.Status, verified.Error = "unknown", failure.Error()
+		return false, verified, false, nil
 	}
 	return isVerifiedApple(verified), verified, true, nil
 }

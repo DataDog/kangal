@@ -60,7 +60,7 @@ Full Disk Access was not necessary on the tested host.
 | Observation | Suggests | Does not prove |
 |---|---|---|
 | A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
-| A loaded module has `platform_signed: false` (it does not satisfy `codesign --verify -R=anchor apple`), is ad hoc signed or has no signature. | A third-party or planted module. | That a process loaded it. |
+| A loaded module has `platform_signed: false` (it does not satisfy `codesign --verify -R=anchor apple`), has `signing.adhoc: true`, or has `signing.signed: false` and `signing.adhoc: false`. An ad hoc signed module and a module with no signature have no `platform_signed`. | A third-party or planted module. | That a process loaded it. |
 | A module with an Apple platform leaf name has `platform_signature_status: invalid`. | An Apple module that was changed after Apple signed it. | Who changed it, and that a process loaded it. |
 | A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
 | `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
@@ -243,7 +243,7 @@ The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and thei
 
 **Source:** Read result
 
-On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. Compare it with `content_original_length` to know how many bytes Kangal did not read.
+On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. The value is the larger of the size from the `fstat` of the open file and the number of bytes that Kangal read. It is a lower limit: the file can be larger, because the file grew during the read and Kangal stopped the read at the limit. Compare it with `content_original_length` to know the minimum number of bytes that Kangal did not read.
 
 ### `data.rule_count`
 
@@ -437,13 +437,13 @@ An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `sourc
 
 **Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
 
-`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display` and the chain is not validated there, so a self-signed certificate can have one of these names. Such a file is `false`. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. When the Apple anchor check failed, for example on a timeout, the key is absent. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
+`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display` and the chain is not validated there, so a self-signed certificate can have one of these names. Such a file is `false`. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. When the Apple anchor check failed, for example on a timeout, the key is absent and `platform_signature_status` is `unknown`. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
 
-### `data.platform_signature_status`, `data.platform_signature_diagnostic`
+### `data.platform_signature_status`, `data.platform_signature_diagnostic`, `data.platform_signature_error`
 
 **Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
 
-The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`. It is present only when `codesign` gave output. Both keys are present only when `platform_signed` comes from the Apple anchor check. They are absent for a leaf name that is not a platform name, because Kangal does not run the check. They are also absent when the check failed. Then the `collection_status` record has an issue of kind `enrichment`.
+The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. When the check failed, for example on a timeout, on `codesign` output that was too long, or on a file that changed during the check, the status is `unknown`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`, and also the output that Kangal read before a failed check. It is present only when `codesign` gave output. `platform_signature_error` is present only when the check failed, and has the error. A failed check does not set `partial` or `evidence_partial`, and the `collection_status` record has an issue of kind `enrichment`. The keys are present only for a module with a platform leaf name. They are absent for a leaf name that is not a platform name, because Kangal does not run the check.
 
 ### `data.policy_roots_count`
 
