@@ -131,19 +131,40 @@ func fwBaseOutputs(t *testing.T) map[string]fwCommand {
 	}
 }
 
-// fwRootOutputs adds the pfctl outputs of a run as root.
+// fwAltq is the stderr noise that macOS pfctl prints on every call.
+const fwAltq = "No ALTQ support in kernel\nALTQ related functions disabled\n"
+
+// fwAnchorFirewallRules is the -sr output of the 250.ApplicationFirewall
+// anchor in the form of a root run on macOS.
+const fwAnchorFirewallRules = "scrub in all fragment reassemble\n" +
+	"block drop in quick inet proto icmp all icmp-type echoreq\n" +
+	"block drop in quick inet6 proto ipv6-icmp all icmp6-type echoreq\n" +
+	"block drop in quick on lo0 inet proto icmp all icmp-type echoreq\n"
+
+// fwAnchors are the anchors of the -v -s Anchors output of a macOS host.
+var fwAnchors = []string{"com.apple", "com.apple/200.AirDrop", "com.apple/250.ApplicationFirewall"}
+
+// fwRootOutputs adds the pfctl outputs of a run as root. Each pfctl call
+// prints the ALTQ lines on stderr, as on macOS.
 func fwRootOutputs(t *testing.T) map[string]fwCommand {
 	t.Helper()
 	outputs := fwBaseOutputs(t)
 	pf := firewallPfctlPath
-	outputs[fwKey(pf, "-s", "info")] = fwCommand{stdout: fwPFInfo, stderr: "No ALTQ support in kernel\n"}
-	outputs[fwKey(pf, "-s", "References")] = fwCommand{stdout: "PID Process Name TOKEN TIMESTAMP\n"}
-	outputs[fwKey(pf, "-v", "-s", "Anchors")] = fwCommand{stdout: "com.apple\ncom.apple/200.AirDrop\n"}
-	outputs[fwKey(pf, "-a", "*", "-s", "rules")] = fwCommand{stdout: "anchor \"200.AirDrop/*\" all\n"}
-	outputs[fwKey(pf, "-a", "*", "-s", "nat")] = fwCommand{}
-	outputs[fwKey(pf, "-s", "Tables")] = fwCommand{stdout: "blocklist\nallowlist\n"}
-	outputs[fwKey(pf, "-t", "blocklist", "-T", "show")] = fwCommand{stdout: "   192.0.2.1\n"}
-	outputs[fwKey(pf, "-t", "allowlist", "-T", "show")] = fwCommand{stdout: "   198.51.100.7\n"}
+	outputs[fwKey(pf, "-s", "info")] = fwCommand{stdout: fwPFInfo, stderr: fwAltq}
+	outputs[fwKey(pf, "-s", "References")] = fwCommand{stdout: "PID Process Name TOKEN TIMESTAMP\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-v", "-s", "Anchors")] = fwCommand{stdout: "  com.apple\n  com.apple/200.AirDrop\n  com.apple/250.ApplicationFirewall\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-s", "rules")] = fwCommand{stdout: "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-s", "nat")] = fwCommand{stdout: "nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-s", "Tables")] = fwCommand{stdout: "blocklist\nallowlist\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-t", "blocklist", "-T", "show")] = fwCommand{stdout: "   192.0.2.1\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-t", "allowlist", "-T", "show")] = fwCommand{stdout: "   198.51.100.7\n", stderr: fwAltq}
+	for _, anchor := range fwAnchors {
+		outputs[fwKey(pf, "-a", anchor, "-s", "rules")] = fwCommand{stderr: fwAltq}
+		outputs[fwKey(pf, "-a", anchor, "-s", "nat")] = fwCommand{stderr: fwAltq}
+		outputs[fwKey(pf, "-a", anchor, "-s", "Tables")] = fwCommand{stderr: fwAltq}
+	}
+	outputs[fwKey(pf, "-a", "com.apple", "-s", "rules")] = fwCommand{stdout: "anchor \"200.AirDrop/*\" all\nanchor \"250.ApplicationFirewall/*\" all\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-a", "com.apple/250.ApplicationFirewall", "-s", "rules")] = fwCommand{stdout: fwAnchorFirewallRules, stderr: fwAltq}
 	return outputs
 }
 
@@ -295,9 +316,11 @@ func TestFirewallHappyPath(t *testing.T) {
 	wantKinds := []string{"pf_config_file", "pf_config_file", "alf_plist",
 		"alf_query", "alf_query", "alf_query", "alf_query", "alf_query",
 		"alf_app_rule", "alf_app_rule", "alf_app_rule",
-		"pf_query", "pf_query", "pf_query", "pf_query", "pf_query", "pf_query", "pf_query", "pf_query",
-		collection.StatusRecordKind,
 	}
+	for range 8 + 3*len(fwAnchors) {
+		wantKinds = append(wantKinds, "pf_query")
+	}
+	wantKinds = append(wantKinds, collection.StatusRecordKind)
 	if got := fwKinds(recs); !slices.Equal(got, wantKinds) {
 		t.Fatalf("record kinds = %v\nwant %v", got, wantKinds)
 	}
@@ -361,18 +384,32 @@ func TestFirewallHappyPath(t *testing.T) {
 	if pf[0].Data["pf_status"] != "Enabled" || pf[0].Data["pf_enabled_duration"] != "0 days 00:02:03" {
 		t.Errorf("pfctl -s info record = %#v", pf[0].Data)
 	}
-	if pf[0].Data["pfctl_stderr"] != "No ALTQ support in kernel\n" {
+	if pf[0].Data["pfctl_stderr"] != fwAltq {
 		t.Errorf("pfctl stderr = %#v, want the ALTQ line kept", pf[0].Data["pfctl_stderr"])
 	}
 	if pf[6].Data["table"] != "blocklist" || !slices.Equal(pf[6].Data["arguments"].([]string), []string{"-t", "blocklist", "-T", "show"}) {
 		t.Errorf("first table record = %#v", pf[6].Data)
 	}
+	if pf[3].Data["anchor"] != nil || !slices.Equal(pf[3].Data["arguments"].([]string), []string{"-s", "rules"}) {
+		t.Errorf("main rules record = %#v, want -s rules and no anchor", pf[3].Data)
+	}
+	for i, anchor := range fwAnchors {
+		for j, query := range []string{"rules", "nat", "tables"} {
+			rec := pf[8+3*i+j]
+			if rec.Data["query"] != query || rec.Data["anchor"] != anchor || rec.Data["arguments"].([]string)[1] != anchor {
+				t.Errorf("anchor query %s %s = %#v", anchor, query, rec.Data)
+			}
+		}
+	}
+	if got := pf[8+3*2].Data["pfctl_output"]; got != fwAnchorFirewallRules {
+		t.Errorf("250.ApplicationFirewall rules output = %#v, want %#v", got, fwAnchorFirewallRules)
+	}
 
 	status := requireStatus(t, recs, collection.TerminationCompleted)
 	fwRequireCounters(t, status, map[string]int{
-		"pf_config_files_emitted": 2, "pf_queries_emitted": 8, "alf_queries_emitted": 5,
+		"pf_config_files_emitted": 2, "pf_queries_emitted": 8 + 3*len(fwAnchors), "alf_queries_emitted": 5,
 		"alf_app_rules_emitted": 3, "alf_plists_emitted": 1, "artifacts_excluded": 1,
-		"pf_references_excluded": 1, "pf_queries_skipped": 0, "alf_queries_unparsed_count": 0,
+		"pf_references_excluded": 1, "pf_queries_skipped": 0, "pf_anchors_skipped": 0, "alf_queries_unparsed_count": 0,
 	})
 	if fwPartial(status) {
 		t.Errorf("partial = true, want false; status %#v", status.Data)
@@ -544,6 +581,16 @@ func TestFirewallReferences(t *testing.T) {
 			[]string{"collected"}, []string{"load_anchor"}, 2, 0},
 		{"table files", "table <bad> persist file \"{dir}/t1\" file \"{dir}/t2\"\n", map[string]string{"t1": "192.0.2.1\n", "t2": "192.0.2.2\n"},
 			[]string{"collected", "collected"}, []string{"table_file", "table_file"}, 3, 0},
+		{"include with single quotes", "include '{dir}/a.conf'\n", map[string]string{"a.conf": "# empty\n"},
+			[]string{"collected"}, []string{"include"}, 2, 0},
+		{"load anchor with single quotes", "load anchor 'x' from '{dir}/b.conf'\n", map[string]string{"b.conf": "\n"},
+			[]string{"collected"}, []string{"load_anchor"}, 2, 0},
+		{"table file with single quotes", "table <bad> persist file '{dir}/t1'\n", map[string]string{"t1": "192.0.2.1\n"},
+			[]string{"collected"}, []string{"table_file"}, 2, 0},
+		{"table with a trailing comment", "table <bad> { 192.0.2.1 } # file \"{dir}/t1\"\n", map[string]string{"t1": "192.0.2.1\n"},
+			nil, nil, 1, 0},
+		{"hash in a quoted path", "include \"{dir}/a#b.conf\" # comment\n", map[string]string{"a#b.conf": "\n"},
+			[]string{"collected"}, []string{"include"}, 2, 0},
 		{"commented line", "# include \"{dir}/a.conf\"\n   # load anchor x from \"{dir}/a.conf\"\n", map[string]string{"a.conf": "\n"},
 			nil, nil, 1, 0},
 		{"relative path", "include \"rules/a.conf\"\n", nil,
@@ -820,7 +867,7 @@ func TestFirewallPfctlGate(t *testing.T) {
 func TestFirewallPfctlOutputWithError(t *testing.T) {
 	fwUsePaths(t)
 	outputs := fwRootOutputs(t)
-	outputs[fwKey(firewallPfctlPath, "-a", "*", "-s", "rules")] = fwCommand{
+	outputs[fwKey(firewallPfctlPath, "-s", "rules")] = fwCommand{
 		stdout: "anchor \"x\" all\n", stderr: "pfctl: warning\n",
 		err: fmt.Errorf("/sbin/pfctl: %w; stderr: pfctl: warning", fwExitError(t)),
 	}
@@ -832,7 +879,7 @@ func TestFirewallPfctlOutputWithError(t *testing.T) {
 	}
 	var rules types.Record
 	for _, r := range recordsByKind(recs, "pf_query") {
-		if r.Data["query"] == "rules" {
+		if r.Data["query"] == "rules" && r.Data["anchor"] == nil {
 			rules = r
 		}
 	}
@@ -1376,8 +1423,8 @@ func TestFirewallNonGatePFQueryFailure(t *testing.T) {
 	if !fwPartial(status) {
 		t.Error("partial = false, want true after a pfctl query with no output")
 	}
-	if n := len(recordsByKind(recs, "pf_query")); n != 5 {
-		t.Errorf("pf_query records = %d, want the 5 other queries", n)
+	if n := len(recordsByKind(recs, "pf_query")); n != 5+3*len(fwAnchors) {
+		t.Errorf("pf_query records = %d, want the 5 other queries and the anchor queries", n)
 	}
 }
 
@@ -1391,5 +1438,145 @@ func fwRequireIssueKinds(t *testing.T, status types.Record, want ...string) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("issue kinds = %v, want %v", got, want)
+	}
+}
+
+func TestFirewallPfctlStderrError(t *testing.T) {
+	fwUsePaths(t)
+	outputs := fwRootOutputs(t)
+	// pfctl -a '*' on macOS: the main ruleset, an error line on stderr, and
+	// exit 0.
+	outputs[fwKey(firewallPfctlPath, "-s", "rules")] = fwCommand{
+		stdout: "anchor \"com.apple/*\" all\n",
+		stderr: fwAltq + "pfctl: DIOCGETRULES: Invalid argument\n",
+	}
+	fwUseOutputs(t, outputs)
+	recs := fwStream(t)
+
+	if errs := recordsByKind(recs, collection.ErrorRecordKind); len(errs) != 0 {
+		t.Errorf("collection_error records = %d, want 0 when the command printed output", len(errs))
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	requireSourceError(t, status, "pfctl", "pfctl: DIOCGETRULES: Invalid argument")
+	if !fwPartial(status) {
+		t.Error("partial = false, want true after a pfctl error line on stderr")
+	}
+	errText, _ := status.Data["source_errors"].(map[string]string)
+	if strings.Contains(fmt.Sprint(errText), "ALTQ") {
+		t.Errorf("source_errors = %v, want no ALTQ noise", errText)
+	}
+}
+
+func TestFirewallPfctlAltqNoiseIsNotError(t *testing.T) {
+	fwHappyFixture(t)
+	recs := fwStream(t)
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	if fwPartial(status) {
+		t.Errorf("partial = true with only ALTQ lines on stderr; status %#v", status.Data)
+	}
+}
+
+func TestFirewallPfctlAnchorTables(t *testing.T) {
+	fwUsePaths(t)
+	outputs := fwRootOutputs(t)
+	pf := firewallPfctlPath
+	anchor := "com.apple/250.ApplicationFirewall"
+	outputs[fwKey(pf, "-a", anchor, "-s", "Tables")] = fwCommand{stdout: "inner\n", stderr: fwAltq}
+	outputs[fwKey(pf, "-a", anchor, "-t", "inner", "-T", "show")] = fwCommand{stdout: "   203.0.113.9\n", stderr: fwAltq}
+	fwUseOutputs(t, outputs)
+	recs := fwStream(t)
+
+	var found bool
+	for _, r := range recordsByKind(recs, "pf_query") {
+		if r.Data["query"] == "table_addresses" && r.Data["anchor"] == anchor {
+			found = true
+			if r.Data["table"] != "inner" || r.Data["pfctl_output"] != "   203.0.113.9\n" ||
+				!slices.Equal(r.Data["arguments"].([]string), []string{"-a", anchor, "-t", "inner", "-T", "show"}) {
+				t.Errorf("anchor table record = %#v", r.Data)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no table_addresses record for the anchor table")
+	}
+	if errs := recordsByKind(recs, collection.ErrorRecordKind); len(errs) != 0 {
+		t.Errorf("collection_error records = %#v, want none", errs)
+	}
+}
+
+func TestFirewallAnchorRunLimit(t *testing.T) {
+	fwUsePaths(t)
+	const anchors = 1400
+	var list strings.Builder
+	for i := range anchors {
+		fmt.Fprintf(&list, "a%04d\n", i)
+	}
+	calls := fwUseRunner(t, func(path string, args []string) fwCommand {
+		if path != firewallPfctlPath {
+			return fwCommand{}
+		}
+		switch {
+		case slices.Equal(args, []string{"-s", "info"}):
+			return fwCommand{stdout: fwPFInfo}
+		case slices.Equal(args, []string{"-v", "-s", "Anchors"}):
+			return fwCommand{stdout: list.String()}
+		}
+		return fwCommand{}
+	})
+	recs := fwStream(t)
+
+	queried := (maxFirewallToolRuns - len(firewallPFQueries)) / len(firewallPFAnchorQueries)
+	if n := calls.count(firewallPfctlPath); n != len(firewallPFQueries)+queried*len(firewallPFAnchorQueries) {
+		t.Errorf("pfctl runs = %d, want %d", n, len(firewallPFQueries)+queried*len(firewallPFAnchorQueries))
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	fwRequireCounters(t, status, map[string]int{"pf_anchors_skipped": anchors - queried})
+	if !fwPartial(status) {
+		t.Error("partial = false, want true after the run limit")
+	}
+}
+
+func TestFirewallAppRuleSpacing(t *testing.T) {
+	apps := parseFirewallApps("Total number of apps = 2\n" +
+		"1 : /opt/a \n\t\t ( Allow incoming connections )\n" +
+		"2 : /opt/b \n\t\t (  Block incoming connections)\n")
+	if len(apps.entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(apps.entries))
+	}
+	first, second := apps.entries[0], apps.entries[1]
+	if first.allowed == nil || !*first.allowed || first.parseError != "" || first.rule != " Allow incoming connections " {
+		t.Errorf("first entry = %#v, want allowed true and the raw rule text", first)
+	}
+	if second.allowed == nil || *second.allowed || second.parseError != "" {
+		t.Errorf("second entry = %#v, want allowed false", second)
+	}
+}
+
+func TestFirewallAnchorsDirSymlink(t *testing.T) {
+	dir := fwUsePaths(t)
+	fwUseOutputs(t, fwBaseOutputs(t))
+	target := filepath.Join(dir, "real-anchors")
+	fwWrite(t, filepath.Join(target, "com.apple"), []byte("anchor \"x\"\n"))
+	if err := os.Symlink(target, firewallPaths.pfAnchors); err != nil {
+		t.Fatal(err)
+	}
+	recs := fwStream(t)
+
+	for _, r := range recordsByKind(recs, collection.ErrorRecordKind) {
+		if r.Data["source"] == firewallPaths.pfAnchors {
+			t.Errorf("collection_error record %#v, want none for a symlinked pf.anchors", r.Data)
+		}
+	}
+	excluded := recordsByKind(recs, "excluded_entry")
+	if len(excluded) != 1 || excluded[0].Data["path"] != firewallPaths.pfAnchors ||
+		excluded[0].Data["symlink_target"] != target || excluded[0].Data["reason"] == "" {
+		t.Fatalf("excluded_entry records = %#v, want one for pf.anchors with symlink_target", excluded)
+	}
+	status := requireStatus(t, recs, collection.TerminationCompleted)
+	fwRequireCounters(t, status, map[string]int{"symlinks_excluded": 1, "pf_config_files_emitted": 0})
+	if reasons := collection.PartialReasons(status.Data); slices.ContainsFunc(reasons, func(r collection.Reason) bool {
+		return r.Source == firewallPaths.pfAnchors || r.Source == "symlinks_excluded"
+	}) {
+		t.Errorf("partial reasons = %#v, want none for the symlink", reasons)
 	}
 }

@@ -201,7 +201,9 @@ func parseFirewallApps(output string) firewallApps {
 				i++
 				entry.lines = append(entry.lines, next)
 				entry.rule, entry.hasRule = ruleMatch[1], true
-				switch lower := strings.ToLower(entry.rule); {
+				// The rule stays as written. The test ignores spaces in
+				// the brackets.
+				switch lower := strings.ToLower(strings.TrimSpace(entry.rule)); {
 				case strings.HasPrefix(lower, "allow"):
 					allowed := true
 					entry.allowed = &allowed
@@ -234,9 +236,9 @@ func parsePFInfo(output string) (status, duration string, ok bool) {
 	return match[1], duration, true
 }
 
-// parsePFTableNames returns the table names of pfctl -s Tables: one per
-// non-blank line.
-func parsePFTableNames(output string) []string {
+// parsePFNames returns the names of pfctl -s Tables or -v -s Anchors: one
+// per non-blank line, trimmed.
+func parsePFNames(output string) []string {
 	var names []string
 	for line := range strings.SplitSeq(output, "\n") {
 		if name := strings.TrimSpace(line); name != "" {

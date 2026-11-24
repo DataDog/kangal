@@ -47,7 +47,8 @@ var firewallPaths = firewallPathSet{
 // record (DEC-05).
 var firewallALFOptions = []string{"--getglobalstate", "--getblockall", "--getallowsigned", "--getstealthmode", "--listapps"}
 
-// firewallPFQueries are the pfctl queries after the gate (-s info).
+// firewallPFQueries are the pfctl queries of the main ruleset. The first,
+// -s info, is the gate.
 var firewallPFQueries = []struct {
 	name string
 	args []string
@@ -55,8 +56,19 @@ var firewallPFQueries = []struct {
 	{"info", []string{"-s", "info"}},
 	{"references", []string{"-s", "References"}},
 	{"anchors", []string{"-v", "-s", "Anchors"}},
-	{"rules", []string{"-a", "*", "-s", "rules"}},
-	{"nat", []string{"-a", "*", "-s", "nat"}},
+	{"rules", []string{"-s", "rules"}},
+	{"nat", []string{"-s", "nat"}},
+	{"tables", []string{"-s", "Tables"}},
+}
+
+// firewallPFAnchorQueries are the pfctl queries for each anchor of the
+// -v -s Anchors output. pfctl on macOS does not recurse with -a '*'.
+var firewallPFAnchorQueries = []struct {
+	name string
+	args []string
+}{
+	{"rules", []string{"-s", "rules"}},
+	{"nat", []string{"-s", "nat"}},
 	{"tables", []string{"-s", "Tables"}},
 }
 
@@ -64,9 +76,9 @@ var firewallPFQueries = []struct {
 // start of the run (OUT-4).
 var firewallCounters = []string{
 	"pf_config_files_emitted", "pf_queries_emitted", "alf_queries_emitted", "alf_app_rules_emitted", "alf_plists_emitted",
-	"artifacts_excluded", "pf_references_excluded", "pf_anchor_entries_excluded",
+	"artifacts_excluded", "pf_references_excluded", "pf_anchor_entries_excluded", "symlinks_excluded",
 	"pf_config_file_errors", "alf_plist_errors",
-	"pf_references_skipped", "pf_queries_skipped", "pf_tables_skipped",
+	"pf_references_skipped", "pf_queries_skipped", "pf_tables_skipped", "pf_anchors_skipped",
 	"alf_queries_unparsed_count", "alf_app_rules_unparsed_count", "alf_plists_unparsed_count", "pf_queries_unparsed_count",
 }
 
@@ -210,6 +222,10 @@ func (r *firewallRun) listPFAnchors(files []*firewallFile) ([]*firewallFile, err
 		if errors.Is(err, fs.ErrNotExist) {
 			r.st.Add("artifacts_excluded", 1)
 			return files, nil
+		}
+		if target, ok := firewallSymlinkTarget(dirPath); ok {
+			return files, r.st.ExcludedWith("symlinks_excluded", dirPath,
+				"Kangal does not follow a symbolic link; /etc/pf.anchors is a symbolic link", map[string]any{"symlink_target": target})
 		}
 		return files, r.st.Fail(collection.Failure{Source: dirPath, Path: dirPath, Stage: "open", Err: err})
 	}
@@ -457,6 +473,15 @@ func (r *firewallRun) query(tool, path string, timeout time.Duration, args []str
 	}
 	if cmdErr != nil {
 		r.st.SourceError(tool, "run: "+cmdErr.Error())
+	} else if tool == "pfctl" {
+		// pfctl can print an error and exit 0, for example
+		// "pfctl: DIOCGETRULES: Invalid argument". The ALTQ lines on stderr
+		// have no "pfctl: " prefix and are not errors.
+		for line := range strings.SplitSeq(result.stderr, "\n") {
+			if line = strings.TrimSpace(line); strings.HasPrefix(line, "pfctl: ") {
+				r.st.SourceError(tool, "stderr of "+q.line+": "+line)
+			}
+		}
 	}
 	q.ok = true
 	return q, nil
@@ -564,10 +589,12 @@ func (r *firewallRun) emitAppRule(q firewallQuery, entry firewallAppEntry) error
 
 // collectPFQueries runs the pfctl queries. The first query, -s info, is the
 // gate: when it fails with no stdout, pfctl cannot read PF (without root, it
-// cannot open /dev/pf), and the run skips the other queries (DEC-13).
+// cannot open /dev/pf), and the run skips the other queries (DEC-13). pfctl
+// on macOS does not recurse into the anchors with -a '*', so the run queries
+// each anchor of the -v -s Anchors output.
 func (r *firewallRun) collectPFQueries() error {
 	runs := 0
-	var tableNames []string
+	var tableNames, anchors []string
 	for index, query := range firewallPFQueries {
 		if err := r.ctx.Err(); err != nil {
 			return context.Cause(r.ctx)
@@ -584,40 +611,88 @@ func (r *firewallRun) collectPFQueries() error {
 			}
 			continue
 		}
-		if err := r.emitPFQuery(q, query.name, ""); err != nil {
+		if err := r.emitPFQuery(q, query.name, "", ""); err != nil {
 			return err
 		}
-		if query.name == "tables" {
-			tableNames = parsePFTableNames(string(q.result.stdout))
+		switch query.name {
+		case "tables":
+			tableNames = parsePFNames(string(q.result.stdout))
+		case "anchors":
+			anchors = parsePFNames(string(q.result.stdout))
 		}
 	}
-	for index, name := range tableNames {
+	if err := r.queryPFTables("", tableNames, &runs); err != nil {
+		return err
+	}
+	for index, anchor := range anchors {
 		if err := r.ctx.Err(); err != nil {
 			return context.Cause(r.ctx)
 		}
-		if runs >= maxFirewallToolRuns {
-			r.st.Add("pf_tables_skipped", len(tableNames)-index)
+		if runs+len(firewallPFAnchorQueries) > maxFirewallToolRuns {
+			r.st.Add("pf_anchors_skipped", len(anchors)-index)
 			return nil
 		}
-		q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, []string{"-t", name, "-T", "show"})
-		runs++
-		if err != nil {
-			return err
+		var anchorTables []string
+		for _, query := range firewallPFAnchorQueries {
+			q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, append([]string{"-a", anchor}, query.args...))
+			runs++
+			if err != nil {
+				return err
+			}
+			if !q.ok {
+				continue
+			}
+			if err := r.emitPFQuery(q, query.name, anchor, ""); err != nil {
+				return err
+			}
+			if query.name == "tables" {
+				anchorTables = parsePFNames(string(q.result.stdout))
+			}
 		}
-		if !q.ok {
-			continue
-		}
-		if err := r.emitPFQuery(q, "table_addresses", name); err != nil {
+		if err := r.queryPFTables(anchor, anchorTables, &runs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *firewallRun) emitPFQuery(q firewallQuery, name, table string) error {
+// queryPFTables runs -T show for each table of the main ruleset (anchor "")
+// or of one anchor. runs counts the pfctl runs of the module.
+func (r *firewallRun) queryPFTables(anchor string, tableNames []string, runs *int) error {
+	for index, name := range tableNames {
+		if err := r.ctx.Err(); err != nil {
+			return context.Cause(r.ctx)
+		}
+		if *runs >= maxFirewallToolRuns {
+			r.st.Add("pf_tables_skipped", len(tableNames)-index)
+			return nil
+		}
+		args := []string{"-t", name, "-T", "show"}
+		if anchor != "" {
+			args = append([]string{"-a", anchor}, args...)
+		}
+		q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, args)
+		*runs++
+		if err != nil {
+			return err
+		}
+		if !q.ok {
+			continue
+		}
+		if err := r.emitPFQuery(q, "table_addresses", anchor, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *firewallRun) emitPFQuery(q firewallQuery, name, anchor, table string) error {
 	data := q.data("pfctl")
 	data["query"] = name
 	data["arguments"] = q.args
+	if anchor != "" {
+		data["anchor"] = anchor
+	}
 	if table != "" {
 		data["table"] = table
 	}

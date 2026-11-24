@@ -86,6 +86,25 @@ func openFirewallComponent(dir *os.File, name string) (*os.File, error) {
 	return safefile.OpenDirAt(dir, name, baseline)
 }
 
+// firewallSymlinkTarget returns the target of path when path is a symbolic
+// link. It does not follow the link.
+func firewallSymlinkTarget(path string) (string, bool) {
+	dir, err := openFirewallDir(filepath.Dir(path))
+	if err != nil {
+		return "", false
+	}
+	defer dir.Close()
+	baseline, err := safefile.LstatAt(dir, filepath.Base(path))
+	if err != nil || baseline.Mode()&fs.ModeSymlink == 0 {
+		return "", false
+	}
+	target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, filepath.Base(path), baseline)
+	if errors.Join(readlinkErr, changed) != nil {
+		return "", false
+	}
+	return target, true
+}
+
 // readFirewallPath reads the file at path without following a symbolic link.
 func readFirewallPath(path string) firewallRead {
 	dir, err := openFirewallDir(filepath.Dir(path))
@@ -224,12 +243,41 @@ func mapFirewallPath(path string) string {
 	return path
 }
 
+// pf accepts a string in double or in single quotes. In each pattern, the
+// path is in group 1 (double quotes) or in group 2 (single quotes).
 var (
-	firewallIncludeRE    = regexp.MustCompile(`^\s*include\s+"([^"]*)"`)
-	firewallLoadAnchorRE = regexp.MustCompile(`^\s*load\s+anchor\s+(?:"[^"]*"|\S+)\s+from\s+"([^"]*)"`)
+	firewallIncludeRE    = regexp.MustCompile(`^\s*include\s+(?:"([^"]*)"|'([^']*)')`)
+	firewallLoadAnchorRE = regexp.MustCompile(`^\s*load\s+anchor\s+(?:"[^"]*"|'[^']*'|\S+)\s+from\s+(?:"([^"]*)"|'([^']*)')`)
 	firewallTableRE      = regexp.MustCompile(`^\s*table\s+<[^>]*>`)
-	firewallTableFileRE  = regexp.MustCompile(`\bfile\s+"([^"]*)"`)
+	firewallTableFileRE  = regexp.MustCompile(`\bfile\s+(?:"([^"]*)"|'([^']*)')`)
 )
+
+// firewallQuoted returns the path of a match of a reference pattern.
+func firewallQuoted(match []string) string {
+	if match[1] != "" {
+		return match[1]
+	}
+	return match[2]
+}
+
+// stripFirewallComment removes a # comment from a ruleset line. As in the
+// pf lexer, a # in a quoted string does not start a comment.
+func stripFirewallComment(line string) string {
+	var quote rune
+	for index, c := range line {
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#':
+			return line[:index]
+		}
+	}
+	return line
+}
 
 // firewallReference is one file reference of a ruleset file.
 type firewallReference struct {
@@ -240,23 +288,24 @@ type firewallReference struct {
 }
 
 // extractFirewallReferences finds the file references of a ruleset, line by
-// line. It does not expand macros or continued lines (DEC-20). A line that
-// starts with # matches no pattern.
+// line. It does not expand macros or continued lines (DEC-20). It removes a
+// # comment before the match, and the reference keeps the whole line.
 func extractFirewallReferences(content []byte) []firewallReference {
 	var refs []firewallReference
 	for index, line := range strings.Split(string(content), "\n") {
 		line = strings.TrimSuffix(line, "\r")
+		code := stripFirewallComment(line)
 		add := func(directive, reference string) {
 			refs = append(refs, firewallReference{directive: directive, lineNumber: index + 1, line: line, reference: reference})
 		}
 		switch {
-		case firewallIncludeRE.MatchString(line):
-			add("include", firewallIncludeRE.FindStringSubmatch(line)[1])
-		case firewallLoadAnchorRE.MatchString(line):
-			add("load_anchor", firewallLoadAnchorRE.FindStringSubmatch(line)[1])
-		case firewallTableRE.MatchString(line):
-			for _, match := range firewallTableFileRE.FindAllStringSubmatch(line, -1) {
-				add("table_file", match[1])
+		case firewallIncludeRE.MatchString(code):
+			add("include", firewallQuoted(firewallIncludeRE.FindStringSubmatch(code)))
+		case firewallLoadAnchorRE.MatchString(code):
+			add("load_anchor", firewallQuoted(firewallLoadAnchorRE.FindStringSubmatch(code)))
+		case firewallTableRE.MatchString(code):
+			for _, match := range firewallTableFileRE.FindAllStringSubmatch(code, -1) {
+				add("table_file", firewallQuoted(match))
 			}
 		}
 	}
