@@ -43,7 +43,7 @@ Known gaps:
 |---|---|
 | `threads` | One `thread` record for each row, with every column. |
 
-Kangal copies the database and its `-wal`, `-shm` and `-journal` files to a private directory, and it reads only the copy. The copy is not an atomic snapshot. Codex can write to the database while Kangal copies it. The module does not read other tables.
+Kangal copies the database and its `-wal`, `-shm` and `-journal` files to a private directory, and it reads only the copy. A sidecar file that is a symbolic link is not followed and not copied. It has an `excluded_entry` record, and Kangal reads the database without it. Each `thread` record of that database then has [`data.sidecars_not_used`](#datasidecars_not_used). The copy is not an atomic snapshot. Codex can write to the database while Kangal copies it. The module does not read other tables.
 
 ## Record kinds
 
@@ -65,11 +65,29 @@ One JSONL file that Kangal read, emitted after its last line. It has the file me
 
 ### `excluded_entry`
 
-One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. The reasons are: the path is outside the scope of the module (`not collected by this module`), the path is a file under `sessions/` or `archived_sessions/` that is not JSONL (`not a JSONL file`), the path is not a regular file or not a directory (`not a regular file`, `not a directory`), a state database sidecar file with no state database, the home is a macOS data vault (`protected by macOS (data vault); only its Apple service can read it`), or the path is a symbolic link. A symbolic link has `symlink_target` and is never followed. A link does not set `partial`.
+One path that Kangal does not collect by design. See the [status record](../../output/status-record.md) page. An `excluded_entry` record does not set `partial`. The `reason` values are:
+
+- `not collected by this module`: an entry of `.codex` that is outside the scope of the module.
+- `not a JSONL file`: a regular file under `sessions/` or `archived_sessions/` that does not end in `.jsonl`.
+- `not a regular file or directory`: an entry under `sessions/` or `archived_sessions/` that is not a regular file and not a directory.
+- `not a directory`: `.codex`, `sessions/` or `archived_sessions/` is not a directory.
+- `not a regular file`: `history.jsonl` or a state database is not a regular file.
+- `state database sidecar without a state database`: a `-wal`, `-shm` or `-journal` file with no state database.
+- `state database sidecar; Kangal did not collect its state database`: a sidecar file of a state database that Kangal did not copy, for example because the database is a symbolic link.
+- `symbolic link; Kangal does not follow it`: the path is a symbolic link. The record has `symlink_target`.
+- `protected by macOS (data vault); only its Apple service can read it`: the home is a macOS data vault. See [`data.data_vault_homes_excluded`](#datadata_vault_homes_excluded).
 
 ### `collection_error`
 
-One source that failed as a whole. See the [status record](../../output/status-record.md) page. The source is a directory under `.codex`, a file that Kangal could not inspect, a state database, or the `dscl` or `/Users` discovery step. `source` is the path, `dscl`, or `/Users`.
+One source that failed as a whole. See the [status record](../../output/status-record.md) page. The source is one of these:
+
+- A home directory that Kangal could not inspect or open.
+- The `.codex` directory, or a directory under it, that Kangal could not inspect, open or list.
+- A file or a directory entry that Kangal could not inspect, or a symbolic link that changed before Kangal read its target.
+- A state database that Kangal could not copy or read. When the copy was complete, the record has the SHA-1 and the length keys of the copy. See [`data.database_sha1`](#datadatabase_sha1-datadatabase_original_length-datawal_sha1-datawal_original_length-datashm_sha1-datashm_original_length-datajournal_sha1-datajournal_original_length).
+- The `dscl` or the `/Users` discovery step.
+
+`source` is the path, `dscl`, or `/Users`.
 
 ### `collection_status`
 
@@ -90,7 +108,7 @@ The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `par
 - **Source lines are verbatim.** `entry` is the decoded line. Kangal decodes numbers with `json.Number`, so a large integer keeps all its digits. Kangal adds no key inside `entry`. A line that forges a Kangal key, such as `record_kind`, stays inside `entry`.
 - **A line that does not decode** has `parse_error`, `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length`. `raw_line` holds the printable text when the line is valid UTF-8. A line with a second JSON value after the first one does not decode. A line that is not valid UTF-8 does not decode, because the JSON decoder would replace the invalid bytes. A line with the value `null` or an array decodes, and `entry` holds that value. These lines do not set `partial`, because the record keeps all the bytes.
 - **Thread values.** `thread` holds each column as SQLite returned it. A blob, and text that is not valid UTF-8, become a base64 string in `thread`. A NaN or an infinite number becomes its text. `thread_values` gives the details of each such value, keyed by the JSON Pointer of the column. Each entry has `value_type`, and `sha1` and `original_length` for bytes, or `error` set to `out of range` for a number. NULL stays `null`.
-- **Timestamps** follow the `_time` and `_raw` convention. `_time` is UTC in RFC 3339 format. `_raw` keeps the source value. A rollout `timestamp` is a UTC string with milliseconds. A history `ts` is Unix seconds. A thread column is Unix seconds, or Unix milliseconds when the name ends in `_ms`. A time outside the years 0 to 9999 has `_raw` and `<name>_error` set to `out of range`, and no `_time`. File times are Unix nanoseconds in `_raw`.
+- **Timestamps** follow the `_time` and `_raw` convention. `_time` is UTC in RFC 3339 format. `_raw` keeps the source value. A rollout `timestamp` is a UTC string with milliseconds. A history `ts` is Unix seconds. A thread column is Unix seconds, or Unix milliseconds when the name ends in `_ms`. A time outside the years 0 to 9999 in UTC has `_raw` and `<name>_error` set to `out of range`, and no `_time`. A rollout `timestamp` with an offset, such as `9999-12-31T23:59:59-05:00`, can be in that range as written and outside it in UTC. File times are Unix nanoseconds in `_raw`.
 - **Local time.** The date folders and the time in a rollout file name are in local time, not UTC. Kangal does not read them as times. Use the line `timestamp`.
 - **Output volume.** Rollouts can be hundreds of megabytes, and one line can be several megabytes. Plan storage for this. Kangal reads one line at a time, so the memory that it needs is about the size of the longest line.
 - **Secrets.** Rollouts, history and thread rows contain prompt text and tool output verbatim. They can contain secret values.
@@ -169,7 +187,7 @@ The whole line. Kangal keeps the keys of the source and adds none. Current rollo
 
 **Source:** `entry.timestamp` of a rollout line
 
-`timestamp_time` is the parsed time in UTC. `timestamp_raw` is the source value. `timestamp_error` is the reason when the value is not a string or does not parse. In that case there is no `timestamp_time`. A line with no `timestamp` has none of the three keys.
+`timestamp_time` is the parsed time in UTC. `timestamp_raw` is the source value. `timestamp_error` is the reason when the value is not a string or does not parse, or `out of range` when the time in UTC is outside the years 0 to 9999. In that case there is no `timestamp_time`. A line with no `timestamp`, or a `null` one, has none of the three keys.
 
 ### `data.ts_time`, `data.ts_raw`, `data.ts_error`
 
@@ -211,7 +229,13 @@ The time in UTC. A `_raw` key next to it keeps the integer from the database. Wh
 
 **Source:** The staged copy of each database file
 
-The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist has no keys. Use them to match the copy with the file on the host.
+The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist, or that is a symbolic link, has no keys. Use them to match the copy with the file on the host. A `collection_error` record of a database that failed after a complete copy also has these keys.
+
+### `data.sidecars_not_used`
+
+**Source:** Kangal
+
+On `thread` records and on the `collection_error` record of a state database. The sidecar files that Kangal did not copy because they are symbolic links: `wal`, `shm` or `journal`. SQLite read the database without them, so rows that are only in such a file are not in the output. Each such file has an `excluded_entry` record with `symlink_target`.
 
 ### `data.file_mode`, `data.file_uid`, `data.file_gid`, `data.file_inode`, `data.file_device`
 
@@ -253,7 +277,7 @@ On a `jsonl_file` record when Kangal could not open the file, or the file change
 
 **Source:** Kangal
 
-On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed.
+On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a data-vault home that gave EPERM also has `read_error`, the error of the open.
 
 ### `data.accounts_excluded`
 
@@ -295,7 +319,7 @@ The `excluded_entry` records for paths that are outside the scope. It does not s
 
 **Source:** Derived — discovered account homes
 
-Count of account homes that are macOS data vaults (`/var/db/appinstalld`, `/var/db/installcoordinationd` and `/var/db/lockdown`). Only the owning Apple service can read a data vault: root with Full Disk Access also gets EPERM. Kangal does not try to open these homes. Each one has an `excluded_entry` record. It does not set `partial`.
+Count of account homes that are macOS data vaults. Only the owning Apple service can read a data vault: root with Full Disk Access also gets EPERM. Kangal does not try to open the known data-vault homes `/var/db/appinstalld`, `/var/db/installcoordinationd` and `/var/db/lockdown`. Kangal also excludes a different service-account home when its stat or open gives EPERM and Kangal has Full Disk Access. A service-account home is a home outside `/Users`, or a home with a UID below 500. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time. Without Full Disk Access, an EPERM home is a `collection_error` and sets `partial`. Each data-vault home has an `excluded_entry` record. It does not set `partial`.
 
 ### `data.symlinks_excluded`
 
@@ -355,7 +379,7 @@ The lines that did not decode and that a record keeps as raw bytes. It does not 
 
 **Source:** Derived
 
-The rollout lines that have no `timestamp`. A legacy file has many. These lines use the collection time as `event_time`. It does not set `partial`.
+The rollout lines that have no `timestamp` key, or a `timestamp` that is `null`. A legacy file has many. These lines use the collection time as `event_time`. A line with a `timestamp` that Kangal cannot use has `timestamp_error`, and this counter does not count it. History lines are not counted. It does not set `partial`.
 
 ### `data.read_errors`
 
