@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -326,7 +328,7 @@ func TestFirewallHappyPath(t *testing.T) {
 	}
 
 	conf := recs[0]
-	if conf.Data["path"] != firewallPaths.pfConf || conf.Data["discovery"] != "default_path" || conf.Data["file_type"] != "regular" {
+	if conf.Data["path"] != firewallPaths.pfConf || conf.Data["discovery"] != "default_path" || fwFileObject(t, conf.Data, firewallPaths.pfConf, collection.FileSourceFstat)["object_type"] != "regular" {
 		t.Errorf("pf.conf record = %#v", conf.Data)
 	}
 	listing := recs[1]
@@ -734,11 +736,11 @@ func TestFirewallSymlinks(t *testing.T) {
 	recs := fwStream(t)
 
 	anchorLink := fwFileByPath(t, recs, filepath.Join(dir, "pf.anchors", "linked"))
-	if anchorLink.Data["file_type"] != "symlink" || anchorLink.Data["symlink_target"] != target {
+	if file := fwFileObject(t, anchorLink.Data, filepath.Join(dir, "pf.anchors", "linked"), collection.FileSourceFstatat); file["object_type"] != "symlink" || file["symlink_target"] != target {
 		t.Errorf("anchors symlink record = %#v", anchorLink.Data)
 	}
 	refLink := fwFileByPath(t, recs, filepath.Join(dir, "reflink"))
-	if refLink.Data["file_type"] != "symlink" || refLink.Data["symlink_target"] != target {
+	if file := fwFileObject(t, refLink.Data, filepath.Join(dir, "reflink"), collection.FileSourceFstatat); file["object_type"] != "symlink" || file["symlink_target"] != target {
 		t.Errorf("referenced symlink record = %#v", refLink.Data)
 	}
 	for _, r := range []types.Record{anchorLink, refLink} {
@@ -753,10 +755,10 @@ func TestFirewallSymlinks(t *testing.T) {
 	}
 	refs := fwRefs(t, fwFileByPath(t, recs, firewallPaths.pfConf))
 	if len(refs) != 2 || refs[0]["outcome"] != "symlink" || refs[1]["outcome"] != "symlink_ancestor" ||
-		refs[1]["symlink_ancestor_path"] != filepath.Join(dir, "linkdir") || refs[1]["symlink_target"] != filepath.Join(dir, "real") {
-		t.Errorf("pf.conf references = %#v, want symlink and symlink_ancestor with the linkdir link and target", refs)
+		refs[1]["symlink_ancestor_path"] != filepath.Join(dir, "linkdir") {
+		t.Errorf("pf.conf references = %#v, want symlink and symlink_ancestor with the linkdir link", refs)
 	}
-	fwRequireLinkStat(t, refs[1], filepath.Join(dir, "linkdir"))
+	fwRequireLinkStat(t, refs[1], "symlink_ancestor_file", filepath.Join(dir, "linkdir"), filepath.Join(dir, "real"))
 	for _, r := range recordsByKind(recs, "pf_config_file") {
 		if r.Data["path"] == filepath.Join(dir, "linkdir", "inner.conf") || r.Data["path"] == filepath.Join(dir, "real", "inner.conf") {
 			t.Errorf("record %v, want no record through the symlinked ancestor", r.Data["path"])
@@ -857,7 +859,7 @@ func TestFirewallPFFileItemFailure(t *testing.T) {
 func fwRequireItemFailure(t *testing.T, recs []types.Record, path string) {
 	t.Helper()
 	rec := fwFileByPath(t, recs, path)
-	if rec.Data["read_error"] == nil || rec.Data["evidence_partial"] != true || rec.Data["file_type"] != nil {
+	if rec.Data["read_error"] == nil || rec.Data["evidence_partial"] != true || rec.Data["content_base64"] != nil {
 		t.Errorf("record of %s = %#v, want read_error and evidence_partial", path, rec.Data)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
@@ -1208,27 +1210,15 @@ func TestFirewallLargeFile(t *testing.T) {
 }
 
 func TestFirewallTimestamps(t *testing.T) {
-	t.Run("conversion", func(t *testing.T) {
-		data := map[string]any{}
-		got, ok := addFirewallTime(data, "modified", 1700000000, 123456789)
-		want := time.Date(2023, 11, 14, 22, 13, 20, 123456789, time.UTC)
-		if !ok || !got.Equal(want) || data["modified_time"] != "2023-11-14T22:13:20.123456789Z" || data["modified_raw"] != "1700000000.123456789" {
-			t.Errorf("addFirewallTime = %v, %v, data %#v", got, ok, data)
-		}
-		data = map[string]any{}
-		addFirewallTime(data, "changed", 1700000000, 5)
-		if data["changed_raw"] != "1700000000.000000005" || data["changed_time"] != "2023-11-14T22:13:20.000000005Z" {
-			t.Errorf("a short nanosecond part = %#v, want nine digits in _raw", data)
-		}
-	})
 	t.Run("out of range year", func(t *testing.T) {
-		data := map[string]any{}
-		_, ok := addFirewallTime(data, "birth", 253402300800, 7) // 10000-01-01T00:00:00Z
-		if ok || data["birth_error"] != "out of range" || data["birth_raw"] != "253402300800.000000007" {
-			t.Errorf("out of range data = %#v", data)
+		info := fwStatInfo{stat: syscall.Stat_t{Mode: syscall.S_IFREG | 0o644}}
+		info.stat.Mtimespec = syscall.Timespec{Sec: 253402300800, Nsec: 7} // 10000-01-01T00:00:00Z
+		if got, ok := firewallModifiedTime(info); ok {
+			t.Errorf("firewallModifiedTime = %v, true, want no event time for a year past 9999", got)
 		}
-		if _, has := data["birth_time"]; has {
-			t.Error("birth_time is present for a year past 9999")
+		file := collection.FileObjectFromInfo("/x", collection.FileSourceFstat, info, collection.FileObjectOptions{})
+		if file["modified_time"] != nil || file["modified_time_error"] != "out of range" || file["modified_time_raw"] != "253402300800.000000007" {
+			t.Errorf("out of range file object = %#v", file)
 		}
 	})
 	t.Run("file metadata", func(t *testing.T) {
@@ -1241,18 +1231,24 @@ func TestFirewallTimestamps(t *testing.T) {
 		}
 		recs := fwStream(t)
 		file := fwFileByPath(t, recs, firewallPaths.pfConf)
-		if file.Data["modified_raw"] != "1700000000.500000000" || file.Data["modified_time"] != "2023-11-14T22:13:20.5Z" {
-			t.Errorf("modified keys = %v, %v", file.Data["modified_raw"], file.Data["modified_time"])
+		object := fwFileObject(t, file.Data, firewallPaths.pfConf, collection.FileSourceFstat)
+		if object["modified_time_raw"] != "1700000000.500000000" || object["modified_time"] != "2023-11-14T22:13:20.5Z" {
+			t.Errorf("modified keys = %v, %v", object["modified_time_raw"], object["modified_time"])
 		}
 		if !file.EventTime.Equal(mtime.UTC()) || !strings.Contains(file.EventTimeDesc, "modification time of the ruleset file") {
 			t.Errorf("event time = %v (%q), want the modification time", file.EventTime, file.EventTimeDesc)
 		}
-		if file.Data["mode"] != 0o100644 || file.Data["mode_label"] != "-rw-r--r--" || file.Data["uid"] != uint32(os.Getuid()) {
-			t.Errorf("mode, mode_label, uid = %v, %v, %v", file.Data["mode"], file.Data["mode_label"], file.Data["uid"])
+		if object["mode"] != uint32(0o100644) || object["access_mask"] != uint32(0o644) || object["uid"] != uint32(os.Getuid()) {
+			t.Errorf("mode, access_mask, uid = %v, %v, %v", object["mode"], object["access_mask"], object["uid"])
 		}
-		for _, key := range []string{"device", "inode", "gid", "changed_time", "changed_raw", "birth_time", "birth_raw"} {
-			if file.Data[key] == nil {
-				t.Errorf("metadata key %q is absent", key)
+		for _, key := range []string{"device", "inode", "gid", "changed_time", "changed_time_raw", "birth_time", "birth_time_raw"} {
+			if object[key] == nil {
+				t.Errorf("metadata key %q is null", key)
+			}
+		}
+		for _, key := range []string{"device", "inode", "uid", "gid", "mode", "mode_label", "file_type", "symlink_target", "modified_time", "modified_raw", "changed_time", "changed_raw", "birth_time", "birth_raw"} {
+			if _, ok := file.Data[key]; ok {
+				t.Errorf("pf_config_file has %q outside the file object", key)
 			}
 		}
 		for _, r := range recordsByKind(recs, "alf_query") {
@@ -1653,7 +1649,7 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 	}
 	refs := fwRefs(t, fwFileByPath(t, recs, firewallPaths.pfConf))
 	if len(refs) != 1 || refs[0]["outcome"] != "symlink_ancestor" ||
-		refs[0]["symlink_ancestor_path"] != firewallPaths.pfAnchors || refs[0]["symlink_target"] != target {
+		refs[0]["symlink_ancestor_path"] != firewallPaths.pfAnchors {
 		t.Errorf("pf.conf file_references = %#v, want one symlink_ancestor reference with the pf.anchors link and target", refs)
 	}
 	if n := len(recordsByKind(recs, "pf_config_file")); n != 1 {
@@ -1661,11 +1657,11 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 	}
 	excluded := recordsByKind(recs, "excluded_entry")
 	if len(excluded) != 1 || excluded[0].Data["path"] != firewallPaths.pfAnchors ||
-		excluded[0].Data["symlink_target"] != target || excluded[0].Data["reason"] == "" {
-		t.Fatalf("excluded_entry records = %#v, want one for pf.anchors with symlink_target", excluded)
+		excluded[0].Data["reason"] == "" {
+		t.Fatalf("excluded_entry records = %#v, want one for pf.anchors", excluded)
 	}
-	fwRequireLinkStat(t, refs[0], firewallPaths.pfAnchors)
-	fwRequireLinkStat(t, excluded[0].Data, firewallPaths.pfAnchors)
+	fwRequireLinkStat(t, refs[0], "symlink_ancestor_file", firewallPaths.pfAnchors, target)
+	fwRequireLinkStat(t, excluded[0].Data, "file", firewallPaths.pfAnchors, target)
 	status := requireStatus(t, recs, collection.TerminationCompleted)
 	fwRequireCounters(t, status, map[string]int{
 		"symlinks_excluded": 1, "pf_config_files_emitted": 1, "pf_references_excluded": 1, "pf_config_file_errors": 0,
@@ -1678,24 +1674,68 @@ func TestFirewallAnchorsDirSymlink(t *testing.T) {
 	}
 }
 
-// fwRequireLinkStat checks that data has the lstat metadata of the symbolic
-// link at link: the inode, the link mode and the times.
-func fwRequireLinkStat(t *testing.T, data map[string]any, link string) {
+// fwRequireLinkStat checks that data[key] is the file metadata object of the
+// symbolic link at link, from its fstatat: the inode, the link type and the
+// target.
+func fwRequireLinkStat(t *testing.T, data map[string]any, key, link, target string) {
 	t.Helper()
 	info, err := os.Lstat(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stat, ok := firewallStatOf(info)
+	stat := info.Sys().(*syscall.Stat_t)
+	file, ok := data[key].(map[string]any)
 	if !ok {
-		t.Fatal("no stat of the link")
+		t.Fatalf("%s = %#v, want the file metadata object; data %#v", key, data[key], data)
 	}
-	if data["inode"] != stat.ino || data["mode_label"] != info.Mode().String() {
-		t.Errorf("link stat = inode %v mode_label %v, want inode %v mode_label %v", data["inode"], data["mode_label"], stat.ino, info.Mode().String())
+	fwCheckFileObject(t, file, link, collection.FileSourceFstatat)
+	if file["inode"] != stat.Ino || file["object_type"] != "symlink" || file["symlink_target"] != target {
+		t.Errorf("link object = inode %v object_type %v symlink_target %v, want inode %v, symlink, %s", file["inode"], file["object_type"], file["symlink_target"], stat.Ino, target)
 	}
-	for _, key := range []string{"device", "uid", "gid", "mode", "modified_time", "modified_raw", "changed_time", "changed_raw", "birth_time", "birth_raw"} {
-		if _, ok := data[key]; !ok {
-			t.Errorf("link stat has no %q; data %#v", key, data)
+	for _, flat := range []string{"symlink_target", "inode", "mode", "mode_label", "modified_time", "modified_raw"} {
+		if _, ok := data[flat]; ok {
+			t.Errorf("%q is outside the file object; data %#v", flat, data)
 		}
 	}
 }
+
+// fwFileObject returns data.file and checks that it is the file metadata
+// object of path with source.
+func fwFileObject(t *testing.T, data map[string]any, path, source string) map[string]any {
+	t.Helper()
+	file, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("data.file = %#v, want the file metadata object", data["file"])
+	}
+	fwCheckFileObject(t, file, path, source)
+	return file
+}
+
+func fwCheckFileObject(t *testing.T, file map[string]any, path, source string) {
+	t.Helper()
+	for _, key := range []string{
+		"path", "source", "object_type", "mode", "access_mask", "uid", "gid", "owner_user", "owner_group",
+		"device", "inode", "link_count", "logical_size", "flags", "stat_generation", "write_generation",
+		"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+		"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+	} {
+		if _, ok := file[key]; !ok {
+			t.Errorf("file object of %s has no %s", path, key)
+		}
+	}
+	if file["path"] != path || file["source"] != source {
+		t.Errorf("file object path = %v, source = %v, want %s and %s", file["path"], file["source"], path, source)
+	}
+}
+
+// fwStatInfo is an fs.FileInfo with a chosen stat.
+type fwStatInfo struct{ stat syscall.Stat_t }
+
+func (i fwStatInfo) Name() string      { return "x" }
+func (i fwStatInfo) Size() int64       { return i.stat.Size }
+func (i fwStatInfo) Mode() fs.FileMode { return 0o644 }
+func (i fwStatInfo) ModTime() time.Time {
+	return time.Unix(i.stat.Mtimespec.Sec, i.stat.Mtimespec.Nsec)
+}
+func (i fwStatInfo) IsDir() bool { return false }
+func (i fwStatInfo) Sys() any    { return &i.stat }

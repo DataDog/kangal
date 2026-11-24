@@ -224,8 +224,7 @@ func (r *firewallRun) listPFAnchors(files []*firewallFile) ([]*firewallFile, err
 			return files, nil
 		}
 		if target, info, ok := firewallSymlinkTarget(dirPath); ok {
-			fields := map[string]any{"symlink_target": target}
-			addFirewallStat(fields, info)
+			fields := map[string]any{"file": firewallFileObject(dirPath, collection.FileSourceFstatat, info, target)}
 			return files, r.st.ExcludedWith("symlinks_excluded", dirPath,
 				"Kangal does not follow a symbolic link; /etc/pf.anchors is a symbolic link", fields)
 		}
@@ -309,8 +308,7 @@ func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile
 				entry["outcome"] = "symlink_ancestor"
 				entry["symlink_ancestor_path"] = read.symlinkAncestor
 				if target, info, ok := firewallSymlinkTarget(read.symlinkAncestor); ok {
-					entry["symlink_target"] = target
-					addFirewallStat(entry, info)
+					entry["symlink_ancestor_file"] = firewallFileObject(read.symlinkAncestor, collection.FileSourceFstatat, info, target)
 				}
 				r.st.Add("pf_references_excluded", 1)
 				continue
@@ -351,14 +349,13 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 		data["reference_line_number"] = file.parentLine
 	}
 	read := file.read
-	eventTime, hasTime := addFirewallStat(data, read.info)
+	data["file"] = firewallFileObject(file.path, read.source, read.info, read.target)
+	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:
-		data["file_type"] = "regular"
 		addFirewallContent(data, read.raw)
 	case firewallReadSymlink:
-		data["file_type"] = "symlink"
-		data["symlink_target"] = read.target
+		// The file object holds the link target. Kangal does not read it.
 	default:
 		data[read.stage+"_error"] = read.err.Error()
 		data["evidence_partial"] = true
@@ -406,14 +403,13 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 		return nil
 	}
 	data := map[string]any{"path": path, "source_type": sourceType}
-	eventTime, hasTime := addFirewallStat(data, read.info)
+	data["file"] = firewallFileObject(path, read.source, read.info, read.target)
+	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:
-		data["file_type"] = "regular"
 		r.addPlistContent(data, read.raw)
 	case firewallReadSymlink:
-		data["file_type"] = "symlink"
-		data["symlink_target"] = read.target
+		// The file object holds the link target. Kangal does not read it.
 	default:
 		data[read.stage+"_error"] = read.err.Error()
 		data["evidence_partial"] = true

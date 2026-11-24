@@ -63,7 +63,7 @@ The record also has `socketfilterfw_output` and `socketfilterfw_stderr`, or `pfc
 
 An entry in `pf.anchors` that is a directory or another type that is not a regular file or a symbolic link. The standard `excluded_entry` fields apply (see the [status record](../output/status-record.md)). PF loads only the files that a ruleset names, so Kangal does not collect such an entry.
 
-When `/private/etc/pf.anchors` is a symbolic link, Kangal does not follow it. The `excluded_entry` record for the directory has `symlink_target` and the `lstat` metadata of the link: `device`, `inode`, `uid`, `gid`, `mode`, `mode_label`, and the [timestamps](#datamodified_time-datamodified_raw-datachanged_time-datachanged_raw-databirth_time-databirth_raw). The link adds to [`symlinks_excluded`](#datasymlinks_excluded).
+When `/private/etc/pf.anchors` is a symbolic link, Kangal does not follow it. The `excluded_entry` record for the directory has `file`: the [file metadata object](../output/record-schema.md#file-metadata-object) of the link, from an `fstatat` that does not follow it, with `symlink_target`. The link adds to [`symlinks_excluded`](#datasymlinks_excluded).
 
 ### `collection_status`
 
@@ -83,11 +83,11 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 
 - **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records. These records are not a record kind of this module. See [large output records](../guide/output.md#large-output-records).
 - **Raw bytes.** `content_base64`, `content_sha1` and `content_original_length` hold the whole file bytes. `content` holds the same bytes as text, only when they are valid UTF-8. Command output is text under `<tool>_output` and `<tool>_stderr`. When the bytes are not valid UTF-8, the key has the suffix `_base64` and holds base64 text, and the text key is absent.
-- **Timestamps.** `modified_time`, `changed_time` and `birth_time` come from the Unix times of the file. For a regular file that Kangal read, the source is the `fstat` of the open file. For a symbolic link, an entry that is not a regular file, or a file that Kangal could not read, the source is `lstat`. `<name>_time` is RFC 3339 in UTC. `<name>_raw` is the string `<seconds>.<nine digit nanoseconds>`. It is the raw time pair, so a time before 1970 can show a negative seconds value with positive nanoseconds. A year outside 0 to 9999 gives `<name>_error: "out of range"` and no `<name>_time`.
-- **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label. `mode` is the raw `st_mode` integer, and `mode_label` is its text form.
+- **File metadata.** Each `pf_config_file` and `alf_plist` record has `file`, the [file metadata object](../output/record-schema.md#file-metadata-object) of the file. For a regular file that Kangal read, the object comes from the `fstat` of the open file (`source: "fstat"`). For a symbolic link, an entry that is not a regular file, or a file that Kangal could not read, it comes from an `fstatat` that does not follow links (`source: "fstatat"`). When Kangal has no stat of the file, `source` is `not_observed`.
+- **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
 - **Relative durations.** `pf_enabled_duration` is text such as `0 days 00:02:03`. It is a time span until now. Kangal does not compute an absolute time from it.
-- **Symbolic links.** A symbolic link has `file_type: "symlink"` and `symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. For a referenced file, an ancestor that is a symbolic link gives the reference outcome `symlink_ancestor` and no file record. For `pf.conf`, an ancestor that is a symbolic link gives a `collection_error` record. For the Application Firewall plists, an ancestor that is a symbolic link gives a `read_error`.
+- **Symbolic links.** A symbolic link has `file.object_type: "symlink"` and `file.symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. For a referenced file, an ancestor that is a symbolic link gives the reference outcome `symlink_ancestor` and no file record. For `pf.conf`, an ancestor that is a symbolic link gives a `collection_error` record. For the Application Firewall plists, an ancestor that is a symbolic link gives a `read_error`.
 
 ## Field reference
 
@@ -127,17 +127,11 @@ How Kangal found a `pf_config_file`: `default_path` (`pf.conf`), `pf_anchors_lis
 
 On a `pf_config_file` with `discovery: "reference"`. `written_path` is the path as the ruleset wrote it. `referenced_from_path` is the file with the reference, and `reference_line_number` is its line (first line is 1).
 
-### `data.file_type`
+### `data.file`
 
-**Source:** Derived — `lstat` and `fstat`
+**Source:** `fstat` of the open file. Kangal uses `fstatat` for a symbolic link, for a file that is not a regular file, and for a file that it could not read
 
-`regular` or `symlink`. Absent when the item failed or the entry is not one of these types.
-
-### `data.symlink_target`
-
-**Source:** Derived — `readlink`
-
-The target of a symbolic link. Kangal does not read the target.
+On `pf_config_file` and `alf_plist` records. The [file metadata object](../output/record-schema.md#file-metadata-object) of the file. `object_type` is `regular` or `symlink` for a file that Kangal collected. A symbolic link has `symlink_target`; Kangal does not read the target. A `modified_time` outside the years 0 to 9999 is `null`, with `modified_time_error: "out of range"`. The module does not set `evidence_partial` for this error.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 
@@ -160,22 +154,9 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 | `resolved_path` | The `/private` form of the path. Absent when the path is not absolute |
 | `outcome` | `collected`, `absent`, `symlink`, `symlink_ancestor`, `not_absolute`, `duplicate`, `depth_limit` or `read_error` |
 | `symlink_ancestor_path` | The ancestor folder that is a symbolic link. Only with the outcome `symlink_ancestor` |
-| `symlink_target` | The target of that ancestor link. Only with the outcome `symlink_ancestor`, and absent when Kangal cannot read the link |
-| `device`, `inode`, `uid`, `gid`, `mode`, `mode_label`, `modified_*`, `changed_*`, `birth_*` | The `lstat` metadata of that ancestor link, not of the referenced path. Only when `symlink_target` is present. The times have the same format as the [file times](#datamodified_time-datamodified_raw-datachanged_time-datachanged_raw-databirth_time-databirth_raw) |
+| `symlink_ancestor_file` | The [file metadata object](../output/record-schema.md#file-metadata-object) of that ancestor link, from an `fstatat` that does not follow it, not of the referenced path. `symlink_target` in the object is the target of the link. Only with the outcome `symlink_ancestor`, and absent when Kangal cannot read the link |
 
 `duplicate` means that Kangal already has a record for the path. `absent` means that the path does not exist. `symlink` means that Kangal made a record of the link and did not follow it. `symlink_ancestor` means that an ancestor folder of the path is a symbolic link, for example a linked `/etc/pf.anchors`. Kangal does not follow the ancestor link and makes no record for the path. `read_error` means that Kangal made a record with a `stat_error` or `read_error`.
-
-### `data.device`, `data.inode`, `data.uid`, `data.gid`, `data.mode`, `data.mode_label`
-
-**Source:** `fstat` of the open file. Kangal uses `lstat` for a symbolic link, for a file that is not a regular file, and for a file that it could not read
-
-The file identity, owner and mode. `mode` is the raw `st_mode` integer. `mode_label` is the Go form of the mode, for example `-rw-r--r--`. A setuid or sticky file has a `u` or `t` prefix, for example `urwxr-xr-x`.
-
-### `data.modified_time`, `data.modified_raw`, `data.changed_time`, `data.changed_raw`, `data.birth_time`, `data.birth_raw`
-
-**Source:** `st_mtimespec`, `st_ctimespec`, `st_birthtimespec`
-
-Modification, status change and creation times. Each `_raw` is `<seconds>.<nanoseconds>`. `modified_error`, `changed_error` and `birth_error` are `out of range` when the year is outside 0 to 9999. The module does not set `evidence_partial` for this error.
 
 ### `data.stat_error`, `data.read_error`, `data.evidence_partial`
 
@@ -337,7 +318,7 @@ The `pf.anchors` entries that are a directory or another special type. Each has 
 
 **Source:** Derived
 
-1 when `/private/etc/pf.anchors` is a symbolic link. The link has an `excluded_entry` record with `symlink_target`. Kangal does not follow the link. A reference to a file in the linked folder, such as the stock `load anchor "com.apple"` line, gets the outcome `symlink_ancestor` and adds to `pf_references_excluded`. This counter does not set `partial`.
+1 when `/private/etc/pf.anchors` is a symbolic link. The link has an `excluded_entry` record with the `file` object of the link. Kangal does not follow the link. A reference to a file in the linked folder, such as the stock `load anchor "com.apple"` line, gets the outcome `symlink_ancestor` and adds to `pf_references_excluded`. This counter does not set `partial`.
 
 ### `data.pf_config_file_errors`
 
@@ -421,7 +402,6 @@ The first record is a full `pf_config_file` record from a macOS 26 host with the
     "path": "/private/etc/pf.conf",
     "discovery": "default_path",
     "reference_depth": 0,
-    "file_type": "regular",
     "content": "#\n# Default PF configuration file.\n#\n...\nscrub-anchor \"com.apple/*\"\nnat-anchor \"com.apple/*\"\nrdr-anchor \"com.apple/*\"\ndummynet-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\nload anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"\n",
     "content_base64": "IwojIERlZmF1bHQgUEYgY29uZmlndXJhdGlvbiBmaWxlLgo...",
     "content_sha1": "bc68cfe47af719fd983296a6283c27adade53f7f",
@@ -436,18 +416,32 @@ The first record is a full `pf_config_file` record from a macOS 26 host with the
         "outcome": "duplicate"
       }
     ],
-    "device": 16777231,
-    "inode": 202381020,
-    "uid": 0,
-    "gid": 0,
-    "mode": 33188,
-    "mode_label": "-rw-r--r--",
-    "modified_time": "2026-10-22T10:38:16Z",
-    "modified_raw": "1792665496.000000000",
-    "changed_time": "2026-11-05T17:26:15.585530991Z",
-    "changed_raw": "1793899575.585530991",
-    "birth_time": "2026-10-22T10:38:16Z",
-    "birth_raw": "1792665496.000000000"
+    "file": {
+      "path": "/private/etc/pf.conf",
+      "source": "fstat",
+      "object_type": "regular",
+      "mode": 33188,
+      "access_mask": 420,
+      "uid": 0,
+      "gid": 0,
+      "owner_user": "root",
+      "owner_group": "wheel",
+      "device": 16777231,
+      "inode": 202381020,
+      "link_count": 1,
+      "logical_size": 1027,
+      "flags": 32,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-10-22T10:38:16Z",
+      "modified_time_raw": "1792665496.000000000",
+      "changed_time": "2026-11-05T17:26:15.585530991Z",
+      "changed_time_raw": "1793899575.585530991",
+      "accessed_time": "2026-10-22T10:38:16Z",
+      "accessed_time_raw": "1792665496.000000000",
+      "birth_time": "2026-10-22T10:38:16Z",
+      "birth_time_raw": "1792665496.000000000"
+    }
   }
 }
 ```

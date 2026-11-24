@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
 )
 
@@ -45,7 +46,9 @@ type firewallRead struct {
 	state firewallReadState
 	// info is the metadata of the file: the Fstat of the open file, or the
 	// Lstat of a symbolic link or of an entry that is not a regular file.
-	info   fs.FileInfo
+	info fs.FileInfo
+	// source names the stat of info: fstat or fstatat.
+	source string
 	raw    []byte
 	target string
 	// stage and err describe a failure: stage is "stat" or "read".
@@ -139,77 +142,44 @@ func readFirewallEntry(dir *os.File, name string) firewallRead {
 	case baseline.Mode()&fs.ModeSymlink != 0:
 		target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, name, baseline)
 		if err := errors.Join(changed, readlinkErr); err != nil {
-			return firewallRead{state: firewallReadFailed, info: baseline, stage: "read", err: err}
+			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err}
 		}
-		return firewallRead{state: firewallReadSymlink, info: baseline, target: target}
+		return firewallRead{state: firewallReadSymlink, info: baseline, source: collection.FileSourceFstatat, target: target}
 	case baseline.Mode().IsRegular():
 		raw, info, err := safefile.ReadRegularAt(dir, name, baseline, firewallReadAll)
 		if err != nil {
-			return firewallRead{state: firewallReadFailed, info: baseline, stage: "read", err: err}
+			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err}
 		}
-		return firewallRead{state: firewallReadRegular, info: info, raw: raw}
+		return firewallRead{state: firewallReadRegular, info: info, source: collection.FileSourceFstat, raw: raw}
 	default:
 		return firewallRead{
-			state: firewallReadNotRegular, info: baseline, stage: "read",
+			state: firewallReadNotRegular, info: baseline, source: collection.FileSourceFstatat, stage: "read",
 			err: fmt.Errorf("not a regular file (mode %s)", baseline.Mode()),
 		}
 	}
 }
 
-// firewallStat holds the stat fields of one file.
-type firewallStat struct {
-	dev                       int64
-	ino                       uint64
-	uid, gid                  uint32
-	mode                      uint16
-	modified, changed, birthd [2]int64
+// firewallFileObject returns the file metadata object of the file at path.
+// info is its stat, which source names, and target is the link target of a
+// symbolic link. A nil info gives a not_observed object.
+func firewallFileObject(path, source string, info fs.FileInfo, target string) map[string]any {
+	return collection.FileObjectFromInfo(path, source, info, collection.FileObjectOptions{SymlinkTarget: target})
 }
 
-func firewallStatOf(info fs.FileInfo) (firewallStat, bool) {
-	switch s := info.Sys().(type) {
-	case *syscall.Stat_t:
-		return firewallStat{
-			dev: int64(s.Dev), ino: s.Ino, uid: s.Uid, gid: s.Gid, mode: s.Mode,
-			modified: [2]int64{s.Mtimespec.Sec, s.Mtimespec.Nsec},
-			changed:  [2]int64{s.Ctimespec.Sec, s.Ctimespec.Nsec},
-			birthd:   [2]int64{s.Birthtimespec.Sec, s.Birthtimespec.Nsec},
-		}, true
-	}
-	return firewallStat{}, false
-}
-
-// addFirewallStat writes the file metadata keys of info to data. It returns
-// the modification time when it is in range.
-func addFirewallStat(data map[string]any, info fs.FileInfo) (time.Time, bool) {
+// firewallModifiedTime returns the modification time of info when it is in
+// the years 0-9999 (OUT-2).
+func firewallModifiedTime(info fs.FileInfo) (time.Time, bool) {
 	if info == nil {
 		return time.Time{}, false
 	}
-	stat, ok := firewallStatOf(info)
+	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return time.Time{}, false
 	}
-	data["device"] = stat.dev
-	data["inode"] = stat.ino
-	data["uid"] = stat.uid
-	data["gid"] = stat.gid
-	data["mode"] = int(stat.mode)
-	data["mode_label"] = info.Mode().String()
-	modified, modifiedOK := addFirewallTime(data, "modified", stat.modified[0], stat.modified[1])
-	addFirewallTime(data, "changed", stat.changed[0], stat.changed[1])
-	addFirewallTime(data, "birth", stat.birthd[0], stat.birthd[1])
-	return modified, modifiedOK
-}
-
-// addFirewallTime writes <name>_time and <name>_raw for a Unix time. A year
-// outside 0-9999 gives <name>_error and no <name>_time (OUT-2).
-func addFirewallTime(data map[string]any, name string, sec, nsec int64) (time.Time, bool) {
-	data[name+"_raw"] = fmt.Sprintf("%d.%09d", sec, nsec)
-	t := time.Unix(sec, nsec).UTC()
+	t := time.Unix(stat.Mtimespec.Sec, stat.Mtimespec.Nsec).UTC()
 	if year := t.Year(); year < 0 || year > 9999 {
-		data[name+"_error"] = "out of range"
 		return time.Time{}, false
 	}
-	data[name+"_time"] = t.Format(time.RFC3339Nano)
 	return t, true
 }
 
