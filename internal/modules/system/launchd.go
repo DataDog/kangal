@@ -417,6 +417,7 @@ func emitLaunchdRecord(
 
 	if binaryMeta.Path != "" {
 		data["binary"] = binaryMeta.toMap()
+		data["binary_file"] = binaryMeta.fileObject()
 	}
 
 	if plistData != nil {

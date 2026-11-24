@@ -119,8 +119,18 @@ func TestEmitLaunchdRecordUsesSharedArtifactEnrichment(t *testing.T) {
 	if !ok {
 		t.Fatalf("binary = %#v, want map", records[0].Data["binary"])
 	}
-	if got := binary["sha1"]; got != sha1Sum(binaryRaw) {
-		t.Errorf("binary SHA-1 = %v, want %s", got, sha1Sum(binaryRaw))
+	for _, key := range []string{"size", "sha1"} {
+		if value, ok := binary[key]; ok {
+			t.Errorf("binary[%q] = %v, want the key only in binary_file", key, value)
+		}
+	}
+	binaryFile, ok := records[0].Data["binary_file"].(map[string]any)
+	if !ok {
+		t.Fatalf("binary_file = %#v, want the file metadata object", records[0].Data["binary_file"])
+	}
+	assertSystemFileObjectKeys(t, "binary_file", binaryFile, "sha1")
+	if binaryFile["sha1"] != sha1Sum(binaryRaw) || binaryFile["source"] != "fstat" || binaryFile["path"] != canonicalBinaryPath || binaryFile["logical_size"] != int64(len(binaryRaw)) {
+		t.Errorf("binary_file = %#v, want the fstat object of %s with its SHA-1 and size", binaryFile, canonicalBinaryPath)
 	}
 	signing, ok := binary["signing"].(map[string]any)
 	if !ok {

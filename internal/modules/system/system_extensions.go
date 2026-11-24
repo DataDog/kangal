@@ -364,13 +364,14 @@ type parsedSystemExtensionsDB struct {
 }
 
 func (db parsedSystemExtensionsDB) summary(dbPath string, meta fileMetadata) map[string]any {
+	// The SHA-1 of the bytes read goes in the file object (sha1).
+	meta.SHA1 = db.FileSHA1
 	out := map[string]any{
 		"source_path":    dbPath,
 		"developer_mode": db.DeveloperMode,
 		"version":        db.Version,
 		"policy_count":   len(db.Policies),
 		"file":           meta.toMap(),
-		"file_sha1":      db.FileSHA1,
 		"file_length":    db.FileLength,
 	}
 	if db.BootUUID != "" {
@@ -743,6 +744,7 @@ func enrichStagedBundle(
 		return signedInfo{}, err
 	}
 	data["binary"] = info.toMap()
+	data["binary_file"] = info.fileObject()
 	if info.Signing.TeamID != "" {
 		// Fill team_id for records (orphans) that lack one; never clobber a team ID
 		// already taken from the database, which is authoritative.

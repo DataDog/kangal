@@ -122,8 +122,11 @@ func (n notarizationInfo) confirmedNotNotarized() bool {
 }
 
 type binaryInfo struct {
-	Path          string
-	Size          int64
+	Path string
+	// Identity is the fstat of the descriptor that the shared SHA-1 service
+	// opened. Observed is false when the observation failed.
+	Identity      collection.FileIdentity
+	Observed      bool
 	SHA1          string
 	Notarization  notarizationInfo
 	Signing       signedInfo
@@ -131,17 +134,13 @@ type binaryInfo struct {
 	ChecksumError string
 }
 
+// toMap returns the binary fields that are not file metadata: path,
+// signing, notarization and errors. fileObject returns the file metadata.
 func (b binaryInfo) toMap() map[string]any {
 	out := map[string]any{
 		"path":         b.Path,
 		"notarization": b.Notarization.toMap(),
 		"signing":      b.Signing.toMap(),
-	}
-	if b.Size > 0 {
-		out["size"] = b.Size
-	}
-	if b.SHA1 != "" {
-		out["sha1"] = b.SHA1
 	}
 	if b.StatError != "" {
 		out["stat_error"] = b.StatError
@@ -150,6 +149,37 @@ func (b binaryInfo) toMap() map[string]any {
 		out["checksum_error"] = b.ChecksumError
 	}
 	return out
+}
+
+// fileObject returns the file metadata object of the binary (the
+// binary_file role): the fstat of the SHA-1 service descriptor and the
+// SHA-1. A binary that the service could not observe gives a not_observed
+// object.
+func (b binaryInfo) fileObject() map[string]any {
+	if !b.Observed {
+		return collection.FileObjectNotObserved(b.Path)
+	}
+	return fileObjectFromIdentity(b.Path, collection.FileSourceFstat, b.Identity, b.SHA1)
+}
+
+// fileIdentityStatFields are the metadata fields that a stat gives. A stat
+// gives no Darwin write generation and no vnode type.
+const fileIdentityStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+	collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+	collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+	collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+	collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+	collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+	collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// fileObjectFromIdentity returns the file metadata object of a stat that
+// the shared SHA-1 service recorded as a collection.FileIdentity.
+func fileObjectFromIdentity(path, source string, identity collection.FileIdentity, sha1 string) map[string]any {
+	metadata, err := collection.NewFilesystemMetadata(source, identity, 0, 0, fileIdentityStatFields)
+	if err != nil {
+		return collection.FileObjectNotObserved(path)
+	}
+	return collection.FileObject(path, source, metadata, collection.FileObjectOptions{SHA1: sha1})
 }
 
 func buildBinaryInfo(
@@ -193,8 +223,9 @@ func buildBinaryInfoFromReference(
 	notarize bool,
 ) (binaryInfo, error) {
 	info := binaryInfo{
-		Path: reference.Path,
-		Size: reference.Identity.Size,
+		Path:     reference.Path,
+		Identity: reference.Identity,
+		Observed: true,
 	}
 
 	digest, digestErr := sha1Handle.Digest(ctx, reference)

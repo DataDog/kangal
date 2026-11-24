@@ -844,12 +844,13 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 				"user_approval":    nil,
 				"mdm_approval":     nil,
 				"binary":           nil,
+				"binary_file":      nil,
 				"plist":            nil,
 				"plist_sha1":       nil,
 				"plist_error":      nil,
 				"signing":          map[string]any{"error": "stat failed, signing assessment skipped"},
 				"notarization":     map[string]any{"error": "stat failed, notarization assessment skipped"},
-				"file":             nil,
+				"file":             collection.FileObjectNotObserved(kextPath),
 			},
 		}
 		return true, fn(placeholder)
@@ -1005,8 +1006,10 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		bm := binInfo.toMap()
 		delete(bm, "notarization")
 		data["binary"] = bm
+		data["binary_file"] = binInfo.fileObject()
 	} else {
 		data["binary"] = nil
+		data["binary_file"] = nil
 	}
 
 	// plist, plist_sha1, plist_error: always present.
