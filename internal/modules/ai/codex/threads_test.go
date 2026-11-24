@@ -413,6 +413,9 @@ func wantStateDatabase(t *testing.T, recs []types.Record, path string, rows int)
 	if d["database_sha1"] != shasum(t, path) || d["database_original_length"] != int(info.Size()) || file["logical_size"] != info.Size() {
 		t.Errorf("database_sha1, database_original_length, file.logical_size = %v, %v, %v", d["database_sha1"], d["database_original_length"], file["logical_size"])
 	}
+	if file["sha1"] != d["database_sha1"] {
+		t.Errorf("file.sha1 = %v, want database_sha1 %v", file["sha1"], d["database_sha1"])
+	}
 	if file["mode"] != uint32(st.Mode) || file["uid"] != st.Uid || file["inode"] != st.Ino || file["device"] != uint64(st.Dev) {
 		t.Errorf("file.mode, file.uid, file.inode, file.device = %v, %v, %v, %v", file["mode"], file["uid"], file["inode"], file["device"])
 	}

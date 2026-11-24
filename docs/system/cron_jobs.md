@@ -129,7 +129,7 @@ User associated with the source. This is not proof of the actor who wrote a job.
 
 **Source:** Cron source file or parsed command output
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the cron source file, from its `lstat`. On file-derived records.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the cron source file, from its `lstat`. On file-derived records. On a file record of a regular file, `sha1` in the object is the same value as `data.sha1`. A symbolic link object has no `sha1`, because the read follows the link.
 
 ### `data.content_raw`
 
@@ -595,6 +595,7 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
     "commented_job_count": 1,
     "file": {
       "path": "/private/var/at/tabs/john.doe",
+      "sha1": "70f56b66af34ce2cc5869fdf21316e62643006ce",
       "source": "lstat",
       "object_type": "regular",
       "mode": 33152,

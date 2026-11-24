@@ -677,7 +677,7 @@ func (metadata shellHistoryFileMetadata) eventTime() (time.Time, string) {
 }
 
 // toMap returns the shared file metadata object of the stat. sha1 is the
-// SHA-1 of the content that the module read, or "" when it read no content.
+// SHA-1 of the whole content, or "" when the module did not read all of it.
 func (metadata shellHistoryFileMetadata) toMap(sha1 string) map[string]any {
 	return fileObjectFromIdentity(metadata.path, metadata.source, metadata.identity, collection.FileObjectOptions{
 		SHA1:               sha1,
@@ -950,12 +950,19 @@ func (stats *shellHistoryFileStats) add(entry shellHistoryEntry) {
 
 func newShellHistoryFileRecord(home shellHistoryHome, shell, sourceType, path string, metadata shellHistoryFileMetadata, sha1Value string, parsed shellHistoryParseResult, readResult shellHistoryReadResult, integrityIssues []string, state *shellHistoryRunState) types.Record {
 	stats := parsed.stats
+	// file.sha1 is only the SHA-1 of the whole file. After a read that
+	// failed partway, sha1Value covers only the recovered prefix: it stays
+	// in data.sha1, beside content_partial and read_error.
+	fileSHA1 := ""
+	if readResult.err == nil {
+		fileSHA1 = sha1Value
+	}
 	data := map[string]any{
 		"record_kind": shellHistoryKindFile,
 		"shell":       shell,
 		"source_type": sourceType,
 		"path":        path,
-		"file":        metadata.toMap(sha1Value),
+		"file":        metadata.toMap(fileSHA1),
 	}
 	if sha1Value != "" {
 		data["sha1"] = sha1Value

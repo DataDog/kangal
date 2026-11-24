@@ -337,6 +337,10 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 	}
 
 	setEmondContent(data, content, truncated)
+	if !truncated && len(openIssues) == 0 {
+		// The whole content of the file that the object describes.
+		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
+	}
 	if truncated {
 		// The record keeps only a prefix of the file (R5).
 		data["evidence_partial"] = true

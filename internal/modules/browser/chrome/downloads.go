@@ -557,7 +557,9 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		closeErr := out.Close()
 		postErr := unix.Fstat(fd, &st)
 		_ = in.Close()
-		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "file": downloadStatObject(source+suffix, beforeStat[suffix], collection.FileObjectOptions{}), "copied_bytes": n, "sha1": fmt.Sprintf("%x", hash.Sum(nil))}
+		digest := fmt.Sprintf("%x", hash.Sum(nil))
+		fileObject := downloadStatObject(source+suffix, beforeStat[suffix], collection.FileObjectOptions{})
+		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "file": fileObject, "copied_bytes": n, "sha1": digest}
 		if e != nil {
 			return fail(e)
 		}
@@ -567,6 +569,8 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		if postErr != nil || downloadIdentity(st) != id || n != id.Size {
 			return fail(errors.New("source changed during copy"))
 		}
+		// The copy is whole and of the file that the object describes.
+		fileObject["sha1"] = digest
 	}
 	if afterCopy != nil {
 		afterCopy()

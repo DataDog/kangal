@@ -385,6 +385,9 @@ func TestStreamUserTabFile(t *testing.T) {
 	if _, ok := fileRec.Data["sha1"].(string); !ok {
 		t.Errorf("file record missing sha1")
 	}
+	if file, _ := fileRec.Data["file"].(map[string]any); file["sha1"] != fileRec.Data["sha1"] {
+		t.Errorf("file.sha1 = %v, want data.sha1 %v", file["sha1"], fileRec.Data["sha1"])
+	}
 	if got := fileRec.Data["active_job_count"]; got != 1 {
 		t.Errorf("active_job_count = %v, want 1", got)
 	}
@@ -406,7 +409,7 @@ func TestStreamUserTabFile(t *testing.T) {
 		t.Errorf("raw_line = %q, want preserved verbatim", jobRec.Data["raw_line"])
 	}
 	tabPath := filepath.Join(dir, "user_tabs", "alice")
-	assertRecordFileObject(t, "user_tab file", fileRec.Data, "file", tabPath)
+	assertRecordFileObject(t, "user_tab file", fileRec.Data, "file", tabPath, "sha1")
 	assertRecordFileObject(t, "user_tab job", jobRec.Data, "file", tabPath)
 }
 
@@ -594,6 +597,9 @@ func TestStreamAccessControlFiles(t *testing.T) {
 		}
 		policy, _ := r.Data["policy"].(string)
 		users, _ := r.Data["users"].([]string)
+		if file, _ := r.Data["file"].(map[string]any); file["sha1"] == nil || file["sha1"] != r.Data["sha1"] {
+			t.Errorf("%s file.sha1 = %v, want data.sha1 %v", policy, file["sha1"], r.Data["sha1"])
+		}
 		switch policy {
 		case "cron.allow":
 			allowSeen = true

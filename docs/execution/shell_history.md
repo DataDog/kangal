@@ -180,7 +180,7 @@ Normally the absolute path to the file or diagnostic source represented by the r
 
 **Source:** Filesystem — `fstat` of the read descriptor, or `fstatat` without following a link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` when content was captured. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. Not present when the source could not be statted.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` only when Kangal read the whole file. After a read that failed partway, the prefix hash is only in `data.sha1`. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. Not present when the source could not be statted.
 
 ### `data.sha1`
 

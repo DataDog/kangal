@@ -287,8 +287,14 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 						t.Errorf("bundle %s: source_entry.%s present, want it in source_entry.file", r.SourcePath, key)
 					}
 				}
-				executable := d["executable_file"].(map[string]any)
-				assertSystemFileObjectKeys(t, "executable_file", executable)
+				if _, exists := d["executable_file"]; exists {
+					t.Errorf("bundle %s: old key executable_file present, want binary_file", r.SourcePath)
+				}
+				executable := d["binary_file"].(map[string]any)
+				assertSystemFileObjectKeys(t, "binary_file", executable, "sha1")
+				if executable["sha1"] != d["executable_sha1"] {
+					t.Errorf("bundle %s: binary_file.sha1 = %v, want executable_sha1 %v", r.SourcePath, executable["sha1"], d["executable_sha1"])
+				}
 				if _, exists := d["executable_original_path"]; exists {
 					t.Errorf("bundle %s: executable_original_path present, want it only when the path differs", r.SourcePath)
 				}
@@ -308,6 +314,9 @@ func TestPreferencePanesAllScopesAndCompleteSource(t *testing.T) {
 				}
 				if d["info_plist_sha1"] != sha1Sum(raw) {
 					t.Errorf("bundle %s: info_plist_sha1 = %v, want %v", r.SourcePath, d["info_plist_sha1"], sha1Sum(raw))
+				}
+				if plistFile := d["info_plist_file"].(map[string]any); plistFile["sha1"] != sha1Sum(raw) {
+					t.Errorf("bundle %s: info_plist_file.sha1 = %v, want %v", r.SourcePath, plistFile["sha1"], sha1Sum(raw))
 				}
 				metadata := d["source_entry"].(map[string]any)["file"].(map[string]any)
 				assertSystemFileObjectKeys(t, "source_entry.file", metadata)

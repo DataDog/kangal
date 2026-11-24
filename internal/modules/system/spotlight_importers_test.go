@@ -182,7 +182,7 @@ func TestSpotlightPartialCandidates(t *testing.T) {
 				t.Fatalf("unsafe entry inspected: %s", name)
 			}
 		}
-		if name == "BadExecutable.mdimporter" && rec.Data["executable_file"] != nil {
+		if name == "BadExecutable.mdimporter" && rec.Data["binary_file"] != nil {
 			t.Fatal("escaped executable observed")
 		}
 		if name == "Corrupt.mdimporter" && rec.Data["info_plist_raw"] == nil {

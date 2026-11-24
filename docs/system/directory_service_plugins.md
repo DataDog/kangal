@@ -134,7 +134,7 @@ If standard decoding fails, Kangal can normalise supported relaxed Apple XML hea
 
 **Source:** Opened plist
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is the same value as `data.info_plist_sha1`, only when that digest is present.
 
 ### `data.info_plist_sha1`
 
@@ -146,7 +146,7 @@ SHA-1 of the full original byte stream. Null unless the read and integrity check
 
 **Source:** Hash service
 
-SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.executable_file`](#dataexecutable_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
+SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.binary_file`](#databinary_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.info_plist_decode_mode`
 
@@ -154,11 +154,11 @@ SHA-1 of the full executable byte stream; null when unavailable. See the safe-fi
 
 relaxed_apple_xml only when the retry succeeds
 
-### `data.executable_file`
+### `data.binary_file`
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
 The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
@@ -166,7 +166,7 @@ The executable name must be one safe basename. Kangal refuses names that can esc
 
 **Source:** Shared SHA-1 observation
 
-The path that Kangal gave to the SHA-1 service, only when it is different from `executable_file.path`.
+The path that Kangal gave to the SHA-1 service, only when it is different from `binary_file.path`.
 
 ### `data.executable_integrity_issues`
 
@@ -661,7 +661,7 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
     "enrichment_integrity_valid": true,
     "errors": [],
     "evidence_partial": false,
-    "executable_file": {
+    "binary_file": {
       "access_mask": 493,
       "accessed_time": "2026-10-22T10:38:16Z",
       "accessed_time_raw": "1792665496.000000000",
@@ -682,6 +682,7 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/MacOS/NetLogon",
+      "sha1": "eb75890329e488a0e43f7cf6830d53a1917d24d0",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -734,6 +735,7 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/OpenDirectory/Modules/NetLogon.bundle/Contents/Info.plist",
+      "sha1": "b9722e69fa223f292996b45b2f54e0c819f12940",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,

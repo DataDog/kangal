@@ -311,7 +311,7 @@ Why Kangal left a directory link out, with the link target. Only `excluded_entry
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Home-level records and metadata failures do not have this field.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Home-level records and metadata failures do not have this field. `sha1` in the object is the same value as `data.content_sha1`, only when Kangal read the whole file and the opened file matched the `lstat`.
 
 ### `data.homes`
 
@@ -580,7 +580,8 @@ Shell startup files persist on disk indefinitely until removed or edited. There 
             "accessed_time": "2025-10-20T12:19:04.970973378Z",
             "accessed_time_raw": "1760962744.970973378",
             "birth_time": "2025-10-20T12:19:04.954973298Z",
-            "birth_time_raw": "1760962744.954973298"
+            "birth_time_raw": "1760962744.954973298",
+            "sha1": "6d056f8dce9029453845083414e9713088d1ef19"
         }
     }
 }

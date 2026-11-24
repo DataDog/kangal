@@ -131,7 +131,7 @@ On a `pf_config_file` with `discovery: "reference"`. `written_path` is the path 
 
 **Source:** `fstat` of the open file. Kangal uses `fstatat` for a symbolic link, for a file that is not a regular file, and for a file that it could not read
 
-On `pf_config_file` and `alf_plist` records. The [file metadata object](../output/record-schema.md#file-metadata-object) of the file. `object_type` is `regular` or `symlink` for a file that Kangal collected. A symbolic link has `symlink_target`; Kangal does not read the target. A `modified_time` outside the years 0 to 9999 is `null`, with `modified_time_error: "out of range"`. The module does not set `evidence_partial` for this error.
+On `pf_config_file` and `alf_plist` records. The [file metadata object](../output/record-schema.md#file-metadata-object) of the file. `object_type` is `regular` or `symlink` for a file that Kangal collected. A symbolic link has `symlink_target`; Kangal does not read the target. A `modified_time` outside the years 0 to 9999 is `null`, with `modified_time_error: "out of range"`. The module does not set `evidence_partial` for this error. A file that Kangal read whole has `sha1` in the object, the same value as `data.content_sha1`.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 
@@ -418,6 +418,7 @@ The first record is a full `pf_config_file` record from a macOS 26 host with the
     ],
     "file": {
       "path": "/private/etc/pf.conf",
+      "sha1": "bc68cfe47af719fd983296a6283c27adade53f7f",
       "source": "fstat",
       "object_type": "regular",
       "mode": 33188,

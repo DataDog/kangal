@@ -47,7 +47,7 @@ Every key in the table is always present, except the keys that the table marks a
 | `<name>_time_error` | string | Conditional. Only when the time is outside the years 0–9999 in UTC. The value is `"out of range"`, `<name>_time` is `null` and `<name>_time_raw` keeps the value. |
 | `symlink_target` | string | Conditional. Only when `object_type` is `symlink`: the link text, read without following the link. `null` when Kangal could not read it. |
 | `symlink_target_error` | string | Conditional. Only in a `symlink` object whose `symlink_target` is `null`: the readlink error text, `"changed after lstat"` when the path was no longer the same link after the readlink, or `"not read"` when the module does not read the link text of that object. |
-| `sha1` | string | Conditional. Only when the module hashed the content. |
+| `sha1` | string | Conditional. Only when the module hashed the whole content of the file that the object describes. A module key such as `content_sha1` or `executable_sha1` can have the same value. A hash of a prefix (a partial or truncated read) is never in the object; it stays in the module key. |
 
 Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. Each `<name>_time_raw` is the time as a signed decimal number of seconds since 1970-01-01 UTC, with nine fraction digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999. A time before 1970 has a minus sign: 1.5 seconds before 1970 is `"-1.500000000"` (`<name>_time` is `1969-12-31T23:59:58.5Z`).
 

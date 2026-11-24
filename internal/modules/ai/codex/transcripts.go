@@ -696,7 +696,12 @@ func (s *transcriptsScan) emitFileRecord(path string, src lineSource, ids map[st
 	for k, v := range ids {
 		data[k] = v
 	}
-	data["file"] = collection.FileObjectFromInfo(path, source, fi, collection.FileObjectOptions{})
+	var options collection.FileObjectOptions
+	if readErr == nil {
+		// The whole content of the descriptor that the object describes.
+		options.SHA1 = checksum
+	}
+	data["file"] = collection.FileObjectFromInfo(path, source, fi, options)
 	mtime := fi.ModTime().UTC()
 	data["line_count"], data["blank_line_count"] = counts.lines, counts.blank
 	data["entry_count"], data["unparsed_count"] = counts.entries, counts.unparsed

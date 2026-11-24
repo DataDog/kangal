@@ -349,7 +349,7 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 		data["reference_line_number"] = file.parentLine
 	}
 	read := file.read
-	data["file"] = firewallFileObject(file.path, read.source, read.info, read.target, read.targetErr)
+	data["file"] = read.fileObject(file.path)
 	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:
@@ -403,7 +403,7 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 		return nil
 	}
 	data := map[string]any{"path": path, "source_type": sourceType}
-	data["file"] = firewallFileObject(path, read.source, read.info, read.target, read.targetErr)
+	data["file"] = read.fileObject(path)
 	eventTime, hasTime := firewallModifiedTime(read.info)
 	switch read.state {
 	case firewallReadRegular:

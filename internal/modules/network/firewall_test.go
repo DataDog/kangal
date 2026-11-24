@@ -1198,6 +1198,9 @@ func TestFirewallLargeFile(t *testing.T) {
 	if file.Data["content_sha1"] != fwSHA1(content) || file.Data["content_original_length"] != len(content) || file.Data["content"] != string(content) {
 		t.Errorf("large file keys: sha1 %v, length %v", file.Data["content_sha1"], file.Data["content_original_length"])
 	}
+	if object := file.Data["file"].(map[string]any); object["sha1"] != fwSHA1(content) {
+		t.Errorf("file.sha1 = %v, want the SHA-1 of the whole file", object["sha1"])
+	}
 	got, err := base64.StdEncoding.DecodeString(fmt.Sprint(file.Data["content_base64"]))
 	if err != nil || len(got) != len(content) {
 		t.Errorf("content_base64 length = %d (err %v), want %d", len(got), err, len(content))

@@ -278,6 +278,9 @@ func TestTranscriptsHappyPath(t *testing.T) {
 	if f.Data["content_sha1"] != shasum(t, path) {
 		t.Errorf("content_sha1 = %v, want %s", f.Data["content_sha1"], shasum(t, path))
 	}
+	if file, _ := f.Data["file"].(map[string]any); file["sha1"] != f.Data["content_sha1"] {
+		t.Errorf("file.sha1 = %v, want content_sha1 %v", file["sha1"], f.Data["content_sha1"])
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)

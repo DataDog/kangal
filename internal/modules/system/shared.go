@@ -153,6 +153,16 @@ func (m fileMetadata) toMap() map[string]any {
 	})
 }
 
+// setFileObjectSHA1 sets sha1 in the file object data[key]: the SHA-1 of the
+// whole content of that file. A caller that hashed only a prefix, or read a
+// descriptor that does not match the stat of the object (open integrity
+// issues), does not call it.
+func setFileObjectSHA1(data map[string]any, key, digest string) {
+	if object, ok := data[key].(map[string]any); ok && digest != "" {
+		object["sha1"] = digest
+	}
+}
+
 // =============================================================================
 // File I/O
 // =============================================================================

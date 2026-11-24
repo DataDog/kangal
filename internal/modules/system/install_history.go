@@ -156,6 +156,7 @@ func (r *installHistoryRun) collectHistory(ctx context.Context) error {
 
 	data := map[string]any{"record_kind": installHistoryFileKind}
 	modified := installHistoryFileObject("file", path, collection.FileSourceFstat, info, data)
+	setFileObjectSHA1(data, "file", sha1Sum(raw))
 	object, decodeMode, decodeErr := decodePluginPlist(raw)
 	var entries []any
 	if decodeErr == nil {
@@ -404,6 +405,8 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 		r.st.Issue(collection.Issue{Kind: issueKind, Path: path, Error: err.Error()})
 		return time.Time{}, modified, false
 	}
+	// The read is whole and of the same file as the object.
+	setFileObjectSHA1(data, "receipt_file", sha1Sum(raw))
 
 	object, decodeMode, decodeErr := decodePluginPlist(raw)
 	switch {

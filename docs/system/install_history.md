@@ -124,7 +124,7 @@ The length of the file in bytes.
 
 **Source:** `fstat` of the descriptor that Kangal read `InstallHistory.plist` from.
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the history file. On a default macOS the file is `root:admin` with `access_mask` octal 0664 (decimal 436). This means that any administrator can change the file. The modification time is usually the time of the last install that macOS recorded. An administrator can change it.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the history file. On a default macOS the file is `root:admin` with `access_mask` octal 0664 (decimal 436). This means that any administrator can change the file. The modification time is usually the time of the last install that macOS recorded. An administrator can change it. `sha1` in the object is the SHA-1 of the whole file that Kangal read.
 
 ### `data.entry_count`
 
@@ -190,7 +190,7 @@ The package ID as the file name gives it. It can differ from `PackageIdentifier`
 
 **Source:** `fstat` of the file that Kangal opened at the receipt plist path (source `fstat`). When the read gave no descriptor information, the `lstat` of the plist entry in the open receipt folder (source `fstatat`).
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the receipt plist. A receipt that an installer wrote usually has the time of the install. Absent when the name has only a `.bom` file.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the receipt plist. A receipt that an installer wrote usually has the time of the install. Absent when the name has only a `.bom` file. `sha1` in the object is the SHA-1 of the whole receipt plist, only after a read of the same file.
 
 ### `data.receipt_sha1`, `data.receipt_original_length`
 
@@ -346,6 +346,7 @@ The `install_history_file` record:
       "owner_group": "admin",
       "owner_user": "root",
       "path": "/Library/Receipts/InstallHistory.plist",
+      "sha1": "b98722b0028078b1a93ac963d480d7b74c71369a",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -468,6 +469,7 @@ A `package_receipt` record, an Apple package:
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/Library/Apple/System/Library/Receipts/com.apple.pkg.CLTools_SDK_macOS14.plist",
+      "sha1": "67831e40864bf5d89d21f13a73d3b1d49d9ee1e4",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,

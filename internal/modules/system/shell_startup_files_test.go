@@ -294,10 +294,13 @@ func TestShellStartupHappyPath(t *testing.T) {
 	checkField(t, zshrc, "shell_family", "zsh")
 	checkField(t, zshrc, "load_phase", phaseRC)
 	checkField(t, zshrc, "home", home)
+	if file, _ := zshrc.Data["file"].(map[string]any); file["sha1"] != sha1Sum([]byte("export FOO=bar\n")) || file["sha1"] != zshrc.Data["content_sha1"] {
+		t.Errorf("zshrc file.sha1 = %v, want content_sha1 %v", file["sha1"], zshrc.Data["content_sha1"])
+	}
 	if zshrc.Data["content_raw"] != "export FOO=bar\n" {
 		t.Errorf("zshrc content_raw = %q, want %q", zshrc.Data["content_raw"], "export FOO=bar\n")
 	}
-	fileMeta := assertRecordFileObject(t, "zshrc", zshrc.Data, "file", filepath.Join(home, ".zshrc"))
+	fileMeta := assertRecordFileObject(t, "zshrc", zshrc.Data, "file", filepath.Join(home, ".zshrc"), "sha1")
 	for _, key := range []string{"path", "source", "object_type", "mode", "access_mask", "logical_size", "modified_time", "modified_time_raw", "uid", "gid", "inode", "device"} {
 		if fileMeta[key] == nil {
 			t.Errorf("zshrc file metadata[%q] = nil, want non-nil; full map: %v", key, fileMeta)
@@ -595,6 +598,9 @@ func TestShellStartupTruncation(t *testing.T) {
 	rec := findShellRecord(t, files, zshenvPath)
 	if rec.Data["content_truncated"] != true {
 		t.Error("expected content_truncated=true for oversized file")
+	}
+	if file, _ := rec.Data["file"].(map[string]any); file["sha1"] != nil {
+		t.Errorf("file.sha1 = %v, want none for a prefix hash", file["sha1"])
 	}
 	if rec.Data["content_size"] != maxShellStartupFileBytes {
 		t.Errorf("content_size = %v, want %d (capped)", rec.Data["content_size"], maxShellStartupFileBytes)

@@ -1302,3 +1302,30 @@ func TestShellHistoryUserHomeEPERMWithFullDiskAccessIsPartial(t *testing.T) {
 	module := shellHistoryEPERMModule(true, usersRoot, shellHistoryHome{accountNames: []string{"kangaltestuser"}, path: homePath})
 	shellHistoryStatusPartial(t, collectShellHistory(t, module))
 }
+
+// After a read that failed partway, data.sha1 is the SHA-1 of the recovered
+// prefix and data.file has no sha1: the object hash is only of a whole file.
+func TestShellHistoryFileRecordPartialReadHasNoFileSHA1(t *testing.T) {
+	metadata := shellHistoryFileMetadata{
+		path: "/Users/alice/.zsh_history", source: collection.FileSourceFstat,
+		identity: collection.FileIdentity{Device: 1, Inode: 2, Mode: 0o100600, Size: 10},
+	}
+	state := &shellHistoryRunState{hostname: "host"}
+	home := shellHistoryHome{path: "/Users/alice"}
+	const prefix = "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+	partial := newShellHistoryFileRecord(home, shellHistoryShellZsh, "zsh_history", metadata.path, metadata, prefix,
+		shellHistoryParseResult{}, shellHistoryReadResult{data: []byte("abc"), err: io.ErrUnexpectedEOF}, nil, state)
+	if partial.Data["sha1"] != prefix || partial.Data["content_partial"] != true {
+		t.Errorf("partial record sha1, content_partial = %#v, %#v; want the prefix SHA-1 and true", partial.Data["sha1"], partial.Data["content_partial"])
+	}
+	if file := partial.Data["file"].(map[string]any); file["sha1"] != nil {
+		t.Errorf("partial record file.sha1 = %#v, want no sha1 for a prefix hash", file["sha1"])
+	}
+
+	complete := newShellHistoryFileRecord(home, shellHistoryShellZsh, "zsh_history", metadata.path, metadata, prefix,
+		shellHistoryParseResult{}, shellHistoryReadResult{data: []byte("abc")}, nil, state)
+	if file := complete.Data["file"].(map[string]any); file["sha1"] != prefix {
+		t.Errorf("complete record file.sha1 = %#v, want %s", file["sha1"], prefix)
+	}
+}

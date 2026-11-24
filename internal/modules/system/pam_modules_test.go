@@ -538,6 +538,9 @@ func TestPamModulesHappyPath(t *testing.T) {
 	if tid.Data["sha1"] != pamTestSum([]byte("module pam_tid.so.2")) || tid.Data["platform_signed"] != true || tid.Data["in_standard_directory"] != true {
 		t.Errorf("pam_tid sha1/platform_signed/in_standard_directory = %v/%v/%v", tid.Data["sha1"], tid.Data["platform_signed"], tid.Data["in_standard_directory"])
 	}
+	if file, _ := tid.Data["file"].(map[string]any); file["sha1"] != tid.Data["sha1"] {
+		t.Errorf("pam_tid file.sha1 = %v, want data.sha1 %v", file["sha1"], tid.Data["sha1"])
+	}
 	// One module, referenced by two rules in two files: one record, complete references.
 	od := res.module(t, filepath.Join(f.libA, "pam_opendirectory.so.2"))
 	if refs, _ := od.Data["references"].([]map[string]any); len(refs) != 3 {
@@ -816,6 +819,9 @@ func TestPamModulesEnrichmentFailuresAreNotPartial(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	ok := res.module(t, filepath.Join(f.libA, "pam_ok.so.2")).Data
+	if file, _ := ok["file"].(map[string]any); file["sha1"] != nil {
+		t.Errorf("file.sha1 = %v, want none after a hash failure", file["sha1"])
+	}
 	if ok["sha1_error"] != "fixture hash failure" || ok["sha1"] != nil {
 		t.Errorf("sha1_error/sha1 = %v/%v", ok["sha1_error"], ok["sha1"])
 	}
@@ -1446,9 +1452,13 @@ func pamTestFile(t *testing.T, data map[string]any) map[string]any {
 	if !ok {
 		t.Fatalf("file = %#v, want a file object", data["file"])
 	}
-	if file["object_type"] == "symlink" {
+	switch {
+	case file["object_type"] == "symlink":
 		assertSystemFileObjectKeys(t, "file", file, "symlink_target")
-	} else {
+	case data["sha1"] != nil:
+		// A hashed module has the digest in the object.
+		assertSystemFileObjectKeys(t, "file", file, "sha1")
+	default:
 		assertSystemFileObjectKeys(t, "file", file)
 	}
 	for _, old := range []string{"file_type", "metadata", "symlink_target"} {

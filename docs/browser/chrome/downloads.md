@@ -498,7 +498,7 @@ Whether the source file existed
 
 **Source:** `fstatat` of the source file, before the copy
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text; Kangal did not read the target content
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text; Kangal did not read the target content `sha1` in the object is the same value as `data.acquisition.files.<name>.sha1`, only after a whole copy of the same file.
 
 ### `data.acquisition.files.<name>.copied_bytes`
 
@@ -754,6 +754,7 @@ stored state. The example has no transfer slices.
             "owner_group": "staff",
             "owner_user": "john.doe",
             "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History",
+            "sha1": "0000000000000000000000000000000000000000",
             "source": "fstatat",
             "stat_generation": 0,
             "uid": 501,
@@ -785,6 +786,7 @@ stored state. The example has no transfer slices.
             "owner_group": "staff",
             "owner_user": "john.doe",
             "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History-journal",
+            "sha1": "0000000000000000000000000000000000000000",
             "source": "fstatat",
             "stat_generation": 0,
             "uid": 501,

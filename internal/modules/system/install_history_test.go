@@ -194,6 +194,7 @@ func TestInstallHistoryEntries(t *testing.T) {
 		"path": fx.history, "source": "fstat", "object_type": "regular", "mode": uint32(0o100664), "access_mask": uint32(0o664),
 		"uid": uint32(os.Getuid()), "gid": uint32(os.Getgid()), "logical_size": int64(len(raw)),
 		"modified_time": "2026-11-20T23:26:01.123456789Z", "modified_time_raw": "1795217161.123456789",
+		"sha1": sha1Sum(raw),
 	} {
 		if object[key] != want {
 			t.Errorf("file[%q] = %#v, want %#v", key, object[key], want)
@@ -678,7 +679,7 @@ func TestInstallHistoryReceipts(t *testing.T) {
 	}
 	receiptFile := installHistoryTestObject(t, pair.Data, "receipt_file")
 	for key, want := range map[string]any{
-		"path": toolPath, "source": "fstat", "object_type": "regular", "access_mask": uint32(0o644), "uid": uint32(os.Getuid()),
+		"path": toolPath, "source": "fstat", "object_type": "regular", "access_mask": uint32(0o644), "uid": uint32(os.Getuid()), "sha1": sha1Sum(toolPlist),
 		"logical_size": int64(len(toolPlist)), "modified_time": "2022-03-04T05:06:07.0000008Z", "modified_time_raw": "1646370367.000000800",
 	} {
 		if receiptFile[key] != want {
@@ -1141,6 +1142,11 @@ func installHistoryTestObject(t *testing.T, data map[string]any, key string) map
 	if !ok {
 		t.Fatalf("%s = %#v, want a file object", key, data[key])
 	}
-	assertSystemFileObjectKeys(t, key, object)
+	// sha1 is in an object whose file the module read whole.
+	var extra []string
+	if _, ok := object["sha1"]; ok {
+		extra = append(extra, "sha1")
+	}
+	assertSystemFileObjectKeys(t, key, object, extra...)
 	return object
 }

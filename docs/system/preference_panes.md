@@ -205,7 +205,7 @@ Full decoded source value, including unknown keys. A non-dictionary root is kept
 
 **Source:** Opened plist
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is the same value as `data.info_plist_sha1`, only when that digest is present.
 
 ### `data.info_plist_sha1`
 
@@ -225,17 +225,17 @@ Optional `relaxed_apple_xml`; only the header changes for decoding, not source b
 
 Optional diagnostic object; shape below. No target read.
 
-### `data.executable_file`
+### `data.binary_file`
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
 ### `data.executable_original_path`
 
 **Source:** Shared SHA-1 observation
 
-The path that Kangal gave to the SHA-1 service, only when it is different from `executable_file.path`.
+The path that Kangal gave to the SHA-1 service, only when it is different from `binary_file.path`.
 
 ### `data.executable_integrity_issues`
 
@@ -557,7 +557,7 @@ The bundle records are full records from a live run on macOS 26.7.2 as a user wi
       "spctl assessment for \"/System/Library/PreferencePanes/Security.prefPane\": exit status 3: /System/Library/PreferencePanes/Security.prefPane: rejected (the code is valid but does not seem to be an app)"
     ],
     "evidence_partial": false,
-    "executable_file": {
+    "binary_file": {
       "access_mask": 493,
       "accessed_time": "2026-10-22T10:38:16Z",
       "accessed_time_raw": "1792665496.000000000",
@@ -578,6 +578,7 @@ The bundle records are full records from a live run on macOS 26.7.2 as a user wi
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/MacOS/Security",
+      "sha1": "610e52d34d84da057384bd580e20a0e39f90b9b0",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -642,6 +643,7 @@ The bundle records are full records from a live run on macOS 26.7.2 as a user wi
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/PreferencePanes/Security.prefPane/Contents/Info.plist",
+      "sha1": "4149346d1429a8c734ae3e79f49d20e56363f6fa",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,
@@ -713,7 +715,7 @@ The bundle records are full records from a live run on macOS 26.7.2 as a user wi
       "open plugin path component \"Contents\": no such file or directory"
     ],
     "evidence_partial": false,
-    "executable_file": null,
+    "binary_file": null,
     "executable_sha1": null,
     "info_plist": null,
     "info_plist_file": null,

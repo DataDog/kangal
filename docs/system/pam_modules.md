@@ -219,10 +219,10 @@ On `excluded_entry`: the text of the symbolic link in [`data.symlink_component`]
 
 **Source:** `stat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. `source` is:
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
 
 - `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` and `read_error`.
-- `fstat` for a module file: the descriptor that the shared SHA-1 service opened.
+- `fstat` for a module file: the descriptor that the shared SHA-1 service opened. This is also the source when the check of the service after the open failed.
 - `fstatat` for a module that is a symbolic link, a directory or another entry that is not a file: the `lstat` that the service made before it refused the path.
 - `not_observed` when Kangal has no metadata. A `pam_policy_file` record whose `lstat` failed has no `file` and has `read_error`.
 
@@ -606,6 +606,7 @@ An excerpt of the `pam_module` record that the rule above resolves to, from a la
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/usr/lib/pam/pam_tid.so.2",
+      "sha1": "a8b839a424299cb03b0d353b62da3db068691e53",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 0,

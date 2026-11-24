@@ -79,16 +79,16 @@ func TestSharedPluginBundleExecutableHashFailureIsEnrichment(t *testing.T) {
 	if errs, _ := bundle["errors"].([]string); !slices.Contains(errs, "fixture hash failure") {
 		t.Errorf("errors = %v, want the hash error text", bundle["errors"])
 	}
-	if bundle["executable_file"] == nil || bundle["enrichment_skipped"] != nil || len(sign.calls) != 1 || bundle["enrichment_integrity_valid"] != true {
-		t.Errorf("executable_file = %v, enrichment_skipped = %v, signing calls = %d, enrichment_integrity_valid = %v; want the executable observed and code signing run", bundle["executable_file"], bundle["enrichment_skipped"], len(sign.calls), bundle["enrichment_integrity_valid"])
+	if bundle["binary_file"] == nil || bundle["enrichment_skipped"] != nil || len(sign.calls) != 1 || bundle["enrichment_integrity_valid"] != true {
+		t.Errorf("binary_file = %v, enrichment_skipped = %v, signing calls = %d, enrichment_integrity_valid = %v; want the executable observed and code signing run", bundle["binary_file"], bundle["enrichment_skipped"], len(sign.calls), bundle["enrichment_integrity_valid"])
 	}
-	executable, _ := bundle["executable_file"].(map[string]any)
-	assertSystemFileObjectKeys(t, "executable_file", executable)
+	executable, _ := bundle["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", executable)
 	if executable["source"] != "fstat" || executable["object_type"] != "regular" || executable["path"] != filepath.Join(data[0].SourcePath, "Contents", "MacOS", "fixture") {
-		t.Errorf("executable_file = %v, want an fstat regular object of the bundle executable", executable)
+		t.Errorf("binary_file = %v, want an fstat regular object of the bundle executable", executable)
 	}
 	plistFile, _ := bundle["info_plist_file"].(map[string]any)
-	assertSystemFileObjectKeys(t, "info_plist_file", plistFile)
+	assertSystemFileObjectKeys(t, "info_plist_file", plistFile, "sha1")
 	if plistFile["source"] != "fstat" || plistFile["object_type"] != "regular" || plistFile["path"] != filepath.Join(data[0].SourcePath, "Contents", "Info.plist") {
 		t.Errorf("info_plist_file = %v, want an fstat regular object of the Info.plist", plistFile)
 	}
@@ -167,27 +167,27 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 			if data["evidence_partial"] != true || data["executable_sha1"] != nil {
 				t.Errorf("%s link: partial = %v, want true; executable_sha1 = %v, want nil", position, data["evidence_partial"], data["executable_sha1"])
 			}
-			file, isMap := data["executable_file"].(map[string]any)
+			file, isMap := data["binary_file"].(map[string]any)
 			if !isMap {
-				t.Fatalf("%s link: executable_file = %T, want a map", position, data["executable_file"])
+				t.Fatalf("%s link: binary_file = %T, want a map", position, data["binary_file"])
 			}
 			observation, observed := data["executable_observation"].(map[string]any)
 			if position == "final executable" {
 				// The refused executable link is the observed reference itself.
-				assertSystemFileObjectKeys(t, "final link executable_file", file, "symlink_target")
+				assertSystemFileObjectKeys(t, "final link binary_file", file, "symlink_target")
 				if fmt.Sprint(file["inode"]) != fmt.Sprint(linkStat.Ino) || file["symlink_target"] != target || file["object_type"] != "symlink" || file["source"] != "fstatat" || file["path"] != executable {
-					t.Errorf("final link: executable_file = %v; want the link's inode %d, target %q, object_type symlink, source fstatat and path %q", file, linkStat.Ino, target, executable)
+					t.Errorf("final link: binary_file = %v; want the link's inode %d, target %q, object_type symlink, source fstatat and path %q", file, linkStat.Ino, target, executable)
 				}
 				if observed {
-					t.Errorf("final link: executable_observation = %v, want none because executable_file holds the link", observation)
+					t.Errorf("final link: executable_observation = %v, want none because binary_file holds the link", observation)
 				}
 				return
 			}
 			// The executable itself was never observed; the refused ancestor
 			// link keeps its identity in a separate diagnostic observation.
-			assertSystemFileObjectKeys(t, "ancestor link executable_file", file)
+			assertSystemFileObjectKeys(t, "ancestor link binary_file", file)
 			if file["source"] != "not_observed" || file["path"] != executable {
-				t.Errorf("ancestor link: executable_file source = %v, path = %v; want not_observed and %q", file["source"], file["path"], executable)
+				t.Errorf("ancestor link: binary_file source = %v, path = %v; want not_observed and %q", file["source"], file["path"], executable)
 			}
 			if !observed {
 				t.Fatalf("ancestor link: executable_observation = %v, want the refused ancestor link", data["executable_observation"])
@@ -282,11 +282,11 @@ func TestSharedPluginBundleExecutableObserveDiagnostic(t *testing.T) {
 	// The production service reports a refused final link as the reference
 	// itself: its path, target, and lstat identity, with no original_path
 	// because the discovered path is already canonical.
-	reference := data["executable_file"].(map[string]any)
-	assertSystemFileObjectKeys(t, "executable_file", reference, "symlink_target")
+	reference := data["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", reference, "symlink_target")
 	_, hasOriginal := data["executable_original_path"]
 	if reference["path"] != executable || hasOriginal || reference["symlink_target"] != "/not/read" || reference["inode"] == nil {
-		t.Errorf("executable_file: path = %v, want %v; executable_original_path present = %v, want false; symlink_target = %v, want /not/read; inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["inode"])
+		t.Errorf("binary_file: path = %v, want %v; executable_original_path present = %v, want false; symlink_target = %v, want /not/read; inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["inode"])
 	}
 	if _, ok := data["executable_integrity_issues"]; !ok {
 		t.Error("executable_integrity_issues is missing")

@@ -317,7 +317,7 @@ func verifyPluginSources(ctx context.Context, path string, identity collection.F
 // reports them. A missing bundle component sets bundle_incomplete, not
 // evidence_partial.
 func inspectPluginBundle(ctx context.Context, module, path string, identity collection.FileIdentity, sha collection.SHA1Handle, signing collection.CodeSignHandle, assess func(context.Context, string, map[string]any) error) (data map[string]any, enrichmentFailed bool) {
-	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "executable_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
+	data = map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "info_plist": nil, "info_plist_file": nil, "info_plist_sha1": nil, "binary_file": nil, "executable_sha1": nil, "code_signing": nil, "enrichment_integrity_valid": false}
 	if err := verifyPluginPath(ctx, path, identity, true); err != nil {
 		pluginEvidenceError(module, data, err)
 		return data, enrichmentFailed
@@ -354,6 +354,9 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 				data["info_plist_raw"] = pluginRawData(raw)
 			} else {
 				data["info_plist_sha1"] = digest
+				// readPluginPlist hashes the whole stream, also past the
+				// retention limit.
+				setFileObjectSHA1(data, "info_plist_file", digest)
 				if oversized {
 					pluginEvidenceError(module, data, fmt.Errorf("Info.plist exceeds %d-byte retention limit; full stream hashed but parsing incomplete", pluginPlistLimit))
 					data["info_plist_raw"] = pluginRawData(raw)
@@ -446,7 +449,7 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 	}
 	executable := filepath.Join(path, "Contents", "MacOS", name)
 	reference, err := sha.Observe(ctx, executable)
-	data["executable_file"] = pluginReferenceFile(executable, reference, err)
+	data["binary_file"] = pluginReferenceFile(executable, reference, err)
 	data["executable_integrity_issues"] = reference.IntegrityIssues
 	if reference.OriginalPath != reference.Path {
 		data["executable_original_path"] = reference.OriginalPath
@@ -474,6 +477,7 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 		return reference, true, pluginEnrichmentError(module, data, err)
 	}
 	data["executable_sha1"] = digest.Digest
+	setFileObjectSHA1(data, "binary_file", digest.Digest)
 	return reference, true, false
 }
 

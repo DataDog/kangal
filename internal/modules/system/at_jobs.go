@@ -317,6 +317,9 @@ type atFileEntry struct {
 	LinkCount         uint64
 	ExecutionEligible bool
 	IntegrityIssues   []string
+	// ContentMatchesStat is true when the descriptor that Kangal read has
+	// the identity of the Lstat in Meta (no open integrity issue).
+	ContentMatchesStat bool
 }
 
 // streamAtACL emits one file record per at.allow/at.deny artifact.
@@ -380,6 +383,9 @@ func streamAtACL(ctx context.Context, st *collection.Status, files []string, col
 			} else {
 				data["content_raw"] = string(content)
 				data["sha1"] = sha1Sum(content)
+				if len(openIssues) == 0 {
+					setFileObjectSHA1(data, "file", data["sha1"].(string))
+				}
 				data["users"] = parseAtAccessControlUsers(string(content))
 			}
 		}
@@ -467,6 +473,9 @@ func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path st
 		} else {
 			data["content_raw"] = string(content)
 			data["sha1"] = sha1Sum(content)
+			if len(openIssues) == 0 {
+				setFileObjectSHA1(data, "file", data["sha1"].(string))
+			}
 			if base == ".SEQ" {
 				parseAtSeqFields(data, content)
 			}
@@ -574,6 +583,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t
 			return nil
 		}
 		entry.Content = content
+		entry.ContentMatchesStat = len(openIssues) == 0
 		body, parseErr := parseAtJobBody(content)
 		if parseErr != nil {
 			body.Err = fmt.Errorf("%s: %w", path, parseErr).Error()
@@ -1571,6 +1581,9 @@ func buildAtJobRecord(entry *atFileEntry, daemon *atDaemonStatus, collectedAt ti
 	} else {
 		data["content_raw"] = entry.Body.ContentRaw
 		data["sha1"] = sha1Sum(entry.Content)
+		if entry.ContentMatchesStat {
+			setFileObjectSHA1(data, "file", data["sha1"].(string))
+		}
 		atBodyFields(data, entry.Body)
 	}
 
@@ -2129,6 +2142,9 @@ func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []stri
 						data["sha1_truncated_content"] = sha1Sum(content)
 					} else {
 						data["sha1"] = sha1Sum(content)
+						if len(openIssues) == 0 {
+							setFileObjectSHA1(data, "file", data["sha1"].(string))
+						}
 					}
 				}
 			}

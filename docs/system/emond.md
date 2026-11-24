@@ -119,7 +119,7 @@ The client identifier whose presence arms the emond daemon (e.g. `com.apple.emon
 
 **Source:** Filesystem `lstat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available. `sha1` in the object is the same value as `data.content_sha1`, only when Kangal read the whole file and the opened file matched the `lstat`.
 
 ### `data.content_raw`
 

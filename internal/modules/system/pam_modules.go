@@ -788,6 +788,7 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 	switch {
 	case err == nil:
 		data["sha1"] = digest.Digest
+		setFileObjectSHA1(data, "file", digest.Digest)
 	case collection.CancelledFailure(ctx, err):
 		return nil, collection.FileIdentity{}, context.Cause(ctx)
 	default:

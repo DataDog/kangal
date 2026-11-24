@@ -1042,7 +1042,7 @@ func TestAtJobsMalformedSpoolFilenameEmitsPartialRecord(t *testing.T) {
 	if badJob.Data["seen_in_atq"] != false {
 		t.Errorf("seen_in_atq = %v, want false", badJob.Data["seen_in_atq"])
 	}
-	assertRecordFileObject(t, "malformed job", badJob.Data, "file", badPath)
+	assertRecordFileObject(t, "malformed job", badJob.Data, "file", badPath, "sha1")
 }
 
 func TestAtJobsMalformedSymlinkSpoolEntry(t *testing.T) {
@@ -2855,5 +2855,44 @@ func TestAtJobsStatusCountsAbsentSourcesAsExcluded(t *testing.T) {
 		if rec.Data[key] != 0 {
 			t.Errorf("%s = %v, want 0", key, rec.Data[key])
 		}
+	}
+}
+
+// Every at_jobs record that hashed the whole content of its file has that
+// SHA-1 also in data.file.sha1: a job, a spool control file, an output spool
+// file and an access control file.
+func TestAtJobsFileObjectHasWholeContentSHA1(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+	writeFile(t, filepath.Join(jobsDir, ".SEQ"), "0001a\n")
+	spoolDir := filepath.Join(dir, "spool")
+	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), "output\n")
+	allow := filepath.Join(dir, "at.allow")
+	writeFile(t, allow, "alice\n")
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, []string{spoolDir}, []string{allow})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, r := range recs {
+		digest, ok := r.Data["sha1"].(string)
+		if !ok {
+			continue
+		}
+		seen[fmt.Sprint(r.Data["record_kind"], "/", r.Data["source_type"])] = true
+		file, _ := r.Data["file"].(map[string]any)
+		if file["sha1"] != digest {
+			t.Errorf("%s %s: file.sha1 = %v, want data.sha1 %s", r.Data["record_kind"], r.SourcePath, file["sha1"], digest)
+		}
+	}
+	if len(seen) < 4 {
+		t.Errorf("records with sha1 = %v, want a job, a spool control, an output spool and an access control record", seen)
 	}
 }

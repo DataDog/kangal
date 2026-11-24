@@ -125,7 +125,7 @@ Job file basename. Included only on file-backed jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field. `sha1` in the object is the same value as `data.sha1`, only when Kangal read the whole file and the opened file matched the `lstat`. A truncated output spool file has no `sha1` in the object.
 
 ### `data.policy`
 

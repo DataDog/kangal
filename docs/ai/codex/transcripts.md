@@ -270,7 +270,7 @@ On `state_database` records. The number of rows that Kangal read from the `threa
 
 **Source:** `fstat` of the open file
 
-`jsonl_file` and `state_database` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the file. On a `jsonl_file` record, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. `logical_size` is the size at the open; Kangal reads up to this size, so a line that Codex appends after the open is not read. When the open failed, the object comes from the `fstatat` that Kangal made before the open, and `source` is `fstatat`. On a `state_database` record, the object describes the database file at the copy. `uid` and `owner_user` are context only. They do not set `username`. `modified_time` is the last write, `changed_time` the last change of the inode, and `birth_time` the creation time on APFS.
+`jsonl_file` and `state_database` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the file. On a `jsonl_file` record, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. `logical_size` is the size at the open; Kangal reads up to this size, so a line that Codex appends after the open is not read. When the open failed, the object comes from the `fstatat` that Kangal made before the open, and `source` is `fstatat`. On a `state_database` record, the object describes the database file at the copy. `uid` and `owner_user` are context only. They do not set `username`. `modified_time` is the last write, `changed_time` the last change of the inode, and `birth_time` the creation time on APFS. `sha1` in the object is the same value as `content_sha1` (`jsonl_file`) or `database_sha1` (`state_database`), only after a whole read or copy.
 
 ### `data.content_sha1`
 
@@ -513,6 +513,7 @@ The `jsonl_file` record for the same file.
       "owner_group": "staff",
       "owner_user": "john.doe",
       "path": "/Users/john.doe/.codex/sessions/2026/11/23/rollout-2026-11-23T10-11-12-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl",
+      "sha1": "f413fc196768366c36873a64125e847bbd3eb603",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 501,
@@ -662,6 +663,7 @@ A `state_database` record for a database with two `threads` rows.
       "owner_group": "staff",
       "owner_user": "john.doe",
       "path": "/Users/john.doe/.codex/state_5.sqlite",
+      "sha1": "fc2585419cffe1abdcff5de283f8d6a85262731f",
       "source": "fstat",
       "stat_generation": 0,
       "uid": 501,

@@ -776,6 +776,9 @@ func TestChromeDownloadsCompleteContract(t *testing.T) {
 	if len(main["sha1"].(string)) != 40 || acq["acquisition_is_atomic"] != false {
 		t.Fatalf("acquisition=%v", acq)
 	}
+	if file := main["file"].(map[string]any); file["sha1"] != main["sha1"] {
+		t.Errorf("files.History.file.sha1 = %v, want the copy SHA-1 %v", file["sha1"], main["sha1"])
+	}
 	after, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

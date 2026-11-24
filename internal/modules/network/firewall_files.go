@@ -173,6 +173,16 @@ func firewallFileObject(path, source string, info fs.FileInfo, target, targetErr
 	return collection.FileObjectFromInfo(path, source, info, collection.FileObjectOptions{SymlinkTarget: target, SymlinkTargetError: targetErr})
 }
 
+// fileObject returns the file metadata object of the read at path. A file
+// that Kangal read whole has the SHA-1 of its content in sha1.
+func (read firewallRead) fileObject(path string) map[string]any {
+	options := collection.FileObjectOptions{SymlinkTarget: read.target, SymlinkTargetError: read.targetErr}
+	if read.state == firewallReadRegular {
+		options.SHA1 = firewallSHA1(read.raw)
+	}
+	return collection.FileObjectFromInfo(path, read.source, read.info, options)
+}
+
 // firewallModifiedTime returns the modification time of info when it is in
 // the years 0-9999 (OUT-2).
 func firewallModifiedTime(info fs.FileInfo) (time.Time, bool) {
