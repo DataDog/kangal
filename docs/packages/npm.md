@@ -135,8 +135,9 @@ name packages below the blocked container.
 The module puts the complete parsed object in `data.manifest`. It also mirrors
 non-conflicting manifest keys at the `data` top level for compatibility.
 Collector-owned top-level keys always win. Thus, a manifest key such as
-`filesystem_observation` remains available in `data.manifest` but cannot replace
-the collector's evidence. If the collector has no value for a reserved
+`filesystem_observation` or `file` remains available in `data.manifest` (for
+example `data.manifest.file`) but cannot replace the collector's evidence or
+file metadata object. If the collector has no value for a reserved
 diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
 buffer, its complete byte length and SHA-1 remain available. The module does

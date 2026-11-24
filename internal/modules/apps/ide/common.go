@@ -175,6 +175,11 @@ func buildExtensionRecord(
 	data := make(map[string]any, len(raw)+8)
 	maps.Copy(data, raw)
 	data["path_installed"] = dir
+	// A package.json top-level "file" key keeps its value in
+	// manifest_file_key; data.file is the file object of dir.
+	if value, ok := raw["file"]; ok {
+		data["manifest_file_key"] = value
+	}
 	data["file"] = directoryFileObject(dir, dirInfo, dirErr)
 	data["extension_id"] = extID
 	data["version_pkg"] = version
@@ -210,11 +215,6 @@ func buildExtensionRecord(
 	}, nil
 }
 
-// ideFileSourceStat is the file object source of an os.Stat of an extension
-// directory. That stat follows a symbolic link, so it is none of the
-// collection.FileSource values (fstat, fstatat, lstat, walker).
-const ideFileSourceStat = "stat"
-
 // directoryTimes returns the creation and modification times of an
 // extension directory from its os.Stat result. Both are zero when the stat
 // failed.
@@ -231,7 +231,7 @@ func directoryFileObject(dir string, fi os.FileInfo, err error) map[string]any {
 	if err != nil {
 		return collection.FileObjectNotObserved(dir)
 	}
-	return collection.FileObjectFromInfo(dir, ideFileSourceStat, fi, collection.FileObjectOptions{})
+	return collection.FileObjectFromInfo(dir, collection.FileSourceStat, fi, collection.FileObjectOptions{})
 }
 
 // extensionFileObject returns the file object of a package.json or

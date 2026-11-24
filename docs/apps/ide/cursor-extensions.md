@@ -164,7 +164,13 @@ Always; absolute extension directory path.
 
 **Source:** Directory metadata (`os.Stat`)
 
-Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object; its value is in `data.manifest_file_key`.
+
+### `data.manifest_file_key`
+
+**Source:** `package.json` top-level `file` key
+
+Only when `package.json` has a top-level `file` key: its value, with its JSON type. `data.file` is the file metadata object, so the manifest value moves to this key.
 
 ### `data.extension_id`
 

@@ -60,7 +60,7 @@ The module ends with one standard status record. See [Status record](../../outpu
 
 The module copies all manifest keys into `data`, then adds the fields described below.
 Other source keys keep their names and decoded JSON values.
-Collector assignments replace source values with the same names.
+Collector assignments replace source values with the same names. The one exception is a top-level `file` key: its value is kept in `data.manifest_file_key`.
 Index matching is case-sensitive and uses `identifier.id` with the computed extension identifier.
 
 A matching index entry replaces both `vscode_metadata` and `__metadata` with the same full object.
@@ -117,7 +117,13 @@ Absolute path to the extension directory on disk.
 
 **Source:** Directory metadata (`os.Stat`)
 
-Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object; its value is in `data.manifest_file_key`.
+
+### `data.manifest_file_key`
+
+**Source:** `package.json` top-level `file` key
+
+Only when `package.json` has a top-level `file` key: its value, with its JSON type. `data.file` is the file metadata object, so the manifest value moves to this key.
 
 ### `data.extension_id`
 

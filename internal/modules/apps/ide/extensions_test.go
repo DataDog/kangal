@@ -72,7 +72,7 @@ func TestVSCodeExtensionsEmitsExtensionWithIndex(t *testing.T) {
 		t.Errorf("status = %v, want extensions_emitted 1, artifacts_excluded 0, partial false", status)
 	}
 	extDir := filepath.Join(root, "acme.tool-1.0.0")
-	file := requireFileObject(t, recs[0].Data, "file", extDir, ideFileSourceStat)
+	file := requireFileObject(t, recs[0].Data, "file", extDir, collection.FileSourceStat)
 	fi, err := os.Stat(extDir)
 	if err != nil {
 		t.Fatal(err)
@@ -82,6 +82,36 @@ func TestVSCodeExtensionsEmitsExtensionWithIndex(t *testing.T) {
 		t.Errorf("file = %#v, want a directory object with modified_time %s and a birth_time", file, wantModified)
 	}
 	forbidStatKeys(t, recs[0].Data, "dir_created", "dir_modified")
+}
+
+// A package.json top-level "file" key does not lose its value to the file
+// object: the record keeps it in manifest_file_key.
+func TestVSCodeExtensionsManifestFileKeyKept(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".vscode", "extensions")
+	writeTestFile(t, filepath.Join(root, "acme.tool-1.0.0", "package.json"), `{"name":"tool","publisher":"acme","version":"1.0.0","file":"payload.js"}`)
+	withExtensionHomes(t, home)
+
+	recs, _ := collectExtensions(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %v, want one extension record", recs)
+	}
+	requireFileObject(t, recs[0].Data, "file", filepath.Join(root, "acme.tool-1.0.0"), collection.FileSourceStat)
+	if recs[0].Data["manifest_file_key"] != "payload.js" {
+		t.Errorf("manifest_file_key = %#v, want the package.json file value payload.js", recs[0].Data["manifest_file_key"])
+	}
+}
+
+func TestVSCodeExtensionsNoManifestFileKeyWithoutCollision(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".vscode", "extensions")
+	writeTestFile(t, filepath.Join(root, "acme.tool-1.0.0", "package.json"), `{"name":"tool","publisher":"acme","version":"1.0.0"}`)
+	withExtensionHomes(t, home)
+
+	recs, _ := collectExtensions(t)
+	if _, ok := recs[0].Data["manifest_file_key"]; ok {
+		t.Errorf("manifest_file_key = %#v, want it only when package.json has a file key", recs[0].Data["manifest_file_key"])
+	}
 }
 
 // TestVSCodeExtensionsFailedSources checks that an invalid extensions.json
