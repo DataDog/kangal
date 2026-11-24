@@ -693,7 +693,7 @@ func TestInstallHistoryReceipts(t *testing.T) {
 	if _, present := lonely.Data["bom_path"]; present {
 		t.Error("a receipt with no BOM has bom_path")
 	}
-	if _, present := lonely.Data["install_date_time"]; present || !lonely.EventTime.Equal(lonely.Collected) || lonely.EventTimeDesc != "collection_time (receipt has no valid InstallDate)" {
+	if _, present := lonely.Data["install_date_time"]; present || lonely.EventTime.UnixNano() != lonely.Data["receipt_modified_raw"] || lonely.EventTimeDesc != "receipt plist modification time; receipt has no valid InstallDate; not proven install time" {
 		t.Errorf("receipt without InstallDate: event time %v %q", lonely.EventTime, lonely.EventTimeDesc)
 	}
 
@@ -1031,4 +1031,72 @@ func TestInstallHistoryReceiptExcludedBOM(t *testing.T) {
 	}
 	installHistoryWantCounters(t, installHistoryStatus(records), map[string]int{"package_receipts_emitted": 3, "receipt_entries_excluded": 2, "artifacts_excluded": 1})
 	installHistoryWantPartial(t, installHistoryStatus(records), false)
+}
+
+// A receipt with no usable InstallDate takes event_time from the BOM
+// modification time when a regular .bom exists, and else from the receipt
+// plist modification time. The record has a regular .plist or .bom, so a file
+// time is always available.
+func TestInstallHistoryReceiptNoInstallDateFallback(t *testing.T) {
+	const (
+		bomDesc   = "BOM modification time; receipt has no valid InstallDate; not proven install time"
+		plistDesc = "receipt plist modification time; receipt has no valid InstallDate; not proven install time"
+	)
+	placeholder := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	outOfRange := installHistoryCraftBinaryDate(t, map[string]any{"InstallDate": placeholder}, placeholder, 1e12)
+	noDate := installHistoryXML("<dict><key>PackageIdentifier</key><string>x</string></dict>")
+	tests := []struct {
+		name     string
+		plist    []byte
+		bom      string // "file", "symlink" or "" for no .bom
+		readFail bool
+		wantDesc string
+	}{
+		{"no InstallDate key, BOM", noDate, "file", false, bomDesc},
+		{"no InstallDate key, no BOM", noDate, "", false, plistDesc},
+		{"no InstallDate key, excluded BOM", noDate, "symlink", false, plistDesc},
+		{"InstallDate not a date, BOM", installHistoryXML("<dict><key>InstallDate</key><string>yesterday</string></dict>"), "file", false, bomDesc},
+		{"InstallDate out of range, BOM", outOfRange, "file", false, bomDesc},
+		{"InstallDate out of range, no BOM", outOfRange, "", false, plistDesc},
+		{"plist not decoded, BOM", []byte("not a plist \x00"), "file", false, bomDesc},
+		{"plist not decoded, no BOM", []byte("not a plist \x00"), "", false, plistDesc},
+		{"plist not read, BOM", noDate, "file", true, bomDesc},
+		{"plist not read, no BOM", noDate, "", true, plistDesc},
+	}
+	bomTime := time.Date(2023, 4, 5, 6, 7, 8, 9, time.UTC)
+	plistTime := time.Date(2022, 3, 4, 5, 6, 7, 800, time.UTC)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newInstallHistoryFixture(t)
+			plistPath, bomPath := filepath.Join(fx.storeA, "r.plist"), filepath.Join(fx.storeA, "r.bom")
+			installHistoryTestFile(t, plistPath, tc.plist)
+			if err := os.Chtimes(plistPath, plistTime, plistTime); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.bom {
+			case "file":
+				installHistoryTestFile(t, bomPath, []byte("BOMStore"))
+				if err := os.Chtimes(bomPath, bomTime, bomTime); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink("/nonexistent/bom-target", bomPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.readFail {
+				installHistoryReadAt = func(*os.File, string, fs.FileInfo, int64) ([]byte, os.FileInfo, error) {
+					return nil, nil, errors.New("read denied")
+				}
+			}
+			rec := installHistoryKind(installHistoryStream(t), "package_receipt")[0]
+			wantTime := plistTime
+			if tc.wantDesc == bomDesc {
+				wantTime = bomTime
+			}
+			if _, present := rec.Data["install_date_time"]; present || !rec.EventTime.Equal(wantTime) || rec.EventTimeDesc != tc.wantDesc || rec.SourcePath != plistPath {
+				t.Errorf("event time = %v %q, source %q, install_date_time %v; want %v %q", rec.EventTime, rec.EventTimeDesc, rec.SourcePath, rec.Data["install_date_time"], wantTime, tc.wantDesc)
+			}
+		})
+	}
 }

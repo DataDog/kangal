@@ -341,7 +341,10 @@ func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceip
 		data["bom_excluded"] = files.bomExcluded
 	}
 	source := filepath.Join(store.Path, stem+installHistoryBOMExt)
-	eventTime, eventDesc := r.collectedAt, "collection_time (receipt has no valid InstallDate)"
+	// A record has a regular .plist or .bom, so one of the branches below
+	// sets the event time.
+	var eventTime time.Time
+	var eventDesc string
 	if files.bom != nil {
 		data["bom_path"] = source
 		data["bom_original_length"] = files.bom.Size()
@@ -353,23 +356,30 @@ func (r *installHistoryRun) emitReceipt(dir *os.File, store installHistoryReceip
 			if files.plistExcluded != "" {
 				eventDesc = "BOM modification time; receipt plist not collected (" + files.plistExcluded + "); not proven install time"
 			}
+		} else {
+			eventTime, eventDesc = modified, "BOM modification time; receipt has no valid InstallDate; not proven install time"
 		}
 	}
 	if files.plist != nil {
 		name := stem + installHistoryPlistExt
 		source = filepath.Join(store.Path, name)
 		data["receipt_path"] = source
-		if date, ok := r.readReceipt(dir, name, source, files.plist, data); ok {
+		date, modified, ok := r.readReceipt(dir, name, source, files.plist, data)
+		switch {
+		case ok:
 			eventTime, eventDesc = date, "receipt InstallDate: when the installer wrote this package receipt (UTC)"
+		case files.bom == nil:
+			eventTime, eventDesc = modified, "receipt plist modification time; receipt has no valid InstallDate; not proven install time"
 		}
 	}
 	return r.emit("package_receipts_emitted", source, eventTime, eventDesc, data)
 }
 
 // readReceipt reads and decodes one receipt plist into data. It reports the
-// receipt InstallDate when it is valid. A read failure keeps the record with
-// read_error and evidence_partial, and counts in receipt_errors.
-func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat fs.FileInfo, data map[string]any) (time.Time, bool) {
+// receipt InstallDate when it is valid, and always the receipt modification
+// time. A read failure keeps the record with read_error and evidence_partial,
+// and counts in receipt_errors.
+func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat fs.FileInfo, data map[string]any) (installDate, modified time.Time, ok bool) {
 	// The file is read whole. A file that grew after the Lstat is a changed
 	// file (DEC-07).
 	raw, info, err := installHistoryReadAt(dir, name, lstat, lstat.Size())
@@ -387,13 +397,13 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 	if info == nil {
 		info = lstat
 	}
-	installHistoryFileMetadata("receipt", info, data)
+	modified = installHistoryFileMetadata("receipt", info, data)
 	if err != nil {
 		data["read_error"] = err.Error()
 		data["evidence_partial"] = true
 		r.st.Add("receipt_errors", 1)
 		r.st.Issue(collection.Issue{Kind: issueKind, Path: path, Error: err.Error()})
-		return time.Time{}, false
+		return time.Time{}, modified, false
 	}
 
 	object, decodeMode, decodeErr := decodePluginPlist(raw)
@@ -401,7 +411,7 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 	case decodeErr != nil:
 		safefile.AddUnparsedBytes(data, "receipt", raw, decodeErr)
 		r.st.Add("receipts_unparsed_count", 1)
-		return time.Time{}, false
+		return time.Time{}, modified, false
 	case decodeMode != "":
 		data["plist_normalized"] = true
 		safefile.AddUnparsedBytes(data, "receipt", raw, nil)
@@ -414,10 +424,10 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 	if len(values) > 0 {
 		data["receipt_values"] = values
 	}
-	if fields, ok := object.(map[string]any); ok {
-		return installHistoryDate(fields["InstallDate"], "install_date", data)
+	if fields, isDict := object.(map[string]any); isDict {
+		installDate, ok = installHistoryDate(fields["InstallDate"], "install_date", data)
 	}
-	return time.Time{}, false
+	return installDate, modified, ok
 }
 
 // =============================================================================

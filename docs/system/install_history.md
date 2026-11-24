@@ -79,7 +79,7 @@ The module adds three issue kinds to `source_issues`. `read` is a receipt plist 
 
 **Source:** Derived — depends on the record kind.
 
-The most useful time that the source offers. The next section gives the choice for each kind. A record with no usable source time uses the collection time. `event_time_desc` starts with `collection_time` for these records.
+The most useful time that the source offers. The next section gives the choice for each kind. A history entry with no valid date uses the collection time. `event_time_desc` starts with `collection_time` for these records. A receipt with no valid `InstallDate` uses a file modification time. `event_time_desc` names the file and starts with `BOM modification time` or `receipt plist modification time`. A file modification time is not a proven install time.
 
 ### `event_time_desc`
 
@@ -95,7 +95,10 @@ Names the source of `event_time`:
 | `package_receipt` | `install_date_time` | `receipt InstallDate: when the installer wrote this package receipt (UTC)` |
 | `package_receipt`, no plist | `bom_modified_time` | `BOM modification time; receipt plist absent; not proven install time` |
 | `package_receipt`, plist is an `excluded_entry` | `bom_modified_time` | `BOM modification time; receipt plist not collected (<reason>); not proven install time`. `<reason>` is the `reason` of the `excluded_entry` record of the plist. |
-| `package_receipt`, otherwise | Collection time | `collection_time (receipt has no valid InstallDate)` |
+| `package_receipt`, plist has no valid `InstallDate`, regular `.bom` | `bom_modified_time` | `BOM modification time; receipt has no valid InstallDate; not proven install time` |
+| `package_receipt`, plist has no valid `InstallDate`, no regular `.bom` | `receipt_modified_time` | `receipt plist modification time; receipt has no valid InstallDate; not proven install time` |
+
+A receipt has no valid `InstallDate` when the plist has no `InstallDate` key, when the value is not a date, when the date is outside years 0 to 9999 (`install_date_error`), when Kangal could not decode the plist (`parse_error`), or when Kangal could not read the plist (`read_error`). When both files are regular files, Kangal uses the `.bom` time. A `package_receipt` record always has a regular `.plist` or `.bom` file, so it never uses the collection time.
 
 An administrator or root can change the history file and the receipt files. Treat all of these times as claims of the files.
 
