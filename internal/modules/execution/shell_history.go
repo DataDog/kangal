@@ -349,7 +349,7 @@ func collectShellHistoryHome(ctx context.Context, home shellHistoryHome, state *
 	if statErr != nil {
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, nil, "stat_error", statErr, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(home.path, before)
+	metadata := newShellHistoryFileMetadata(home.path, collection.FileSourceFstatat, before)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(parentDir, name)
 		return emitShellHistorySkipped(home, shellHistoryShellUnknown, shellHistorySourceHomeDirectory, home.path, &metadata, "symlink", nil, state, emit)
@@ -512,7 +512,7 @@ func collectShellHistorySessionDirectory(ctx context.Context, homeDir *os.File, 
 	if err != nil {
 		return emitShellHistorySkipped(home, source.shell, source.sourceType, path, nil, "stat_error", err, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(path, stat)
+	metadata := newShellHistoryFileMetadata(path, collection.FileSourceFstatat, stat)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(homeDir, source.name)
 		return emitShellHistorySkipped(home, source.shell, source.sourceType, path, &metadata, "symlink", nil, state, emit)
@@ -604,34 +604,26 @@ func statShellHistoryAt(parent *os.File, name string) (unix.Stat_t, error) {
 	return stat, err
 }
 
+// shellHistoryFileMetadata keeps one stat of a history source. source is the
+// collection.FileSource constant of that stat.
 type shellHistoryFileMetadata struct {
 	path               string
+	source             string
 	fileType           string
-	mode               uint32
-	size               int64
+	identity           collection.FileIdentity
 	modTime            time.Time
 	birthTime          time.Time
-	uid                uint32
-	gid                uint32
-	device             uint64
-	inode              uint64
-	linkCount          uint64
 	symlinkTarget      string
 	symlinkTargetError string
 }
 
-func newShellHistoryFileMetadata(path string, stat unix.Stat_t) shellHistoryFileMetadata {
+func newShellHistoryFileMetadata(path, source string, stat unix.Stat_t) shellHistoryFileMetadata {
 	metadata := shellHistoryFileMetadata{
-		path:      path,
-		fileType:  shellHistoryFileType(stat.Mode),
-		mode:      uint32(stat.Mode) & 0o7777,
-		size:      stat.Size,
-		modTime:   time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC(),
-		uid:       stat.Uid,
-		gid:       stat.Gid,
-		device:    uint64(stat.Dev),
-		inode:     stat.Ino,
-		linkCount: uint64(stat.Nlink),
+		path:     path,
+		source:   source,
+		fileType: shellHistoryFileType(stat.Mode),
+		identity: fileIdentityFromUnixStat(stat),
+		modTime:  time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC(),
 	}
 	if stat.Btim.Sec > 0 {
 		metadata.birthTime = time.Unix(stat.Btim.Sec, stat.Btim.Nsec).UTC()
@@ -684,29 +676,14 @@ func (metadata shellHistoryFileMetadata) eventTime() (time.Time, string) {
 	return metadata.modTime, "history source modification time"
 }
 
-func (metadata shellHistoryFileMetadata) toMap() map[string]any {
-	fields := map[string]any{
-		"path":       metadata.path,
-		"file_type":  metadata.fileType,
-		"mode":       fmt.Sprintf("%#o", metadata.mode),
-		"size":       metadata.size,
-		"mod_time":   metadata.modTime.Format(time.RFC3339Nano),
-		"uid":        metadata.uid,
-		"gid":        metadata.gid,
-		"device":     metadata.device,
-		"inode":      metadata.inode,
-		"link_count": metadata.linkCount,
-	}
-	if !metadata.birthTime.IsZero() {
-		fields["birth_time"] = metadata.birthTime.Format(time.RFC3339Nano)
-	}
-	if metadata.symlinkTarget != "" {
-		fields["symlink_target"] = metadata.symlinkTarget
-	}
-	if metadata.symlinkTargetError != "" {
-		fields["symlink_target_error"] = metadata.symlinkTargetError
-	}
-	return fields
+// toMap returns the shared file metadata object of the stat. sha1 is the
+// SHA-1 of the content that the module read, or "" when it read no content.
+func (metadata shellHistoryFileMetadata) toMap(sha1 string) map[string]any {
+	return fileObjectFromIdentity(metadata.path, metadata.source, metadata.identity, collection.FileObjectOptions{
+		SHA1:               sha1,
+		SymlinkTarget:      metadata.symlinkTarget,
+		SymlinkTargetError: metadata.symlinkTargetError,
+	})
 }
 
 type shellHistoryStatSnapshot struct {
@@ -791,7 +768,7 @@ func collectShellHistoryFileAt(ctx context.Context, parent *os.File, name, path 
 	if statErr != nil {
 		return emitShellHistorySkipped(home, shell, sourceType, path, nil, "stat_error", statErr, state, emit)
 	}
-	metadata := newShellHistoryFileMetadata(path, before)
+	metadata := newShellHistoryFileMetadata(path, collection.FileSourceFstatat, before)
 	if metadata.fileType == "symlink" {
 		metadata.readSymlinkTarget(parent, name)
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "symlink", nil, state, emit)
@@ -820,7 +797,7 @@ func collectShellHistoryFileAt(ctx context.Context, parent *os.File, name, path 
 		_ = file.Close()
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "stat_error", fstatErr, state, emit)
 	}
-	metadata = newShellHistoryFileMetadata(path, after)
+	metadata = newShellHistoryFileMetadata(path, collection.FileSourceFstat, after)
 	if metadata.fileType != "regular" {
 		_ = file.Close()
 		return emitShellHistorySkipped(home, shell, sourceType, path, &metadata, "non_regular", nil, state, emit)
@@ -905,7 +882,7 @@ func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path stri
 		"skip_reason":      reason,
 	}
 	if metadata != nil {
-		data["file"] = metadata.toMap()
+		data["file"] = metadata.toMap("")
 	}
 	if sourceErr != nil {
 		data["read_error"] = sourceErr.Error()
@@ -978,7 +955,7 @@ func newShellHistoryFileRecord(home shellHistoryHome, shell, sourceType, path st
 		"shell":       shell,
 		"source_type": sourceType,
 		"path":        path,
-		"file":        metadata.toMap(),
+		"file":        metadata.toMap(sha1Value),
 	}
 	if sha1Value != "" {
 		data["sha1"] = sha1Value

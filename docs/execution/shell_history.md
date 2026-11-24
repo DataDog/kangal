@@ -75,7 +75,7 @@ This module adds:
 - **zsh multiline history**: zsh 5.9 joins a newline-terminated physical line when its raw final byte is `\`, replacing exactly that final backslash with a newline. The collector follows that source behavior even when several backslashes are present.[^4]
 - **Raw bytes**: `raw_entry` is the readable representation. `raw_entry_base64` preserves an exact source slice when zsh metafy encoding or invalid UTF-8 would make JSON text lossy. For oversized entries, bounded `command`/`raw_entry` previews replace the full text and ordered `command_raw_chunk` records preserve every exact raw source byte.
 - **Hashes**: `sha1` is lowercase hexadecimal over the complete regular file. For a clean empty file it is the SHA-1 of the empty byte slice. If a read returns useful bytes plus an error, it covers only the recovered prefix; inspect `content_partial` and `read_error` before using it as a full-file digest.
-- **Times**: normalized timestamps and file times use UTC RFC3339Nano. Original shell epochs remain available as integer seconds. An epoch outside JSON's representable years 0000–9999 is not converted: Bash retains the line as an untimed command, while zsh retains the full entry with `parse_anomaly: malformed_extended_history`.
+- **Times**: normalized timestamps and file times use UTC RFC3339Nano. File times are in the [file metadata object](../output/record-schema.md#file-metadata-object), which also keeps the exact `<name>_time_raw` value. Original shell epochs remain available as integer seconds. An epoch outside JSON's representable years 0000–9999 is not converted: Bash retains the line as an untimed command, while zsh retains the full entry with `parse_anomaly: malformed_extended_history`.
 - **No time filtering**: timestamped and untimed entries are emitted. Untimed command and linked chunk records use the source file's modification time as a file-level timeline anchor; `timestamp_present` remains `false`, and `entry_index` preserves command order.
 
 ## Field reference
@@ -178,87 +178,9 @@ Normally the absolute path to the file or diagnostic source represented by the r
 
 ### `data.file`
 
-**Source:** Filesystem — `fstatat`/`fstat` metadata
+**Source:** Filesystem — `fstat` of the read descriptor, or `fstatat` without following a link
 
-Nested metadata for the source that was observed. It is absent when the source could not be statted.
-
-### `data.file.path`
-
-**Source:** Filesystem — inspected path
-
-Path associated with the metadata snapshot.
-
-### `data.file.file_type`
-
-**Source:** Filesystem — mode type bits
-
-One of `regular`, `directory`, `symlink`, `fifo`, `character_device`, `block_device`, `socket`, or `unknown`.
-
-### `data.file.mode`
-
-**Source:** Filesystem — permission bits
-
-Octal permission and special-mode bits, such as `0600`.
-
-### `data.file.size`
-
-**Source:** Filesystem — `stat.size`
-
-File size at the opened metadata snapshot.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem — modification time
-
-UTC RFC3339Nano modification time.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem — macOS birth time
-
-UTC RFC3339Nano creation time when the filesystem reports a positive value. Omitted otherwise.
-
-### `data.file.uid`
-
-**Source:** Filesystem — owner UID
-
-Numeric owner ID. It is factual metadata; the module does not infer an ownership mismatch or tampering conclusion.
-
-### `data.file.gid`
-
-**Source:** Filesystem — owner GID
-
-Numeric group ID.
-
-### `data.file.device`
-
-**Source:** Filesystem — device ID
-
-Device component of the file identity used for pre-open/post-open integrity comparison.
-
-### `data.file.inode`
-
-**Source:** Filesystem — inode number
-
-Inode component of the file identity used for integrity comparison.
-
-### `data.file.link_count`
-
-**Source:** Filesystem — hard-link count
-
-Link count reported by the filesystem.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem — `readlinkat`
-
-Literal target stored in a symlink. The target is not followed. Present only on metadata-only symlink anchors when it can be read.
-
-### `data.file.symlink_target_error`
-
-**Source:** Derived — `readlinkat` failure
-
-Error encountered while reading a symlink's literal target. The target remains unfollowed.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` when content was captured. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. Not present when the source could not be statted.
 
 ### `data.sha1`
 
@@ -358,7 +280,7 @@ The `collection_status` record counts these sources in [`integrity_errors`](#dat
 
 **Source:** Derived — acquisition result
 
-One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `read_error`, or `integrity_mismatch`. Use it with `file.file_type` and `read_error` to distinguish policy from access failure.
+One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `read_error`, or `integrity_mismatch`. Use it with `file.object_type` and `read_error` to distinguish policy from access failure.
 
 ### `data.command`
 
@@ -614,7 +536,7 @@ Main history retention depends on shell configuration. zsh's `SAVEHIST` is the m
 
 ## Example output
 
-This anonymized `history_file` record came from a live non-privileged macOS collection. Values that identify the host, account, path, inode, collection, or file hash were replaced without changing the schema or types.
+This anonymized `history_file` record has the shape of a live non-privileged macOS collection. Values that identify the host, account, path, inode, collection, file hash or times were replaced without changing the schema or types.
 
 ```json
 {
@@ -635,17 +557,31 @@ This anonymized `history_file` record came from a live non-privileged macOS coll
     "command_count": 21,
     "earliest_event": "2026-04-13T15:19:34Z",
     "file": {
+      "access_mask": 384,
+      "accessed_time": "2026-07-24T08:30:16.912338Z",
+      "accessed_time_raw": "1784881816.912338000",
       "birth_time": "2026-04-13T15:19:31.193746055Z",
+      "birth_time_raw": "1776093571.193746055",
+      "changed_time": "2026-07-17T11:20:40.657226147Z",
+      "changed_time_raw": "1784287240.657226147",
       "device": 16777234,
-      "file_type": "regular",
+      "flags": 0,
       "gid": 20,
       "inode": 12345678,
       "link_count": 1,
-      "mod_time": "2026-07-17T11:20:40.657226147Z",
-      "mode": "0600",
+      "logical_size": 554,
+      "mode": 33152,
+      "modified_time": "2026-07-17T11:20:40.657226147Z",
+      "modified_time_raw": "1784287240.657226147",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "analyst",
       "path": "/Users/analyst/.bash_history",
-      "size": 554,
-      "uid": 501
+      "sha1": "0123456789abcdef0123456789abcdef01234567",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
     },
     "histtimeformat_detected": true,
     "latest_event": "2026-04-13T15:20:57Z",

@@ -774,7 +774,7 @@ func TestShellHistoryDoesNotFollowSymlinkedHome(t *testing.T) {
 		t.Errorf("symlinked home anchor = %#v, want symlink/content_not_read", anchor.Data)
 	}
 	file, _ := anchor.Data["file"].(map[string]any)
-	if file["file_type"] != "symlink" || file["symlink_target"] != targetHome {
+	if file["object_type"] != "symlink" || file["symlink_target"] != targetHome {
 		t.Errorf("symlinked home metadata = %#v, want literal target %q", file, targetHome)
 	}
 }
