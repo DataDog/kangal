@@ -158,7 +158,7 @@ relaxed_apple_xml only when the retry succeeds
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
 The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
@@ -265,7 +265,7 @@ Requested file path.
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed), not of the requested plist. Kangal does not read the link target.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested plist. Kangal does not read the link target.
 
 ### `data.executable_observation`
 
@@ -283,13 +283,13 @@ Requested file path.
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed), not of the requested executable. Kangal does not read the link target.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed), not of the requested executable. Kangal does not read the link target.
 
 ### `data.source_entry.refused_component_file`
 
 **Source:** Refused ancestor
 
-Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.evidence_chunked`
 

@@ -317,10 +317,11 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 		reference.SymlinkTarget = target
 		closeErr := parent.Close()
 		return nil, reference, errors.Join(&collection.FileSymlinkError{
-			Path:      cleaned,
-			Component: cleaned,
-			Target:    target,
-			Identity:  beforeIdentity,
+			Path:          cleaned,
+			Component:     cleaned,
+			Target:        target,
+			Identity:      beforeIdentity,
+			ReadlinkError: readlinkErr,
 		}, readlinkErr, closeErr)
 	case uint32(unix.S_IFREG):
 	default:
@@ -525,10 +526,11 @@ func openVerifiedParent(ctx context.Context, path string, expected collection.Fi
 		if modeType == uint32(unix.S_IFLNK) {
 			target, readlinkErr := readlinkAt(current, component)
 			return nil, "", "", errors.Join(&collection.FileSymlinkError{
-				Path:      cleaned,
-				Component: componentPath,
-				Target:    target,
-				Identity:  identity,
+				Path:          cleaned,
+				Component:     componentPath,
+				Target:        target,
+				Identity:      identity,
+				ReadlinkError: readlinkErr,
 			}, readlinkErr, current.Close())
 		}
 		if modeType != uint32(unix.S_IFDIR) {

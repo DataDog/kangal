@@ -752,8 +752,11 @@ func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
 					t.Errorf("root %q: source_entry.file = %v, want a not_observed object of the root", root, file)
 				}
 			}
-			if want := pluginRefusedFile(&collection.FileSymlinkError{Component: link, Identity: original}); !reflect.DeepEqual(identityFile, want) {
+			if want := pluginRefusedFile(&collection.FileSymlinkError{Component: link, Identity: original, ReadlinkError: unix.ENOENT}); !reflect.DeepEqual(identityFile, want) {
 				t.Errorf("link %q: file object = %#v, want %#v", link, identityFile, want)
+			}
+			if identityFile["symlink_target_error"] != unix.ENOENT.Error() {
+				t.Errorf("link %q: symlink_target_error = %v, want the readlink error %q", link, identityFile["symlink_target_error"], unix.ENOENT.Error())
 			}
 			if identityFile["path"] != link || identityFile["object_type"] != "symlink" {
 				t.Errorf("link %q: file object path = %v, object_type = %v; want the link and symlink", link, identityFile["path"], identityFile["object_type"])

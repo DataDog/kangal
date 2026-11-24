@@ -83,7 +83,7 @@ func openPathWalk(ctx context.Context, path string, directory, searchOnlyFinal b
 			if unix.Fstatat(fd, component, &stat, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(stat.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := readlink(fd, component)
 				_ = unix.Close(fd)
-				observedLink := &collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: pluginIdentity(stat)}
+				observedLink := &collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: pluginIdentity(stat), ReadlinkError: linkErr}
 				if linkErr != nil {
 					return nil, errors.Join(observedLink, openErr, linkErr)
 				}
@@ -152,8 +152,8 @@ const pluginStatFields = collection.FilesystemMetadataDevice | collection.Filesy
 // is the stat that gave identity (collection.FileSource*). target and
 // targetErr are the readlink result of a symlink; the object keeps them only
 // when identity is a symlink. A symlink with no link text and no readlink
-// error gets "not read": a refused link or a SHA-1 reference has an empty
-// target when its readlink failed.
+// error gets "not read": no readlink was tried, such as a final link that
+// the open refused with ELOOP.
 func pluginFileObject(path, source string, identity collection.FileIdentity, target string, targetErr error) map[string]any {
 	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, pluginStatFields)
 	options := collection.FileObjectOptions{SymlinkTarget: target}
@@ -166,9 +166,9 @@ func pluginFileObject(path, source string, identity collection.FileIdentity, tar
 }
 
 // pluginRefusedFile returns the file object of a refused symlink: the
-// fstatat of the link itself, with its link text.
+// fstatat of the link itself, with its link text or its readlink error.
 func pluginRefusedFile(link *collection.FileSymlinkError) map[string]any {
-	return pluginFileObject(link.Component, collection.FileSourceFstatat, link.Identity, link.Target, nil)
+	return pluginFileObject(link.Component, collection.FileSourceFstatat, link.Identity, link.Target, link.ReadlinkError)
 }
 
 // pluginRefusedObservation records a requested path that Kangal did not open
@@ -504,7 +504,14 @@ func pluginReferenceFile(requested string, reference collection.FileReference, o
 	if observeErr != nil && !pluginObservedDescriptor(observeErr) {
 		source = collection.FileSourceFstatat
 	}
-	return pluginFileObject(path, source, reference.Identity, reference.SymlinkTarget, nil)
+	// A refused final link keeps the readlink error of the service, when it
+	// tried one.
+	var readlinkErr error
+	var link *collection.FileSymlinkError
+	if errors.As(observeErr, &link) && link.Component == path {
+		readlinkErr = link.ReadlinkError
+	}
+	return pluginFileObject(path, source, reference.Identity, reference.SymlinkTarget, readlinkErr)
 }
 
 // pluginObservedDescriptor reports whether the SHA-1 service failed in the

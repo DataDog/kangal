@@ -199,7 +199,7 @@ func openVerifiedDirectory(ctx context.Context, path string, expected collection
 	modeType := uint32(before.Mode) & uint32(unix.S_IFMT)
 	if modeType == uint32(unix.S_IFLNK) {
 		target, readlinkErr := readlinkAt(parent, base)
-		return nil, identity, errors.Join(&collection.FileSymlinkError{Path: cleaned, Component: cleaned, Target: target, Identity: identity}, readlinkErr, parent.Close())
+		return nil, identity, errors.Join(&collection.FileSymlinkError{Path: cleaned, Component: cleaned, Target: target, Identity: identity, ReadlinkError: readlinkErr}, readlinkErr, parent.Close())
 	}
 	if modeType != uint32(unix.S_IFDIR) {
 		return nil, identity, errors.Join(&collection.FileIntegrityError{Path: cleaned, Stage: "directory-pre-open", Expected: expected, Observed: identity, Issues: []string{"not_directory"}}, parent.Close())
