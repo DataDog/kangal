@@ -28,6 +28,7 @@ import (
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/safefile"
 )
 
 const (
@@ -70,6 +71,10 @@ var (
 	transcriptsCurrentUser = user.Current
 	transcriptsRootHome    = "/var/root"
 	transcriptsDsclTimeout = 5 * time.Second
+	// transcriptsOpenHome opens a home directory and checks it against its
+	// Lstat. transcriptsFullDiskAccess tells if Kangal has Full Disk Access.
+	transcriptsOpenHome       = safefile.OpenDirSame
+	transcriptsFullDiskAccess = collection.HasFullDiskAccess
 )
 
 // discoverTranscriptsHomes finds the homes to scan (ACQ-6): every directory

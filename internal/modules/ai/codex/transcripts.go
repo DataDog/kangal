@@ -154,7 +154,7 @@ func newTranscriptsStatus(env transcriptsEnvelope, fn func(types.Record) error) 
 		"transcript_entries_emitted", "history_entries_emitted", "threads_emitted", "jsonl_files_emitted",
 		"state_databases_count", "lines_read_count", "blank_lines_count",
 		"unparsed_count",              // lines kept as raw bytes; not partial
-		"timestamp_missing_count",     // lines with no usable timestamp; not partial
+		"timestamp_missing_count",     // rollout lines with no timestamp or a null one; not partial
 		"read_errors",                 // files that were not read in full; partial
 		"depth_skipped",               // directories below the depth limit; partial
 		"compressed_rollouts_skipped", // zstd rollouts; partial
@@ -195,7 +195,7 @@ func (m transcriptsModule) collect(ctx context.Context, env transcriptsEnvelope,
 			continue
 		}
 		st.Add("homes_count", 1)
-		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username}
+		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username, uid: home.uid}
 		if err := s.collectHome(home.path); err != nil {
 			return err
 		}
@@ -209,16 +209,17 @@ type transcriptsScan struct {
 	env      transcriptsEnvelope
 	st       *collection.Status
 	username string
+	uid      uint64
 }
 
 func (s *transcriptsScan) collectHome(home string) error {
 	fi, err := os.Lstat(home)
 	if err != nil {
-		return s.fail(home, "lstat", err)
+		return s.failHome(home, "lstat", err)
 	}
-	homeDir, err := safefile.OpenDirSame(home, fi)
+	homeDir, err := transcriptsOpenHome(home, fi)
 	if err != nil {
-		return s.fail(home, "open", err)
+		return s.failHome(home, "open", err)
 	}
 	defer homeDir.Close()
 
@@ -242,6 +243,27 @@ func (s *transcriptsScan) collectHome(home string) error {
 	defer codexDir.Close()
 	s.st.Add("codex_homes_count", 1)
 	return s.collectCodexDir(codexDir, codexPath)
+}
+
+// failHome records a home that Kangal could not inspect or open. With Full
+// Disk Access, EPERM on a service-account home comes from a macOS data vault:
+// the home is excluded and does not set partial.
+func (s *transcriptsScan) failHome(home, stage string, err error) error {
+	if collection.IsDataVaultDenial(err, func() bool { return s.serviceHome(home) }, transcriptsFullDiskAccess) {
+		return s.st.Exclude(collection.Exclusion{
+			Counter: collection.DataVaultCounter, Path: home, Reason: collection.DataVaultReason,
+			Username: s.username, Fields: map[string]any{"read_error": err.Error()},
+		})
+	}
+	return s.fail(home, stage, err)
+}
+
+// serviceHome tells if a home belongs to a service account: the home is
+// outside the users directory, or its owner UID is below 500, the first UID
+// of a macOS user account.
+func (s *transcriptsScan) serviceHome(home string) bool {
+	return !strings.HasPrefix(filepath.Clean(home)+string(filepath.Separator), filepath.Clean(transcriptsUsersDir)+string(filepath.Separator)) ||
+		s.uid < 500
 }
 
 // fail records a failed source: a directory or a file that Kangal cannot
@@ -307,6 +329,9 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 	for _, e := range entries {
 		present[e.Name()] = true
 	}
+	// staged holds the state databases that Kangal copied with their
+	// sidecars. The sorted list gives a database before its sidecars.
+	staged := map[string]bool{}
 	for _, e := range entries {
 		if s.ctx.Err() != nil {
 			return context.Cause(s.ctx)
@@ -316,9 +341,14 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 		switch {
 		case stateSidecarPattern.MatchString(name):
 			// A sidecar belongs to the state database that it follows. A
-			// sidecar with no database is recorded as excluded.
-			if !present[name[:strings.Index(name, ".sqlite")+len(".sqlite")]] {
+			// sidecar of a database that Kangal did not copy is recorded as
+			// excluded.
+			db := name[:strings.Index(name, ".sqlite")+len(".sqlite")]
+			switch {
+			case !present[db]:
 				err = s.excludeEntry(codexDir, name, path, "state database sidecar without a state database")
+			case !staged[db]:
+				err = s.excludeEntry(codexDir, name, path, "state database sidecar; Kangal did not collect its state database")
 			}
 		case name == sessionsDirName:
 			sessions = true
@@ -331,7 +361,7 @@ func (s *transcriptsScan) collectCodexDir(codexDir *os.File, codexPath string) e
 			err = s.collectFileEntry(codexDir, name, path, lineSources[promptHistoryType])
 		case stateDatabasePattern.MatchString(name):
 			database = true
-			err = s.collectDatabase(codexDir, name, path)
+			staged[name], err = s.collectDatabase(codexDir, name, path)
 		default:
 			err = s.excludeEntry(codexDir, name, path, "not collected by this module")
 		}
@@ -467,7 +497,8 @@ var lineSources = map[string]lineSource{
 }
 
 // rolloutLineTime reads the timestamp that Codex writes in a rollout line:
-// an RFC 3339 string in UTC. A legacy line has none.
+// an RFC 3339 string in UTC. A legacy line has none. missing is true only
+// for a line with no timestamp or a null one.
 func rolloutLineTime(entry any, collectedAt time.Time) (map[string]any, time.Time, string, bool) {
 	obj, _ := entry.(map[string]any)
 	raw, present := obj["timestamp"]
@@ -482,6 +513,11 @@ func rolloutLineTime(entry any, collectedAt time.Time) (map[string]any, time.Tim
 	parsed, err := time.Parse(time.RFC3339Nano, text)
 	if err != nil {
 		return map[string]any{"timestamp_raw": text, "timestamp_error": err.Error()}, collectedAt, notParseable, false
+	}
+	// A time with an offset can be in range as written and out of range in
+	// UTC, which encoding/json cannot write (OUT-2).
+	if seconds := parsed.Unix(); seconds < minTranscriptsUnixSeconds || seconds > maxTranscriptsUnixSeconds {
+		return map[string]any{"timestamp_raw": text, "timestamp_error": outOfRangeText}, collectedAt, notParseable, false
 	}
 	return map[string]any{"timestamp_time": formatUTC(parsed), "timestamp_raw": text}, parsed, "rollout line timestamp (UTC time Codex wrote the line)", false
 }

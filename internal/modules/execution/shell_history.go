@@ -900,8 +900,8 @@ func emitShellHistorySkipped(home shellHistoryHome, shell, sourceType, path stri
 	// With Full Disk Access, EPERM on a service-account home comes from a
 	// macOS data vault. Without Full Disk Access it is a privacy denial and
 	// stays a failure.
-	if sourceType == shellHistorySourceHomeDirectory && errors.Is(sourceErr, unix.EPERM) &&
-		isShellHistoryServiceHome(home, state.access.usersRoot) && state.access.fullDiskAccess() {
+	if sourceType == shellHistorySourceHomeDirectory && collection.IsDataVaultDenial(sourceErr,
+		func() bool { return isShellHistoryServiceHome(home, state.access.usersRoot) }, state.access.fullDiskAccess) {
 		return excludeShellHistoryDataVaultHome(home, sourceErr, state)
 	}
 	state.stats.filesEmitted++

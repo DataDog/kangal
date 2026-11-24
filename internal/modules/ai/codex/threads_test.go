@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -338,7 +339,9 @@ func TestTranscriptsThreadsSymlinkedDatabaseIsExcluded(t *testing.T) {
 	}
 }
 
-func TestTranscriptsThreadsSymlinkedSidecarFailsTheAcquisition(t *testing.T) {
+// A symbolic link in place of a sidecar is an excluded_entry with its target.
+// Kangal does not follow it, and reads the database without that sidecar.
+func TestTranscriptsThreadsSymlinkedSidecarIsExcludedAndNotUsed(t *testing.T) {
 	isolateTemp(t)
 	home := newFixtureHome(t)
 	path := filepath.Join(home, ".codex", "state_5.sqlite")
@@ -350,18 +353,51 @@ func TestTranscriptsThreadsSymlinkedSidecarFailsTheAcquisition(t *testing.T) {
 	}
 
 	recs := collectAll(t)
-	if len(threadRecords(recs)) != 0 {
-		t.Error("rows are read from an incomplete sidecar set")
+	assertSymlinkExcluded(t, recs, path+"-wal", target)
+	threads := threadRecords(recs)
+	if len(threads) != 2 {
+		t.Fatalf("got %d thread records, want 2", len(threads))
 	}
-	errs := byKind(recs, collection.ErrorRecordKind)
-	if len(errs) != 1 || errs[0].Data["source"] != path {
-		t.Fatalf("collection_error records = %v", errs)
+	for _, rec := range threads {
+		if !reflect.DeepEqual(rec.Data["sidecars_not_used"], []string{"wal"}) {
+			t.Errorf("sidecars_not_used = %#v, want [wal]", rec.Data["sidecars_not_used"])
+		}
+		if _, ok := rec.Data["wal_sha1"]; ok {
+			t.Error("a thread record has wal_sha1 for a sidecar that Kangal did not copy")
+		}
 	}
-	if !isPartial(statusData(t, recs)) {
-		t.Error("a failed sidecar copy is not partial")
+	for _, rec := range byKind(recs, collection.ErrorRecordKind) {
+		t.Errorf("collection_error %v, want none", rec.Data)
 	}
 	if strings.Contains(encodedRecords(t, recs), testSentinel) {
 		t.Error("the sidecar link was followed")
+	}
+}
+
+// A database that fails after Kangal copied it keeps the SHA-1 and the length
+// of the copy on its collection_error record.
+func TestTranscriptsThreadsFailedDatabaseKeepsTheCopyHashes(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	path := filepath.Join(home, ".codex", "state_5.sqlite")
+	db := openTestDB(t, path)
+	mustExec(t, db, `CREATE TABLE other (id TEXT)`)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectAll(t)
+	errs := byKind(recs, collection.ErrorRecordKind)
+	if len(errs) != 1 {
+		t.Fatalf("collection_error records = %v", errs)
+	}
+	if errs[0].Data["database_sha1"] != shasum(t, path) || errs[0].Data["database_original_length"] != int(info.Size()) {
+		t.Errorf("collection_error database_sha1, database_original_length = %v, %v",
+			errs[0].Data["database_sha1"], errs[0].Data["database_original_length"])
 	}
 }
 

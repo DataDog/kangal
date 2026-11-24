@@ -61,78 +61,95 @@ var threadTimeColumns = []struct {
 var eventTimeColumns = []string{"updated_at_ms", "updated_at", "created_at_ms", "created_at"}
 
 // collectDatabase reads the threads table of one state database from a
-// private copy (ACQ-3). The module never opens the live database.
-func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) error {
+// private copy (ACQ-3). The module never opens the live database. staged is
+// true when Kangal tried to copy the database and its sidecars.
+func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) (staged bool, err error) {
 	fi, ok, err := s.lstat(codexDir, name, path)
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	if !fi.Mode().IsRegular() {
-		return s.exclude(path, "not a regular file")
+		return false, s.exclude(path, "not a regular file")
 	}
 	staging, err := os.MkdirTemp("", "kangal-codex-threads-")
 	if err != nil {
-		return s.fail(path, "stage", err)
+		return false, s.fail(path, "stage", err)
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
-	staged, err := stageDatabase(s.ctx, codexDir, name, fi, staging)
+	copies, links, err := stageDatabase(s.ctx, codexDir, name, fi, staging)
+	for _, link := range links {
+		if exclErr := s.excludeSymlink(codexDir, link.Name(), filepath.Join(filepath.Dir(path), link.Name()), link); exclErr != nil {
+			return true, exclErr
+		}
+	}
 	if err != nil {
-		return s.failRead(path, "stage", err)
+		return true, s.failRead(path, "stage", err, nil)
 	}
 	log.Debug().Str("db", path).Msg(transcriptsName + ": staged the state database")
 
-	rowErr, emitErr := s.readThreads(path, staging, staged)
+	rowErr, emitErr := s.readThreads(path, staging, copies)
 	if emitErr != nil {
-		return emitErr
+		return true, emitErr
 	}
 	if rowErr != nil {
-		return s.failRead(path, "read", rowErr)
+		return true, s.failRead(path, "read", rowErr, copies)
 	}
 	s.st.Add("state_databases_count", 1)
-	return nil
+	return true, nil
 }
 
 // failRead records a failed database. A cancelled run is no source failure
 // (OUT-7): it returns the cancel cause.
-func (s *transcriptsScan) failRead(path, stage string, err error) error {
+// copies are the SHA-1 and the length keys of the staged copy, or nil.
+func (s *transcriptsScan) failRead(path, stage string, err error, copies map[string]any) error {
 	if collection.CancelledFailure(s.ctx, err) {
 		return context.Cause(s.ctx)
 	}
-	return s.fail(path, stage, err)
+	return s.st.Fail(collection.Failure{Source: path, Path: path, Stage: stage, Err: err, Username: s.username, Fields: copies})
 }
 
 // stageDatabase copies the database and each sidecar into dir. It opens every
 // source relative to the directory descriptor without following a link, and
 // checks it against its Lstat. It copies the bytes that the file had at the
-// open, and returns the SHA-1 and the length of each copy. A sidecar that
-// cannot be copied fails the acquisition: SQLite can miss rows without it.
-func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline fs.FileInfo, dir string) (map[string]any, error) {
-	staged := map[string]any{}
+// open, and returns the SHA-1 and the length of each copy. A sidecar that is a
+// symbolic link is not followed and not copied: links returns its Lstat, and
+// sidecars_not_used names it. A sidecar that cannot be copied fails the
+// acquisition: SQLite can miss rows without it.
+func stageDatabase(ctx context.Context, codexDir *os.File, name string, baseline fs.FileInfo, dir string) (copies map[string]any, links []fs.FileInfo, err error) {
+	copies = map[string]any{}
+	var notUsed []string
 	for _, file := range stagedFiles {
 		source := name + file.suffix
 		info := baseline
 		if file.suffix != "" {
-			var err error
 			info, err = safefile.LstatAt(codexDir, source)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return nil, err
+				return nil, links, err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				links = append(links, info)
+				notUsed = append(notUsed, file.key)
+				continue
 			}
 		}
 		in, opened, err := safefile.OpenRegularAt(codexDir, source, info)
 		if err != nil {
-			return nil, err
+			return nil, links, err
 		}
 		sum, length, err := copyStaged(ctx, in, filepath.Join(dir, stagedDatabaseName+file.suffix), opened.Size())
 		_ = in.Close()
 		if err != nil {
-			return nil, fmt.Errorf("copy %s: %w", source, err)
+			return nil, links, fmt.Errorf("copy %s: %w", source, err)
 		}
-		staged[file.key+"_sha1"], staged[file.key+"_original_length"] = sum, int(length)
+		copies[file.key+"_sha1"], copies[file.key+"_original_length"] = sum, int(length)
 	}
-	return staged, nil
+	if len(notUsed) > 0 {
+		copies["sidecars_not_used"] = notUsed
+	}
+	return copies, links, nil
 }
 
 // copyStaged copies size bytes of in to a new file. size is the length at the

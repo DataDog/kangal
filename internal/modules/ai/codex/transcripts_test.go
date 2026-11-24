@@ -12,11 +12,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1045,5 +1047,216 @@ func TestTranscriptsExcludesDataVaultHomes(t *testing.T) {
 	wantCounter(t, status, "homes_count", 1)
 	if isPartial(status) {
 		t.Errorf("status is partial, want not partial: %v", status)
+	}
+}
+
+// A timestamp with an offset can be in range as written and out of range in
+// UTC. It keeps timestamp_raw, gets timestamp_error, and the record still
+// encodes.
+func TestTranscriptsOutOfRangeTimestampWithOffset(t *testing.T) {
+	home := newFixtureHome(t)
+	edges := []string{"9999-12-31T23:59:59-05:00", "0000-01-01T00:00:00+01:00"}
+	writeLines(t, rolloutPath(home),
+		`{"timestamp":"`+edges[0]+`","type":"event_msg","payload":{}}`,
+		`{"timestamp":"`+edges[1]+`","type":"event_msg","payload":{}}`)
+
+	recs := collectAll(t)
+	encodedRecords(t, recs)
+	entries := byKind(recs, "transcript_entry")
+	if len(entries) != 2 {
+		t.Fatalf("got %d transcript_entry records, want 2", len(entries))
+	}
+	for i, rec := range entries {
+		if rec.Data["timestamp_raw"] != edges[i] || rec.Data["timestamp_error"] != outOfRangeText {
+			t.Errorf("line %d timestamp keys = %v", i+1, rec.Data)
+		}
+		if _, ok := rec.Data["timestamp_time"]; ok {
+			t.Errorf("line %d: an out-of-range timestamp has timestamp_time", i+1)
+		}
+		if !rec.EventTime.Equal(time.Unix(1700000000, 0)) || rec.EventTimeDesc != "collection_time (rollout line timestamp not parseable)" {
+			t.Errorf("line %d event_time, desc = %v, %q", i+1, rec.EventTime, rec.EventTimeDesc)
+		}
+	}
+	if isPartial(statusData(t, recs)) {
+		t.Error("an out-of-range timestamp makes the run partial")
+	}
+}
+
+// streamAppending runs the module and calls change one time, from the sink,
+// on the first transcript_entry record.
+func streamAppending(t *testing.T, change func()) []types.Record {
+	t.Helper()
+	var recs []types.Record
+	done := false
+	err := transcriptsModule{}.Stream(t.Context(), newTestRun(t), func(r types.Record) error {
+		recs = append(recs, r)
+		if !done && r.Data["record_kind"] == "transcript_entry" {
+			done = true
+			change()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Stream = %v", err)
+	}
+	return recs
+}
+
+// The read stops at the length that the file had at the open, so the SHA-1,
+// the length and the line count describe the same bytes.
+func TestTranscriptsReadStopsAtTheOpenTimeLength(t *testing.T) {
+	home := newFixtureHome(t)
+	path := rolloutPath(home)
+	writeLines(t, path, sessionMeta, turnContext)
+	want := shasum(t, path)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs := streamAppending(t, func() {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(responseItem + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	files := byKind(recs, "jsonl_file")
+	if len(files) != 1 {
+		t.Fatalf("got %d jsonl_file records, want 1", len(files))
+	}
+	data := files[0].Data
+	if data["line_count"] != 2 || data["content_sha1"] != want || data["file_original_length"] != int(before.Size()) {
+		t.Errorf("jsonl_file line_count, content_sha1, file_original_length = %v, %v, %v; want 2, %s, %d",
+			data["line_count"], data["content_sha1"], data["file_original_length"], want, before.Size())
+	}
+	if n := len(byKind(recs, "transcript_entry")); n != 2 {
+		t.Errorf("got %d transcript_entry records, want 2", n)
+	}
+}
+
+// A file that gets shorter during the read has read_error and
+// evidence_partial, and no content_sha1.
+func TestTranscriptsFileThatShrinksDuringTheReadIsPartial(t *testing.T) {
+	home := newFixtureHome(t)
+	path := rolloutPath(home)
+	// More than the read buffer, so that the read continues after the
+	// first record.
+	lines := make([]string, 0, 4096)
+	for len(lines)*(len(responseItem)+1) < 2*transcriptsReaderBytes {
+		lines = append(lines, responseItem)
+	}
+	writeLines(t, path, lines...)
+
+	recs := streamAppending(t, func() {
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+	})
+	files := byKind(recs, "jsonl_file")
+	if len(files) != 1 {
+		t.Fatalf("got %d jsonl_file records, want 1", len(files))
+	}
+	data := files[0].Data
+	if data["read_error"] == nil || data["evidence_partial"] != true {
+		t.Errorf("jsonl_file read_error, evidence_partial = %v, %v", data["read_error"], data["evidence_partial"])
+	}
+	if _, ok := data["content_sha1"]; ok {
+		t.Error("a file that shrank during the read has content_sha1")
+	}
+	if !isPartial(statusData(t, recs)) {
+		t.Error("a file that shrank during the read is not partial")
+	}
+}
+
+// A sidecar of a state database that Kangal does not collect is an
+// excluded_entry.
+func TestTranscriptsRecordsASidecarOfADatabaseThatIsNotCollected(t *testing.T) {
+	isolateTemp(t)
+	home := newFixtureHome(t)
+	codex := filepath.Join(home, ".codex")
+	target := filepath.Join(evalTempDir(t), "outside.sqlite")
+	writeThreadsDB(t, target)
+	if err := os.MkdirAll(codex, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(codex, "state_5.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	wal := filepath.Join(codex, "state_5.sqlite-wal")
+	writeFile(t, wal, []byte("wal"))
+
+	recs := collectAll(t)
+	found := false
+	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+		if rec.Data["path"] == wal {
+			found = true
+			if rec.Data["reason"] != "state database sidecar; Kangal did not collect its state database" {
+				t.Errorf("sidecar reason = %v", rec.Data["reason"])
+			}
+		}
+	}
+	if !found {
+		t.Error("a sidecar of a database that is not collected has no excluded_entry")
+	}
+	wantCounter(t, statusData(t, recs), "entries_excluded", 1)
+}
+
+// With Full Disk Access, EPERM on the open of a service-account home comes
+// from a macOS data vault: the home is an excluded_entry. Without Full Disk
+// Access, or for a user home, it stays a failed source.
+func TestTranscriptsServiceHomeEPERMIsADataVaultOnlyWithFullDiskAccess(t *testing.T) {
+	usersDir := evalTempDir(t)
+	service := evalTempDir(t) // outside the users directory
+	user := filepath.Join(usersDir, "jdoe")
+	if err := os.MkdirAll(user, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previousUsers, previousOpen, previousFDA := transcriptsUsersDir, transcriptsOpenHome, transcriptsFullDiskAccess
+	t.Cleanup(func() {
+		transcriptsUsersDir, transcriptsOpenHome, transcriptsFullDiskAccess = previousUsers, previousOpen, previousFDA
+	})
+	transcriptsUsersDir = usersDir
+	transcriptsOpenHome = func(string, fs.FileInfo) (*os.File, error) {
+		return nil, &fs.PathError{Op: "open", Path: "home", Err: syscall.EPERM}
+	}
+	useHomes(t,
+		transcriptsHome{path: service, username: "_svc", uid: 250},
+		transcriptsHome{path: user, username: testAccount, uid: 501},
+	)
+
+	for _, fda := range []bool{true, false} {
+		transcriptsFullDiskAccess = func() bool { return fda }
+		recs := collectAll(t)
+		status := statusData(t, recs)
+		excluded := map[any]types.Record{}
+		for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
+			excluded[rec.Data["path"]] = rec
+		}
+		failed := map[any]bool{}
+		for _, rec := range byKind(recs, collection.ErrorRecordKind) {
+			failed[rec.Data["source"]] = true
+		}
+		if !failed[user] {
+			t.Errorf("fda=%v: EPERM on a user home is not a failed source", fda)
+		}
+		if fda {
+			rec, ok := excluded[service]
+			if !ok || rec.Data["reason"] != collection.DataVaultReason || rec.Data["read_error"] == nil || rec.Username != "_svc" {
+				t.Errorf("fda=true: service home excluded_entry = %v (found %v)", rec.Data, ok)
+			}
+			wantCounter(t, status, collection.DataVaultCounter, 1)
+		} else {
+			if !failed[service] {
+				t.Error("fda=false: EPERM on a service home is not a failed source")
+			}
+			wantCounter(t, status, collection.DataVaultCounter, 0)
+		}
+		if !isPartial(status) {
+			t.Errorf("fda=%v: status is not partial with a failed user home", fda)
+		}
 	}
 }

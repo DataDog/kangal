@@ -4,8 +4,10 @@
 package collection
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // dataVaultHomes are the homes of macOS service accounts that are macOS data
@@ -41,4 +43,14 @@ func IsDataVaultHome(path string) bool {
 		}
 	}
 	return false
+}
+
+// IsDataVaultDenial tells if err, from the open of an account home, comes
+// from a macOS data vault that is not in the list above: err is EPERM, the
+// home belongs to a service account, and the process has Full Disk Access.
+// Without Full Disk Access, EPERM is a privacy denial and stays a failure.
+// It calls serviceHome and fullDiskAccess only when the earlier checks
+// pass.
+func IsDataVaultDenial(err error, serviceHome, fullDiskAccess func() bool) bool {
+	return errors.Is(err, syscall.EPERM) && serviceHome() && fullDiskAccess()
 }

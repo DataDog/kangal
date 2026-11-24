@@ -3,7 +3,12 @@
 
 package collection
 
-import "testing"
+import (
+	"fmt"
+	"io/fs"
+	"syscall"
+	"testing"
+)
 
 func TestIsDataVaultHome(t *testing.T) {
 	for path, want := range map[string]bool{
@@ -18,5 +23,33 @@ func TestIsDataVaultHome(t *testing.T) {
 		if got := IsDataVaultHome(path); got != want {
 			t.Errorf("IsDataVaultHome(%q) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+func TestIsDataVaultDenial(t *testing.T) {
+	eperm := &fs.PathError{Op: "open", Path: "/var/db/x", Err: syscall.EPERM}
+	yes := func() bool { return true }
+	no := func() bool { return false }
+	for _, tc := range []struct {
+		name              string
+		err               error
+		service, fullDisk func() bool
+		want              bool
+	}{
+		{"EPERM service home with Full Disk Access", eperm, yes, yes, true},
+		{"wrapped EPERM", fmt.Errorf("open home: %w", eperm), yes, yes, true},
+		{"no Full Disk Access", eperm, yes, no, false},
+		{"user home", eperm, no, yes, false},
+		{"EACCES", &fs.PathError{Op: "open", Path: "/var/db/x", Err: syscall.EACCES}, yes, yes, false},
+		{"nil error", nil, yes, yes, false},
+	} {
+		if got := IsDataVaultDenial(tc.err, tc.service, tc.fullDisk); got != tc.want {
+			t.Errorf("%s: IsDataVaultDenial = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	called := false
+	IsDataVaultDenial(nil, func() bool { called = true; return true }, func() bool { called = true; return true })
+	if called {
+		t.Error("IsDataVaultDenial called a check for an error that is not EPERM")
 	}
 }
