@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
@@ -19,23 +20,30 @@ import (
 const maxPlistFileBytes = 8 << 20 // BOUNDS
 
 func decodePlist(path string) (map[string]any, []byte, error) {
-	raw, err := readRegularFile(path, maxPlistFileBytes)
+	parsed, raw, _, err := decodePlistOpened(path)
+	return parsed, raw, err
+}
+
+// decodePlistOpened is decodePlist that also returns the fstat of the file
+// that it read (nil when the open or the fstat fails).
+func decodePlistOpened(path string) (map[string]any, []byte, os.FileInfo, error) {
+	raw, opened, err := readRegularFileInfo(path, maxPlistFileBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, opened, err
 	}
 
 	parsed, err := decodePlistMap(raw)
 	if err == nil {
-		return parsed, raw, nil
+		return parsed, raw, opened, nil
 	}
 	if normalized, ok := normalizeRelaxedAppleXMLPlist(raw); ok {
 		parsed, normalizedErr := decodePlistMap(normalized)
 		if normalizedErr == nil {
-			return parsed, raw, nil
+			return parsed, raw, opened, nil
 		}
-		return nil, raw, fmt.Errorf("original decoder: %w; relaxed XML normalization decoder: %w", err, normalizedErr)
+		return nil, raw, opened, fmt.Errorf("original decoder: %w; relaxed XML normalization decoder: %w", err, normalizedErr)
 	}
-	return nil, raw, err
+	return nil, raw, opened, err
 }
 
 func decodePlistMap(raw []byte) (map[string]any, error) {

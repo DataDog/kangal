@@ -31,6 +31,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -342,6 +343,10 @@ func loadLaunchdOverrides() (launchdOverrides, []launchdOverrideFailure) {
 	return ov, failures
 }
 
+// launchdAfterLstat, when set, runs between the lstat of a plist and its
+// read. Tests use it to replace the file in that window.
+var launchdAfterLstat func(path string)
+
 func emitLaunchdRecord(
 	ctx context.Context,
 	path string,
@@ -364,7 +369,11 @@ func emitLaunchdRecord(
 	meta := buildFileMetadata(path, fi)
 	eventTime, eventDesc := meta.eventTime()
 
-	plistData, plistRaw, plistErr := decodePlist(path)
+	if launchdAfterLstat != nil {
+		launchdAfterLstat(path)
+	}
+
+	plistData, plistRaw, opened, plistErr := decodePlistOpened(path)
 
 	label := labelFromPlist(plistData, path)
 	program, programArgs := programFromPlist(plistData)
@@ -383,10 +392,12 @@ func emitLaunchdRecord(
 		}
 	}
 
-	// The read follows a symbolic link, so for a link the bytes are those of
-	// the target: their SHA-1 is only in plist_raw_sha1, not in the object
-	// of the link.
-	if tag == "custom" && len(plistRaw) > 0 && fi.Mode()&os.ModeSymlink == 0 {
+	// The read follows a symbolic link and opens by path, so the bytes can
+	// be those of a link target or of a file that replaced the plist after
+	// the lstat. The object gets their SHA-1 only when the read descriptor is
+	// the lstat inode with the same size; otherwise it is only in
+	// plist_raw_sha1.
+	if tag == "custom" && len(plistRaw) > 0 && safefile.SameFile(fi, opened) && int64(len(plistRaw)) == fi.Size() {
 		meta.SHA1 = sha1Sum(plistRaw)
 	}
 

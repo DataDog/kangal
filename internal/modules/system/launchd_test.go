@@ -1724,3 +1724,59 @@ func TestEmitLaunchdRecordSymlinkPlistHasNoLinkSHA1(t *testing.T) {
 		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the target content", data["plist_raw_sha1"])
 	}
 }
+
+// The sha1 of the file object of a custom plist is the hash of the inode that
+// the lstat saw. A plist that is replaced between the lstat and the read
+// keeps the SHA-1 of the bytes read only in data.plist_raw_sha1.
+func TestEmitLaunchdRecordReplacedPlistHasNoObjectSHA1(t *testing.T) {
+	writePlist := func(path, label string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := plist.NewEncoder(&buf).Encode(map[string]any{"Label": label, "RunAtLoad": false}); err != nil {
+			t.Fatalf("encode test plist: %v", err)
+		}
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write test plist: %v", err)
+		}
+		return buf.Bytes()
+	}
+	emit := func(path string) map[string]any {
+		t.Helper()
+		var records []types.Record
+		err := emitLaunchdRecord(t.Context(), path, launchdTarget{Kind: launchdAgent, Domain: "gui/501", UID: 501},
+			launchdOverrides{disabled: make(map[string]struct{})}, nil, nil, nil, resolveStatusWithLaunchctl,
+			func(record types.Record) error { records = append(records, record); return nil })
+		if err != nil || len(records) != 1 {
+			t.Fatalf("emitLaunchdRecord() = %v, %d records; want one record", err, len(records))
+		}
+		if records[0].Data["tag"] != "custom" {
+			t.Fatalf("tag = %v, want custom", records[0].Data["tag"])
+		}
+		return records[0].Data
+	}
+
+	root := t.TempDir()
+	path := filepath.Join(root, "com.example.item.plist")
+	original := writePlist(path, "com.example.item")
+	data := emit(path)
+	if got := data["file"].(map[string]any)["sha1"]; got != sha1Sum(original) {
+		t.Fatalf("unchanged plist: file.sha1 = %v, want %s", got, sha1Sum(original))
+	}
+
+	replacement := filepath.Join(root, "replacement.tmp")
+	replaced := writePlist(replacement, "com.example.replaced.with.longer.label")
+	launchdAfterLstat = func(p string) {
+		if err := os.Rename(replacement, p); err != nil {
+			t.Errorf("replace plist: %v", err)
+		}
+	}
+	t.Cleanup(func() { launchdAfterLstat = nil })
+	data = emit(path)
+	fileObject := data["file"].(map[string]any)
+	if digest, ok := fileObject["sha1"]; ok {
+		t.Fatalf("replaced plist: file.sha1 = %v, want no sha1 for bytes of another inode", digest)
+	}
+	if data["plist_raw_sha1"] != sha1Sum(replaced) {
+		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the bytes read", data["plist_raw_sha1"])
+	}
+}

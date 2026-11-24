@@ -205,7 +205,7 @@ Arguments converted to strings; null when no argument array is available.
 
 **Source:** Filesystem
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the plist, from its `lstat`. `sha1` is present only for a custom-tag plist that is a regular file. For a plist that is a symbolic link, the object describes the link and has no `sha1`; the SHA-1 of the target content is in `data.plist_raw_sha1`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the plist, from its `lstat`. `sha1` is present only for a custom-tag plist that is a regular file, when the file that Kangal read is the same file (device, inode, and size) as the `lstat`. For a plist that is a symbolic link, the object describes the link and has no `sha1`; the SHA-1 of the target content is in `data.plist_raw_sha1`. For a plist that another file replaced between the `lstat` and the read, the object has no `sha1`; the SHA-1 of the bytes read is in `data.plist_raw_sha1`.
 
 ### `data.status`
 
