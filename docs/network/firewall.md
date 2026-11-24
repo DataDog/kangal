@@ -30,7 +30,7 @@ The discriminator is `data.record_kind`.
 
 ### `pf_config_file`
 
-One PF ruleset file or one symbolic link. The module emits it for `pf.conf`, for each regular file or symbolic link in `pf.anchors`, and for each file that a ruleset references. A file that Kangal cannot read has the record with a `stat_error` or `read_error`. A missing `pf.conf` gives no record.
+One PF ruleset file or one symbolic link. The module emits it for `pf.conf`, for each regular file or symbolic link in `pf.anchors`, and for each file that a ruleset references. A file in `pf.anchors` or a referenced file that Kangal cannot read has the record with a `stat_error` or `read_error`. A missing `pf.conf` gives no record. When Kangal cannot read `pf.conf`, it writes a `collection_error` record and no `pf_config_file` record.
 
 ### `pf_query`
 
@@ -52,9 +52,9 @@ One ALF property list: `legacy_alf_preferences` or `managed_firewall_policy`.
 
 A source failed and gave no usable output. Kangal writes the standard `collection_error` record (see the [status record](../output/status-record.md)). The sources and their `source_errors` keys are:
 
-- `socketfilterfw`: a call that printed no stdout.
-- `pfctl`: a call that printed no stdout. Without root, the text includes `/dev/pf: Permission denied`. A stderr line that starts with `pfctl: ` is also a source error, when the exit code is 0 and the call printed stdout. An example is `pfctl: DIOCGETRULES: Invalid argument`. Such a call has its `pf_query` record and no `collection_error` record.
-- `/private/etc/pf.conf`: Kangal could not read the file, or the path is not a regular file or a symbolic link.
+- `socketfilterfw`: a call that failed and printed no stdout. A call that failed is a call with an exit code that is not 0, a timeout, or a start error.
+- `pfctl`: a call that failed and printed no stdout. Without root, the text includes `/dev/pf: Permission denied`. A stderr line that starts with `pfctl: ` is also a source error, when the exit code is 0 and the call printed stdout. An example is `pfctl: DIOCGETRULES: Invalid argument`. Such a call has its `pf_query` record and no `collection_error` record.
+- `/private/etc/pf.conf`: Kangal could not read the file, the path is not a regular file or a symbolic link, or an ancestor folder is a symbolic link.
 - `/private/etc/pf.anchors`: Kangal could not open or list the directory.
 
 The record also has `socketfilterfw_output` and `socketfilterfw_stderr`, or `pfctl_output` and `pfctl_stderr`, with the whole text. A command that fails but prints stdout has no `collection_error` record. Kangal parses the output and writes only the `source_errors` entry.
@@ -87,7 +87,7 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 - **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label. `mode` is the raw `st_mode` integer, and `mode_label` is its text form.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
 - **Relative durations.** `pf_enabled_duration` is text such as `0 days 00:02:03`. It is a time span until now. Kangal does not compute an absolute time from it.
-- **Symbolic links.** A symbolic link has `file_type: "symlink"` and `symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. For a referenced file, an ancestor that is a symbolic link gives the reference outcome `symlink_ancestor` and no file record. For `pf.conf` and the Application Firewall plists, an ancestor that is a symbolic link gives a `read_error`.
+- **Symbolic links.** A symbolic link has `file_type: "symlink"` and `symlink_target`. Kangal reads the link and does not follow it, also for an ancestor folder. For a referenced file, an ancestor that is a symbolic link gives the reference outcome `symlink_ancestor` and no file record. For `pf.conf`, an ancestor that is a symbolic link gives a `collection_error` record. For the Application Firewall plists, an ancestor that is a symbolic link gives a `read_error`.
 
 ## Field reference
 
@@ -101,7 +101,7 @@ The modification time is the last write of the file. For a symbolic link, it is 
 
 **Source:** Derived
 
-For `pf_config_file`: `file modification time of the ruleset file; the last write, not the time pf loaded the rules`. For `alf_plist`: `plist file modification time; the last write of the settings, not when they took effect`. For a `pf_config_file` or `alf_plist` record of a symbolic link: `modification time of the symbolic link itself (lstat), not of its target`. For command records: `collection_time (pfctl output has no timestamp)` or `collection_time (socketfilterfw output has no timestamp)`. Without a usable modification time: `collection_time (file modification time unavailable)`.
+For `pf_config_file`: `file modification time of the ruleset file; the last write, not the time pf loaded the rules`. For `alf_plist`: `plist file modification time; the last write of the settings, not when they took effect`. For a `pf_config_file` or `alf_plist` record of a symbolic link: `modification time of the symbolic link itself (lstat), not of its target`. For command records: `collection_time (pfctl output has no timestamp)` or `collection_time (socketfilterfw output has no timestamp)`. For the `references` query: `collection_time (the TIMESTAMP column of the References output stays in pfctl_output and is not parsed)`. The output of `-s References` has a `TIMESTAMP` column for each token, and one record can have many tokens. Without a usable modification time: `collection_time (file modification time unavailable)`.
 
 ### `data.path`
 
@@ -180,7 +180,7 @@ Modification, status change and creation times. Each `_raw` is `<seconds>.<nanos
 
 **Source:** Derived
 
-The error text of an item that Kangal could not stat or read, and `evidence_partial: true`. The item adds to `pf_config_file_errors` or `alf_plist_errors` and has an entry in `source_issues`. For `pf.conf` and the plists, a symbolic link in an ancestor folder gives a `read_error`. For a referenced file, it gives the reference outcome `symlink_ancestor` instead.
+The error text of an item that Kangal could not stat or read, and `evidence_partial: true`. The item adds to `pf_config_file_errors` or `alf_plist_errors` and has an entry in `source_issues`. For the plists, a symbolic link in an ancestor folder gives a `read_error`. For `pf.conf`, it gives a `collection_error` record. For a referenced file, it gives the reference outcome `symlink_ancestor`.
 
 ### `data.query`
 
@@ -258,7 +258,7 @@ The code in `(State = N)`, and its label (see Data formatting).
 
 **Source:** `socketfilterfw --listapps`
 
-`reported_app_count` is the number in the header line `Total number of apps = N`. `unparsed_lines` lists the lines that match no entry pattern. It is absent when all lines match. `reported_app_count` is absent when the output has no header line. If the header count differs from the number of entries, Kangal sets `partial` (`app_count_mismatch`), and the record has no `parse_error`.
+`reported_app_count` is the number in the header line `Total number of apps = N`. `unparsed_lines` lists the lines that match no entry pattern. It is absent when all lines match. `reported_app_count` is absent when the output has no header line. If the header count differs from the number of entries, Kangal sets `partial` (`app_count_mismatch`). The mismatch alone does not give a `parse_error`. Lines that match no entry pattern give a `parse_error`.
 
 ### `data.parse_error`
 
@@ -270,7 +270,7 @@ The output of the tool or the file did not have the expected form. Kangal keeps 
 
 **Source:** `socketfilterfw --listapps`
 
-On `alf_app_rule`. `entry_index` is the `N` in `N : `. `application` is the text after `N : ` with one trailing formatting space removed. It can be a path or a bundle identifier, and it can contain spaces. `rule` is the text in the brackets of the rule line, for example `Allow incoming connections`. `allowed` is `true` for a rule that starts with Allow and `false` for Block. Kangal ignores spaces at the start and end of the bracket text for this test, and `rule` keeps the text as written. It is absent for another rule. `entry_lines` has the two raw lines. Kangal emits the entries that follow a malformed entry.
+On `alf_app_rule`. `entry_index` is the `N` in `N : `. `application` is the text after `N : ` with one trailing formatting space removed. It can be a path or a bundle identifier, and it can contain spaces. `rule` is the text in the brackets of the rule line, for example `Allow incoming connections`. `allowed` is `true` for a rule that starts with Allow and `false` for Block. Kangal ignores spaces at the start and end of the bracket text for this test, and `rule` keeps the text as written. It is absent for another rule. `entry_lines` has the raw lines of the entry: the entry line and the rule line. When the rule line is missing, `entry_lines` has only the entry line. Kangal emits the entries that follow a malformed entry.
 
 ### `data.source_type`
 
@@ -384,7 +384,7 @@ The `alf_query` records that have a `parse_error`. Kangal keeps the raw output, 
 
 **Source:** Derived
 
-The `alf_app_rule` records that have a `parse_error`. Kangal keeps both raw lines, so this counter does not set `partial`.
+The `alf_app_rule` records that have a `parse_error`. Kangal keeps the raw lines, so this counter does not set `partial`.
 
 ### `data.alf_plists_unparsed_count`
 
