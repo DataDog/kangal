@@ -26,3 +26,11 @@ Kangal writes one `<timestamp>-<host>-kangal.tar` file. Some sources require roo
 - AI runbooks: [ai-runbooks/README.md](ai-runbooks/README.md)
 
 For more information, see the [contributing guide](docs/CONTRIBUTING.md).
+
+## Acknowledgements
+
+Although the commit history does not show it, these people were crucial, core contributors to Kangal:
+
+- Aurelien Denis ([@adn-ddg](https://github.com/adn-ddg)): many modules, and the optimization of the Kangal AI runbooks.
+- Anton Kalinin: the research for the FSEvents and filesystem timeline modules.
+- Christina Berardi ([@cberardi4](https://github.com/cberardi4)): early support for the project, help to define its direction, internal adoption, and many module contributions.
