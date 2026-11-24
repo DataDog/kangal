@@ -380,8 +380,8 @@ func TestTranscriptsStateDatabaseRecordForAnEmptyThreadsTable(t *testing.T) {
 	if !rec.EventTime.Equal(mtime) || rec.EventTimeDesc != "state database file modification time; last write to the database file, not to its -wal file" {
 		t.Errorf("event_time = %v, %q", rec.EventTime, rec.EventTimeDesc)
 	}
-	if rec.Data["file_modified_time"] != "2026-11-22T07:08:09Z" {
-		t.Errorf("file_modified_time = %v", rec.Data["file_modified_time"])
+	if got := rec.Data["file"].(map[string]any)["modified_time"]; got != "2026-11-22T07:08:09Z" {
+		t.Errorf("file.modified_time = %v", got)
 	}
 }
 
@@ -409,15 +409,16 @@ func wantStateDatabase(t *testing.T, recs []types.Record, path string, rows int)
 	if d["row_count"] != rows {
 		t.Errorf("row_count = %v, want %d", d["row_count"], rows)
 	}
-	if d["database_sha1"] != shasum(t, path) || d["database_original_length"] != int(info.Size()) || d["file_original_length"] != int(info.Size()) {
-		t.Errorf("database_sha1, lengths = %v, %v, %v", d["database_sha1"], d["database_original_length"], d["file_original_length"])
+	file := codexFileObject(t, d, path, collection.FileSourceFstat)
+	if d["database_sha1"] != shasum(t, path) || d["database_original_length"] != int(info.Size()) || file["logical_size"] != info.Size() {
+		t.Errorf("database_sha1, database_original_length, file.logical_size = %v, %v, %v", d["database_sha1"], d["database_original_length"], file["logical_size"])
 	}
-	if d["file_mode"] != int(st.Mode&0o7777) || d["file_uid"] != int(st.Uid) || d["file_inode"] != st.Ino {
-		t.Errorf("file_mode, file_uid, file_inode = %v, %v, %v", d["file_mode"], d["file_uid"], d["file_inode"])
+	if file["mode"] != uint32(st.Mode) || file["uid"] != st.Uid || file["inode"] != st.Ino || file["device"] != uint64(st.Dev) {
+		t.Errorf("file.mode, file.uid, file.inode, file.device = %v, %v, %v, %v", file["mode"], file["uid"], file["inode"], file["device"])
 	}
-	for _, key := range []string{"file_gid", "file_device", "file_modified_raw", "file_changed_time", "file_birth_time"} {
-		if _, ok := d[key]; !ok {
-			t.Errorf("state_database has no %s", key)
+	for _, key := range []string{"file_mode", "file_uid", "file_gid", "file_inode", "file_device", "file_original_length", "file_modified_time", "file_modified_raw", "file_changed_time", "file_birth_time"} {
+		if _, ok := d[key]; ok {
+			t.Errorf("state_database has %s outside the file object", key)
 		}
 	}
 	for _, key := range []string{"read_error", "evidence_partial"} {

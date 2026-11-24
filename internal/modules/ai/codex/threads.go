@@ -108,10 +108,9 @@ func (s *transcriptsScan) collectDatabase(codexDir *os.File, name, path string) 
 // table are not all in the output.
 func (s *transcriptsScan) emitDatabase(path string, opened fs.FileInfo, copies map[string]any, rows int, readErr error) error {
 	data := map[string]any{"record_kind": stateDatabaseKind, "source_type": stateDatabaseType, "database_path": path}
-	meta, mtime := fileMetadata(opened)
-	for k, v := range meta {
-		data[k] = v
-	}
+	// opened is the fstat of the descriptor that Kangal copied.
+	data["file"] = collection.FileObjectFromInfo(path, collection.FileSourceFstat, opened, collection.FileObjectOptions{})
+	mtime := opened.ModTime().UTC()
 	for k, v := range copies {
 		data[k] = v
 	}

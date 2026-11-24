@@ -25,7 +25,7 @@ How to read the records:
 - **Non-interactive use.** `session_meta.payload.source` of `exec` and `turn_context.payload.approval_policy` of `never`, with a full-access sandbox, can show a session that ran with the guardrails off. They are not proof of misuse.
 - **Proposed or run.** A `function_call` line is a command that the model proposed. A hook can change the command before it runs.[^9] Use the matching output line, and other host evidence, to decide if it ran.
 - **Missing threads.** When a user deletes a thread, Codex removes the rollout, the index entries, and the `threads` row.[^10] A `history_entry` with a `session_id` that has no rollout can show a deleted thread. A `session_index_entry` with an `id` that has no rollout can also show a deleted thread.
-- **Wiped threads.** Look at the `state_database` record. A `row_count` of 0, with a recent `file_modified_time`, on a host where Codex was used, can show that a person or a tool removed the rows of the `threads` table. Compare it with the rollouts and with `history.jsonl`. In WAL mode, SQLite writes changes to the `-wal` file first. The modification time of the database file changes only when SQLite moves the changes into the database file.
+- **Wiped threads.** Look at the `state_database` record. A `row_count` of 0, with a recent `file.modified_time`, on a host where Codex was used, can show that a person or a tool removed the rows of the `threads` table. Compare it with the rollouts and with `history.jsonl`. In WAL mode, SQLite writes changes to the `-wal` file first. The modification time of the database file changes only when SQLite moves the changes into the database file.
 - **Trimmed history.** `history.max_bytes` trims the oldest lines, and a setting can turn history off.[^4]
 
 Known gaps:
@@ -266,23 +266,11 @@ On `state_database` records. The path of the database on the host, the same as `
 
 On `state_database` records. The number of rows that Kangal read from the `threads` table. It is 0 for an empty table. It is not present when Kangal could not read the table.
 
-### `data.file_mode`, `data.file_uid`, `data.file_gid`, `data.file_inode`, `data.file_device`
+### `data.file`
 
 **Source:** `fstat` of the open file
 
-`jsonl_file` and `state_database` records. A `state_database` record has the values of the database file at the copy. The permission bits and the owner and identity numbers. `file_uid` is context only. It does not set `username`.
-
-### `data.file_original_length`
-
-**Source:** `fstat` size
-
-The size of the file in bytes at the open. Kangal reads up to this size. A line that Codex appends after the open is not read.
-
-### `data.file_modified_time`, `data.file_modified_raw`, `data.file_changed_time`, `data.file_changed_raw`, `data.file_birth_time`, `data.file_birth_raw`
-
-**Source:** `fstat` times
-
-`_time` is UTC. `_raw` is an integer in nanoseconds since the Unix epoch. These are the last write, the last change of the inode, and the creation time on APFS.
+`jsonl_file` and `state_database` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the file. On a `jsonl_file` record, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. `logical_size` is the size at the open; Kangal reads up to this size, so a line that Codex appends after the open is not read. When the open failed, the object comes from the `fstatat` that Kangal made before the open, and `source` is `fstatat`. On a `state_database` record, the object describes the database file at the copy. `uid` and `owner_user` are context only. They do not set `username`. `modified_time` is the last write, `changed_time` the last change of the inode, and `birth_time` the creation time on APFS.
 
 ### `data.content_sha1`
 
@@ -446,7 +434,7 @@ A user, or the `codex delete` command, removes a thread.[^10] Codex moves the ro
 
 ## Example output
 
-The examples are records from a unit-test fixture, not from a live host. The paths, names and identifiers are invented. The `thread` record has only five columns, and the status record is from a run that had no other files. A run on a live host has more columns and keys. Further research needed: a live record for each kind.
+The examples are records from a unit-test fixture, not from a live host. The paths, names and identifiers are invented. The `thread` record has only five columns, and the status record is from a run that had no other files. A run on a live host has more columns and keys. The `file` objects have the keys and value types of a live run of this version; `accessed_time` repeats the fixture modification time. Further research needed: a live record for each kind.
 
 A `transcript_entry` record for a `turn_context` line.
 
@@ -504,18 +492,32 @@ The `jsonl_file` record for the same file.
     "blank_line_count": 0,
     "content_sha1": "f413fc196768366c36873a64125e847bbd3eb603",
     "entry_count": 2,
-    "file_birth_raw": 1795425072573381139,
-    "file_birth_time": "2026-11-23T09:11:12.573381139Z",
-    "file_changed_raw": 1795425074573807846,
-    "file_changed_time": "2026-11-23T09:11:14.573807846Z",
-    "file_device": 16777231,
-    "file_gid": 20,
-    "file_inode": 233970051,
-    "file_mode": 420,
-    "file_modified_raw": 1795425074573807846,
-    "file_modified_time": "2026-11-23T09:11:14.573807846Z",
-    "file_original_length": 321,
-    "file_uid": 501,
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-11-23T09:11:14.573807846Z",
+      "accessed_time_raw": "1795425074.573807846",
+      "birth_time": "2026-11-23T09:11:12.573381139Z",
+      "birth_time_raw": "1795425072.573381139",
+      "changed_time": "2026-11-23T09:11:14.573807846Z",
+      "changed_time_raw": "1795425074.573807846",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 20,
+      "inode": 233970051,
+      "link_count": 1,
+      "logical_size": 321,
+      "mode": 33188,
+      "modified_time": "2026-11-23T09:11:14.573807846Z",
+      "modified_time_raw": "1795425074.573807846",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/.codex/sessions/2026/11/23/rollout-2026-11-23T10-11-12-0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
+    },
     "line_count": 2,
     "record_kind": "jsonl_file",
     "source_type": "session_rollout",
@@ -639,18 +641,32 @@ A `state_database` record for a database with two `threads` rows.
     "database_original_length": 12288,
     "database_path": "/Users/john.doe/.codex/state_5.sqlite",
     "database_sha1": "fc2585419cffe1abdcff5de283f8d6a85262731f",
-    "file_birth_raw": 1795426098074564201,
-    "file_birth_time": "2026-11-23T09:28:18.074564201Z",
-    "file_changed_raw": 1795426098079817956,
-    "file_changed_time": "2026-11-23T09:28:18.079817956Z",
-    "file_device": 16777231,
-    "file_gid": 20,
-    "file_inode": 236826191,
-    "file_mode": 420,
-    "file_modified_raw": 1795426098079817956,
-    "file_modified_time": "2026-11-23T09:28:18.079817956Z",
-    "file_original_length": 12288,
-    "file_uid": 501,
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-11-23T09:28:18.079817956Z",
+      "accessed_time_raw": "1795426098.079817956",
+      "birth_time": "2026-11-23T09:28:18.074564201Z",
+      "birth_time_raw": "1795426098.074564201",
+      "changed_time": "2026-11-23T09:28:18.079817956Z",
+      "changed_time_raw": "1795426098.079817956",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 20,
+      "inode": 236826191,
+      "link_count": 1,
+      "logical_size": 12288,
+      "mode": 33188,
+      "modified_time": "2026-11-23T09:28:18.079817956Z",
+      "modified_time_raw": "1795426098.079817956",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/.codex/state_5.sqlite",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
+    },
     "record_kind": "state_database",
     "row_count": 2,
     "source_type": "state_database"

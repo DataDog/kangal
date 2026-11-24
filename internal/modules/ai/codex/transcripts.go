@@ -28,7 +28,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -591,7 +590,8 @@ func (s *transcriptsScan) readJSONL(dir *os.File, name, path string, baseline fs
 	}
 	f, opened, err := safefile.OpenRegularAt(dir, name, baseline)
 	if err != nil {
-		return s.emitFileRecord(path, src, ids, baseline, lineCounts{}, "", err)
+		// The open failed: the object comes from the fstatat baseline.
+		return s.emitFileRecord(path, src, ids, collection.FileSourceFstatat, baseline, lineCounts{}, "", err)
 	}
 	defer f.Close()
 
@@ -632,7 +632,7 @@ func (s *transcriptsScan) readJSONL(dir *os.File, name, path string, baseline fs
 	if readErr == nil {
 		checksum = hex.EncodeToString(hash.Sum(nil))
 	}
-	return s.emitFileRecord(path, src, ids, opened, counts, checksum, readErr)
+	return s.emitFileRecord(path, src, ids, collection.FileSourceFstat, opened, counts, checksum, readErr)
 }
 
 // emitLine emits the record of one non-blank line.
@@ -690,15 +690,14 @@ func decodeLine(line []byte) (any, error) {
 // emitFileRecord emits the jsonl_file record of one file. A failure to open
 // or to read makes the record partial (OUT-7). The file has no content_sha1
 // then: the bytes read are not the whole file.
-func (s *transcriptsScan) emitFileRecord(path string, src lineSource, ids map[string]any, fi fs.FileInfo, counts lineCounts, checksum string, readErr error) error {
+// source names the stat of fi.
+func (s *transcriptsScan) emitFileRecord(path string, src lineSource, ids map[string]any, source string, fi fs.FileInfo, counts lineCounts, checksum string, readErr error) error {
 	data := map[string]any{"record_kind": jsonlFileKind, "source_type": src.sourceType}
 	for k, v := range ids {
 		data[k] = v
 	}
-	meta, mtime := fileMetadata(fi)
-	for k, v := range meta {
-		data[k] = v
-	}
+	data["file"] = collection.FileObjectFromInfo(path, source, fi, collection.FileObjectOptions{})
+	mtime := fi.ModTime().UTC()
 	data["line_count"], data["blank_line_count"] = counts.lines, counts.blank
 	data["entry_count"], data["unparsed_count"] = counts.entries, counts.unparsed
 	if readErr == nil {
@@ -712,29 +711,4 @@ func (s *transcriptsScan) emitFileRecord(path string, src lineSource, ids map[st
 	s.st.Add("jsonl_files_emitted", 1)
 	return s.st.Emit(newTranscriptsRecord(s.env, s.username, path, mtime,
 		"file modification time; last write to the file, not session start", data))
-}
-
-// fileMetadata returns the FIELD keys of the stat data and the modification
-// time. They come from the open file, so they describe the bytes that were
-// read.
-func fileMetadata(fi fs.FileInfo) (map[string]any, time.Time) {
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return map[string]any{"file_original_length": int(fi.Size())}, fi.ModTime().UTC()
-	}
-	data := map[string]any{
-		"file_mode":            int(st.Mode & 0o7777),
-		"file_uid":             int(st.Uid),
-		"file_gid":             int(st.Gid),
-		"file_inode":           st.Ino,
-		"file_device":          int(st.Dev),
-		"file_original_length": int(st.Size),
-	}
-	for prefix, ts := range map[string]syscall.Timespec{
-		"file_modified": st.Mtimespec, "file_changed": st.Ctimespec, "file_birth": st.Birthtimespec,
-	} {
-		data[prefix+"_time"] = formatUTC(time.Unix(ts.Sec, ts.Nsec))
-		data[prefix+"_raw"] = ts.Sec*1_000_000_000 + ts.Nsec
-	}
-	return data, time.Unix(st.Mtimespec.Sec, st.Mtimespec.Nsec).UTC()
 }

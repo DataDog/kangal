@@ -282,8 +282,9 @@ func TestTranscriptsHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Data["file_original_length"] != int(info.Size()) {
-		t.Errorf("file_original_length = %v, want %d", f.Data["file_original_length"], info.Size())
+	file := codexFileObject(t, f.Data, path, collection.FileSourceFstat)
+	if file["logical_size"] != info.Size() {
+		t.Errorf("file.logical_size = %v, want %d", file["logical_size"], info.Size())
 	}
 	for key, want := range map[string]int{"line_count": 4, "blank_line_count": 0, "entry_count": 4, "unparsed_count": 0} {
 		if f.Data[key] != want {
@@ -293,20 +294,16 @@ func TestTranscriptsHappyPath(t *testing.T) {
 	if !f.EventTime.Equal(info.ModTime()) || f.EventTimeDesc != "file modification time; last write to the file, not session start" {
 		t.Errorf("jsonl_file event_time = %v, %q", f.EventTime, f.EventTimeDesc)
 	}
-	for _, key := range []string{"file_mode", "file_uid", "file_gid", "file_inode", "file_device", "file_modified_time", "file_modified_raw", "file_changed_time", "file_changed_raw", "file_birth_time", "file_birth_raw"} {
-		if _, ok := f.Data[key]; !ok {
-			t.Errorf("jsonl_file has no %s", key)
-		}
+	if file["mode"] != uint32(0o100600) || file["access_mask"] != uint32(0o600) || file["object_type"] != "regular" {
+		t.Errorf("file.mode = %v, file.access_mask = %v, file.object_type = %v", file["mode"], file["access_mask"], file["object_type"])
 	}
-	if f.Data["file_mode"] != 0o600 {
-		t.Errorf("file_mode = %v, want %d", f.Data["file_mode"], 0o600)
+	st := info.Sys().(*syscall.Stat_t)
+	if want := fmt.Sprintf("%d.%09d", st.Mtimespec.Sec, st.Mtimespec.Nsec); file["modified_time_raw"] != want {
+		t.Errorf("file.modified_time_raw = %v, want %s", file["modified_time_raw"], want)
 	}
-	if f.Data["file_modified_raw"] != info.ModTime().UnixNano() {
-		t.Errorf("file_modified_raw = %v, want %d", f.Data["file_modified_raw"], info.ModTime().UnixNano())
-	}
-	for _, key := range []string{"file_size", "file", "mod_time"} {
+	for _, key := range []string{"file_mode", "file_uid", "file_gid", "file_inode", "file_device", "file_original_length", "file_modified_time", "file_modified_raw", "file_changed_time", "file_changed_raw", "file_birth_time", "file_birth_raw", "file_size", "mod_time"} {
 		if _, ok := f.Data[key]; ok {
-			t.Errorf("jsonl_file has the banned key %q", key)
+			t.Errorf("jsonl_file has %q outside the file object", key)
 		}
 	}
 
@@ -573,7 +570,7 @@ func TestTranscriptsEmptyRolloutStillGetsFileRecord(t *testing.T) {
 
 	recs := collectAll(t)
 	files := byKind(recs, "jsonl_file")
-	if len(files) != 1 || files[0].Data["line_count"] != 0 || files[0].Data["file_original_length"] != 0 {
+	if len(files) != 1 || files[0].Data["line_count"] != 0 || codexFileObject(t, files[0].Data, rolloutPath(home), collection.FileSourceFstat)["logical_size"] != int64(0) {
 		t.Fatalf("jsonl_file = %v", files)
 	}
 }
@@ -930,6 +927,10 @@ func TestTranscriptsUnreadableRolloutIsAnItemFailure(t *testing.T) {
 	if _, ok := failed.Data["content_sha1"]; ok {
 		t.Error("an unread file has content_sha1")
 	}
+	// The open failed, so the object comes from the fstatat baseline.
+	if file := codexFileObject(t, failed.Data, bad, collection.FileSourceFstatat); file["access_mask"] != uint32(0) {
+		t.Errorf("file.access_mask = %v, want 0", file["access_mask"])
+	}
 	if len(byKind(recs, "transcript_entry")) != 1 {
 		t.Error("the other rollout is not collected")
 	}
@@ -1211,9 +1212,9 @@ func TestTranscriptsReadStopsAtTheOpenTimeLength(t *testing.T) {
 		t.Fatalf("got %d jsonl_file records, want 1", len(files))
 	}
 	data := files[0].Data
-	if data["line_count"] != 2 || data["content_sha1"] != want || data["file_original_length"] != int(before.Size()) {
-		t.Errorf("jsonl_file line_count, content_sha1, file_original_length = %v, %v, %v; want 2, %s, %d",
-			data["line_count"], data["content_sha1"], data["file_original_length"], want, before.Size())
+	if size := data["file"].(map[string]any)["logical_size"]; data["line_count"] != 2 || data["content_sha1"] != want || size != before.Size() {
+		t.Errorf("jsonl_file line_count, content_sha1, file.logical_size = %v, %v, %v; want 2, %s, %d",
+			data["line_count"], data["content_sha1"], size, want, before.Size())
 	}
 	if n := len(byKind(recs, "transcript_entry")); n != 2 {
 		t.Errorf("got %d transcript_entry records, want 2", n)
@@ -1341,4 +1342,28 @@ func TestTranscriptsServiceHomeEPERMIsADataVaultOnlyWithFullDiskAccess(t *testin
 			t.Errorf("fda=%v: status is not partial with a failed user home", fda)
 		}
 	}
+}
+
+// codexFileObject returns data.file and checks that it is the shared file
+// metadata object of path with source.
+func codexFileObject(t *testing.T, data map[string]any, path, source string) map[string]any {
+	t.Helper()
+	file, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("data.file = %#v, want the file metadata object", data["file"])
+	}
+	for _, key := range []string{
+		"path", "source", "object_type", "mode", "access_mask", "uid", "gid", "owner_user", "owner_group",
+		"device", "inode", "link_count", "logical_size", "flags", "stat_generation", "write_generation",
+		"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+		"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+	} {
+		if _, ok := file[key]; !ok {
+			t.Errorf("data.file has no %s", key)
+		}
+	}
+	if file["path"] != path || file["source"] != source {
+		t.Errorf("data.file path = %v, source = %v, want %s and %s", file["path"], file["source"], path, source)
+	}
+	return file
 }
