@@ -90,7 +90,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 
 ### `plist_error`
 
-One plist that does not decode or that Kangal read only in part. The record keeps the `path`, `error`, and `raw_*` fields described below. The event time comes from the file metadata. When the record keeps every byte of the file, the plist counts in `plist_unparsed_count` and does not set `partial`. When it keeps only a prefix, the record has `evidence_partial: true` and the status has a `read` issue.
+One plist that does not decode or that Kangal read only in part. The record keeps the `path`, `error`, and `raw_*` fields described below, and `file`, the [file metadata object](../output/record-schema.md#file-metadata-object) of the plist. The event time comes from the file metadata. When the record keeps every byte of the file, the plist counts in `plist_unparsed_count` and does not set `partial`. When it keeps only a prefix, the record has `evidence_partial: true` and the status has a `read` issue.
 Kangal sends the bytes immediately instead of holding them until collection ends.
 Large error records use [linked chunk events](../guide/output.md#large-output-records).
 
@@ -219,7 +219,7 @@ Reason path resolution failed; only when non-empty.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the source file, when available. Live values do not have this field. A shell startup file record gives this object unchanged.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source file (the plist `lstat`), on `dyld_variable` and `plist_error` records. Live values do not have this field. A shell startup file record gives this object unchanged.
 
 ### `data.carrier`
 
@@ -285,19 +285,13 @@ Canonical path, only when different from path.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the library, only after a successful `stat` of a regular file.
-
-### `data.dylibs[].sha1`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-SHA-1, only after a successful digest.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the library, from a `stat` of its canonical path (`source: lstat`). Present after every successful `stat`, also when the path is not a regular file. `sha1` in the object is the SHA-1 of the library, only after a successful digest.
 
 ### `data.dylibs[].stat_error`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Failed stat or non-regular file. Such an entry has no signing or notarization object.
+Failed stat or non-regular file. Such an entry has no signing or notarization object. A non-regular file still has its `file` object.
 
 ### `data.dylibs[].checksum_error`
 
@@ -923,7 +917,7 @@ File-backed DYLD carriers persist until the source plist, application bundle, or
 
 ## Example output
 
-This example shows selected fields. Live-test notes for this example are not available. The record identifier and source file metadata are not shown.
+This example shows selected fields. Live-test notes for this example are not available. The record identifier is not shown.
 
 ```json
 {
@@ -954,17 +948,32 @@ This example shows selected fields. Live-test notes for this example are not ava
     "dylibs": [
       {
         "path": "/Users/john.doe/Library/Application Support/.cache/payload.dylib",
-        "sha1": "1f8ac10f23c5b5bc1167bda84b833e5c057a77d2",
         "file": {
-          "path": "/Users/john.doe/Library/Application Support/.cache/payload.dylib",
-          "mode": "0755",
-          "size": 18432,
-          "mod_time": "2026-06-20T08:14:01Z",
-          "uid": 501,
+          "access_mask": 493,
+          "accessed_time": "2026-06-20T08:14:01Z",
+          "accessed_time_raw": "1781943241.000000000",
+          "birth_time": null,
+          "birth_time_raw": null,
+          "changed_time": "2026-06-20T08:14:01Z",
+          "changed_time_raw": "1781943241.000000000",
+          "device": 16777234,
+          "flags": 0,
           "gid": 20,
-          "owner_user": "john.doe",
+          "inode": 9598755,
+          "link_count": 1,
+          "logical_size": 18432,
+          "mode": 33261,
+          "modified_time": "2026-06-20T08:14:01Z",
+          "modified_time_raw": "1781943241.000000000",
+          "object_type": "regular",
           "owner_group": "staff",
-          "hostname": "john-mac"
+          "owner_user": "john.doe",
+          "path": "/Users/john.doe/Library/Application Support/.cache/payload.dylib",
+          "sha1": "1f8ac10f23c5b5bc1167bda84b833e5c057a77d2",
+          "source": "lstat",
+          "stat_generation": 0,
+          "uid": 501,
+          "write_generation": null
         },
         "signing": {
           "signed": false,
@@ -989,6 +998,32 @@ This example shows selected fields. Live-test notes for this example are not ava
     },
     "environment_variables": {
       "DYLD_INSERT_LIBRARIES": "/Users/john.doe/Library/Application Support/.cache/payload.dylib"
+    },
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-06-20T08:14:01Z",
+      "accessed_time_raw": "1781943241.000000000",
+      "birth_time": "2026-06-20T08:14:01Z",
+      "birth_time_raw": "1781943241.000000000",
+      "changed_time": "2026-06-20T08:14:01Z",
+      "changed_time_raw": "1781943241.000000000",
+      "device": 16777234,
+      "flags": 0,
+      "gid": 20,
+      "inode": 3072814,
+      "link_count": 1,
+      "logical_size": 612,
+      "mode": 33188,
+      "modified_time": "2026-06-20T08:14:01Z",
+      "modified_time_raw": "1781943241.000000000",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/Library/LaunchAgents/com.example.agent.plist",
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
     }
   }
 }

@@ -28,7 +28,7 @@ One class query that failed for one store. The record has `item_class`, `os_stat
 
 ### `discovery_issue`
 
-One discovery item that failed. Examples are a keychain candidate that failed validation, a home entry that is not a directory, and a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `source_store_metadata` and `evidence_partial: true`.
+One discovery item that failed. Examples are a keychain candidate that failed validation, a home entry that is not a directory, and a `dscl` row without a UID. The record has `stage`, `discovery_error`, `source_user_uid`, `file` and `evidence_partial: true`.
 
 ### `collection_partial`
 
@@ -40,7 +40,7 @@ One unsupported store that Kangal does not query by design: a data-protection or
 
 - `discovery_stage`: the discovery step that found the store, for example `filesystem_discovery`.
 - `source_user_uid`: the UID of that account.
-- `source_store_metadata`: the file metadata of the store, or null.
+- `file`: the [file metadata object](../output/record-schema.md#file-metadata-object) of the store path, or null.
 
 This record It does not set `partial`.
 
@@ -53,9 +53,9 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
 - `Security.framework`, when the configured search list of a user is not available
 
-A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `source_store_metadata`, `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
+A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `file`, `resolved_file` (only for a symbolic link), `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
 
-A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `source_store_metadata`.
+A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `file`.
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
@@ -325,11 +325,17 @@ Non-string-key wrapper: converted key. Reserved-source-key wrapper: original key
 
 Directory-service UID associated with the store. Kangal includes this field on items, diagnostics and `excluded_entry` records. It is also on the `collection_error` record of a failed store or of a failed discovery source of one user.
 
-### `data.source_store_metadata`
+### `data.file`
 
 **Source:** Source-store observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. `null` when discovery has no metadata. For a symbolic link, the object also has `resolved_path` and `resolved_target`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. On a `discovery_issue` record and a discovery `collection_error` record, the object is of the path that failed (for example a home directory). `null` when discovery has no metadata.
+
+### `data.resolved_file`
+
+**Source:** Source-store observation
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links. Its `path` is the safely resolved path. Only when the configured store path is a symbolic link or passes through one. On the same records as `data.file` of a store.
 
 ### `data.source_store_aliases`
 
@@ -361,11 +367,17 @@ Discovery source for this alias.
 
 Whether this alias is a symlink.
 
-### `data.source_store_aliases[].metadata`
+### `data.source_store_aliases[].file`
 
 **Source:** Source-store observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of this alias, with the same extra keys as `data.source_store_metadata`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of this alias path, from its `lstat`.
+
+### `data.source_store_aliases[].resolved_file`
+
+**Source:** Source-store observation
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the alias is a symbolic link or passes through one.
 
 ### `data.source_was_symlink`
 
@@ -443,9 +455,6 @@ Conversion-partial source type name.
 
 **Source:** Source artifact
 
-The metadata table below applies to `data.source_store_metadata`, each `data.source_store_aliases[].metadata`, and their `resolved_target` objects.
-
-All metadata keys except the stated optional keys occur when a metadata object is available.
 Alias identity uses path plus provenance. Two discovery sources for the same path can therefore produce two aliases.
 
 The [record builders and converters](https://github.com/DataDog/kangal/blob/main/internal/modules/system/keychain_items.go) define these fields.
@@ -694,54 +703,6 @@ Processing outcome from the list below.
 
 Error/context diagnostic. Kangal does not include this field when empty.
 
-### `data.source_store_metadata.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_metadata.resolved_target.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_target.resolved_path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Safely resolved regular-file path. Only on symlink source metadata.
-
-### `data.source_store_metadata.resolved_target`
-
-**Source:** Source-store observation
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the source path is a symbolic link.
-
-### `data.source_store_metadata.resolved_target.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
-### `data.source_store_aliases[].metadata.resolved_target`
-
-**Source:** Source-store observation
-
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the alias is a symbolic link.
-
-### `data.source_store_aliases[].metadata.resolved_target.resolved_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Metadata of that regular file. Only on symlink source metadata.
-
 ### `data.attributes.__kangal_item_sanitization_error`
 
 **Source:** Security.framework attributes or source-store observation
@@ -801,16 +762,31 @@ This example uses example identifiers. No current live or fixture provenance rec
     "reference_requested": false,
     "persistent_reference_requested": false,
     "source_user_uid": 502,
-    "source_store_metadata": {
-      "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
-      "mode": "0644",
-      "size": 333944,
-      "mod_time": "2026-08-11T14:47:00Z",
-      "uid": 502,
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-08-11T14:47:00Z",
+      "accessed_time_raw": "1786459620.000000000",
+      "birth_time": null,
+      "birth_time_raw": null,
+      "changed_time": "2026-08-11T14:47:00Z",
+      "changed_time_raw": "1786459620.000000000",
+      "device": 16777234,
+      "flags": 0,
       "gid": 20,
-      "owner_user": "john.doe",
+      "inode": 16112048,
+      "link_count": 1,
+      "logical_size": 333944,
+      "mode": 33188,
+      "modified_time": "2026-08-11T14:47:00Z",
+      "modified_time_raw": "1786459620.000000000",
+      "object_type": "regular",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "owner_user": "john.doe",
+      "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 502,
+      "write_generation": null
     },
     "source_store_aliases": [
       {
@@ -818,21 +794,38 @@ This example uses example identifiers. No current live or fixture provenance rec
         "resolved_path": "/Users/john.doe/Library/Keychains/login.keychain-db",
         "provenance": "filesystem_scan",
         "is_symlink": false,
-        "metadata": {
-          "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
-          "mode": "0644",
-          "size": 333944,
-          "mod_time": "2026-08-11T14:47:00Z",
-          "uid": 502,
+        "file": {
+          "access_mask": 420,
+          "accessed_time": "2026-08-11T14:47:00Z",
+          "accessed_time_raw": "1786459620.000000000",
+          "birth_time": null,
+          "birth_time_raw": null,
+          "changed_time": "2026-08-11T14:47:00Z",
+          "changed_time_raw": "1786459620.000000000",
+          "device": 16777234,
+          "flags": 0,
           "gid": 20,
-          "owner_user": "john.doe",
+          "inode": 16112048,
+          "link_count": 1,
+          "logical_size": 333944,
+          "mode": 33188,
+          "modified_time": "2026-08-11T14:47:00Z",
+          "modified_time_raw": "1786459620.000000000",
+          "object_type": "regular",
           "owner_group": "staff",
-          "hostname": "john-mac"
+          "owner_user": "john.doe",
+          "path": "/Users/john.doe/Library/Keychains/login.keychain-db",
+          "source": "lstat",
+          "stat_generation": 0,
+          "uid": 502,
+          "write_generation": null
         }
       }
     ],
     "source_was_symlink": false,
-    "source_discovery_provenance": ["filesystem_scan"],
+    "source_discovery_provenance": [
+      "filesystem_scan"
+    ],
     "source_integrity_verified": true
   }
 }

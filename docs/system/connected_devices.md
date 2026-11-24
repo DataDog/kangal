@@ -4,7 +4,7 @@
 **Evidence type**: Live system state — `system_profiler` (displays/audio/Thunderbolt) + `ioreg` (USB); plus the windowserver display-history plist and retained unified-log physical-device lifecycle events<br>
 **Default paths**: CLIs `system_profiler` / `ioreg`; shared `/usr/bin/log show`; `/Library/Preferences/com.apple.windowserver.displays.plist` and every resolved user's `~/Library/Preferences/ByHost/com.apple.windowserver.displays.*.plist`<br>
 **Source code**: `internal/modules/system/connected_devices.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -222,7 +222,7 @@ For example, an external display connected over USB-C may appear as:
   result set. **Access:** requires the privileges needed to read the unified log
   (root in practice). **Retention:** limited to the on-device store.
 
-Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle Consume error emits a `collection_error` with the source `unified_log`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`. Display-history semantic records use the source plist's mtime. Display-history integrity and decode errors use the collection time. They keep the plist mtime in `data.source_mtime` when it is available. `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarises per-source counts on every exit. On cancellation, the module returns the context cause. The status record does not reach output when the callback rejects records.
+Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle Consume error emits a `collection_error` with the source `unified_log`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`. Display-history semantic records use the source plist's mtime. Display-history integrity and decode errors use the collection time. They keep the plist metadata, with its mtime, in `data.file` when it is available. `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarises per-source counts on every exit. On cancellation, the module returns the context cause. The status record does not reach output when the callback rejects records.
 
 ## Field reference
 
@@ -447,11 +447,11 @@ Number of configurations: across all sets on `display_history`, for one display 
 
 Number of decoded mapping identities. Included on `display_history`.
 
-### `data.source_file_bytes`
+### `data.file`
 
-**Source:** Device source observation or Kangal derivation
+**Source:** `fstat` of the opened display-history plist, or its `lstat` when the open failed
 
-Source plist size in bytes. Included on the history summary and on source errors when file size is available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the display-history plist. `source` is `fstat` after the module opened the plist, or `lstat` when it refused or failed before the open completed (for example a symbolic link or a directory). Included on the `display_history` summary, on display-history `source_evidence` records when the module has a stat, and on the error record that replaces a display-history record that is too large.
 
 ### `data.config_index`
 
@@ -555,13 +555,13 @@ History UUID membership or identity-backed candidate flag. Candidate flags are n
 
 History summary/display configuration rows. Known row keys are documented below.
 
-- **`display_history`** — source-level summary: `top_level_keys`, `display_count`, `displays`, `set_count`, `config_count`, `identity_count`, `metadata_fields`, and `source_file_bytes`. The nested `displays` summary includes `historical_external_candidate: true` when a UUID has a mapped identity.
+- **`display_history`** — source-level summary: `top_level_keys`, `display_count`, `displays`, `set_count`, `config_count`, `identity_count`, `metadata_fields`, and `file`. The nested `displays` summary includes `historical_external_candidate: true` when a UUID has a mapped identity.
 - **`display_history_display`** — one row per UUID seen in `UsedUUIDs` or display configs: `display_uuid`, `identity` when mapped, `historical_external_candidate` when identity-backed, `seen_in_used_uuids`, `config_count`, and `sets`.
 - **`display_history_identity`** — one row per `UUIDEntryMap` tuple: `entry_key`, `identity`, `display_uuid`, `historical_external_candidate` when identity-backed, `tuple_index`, and `identity_tuple`.
 - **`display_history_set`** — non-`Configs` fields from `DisplayAnyUserSets` or `DisplaySets`, such as `Underscan`, `Version`, and future keys.
 - **`display_history_config`** — one row per saved config, with full `config_fields`. The promoted fields are `config_version`, `display_count`, `display_uuids`, `contains_external_candidate` and `external_candidate_display_uuids`. Each display has a concise `identity`, `historical_external_candidate`, `current_info` and `unmirror_info`.
 - Display-history rows use the source plist's mtime as `event_time`, so they indicate when the persisted display configuration file last changed. They do not provide precise connect/disconnect times.
-- Display-history `source_evidence` records may include **data.source_mtime** and **data.integrity_issues** when the plist exists but cannot be trusted or decoded.
+- Display-history `source_evidence` records may include **data.file** and **data.integrity_issues** when the plist exists but cannot be trusted or decoded.
 
 ### `data.displays[].display_uuid`
 
@@ -1109,12 +1109,6 @@ Diagnostic source, error, malformed context/type, dropped kind, or source mtime.
 
 Diagnostic source, error, malformed context/type, dropped kind, or source mtime. Included only on the applicable error path.
 
-### `data.source_mtime`
-
-**Source:** Device source observation or Kangal derivation
-
-Diagnostic source, error, malformed context/type, dropped kind, or source mtime. Included only on the applicable error path.
-
 ### `data.raw`
 
 **Source:** Device source observation or Kangal derivation
@@ -1430,7 +1424,7 @@ Original field replaced by a preview; included only on paths that set this marke
 
 Live records use collection time. Display-history semantic records use the source plist modification time. Device-log records use the log timestamp, or collection time when that timestamp cannot be parsed.
 
-Display-history integrity and decode errors use collection time; available source modification time stays in `data.source_mtime`.
+Display-history integrity and decode errors use collection time; the available source modification time stays in `data.file.modified_time`.
 
 ### `event_time_desc`
 

@@ -219,6 +219,12 @@ Current status query result. Not a history of execution.
 
 Only for a custom item with a resolved executable path. See the full tables below.
 
+### `data.binary_file`
+
+**Source:** Referenced executable, `fstat` of the descriptor that the shared SHA-1 service opened
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. When the observation fails, the object has `source: not_observed` and `data.binary.stat_error` has the error. Present when `data.binary` is present.
+
 ### `data.plist`
 
 **Source:** Decoded plist
@@ -284,18 +290,6 @@ Query error, only when non-empty.
 **Source:** Launchd plist, source metadata or Kangal derivation
 
 Executable path.
-
-### `data.binary.size`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Observed size, only when positive.
-
-### `data.binary.sha1`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Executable SHA-1, only after a successful digest.
 
 ### `data.binary.stat_error`
 
@@ -477,16 +471,30 @@ This example shows the record structure. Live-test notes for this example are no
     "disabled": true,
     "domain": "system",
     "file": {
+      "access_mask": 420,
+      "accessed_time": "2025-11-22T08:17:57Z",
+      "accessed_time_raw": "1763799477.000000000",
       "birth_time": "2025-11-22T08:17:57Z",
+      "birth_time_raw": "1763799477.000000000",
+      "changed_time": "2025-11-22T08:17:57Z",
+      "changed_time_raw": "1763799477.000000000",
+      "device": 16777234,
+      "flags": 0,
       "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2025-11-22T08:17:57Z",
-      "mode": "0644",
+      "inode": 9562324,
+      "link_count": 1,
+      "logical_size": 715,
+      "mode": 33188,
+      "modified_time": "2025-11-22T08:17:57Z",
+      "modified_time_raw": "1763799477.000000000",
+      "object_type": "regular",
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/System/Library/LaunchDaemons/tftp.plist",
-      "size": 715,
-      "uid": 0
+      "source": "lstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
     "keep_alive": null,
     "label": "com.apple.tftpd",

@@ -219,7 +219,13 @@ Executable could not be resolved. Only on that error.
 
 **Source:** Database entry or staged bundle observation
 
-Executable observation, hash, signing, and bundle assessment. Only when an executable reference exists.
+Executable path, signing, bundle assessment and errors. Only when an executable reference exists.
+
+### `data.binary_file`
+
+**Source:** `fstat` of the descriptor that the shared SHA-1 service opened
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. Present when `data.binary` is present.
 
 ### `data.anomalous`
 
@@ -380,13 +386,7 @@ Length of parsed `extensionPolicies`. Always.
 
 **Source:** System-extension database
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file. Always.
-
-### `data.database.file_sha1`
-
-**Source:** System-extension database
-
-SHA-1 of source database bytes. Always.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, from its `lstat`. `sha1` in the object is the SHA-1 of the database bytes that Kangal read. Always.
 
 ### `data.database.file_length`
 
@@ -411,18 +411,6 @@ Full normalised policies. Only when nonempty. Unknown source keys are kept. Date
 **Source:** Shared executable and bundle-assessment services
 
 Executable path. Always.
-
-### `data.binary.size`
-
-**Source:** Shared executable and bundle-assessment services
-
-Executable bytes. Only when greater than zero.
-
-### `data.binary.sha1`
-
-**Source:** Shared executable and bundle-assessment services
-
-SHA-1 hex digest. Only when available.
 
 ### `data.binary.stat_error`
 
@@ -565,7 +553,7 @@ Number of bytes. Always.
 ## Example output
 
 This synthetic selected-field excerpt uses anonymous identifiers. It does not
-describe a real user or device. Some source and metadata fields are omitted. The binary and database size and SHA-1 fields describe the UTF-8 strings
+describe a real user or device. Some source and metadata fields are omitted. The `logical_size` and `sha1` values of `binary_file` and `database.file` describe the UTF-8 strings
 `synthetic executable sample` and `synthetic database sample`. They do not describe an
 executable or a database. The launchd data is a valid synthetic plist. Signing and
 notarization fields show sample states only. This is not captured output.
@@ -595,8 +583,12 @@ No status record from the same run is available.
     "terminated": false,
     "bundle_short_version": "1.2.3",
     "bundle_version": "1234",
-    "categories": ["com.apple.system_extension.network_extension"],
-    "extension_types": ["network_extension"],
+    "categories": [
+      "com.apple.system_extension.network_extension"
+    ],
+    "extension_types": [
+      "network_extension"
+    ],
     "origin_path": "/Applications/ExampleSecurity/Example Extensions.app/Contents/Library/SystemExtensions/com.example.network-monitoring.systemextension",
     "owning_application": {
       "bundle_path": "/Applications/ExampleSecurity/Example Extensions.app",
@@ -618,8 +610,6 @@ No status record from the same run is available.
     "staged_bundle_path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension",
     "binary": {
       "path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension/Contents/MacOS/com.example.network-monitoring",
-      "size": 27,
-      "sha1": "c2f87e3a3922ae90ab9b803f3b893d36f73e3a93",
       "signing": {
         "signed": true,
         "authorities": [
@@ -638,6 +628,33 @@ No status record from the same run is available.
         "source": "Notarized Developer ID"
       }
     },
+    "binary_file": {
+      "access_mask": 493,
+      "accessed_time": "2026-05-27T17:27:59.112233445Z",
+      "accessed_time_raw": "1779902879.112233445",
+      "birth_time": "2026-05-27T17:27:59.112233445Z",
+      "birth_time_raw": "1779902879.112233445",
+      "changed_time": "2026-05-27T17:27:59.112233445Z",
+      "changed_time_raw": "1779902879.112233445",
+      "device": 16777234,
+      "flags": 0,
+      "gid": 0,
+      "inode": 5229669,
+      "link_count": 1,
+      "logical_size": 27,
+      "mode": 33261,
+      "modified_time": "2026-05-27T17:27:59.112233445Z",
+      "modified_time_raw": "1779902879.112233445",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension/Contents/MacOS/com.example.network-monitoring",
+      "sha1": "c2f87e3a3922ae90ab9b803f3b893d36f73e3a93",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "anomalous": false,
     "canonical_source_path": "/Library/SystemExtensions/db.plist",
     "database": {
@@ -646,18 +663,33 @@ No status record from the same run is available.
       "developer_mode": false,
       "version": 1,
       "policy_count": 4,
-      "file_sha1": "d898aaa7a2d4ee3f94a124aea98314d67edbf5c0",
       "file_length": 25,
       "file": {
-        "path": "/Library/SystemExtensions/db.plist",
-        "mode": "0644",
-        "size": 25,
-        "uid": 0,
+        "access_mask": 420,
+        "accessed_time": "2026-05-27T17:28:23.845666066Z",
+        "accessed_time_raw": "1779902903.845666066",
+        "birth_time": "2026-05-27T17:28:23.845666066Z",
+        "birth_time_raw": "1779902903.845666066",
+        "changed_time": "2026-05-27T17:28:23.845666066Z",
+        "changed_time_raw": "1779902903.845666066",
+        "device": 16777234,
+        "flags": 0,
         "gid": 0,
-        "owner_user": "root",
+        "inode": 13313250,
+        "link_count": 1,
+        "logical_size": 25,
+        "mode": 33188,
+        "modified_time": "2026-05-27T17:28:23.845666066Z",
+        "modified_time_raw": "1779902903.845666066",
+        "object_type": "regular",
         "owner_group": "wheel",
-        "hostname": "john-mac",
-        "mod_time": "2026-05-27T17:28:23.845666066Z"
+        "owner_user": "root",
+        "path": "/Library/SystemExtensions/db.plist",
+        "sha1": "d898aaa7a2d4ee3f94a124aea98314d67edbf5c0",
+        "source": "lstat",
+        "stat_generation": 0,
+        "uid": 0,
+        "write_generation": null
       }
     },
     "extension": {

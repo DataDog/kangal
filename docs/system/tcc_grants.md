@@ -329,11 +329,11 @@ Number of copied `journal` bytes. Included on TCC rows and scope outcomes for ea
 
 TCC rows: `true` when a cell was truncated or a column name was replaced.
 
-### `data.source_metadata`
+### `data.file`
 
 **Source:** `fstatat` of the database file
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, with source `fstatat`. On TCC rows.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, with source `fstatat`. On TCC rows. On a scope outcome, only when the database file itself is a symbolic link: the object of the link, with `symlink_target` (the `readlink` text) or `symlink_target_error`. The module does not follow the link.
 
 ### `data.acquisition`
 
@@ -602,12 +602,6 @@ Scope outcome: Present when the account lookup failed. For an `unusable_uid` sco
 
 Scope outcome: Present for `unlisted_home` and `unusable_uid` homes when the folder owner resolves. It is not the database user.
 
-### `data.symlink_target`
-
-**Source:** `readlink` of the database
-
-Scope outcome: Present only when the database file itself is a symbolic link. The module does not follow it.
-
 ### `data.errors`
 
 **Source:** Derived
@@ -797,21 +791,35 @@ The records below are anonymised live output. They come from a root run with Ful
     "database_original_length": 81920,
     "database_sha1": "e723e66f737beeb20e91c013775c62931392aebb",
     "evidence_kind": "tcc_grant",
-    "last_modified_raw": 1771861186,
-    "last_modified_time": "2026-02-23T15:39:46Z",
-    "scope": "system",
-    "source_metadata": {
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-10-19T15:58:00.797931432Z",
+      "accessed_time_raw": "1792425480.797931432",
       "birth_time": "2025-12-17T17:14:44.272028416Z",
+      "birth_time_raw": "1765991684.272028416",
+      "changed_time": "2026-10-19T15:58:00.797931432Z",
+      "changed_time_raw": "1792425480.797931432",
+      "device": 16777234,
+      "flags": 0,
       "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2026-10-19T15:58:00.797931432Z",
-      "mode": "0644",
+      "inode": 6924407,
+      "link_count": 1,
+      "logical_size": 81920,
+      "mode": 33188,
+      "modified_time": "2026-10-19T15:58:00.797931432Z",
+      "modified_time_raw": "1792425480.797931432",
+      "object_type": "regular",
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/Library/Application Support/com.apple.TCC/TCC.db",
-      "size": 81920,
-      "uid": 0
+      "source": "fstatat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
+    "last_modified_raw": 1771861186,
+    "last_modified_time": "2026-02-23T15:39:46Z",
+    "scope": "system",
     "table": "access"
   }
 }
@@ -871,19 +879,33 @@ The records below are anonymised live output. They come from a root run with Ful
     "database_original_length": 81920,
     "database_sha1": "e723e66f737beeb20e91c013775c62931392aebb",
     "evidence_kind": "tcc_table_row",
-    "scope": "system",
-    "source_metadata": {
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-10-19T15:58:00.797931432Z",
+      "accessed_time_raw": "1792425480.797931432",
       "birth_time": "2025-12-17T17:14:44.272028416Z",
+      "birth_time_raw": "1765991684.272028416",
+      "changed_time": "2026-10-19T15:58:00.797931432Z",
+      "changed_time_raw": "1792425480.797931432",
+      "device": 16777234,
+      "flags": 0,
       "gid": 0,
-      "hostname": "john-mac",
-      "mod_time": "2026-10-19T15:58:00.797931432Z",
-      "mode": "0644",
+      "inode": 6924407,
+      "link_count": 1,
+      "logical_size": 81920,
+      "mode": 33188,
+      "modified_time": "2026-10-19T15:58:00.797931432Z",
+      "modified_time_raw": "1792425480.797931432",
+      "object_type": "regular",
       "owner_group": "wheel",
       "owner_user": "root",
       "path": "/Library/Application Support/com.apple.TCC/TCC.db",
-      "size": 81920,
-      "uid": 0
+      "source": "fstatat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
     },
+    "scope": "system",
     "table": "admin"
   }
 }
