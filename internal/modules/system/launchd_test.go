@@ -1675,3 +1675,52 @@ func TestEmitLaunchdRecordLstatFailure(t *testing.T) {
 		t.Fatalf("emitLaunchdRecord = %v, records %v; want a *launchdPlistStatError and no record", err, got)
 	}
 }
+
+// A custom plist that is a symbolic link has a symlink file object, and the
+// SHA-1 of the target content is only in data.plist_raw_sha1: the sha1 of a
+// file object is the hash of the file that the object describes.
+func TestEmitLaunchdRecordSymlinkPlistHasNoLinkSHA1(t *testing.T) {
+	root := t.TempDir()
+	targetPath := filepath.Join(root, "target.plist")
+	file, err := os.Create(targetPath) // #nosec G304 -- the test controls the temporary path.
+	if err != nil {
+		t.Fatalf("create test plist: %v", err)
+	}
+	if err := plist.NewEncoder(file).Encode(map[string]any{"Label": "com.example.linked", "RunAtLoad": false}); err != nil {
+		_ = file.Close()
+		t.Fatalf("encode test plist: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close test plist: %v", err)
+	}
+	raw, err := os.ReadFile(targetPath) // #nosec G304 -- the test controls the temporary path.
+	if err != nil {
+		t.Fatalf("read test plist: %v", err)
+	}
+	linkPath := filepath.Join(root, "com.example.linked.plist")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("create plist symlink: %v", err)
+	}
+
+	var records []types.Record
+	err = emitLaunchdRecord(t.Context(), linkPath, launchdTarget{Kind: launchdAgent, Domain: "gui/501", UID: 501},
+		launchdOverrides{disabled: make(map[string]struct{})}, nil, nil, nil, resolveStatusWithLaunchctl,
+		func(record types.Record) error { records = append(records, record); return nil })
+	if err != nil || len(records) != 1 {
+		t.Fatalf("emitLaunchdRecord() = %v, %d records; want one record", err, len(records))
+	}
+	data := records[0].Data
+	if data["tag"] != "custom" {
+		t.Fatalf("tag = %v, want custom", data["tag"])
+	}
+	fileObject := data["file"].(map[string]any)
+	if fileObject["object_type"] != "symlink" || fileObject["symlink_target"] != targetPath {
+		t.Fatalf("file = %v, want a symlink object with the target text", fileObject)
+	}
+	if digest, ok := fileObject["sha1"]; ok {
+		t.Fatalf("file.sha1 = %v, want no sha1 in the object of the link", digest)
+	}
+	if data["plist_raw_sha1"] != sha1Sum(raw) {
+		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the target content", data["plist_raw_sha1"])
+	}
+}

@@ -383,7 +383,10 @@ func emitLaunchdRecord(
 		}
 	}
 
-	if tag == "custom" && len(plistRaw) > 0 {
+	// The read follows a symbolic link, so for a link the bytes are those of
+	// the target: their SHA-1 is only in plist_raw_sha1, not in the object
+	// of the link.
+	if tag == "custom" && len(plistRaw) > 0 && fi.Mode()&os.ModeSymlink == 0 {
 		meta.SHA1 = sha1Sum(plistRaw)
 	}
 
