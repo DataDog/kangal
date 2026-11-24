@@ -38,13 +38,9 @@ deviations that new code must not reuse:
   (pitfall C1; never add one);
 - module-specific prefixes on source keys (for example `hi_`, `hv_`; use
   FIELD);
-- module file-metadata maps that do not use `collection.FileObject` yet:
-  the copy in `ai/claude/transcripts.go` and the other hand-written stat
-  keys that the
-  file-metadata PR lists (use the FIELD file metadata object; the
-  file-metadata PR removes them), and in `transcripts.go` `applyEnvelope` (Kangal keys
-  inside the source map; use FIELD), `candidateHomes` (`/Users` only,
-  basenames, `os.UserHomeDir`; use ACQ-6) and the `testHomeDirs` seam (also in
+- in `ai/claude/transcripts.go`: `applyEnvelope` (Kangal keys inside the
+  source map; use FIELD), `candidateHomes` (`/Users` only, basenames,
+  `os.UserHomeDir`; use ACQ-6) and the `testHomeDirs` seam (also in
   `system/tal_apps_relaunch.go`), whose name carries no stem (use ACQ-8 and
   NAME);
 - `discoverPluginHomes` in `system/plugin_users.go` (basename usernames; use
@@ -114,7 +110,9 @@ Rules:
   (RFC 6901, for example `/items/3/lastUsed`) to an entry with `value_type`
   (`"bytes"`, `"float"` or `"date"`), plus `sha1` and `original_length` of
   the bytes (OUT-6 values), or `error: "out of range"` (OUT-2). This map is
-  the one nested shape FIELD allows. An in-range date stays a date string (RFC 3339
+  the one nested shape that FIELD allows for stand-in details. The file
+  metadata object below is a second fixed shape, for stat facts; FIELD
+  allows both. An in-range date stays a date string (RFC 3339
   with nanoseconds, UTC).
 - File metadata from a stat (an `fstat`, `fstatat`, `lstat` or the shared
   walker) goes in one file metadata object that `collection.FileObject` or

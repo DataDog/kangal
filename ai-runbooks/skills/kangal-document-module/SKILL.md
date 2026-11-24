@@ -248,6 +248,10 @@ other `<stage>_error` keys, raw-evidence and `_truncated` keys,
 `<container>_values`), taken from the module source and tests. Document a
 source container by its key and its known source keys, and state that other
 source keys are kept verbatim; a nested source key needs no entry of its own.
+Document a file object as one `data.file` or `data.<role>_file` entry with a
+one-line meaning and a link to the shared
+[file metadata object](../../../docs/output/record-schema.md#file-metadata-object)
+section; do not repeat its keys.
 Remove a documented field the module cannot emit.
 
 #### Status record fields

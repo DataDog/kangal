@@ -26,7 +26,7 @@ Every fact that Kangal records about a file or folder on disk is in one object w
 Where the object is:
 
 - `data.file`: the main file of the record.
-- `data.<role>_file`: another file of the same record. Each role has one name in all modules, for example `binary_file` (the file that a bundle or a service runs), `plist_file`, `receipt_file`, `bom_file`, `link_target_file` (the file at the end of a link), `entry_file` (a link entry that the module read through), `refused_component_file` (a path component that is a link that Kangal did not follow), `post_read_file` (a stat of the same path after a read, to see a change) and `observed_file` (the current identity in an integrity failure).
+- `data.<role>_file`: another file of the same record. Each role has one name in all modules, for example `binary_file` (the file that a bundle or a service runs), `info_plist_file` (the `Info.plist` of a bundle), `receipt_file`, `bom_file`, `link_target_file` (the file at the end of a link), `entry_file` (a link entry that the module read through), `refused_component_file` (a path component that is a link that Kangal did not follow), `post_read_file` (a stat of the same path after a read, to see a change) and `observed_file` (the current identity in an integrity failure).
 - Nested forms: `file` in each item of a list (for example `data.dylibs[].file`), `file` or `<role>_file` in a nested object (for example `data.source_entry.file`, `data.<x>_observation.refused_component_file`, `data.acquisition.files.<name>.file`, `data.database.file`, `data.source_store_aliases[].link_target_file`), and `data.filesystem_observation.metadata` (the walker object of a walker record; the only role whose key does not end in `file`).
 
 A key of the form `<role>_file` holds a file metadata object; a few older boolean keys, such as `seen_in_file` in `cron_jobs` and `at_jobs`, are not objects. A path string has a key that ends in `_path`, for example `journal_path`.
@@ -48,7 +48,7 @@ Every key in the table is always present, except the keys that the table marks a
 | `access_mask` | integer | `st_mode` without the file type bits: the permission, setuid, setgid and sticky bits. |
 | `uid`, `gid` | integer | The numeric owner and group. |
 | `owner_user`, `owner_group` | string | The names of `uid` and `gid`, from a lookup that Kangal caches for the run. `null` when the lookup fails. A failed lookup does not make the record partial. |
-| `device`, `inode` | integer | The file identity. Use them to join with `filesystem_timeline`. |
+| `device`, `inode` | integer | The file identity. Use them to join with `filesystem_timeline` records of the same host and volume: a `device` number is only valid on one host and while the volume is mounted, so the join does not work across hosts. The values can be larger than 2^53. A consumer that reads JSON numbers as 64-bit floats (for example JavaScript or `jq`) loses precision: read them as 64-bit integers or as strings. |
 | `link_count` | integer | `st_nlink`. |
 | `logical_size` | integer | `st_size`, in bytes. |
 | `flags` | integer | `st_flags`. |
@@ -60,10 +60,10 @@ Every key in the table is always present, except the keys that the table marks a
 | `birth_time`, `birth_time_raw` | string | `st_birthtimespec`. `null` when the volume gives no birth time. |
 | `<name>_time_error` | string | Conditional. Only when the time is outside the years 0–9999 in UTC. The value is `"out of range"`, `<name>_time` is `null` and `<name>_time_raw` keeps the value. |
 | `symlink_target` | string | Conditional. Only when `object_type` is `symlink`: the link text, read without following the link. `null` when Kangal could not read it. |
-| `symlink_target_error` | string | Conditional. Only in a `symlink` object whose `symlink_target` is `null`: the readlink error text, `"changed after lstat"` when the path was no longer the same link after the readlink, or `"not read"` when the module does not read the link text of that object. |
+| `symlink_target_error` | string | Conditional. Only in a `symlink` object whose `symlink_target` is `null`: the readlink error text when Kangal tried a readlink and it failed, `"changed after lstat"` when the path was no longer the same link after the readlink, or `"not read"` only when Kangal did not try a readlink for that object. |
 | `sha1` | string | Conditional. Only when the module hashed the whole content of the file that the object describes. A module key such as `content_sha1` or `executable_sha1` can have the same value. A hash of a prefix (a partial or truncated read) is never in the object; it stays in the module key. |
 
-Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. Each `<name>_time_raw` is the time as a signed decimal number of seconds since 1970-01-01 UTC, with nine fraction digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999. A time before 1970 has a minus sign: 1.5 seconds before 1970 is `"-1.500000000"` (`<name>_time` is `1969-12-31T23:59:58.5Z`).
+Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. The number of fraction digits changes: Kangal removes trailing zeros, and a whole second has no fraction. Thus a string sort of `<name>_time` values does not always give time order. To sort or compare times, use `<name>_time_raw` as a number or parse `<name>_time` as a time. Each `<name>_time_raw` is the time as a signed decimal number of seconds since 1970-01-01 UTC, with nine fraction digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999. A time before 1970 has a minus sign: 1.5 seconds before 1970 is `"-1.500000000"` (`<name>_time` is `1969-12-31T23:59:58.5Z`).
 
 A time outside the years 0–9999 keeps only the raw value, for example:
 

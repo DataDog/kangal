@@ -100,7 +100,7 @@ func buildFileMetadataSame(path string, fi os.FileInfo) (meta fileMetadata, chan
 		// birth time (some network mounts) report {0,0}, and a synthetic/networked
 		// FS can report a negative Sec — both would yield a false 1969/1970
 		// "file creation time". Requiring Sec > 0 leaves Birth as the zero Time
-		// in those cases, so eventTime() correctly falls back to mod_time.
+		// in those cases, so eventTime() correctly falls back to the modification time.
 		if stat.Birthtimespec.Sec > 0 {
 			meta.Birth = time.Unix(stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec).UTC()
 		}
