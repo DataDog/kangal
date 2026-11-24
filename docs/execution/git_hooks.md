@@ -63,7 +63,7 @@ This module adds:
 - `config_file_errors`: repository records with `config_file_issues`.
 - `commondir_errors`: repositories whose `commondir` the collector cannot read or validate.
 - `shared_hook_read_errors`: read or not-directory failures of shared global or system `core.hooksPath` records. One placeholder adds at most one failure.
-- `hook_symlink_read_errors`: hook records with content but without the symlink text.
+- `hook_symlink_read_errors`: hook records with content whose `entry_file` has `symlink_target_error` (the module could not read the symlink text).
 - `default_git_install`: the Apple Git installation that the `core_hooks_path_*` fields of the run use, `apple_xcode` or `apple_clt`. See [System config per Git installation](#system-config-per-git-installation). The field is not present when the run stops before the system config read.
 - Issues of kind `system_config` in `source_issues`: one for each open, read or presence-check failure of a system config file or installation path. The status record has them also when no repository record exists.
 
@@ -78,11 +78,11 @@ The `symlinks_excluded` counter does not make the status partial.
   their repository record through **`repository_path`** (plus
   `repository_name`, `git_dir`, and `discovery_root`). The repository record's
   **`hook_count`** is the exact number of hook records emitted for it.
-- **Timestamps**: A hook record's `event_time` is that hook's own logical time. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The repository record's `event_time` is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. Nested `data.file.mod_time` / `birth_time` use UTC **RFC3339Nano**. When birth time is later than mtime, the file map can have `logical_max_time` / `logical_max_time_ns` for triage. The file map also has integer **nanoseconds** (`mod_time_ns`, `birth_time_ns`).
-- **File mode**: `file.mode` is Go’s `FileMode.String()` (e.g. `-rwxr-xr-x`); `file.mode_perm` is the permission bits in octal (e.g. `0755`).
-- **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file. The module reads the file in a **streaming**, **uncapped** pass. Thus the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 gives speed and broad IOC-feed matchability. The digest is at the top level of the hook record (**`data.sha1`**), not in the nested `file` map. It is present when the module read the file. It is absent only on `read_error`.
+- **Timestamps**: A hook record's `event_time` is that hook's own logical time. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The repository record's `event_time` is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. The times in `data.file`, `data.entry_file` and `data.observed_file` use the format of the [file metadata object](../output/record-schema.md#file-metadata-object): UTC RFC 3339 with nanoseconds, plus the exact `<name>_time_raw` value.
+- **File metadata**: every stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object): `data.file` (the read hook file, or the stat of a non-regular entry), `data.entry_file` (the lstat of a symlinked hook entry) and `data.observed_file` (the current `.git` identity of an integrity failure). `mode` is the full integer `st_mode`; `access_mask` is the permission and special bits.
+- **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file. The module reads the file in a **streaming**, **uncapped** pass. Thus the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 gives speed and broad IOC-feed matchability. The digest is at the top level of the hook record (**`data.sha1`**) and also in `data.file.sha1`. It is present when the module read the file. It is absent only on `read_error`.
 - **Preview**: The module captures the bodies of successfully read non-binary hooks. `content_preview` is the **full hook body up to a 256 KiB read window** (`maxHookPreviewBytes`). It is omitted when empty. `shebang` is omitted when absent. `preview_truncated` is set when the body exceeds the read window or the encoded-size guard trims it. It is omitted when false. `is_binary` comes from the first-read buffer. It is set when the buffer contains a NUL byte or invalid UTF-8. Then the module suppresses textual `content_preview` / `shebang` for that hook. Each hook record is its own Datadog entry with a ~1 MiB hard limit. Thus an **encoded-size guard** (`maxHookRecordEncodedBytes`, 920 KiB) trims or drops `content_preview` after JSON escaping, so that the record fits. Then `content_preview_size_capped` is set with `preview_truncated`. The `sha1` is always the full-file digest, also when the guard trims the preview.
-- **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1` and the content-derived fields of the nested `file` map. Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
+- **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`, `preview_truncated`). Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
 
 **Relative hook paths**
 
@@ -616,13 +616,13 @@ The reason applies only when no repo-local or global value wins.
 
 **Source:** Derived — SHA-1 over the **entire** hook file
 
-Lowercase hex (40 chars) from an **uncapped**, streaming full-file hash, so it is canonical and matches an external `sha1sum` / threat-intel IOC feed. It lives at the hook record's top level only (not in the nested `file` map). Always present for a successfully read hook regardless of any `content_preview` trimming; omitted only when `read_error` is set.
+Lowercase hex (40 chars) from an **uncapped**, streaming full-file hash, so it is canonical and matches an external `sha1sum` / threat-intel IOC feed. The same value is in `data.file.sha1`. Always present for a successfully read hook regardless of any `content_preview` trimming; omitted only when `read_error` is set.
 
 ### `data.executable`
 
 **Source:** Derived — permission bits
 
-`true` when the file has at least one execute bit in its resolved Unix permission bits, `false` otherwise. Non-executable files are still inventoried (a mode-0644 staged payload is evidence) but are reported `active_by_git: false` because Git will not run them. Only counted toward **`hooks_executable_count`** when `true`. Not repeated inside the nested `file` map.
+`true` when the file has at least one execute bit in its resolved Unix permission bits, `false` otherwise. Non-executable files are still inventoried (a mode-0644 staged payload is evidence) but are reported `active_by_git: false` because Git will not run them. Only counted toward **`hooks_executable_count`** when `true`. `data.file.access_mask` has the permission bits.
 
 ### `data.is_sample`
 
@@ -648,7 +648,7 @@ Present and true when a hook entry could not be stat'd, so the collector could n
 
 **Source:** Derived — boolean
 
-Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows carry `mode`, `mode_perm`, `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`; they omit `sha1` and `file`.
+Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows carry `file` (the stat of the entry), `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`, and `symlink_target` when the entry is a symlink; they omit `sha1` and the content fields.
 
 ### `data.skip_reason`
 
@@ -670,159 +670,51 @@ Present and true on a `modules_walk_error_count` placeholder for a symlinked int
 
 ### `data.file`
 
-**Source:** Filesystem — the hook file at `hook_path`
+**Source:** Filesystem — `fstat` of the read hook descriptor, or `fstatat` of a non-regular entry
 
-Nested map grouping the on-disk file's stat metadata (mode, size, times, ownership) and the captured body (`content_preview` / `shebang`). It does **not** carry the digest or the path: **`sha1`** and **`hook_path`** live at the hook record's top level only. Omitted when only `read_error` is emitted.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook file at `hook_path`. On a read hook, it is the `fstat` of the descriptor that the module hashed (source `fstat`), with `sha1`. The module follows a symlinked hook, so this object describes the target file. On a non-regular entry (`non_regular_entry: true`), it is the stat of the entry that follows a link (source `fstatat`). Not present when only `read_error` is emitted.
 
-### `data.file.mode`
+### `data.entry_file`
 
-**Source:** Filesystem — `FileMode.String()`
+**Source:** Filesystem — `lstat` of the hook directory entry
 
-Full mode string including type bits.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link, also when the module could not read the link text (then `symlink_target` is `null` and `symlink_target_error` has the Go error). A symlinked hook is thus never reported as a plain file.
 
-### `data.file.mode_perm`
-
-**Source:** Filesystem — permission bits only
-
-Octal string, e.g. `0755`.
-
-### `data.file.size`
-
-**Source:** Filesystem — size in bytes
-
-Size of the hook entry in bytes. Use this value to compare the entry with other observations of the same path.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem — mtime
-
-UTC RFC3339Nano.
-
-### `data.file.mod_time_ns`
-
-**Source:** Filesystem — mtime
-
-Unix nanoseconds (integer).
-
-### `data.file.birth_time`
-
-**Source:** Filesystem — birthtime (macOS)
-
-UTC RFC3339Nano when a **real** `Birthtimespec` is available; otherwise omitted. A volume without birthtime support reports a zero/epoch `Birthtimespec`, which would render as `1970-01-01T00:00:00Z`. The module treats that epoch sentinel as "unavailable" and **omits** it. It does not emit a bogus 1970 birth.
-
-### `data.file.birth_time_ns`
-
-**Source:** Filesystem — birthtime
-
-Unix nanoseconds when birth time is available; otherwise omitted.
-
-### `data.file.logical_max_time`
-
-**Source:** Derived — max(mtime, birthtime)
-
-Present only when birth time is later than modification time.
-
-### `data.file.logical_max_time_ns`
-
-**Source:** Derived — nanoseconds for `logical_max_time`
-
-Unix nanoseconds for `logical_max_time`. Kangal includes this field only when birth time is later than modification time.
-
-### `data.file.content_preview`
+### `data.content_preview`
 
 **Source:** Derived — captured hook body
 
 The hook body captured up to a **256 KiB** read window (`maxHookPreviewBytes`); not a fixed-length snippet. Omitted when the hook is binary or the captured body is empty. The body can exceed the read window. The encoded-size guard can also trim it to keep the record under the per-entry limit. In both cases, **`preview_truncated`** is set. **`content_preview_size_capped`** is also set for the encoded-size case. Preview trimming does not change the full-file **`sha1`**.
 
-### `data.file.shebang`
+### `data.shebang`
 
 **Source:** Derived — first line
 
 Present when the first line starts with `#!` (always evaluated; omitted when the hook is binary or has no shebang line).
 
-### `data.file.is_binary`
+### `data.is_binary`
 
 **Source:** Derived — heuristics on first-chunk buffer
 
 True when the first read chunk contains a NUL byte or invalid UTF-8; textual `content_preview` / `shebang` are not emitted for that hook.
 
-### `data.file.preview_truncated`
+### `data.preview_truncated`
 
 **Source:** Derived — boolean
 
 True when the hook body extends beyond the 256 KiB read window. Also true when the encoded-size guard (`maxHookRecordEncodedBytes`) trimmed `content_preview` to fit the record under the per-entry limit. In that case, **`content_preview_size_capped`** is also set. Omitted when false.
 
-### `data.file.content_preview_size_capped`
+### `data.content_preview_size_capped`
 
 **Source:** Derived — boolean
 
 True when the per-hook record would have exceeded the Datadog ~1 MiB per-entry limit after JSON escaping. Then the encoded-size guard (`maxHookRecordEncodedBytes`, 920 KiB) shrank or dropped **`content_preview`** to make it fit. Set with **`preview_truncated`**. The module always keeps the full-file **`sha1`**, so evidence integrity stays when the body is capped. Omitted when false.
 
-### `data.file.uid`
-
-**Source:** Filesystem — owner UID
-
-Numeric user ID of the hook entry owner. This identifies file ownership, not the account that executed the hook. Kangal does not include this field when `ownership_unknown` is `true`.
-
-### `data.file.gid`
-
-**Source:** Filesystem — owner GID
-
-Numeric group ID of the hook entry owner. Use this value to compare group ownership across hook entries. Kangal does not include this field when `ownership_unknown` is `true`.
-
-### `data.file.owner_user`
-
-**Source:** Derived — password database lookup from `uid`
-
-User name from the local lookup for `uid`. An empty string means that the lookup did not return a name. Kangal does not include this field when `ownership_unknown` is `true`.
-
-### `data.file.owner_group`
-
-**Source:** Derived — group database lookup from `gid`
-
-Group name from the local lookup for `gid`. An empty string means that the lookup did not return a name. Kangal does not include this field when `ownership_unknown` is `true`.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem — `readlink` when the hook path is a symlink
-
-Omitted when the hook is not a symlink.
-
-### `data.file.is_symlink`
-
-**Source:** Filesystem — `lstat` on the hook path
-
-`true` when the hook directory entry is itself a symlink, so a symlinked hook is never reported as a plain file. Set even when the link target could not be read (see **`symlink_read_error`**). Omitted when the hook is not a symlink.
-
-### `data.file.symlink_read_error`
-
-**Source:** Derived — `readlink` failure
-
-Present when the hook entry is a symlink but `os.Readlink` failed; carries the Go error string. **`symlink_target`** is then omitted while **`is_symlink`** stays `true`. Logged at **`Debug`**.
-
-### `data.file.ownership_unknown`
-
-**Source:** Derived — `syscall.Stat_t` unavailable
-
-`true` when the underlying `Stat_t` could not be obtained (should not happen on Darwin). When set, **`uid`** / **`gid`** / **`owner_user`** / **`owner_group`** are omitted rather than emitting a misleading `uid:0`/`gid:0` (root) attribution.
-
-### `data.mode`
-
-**Source:** Kangal record construction
-
-Entry stat: Go file mode on a non-regular placeholder
-
-### `data.mode_perm`
-
-**Source:** Kangal record construction
-
-Entry stat: octal permission bits on a non-regular placeholder
-
 ### `data.symlink_target`
 
-**Source:** Kangal record construction
+**Source:** `readlink` of the entry
 
-readlink: link text on a directory or walk placeholder when available
+Link text on a non-regular hook entry, a directory placeholder or a walk placeholder when the entry is a symlink and the module could read the link. A read hook has the link text in `data.entry_file.symlink_target` instead.
 
 ### `data.hooks_executable_count`
 
@@ -900,113 +792,11 @@ Derived: true on a seed integrity failure
 
 Derived: identity differences
 
-### `data.observed_identity`
+### `data.observed_file`
 
-**Source:** Kangal record construction
+**Source:** Filesystem — the current `.git` entry of an integrity failure
 
-Current native identity; not present when no current identity was obtained
-
-### `data.observed_identity.device`
-
-**Source:** Kangal record construction
-
-Native stat: Device ID
-
-### `data.observed_identity.inode`
-
-**Source:** Kangal record construction
-
-Native stat: Inode number
-
-### `data.observed_identity.generation`
-
-**Source:** Kangal record construction
-
-Native stat: Native stat generation
-
-### `data.observed_identity.mode`
-
-**Source:** Kangal record construction
-
-Native stat: Native stat type and permission bits
-
-### `data.observed_identity.link_count`
-
-**Source:** Kangal record construction
-
-Native stat: Hard-link count
-
-### `data.observed_identity.uid`
-
-**Source:** Kangal record construction
-
-Native stat: Owner UID
-
-### `data.observed_identity.gid`
-
-**Source:** Kangal record construction
-
-Native stat: Group GID
-
-### `data.observed_identity.size`
-
-**Source:** Kangal record construction
-
-Native stat: Byte size
-
-### `data.observed_identity.flags`
-
-**Source:** Kangal record construction
-
-Native stat: File flags
-
-### `data.observed_identity.atime_sec`
-
-**Source:** Kangal record construction
-
-Native stat: Access time: Unix seconds
-
-### `data.observed_identity.atime_nsec`
-
-**Source:** Kangal record construction
-
-Native stat: Access time: nanosecond component
-
-### `data.observed_identity.mtime_sec`
-
-**Source:** Kangal record construction
-
-Native stat: Modification time: Unix seconds
-
-### `data.observed_identity.mtime_nsec`
-
-**Source:** Kangal record construction
-
-Native stat: Modification time: nanosecond component
-
-### `data.observed_identity.ctime_sec`
-
-**Source:** Kangal record construction
-
-Native stat: Metadata change time: Unix seconds
-
-### `data.observed_identity.ctime_nsec`
-
-**Source:** Kangal record construction
-
-Native stat: Metadata change time: nanosecond component
-
-### `data.observed_identity.btime_sec`
-
-**Source:** Kangal record construction
-
-Native stat: Birth time: Unix seconds
-
-### `data.observed_identity.btime_nsec`
-
-**Source:** Kangal record construction
-
-Native stat: Birth time: nanosecond component
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the current `.git` entry when the queued seed failed integrity validation. Its source is `fstat` when the module compared the opened descriptor, and `lstat` when it compared the path or the symbolic link. Not present when the current entry could not be observed.
 
 ### `data`
 
@@ -1027,8 +817,8 @@ A `repo_resolve_error` record is emitted instead of dropping a repository when a
   identity or changed before or during parsing.
 - **`data.integrity_issues`** — stable identity issue names for an integrity
   failure.
-- **`data.observed_identity`** — the current identity for an integrity failure.
-  It is omitted when the current entry could not be observed. The expected
+- **`data.observed_file`** — the file metadata object of the current entry for
+  an integrity failure. It is omitted when the current entry could not be observed. The expected
   values and their availability remain in `filesystem_observation.metadata`.
 
 These records use `event_time: "0001-01-01T00:00:00Z"` and `event_time_desc: "git_hooks: repository resolution failed; no event time available"`.
@@ -1108,32 +898,32 @@ Repository record:
       ],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777234,
-        "inode": 28710414,
-        "stat_generation": null,
-        "write_generation": 12,
-        "object_type": 2,
-        "access_mask": 493,
+        "path": "/Users/john.doe/src/acme-corp/api-server/.git",
+        "source": "walker",
+        "object_type": "directory",
         "mode": 16877,
-        "link_count": 5,
+        "access_mask": 493,
         "uid": 502,
         "gid": 20,
+        "owner_user": "john.doe",
+        "owner_group": "staff",
+        "device": 16777234,
+        "inode": 28710414,
+        "link_count": 5,
         "logical_size": 416,
         "flags": 0,
-        "atime_sec": 1781625823,
-        "atime_nsec": 192036213,
-        "atime_formatted": "2026-06-16T16:03:43.192036213Z",
-        "mtime_sec": 1781625823,
-        "mtime_nsec": 192036213,
-        "mtime_formatted": "2026-06-16T16:03:43.192036213Z",
-        "ctime_sec": 1781625823,
-        "ctime_nsec": 192036213,
-        "ctime_formatted": "2026-06-16T16:03:43.192036213Z",
-        "btime_sec": 1781625823,
-        "btime_nsec": 192036213,
-        "btime_formatted": "2026-06-16T16:03:43.192036213Z"
+        "stat_generation": null,
+        "write_generation": 12,
+        "modified_time": "2026-06-16T16:03:43.192036213Z",
+        "modified_time_raw": "1781625823.192036213",
+        "changed_time": "2026-06-16T16:03:43.192036213Z",
+        "changed_time_raw": "1781625823.192036213",
+        "accessed_time": "2026-06-16T16:03:43.192036213Z",
+        "accessed_time_raw": "1781625823.192036213",
+        "birth_time": "2026-06-16T16:03:43.192036213Z",
+        "birth_time_raw": "1781625823.192036213"
       }
     },
     "core_hooks_path_scopes_searched": [
@@ -1179,26 +969,40 @@ Hook record (the `pre-commit` hook above):
     "repository_path": "/Users/john.doe/src/acme-corp/api-server",
     "git_dir": "/Users/john.doe/src/acme-corp/api-server/.git",
     "discovery_root": "/",
+    "content_preview": "#!/bin/bash\necho hi\n",
+    "shebang": "#!/bin/bash",
     "file": {
-      "mode": "-rwxr-xr-x",
-      "mode_perm": "0755",
-      "size": 20,
-      "mod_time": "2026-06-16T16:03:43.19209063Z",
-      "mod_time_ns": 1781625823192090630,
-      "birth_time": "2026-06-16T16:03:43.192036213Z",
-      "birth_time_ns": 1781625823192036213,
+      "path": "/Users/john.doe/src/acme-corp/api-server/.git/hooks/pre-commit",
+      "source": "fstat",
+      "object_type": "regular",
+      "mode": 33261,
+      "access_mask": 493,
       "uid": 502,
       "gid": 0,
       "owner_user": "john.doe",
       "owner_group": "wheel",
-      "content_preview": "#!/bin/bash\necho hi\n",
-      "shebang": "#!/bin/bash"
+      "device": 16777234,
+      "inode": 28710502,
+      "link_count": 1,
+      "logical_size": 20,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-16T16:03:43.19209063Z",
+      "modified_time_raw": "1781625823.192090630",
+      "changed_time": "2026-06-16T16:03:43.19209063Z",
+      "changed_time_raw": "1781625823.192090630",
+      "accessed_time": "2026-06-16T16:03:43.192036213Z",
+      "accessed_time_raw": "1781625823.192036213",
+      "birth_time": "2026-06-16T16:03:43.192036213Z",
+      "birth_time_raw": "1781625823.192036213",
+      "sha1": "e3cf5b39bc793e8151d1893fb3992ebdad89c0d2"
     }
   }
 }
 ```
 
-The `pre-commit` body in this example is exactly `#!/bin/bash\necho hi\n` (20 bytes), and `sha1` `e3cf5b39bc793e8151d1893fb3992ebdad89c0d2` is the SHA-1 of that body — it matches `printf '#!/bin/bash\necho hi\n' | sha1sum`. Note `sha1` and `hook_path` live at the hook record's top level, not inside the nested `file` map. For real-world hook abuse patterns on macOS, see CrowdStrike’s write-ups on CVE-2025-48384 and developer supply chains[^1][^2].
+The `pre-commit` body in this example is exactly `#!/bin/bash\necho hi\n` (20 bytes), and `sha1` `e3cf5b39bc793e8151d1893fb3992ebdad89c0d2` is the SHA-1 of that body — it matches `printf '#!/bin/bash\necho hi\n' | sha1sum`. `sha1` is at the hook record's top level and also in `file.sha1`. `content_preview` and `shebang` are hook record keys, not file object keys. For real-world hook abuse patterns on macOS, see CrowdStrike’s write-ups on CVE-2025-48384 and developer supply chains[^1][^2].
 
 This illustrative status excerpt shortens the envelope. Its `data` object
 shows the status fields of a clean run with small illustrative counts:

@@ -166,8 +166,8 @@ func TestGitHooksStatusReportsParserFailures(t *testing.T) {
 	stats.observeEmittedRecord(types.Record{Data: map[string]any{
 		"record_kind":     "hook",
 		"repository_path": "/repo",
-		"file": map[string]any{
-			"symlink_read_error": "cannot read link text",
+		"entry_file": map[string]any{
+			"symlink_target_error": "cannot read link text",
 		},
 	}})
 
@@ -510,6 +510,19 @@ func TestGitHooksStreamRejectsReplacedQueuedGitEntry(t *testing.T) {
 	}
 	if got, ok := resolve.Data["filesystem_observation"].(map[string]any); !ok || !reflect.DeepEqual(got, candidate.ObservationData()) {
 		t.Fatalf("filesystem_observation = %#v, want original queued observation", resolve.Data["filesystem_observation"])
+	}
+	// The replacement .git directory is the descriptor that Kangal opened.
+	observed := assertFileObject(t, "observed_file", resolve.Data["observed_file"], collection.FileSourceFstat)
+	var replacement unix.Stat_t
+	if err := unix.Stat(gitDir, &replacement); err != nil {
+		t.Fatal(err)
+	}
+	if observed["path"] != gitDir || observed["inode"] != replacement.Ino || observed["object_type"] != "directory" {
+		t.Errorf("observed_file path/inode/object_type = %v/%v/%v, want %s/%d/directory",
+			observed["path"], observed["inode"], observed["object_type"], gitDir, replacement.Ino)
+	}
+	if _, exists := resolve.Data["observed_identity"]; exists {
+		t.Errorf("observed_identity = %v, want only observed_file", resolve.Data["observed_identity"])
 	}
 	status := findRecordByType(t, records, "collection_status")
 	if status.Data["resolve_errors"] != 1 || status.Data["partial"] != true {
@@ -1484,10 +1497,8 @@ func TestStream_hookPreviewAlwaysOn(t *testing.T) {
 	}
 	rec := theRepoRecord(t, records)
 	m := findHookMap(t, records, rec, "pre-commit")
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	// content_preview and shebang are hook record keys, not file object keys.
+	fm := m
 	if cp, _ := fm["content_preview"].(string); cp == "" {
 		t.Fatalf("expected content_preview to be emitted by default, file=%v", fm)
 	}
@@ -1888,39 +1899,43 @@ func TestStream_unreadableModulesHooksDir(t *testing.T) {
 }
 
 // TestBuildHookFileMap_symlinkReadError asserts that when os.Readlink fails for a symlinked hook,
-// buildHookFileMap still records is_symlink:true and surfaces symlink_read_error (M2). The
+// buildHookFileMap still records entry_file as a symlink and surfaces symlink_target_error (M2). The
 // readlink-failure branch cannot be triggered deterministically through the OS, so the wiring is
 // asserted directly here; TestStream_symlinkedHook covers the readable-target path end to end.
 func TestBuildHookFileMap_symlinkReadError(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	p := filepath.Join(dir, "pre-commit")
+	p := filepath.Join(dir, "real-hook.sh")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "pre-commit")
+	if err := os.Symlink(p, entry); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
+	lfi, err := os.Lstat(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cf := hookComputedFields{
 		fi:             fi,
-		mod:            fi.ModTime().UTC(),
-		isSymlink:      true,
+		entryInfo:      lfi,
 		symlinkReadErr: "readlink x: permission denied",
 	}
-	m := buildHookFileMap(p, cf, hookReadOpts{}, false)
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
+	m := buildHookFileMap(p, cf, hookReadOpts{entryPath: entry}, false)
+	ef := assertFileObject(t, "entry_file", m["entry_file"], collection.FileSourceLstat)
+	if ef["object_type"] != "symlink" {
+		t.Fatalf("entry_file.object_type = %v, want symlink", ef["object_type"])
 	}
-	if v, _ := fm["is_symlink"].(bool); !v {
-		t.Fatalf("is_symlink = %v, want true", fm["is_symlink"])
+	if re, _ := ef["symlink_target_error"].(string); re == "" {
+		t.Fatalf("symlink_target_error not emitted; entry_file=%v", ef)
 	}
-	if re, _ := fm["symlink_read_error"].(string); re == "" {
-		t.Fatalf("symlink_read_error not emitted; file=%v", fm)
-	}
-	if _, ok := fm["symlink_target"]; ok {
-		t.Fatalf("symlink_target should be omitted when readlink failed; file=%v", fm)
+	if ef["symlink_target"] != nil {
+		t.Fatalf("symlink_target should be null when readlink failed; entry_file=%v", ef)
 	}
 }
 
@@ -1940,10 +1955,7 @@ func TestBuildHookFileMap_execFromFd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cf := hookComputedFields{
-		fi:  fi,
-		mod: fi.ModTime().UTC(),
-	}
+	cf := hookComputedFields{fi: fi}
 	tests := []struct {
 		name               string
 		activeIfExecutable bool
@@ -1971,7 +1983,7 @@ func TestBuildHookFileMap_execFromFd(t *testing.T) {
 	}
 }
 
-// TestStream_symlinkedHook asserts is_symlink + symlink_target for a valid symlinked hook (M2).
+// TestStream_symlinkedHook asserts entry_file (symlink) + symlink_target for a valid symlinked hook (M2).
 // Omits t.Parallel(); mutates the useSearchRoots seam.
 func TestStream_symlinkedHook(t *testing.T) {
 	root := t.TempDir()
@@ -2013,12 +2025,9 @@ func TestStream_symlinkedHook(t *testing.T) {
 	if n, _ := hooks[0]["hook_name"].(string); n != "pre-commit" {
 		t.Fatalf("hook_name = %q, want %q (entry name, not resolved target basename)", n, "pre-commit")
 	}
-	fm, _ := hooks[0]["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map for symlinked hook")
-	}
-	if v, _ := fm["is_symlink"].(bool); !v {
-		t.Fatalf("is_symlink = %v, want true; file=%v", fm["is_symlink"], fm)
+	fm := assertFileObject(t, "entry_file", hooks[0]["entry_file"], collection.FileSourceLstat)
+	if fm["object_type"] != "symlink" {
+		t.Fatalf("entry_file.object_type = %v, want symlink; entry_file=%v", fm["object_type"], fm)
 	}
 	if tgt, _ := fm["symlink_target"].(string); tgt == "" {
 		t.Fatalf("symlink_target empty for a valid symlink; file=%v", fm)
@@ -3268,7 +3277,7 @@ func newGitHooksTestCandidate(t *testing.T, root, path, observationError string)
 		filepath.Clean(root),
 		filepath.Clean(path),
 		info.Mode().Type(),
-		gitHooksIdentityFromStat(stat),
+		fileIdentityFromUnixStat(stat),
 		linkTarget,
 		observationError,
 		[]collection.FilesystemInterest{collection.FilesystemInterestGitHooks},
@@ -3791,10 +3800,7 @@ func TestStream_symlinkedHookNameIsEntryName(t *testing.T) {
 	if hep, _ := h["hook_entry_path"].(string); hep != wantEntryPath {
 		t.Fatalf("hook_entry_path = %q, want unresolved entry path %q", hep, wantEntryPath)
 	}
-	fm, _ := h["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map for symlinked hook")
-	}
+	fm := assertFileObject(t, "entry_file", h["entry_file"], collection.FileSourceLstat)
 	if tgt, _ := fm["symlink_target"].(string); tgt == "" {
 		t.Fatalf("symlink_target empty for a valid symlink; file=%v", fm)
 	}
@@ -4693,10 +4699,7 @@ func TestStream_largeHookBodyPreviewTruncated(t *testing.T) {
 	}
 	rec := theRepoRecord(t, records)
 	m := findHookMap(t, records, rec, "pre-commit")
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	fm := m
 	if pt, _ := fm["preview_truncated"].(bool); !pt {
 		t.Fatalf("preview_truncated = %v, want true for a hook larger than %d bytes; file=%v", fm["preview_truncated"], maxHookPreviewBytes, fm)
 	}
@@ -4759,10 +4762,7 @@ func TestStream_largeHookRecordEncodedSizeGuard(t *testing.T) {
 	if len(encoded) > maxHookRecordEncodedBytes {
 		t.Fatalf("encoded per-hook record = %d bytes, exceeds the guard cap %d", len(encoded), maxHookRecordEncodedBytes)
 	}
-	fm, _ := hr.Data["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	fm := hr.Data
 	if c, _ := fm["content_preview_size_capped"].(bool); !c {
 		t.Fatalf("content_preview_size_capped = %v, want true; file keys=%v", fm["content_preview_size_capped"], fm)
 	}

@@ -84,7 +84,7 @@ func TestGitHooksHookFileToMapFIFODoesNotBlock(t *testing.T) {
 	}
 	var err error
 	runGitHooksWithTimeout(t, "hookFileToMap", func() {
-		_, _, _, err = hookFileToMap(t.Context(), fifo, hookReadOpts{entryName: "pre-commit", entryPath: fifo}, newOwnerCache())
+		_, _, _, err = hookFileToMap(t.Context(), fifo, hookReadOpts{entryName: "pre-commit", entryPath: fifo})
 	}, fifo)
 	if err == nil {
 		t.Fatal("hookFileToMap(FIFO) error = nil, want a not-regular error")

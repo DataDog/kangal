@@ -428,8 +428,8 @@ func (s *gitHooksStats) observeEmittedRecord(record types.Record) {
 				s.sharedHookReadErrors++
 			}
 		}
-		if fileData, ok := record.Data["file"].(map[string]any); ok {
-			if _, failed := fileData["symlink_read_error"]; failed {
+		if entryFile, ok := record.Data["entry_file"].(map[string]any); ok {
+			if _, failed := entryFile["symlink_target_error"]; failed {
 				s.hookSymlinkReadErrors++
 			}
 		}
@@ -522,7 +522,7 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 			file.Close(),
 		)
 	}
-	identity := gitHooksIdentityFromStat(stat)
+	identity := fileIdentityFromUnixStat(stat)
 	modeType := uint32(stat.Mode) & uint32(unix.S_IFMT)
 	directory := modeType == uint32(unix.S_IFDIR)
 	if !directory && modeType != uint32(unix.S_IFREG) {
@@ -598,7 +598,7 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 	if err := unix.Fstat(int(a.file.Fd()), &descriptor); err != nil {
 		validationErr = gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "descriptor_stat_failed", err)
 	} else {
-		observed := gitHooksIdentityFromStat(descriptor)
+		observed := fileIdentityFromUnixStat(descriptor)
 		if issues := gitHooksIdentityIssues(a.before, observed, a.directory); len(issues) > 0 {
 			validationErr = &collection.FileIntegrityError{
 				Path: candidate.Path(), Stage: stage, Expected: a.before, Observed: observed, Issues: issues,
@@ -613,7 +613,7 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 			validationErr = errors.Join(validationErr,
 				gitEntryStatIntegrityError(candidate, stage+"-target-path", collection.FileIdentity{}, "target_path_stat_failed", err))
 		} else {
-			observed := gitHooksIdentityFromStat(target)
+			observed := fileIdentityFromUnixStat(target)
 			issues := gitHooksIdentityIssues(a.before, observed, a.directory)
 			if uint32(target.Mode)&uint32(unix.S_IFMT) == uint32(unix.S_IFLNK) {
 				issues = append(issues, "target_path_became_symlink")
@@ -630,7 +630,7 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 			validationErr = errors.Join(validationErr,
 				gitEntryStatIntegrityError(candidate, stage+"-path", collection.FileIdentity{}, "path_stat_failed", err))
 		} else {
-			observed := gitHooksIdentityFromStat(pathStat)
+			observed := fileIdentityFromUnixStat(pathStat)
 			issues := gitHooksFilesystemMetadataIssues(candidate.Metadata(), observed, a.directory)
 			issues = gitHooksAppendUniqueIssues(issues, gitHooksIdentityIssues(a.before, observed, a.directory))
 			if len(issues) > 0 {
@@ -653,7 +653,7 @@ func validateGitEntrySymlink(candidate collection.FilesystemCandidate, stage str
 	if err := unix.Lstat(candidate.Path(), &stat); err != nil {
 		return gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "symlink_lstat_failed", err)
 	}
-	observed := gitHooksIdentityFromStat(stat)
+	observed := fileIdentityFromUnixStat(stat)
 	issues := gitHooksFilesystemMetadataIssues(candidate.Metadata(), observed, false)
 	if uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFLNK) {
 		issues = append(issues, "entry_type_changed")
@@ -683,7 +683,7 @@ func validateGitEntryPath(candidate collection.FilesystemCandidate, stage string
 	if err := unix.Lstat(candidate.Path(), &stat); err != nil {
 		return gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "path_stat_failed", err)
 	}
-	observed := gitHooksIdentityFromStat(stat)
+	observed := fileIdentityFromUnixStat(stat)
 	directory := uint32(stat.Mode)&uint32(unix.S_IFMT) == uint32(unix.S_IFDIR)
 	issues := gitHooksFilesystemMetadataIssues(candidate.Metadata(), observed, directory)
 	if candidate.Type().IsDir() != directory || !candidate.Type().IsDir() && !candidate.Type().IsRegular() {
@@ -706,15 +706,6 @@ func gitEntryStatIntegrityError(
 ) error {
 	return &collection.FileIntegrityError{
 		Path: candidate.Path(), Stage: stage, Expected: candidate.Identity(), Observed: observed, Issues: []string{issue}, Err: err,
-	}
-}
-
-func gitHooksIdentityFromStat(stat unix.Stat_t) collection.FileIdentity {
-	return collection.FileIdentity{
-		Device: uint64(stat.Dev), Inode: stat.Ino, Generation: stat.Gen, Mode: uint32(stat.Mode), LinkCount: uint64(stat.Nlink),
-		UID: stat.Uid, GID: stat.Gid, Size: stat.Size, Flags: stat.Flags,
-		ATimeSec: stat.Atim.Sec, ATimeNsec: stat.Atim.Nsec, MTimeSec: stat.Mtim.Sec, MTimeNsec: stat.Mtim.Nsec,
-		CTimeSec: stat.Ctim.Sec, CTimeNsec: stat.Ctim.Nsec, BTimeSec: stat.Btim.Sec, BTimeNsec: stat.Btim.Nsec,
 	}
 }
 
@@ -1095,22 +1086,23 @@ func emitResolvePlaceholder(ctx context.Context, fn func(types.Record) error, ho
 		data["integrity_error"] = true
 		data["integrity_issues"] = slices.Clone(integrityErr.Issues)
 		if !integrityErr.Observed.IsZero() {
-			data["observed_identity"] = gitHooksIdentityData(integrityErr.Observed)
+			data["observed_file"] = fileObjectFromIdentity(integrityErr.Path, gitEntryObservedSource(integrityErr.Stage),
+				integrityErr.Observed, collection.FileObjectOptions{})
 		}
 	}
 	return fn(newGitHooksRecord(hostname, repoPath, time.Time{},
 		"git_hooks: repository resolution failed; no event time available", "", data))
 }
 
-func gitHooksIdentityData(identity collection.FileIdentity) map[string]any {
-	return map[string]any{
-		"device": identity.Device, "inode": identity.Inode, "generation": identity.Generation,
-		"mode": identity.Mode, "link_count": identity.LinkCount, "uid": identity.UID, "gid": identity.GID,
-		"size": identity.Size, "flags": identity.Flags,
-		"atime_sec": identity.ATimeSec, "atime_nsec": identity.ATimeNsec,
-		"mtime_sec": identity.MTimeSec, "mtime_nsec": identity.MTimeNsec,
-		"ctime_sec": identity.CTimeSec, "ctime_nsec": identity.CTimeNsec,
-		"btime_sec": identity.BTimeSec, "btime_nsec": identity.BTimeNsec,
+// gitEntryObservedSource returns the file object source of the observed
+// identity of a .git integrity failure. The stages below compare the fstat of
+// the opened descriptor; every other stage compares an lstat of a path.
+func gitEntryObservedSource(stage string) string {
+	switch stage {
+	case "git-entry-open", "git-entry-post-parse", "git-entry-post-probe", "git-entry-duplicate":
+		return collection.FileSourceFstat
+	default:
+		return collection.FileSourceLstat
 	}
 }
 
@@ -2803,7 +2795,8 @@ func hookIssueRowSourcePath(row map[string]any) string {
 	return ""
 }
 
-// hookOwnerUser returns the owner_user recorded in a real hook row's nested "file" map, else "".
+// hookOwnerUser returns the owner_user of a real hook row's "file" object, else "" (also when the
+// owner-name lookup failed and owner_user is null).
 func hookOwnerUser(row map[string]any) string {
 	fileMap, _ := row["file"].(map[string]any)
 	if fileMap == nil {
@@ -2823,7 +2816,7 @@ func updateMaxEvent(cur time.Time, candidates ...time.Time) time.Time {
 }
 
 // scanHookDirectories iterates hook directories and collects executable hook maps.
-func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string, hpc hooksPathConfig, defaultHooksDir string, owners *ownerCache) (repoScanResult, error) {
+func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string, hpc hooksPathConfig, defaultHooksDir string) (repoScanResult, error) {
 	res := repoScanResult{hooks: make([]hookRecord, 0)}
 	for _, dir := range hookDirs {
 		if err := ctx.Err(); err != nil {
@@ -2914,7 +2907,7 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 				// recognized-hook config uncertainty. is_sample marks it so consumers can filter the
 				// ~13 stock noise templates; it is not counted toward hooks_executable_count.
 				sopts := hookReadOpts{entryName: name, entryPath: entryPath, hookSource: hookSource}
-				hookMap, _, ht, hookErr := hookFileToMap(ctx, hookPath, sopts, owners)
+				hookMap, _, ht, hookErr := hookFileToMap(ctx, hookPath, sopts)
 				etDesc := hookEventDescReal
 				if hookErr != nil {
 					log.Debug().Str("path", hookPath).Err(hookErr).Msg("git_hooks: cannot read sample hook file")
@@ -2955,9 +2948,9 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 					"hook_source":       hookSource,
 					"active_by_git":     false,
 					"non_regular_entry": true,
-					"mode":              fi.Mode().String(),
-					"mode_perm":         fmt.Sprintf("%#o", fi.Mode().Perm()),
 					"skip_reason":       "non_regular_hook_entry",
+					// fi is the stat (fstatat that follows a link) of the entry.
+					"file": collection.FileObjectFromInfo(canonicalOutputPath(hookPath), collection.FileSourceFstatat, fi, collection.FileObjectOptions{}),
 				}
 				if target, err := os.Readlink(hookPath); err == nil {
 					hookMap["symlink_target"] = target
@@ -2987,7 +2980,7 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 				hookSource:         hookSource,
 				activeIfExecutable: activeIfExecutable,
 			}
-			hookMap, fdExec, ht, hookErr := hookFileToMap(ctx, hookPath, ropts, owners)
+			hookMap, fdExec, ht, hookErr := hookFileToMap(ctx, hookPath, ropts)
 			// hookEvent is this hook's own logical time, retained for the per-hook record EventTime.
 			// On the read-error path (no fd) it is the max of the pre-open stat time and ht, matching
 			// the value folded into res.maxEvent below; on success it is ht (the per-hook logical time
@@ -3229,12 +3222,12 @@ func buildHookRecord(workTree, gitDir, discoveryRoot, hostname string, hr hookRe
 	return buildHookRecordCommon(hostname, discoveryRoot, hr, extra, username)
 }
 
-// capHookRecordEncodedSize shrinks a per-hook record's content_preview (in the nested "file" map) so
+// capHookRecordEncodedSize shrinks a per-hook record's content_preview (a hook record key) so
 // the record's JSONLine() encoding stays at or below maxHookRecordEncodedBytes — provably under
 // Datadog's 1 MiB per-entry hard limit even after JSON escaping inflates the body. It estimates the
 // overflow, trims the preview proportionally (rune-wise, re-using the "…" ellipsis), and verifies in a
-// few iterations rather than a 1-rune-at-a-time loop. When trimmed, file.preview_truncated is set and
-// file.content_preview_size_capped marks that the cut was due to the entry-size limit (distinct from
+// few iterations rather than a 1-rune-at-a-time loop. When trimmed, preview_truncated is set and
+// content_preview_size_capped marks that the cut was due to the entry-size limit (distinct from
 // the 256 KiB read-window truncation). If removing the entire preview is still not enough (should not
 // happen for real hooks), content_preview is dropped and the flags are still set. The sha1 stays
 // full regardless, so evidence integrity is preserved.
@@ -3255,10 +3248,7 @@ func capHookRecordEncodedSize(rec *types.Record) {
 	if n < 0 || n <= maxHookRecordEncodedBytes {
 		return
 	}
-	fileMap, _ := rec.Data["file"].(map[string]any)
-	if fileMap == nil {
-		return
-	}
+	fileMap := rec.Data
 	preview, _ := fileMap["content_preview"].(string)
 	if preview == "" {
 		return
@@ -3370,7 +3360,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 	}
 	hookDirs = dedupeDirs(hookDirs)
 
-	res, err := scanHookDirectories(ctx, hookDirs, workTree, hpc, defaultHooksDir, owners)
+	res, err := scanHookDirectories(ctx, hookDirs, workTree, hpc, defaultHooksDir)
 	if err != nil {
 		return nil, fmt.Errorf("git_hooks: scan hooks for %s: %w", workTree, err)
 	}
@@ -3404,7 +3394,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 	// repo whose shared dir was already emitted contributes no extra records; its repository record
 	// still references the dir via core_hooks_path_resolved + scope + config_origin (the join key).
 	if sharedHooksPath && !hpc.disabled && hpc.resolved != "" {
-		shared, err := buildSharedHooksPathRecords(ctx, hpc, discoveryRoot, hostname, runCfg, owners)
+		shared, err := buildSharedHooksPathRecords(ctx, hpc, discoveryRoot, hostname, runCfg)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, context.Cause(ctx)
@@ -3425,7 +3415,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 			if !chpc.defined || chpc.disabled || chpc.resolved == "" {
 				continue
 			}
-			shared, err := buildSharedHooksPathRecords(ctx, chpc, discoveryRoot, hostname, runCfg, owners)
+			shared, err := buildSharedHooksPathRecords(ctx, chpc, discoveryRoot, hostname, runCfg)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, context.Cause(ctx)
@@ -3447,7 +3437,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 // map (full-file SHA-1, content_preview, ...) but NOT repository_path / repository_name / git_dir
 // (those apply to many repos). A missing / unreadable / non-directory shared hooksPath dir is emitted
 // once as a deduped shared placeholder row.
-func buildSharedHooksPathRecords(ctx context.Context, hpc hooksPathConfig, discoveryRoot, hostname string, runCfg *runConfigCache, owners *ownerCache) ([]types.Record, error) {
+func buildSharedHooksPathRecords(ctx context.Context, hpc hooksPathConfig, discoveryRoot, hostname string, runCfg *runConfigCache) ([]types.Record, error) {
 	key := canonicalOutputPath(hpc.resolved)
 	if _, done := runCfg.emittedShared[key]; done {
 		return nil, nil
@@ -3479,7 +3469,7 @@ func buildSharedHooksPathRecords(ctx context.Context, hpc hooksPathConfig, disco
 	// effective path, so it scans with workTree == hpc.resolved (relative resolution is irrelevant for
 	// an already-resolved absolute dir) and defaultHooksDir == key so the source classifies as
 	// core_hooks_path via the explicit first branch of hookSourceForDirectory.
-	res, err := scanHookDirectories(ctx, []string{key}, key, hpc, key, owners)
+	res, err := scanHookDirectories(ctx, []string{key}, key, hpc, key)
 	if err != nil {
 		// scanHookDirectories errors only on context cancellation (collection is aborting). Do NOT
 		// mark the key emitted in that case: marking then returning zero records would permanently
@@ -3684,94 +3674,37 @@ func collectHookDirectories(gitDir string, hpc hooksPathConfig, defaultHooksDir 
 }
 
 // hookComputedFields holds values derived from reading and hashing a hook file, used by buildHookFileMap.
+// fi is the fstat of the read descriptor. entryInfo is the lstat of the directory entry; the record
+// keeps it only when the entry is a symbolic link.
 type hookComputedFields struct {
 	fi                os.FileInfo
-	mod               time.Time
-	birth             time.Time
-	own               fileOwnership
+	entryInfo         os.FileInfo
 	digest            string
 	isBinary          bool
-	isSymlink         bool
 	symlinkTarget     string
 	symlinkReadErr    string
-	ownershipUnknown  bool
 	preview           string
 	shebang           string
 	previewBytesTrunc bool
 }
 
-// buildHookFileMap assembles the nested "file" sub-map and the outer hook map from pre-computed fields.
+// buildHookFileMap assembles the hook map with its nested "file" object from pre-computed fields.
 // This is a pure transformation with no I/O — all values come from hookComputedFields. fdExec is the
 // execute bit observed on the open fd (passed by hookFileToMap), so the emitted executable field and
 // active_by_git reflect the actual opened file rather than the caller's pre-open stat.
 func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOpts, fdExec bool) map[string]any {
-	logicalMax := maxTime(cf.mod, cf.birth)
 	entryPath := opts.entryPath
 	if entryPath == "" {
 		entryPath = displayPath
 	}
-	fileMap := map[string]any{
-		"mode":        cf.fi.Mode().String(),
-		"mode_perm":   fmt.Sprintf("%#o", cf.fi.Mode().Perm()),
-		"size":        cf.fi.Size(),
-		"mod_time":    cf.mod.Format(time.RFC3339Nano),
-		"mod_time_ns": cf.mod.UnixNano(),
-		// executable is omitted from the nested file map; it is present at the hook level in the
-		// outer map (it can now be false for inventoried non-executable files).
-	}
-	// Omit uid/gid/owner_* entirely when ownership is unknown rather than emit uid:0/gid:0,
-	// which would falsely attribute the hook to root.
-	if cf.ownershipUnknown {
-		fileMap["ownership_unknown"] = true
-	} else {
-		fileMap["uid"] = cf.own.uid
-		fileMap["gid"] = cf.own.gid
-		fileMap["owner_user"] = cf.own.ownerUser
-		fileMap["owner_group"] = cf.own.ownerGroup
-	}
-	if cf.isBinary {
-		fileMap["is_binary"] = true
-	}
-	if cf.previewBytesTrunc {
-		fileMap["preview_truncated"] = true
-	}
-	// logical_max_time is only emitted when birth_time > mod_time, surfacing hooks
-	// whose creation timestamp post-dates the last modification (e.g. future-dated births).
-	if !logicalMax.IsZero() && !logicalMax.Equal(cf.mod) {
-		fileMap["logical_max_time"] = logicalMax.Format(time.RFC3339Nano)
-		fileMap["logical_max_time_ns"] = logicalMax.UnixNano()
-	}
-	if !cf.birth.IsZero() {
-		fileMap["birth_time"] = cf.birth.Format(time.RFC3339Nano)
-		fileMap["birth_time_ns"] = cf.birth.UnixNano()
-	}
-	// is_symlink is always recorded for a symlinked hook so it is never reported as a plain
-	// file, even when the link target could not be read.
-	if cf.isSymlink {
-		fileMap["is_symlink"] = true
-	}
-	if cf.symlinkTarget != "" {
-		fileMap["symlink_target"] = cf.symlinkTarget
-	}
-	if cf.symlinkReadErr != "" {
-		fileMap["symlink_read_error"] = cf.symlinkReadErr
-	}
-	if !cf.isBinary {
-		if cf.preview != "" {
-			fileMap["content_preview"] = cf.preview
-		}
-		if cf.shebang != "" {
-			fileMap["shebang"] = cf.shebang
-		}
-	}
 	// hook_path and sha1 live at the record top level (the primary identity and matching pivot for
-	// a hook record); the nested "file" map groups the on-disk file's stat metadata.
+	// a hook record); the nested "file" object holds the stat of the read descriptor.
 	// hook_name is the directory ENTRY basename (opts.entryName) — the name Git dispatches on —
 	// NOT filepath.Base(displayPath). displayPath is symlink-resolved, so for a symlinked hook
 	// (e.g. pre-commit -> ../scripts/real-hook.sh) its basename would be "real-hook.sh", which
 	// misrepresents which Git hook is configured and contradicts active_by_git (computed from the
 	// entry name) and the stat-error placeholder (which already uses the entry name). hook_path
-	// keeps the resolved displayPath; the symlink resolution is captured in symlink_target.
+	// keeps the resolved displayPath; the symlink is captured in entry_file.
 	//
 	// active_by_git = name ∧ path ∧ fd-observed-exec: opts.activeIfExecutable already encodes the
 	// name (recognized githooks(5) name) and path (Git uses this directory) factors; fdExec is the
@@ -3785,7 +3718,29 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 		"executable":      fdExec,
 		"hook_source":     opts.hookSource,
 		"active_by_git":   opts.activeIfExecutable && fdExec,
-		"file":            fileMap,
+		"file":            collection.FileObjectFromInfo(displayPath, collection.FileSourceFstat, cf.fi, collection.FileObjectOptions{SHA1: cf.digest}),
+	}
+	// entry_file is always recorded for a symlinked hook so it is never reported as a plain
+	// file, also when the link target could not be read (symlink_target_error).
+	if cf.entryInfo != nil && cf.entryInfo.Mode()&os.ModeSymlink != 0 {
+		out["entry_file"] = collection.FileObjectFromInfo(entryPath, collection.FileSourceLstat, cf.entryInfo, collection.FileObjectOptions{
+			SymlinkTarget:      cf.symlinkTarget,
+			SymlinkTargetError: cf.symlinkReadErr,
+		})
+	}
+	if cf.isBinary {
+		out["is_binary"] = true
+	}
+	if cf.previewBytesTrunc {
+		out["preview_truncated"] = true
+	}
+	if !cf.isBinary {
+		if cf.preview != "" {
+			out["content_preview"] = cf.preview
+		}
+		if cf.shebang != "" {
+			out["shebang"] = cf.shebang
+		}
 	}
 	return out
 }
@@ -3793,7 +3748,7 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 // hookFileToMap reads one hook: full-file streaming SHA-1, preview from the first bytes via TeeReader, passwd cache lookups.
 // The returned bool is the execute bit observed on the open fd (fdExec); callers use it for the emitted
 // executable field and the hooks_executable_count tally so both agree with the opened file, not a pre-open stat.
-func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owners *ownerCache) (map[string]any, bool, time.Time, error) {
+func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map[string]any, bool, time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, time.Time{}, err
 	}
@@ -3802,8 +3757,7 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owne
 		return nil, false, time.Time{}, fmt.Errorf("git_hooks: lstat hook %q: %w", hookPath, err)
 	}
 	var symlinkTarget, symlinkReadErr string
-	isSymlink := lfi.Mode()&os.ModeSymlink != 0
-	if isSymlink {
+	if lfi.Mode()&os.ModeSymlink != 0 {
 		if t, err := os.Readlink(hookPath); err == nil {
 			symlinkTarget = t
 		} else {
@@ -3839,7 +3793,6 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owne
 	// the open fd's stat (not the caller's pre-open stat) so the emitted executable field and
 	// active_by_git reflect the actual opened file under a TOCTOU exec-bit flip.
 	fdExec := fi.Mode().Perm()&0o111 != 0
-	mod := fi.ModTime().UTC()
 	logicalTime := logicalHookTimeFromInfo(fi)
 
 	bufp := hashBufPool.Get().(*[]byte)
@@ -3864,18 +3817,13 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts, owne
 	preview, shebang := previewShebangFromBuf(previewBuf)
 	previewBytesTrunc := int64(len(previewBuf)) < fi.Size()
 
-	own, ownOK := owners.ownership(fi)
 	cf := hookComputedFields{
 		fi:                fi,
-		mod:               mod,
-		birth:             birthTimeFromInfo(fi),
-		own:               own,
+		entryInfo:         lfi,
 		digest:            hex.EncodeToString(h.Sum(nil)),
 		isBinary:          bufferLooksBinary(previewBuf),
-		isSymlink:         isSymlink,
 		symlinkTarget:     symlinkTarget,
 		symlinkReadErr:    symlinkReadErr,
-		ownershipUnknown:  !ownOK,
 		preview:           preview,
 		shebang:           shebang,
 		previewBytesTrunc: previewBytesTrunc,
@@ -3940,8 +3888,8 @@ func birthTimeFromInfo(fi os.FileInfo) time.Time {
 	}
 	// Volumes without birthtime support report a zero/epoch Birthtimespec ({0,0}), which
 	// time.Unix would turn into 1970-01-01T00:00:00Z — not IsZero(), so it would leak a bogus
-	// birth_time. Treat the epoch sentinel as "unavailable" and return a zero time so birth_time /
-	// birth_time_ns are omitted. A real birth at exactly the epoch is not distinguishable here and
+	// birth time into the hook event time. Treat the epoch sentinel as "unavailable" and return a
+	// zero time. A real birth at exactly the epoch is not distinguishable here and
 	// is vanishingly unlikely for a Git hook file, so it is also treated as unavailable.
 	sec, nsec := stat.Birthtimespec.Sec, stat.Birthtimespec.Nsec
 	if sec <= 0 && nsec == 0 {
