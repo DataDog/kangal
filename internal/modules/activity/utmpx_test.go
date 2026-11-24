@@ -190,12 +190,52 @@ func TestUtmpxDecodesEntries(t *testing.T) {
 	}
 	fileSum := sha1.Sum(content)
 	slotSum := sha1.Sum(content[2*utmpxEntryBytes : 3*utmpxEntryBytes])
-	if user["file_sha1"] != hex.EncodeToString(fileSum[:]) || user["entry_sha1"] != hex.EncodeToString(slotSum[:]) {
-		t.Errorf("file_sha1 = %v, entry_sha1 = %v", user["file_sha1"], user["entry_sha1"])
+	file := utmpxFileObject(t, user, filepath.Join(root, utmpxSourcePath))
+	if file["sha1"] != hex.EncodeToString(fileSum[:]) || user["entry_sha1"] != hex.EncodeToString(slotSum[:]) {
+		t.Errorf("file.sha1 = %v, entry_sha1 = %v", file["sha1"], user["entry_sha1"])
 	}
-	if user["file_mode"] != "0100644" || user["source_path"] != filepath.Join(root, utmpxSourcePath) {
-		t.Errorf("file_mode = %v, source_path = %v", user["file_mode"], user["source_path"])
+	if file["mode"] != uint32(0o100644) || file["access_mask"] != uint32(0o644) || file["object_type"] != "regular" || user["source_path"] != filepath.Join(root, utmpxSourcePath) {
+		t.Errorf("file.mode = %v, file.access_mask = %v, file.object_type = %v, source_path = %v", file["mode"], file["access_mask"], file["object_type"], user["source_path"])
 	}
+	if file["logical_size"] != int64(len(content)) {
+		t.Errorf("file.logical_size = %v, want %d", file["logical_size"], len(content))
+	}
+	for _, key := range []string{"file_sha1", "file_mode", "file_device", "file_inode", "file_uid", "file_gid", "file_modified_time", "file_modified_raw"} {
+		if _, ok := user[key]; ok {
+			t.Errorf("%s is outside the file object", key)
+		}
+	}
+	// Every record has its own copy of the object.
+	if other := utmpxFileObject(t, dead, filepath.Join(root, utmpxSourcePath)); reflect.ValueOf(other).Pointer() == reflect.ValueOf(file).Pointer() {
+		t.Error("two records share one file object")
+	}
+}
+
+// utmpxFileObject returns data.file and checks that it is the shared file
+// metadata object of an fstat.
+func utmpxFileObject(t *testing.T, data map[string]any, path string) map[string]any {
+	t.Helper()
+	file, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("data.file = %#v, want the file metadata object", data["file"])
+	}
+	for _, key := range []string{
+		"path", "source", "object_type", "mode", "access_mask", "uid", "gid", "owner_user", "owner_group",
+		"device", "inode", "link_count", "logical_size", "flags", "stat_generation", "write_generation",
+		"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+		"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+	} {
+		if _, ok := file[key]; !ok {
+			t.Errorf("data.file has no %s", key)
+		}
+	}
+	if file["path"] != path || file["source"] != collection.FileSourceFstat {
+		t.Errorf("data.file path = %v, source = %v, want %s and fstat", file["path"], file["source"], path)
+	}
+	if file["modified_time"] == nil || file["inode"] == nil {
+		t.Errorf("data.file has no fstat values: %v", file)
+	}
+	return file
 }
 
 func TestUtmpxTypeLabels(t *testing.T) {
@@ -423,7 +463,7 @@ func TestUtmpxLimits(t *testing.T) {
 		}
 		status, rest := splitUtmpx(t, recs)
 		sum := sha1.Sum(content)
-		if rest[0].Data["file_truncated"] != true || rest[0].Data["file_original_length"] != int64(len(content)) || rest[0].Data["file_sha1"] != hex.EncodeToString(sum[:]) {
+		if rest[0].Data["file_truncated"] != true || rest[0].Data["file_original_length"] != int64(len(content)) || utmpxFileObject(t, rest[0].Data, rest[0].Data["source_path"].(string))["sha1"] != hex.EncodeToString(sum[:]) {
 			t.Errorf("entry = %v", rest[0].Data)
 		}
 		// Every slot of the whole file that was not emitted is counted,
@@ -570,8 +610,8 @@ func TestUtmpxReadFailureCountsUnreadSlots(t *testing.T) {
 	if entry["file_original_length"] != int64(len(content)) {
 		t.Errorf("file_original_length = %v, want %d", entry["file_original_length"], len(content))
 	}
-	if _, ok := entry["file_sha1"]; ok {
-		t.Error("file_sha1 must not be emitted for a failed read")
+	if _, ok := utmpxFileObject(t, entry, entry["source_path"].(string))["sha1"]; ok {
+		t.Error("file.sha1 must not be emitted for a failed read")
 	}
 	if rest[1].Data["error"] != "read: device error" {
 		t.Errorf("error = %v", rest[1].Data["error"])

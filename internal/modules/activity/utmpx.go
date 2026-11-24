@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -207,18 +208,14 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 		// to report, and its unread slots count in entries_skipped.
 		total = st.Size
 	}
+	// The file object describes the descriptor that Kangal read (ACQ-2).
+	options := collection.FileObjectOptions{}
+	if readErr == nil {
+		options.SHA1 = hex.EncodeToString(sum)
+	}
 	fileData := map[string]any{
 		"file_original_length": total,
-		"file_device":          int64(st.Dev),
-		"file_inode":           st.Ino,
-		"file_uid":             st.Uid,
-		"file_gid":             st.Gid,
-		"file_mode":            fmt.Sprintf("%#o", uint32(st.Mode)),
-		"file_modified_time":   time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC().Format(time.RFC3339Nano),
-		"file_modified_raw":    st.Mtim.Sec*int64(time.Second) + st.Mtim.Nsec,
-	}
-	if readErr == nil {
-		fileData["file_sha1"] = hex.EncodeToString(sum)
+		"file":                 collection.FileObject(path, collection.FileSourceFstat, utmpxFileMetadata(&st), options),
 	}
 	if total > maxUtmpxFileBytes {
 		fileData["file_truncated"] = true
@@ -312,6 +309,11 @@ func decodeUtmpxEntry(envelope utmpxEnvelope, stats *utmpxStats, path string, in
 		"entry_original_length": len(raw),
 	}
 	for k, v := range fileData {
+		if file, ok := v.(map[string]any); ok {
+			// Each record has its own copy of the file object, so a
+			// consumer that changes one record does not change the others.
+			v = maps.Clone(file)
+		}
 		data[k] = v
 	}
 	// A slot that Kangal cannot decode keeps all its raw bytes in
@@ -394,4 +396,29 @@ func addUtmpxResidue(data map[string]any, name string, field []byte) {
 			return
 		}
 	}
+}
+
+// utmpxFileMetadata returns the metadata of an fstat result for the shared
+// file object. The Darwin write generation and the vnode type do not come
+// from a stat; the object type comes from the mode.
+func utmpxFileMetadata(st *unix.Stat_t) collection.FilesystemMetadata {
+	identity := collection.FileIdentity{
+		Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode),
+		LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags,
+		ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec,
+		MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec,
+		CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec,
+		BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec,
+	}
+	available := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+		collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+		collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+		collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+		collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+		collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+		collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+	// The source is set and the write generation is not available, so the
+	// constructor cannot fail.
+	metadata, _ := collection.NewFilesystemMetadata(collection.FileSourceFstat, identity, 0, 0, available)
+	return metadata
 }
