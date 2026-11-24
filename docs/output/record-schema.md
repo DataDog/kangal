@@ -29,7 +29,7 @@ Where the object is:
 - `data.<role>_file`: another file of the same record. Each role has one name in all modules, for example `binary_file` (the file that a bundle or a service runs), `plist_file`, `receipt_file`, `bom_file`, `link_target_file` (the file at the end of a link), `entry_file` (a link entry that the module read through), `refused_component_file` (a path component that is a link that Kangal did not follow), `post_read_file` (a stat of the same path after a read, to see a change) and `observed_file` (the current identity in an integrity failure).
 - Nested forms: `file` in each item of a list (for example `data.dylibs[].file`), `file` or `<role>_file` in a nested object (for example `data.source_entry.file`, `data.<x>_observation.refused_component_file`, `data.acquisition.files.<name>.file`, `data.database.file`, `data.source_store_aliases[].link_target_file`), and `data.filesystem_observation.metadata` (the walker object of a walker record; the only role whose key does not end in `file`).
 
-Only a file metadata object has a key that ends in `_file`. A path string has a key that ends in `_path`, for example `journal_path`.
+A key of the form `<role>_file` holds a file metadata object; a few older boolean keys, such as `seen_in_file` in `cron_jobs` and `at_jobs`, are not objects. A path string has a key that ends in `_path`, for example `journal_path`.
 
 Some keys stay beside the object:
 
