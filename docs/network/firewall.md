@@ -4,7 +4,7 @@
 **Evidence type**: Text files + command output + plist<br>
 **Default paths**: `/private/etc/pf.conf`, `/private/etc/pf.anchors/`, the files that a ruleset names, `/Library/Preferences/com.apple.alf.plist`, `/Library/Managed Preferences/com.apple.security.firewall.plist`; the commands `/usr/libexec/ApplicationFirewall/socketfilterfw` and `/sbin/pfctl`<br>
 **Source code**: `internal/modules/network/firewall.go`, `firewall_files.go`, `firewall_commands.go`, `firewall_plist.go`<br>
-**Last updated**: 2026-11-23
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -22,7 +22,7 @@ Kangal keeps the whole bytes of `pf.conf`, of each file in `pf.anchors`, and of 
 
 Kangal runs five `socketfilterfw` calls and keeps the whole output of each. It parses the output with tolerant patterns. It writes one `alf_app_rule` record for each entry of `--listapps`. Kangal also reads the legacy and the managed ALF plists when they exist. The text output of `socketfilterfw` is not an API, so the raw output always stays on the record.
 
-`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules (all anchors), `nat` rules (all anchors) and tables, and for the contents of each table. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Tables inside anchors are not listed. Packet logs, states and Unified Log events are out of scope. The test host did not run Kangal as root, so the `pfctl` output formats are not tested on a real root run. This includes the `pf_status` and `pf_enabled_duration` values, the `-s Tables` list, and the recursion of `-a '*'` into sub-anchors. Check these on a root run before you rely on them.
+`pfctl` needs root, because `/dev/pf` is root-only. As root, Kangal runs `pfctl` for the info, references, anchors, rules, `nat` rules and tables of the main ruleset, and for the contents of each table. On macOS, `pfctl -a '*'` does not show the rules of the sub-anchors. Thus Kangal reads each anchor name from the `-v -s Anchors` output, one name on each line. For each anchor, Kangal runs `-a <anchor> -s rules`, `-a <anchor> -s nat` and `-a <anchor> -s Tables`, and `-a <anchor> -t <table> -T show` for each table of the anchor. Each of these records has the `anchor` key. Without root, the first call (`-s info`) fails. Kangal then writes one `collection_error` record and skips the other five queries. The run is `partial` with the cause `root`. Packet logs, states and Unified Log events are out of scope.
 
 ## Record kinds
 
@@ -34,7 +34,7 @@ One PF ruleset file or one symbolic link. The module emits it for `pf.conf`, for
 
 ### `pf_query`
 
-The output of one `pfctl` run that did not fail with an empty stdout. The `query` key tells which run: `info`, `references`, `anchors`, `rules`, `nat`, `tables` or `table_addresses`.
+The output of one `pfctl` run that did not fail with an empty stdout. The `query` key tells which run: `info`, `references`, `anchors`, `rules`, `nat`, `tables` or `table_addresses`. A query of one anchor has the `anchor` key.
 
 ### `alf_query`
 
@@ -53,7 +53,7 @@ One ALF property list: `legacy_alf_preferences` or `managed_firewall_policy`.
 A source failed and gave no usable output. Kangal writes the standard `collection_error` record (see the [status record](../output/status-record.md)). The sources and their `source_errors` keys are:
 
 - `socketfilterfw`: a call that printed no stdout.
-- `pfctl`: a call that printed no stdout. Without root, the text includes `/dev/pf: Permission denied`.
+- `pfctl`: a call that printed no stdout. Without root, the text includes `/dev/pf: Permission denied`. A stderr line that starts with `pfctl: ` is also a source error, when the exit code is 0 and the call printed stdout. An example is `pfctl: DIOCGETRULES: Invalid argument`. Such a call has its `pf_query` record and no `collection_error` record.
 - `/private/etc/pf.conf`: Kangal could not read the file, or the path is not a regular file or a symbolic link.
 - `/private/etc/pf.anchors`: Kangal could not open or list the directory.
 
@@ -63,6 +63,8 @@ The record also has `socketfilterfw_output` and `socketfilterfw_stderr`, or `pfc
 
 An entry in `pf.anchors` that is a directory or another type that is not a regular file or a symbolic link. The standard `excluded_entry` fields apply (see the [status record](../output/status-record.md)). PF loads only the files that a ruleset names, so Kangal does not collect such an entry.
 
+When `/private/etc/pf.anchors` is a symbolic link, Kangal does not follow it. The `excluded_entry` record for the directory has `symlink_target`, and the link adds to [`symlinks_excluded`](#datasymlinks_excluded).
+
 ### `collection_status`
 
 The last record of the module. It uses the standard fields of the [status record](../output/status-record.md).
@@ -70,18 +72,18 @@ The last record of the module. It uses the standard fields of the [status record
 This module adds these counters:
 
 - Written records: [`pf_config_files_emitted`](#datapf_config_files_emitted), [`pf_queries_emitted`](#datapf_queries_emitted), [`alf_queries_emitted`](#dataalf_queries_emitted), [`alf_app_rules_emitted`](#dataalf_app_rules_emitted), [`alf_plists_emitted`](#dataalf_plists_emitted).
-- Excluded by design: [`artifacts_excluded`](#dataartifacts_excluded), [`pf_references_excluded`](#datapf_references_excluded), [`pf_anchor_entries_excluded`](#datapf_anchor_entries_excluded).
+- Excluded by design: [`artifacts_excluded`](#dataartifacts_excluded), [`pf_references_excluded`](#datapf_references_excluded), [`pf_anchor_entries_excluded`](#datapf_anchor_entries_excluded), [`symlinks_excluded`](#datasymlinks_excluded).
 - Failed items: [`pf_config_file_errors`](#datapf_config_file_errors), [`alf_plist_errors`](#dataalf_plist_errors).
-- Left out by a limit or a condition: [`pf_references_skipped`](#datapf_references_skipped), [`pf_queries_skipped`](#datapf_queries_skipped), [`pf_tables_skipped`](#datapf_tables_skipped).
+- Left out by a limit or a condition: [`pf_references_skipped`](#datapf_references_skipped), [`pf_queries_skipped`](#datapf_queries_skipped), [`pf_tables_skipped`](#datapf_tables_skipped), [`pf_anchors_skipped`](#datapf_anchors_skipped).
 - Kept raw, not decoded: [`alf_queries_unparsed_count`](#dataalf_queries_unparsed_count), [`alf_app_rules_unparsed_count`](#dataalf_app_rules_unparsed_count), [`alf_plists_unparsed_count`](#dataalf_plists_unparsed_count), [`pf_queries_unparsed_count`](#datapf_queries_unparsed_count).
 
 The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps` header count differs from the number of entries that Kangal parsed. `stat` and `read`: an item that Kangal could not stat or read. Each of these kinds sets `partial`.
 
 ## Data formatting
 
-- **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records. These records are not a record kind of this module. See the output guide.
+- **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records. These records are not a record kind of this module. See [large output records](../guide/output.md#large-output-records).
 - **Raw bytes.** `content_base64`, `content_sha1` and `content_original_length` hold the whole file bytes. `content` holds the same bytes as text, only when they are valid UTF-8. Command output is text under `<tool>_output` and `<tool>_stderr`. When the bytes are not valid UTF-8, the key has the suffix `_base64` and holds base64 text, and the text key is absent.
-- **Timestamps.** `modified`, `changed` and `birth` are Unix times from the `fstat` of the open file. `<name>_time` is RFC 3339 in UTC. `<name>_raw` is the string `<seconds>.<nine digit nanoseconds>`. It is the raw time pair, so a time before 1970 can show a negative seconds value with positive nanoseconds. A year outside 0 to 9999 gives `<name>_error: "out of range"` and no `<name>_time`.
+- **Timestamps.** `modified_time`, `changed_time` and `birth_time` come from the Unix times of the file. For a regular file that Kangal read, the source is the `fstat` of the open file. For a symbolic link, an entry that is not a regular file, or a file that Kangal could not read, the source is `lstat`. `<name>_time` is RFC 3339 in UTC. `<name>_raw` is the string `<seconds>.<nine digit nanoseconds>`. It is the raw time pair, so a time before 1970 can show a negative seconds value with positive nanoseconds. A year outside 0 to 9999 gives `<name>_error: "out of range"` and no `<name>_time`.
 - **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label. `mode` is the raw `st_mode` integer, and `mode_label` is its text form.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
 - **Relative durations.** `pf_enabled_duration` is text such as `0 days 00:02:03`. It is a time span until now. Kangal does not compute an absolute time from it.
@@ -93,13 +95,13 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 
 **Source:** Derived — the file modification time for `pf_config_file` and `alf_plist` records; the collection start for all other records
 
-The modification time is the last write of the file. It does not show when PF loaded the rules or when the settings took effect. A file record with no usable modification time uses the collection time.
+The modification time is the last write of the file. For a symbolic link, it is the modification time of the link (`lstat`), not of its target. It does not show when PF loaded the rules or when the settings took effect. A file record with no usable modification time uses the collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-For `pf_config_file`: `file modification time of the ruleset file; the last write, not the time pf loaded the rules`. For `alf_plist`: `plist file modification time; the last write of the settings, not when they took effect`. For command records: `collection_time (pfctl output has no timestamp)` or `collection_time (socketfilterfw output has no timestamp)`. Without a usable modification time: `collection_time (file modification time unavailable)`.
+For `pf_config_file`: `file modification time of the ruleset file; the last write, not the time pf loaded the rules`. For `alf_plist`: `plist file modification time; the last write of the settings, not when they took effect`. For a `pf_config_file` or `alf_plist` record of a symbolic link: `modification time of the symbolic link itself (lstat), not of its target`. For command records: `collection_time (pfctl output has no timestamp)` or `collection_time (socketfilterfw output has no timestamp)`. Without a usable modification time: `collection_time (file modification time unavailable)`.
 
 ### `data.path`
 
@@ -147,7 +149,7 @@ The whole file. `content_sha1` is the SHA-1 of the bytes, and `content_original_
 
 **Source:** Derived — a lexical scan of the file
 
-One entry for each `include "path"`, `load anchor <name> from "path"` and `table <name> ... file "path"` directive. Lines that start with `#` are not scanned. Kangal does not expand macros or continued lines, and the raw file stays on the record. Each entry has these keys:
+One entry for each `include "path"`, `load anchor <name> from "path"` and `table <name> ... file "path"` directive. The path can be in double or in single quotes. Kangal removes a `#` comment before the scan, so a comment gives no reference. A `#` in a quoted string does not start a comment. Kangal does not expand macros or continued lines, and the raw file stays on the record. Each entry has these keys:
 
 | Key | Meaning |
 |---|---|
@@ -182,7 +184,13 @@ The error text of an item that Kangal could not stat or read, and `evidence_part
 
 **Source:** Derived
 
-The `pfctl` query: `info` (`-s info`), `references` (`-s References`), `anchors` (`-v -s Anchors`), `rules` (`-a * -s rules`), `nat` (`-a * -s nat`), `tables` (`-s Tables`) or `table_addresses` (`-t <name> -T show`).
+The `pfctl` query: `info` (`-s info`), `references` (`-s References`), `anchors` (`-v -s Anchors`), `rules` (`-s rules`), `nat` (`-s nat`), `tables` (`-s Tables`) or `table_addresses` (`-t <name> -T show`). A query of one anchor has `-a <anchor>` before these arguments, and the record has the `anchor` key.
+
+### `data.anchor`
+
+**Source:** `pfctl -v -s Anchors`
+
+The anchor name of a `rules`, `nat`, `tables` or `table_addresses` record for one anchor, for example `com.apple/250.ApplicationFirewall`. Each line of the `anchors` output is one name. The key is absent on the records of the main ruleset.
 
 ### `data.arguments`
 
@@ -192,7 +200,7 @@ The arguments that Kangal gave to `pfctl`, as a list. Each table name is one ele
 
 ### `data.table`
 
-**Source:** `pfctl -s Tables`
+**Source:** `pfctl -s Tables` or `pfctl -a <anchor> -s Tables`
 
 The table name of a `table_addresses` record. Each line of the `tables` output is one name.
 
@@ -212,7 +220,7 @@ The full command as text, and its exit code. The exit code is -1 when the comman
 
 **Source:** Command output
 
-The whole stdout and stderr, with no cap. A value that is not valid UTF-8 is under the key with the suffix `_base64`. Messages such as `No ALTQ support in kernel` stay in stderr. They are not errors.
+The whole stdout and stderr, with no cap. A value that is not valid UTF-8 is under the key with the suffix `_base64`. Messages such as `No ALTQ support in kernel` and `ALTQ related functions disabled` stay in stderr. They are not errors. A `pfctl` stderr line that starts with `pfctl: ` is a source error, and the run is `partial`.
 
 ### `data.pf_status`, `data.pf_enabled_duration`
 
@@ -260,7 +268,7 @@ The output of the tool or the file did not have the expected form. Kangal keeps 
 
 **Source:** `socketfilterfw --listapps`
 
-On `alf_app_rule`. `entry_index` is the `N` in `N : `. `application` is the text after `N : ` with one trailing formatting space removed. It can be a path or a bundle identifier, and it can contain spaces. `rule` is the text in the brackets of the rule line, for example `Allow incoming connections`. `allowed` is `true` for a rule that starts with Allow and `false` for Block. It is absent for another rule. `entry_lines` has the two raw lines. Kangal emits the entries that follow a malformed entry.
+On `alf_app_rule`. `entry_index` is the `N` in `N : `. `application` is the text after `N : ` with one trailing formatting space removed. It can be a path or a bundle identifier, and it can contain spaces. `rule` is the text in the brackets of the rule line, for example `Allow incoming connections`. `allowed` is `true` for a rule that starts with Allow and `false` for Block. Kangal ignores spaces at the start and end of the bracket text for this test, and `rule` keeps the text as written. It is absent for another rule. `entry_lines` has the two raw lines. Kangal emits the entries that follow a malformed entry.
 
 ### `data.source_type`
 
@@ -322,6 +330,12 @@ The references with the outcome `absent`, `symlink`, `not_absolute` or `duplicat
 
 The `pf.anchors` entries that are a directory or another special type. Each has an `excluded_entry` record.
 
+### `data.symlinks_excluded`
+
+**Source:** Derived
+
+1 when `/private/etc/pf.anchors` is a symbolic link. The link has an `excluded_entry` record with `symlink_target`. Kangal does not follow the link. This counter does not set `partial`.
+
 ### `data.pf_config_file_errors`
 
 **Source:** Derived
@@ -350,7 +364,13 @@ The `pfctl` queries that Kangal did not run because `pfctl -s info` failed. The 
 
 **Source:** Derived
 
-The tables for which Kangal did not run `-T show`, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
+The tables of the main ruleset or of an anchor for which Kangal did not run `-T show`, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
+
+### `data.pf_anchors_skipped`
+
+**Source:** Derived
+
+The anchors of the `-v -s Anchors` output that Kangal did not query, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
 
 ### `data.alf_queries_unparsed_count`
 
