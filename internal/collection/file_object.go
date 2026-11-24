@@ -22,6 +22,9 @@ const (
 	// FileSourceLstat is an lstat of the path, with no read of the file or a
 	// read that Kangal compared to this lstat.
 	FileSourceLstat = "lstat"
+	// FileSourceStat is a stat of the path that follows symbolic links, such
+	// as os.Stat. The facts describe the file at the end of the link chain.
+	FileSourceStat = "stat"
 	// FileSourceWalker is the shared filesystem walker.
 	FileSourceWalker = "walker"
 	// FileSourceNotObserved means that no stat is available. Every stat key

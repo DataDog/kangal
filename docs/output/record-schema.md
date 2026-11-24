@@ -28,7 +28,7 @@ Every key in the table is always present, except the keys that the table marks a
 | Key | Type | Meaning |
 |---|---|---|
 | `path` | string | The path that Kangal observed. `null` only in an object that has no path. |
-| `source` | string | The stat that gave the values: `fstat` (the descriptor that Kangal read), `fstatat` or `lstat` (no read, or a symbolic link), `walker` (the shared filesystem walker), or `not_observed` (no stat; all other keys are `null`). |
+| `source` | string | The stat that gave the values: `fstat` (the descriptor that Kangal read), `fstatat` or `lstat` (no read, or a symbolic link; these do not follow a final link), `stat` (a stat of the path that follows symbolic links, so the values describe the file at the end of the link chain and `object_type` is never `symlink`), `walker` (the shared filesystem walker), or `not_observed` (no stat; all other keys are `null`). |
 | `object_type` | string | `regular`, `directory`, `symlink`, `fifo`, `socket`, `char_device`, `block_device` or `other`. |
 | `mode` | integer | The full `st_mode`, with the file type bits. |
 | `access_mask` | integer | `st_mode` without the file type bits: the permission, setuid, setgid and sticky bits. |

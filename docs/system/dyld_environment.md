@@ -285,7 +285,7 @@ Canonical path, only when different from path.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the library, from a `stat` of its canonical path (`source: lstat`). Present after every successful `stat`, also when the path is not a regular file. `sha1` in the object is the SHA-1 of the library, only after a successful digest.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the library, from a `stat` of its canonical path that follows links (`source: stat`). Present after every successful `stat`, also when the path is not a regular file. `sha1` in the object is the SHA-1 of the library, only after a successful digest.
 
 ### `data.dylibs[].stat_error`
 
@@ -970,7 +970,7 @@ This example shows selected fields. Live-test notes for this example are not ava
           "owner_user": "john.doe",
           "path": "/Users/john.doe/Library/Application Support/.cache/payload.dylib",
           "sha1": "1f8ac10f23c5b5bc1167bda84b833e5c057a77d2",
-          "source": "lstat",
+          "source": "stat",
           "stat_generation": 0,
           "uid": 501,
           "write_generation": null

@@ -42,6 +42,13 @@ func TestStream_hookFileObjects(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(hooksDir, "pre-push")); err != nil {
 		t.Fatal(err)
 	}
+	linkedDir := filepath.Join(root, "hook-dir")
+	if err := os.Mkdir(linkedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkedDir, filepath.Join(hooksDir, "pre-rebase")); err != nil {
+		t.Fatal(err)
+	}
 
 	useSearchRoots(t, scan)
 	var records []types.Record
@@ -93,9 +100,27 @@ func TestStream_hookFileObjects(t *testing.T) {
 	}
 
 	nonRegular := findHookMap(t, records, repo, "post-merge")
-	dirFile := assertFileObject(t, "post-merge file", nonRegular["file"], collection.FileSourceFstatat)
+	dirFile := assertFileObject(t, "post-merge file", nonRegular["file"], collection.FileSourceStat)
 	if dirFile["object_type"] != "directory" {
 		t.Errorf("non-regular file.object_type = %v, want directory", dirFile["object_type"])
+	}
+	if _, exists := nonRegular["entry_file"]; exists {
+		t.Errorf("non-regular hook that is not a link has entry_file %v", nonRegular["entry_file"])
+	}
+
+	// A link to a directory: data.file is the followed stat and entry_file
+	// is the lstat of the link with the link text. No flat symlink_target.
+	linkedNonRegular := findHookMap(t, records, repo, "pre-rebase")
+	linkedDirFile := assertFileObject(t, "pre-rebase file", linkedNonRegular["file"], collection.FileSourceStat)
+	if linkedDirFile["object_type"] != "directory" {
+		t.Errorf("linked non-regular file.object_type = %v, want directory", linkedDirFile["object_type"])
+	}
+	linkEntry := assertFileObject(t, "pre-rebase entry_file", linkedNonRegular["entry_file"], collection.FileSourceLstat)
+	if linkEntry["object_type"] != "symlink" || linkEntry["symlink_target"] != linkedDir {
+		t.Errorf("pre-rebase entry_file object_type/symlink_target = %v/%v, want symlink/%s", linkEntry["object_type"], linkEntry["symlink_target"], linkedDir)
+	}
+	if _, exists := linkedNonRegular["symlink_target"]; exists {
+		t.Errorf("non-regular hook has a flat symlink_target %v outside entry_file", linkedNonRegular["symlink_target"])
 	}
 	for _, key := range []string{"mode", "mode_perm"} {
 		if _, exists := nonRegular[key]; exists {

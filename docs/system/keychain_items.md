@@ -53,7 +53,7 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
 - `Security.framework`, when the configured search list of a user is not available
 
-A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `file`, `resolved_file` (only for a symbolic link), `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
+A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `file`, `link_target_file` (only for a symbolic link), `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
 
 A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `file`.
 
@@ -331,11 +331,11 @@ Directory-service UID associated with the store. Kangal includes this field on i
 
 The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. On a `discovery_issue` record and a discovery `collection_error` record, the object is of the path that failed (for example a home directory). `null` when discovery has no metadata.
 
-### `data.resolved_file`
+### `data.link_target_file`
 
 **Source:** Source-store observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links. Its `path` is the safely resolved path. Only when the configured store path is a symbolic link or passes through one. On the same records as `data.file` of a store.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links (`source: stat`). Its `path` is the safely resolved path. Only when the configured store path is a symbolic link or passes through one. On the same records as `data.file` of a store.
 
 ### `data.source_store_aliases`
 
@@ -373,11 +373,11 @@ Whether this alias is a symlink.
 
 The [file metadata object](../output/record-schema.md#file-metadata-object) of this alias path, from its `lstat`.
 
-### `data.source_store_aliases[].resolved_file`
+### `data.source_store_aliases[].link_target_file`
 
 **Source:** Source-store observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the alias is a symbolic link or passes through one.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file, from a `stat` that follows links (`source: stat`). Only when the alias is a symbolic link or passes through one.
 
 ### `data.source_was_symlink`
 

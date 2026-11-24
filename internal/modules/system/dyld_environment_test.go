@@ -230,6 +230,9 @@ func TestDyldEnvironmentUsesSharedSHA1RequestFlow(t *testing.T) {
 	if file["sha1"] != "sentinel-shared-sha1" || file["path"] != wantPath {
 		t.Errorf("dylibs[].file = %#v, want the object of %s with the shared-service SHA-1", file, wantPath)
 	}
+	if file["source"] != "stat" {
+		t.Errorf("dylibs[].file.source = %v, want stat (os.Stat follows links)", file["source"])
+	}
 }
 
 func TestDyldEnvironmentNotarizationAssessesContainingBundle(t *testing.T) {

@@ -479,9 +479,11 @@ func inspectPluginExecutable(ctx context.Context, module, path string, values ma
 
 // pluginReferenceFile returns the file object of a SHA-1 service reference.
 // An observed reference has the fstat of the descriptor that the service
-// opened. A failed observation keeps the fstatat that the service made before
-// it refused the path, for example the lstat of a final symlink. A reference
-// with no identity is not_observed at the requested path.
+// opened. So has a reference whose check after the open failed (stage
+// observation or observation-path). Any other failed observation keeps the
+// fstatat that the service made before it refused the path or failed the
+// open, for example the lstat of a final symlink. A reference with no
+// identity is not_observed at the requested path.
 func pluginReferenceFile(requested string, reference collection.FileReference, observeErr error) map[string]any {
 	path := reference.Path
 	if path == "" {
@@ -491,10 +493,18 @@ func pluginReferenceFile(requested string, reference collection.FileReference, o
 		return collection.FileObjectNotObserved(path)
 	}
 	source := collection.FileSourceFstat
-	if observeErr != nil {
+	if observeErr != nil && !pluginObservedDescriptor(observeErr) {
 		source = collection.FileSourceFstatat
 	}
 	return pluginFileObject(path, source, reference.Identity, reference.SymlinkTarget, nil)
+}
+
+// pluginObservedDescriptor reports whether the SHA-1 service failed in the
+// check after the open, when the reference identity is already the fstat of
+// the opened descriptor.
+func pluginObservedDescriptor(err error) bool {
+	var integrity *collection.FileIntegrityError
+	return errors.As(err, &integrity) && strings.HasPrefix(integrity.Stage, "observation")
 }
 
 type pluginContextReader struct {

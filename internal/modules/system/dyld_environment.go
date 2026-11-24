@@ -1235,7 +1235,8 @@ func (w *dyldEnvironmentWalk) buildDyldDylibInfo(ctx context.Context, path strin
 		}
 		return data, reasons
 	}
-	file := buildFileMetadata(canon, fi).toMap()
+	// os.Stat follows links, so the object has source stat.
+	file := buildFileMetadata(canon, fi).withSource(collection.FileSourceStat).toMap()
 	data["file"] = file
 	if !fi.Mode().IsRegular() {
 		data["stat_error"] = "path is not a regular file"

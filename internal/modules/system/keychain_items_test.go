@@ -816,10 +816,13 @@ func TestAddKeychainCandidatePreservesSymlinkAliases(t *testing.T) {
 	if aliasFile["path"] != alias || aliasFile["object_type"] != "symlink" || aliasFile["symlink_target"] != target {
 		t.Errorf("aliases[1].file = %#v, want the lstat object of the symlink %s", aliasFile, alias)
 	}
-	resolvedFile, _ := stores[0].Aliases[1]["resolved_file"].(map[string]any)
-	assertSystemFileObjectKeys(t, "aliases[1].resolved_file", resolvedFile)
-	if resolvedFile["path"] != canonicalPath(target) || resolvedFile["object_type"] != "regular" {
-		t.Errorf("aliases[1].resolved_file = %#v, want the object of the resolved target", resolvedFile)
+	if _, ok := stores[0].Aliases[1]["resolved_file"]; ok {
+		t.Errorf("aliases[1] has the old key resolved_file, want link_target_file")
+	}
+	resolvedFile, _ := stores[0].Aliases[1]["link_target_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "aliases[1].link_target_file", resolvedFile)
+	if resolvedFile["path"] != canonicalPath(target) || resolvedFile["object_type"] != "regular" || resolvedFile["source"] != "stat" {
+		t.Errorf("aliases[1].link_target_file = %#v, want the stat object of the resolved target", resolvedFile)
 	}
 	if _, ok := stores[0].Aliases[1]["metadata"]; ok {
 		t.Errorf("aliases[1].metadata = %#v, want the object only in file", stores[0].Aliases[1]["metadata"])

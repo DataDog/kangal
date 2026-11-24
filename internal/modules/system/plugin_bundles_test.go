@@ -844,3 +844,28 @@ func TestSharedPluginBundleUnreadablePlistIsPartial(t *testing.T) {
 		t.Errorf("partial = %v, want true", status["partial"])
 	}
 }
+
+// pluginReferenceFile labels the identity with the stat that gave it. The
+// SHA-1 service sets the fstat identity of the opened descriptor before its
+// observation check, so a failed check keeps source fstat. A refusal before
+// the open keeps the fstatat of the entry.
+func TestPluginReferenceFileSource(t *testing.T) {
+	identity := collection.FileIdentity{Device: 1, Inode: 2, Mode: 0o100644, Size: 3}
+	reference := collection.FileReference{Path: "/p/exec", Identity: identity}
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "observed", err: nil, want: collection.FileSourceFstat},
+		{name: "descriptor check", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "observation", Issues: []string{"inode_changed"}}, want: collection.FileSourceFstat},
+		{name: "path check", err: errors.Join(&collection.FileIntegrityError{Path: "/p/exec", Stage: "observation-path", Issues: []string{"inode_changed"}}), want: collection.FileSourceFstat},
+		{name: "symlink", err: &collection.FileSymlinkError{Path: "/p/exec", Component: "/p/exec"}, want: collection.FileSourceFstatat},
+		{name: "not regular", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "pre-open", Issues: []string{"not_regular_file"}}, want: collection.FileSourceFstatat},
+		{name: "open mismatch", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "open", Issues: []string{"inode_changed"}}, want: collection.FileSourceFstatat},
+	} {
+		if got := pluginReferenceFile("/p/exec", reference, test.err)["source"]; got != test.want {
+			t.Errorf("%s: source = %v, want %s", test.name, got, test.want)
+		}
+	}
+}

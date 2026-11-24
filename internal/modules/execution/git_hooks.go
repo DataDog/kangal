@@ -2949,11 +2949,19 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 					"active_by_git":     false,
 					"non_regular_entry": true,
 					"skip_reason":       "non_regular_hook_entry",
-					// fi is the stat (fstatat that follows a link) of the entry.
-					"file": collection.FileObjectFromInfo(canonicalOutputPath(hookPath), collection.FileSourceFstatat, fi, collection.FileObjectOptions{}),
+					// fi is the os.Stat of the entry, which follows a link.
+					"file": collection.FileObjectFromInfo(canonicalOutputPath(hookPath), collection.FileSourceStat, fi, collection.FileObjectOptions{}),
 				}
-				if target, err := os.Readlink(hookPath); err == nil {
-					hookMap["symlink_target"] = target
+				// A link entry gets entry_file, the lstat of the link with its
+				// link text, as on the regular-hook path.
+				if entryInfo, err := os.Lstat(hookPath); err == nil && entryInfo.Mode()&os.ModeSymlink != 0 {
+					linkOptions := collection.FileObjectOptions{}
+					if target, err := os.Readlink(hookPath); err == nil {
+						linkOptions.SymlinkTarget = target
+					} else {
+						linkOptions.SymlinkTargetError = err.Error()
+					}
+					hookMap["entry_file"] = collection.FileObjectFromInfo(entryPath, collection.FileSourceLstat, entryInfo, linkOptions)
 				}
 				nonRegEvent := logicalHookTimeFromInfo(fi)
 				res.hooks = append(res.hooks, hookRecord{

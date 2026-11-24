@@ -539,7 +539,7 @@ func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidat
 	file := meta.toMap()
 	var resolvedFile map[string]any
 	if wasSymlink {
-		resolvedFile = buildFileMetadata(resolved, resolvedInfo).toMap()
+		resolvedFile = buildFileMetadata(resolved, resolvedInfo).withSource(collection.FileSourceStat).toMap()
 	}
 	alias := keychainStoreAlias(path, resolved, source, wasSymlink, file, resolvedFile)
 	if index, exists := seen[resolved]; exists {
@@ -672,7 +672,7 @@ func keychainStoreAlias(path, resolved, provenance string, symlink bool, file, r
 		"is_symlink": symlink, "file": file,
 	}
 	if resolvedFile != nil {
-		alias["resolved_file"] = resolvedFile
+		alias["link_target_file"] = resolvedFile
 	}
 	return alias
 }
@@ -1377,11 +1377,11 @@ func keychainStoreFields(store keychainStore) map[string]any {
 	return fields
 }
 
-// addKeychainResolvedFile adds resolved_file, the file object of the
+// addKeychainResolvedFile adds link_target_file, the file object of the
 // resolved store, when the configured path is or passes through a link.
 func addKeychainResolvedFile(data map[string]any, store keychainStore) {
 	if store.ResolvedFile != nil {
-		data["resolved_file"] = store.ResolvedFile
+		data["link_target_file"] = store.ResolvedFile
 	}
 }
 

@@ -63,7 +63,7 @@ This module adds:
 - `config_file_errors`: repository records with `config_file_issues`.
 - `commondir_errors`: repositories whose `commondir` the collector cannot read or validate.
 - `shared_hook_read_errors`: read or not-directory failures of shared global or system `core.hooksPath` records. One placeholder adds at most one failure.
-- `hook_symlink_read_errors`: hook records with content whose `entry_file` has `symlink_target_error` (the module could not read the symlink text).
+- `hook_symlink_read_errors`: hook records (read hooks and non-regular entries) whose `entry_file` has `symlink_target_error` (the module could not read the symlink text).
 - `default_git_install`: the Apple Git installation that the `core_hooks_path_*` fields of the run use, `apple_xcode` or `apple_clt`. See [System config per Git installation](#system-config-per-git-installation). The field is not present when the run stops before the system config read.
 - Issues of kind `system_config` in `source_issues`: one for each open, read or presence-check failure of a system config file or installation path. The status record has them also when no repository record exists.
 
@@ -79,7 +79,7 @@ The `symlinks_excluded` counter does not make the status partial.
   `repository_name`, `git_dir`, and `discovery_root`). The repository record's
   **`hook_count`** is the exact number of hook records emitted for it.
 - **Timestamps**: A hook record's `event_time` is that hook's own logical time. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The repository record's `event_time` is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. The times in `data.file`, `data.entry_file` and `data.observed_file` use the format of the [file metadata object](../output/record-schema.md#file-metadata-object): UTC RFC 3339 with nanoseconds, plus the exact `<name>_time_raw` value.
-- **File metadata**: every stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object): `data.file` (the read hook file, or the stat of a non-regular entry), `data.entry_file` (the lstat of a symlinked hook entry) and `data.observed_file` (the current `.git` identity of an integrity failure). `mode` is the full integer `st_mode`; `access_mask` is the permission and special bits.
+- **File metadata**: every stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object): `data.file` (the read hook file, or the stat of a non-regular entry), `data.entry_file` (the lstat of a symlinked hook entry or non-regular entry) and `data.observed_file` (the current `.git` identity of an integrity failure). `mode` is the full integer `st_mode`; `access_mask` is the permission and special bits.
 - **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file. The module reads the file in a **streaming**, **uncapped** pass. Thus the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 gives speed and broad IOC-feed matchability. The digest is at the top level of the hook record (**`data.sha1`**) and also in `data.file.sha1`. It is present when the module read the file. It is absent only on `read_error`.
 - **Preview**: The module captures the bodies of successfully read non-binary hooks. `content_preview` is the **full hook body up to a 256 KiB read window** (`maxHookPreviewBytes`). It is omitted when empty. `shebang` is omitted when absent. `preview_truncated` is set when the body exceeds the read window or the encoded-size guard trims it. It is omitted when false. `is_binary` comes from the first-read buffer. It is set when the buffer contains a NUL byte or invalid UTF-8. Then the module suppresses textual `content_preview` / `shebang` for that hook. Each hook record is its own Datadog entry with a ~1 MiB hard limit. Thus an **encoded-size guard** (`maxHookRecordEncodedBytes`, 920 KiB) trims or drops `content_preview` after JSON escaping, so that the record fits. Then `content_preview_size_capped` is set with `preview_truncated`. The `sha1` is always the full-file digest, also when the guard trims the preview.
 - **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`, `preview_truncated`). Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
@@ -648,7 +648,7 @@ Present and true when a hook entry could not be stat'd, so the collector could n
 
 **Source:** Derived — boolean
 
-Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows carry `file` (the stat of the entry), `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`, and `symlink_target` when the entry is a symlink; they omit `sha1` and the content fields.
+Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows carry `file` (the stat of the entry), `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`, and `entry_file` (the lstat of the link, with `symlink_target` or `symlink_target_error`) when the entry is a symlink; they omit `sha1` and the content fields.
 
 ### `data.skip_reason`
 
@@ -670,15 +670,15 @@ Present and true on a `modules_walk_error_count` placeholder for a symlinked int
 
 ### `data.file`
 
-**Source:** Filesystem — `fstat` of the read hook descriptor, or `fstatat` of a non-regular entry
+**Source:** Filesystem — `fstat` of the read hook descriptor, or `stat` of a non-regular entry
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook file at `hook_path`. On a read hook, it is the `fstat` of the descriptor that the module hashed (source `fstat`), with `sha1`. The module follows a symlinked hook, so this object describes the target file. On a non-regular entry (`non_regular_entry: true`), it is the stat of the entry that follows a link (source `fstatat`). Not present when only `read_error` is emitted.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook file at `hook_path`. On a read hook, it is the `fstat` of the descriptor that the module hashed (source `fstat`), with `sha1`. The module follows a symlinked hook, so this object describes the target file. On a non-regular entry (`non_regular_entry: true`), it is the stat of the entry that follows a link (source `stat`). Not present when only `read_error` is emitted.
 
 ### `data.entry_file`
 
 **Source:** Filesystem — `lstat` of the hook directory entry
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link, also when the module could not read the link text (then `symlink_target` is `null` and `symlink_target_error` has the Go error). A symlinked hook is thus never reported as a plain file.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link (a read hook or a non-regular entry), also when the module could not read the link text (then `symlink_target` is `null` and `symlink_target_error` has the Go error). A symlinked hook is thus never reported as a plain file.
 
 ### `data.content_preview`
 
@@ -714,7 +714,7 @@ True when the per-hook record would have exceeded the Datadog ~1 MiB per-entry l
 
 **Source:** `readlink` of the entry
 
-Link text on a non-regular hook entry, a directory placeholder or a walk placeholder when the entry is a symlink and the module could read the link. A read hook has the link text in `data.entry_file.symlink_target` instead.
+Link text on a directory placeholder or a walk placeholder when the entry is a symlink and the module could read the link. A read hook and a non-regular hook entry have the link text in `data.entry_file.symlink_target` instead.
 
 ### `data.hooks_executable_count`
 
