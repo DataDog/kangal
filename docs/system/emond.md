@@ -359,14 +359,29 @@ The file example shows selected fields. Live-test notes for the file example are
         "rule_count": 1,
         "file": {
             "path": "/etc/emond.d/rules/sample.plist",
-            "mode": "0644",
+            "source": "lstat",
+            "object_type": "regular",
+            "mode": 33188,
+            "access_mask": 420,
             "uid": 0,
             "gid": 0,
             "owner_user": "root",
             "owner_group": "wheel",
-            "mod_time": "2026-06-10T08:25:02.163427452Z",
+            "device": 16777231,
+            "inode": 136135809,
+            "link_count": 1,
+            "logical_size": 586,
+            "flags": 0,
+            "stat_generation": 0,
+            "write_generation": null,
+            "modified_time": "2026-06-10T08:25:02.163427452Z",
+            "modified_time_raw": "1781079902.163427452",
+            "changed_time": "2026-06-10T08:25:02.163427452Z",
+            "changed_time_raw": "1781079902.163427452",
+            "accessed_time": "2026-06-10T08:25:02.163427452Z",
+            "accessed_time_raw": "1781079902.163427452",
             "birth_time": "2026-06-10T08:25:02.160884971Z",
-            "hostname": "john-mac"
+            "birth_time_raw": "1781079902.160884971"
         },
         "plist": [
             {

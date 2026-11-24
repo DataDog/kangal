@@ -595,15 +595,29 @@ The excerpts show a file, an active parsed job, and a commented parsed job. A co
     "commented_job_count": 1,
     "file": {
       "path": "/private/var/at/tabs/john.doe",
-      "mode": "0600",
-      "size": 88,
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 0,
       "owner_user": "john.doe",
       "owner_group": "wheel",
-      "mod_time": "2026-04-21T08:12:55Z",
+      "device": 16777231,
+      "inode": 92630278,
+      "link_count": 1,
+      "logical_size": 88,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-04-21T08:12:55Z",
+      "modified_time_raw": "1776759175.000000000",
+      "changed_time": "2026-04-21T08:12:55Z",
+      "changed_time_raw": "1776759175.000000000",
+      "accessed_time": "2026-04-21T08:12:55Z",
+      "accessed_time_raw": "1776759175.000000000",
       "birth_time": "2026-04-21T08:12:55Z",
-      "hostname": "john-mac"
+      "birth_time_raw": "1776759175.000000000"
     }
   }
 }

@@ -315,15 +315,29 @@ path needs investigation. It does not show maliciousness.
     "entry_count": 2,
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
   }
 }
@@ -362,15 +376,29 @@ path needs investigation. It does not show maliciousness.
     },
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
   }
 }

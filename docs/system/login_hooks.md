@@ -30,7 +30,7 @@ When `Lstat` fails for a different reason, Kangal emits a placeholder `file` rec
 
 ### `hook`
 
-One string `LoginHook` or `LogoutHook` value. For an absolute path, Kangal adds `referenced_target` or `target_read_error`, or both.
+One string `LoginHook` or `LogoutHook` value. For an absolute path, Kangal adds `target_file` or `target_read_error`, or both.
 
 ### `managed_script`
 
@@ -77,7 +77,7 @@ This module adds:
 
 ## Data formatting
 
-- **File metadata** (`data.file`, `data.referenced_target`): each is a [file metadata object](../output/record-schema.md#file-metadata-object).
+- **File metadata** (`data.file`, `data.target_file`): each is a [file metadata object](../output/record-schema.md#file-metadata-object).
 - **Binary blobs:** `plist_raw` and `filedata` use full-input sizes and SHA-1 hashes, but their base64 can contain only the first 256 KiB.
   You cannot check those hashes from truncated base64 alone. `target_content_sha1` instead covers the captured target prefix.
   `profiles` stdout/stderr on the `profiles_output` record also have a 256 KiB cap.
@@ -353,7 +353,7 @@ Preference plist path on every `hook` and `managed_script` record.
 
 Preference plist scope on every `hook` and `managed_script` record, such as `system_global` or `root_user`.
 
-### `data.referenced_target`
+### `data.target_file`
 
 **Source:** Derived — hook target `lstat`
 
@@ -670,7 +670,7 @@ LoginHook/LogoutHook preferences and managed MCX script plists persist until rem
 ## Example output
 
 The file and hook excerpts have no live or fixture provenance record. The `profiles_output` and status excerpts come from one live run. All excerpts omit `collection_id`.
-The hook excerpt also omits the required target result: `referenced_target`, `target_read_error`, or both.
+The hook excerpt also omits the required target result: `target_file`, `target_read_error`, or both.
 The file and hook excerpts are not from that run.
 
 
@@ -696,15 +696,29 @@ The file and hook excerpts are not from that run.
     "canonical_source_path": "/Library/Preferences/com.apple.loginwindow.plist",
     "file": {
       "path": "/Library/Preferences/com.apple.loginwindow.plist",
-      "mode": "0644",
-      "size": 380,
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33188,
+      "access_mask": 420,
       "uid": 0,
       "gid": 0,
       "owner_user": "root",
       "owner_group": "wheel",
-      "hostname": "john-mac",
-      "mod_time": "2026-05-27T22:26:38.227891599Z",
-      "birth_time": "2026-05-27T22:26:38.227532106Z"
+      "device": 16777231,
+      "inode": 235050774,
+      "link_count": 1,
+      "logical_size": 380,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-05-27T22:26:38.227891599Z",
+      "modified_time_raw": "1779920798.227891599",
+      "changed_time": "2026-05-27T22:26:38.227891599Z",
+      "changed_time_raw": "1779920798.227891599",
+      "accessed_time": "2026-05-27T22:26:38.227891599Z",
+      "accessed_time_raw": "1779920798.227891599",
+      "birth_time": "2026-05-27T22:26:38.227532106Z",
+      "birth_time_raw": "1779920798.227532106"
     },
     "plist": {
       "GuestEnabled": false,

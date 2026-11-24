@@ -558,15 +558,29 @@ Shell startup files persist on disk indefinitely until removed or edited. There 
         "content_size": 77,
         "file": {
             "path": "/Users/john.doe/.privilegesalias",
-            "mode": "0644",
-            "size": 77,
+            "source": "lstat",
+            "object_type": "regular",
+            "mode": 33188,
+            "access_mask": 420,
             "uid": 502,
             "gid": 20,
             "owner_user": "john.doe",
             "owner_group": "staff",
-            "mod_time": "2025-10-20T12:19:04.970973378Z",
+            "device": 16777231,
+            "inode": 140628948,
+            "link_count": 1,
+            "logical_size": 77,
+            "flags": 0,
+            "stat_generation": 0,
+            "write_generation": null,
+            "modified_time": "2025-10-20T12:19:04.970973378Z",
+            "modified_time_raw": "1760962744.970973378",
+            "changed_time": "2025-10-20T12:19:04.970973378Z",
+            "changed_time_raw": "1760962744.970973378",
+            "accessed_time": "2025-10-20T12:19:04.970973378Z",
+            "accessed_time_raw": "1760962744.970973378",
             "birth_time": "2025-10-20T12:19:04.954973298Z",
-            "hostname": "john-mac"
+            "birth_time_raw": "1760962744.954973298"
         }
     }
 }
