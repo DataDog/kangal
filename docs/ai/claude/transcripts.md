@@ -232,24 +232,11 @@ Only for nested subagent paths, for example `workflows/wf_7`.
 
 ### `data.file`
 
-**Source:** Filesystem metadata
+**Source:** `fstat` of the opened file, or the stat of the path
 
-Entries, metadata, tool-result and `not_collected_entry` records. The list below gives the members.
+Entries, metadata, tool-result and `not_collected_entry` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file. On entries, metadata and tool-result records, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. On a `not_collected_entry` record, the object describes the path without a read: `fstatat` for an entry of a directory that Kangal opened, `lstat` for a home directory path, or `fstat` of an opened directory. A symbolic link has `symlink_target`, or `symlink_target_error` when Kangal could not read the link text. When Kangal cannot read the metadata, `source` is `not_observed` and every stat value is `null`.
 
-These members describe the opened file. For a `not_collected_entry` record, they describe the available path metadata instead.
-If Kangal cannot read the metadata, `data.file` contains only `path` and `hostname`.
-
-### `data.source_file_modified`
-
-**Source:** Opened file modification time
-
-Entries, metadata and tool-result records; RFC3339Nano. This is not the time of each entry.
-
-### `data.source_file_created`
-
-**Source:** Opened file birth time
-
-Always added to entries, metadata and tool-result records; null when no positive birth time is available.
+`modified_time` is the time of the last write to the file, not the time of each entry. Use it to sort entries that have no timestamp near their session. `birth_time` is `null` when the volume records no birth time.
 
 ### `data.integrity_issues`
 
@@ -352,72 +339,6 @@ Accompanies `content_b64`; explains that it holds the source bytes.
 **Source:** Underlying source error
 
 On `not_collected_entry`: the underlying error, when one is available. On `collection_error`: always, as `<reason>: <error>`.
-
-### `data.file.path`
-
-**Source:** Filesystem path
-
-Always in `file`; source path.
-
-### `data.file.hostname`
-
-**Source:** Host name lookup
-
-Always in `file`; empty if lookup fails.
-
-### `data.file.mode`
-
-**Source:** File mode bits
-
-With readable metadata; octal permission bits.
-
-### `data.file.size`
-
-**Source:** File size
-
-With readable metadata; bytes at metadata read time.
-
-### `data.file.mod_time`
-
-**Source:** File modification time
-
-With readable metadata; UTC RFC3339Nano.
-
-### `data.file.uid`
-
-**Source:** Owner UID
-
-With readable metadata; numeric owner identity.
-
-### `data.file.gid`
-
-**Source:** Owner GID
-
-With readable metadata; numeric group identity.
-
-### `data.file.owner_user`
-
-**Source:** UID lookup
-
-With readable metadata; empty if lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** GID lookup
-
-With readable metadata; empty if lookup fails.
-
-### `data.file.birth_time`
-
-**Source:** File birth time
-
-Only when a positive birth time is available; UTC RFC3339Nano.
-
-### `data.file.symlink_target`
-
-**Source:** Link text
-
-Only when link text is available; the module does not read the target content.
 
 ### `data.homes_scanned_count`
 
@@ -584,7 +505,7 @@ Transcript-writing controls can also leave no records. These include `CLAUDE_COD
 ## Example output
 
 Example excerpt of selected fields; the source run is unknown. This is not a full serialised record.
-The excerpt does not include `data.file` and some envelope fields. No matching live status record is available.
+The excerpt does not include some envelope fields. The `data.file` object has the keys and value types of a live run of this version; its values are examples. No matching live status record is available.
 
 ```json
 {
@@ -624,8 +545,32 @@ The excerpt does not include `data.file` and some envelope fields. No matching l
         }
       ]
     },
-    "source_file_modified": "2026-01-02T03:10:00Z",
-    "source_file_created": "2026-01-01T09:00:00Z"
+    "file": {
+      "access_mask": 384,
+      "accessed_time": "2026-01-02T03:10:00Z",
+      "accessed_time_raw": "1767323400.000000000",
+      "birth_time": "2026-01-01T09:00:00Z",
+      "birth_time_raw": "1767258000.000000000",
+      "changed_time": "2026-01-02T03:10:00Z",
+      "changed_time_raw": "1767323400.000000000",
+      "device": 16777231,
+      "flags": 0,
+      "gid": 20,
+      "inode": 158029684,
+      "link_count": 1,
+      "logical_size": 244021,
+      "mode": 33152,
+      "modified_time": "2026-01-02T03:10:00Z",
+      "modified_time_raw": "1767323400.000000000",
+      "object_type": "regular",
+      "owner_group": "staff",
+      "owner_user": "example",
+      "path": "/Users/example/.claude/projects/-Users-example-work-repo/1f2e3d4c.jsonl",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 501,
+      "write_generation": null
+    }
   }
 }
 ```

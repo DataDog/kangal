@@ -476,8 +476,8 @@ func TestEntryWithoutTimestampFallsBackAndIsLabelled(t *testing.T) {
 	}
 	// The file's mtime is always present so an analyst can still sort these
 	// entries near their session rather than at collection time.
-	if _, ok := entries[0].Data["source_file_modified"].(string); !ok {
-		t.Error("source_file_modified missing on timestamp-less entry")
+	if file, _ := entries[0].Data["file"].(map[string]any); file == nil || file["modified_time"] == nil {
+		t.Errorf("file.modified_time missing on timestamp-less entry: %v", entries[0].Data["file"])
 	}
 	if got := statusRecord(t, collect(t)).Data["timestamp_missing_count"]; got != 1 {
 		t.Errorf("status timestamp_missing = %v, want 1", got)
@@ -573,6 +573,12 @@ func TestSymlinkedTranscriptSurfacedNotFollowed(t *testing.T) {
 		t.Errorf("reason = %v, want %s", errs[0].Data["reason"], reasonSymlink)
 	}
 	requireExcluded(t, recs, errs[0].SourcePath, reasonSymlink)
+	// The link itself is described from an fstatat that does not follow it.
+	file, _ := errs[0].Data["file"].(map[string]any)
+	checkFileObject(t, file, filepath.Join(dir, "s.jsonl"), collection.FileSourceFstatat)
+	if file["object_type"] != "symlink" || file["symlink_target"] != secret {
+		t.Errorf("file object_type = %v, symlink_target = %v, want symlink and %s", file["object_type"], file["symlink_target"], secret)
+	}
 	for _, r := range recs {
 		if strings.Contains(marshaledData(t, r), "MUST-NOT-APPEAR") {
 			t.Fatal("symlink target content leaked into output")
@@ -801,18 +807,57 @@ func TestBlankLinesAreNotCountedAsEntries(t *testing.T) {
 	}
 }
 
-func TestSourceFileCreatedAlwaysPresent(t *testing.T) {
+// fileObjectKeys are the keys that every file metadata object has.
+var fileObjectKeys = []string{
+	"path", "source", "object_type", "mode", "access_mask", "uid", "gid", "owner_user", "owner_group",
+	"device", "inode", "link_count", "logical_size", "flags", "stat_generation", "write_generation",
+	"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+	"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+}
+
+// checkFileObject checks that file is the shared file metadata object of
+// path with source.
+func checkFileObject(t *testing.T, file map[string]any, path, source string) {
+	t.Helper()
+	for _, key := range fileObjectKeys {
+		if _, ok := file[key]; !ok {
+			t.Errorf("file object of %s has no %s", path, key)
+		}
+	}
+	if file["path"] != path || file["source"] != source {
+		t.Errorf("file object path = %v, source = %v, want %s and %s", file["path"], file["source"], path, source)
+	}
+	for _, key := range []string{"size", "mod_time", "hostname"} {
+		if _, ok := file[key]; ok {
+			t.Errorf("file object of %s has the old key %s", path, key)
+		}
+	}
+}
+
+func TestEveryRecordHasTheFileObject(t *testing.T) {
 	home := t.TempDir()
 	setHomes(t, home)
 	dir := makeProjectDir(t, home, "-p")
-	writeFile(t, filepath.Join(dir, "s.jsonl"), sampleEntry+"\n")
+	path := filepath.Join(dir, "s.jsonl")
+	writeFile(t, path, sampleEntry+"\n")
 
 	for _, r := range collect(t) {
 		if r.Data["record_kind"] == recordKindStatus {
 			continue
 		}
-		if _, ok := r.Data["source_file_created"]; !ok {
-			t.Errorf("source_file_created missing on %v record", r.Data["record_kind"])
+		file, ok := r.Data["file"].(map[string]any)
+		if !ok {
+			t.Fatalf("%v record has no file object: %v", r.Data["record_kind"], r.Data["file"])
+		}
+		// The record describes the descriptor that Kangal read.
+		checkFileObject(t, file, path, collection.FileSourceFstat)
+		if file["object_type"] != "regular" || file["inode"] == nil || file["modified_time"] == nil {
+			t.Errorf("file object has no fstat values: %v", file)
+		}
+		for _, key := range []string{"source_file_modified", "source_file_created"} {
+			if _, ok := r.Data[key]; ok {
+				t.Errorf("%v record has %s outside the file object", r.Data["record_kind"], key)
+			}
 		}
 	}
 }

@@ -35,10 +35,8 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -493,7 +491,7 @@ func (l sourceLoc) metadata() (fileMetadata, error) {
 		if err := unix.Fstat(l.dir.fd(), &st); err != nil {
 			return fileMetadata{}, err
 		}
-		return buildFileMetadata(l.path, &st), nil
+		return buildFileMetadata(l.path, collection.FileSourceFstat, &st), nil
 	case l.dir != nil:
 		_, meta, err := statArtifact(l.dir, l.name)
 		return meta, err
@@ -1158,7 +1156,7 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 		eventTime = meta.ModTime
 		eventDesc = "source file modification time"
 	} else {
-		data["file"] = map[string]any{"path": path, "hostname": cachedHostname()}
+		data["file"] = collection.FileObjectNotObserved(path)
 	}
 
 	if err := emitRecord(fn, "emitting not-collected record", types.Record{
@@ -1311,9 +1309,7 @@ type transcriptSource struct {
 	meta            fileMetadata
 	integrityIssues []string
 
-	fileMap     map[string]any
-	modTimeStr  string
-	createdTime any
+	fileMap map[string]any
 }
 
 func newTranscriptSource(path string, origin artifactOrigin, sourceKind string, meta fileMetadata, issues []string) transcriptSource {
@@ -1324,10 +1320,6 @@ func newTranscriptSource(path string, origin artifactOrigin, sourceKind string, 
 		meta:            meta,
 		integrityIssues: issues,
 		fileMap:         meta.toMap(),
-		modTimeStr:      meta.ModTime.Format(time.RFC3339Nano),
-	}
-	if !meta.Birth.IsZero() {
-		src.createdTime = meta.Birth.Format(time.RFC3339Nano)
 	}
 	return src
 }
@@ -1380,14 +1372,11 @@ func applyEnvelope(data map[string]any, recordKind string, src transcriptSource)
 	}
 	// Cloned so each record owns its copy and a consumer mutating one record
 	// cannot alter every other record from the same file.
-	set("file", maps.Clone(src.fileMap))
 	// Entries of some types carry no timestamp of their own. The file's
-	// modification time is not the entry time, but it lets an analyst sort those
-	// entries near their real session instead of at collection time.
-	set("source_file_modified", src.modTimeStr)
-	// Always present, explicitly null when the filesystem does not record a
-	// birth time, so "unknown" is distinguishable from "not collected".
-	set("source_file_created", src.createdTime)
+	// modification time (file.modified_time) is not the entry time, but it lets
+	// an analyst sort those entries near their real session instead of at
+	// collection time.
+	set("file", maps.Clone(src.fileMap))
 	// A file that changed between lstat and open is a tampering signal, so it
 	// rides on every record drawn from that file rather than only in the run log.
 	if len(src.integrityIssues) > 0 {
@@ -1492,16 +1481,17 @@ func statArtifact(dir *dirHandle, name string) (unix.Stat_t, fileMetadata, error
 	if err := unix.Fstatat(dir.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return st, fileMetadata{}, err
 	}
-	meta := buildFileMetadata(filepath.Join(dir.path, name), &st)
+	meta := buildFileMetadata(filepath.Join(dir.path, name), collection.FileSourceFstatat, &st)
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		meta.Symlink = readlinkAt(dir, name)
+		meta.Symlink, meta.SymlinkError = readlinkAt(dir, name)
 	}
 	return st, meta, nil
 }
 
 // readlinkAt reads a symlink's target through the parent descriptor. The target
-// is recorded as evidence; it is never opened.
-func readlinkAt(dir *dirHandle, name string) string {
+// is recorded as evidence; it is never opened. A failure gives an empty target
+// and the cause.
+func readlinkAt(dir *dirHandle, name string) (string, string) {
 	path := filepath.Join(dir.path, name)
 	// The buffer grows until the target fits: readlinkat fills what it is given
 	// and reports no overflow, and a target silently cut short is misleading
@@ -1511,16 +1501,16 @@ func readlinkAt(dir *dirHandle, name string) string {
 		n, err := unix.Readlinkat(dir.fd(), name, buf)
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).
-				Msg(moduleName + ": readlink failed; symlink_target absent in record")
-			return ""
+				Msg(moduleName + ": readlink failed; symlink_target is null in record")
+			return "", err.Error()
 		}
 		if n < size {
-			return string(buf[:n])
+			return string(buf[:n]), ""
 		}
 	}
 	log.Debug().Str("path", path).Int("limit_bytes", maxSymlinkTargetBytes).
-		Msg(moduleName + ": symlink target exceeds the read limit; symlink_target absent in record")
-	return ""
+		Msg(moduleName + ": symlink target exceeds the read limit; symlink_target is null in record")
+	return "", fmt.Sprintf("the symlink target is longer than %d bytes", maxSymlinkTargetBytes)
 }
 
 // statPath is the path-based stat used where no parent descriptor is held: a
@@ -1531,12 +1521,13 @@ func statPath(path string) (fileMetadata, error) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return fileMetadata{}, err
 	}
-	meta := buildFileMetadata(path, &st)
+	meta := buildFileMetadata(path, collection.FileSourceLstat, &st)
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 		if target, err := os.Readlink(path); err == nil {
 			meta.Symlink = target
 		} else {
-			log.Debug().Err(err).Str("path", path).Msg(moduleName + ": readlink failed; symlink_target absent in record")
+			meta.SymlinkError = err.Error()
+			log.Debug().Err(err).Str("path", path).Msg(moduleName + ": readlink failed; symlink_target is null in record")
 		}
 	}
 	return meta, nil
@@ -1654,7 +1645,7 @@ func openArtifact(dir *dirHandle, name string, preMeta fileMetadata) (*os.File, 
 	// swap between the caller's stat and the open, but not a regular-file swap,
 	// and reporting the pre-open stat would attribute the content read here to
 	// the wrong owner, size, and timestamps.
-	meta := buildFileMetadata(path, &fst)
+	meta := buildFileMetadata(path, collection.FileSourceFstat, &fst)
 	issues := fileIntegrityIssues(preMeta, meta)
 	if len(issues) > 0 {
 		log.Debug().Str("path", path).Strs("integrity_issues", issues).
@@ -1688,76 +1679,80 @@ func fileIntegrityIssues(lstatMeta, opened fileMetadata) []string {
 	return issues
 }
 
-// fileMetadata is the forensic metadata recorded for every source file.
+// fileMetadata is the forensic metadata recorded for every source file. The
+// record gets it as the shared file metadata object (toMap); the struct keeps
+// the values that the module compares and uses for event times and usernames.
 type fileMetadata struct {
-	Path       string
-	Mode       string
-	Size       int64
-	ModTime    time.Time
-	Birth      time.Time
-	Dev        uint64
-	Ino        uint64
-	UID        uint64
-	GID        uint64
-	OwnerUser  string
-	OwnerGroup string
-	Symlink    string
-	Hostname   string
+	Path         string
+	Source       string
+	Size         int64
+	ModTime      time.Time
+	Dev          uint64
+	Ino          uint64
+	UID          uint64
+	GID          uint64
+	OwnerUser    string
+	Symlink      string
+	SymlinkError string
+	stat         collection.FilesystemMetadata
 }
 
 // buildFileMetadata captures the forensic metadata recorded for a source file.
-// Callers reading content should pass the post-open fstat, not a pre-open stat,
-// so the metadata describes the bytes actually read. A symlink's target is
-// filled in by the caller that stat'd it, since resolving it needs the
-// descriptor the name was read through.
-func buildFileMetadata(path string, st *unix.Stat_t) fileMetadata {
+// source names the stat (one of the collection.FileSource constants). Callers
+// reading content should pass the post-open fstat, not a pre-open stat, so the
+// metadata describes the bytes actually read. A symlink's target is filled in
+// by the caller that stat'd it, since resolving it needs the descriptor the
+// name was read through.
+func buildFileMetadata(path, source string, st *unix.Stat_t) fileMetadata {
 	meta := fileMetadata{
-		Path:     path,
-		Mode:     fmt.Sprintf("%#o", st.Mode&0o777),
-		Size:     st.Size,
-		ModTime:  time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC(),
-		Dev:      uint64(st.Dev),
-		Ino:      st.Ino,
-		UID:      uint64(st.Uid),
-		GID:      uint64(st.Gid),
-		Hostname: cachedHostname(),
+		Path:    path,
+		Source:  source,
+		Size:    st.Size,
+		ModTime: time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC(),
+		Dev:     uint64(st.Dev),
+		Ino:     st.Ino,
+		UID:     uint64(st.Uid),
+		GID:     uint64(st.Gid),
+		stat:    statFileMetadata(source, st),
 	}
-
-	// Only trust a positive birth time: filesystems that do not record one
-	// report {0,0}, which is the Unix epoch rather than Go's zero Time and
-	// would otherwise surface as a bogus 1970 creation date.
-	if st.Btim.Sec > 0 {
-		meta.Birth = time.Unix(st.Btim.Sec, st.Btim.Nsec).UTC()
+	// A failed lookup is an enrichment gap, not partial evidence.
+	if name, ok := collection.OwnerUserName(st.Uid); ok {
+		meta.OwnerUser = name
 	}
-	if u, err := user.LookupId(strconv.FormatUint(meta.UID, 10)); err == nil {
-		meta.OwnerUser = u.Username
-	}
-	if g, err := user.LookupGroupId(strconv.FormatUint(meta.GID, 10)); err == nil {
-		meta.OwnerGroup = g.Name
-	}
-
 	return meta
 }
 
+// statFileMetadata returns the metadata of a stat result for the shared file
+// object. The Darwin write generation and the vnode type do not come from a
+// stat; the object type comes from the mode.
+func statFileMetadata(source string, st *unix.Stat_t) collection.FilesystemMetadata {
+	identity := collection.FileIdentity{
+		Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode),
+		LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags,
+		ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec,
+		MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec,
+		CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec,
+		BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec,
+	}
+	available := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+		collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+		collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+		collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+		collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+		collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+		collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+	// The source is set and the write generation is not available, so the
+	// constructor cannot fail.
+	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, available)
+	return metadata
+}
+
+// toMap returns the shared file metadata object of the file.
 func (m fileMetadata) toMap() map[string]any {
-	out := map[string]any{
-		"path":        m.Path,
-		"mode":        m.Mode,
-		"size":        m.Size,
-		"mod_time":    m.ModTime.Format(time.RFC3339Nano),
-		"uid":         m.UID,
-		"gid":         m.GID,
-		"owner_user":  m.OwnerUser,
-		"owner_group": m.OwnerGroup,
-		"hostname":    m.Hostname,
-	}
-	if !m.Birth.IsZero() {
-		out["birth_time"] = m.Birth.Format(time.RFC3339Nano)
-	}
-	if m.Symlink != "" {
-		out["symlink_target"] = m.Symlink
-	}
-	return out
+	return collection.FileObject(m.Path, m.Source, m.stat, collection.FileObjectOptions{
+		SymlinkTarget:      m.Symlink,
+		SymlinkTargetError: m.SymlinkError,
+	})
 }
 
 var cachedHostname = sync.OnceValue(func() string {
