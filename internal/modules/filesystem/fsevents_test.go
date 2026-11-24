@@ -82,7 +82,7 @@ func TestAnchorFailure(t *testing.T) {
 				}
 				return nil
 			})
-			journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
+			journal := journalInfo{Path: "journal", Meta: testJournalMeta(t, int64(len(content)))}
 			store := storeInfo{}
 			_, err := c.parseJournal(ctx, &store, &journal, nil, source)
 			if outcome != "continue" {
@@ -138,7 +138,7 @@ func TestSymlinkFailure(t *testing.T) {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
-				meta = buildFileMeta(path, info)
+				meta = buildFileMeta(path, collection.FileSourceLstat, info)
 			} else {
 				dir, err := os.Open(root)
 				if err != nil {
@@ -175,11 +175,11 @@ func TestSymlinkFailure(t *testing.T) {
 			}
 			data := byKind["volume_store"][0].Data
 			file := data["file"].(map[string]any)
-			if file["symlink_read_error"] != meta.SymlinkError || data["read_error"] != "symbolic link target not followed" {
+			if file["symlink_target_error"] != meta.SymlinkError || data["read_error"] != "symbolic link target not followed" {
 				t.Errorf("entry = %#v, want durable read error and no-follow evidence", data)
 			}
-			if _, exists := file["symlink_target"]; exists {
-				t.Error("symlink_target is present after failed read")
+			if target, exists := file["symlink_target"]; !exists || target != nil {
+				t.Errorf("symlink_target = %#v (present %v), want null after failed read", target, exists)
 			}
 		})
 	}
@@ -469,7 +469,7 @@ func TestStoreMetadata(t *testing.T) {
 	}
 	if member.Data["member_index"] != 0 ||
 		member.Data["compressed_offset"] != int64(0) ||
-		member.Data["compressed_length"] != member.Data["journal_size"] ||
+		member.Data["compressed_length"] != member.Data["file"].(map[string]any)["logical_size"] ||
 		member.Data["decompressed_offset"] != int64(0) ||
 		member.Data["decompressed_length"] != int64(56) ||
 		member.Data["complete"] != true {
@@ -514,8 +514,8 @@ func TestUnknownEntry(t *testing.T) {
 	for _, record := range byKind["volume_store"] {
 		if record.Data["entry_kind"] == "unrecognized_entry" {
 			found = true
-			if record.Data["file"].(map[string]any)["name"] != "stray.txt" {
-				t.Errorf("unrecognized entry file = %#v, want name stray.txt", record.Data["file"])
+			if record.Data["file"].(map[string]any)["path"] != filepath.Join(store, "stray.txt") {
+				t.Errorf("unrecognized entry file = %#v, want path of stray.txt", record.Data["file"])
 			}
 		}
 	}
@@ -858,7 +858,7 @@ func TestIncompleteDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := buildFileMeta(store, info)
+	meta := buildFileMeta(store, collection.FileSourceLstat, info)
 	id := fileID{dev: meta.Dev, ino: meta.Ino}
 
 	var records []types.Record
@@ -1516,15 +1516,15 @@ func TestEntryMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := buildFileMeta(path, wantInfo)
+		want := buildFileMeta(path, collection.FileSourceLstat, wantInfo)
 
 		got, identity, err := lstatAtMeta(dirFD, name, path)
 		if err != nil {
 			t.Fatalf("lstatAtMeta(%s) error = %v", name, err)
 		}
 		if got.Mode != want.Mode || got.Size != want.Size || got.Dev != want.Dev || got.Ino != want.Ino ||
-			got.UID != want.UID || got.GID != want.GID || got.Links != want.Links || got.Symlink != want.Symlink ||
-			!got.ModTime.Equal(want.ModTime) {
+			got.Metadata.Identity() != want.Metadata.Identity() || got.Symlink != want.Symlink ||
+			!got.ModTime.Equal(want.ModTime) || got.Source != collection.FileSourceFstatat {
 			t.Errorf("lstatAtMeta(%s) = %+v, want %+v", name, got, want)
 		}
 		if identity.dev != want.Dev || identity.ino != want.Ino || identity.size != want.Size {
@@ -1594,7 +1594,7 @@ func TestJournalSubstitution(t *testing.T) {
 	t.Cleanup(func() { closeTestFile(t, dir) })
 	store := storeInfo{
 		Path: storePath,
-		Meta: buildFileMeta(storePath, openedInfo),
+		Meta: buildFileMeta(storePath, collection.FileSourceFstat, openedInfo),
 		Dir:  dir,
 	}
 
@@ -1663,7 +1663,7 @@ func TestJournalPinning(t *testing.T) {
 	t.Cleanup(func() { closeTestFile(t, dir) })
 	store := storeInfo{
 		Path: storePath,
-		Meta: buildFileMeta(storePath, openedInfo),
+		Meta: buildFileMeta(storePath, collection.FileSourceFstat, openedInfo),
 		Dir:  dir,
 	}
 
@@ -1726,7 +1726,7 @@ func TestUUIDPinning(t *testing.T) {
 	t.Cleanup(func() { closeTestFile(t, dir) })
 	store := storeInfo{
 		Path: storePath,
-		Meta: buildFileMeta(storePath, openedInfo),
+		Meta: buildFileMeta(storePath, collection.FileSourceFstat, openedInfo),
 		Dir:  dir,
 	}
 
@@ -1997,7 +1997,7 @@ func collectGZIPFailure(t *testing.T, stage string, size int64, source io.Reader
 		records = append(records, record)
 		return nil
 	})
-	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: size}}
+	journal := journalInfo{Path: "journal", Meta: testJournalMeta(t, size)}
 	store := storeInfo{}
 	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
 		t.Fatal(err)
@@ -2060,8 +2060,8 @@ func TestGZIPFailureKeepsBoundedExcerpt(t *testing.T) {
 			for _, record := range diagnostics {
 				data := record.Data
 				if data["raw_length"] != int64(fseventsRawExcerptLimit) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
-					data["raw_b64"] != base64.StdEncoding.EncodeToString(excerpt) || data["journal_size"] != int64(len(content)) {
-					t.Errorf("diagnostic raw_length/journal_size = %v/%v, want the first %d bytes of %d", data["raw_length"], data["journal_size"], fseventsRawExcerptLimit, len(content))
+					data["raw_b64"] != base64.StdEncoding.EncodeToString(excerpt) || data["file"].(map[string]any)["logical_size"] != int64(len(content)) {
+					t.Errorf("diagnostic raw_length/file.logical_size = %v/%v, want the first %d bytes of %d", data["raw_length"], data["file"], fseventsRawExcerptLimit, len(content))
 				}
 				if data["evidence_partial"] != true || data["raw_preview_truncated"] != true {
 					t.Errorf("evidence_partial/raw_preview_truncated = %v/%v, want true/true", data["evidence_partial"], data["raw_preview_truncated"])
@@ -2104,7 +2104,7 @@ func TestGZIPFailureTailReadError(t *testing.T) {
 		records = append(records, record)
 		return nil
 	})
-	journal := journalInfo{Path: "journal", Meta: fileMeta{Size: int64(len(content))}}
+	journal := journalInfo{Path: "journal", Meta: testJournalMeta(t, int64(len(content)))}
 	store := storeInfo{}
 	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsPreviewLimit}
 	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
@@ -2128,4 +2128,131 @@ func TestGZIPFailureTailReadError(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(status.Data["source_issues"]), "tail read failure") {
 		t.Errorf("source_issues = %v, want the tail read error", status.Data["source_issues"])
 	}
+}
+
+// fileObjectKeys is the key set of the shared file metadata object.
+var fileObjectKeys = []string{
+	"path", "source", "object_type", "mode", "access_mask", "uid", "gid",
+	"owner_user", "owner_group", "device", "inode", "link_count", "logical_size",
+	"flags", "stat_generation", "write_generation",
+	"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+	"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+}
+
+// TestFileObjectShape checks that every store and journal record keeps its
+// stat facts in the shared file object and writes no flat stat keys.
+func TestFileObjectShape(t *testing.T) {
+	store := createTestStore(t)
+	journalPath := filepath.Join(store, "fedcba9876543210")
+	copyFixture(t, "dls3_single.gz", journalPath)
+	if err := os.WriteFile(filepath.Join(store, fseventsUUIDName), []byte("12345678-1234-1234-1234-123456789abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, noLogName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "stray.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2026, 9, 8, 9, 30, 0, 123456789, time.UTC)
+	if err := os.Chtimes(journalPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	journalInfo, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := collectModule(t, fseventsModule{
+		storesResolver: func(context.Context) ([]string, error) { return []string{store}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, byKind := splitModuleRecords(t, records)
+
+	checkKeys := func(kind string, file map[string]any) {
+		t.Helper()
+		for _, key := range fileObjectKeys {
+			if _, ok := file[key]; !ok {
+				t.Errorf("%s file object has no %q: %#v", kind, key, file)
+			}
+		}
+		if len(file) != len(fileObjectKeys) {
+			t.Errorf("%s file object has %d keys, want %d: %#v", kind, len(file), len(fileObjectKeys), file)
+		}
+		for _, key := range []string{"name", "links", "mode_perm", "size", "mod_time", "symlink_read_error"} {
+			if _, ok := file[key]; ok {
+				t.Errorf("%s file object has old key %q", kind, key)
+			}
+		}
+	}
+
+	wantSource := map[string]string{
+		"store_summary":      collection.FileSourceFstat,
+		"fseventsd_uuid":     collection.FileSourceFstat,
+		"no_log":             collection.FileSourceFstatat,
+		"unrecognized_entry": collection.FileSourceFstatat,
+	}
+	seen := map[string]bool{}
+	for _, record := range byKind["volume_store"] {
+		entryKind := record.Data["entry_kind"].(string)
+		file, ok := record.Data["file"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s file = %#v, want a file object", entryKind, record.Data["file"])
+		}
+		checkKeys(entryKind, file)
+		if want, ok := wantSource[entryKind]; ok {
+			seen[entryKind] = true
+			if file["source"] != want {
+				t.Errorf("%s source = %v, want %s", entryKind, file["source"], want)
+			}
+		}
+		if file["path"] != record.SourcePath {
+			t.Errorf("%s path = %v, want %s", entryKind, file["path"], record.SourcePath)
+		}
+	}
+	for kind := range wantSource {
+		if !seen[kind] {
+			t.Errorf("no volume_store record with entry_kind %s", kind)
+		}
+	}
+
+	for _, kind := range []string{"fsevent", "journal_page", "gzip_member"} {
+		if len(byKind[kind]) == 0 {
+			t.Fatalf("no %s records", kind)
+		}
+		for _, record := range byKind[kind] {
+			for _, key := range []string{"journal_size", "source_modified_time"} {
+				if _, ok := record.Data[key]; ok {
+					t.Errorf("%s has flat stat key %q", kind, key)
+				}
+			}
+			file, ok := record.Data["file"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s file = %#v, want the journal file object", kind, record.Data["file"])
+			}
+			checkKeys(kind, file)
+			if file["path"] != journalPath || file["source"] != collection.FileSourceFstat ||
+				file["object_type"] != "regular" || file["logical_size"] != journalInfo.Size() ||
+				file["modified_time"] != "2026-09-08T09:30:00.123456789Z" ||
+				file["modified_time_raw"] != fmt.Sprintf("%d.123456789", mtime.Unix()) {
+				t.Errorf("%s journal file object = %#v", kind, file)
+			}
+			if !record.EventTime.Equal(mtime) {
+				t.Errorf("%s EventTime = %v, want journal mtime %v", kind, record.EventTime, mtime)
+			}
+		}
+	}
+}
+
+// testJournalMeta returns the metadata of a journal of size bytes that has
+// no file on disk.
+func testJournalMeta(t testing.TB, size int64) fileMeta {
+	t.Helper()
+	metadata, err := collection.NewFilesystemMetadata(collection.FileSourceFstat,
+		collection.FileIdentity{Size: size}, 0, 0, collection.FilesystemMetadataLogicalSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fileMeta{Path: "journal", Size: size, Source: collection.FileSourceFstat, Metadata: metadata}
 }
