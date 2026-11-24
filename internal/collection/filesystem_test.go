@@ -6,6 +6,7 @@ package collection
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"slices"
 	"testing"
@@ -145,7 +146,7 @@ func TestFilesystemMetadataPreservesAvailableZeroValues(t *testing.T) {
 	}
 
 	evidence := metadata.Evidence()
-	for _, key := range []string{"uid", "logical_size", "object_type", "atime_sec", "atime_nsec", "atime_formatted"} {
+	for _, key := range []string{"uid", "logical_size", "object_type", "accessed_time", "accessed_time_raw"} {
 		if evidence[key] == nil {
 			t.Errorf("Evidence()[%q] = nil, want an available zero value", key)
 		}
@@ -214,13 +215,11 @@ func TestFilesystemMetadataEvidenceIncludesEveryFieldAndMarksUnavailableValues(t
 
 	evidence := metadata.Evidence()
 	wantKeys := []string{
-		"source",
-		"device", "inode", "stat_generation", "write_generation", "object_type",
-		"access_mask", "mode", "link_count", "uid", "gid", "logical_size", "flags",
-		"atime_sec", "atime_nsec", "atime_formatted",
-		"mtime_sec", "mtime_nsec", "mtime_formatted",
-		"ctime_sec", "ctime_nsec", "ctime_formatted",
-		"btime_sec", "btime_nsec", "btime_formatted",
+		"path", "source", "object_type", "mode", "access_mask", "uid", "gid",
+		"owner_user", "owner_group", "device", "inode", "link_count", "logical_size",
+		"flags", "stat_generation", "write_generation",
+		"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+		"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
 	}
 	if got, want := len(evidence), len(wantKeys); got != want {
 		t.Errorf("len(Evidence()) = %d, want %d; evidence = %#v", got, want, evidence)
@@ -238,17 +237,17 @@ func TestFilesystemMetadataEvidenceIncludesEveryFieldAndMarksUnavailableValues(t
 	if got := evidence["device"]; got != uint64(7) {
 		t.Errorf("Evidence()[device] = %#v, want uint64(7)", got)
 	}
-	if got := evidence["atime_sec"]; got != int64(8) {
-		t.Errorf("Evidence()[atime_sec] = %#v, want int64(8)", got)
+	if got := evidence["accessed_time_raw"]; got != "8.000000009" {
+		t.Errorf("Evidence()[accessed_time_raw] = %#v, want \"8.000000009\"", got)
 	}
-	if got, want := evidence["atime_formatted"], time.Unix(8, 9).UTC().Format(time.RFC3339Nano); got != want {
-		t.Errorf("Evidence()[atime_formatted] = %#v, want %q", got, want)
+	if got, want := evidence["accessed_time"], time.Unix(8, 9).UTC().Format(time.RFC3339Nano); got != want {
+		t.Errorf("Evidence()[accessed_time] = %#v, want %q", got, want)
 	}
 	for _, key := range []string{
-		"inode", "stat_generation", "write_generation", "object_type", "access_mask", "mode",
-		"link_count", "uid", "gid", "logical_size", "flags", "mtime_sec",
-		"mtime_nsec", "mtime_formatted", "ctime_sec", "ctime_nsec", "ctime_formatted",
-		"btime_sec", "btime_nsec", "btime_formatted",
+		"path", "inode", "stat_generation", "write_generation", "object_type", "access_mask", "mode",
+		"link_count", "uid", "gid", "owner_user", "owner_group", "logical_size", "flags",
+		"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+		"birth_time", "birth_time_raw",
 	} {
 		if evidence[key] != nil {
 			t.Errorf("Evidence()[%q] = %#v, want nil for an unavailable value", key, evidence[key])
@@ -282,20 +281,18 @@ func TestFilesystemMetadataEvidenceFormatsAllAvailableTimes(t *testing.T) {
 		seconds     int64
 		nanoseconds int64
 	}{
-		{prefix: "atime", seconds: identity.ATimeSec, nanoseconds: identity.ATimeNsec},
-		{prefix: "mtime", seconds: identity.MTimeSec, nanoseconds: identity.MTimeNsec},
-		{prefix: "ctime", seconds: identity.CTimeSec, nanoseconds: identity.CTimeNsec},
-		{prefix: "btime", seconds: identity.BTimeSec, nanoseconds: identity.BTimeNsec},
+		{prefix: "accessed", seconds: identity.ATimeSec, nanoseconds: identity.ATimeNsec},
+		{prefix: "modified", seconds: identity.MTimeSec, nanoseconds: identity.MTimeNsec},
+		{prefix: "changed", seconds: identity.CTimeSec, nanoseconds: identity.CTimeNsec},
+		{prefix: "birth", seconds: identity.BTimeSec, nanoseconds: identity.BTimeNsec},
 	} {
-		if got := evidence[timestamp.prefix+"_sec"]; got != timestamp.seconds {
-			t.Errorf("Evidence()[%s_sec] = %#v, want %d", timestamp.prefix, got, timestamp.seconds)
-		}
-		if got := evidence[timestamp.prefix+"_nsec"]; got != timestamp.nanoseconds {
-			t.Errorf("Evidence()[%s_nsec] = %#v, want %d", timestamp.prefix, got, timestamp.nanoseconds)
+		wantRaw := fmt.Sprintf("%d.%09d", timestamp.seconds, timestamp.nanoseconds)
+		if got := evidence[timestamp.prefix+"_time_raw"]; got != wantRaw {
+			t.Errorf("Evidence()[%s_time_raw] = %#v, want %q", timestamp.prefix, got, wantRaw)
 		}
 		want := time.Unix(timestamp.seconds, timestamp.nanoseconds).UTC().Format(time.RFC3339Nano)
-		if got := evidence[timestamp.prefix+"_formatted"]; got != want {
-			t.Errorf("Evidence()[%s_formatted] = %#v, want %q", timestamp.prefix, got, want)
+		if got := evidence[timestamp.prefix+"_time"]; got != want {
+			t.Errorf("Evidence()[%s_time] = %#v, want %q", timestamp.prefix, got, want)
 		}
 	}
 }
@@ -327,7 +324,7 @@ func TestFilesystemCandidateObservationDataIsIndependentAndComplete(t *testing.T
 	first := candidate.ObservationData()
 	wantKeys := []string{
 		"root", "path", "name", "entry_type", "entry_type_raw", "interests",
-		"symlink_target", "observation_error", "metadata",
+		"symlink_target", "observation_error", "metadata_source", "metadata",
 	}
 	if got, want := len(first), len(wantKeys); got != want {
 		t.Errorf("len(ObservationData()) = %d, want %d; data = %#v", got, want, first)
@@ -345,6 +342,14 @@ func TestFilesystemCandidateObservationDataIsIndependentAndComplete(t *testing.T
 	}
 	if got := first["observation_error"]; got != "readlink failed" {
 		t.Errorf("ObservationData()[observation_error] = %#v, want readlink failure", got)
+	}
+	if got := first["metadata_source"]; got != "getattrlistbulk" {
+		t.Errorf("ObservationData()[metadata_source] = %#v, want getattrlistbulk", got)
+	}
+	observed := first["metadata"].(map[string]any)
+	if observed["path"] != "/Users/alice/project/tasks.json" || observed["source"] != "walker" || observed["write_generation"] != uint32(3) || observed["modified_time"] != nil {
+		t.Errorf("ObservationData()[metadata] path, source, write_generation, modified_time = %#v, %#v, %#v, %#v; want the candidate path, walker, 3, nil",
+			observed["path"], observed["source"], observed["write_generation"], observed["modified_time"])
 	}
 
 	first["root"] = "/changed"

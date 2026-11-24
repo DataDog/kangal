@@ -249,79 +249,16 @@ func (m FilesystemMetadata) WriteGeneration() (uint32, bool) {
 	return m.writeGeneration, m.Has(FilesystemMetadataWriteGeneration)
 }
 
-// Evidence returns an independent analyst-facing map. Every supported field is
-// present. An unavailable value is nil.
+// Evidence returns the file metadata object of this observation (see
+// FileObject) with a null path, because the observation has no path. The
+// source is the observation mechanism. Callers that know the path use
+// FileObject.
 func (m FilesystemMetadata) Evidence() map[string]any {
-	data := map[string]any{
-		"source":           m.source,
-		"device":           nil,
-		"inode":            nil,
-		"stat_generation":  nil,
-		"write_generation": nil,
-		"object_type":      nil,
-		"access_mask":      nil,
-		"mode":             nil,
-		"link_count":       nil,
-		"uid":              nil,
-		"gid":              nil,
-		"logical_size":     nil,
-		"flags":            nil,
-		"atime_sec":        nil,
-		"atime_nsec":       nil,
-		"atime_formatted":  nil,
-		"mtime_sec":        nil,
-		"mtime_nsec":       nil,
-		"mtime_formatted":  nil,
-		"ctime_sec":        nil,
-		"ctime_nsec":       nil,
-		"ctime_formatted":  nil,
-		"btime_sec":        nil,
-		"btime_nsec":       nil,
-		"btime_formatted":  nil,
+	source := m.source
+	if source == "" && !m.HasFields() {
+		source = FileSourceNotObserved
 	}
-
-	set := func(field FilesystemMetadataField, key string, value any) {
-		if m.Has(field) {
-			data[key] = value
-		}
-	}
-	set(FilesystemMetadataDevice, "device", m.identity.Device)
-	set(FilesystemMetadataInode, "inode", m.identity.Inode)
-	set(FilesystemMetadataStatGeneration, "stat_generation", m.identity.Generation)
-	set(FilesystemMetadataWriteGeneration, "write_generation", m.writeGeneration)
-	set(FilesystemMetadataObjectType, "object_type", m.objectType)
-	set(FilesystemMetadataAccessMask, "access_mask", m.accessMask)
-	set(FilesystemMetadataMode, "mode", m.identity.Mode)
-	set(FilesystemMetadataLinkCount, "link_count", m.identity.LinkCount)
-	set(FilesystemMetadataUID, "uid", m.identity.UID)
-	set(FilesystemMetadataGID, "gid", m.identity.GID)
-	set(FilesystemMetadataLogicalSize, "logical_size", m.identity.Size)
-	set(FilesystemMetadataFlags, "flags", m.identity.Flags)
-	if m.Has(FilesystemMetadataAccessTime) {
-		data["atime_sec"] = m.identity.ATimeSec
-		data["atime_nsec"] = m.identity.ATimeNsec
-		data["atime_formatted"] = filesystemTimestamp(m.identity.ATimeSec, m.identity.ATimeNsec)
-	}
-	if m.Has(FilesystemMetadataModificationTime) {
-		data["mtime_sec"] = m.identity.MTimeSec
-		data["mtime_nsec"] = m.identity.MTimeNsec
-		data["mtime_formatted"] = filesystemTimestamp(m.identity.MTimeSec, m.identity.MTimeNsec)
-	}
-	if m.Has(FilesystemMetadataChangeTime) {
-		data["ctime_sec"] = m.identity.CTimeSec
-		data["ctime_nsec"] = m.identity.CTimeNsec
-		data["ctime_formatted"] = filesystemTimestamp(m.identity.CTimeSec, m.identity.CTimeNsec)
-	}
-	if m.Has(FilesystemMetadataBirthTime) {
-		data["btime_sec"] = m.identity.BTimeSec
-		data["btime_nsec"] = m.identity.BTimeNsec
-		data["btime_formatted"] = filesystemTimestamp(m.identity.BTimeSec, m.identity.BTimeNsec)
-	}
-	return data
-}
-
-func filesystemTimestamp(seconds, nanoseconds int64) string {
-	return time.Unix(seconds, nanoseconds).UTC().Format(time.RFC3339Nano)
+	return fileObject("", source, m, FileObjectOptions{}, nil)
 }
 
 // FilesystemCandidate is one immutable entry observed by the shared Darwin
@@ -485,6 +422,8 @@ func (c FilesystemCandidate) Interests() []FilesystemInterest {
 
 // ObservationData returns an independent map with all data supplied by the
 // shared walker. Modules add this map to each candidate evidence record.
+// metadata is the file metadata object (source walker); metadata_source is
+// the walker mechanism that observed it, such as getattrlistbulk.
 func (c FilesystemCandidate) ObservationData() map[string]any {
 	interests := c.Interests()
 	interestNames := make([]string, len(interests))
@@ -500,6 +439,11 @@ func (c FilesystemCandidate) ObservationData() map[string]any {
 	if c.observationError != "" {
 		observationError = c.observationError
 	}
+	var metadataSource any
+	if source := c.metadata.Source(); source != "" {
+		metadataSource = source
+	}
+	entryType := c.entryType
 	return map[string]any{
 		"root":              c.root,
 		"path":              c.path,
@@ -509,7 +453,8 @@ func (c FilesystemCandidate) ObservationData() map[string]any {
 		"interests":         interestNames,
 		"symlink_target":    symlinkTarget,
 		"observation_error": observationError,
-		"metadata":          c.metadata.Evidence(),
+		"metadata_source":   metadataSource,
+		"metadata":          fileObject(c.path, FileSourceWalker, c.metadata, FileObjectOptions{SymlinkTarget: c.symlinkTarget}, &entryType),
 	}
 }
 

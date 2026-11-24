@@ -185,7 +185,7 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 				t.Errorf("ancestor link: observation path = %v, refused_component = %v, symlink_target = %v; want %q, %q, %q", observation["path"], observation["refused_component"], observation["symlink_target"], executable, macOS, target)
 			}
 			metadata, _ := observation["metadata"].(map[string]any)
-			for key, want := range map[string]any{"source": "fstatat", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "mtime_sec": linkStat.Mtim.Sec} {
+			for key, want := range map[string]any{"source": "fstatat", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "modified_time_raw": fmt.Sprintf("%d.%09d", linkStat.Mtim.Sec, linkStat.Mtim.Nsec)} {
 				if fmt.Sprint(metadata[key]) != fmt.Sprint(want) {
 					t.Errorf("ancestor link: observation metadata %s = %v, want %v from lstat", key, metadata[key], want)
 				}

@@ -571,7 +571,7 @@ func TestPamModulesExactContentAndTimes(t *testing.T) {
 		t.Errorf("event time = %v (%q), want %v", rec.EventTime, rec.EventTimeDesc, mtime)
 	}
 	metadata, _ := d["metadata"].(map[string]any)
-	if metadata["mtime_sec"] != int64(1_600_000_123) || metadata["mtime_nsec"] != int64(456_000_000) || metadata["logical_size"] != int64(len(content)) || metadata["uid"] != uint32(os.Getuid()) {
+	if metadata["modified_time_raw"] != "1600000123.456000000" || metadata["modified_time"] != "2020-09-13T12:28:43.456Z" || metadata["logical_size"] != int64(len(content)) || metadata["uid"] != uint32(os.Getuid()) {
 		t.Errorf("metadata = %v", metadata)
 	}
 	rule := res.rules[0]

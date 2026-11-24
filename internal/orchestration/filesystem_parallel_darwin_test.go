@@ -284,9 +284,8 @@ func parallelTestSnapshotWithCache(t *testing.T, root string, workers, cacheSize
 		}
 		observed := e.(filesystemObservedDirEntry)
 		evidence := observed.filesystemMetadata().Evidence()
-		delete(evidence, "atime_sec")
-		delete(evidence, "atime_nsec")
-		delete(evidence, "atime_formatted")
+		delete(evidence, "accessed_time")
+		delete(evidence, "accessed_time_raw")
 		got[path] = struct {
 			Mode     fs.FileMode
 			Identity any
