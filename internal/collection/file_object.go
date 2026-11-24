@@ -145,15 +145,27 @@ func setFileTime(data map[string]any, name string, available bool, sec, nsec int
 	data[timeKey] = t.Format(time.RFC3339Nano)
 }
 
+// fileTimeRaw returns the timespec as a signed decimal number of seconds. A
+// time before 1970 with a fraction, such as {-2, 500000000}, is -1.5 seconds
+// and gives "-1.500000000".
 func fileTimeRaw(sec, nsec int64) string {
 	buffer := make([]byte, 0, 32)
-	buffer = strconv.AppendInt(buffer, sec, 10)
-	buffer = append(buffer, '.')
-	if nsec < 0 {
+	if nsec < 0 || nsec >= 1_000_000_000 {
 		// A timespec nanosecond value is in [0, 1e9). Keep any other value
 		// exactly as the source gave it.
+		buffer = strconv.AppendInt(buffer, sec, 10)
+		buffer = append(buffer, '.')
 		return string(strconv.AppendInt(buffer, nsec, 10))
 	}
+	if sec < 0 && nsec > 0 {
+		// sec + nsec/1e9 is -((-sec-1) + (1e9-nsec)/1e9).
+		buffer = append(buffer, '-')
+		buffer = strconv.AppendUint(buffer, uint64(-(sec + 1)), 10)
+		nsec = 1_000_000_000 - nsec
+	} else {
+		buffer = strconv.AppendInt(buffer, sec, 10)
+	}
+	buffer = append(buffer, '.')
 	digits := strconv.AppendInt(make([]byte, 0, 20), nsec, 10)
 	for range 9 - len(digits) {
 		buffer = append(buffer, '0')

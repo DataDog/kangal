@@ -162,8 +162,29 @@ func TestFileObjectTimeOutOfRangeKeepsRaw(t *testing.T) {
 		t.Errorf("modified_time, _raw, _error = %#v, %#v, %#v; want nil, the raw value, out of range",
 			object["modified_time"], object["modified_time_raw"], object["modified_time_error"])
 	}
-	if object["accessed_time"] != "1969-12-31T23:59:59.000000005Z" || object["accessed_time_raw"] != "-1.000000005" {
+	if object["accessed_time"] != "1969-12-31T23:59:59.000000005Z" || object["accessed_time_raw"] != "-0.999999995" {
 		t.Errorf("accessed_time, _raw = %#v, %#v; want the pre-1970 value", object["accessed_time"], object["accessed_time_raw"])
+	}
+}
+
+func TestFileTimeRawIsSignedDecimal(t *testing.T) {
+	tests := []struct {
+		sec, nsec int64
+		want      string
+	}{
+		{sec: 1700000003, nsec: 400000000, want: "1700000003.400000000"},
+		{sec: 0, nsec: 5, want: "0.000000005"},
+		{sec: 0, nsec: 0, want: "0.000000000"},
+		{sec: -1, nsec: 0, want: "-1.000000000"},
+		{sec: -2, nsec: 500000000, want: "-1.500000000"},
+		{sec: -1, nsec: 500000000, want: "-0.500000000"},
+		{sec: -1, nsec: 999999999, want: "-0.000000001"},
+		{sec: -86400, nsec: 1, want: "-86399.999999999"},
+	}
+	for _, test := range tests {
+		if got := fileTimeRaw(test.sec, test.nsec); got != test.want {
+			t.Errorf("fileTimeRaw(%d, %d) = %q, want %q", test.sec, test.nsec, got, test.want)
+		}
 	}
 }
 

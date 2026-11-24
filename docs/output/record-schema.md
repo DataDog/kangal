@@ -49,6 +49,14 @@ Every key in the table is always present, except the keys that the table marks a
 | `symlink_target_error` | string | Conditional. Only when the read of the link text failed. |
 | `sha1` | string | Conditional. Only when the module hashed the content. |
 
-Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. Each `<name>_time_raw` is `"<seconds>.<nanoseconds>"` with nine nanosecond digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999.
+Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. Each `<name>_time_raw` is the time as a signed decimal number of seconds since 1970-01-01 UTC, with nine fraction digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999. A time before 1970 has a minus sign: 1.5 seconds before 1970 is `"-1.500000000"` (`<name>_time` is `1969-12-31T23:59:58.5Z`).
+
+A time outside the years 0–9999 keeps only the raw value, for example:
+
+```json
+"modified_time": null,
+"modified_time_raw": "253402300800.000000001",
+"modified_time_error": "out of range"
+```
 
 `modified_time_raw` is not `modified_raw`. This object has a written exception to the field-name rule, so that all four times use one pattern.
