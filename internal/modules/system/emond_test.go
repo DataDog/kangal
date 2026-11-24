@@ -167,6 +167,7 @@ func TestEmondHappyPath(t *testing.T) {
 	if ruleRec.Data["content_sha1"] == nil {
 		t.Error("expected content_sha1 for rule file")
 	}
+	assertRecordFileObject(t, "rule file", ruleRec.Data, "file", rulePath)
 	if got := ruleRec.Data["rule_count"]; got != 1 {
 		t.Errorf("rule_count = %v, want 1", got)
 	}

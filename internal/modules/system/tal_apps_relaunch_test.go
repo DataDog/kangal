@@ -733,9 +733,7 @@ func TestTALAppsRelaunchRecordStructure(t *testing.T) {
 		if rec.Data["source_type"] != talSourceType {
 			t.Errorf("source_type = %q, want %q", rec.Data["source_type"], talSourceType)
 		}
-		if _, ok := rec.Data["file"].(map[string]any); !ok {
-			t.Error("file metadata should be present in data")
-		}
+		assertRecordFileObject(t, "tal record", rec.Data, "file", path, "sha1")
 	}
 }
 

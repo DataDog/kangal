@@ -385,6 +385,10 @@ func TestAuthPlugins_SymlinkMetadataOnly(t *testing.T) {
 	if symlinkRec.Data["read_error"] == nil {
 		t.Error("symlink record must explain why signing was not checked")
 	}
+	object := assertRecordFileObject(t, "symlink plugin", symlinkRec.Data, "file", link, "symlink_target")
+	if object["object_type"] != "symlink" || object["symlink_target"] != real {
+		t.Errorf("file object_type, symlink_target = %#v, %#v, want symlink, %q", object["object_type"], object["symlink_target"], real)
+	}
 }
 
 func TestAuthPlugins_NonBundleEntriesRecorded(t *testing.T) {

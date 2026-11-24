@@ -775,7 +775,7 @@ func enrichTarget(data map[string]any, hookPath string) {
 		return
 	}
 	targetMeta := buildFileMetadata(hookPath, fi)
-	data["referenced_target"] = targetMeta.toMap()
+	data["target_file"] = targetMeta.toMap()
 	if fi.Mode()&os.ModeSymlink != 0 {
 		appendIntegrity(data, "symbolic_link")
 		data["target_read_error"] = "hook target is a symbolic link; content not read"

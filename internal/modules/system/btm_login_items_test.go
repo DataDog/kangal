@@ -266,6 +266,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	if got, ok := rec.Data["source_home"].(string); !ok || got != home {
 		t.Errorf("source_home = %#v, want %q", rec.Data["source_home"], home)
 	}
+	assertRecordFileObject(t, "item", rec.Data, "file", btmFixturePath(home))
 }
 
 func TestBTMLoginItemsMissingArtifact(t *testing.T) {

@@ -1042,9 +1042,7 @@ func TestAtJobsMalformedSpoolFilenameEmitsPartialRecord(t *testing.T) {
 	if badJob.Data["seen_in_atq"] != false {
 		t.Errorf("seen_in_atq = %v, want false", badJob.Data["seen_in_atq"])
 	}
-	if _, ok := badJob.Data["file"].(map[string]any); !ok {
-		t.Fatal("file metadata missing")
-	}
+	assertRecordFileObject(t, "malformed job", badJob.Data, "file", badPath)
 }
 
 func TestAtJobsMalformedSymlinkSpoolEntry(t *testing.T) {

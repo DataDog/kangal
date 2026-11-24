@@ -405,6 +405,9 @@ func TestStreamUserTabFile(t *testing.T) {
 	if jobRec.Data["raw_line"] != "0 7 * * * /usr/local/bin/run.sh" {
 		t.Errorf("raw_line = %q, want preserved verbatim", jobRec.Data["raw_line"])
 	}
+	tabPath := filepath.Join(dir, "user_tabs", "alice")
+	assertRecordFileObject(t, "user_tab file", fileRec.Data, "file", tabPath)
+	assertRecordFileObject(t, "user_tab job", jobRec.Data, "file", tabPath)
 }
 
 func TestStreamCommentedOutJobDetected(t *testing.T) {

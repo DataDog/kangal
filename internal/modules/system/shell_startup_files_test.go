@@ -297,10 +297,7 @@ func TestShellStartupHappyPath(t *testing.T) {
 	if zshrc.Data["content_raw"] != "export FOO=bar\n" {
 		t.Errorf("zshrc content_raw = %q, want %q", zshrc.Data["content_raw"], "export FOO=bar\n")
 	}
-	fileMeta, ok := zshrc.Data["file"].(map[string]any)
-	if !ok {
-		t.Fatalf("zshrc file metadata should be a map, got %T", zshrc.Data["file"])
-	}
+	fileMeta := assertRecordFileObject(t, "zshrc", zshrc.Data, "file", filepath.Join(home, ".zshrc"))
 	for _, key := range []string{"path", "source", "object_type", "mode", "access_mask", "logical_size", "modified_time", "modified_time_raw", "uid", "gid", "inode", "device"} {
 		if fileMeta[key] == nil {
 			t.Errorf("zshrc file metadata[%q] = nil, want non-nil; full map: %v", key, fileMeta)
