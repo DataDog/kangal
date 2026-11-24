@@ -5135,3 +5135,34 @@ func TestGitHooksWalkerErrorsGoOnlyToSourceErrors(t *testing.T) {
 		t.Fatalf("status = %#v, want each walker error one time in source_errors", status)
 	}
 }
+
+// A hook whose birth time is later than its modification time has
+// logical_max_time and logical_max_time_raw beside the file object: the later
+// of the two times. A hook with no later birth time has neither key.
+func TestBuildHookFileMapLogicalMaxTime(t *testing.T) {
+	t.Parallel()
+	mod := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	birth := time.Date(2021, 2, 3, 4, 5, 6, 7, time.UTC)
+	info := func(birth time.Time) fakeFileInfo {
+		return fakeFileInfo{name: "pre-commit", mode: 0o755, mod: mod, sys: &syscall.Stat_t{
+			Mode:          syscall.S_IFREG | 0o755,
+			Mtimespec:     syscall.Timespec{Sec: mod.Unix(), Nsec: int64(mod.Nanosecond())},
+			Birthtimespec: syscall.Timespec{Sec: birth.Unix(), Nsec: int64(birth.Nanosecond())},
+		}}
+	}
+	m := buildHookFileMap("/repo/.git/hooks/pre-commit", hookComputedFields{fi: info(birth)}, hookReadOpts{}, true)
+	if m["logical_max_time"] != "2021-02-03T04:05:06.000000007Z" || m["logical_max_time_raw"] != "1612325106.000000007" {
+		t.Fatalf("logical_max_time, logical_max_time_raw = %v, %v; want the later birth time", m["logical_max_time"], m["logical_max_time_raw"])
+	}
+	file := m["file"].(map[string]any)
+	if _, ok := file["logical_max_time"]; ok {
+		t.Fatalf("file has logical_max_time, want it only beside the file object")
+	}
+
+	m = buildHookFileMap("/repo/.git/hooks/pre-commit", hookComputedFields{fi: info(mod.Add(-time.Hour))}, hookReadOpts{}, true)
+	for _, key := range []string{"logical_max_time", "logical_max_time_raw"} {
+		if value, ok := m[key]; ok {
+			t.Fatalf("%s = %v, want absent when the birth time is not later", key, value)
+		}
+	}
+}

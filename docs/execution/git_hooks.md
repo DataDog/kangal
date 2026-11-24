@@ -680,6 +680,12 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link (a read hook or a non-regular entry), also when the module could not read the link text (then `symlink_target` is `null` and `symlink_target_error` has the Go error). A symlinked hook is thus never reported as a plain file.
 
+### `data.logical_max_time`, `data.logical_max_time_raw`
+
+**Source:** Derived — `fstat` of the read hook descriptor
+
+The birth time of the hook file when it is later than its modification time: a creation time after the last change, such as a file that a tool copied with its old modification time. The value is the later of the two times in `data.file`, in the same form as the times of the [file metadata object](../output/record-schema.md#file-metadata-object): `logical_max_time` is RFC 3339 UTC and `logical_max_time_raw` is `"<sec>.<nsec, 9 digits>"`. A time outside the years 0–9999 has `logical_max_time: null` and `logical_max_time_error: "out of range"`. It is beside the object because it is derived and is not a stat fact. Present only on a read hook whose birth time is later than its modification time.
+
 ### `data.content_preview`
 
 **Source:** Derived — captured hook body

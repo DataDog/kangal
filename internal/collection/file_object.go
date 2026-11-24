@@ -173,6 +173,14 @@ func setFileTime(data map[string]any, name string, available bool, sec, nsec int
 	data[timeKey] = t.Format(time.RFC3339Nano)
 }
 
+// SetTimeField sets <name>_time and <name>_time_raw in data in the form of
+// the file object times, for a time that a module derives from stat times:
+// _raw is the exact "<sec>.<nsec, 9 digits>" and _time is RFC 3339 UTC. A
+// time outside the years 0-9999 has a null _time and <name>_time_error.
+func SetTimeField(data map[string]any, name string, t time.Time) {
+	setFileTime(data, name, true, t.Unix(), int64(t.Nanosecond()))
+}
+
 // fileTimeRaw returns the timespec as a signed decimal number of seconds. A
 // time before 1970 with a fraction, such as {-2, 500000000}, is -1.5 seconds
 // and gives "-1.500000000".

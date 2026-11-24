@@ -3728,6 +3728,16 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 		"active_by_git":   opts.activeIfExecutable && fdExec,
 		"file":            collection.FileObjectFromInfo(displayPath, collection.FileSourceFstat, cf.fi, collection.FileObjectOptions{SHA1: cf.digest}),
 	}
+	// logical_max_time is the later of the modification and birth times of
+	// the read descriptor. It is derived, not a stat fact, so it is beside the
+	// file object, and only when the birth time is later than the
+	// modification time (a creation time after the last change).
+	if cf.fi != nil {
+		mod := cf.fi.ModTime().UTC()
+		if birth := birthTimeFromInfo(cf.fi); birth.After(mod) {
+			collection.SetTimeField(out, "logical_max", birth)
+		}
+	}
 	// entry_file is always recorded for a symlinked hook so it is never reported as a plain
 	// file, also when the link target could not be read (symlink_target_error).
 	if cf.entryInfo != nil && cf.entryInfo.Mode()&os.ModeSymlink != 0 {
