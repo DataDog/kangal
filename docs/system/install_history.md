@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-macOS keeps a list of the installs that it recorded in `InstallHistory.plist`. Each entry has a date, a display name, a version, the installing process and, for most installs, the package IDs.[^1][^2] The list includes macOS updates and background security data, such as XProtect and MRT updates. An investigator can use it to build a timeline of installs, to see which security data was in place at a given time, and to find software that was installed with a package (MITRE ATT&CK T1546.016, T1204.002, T1195.002).[^3]
+macOS keeps a list of the installs that it recorded in `InstallHistory.plist`. Each entry has a date, a display name, a version, the installing process and, for most installs, the package IDs.[^1][^2] The list includes macOS updates and background security data, such as XProtect and MRT updates. An investigator can use it to build a timeline of installs, to see which security data was in place at a given time, and to find software that was installed with a package (MITRE ATT&CK T1546.016, T1204.002, T1195.002).[^3][^8][^9]
 
 Each installed package also leaves a receipt: a `.plist` file with the package ID, version, file name and install date, and a `.bom` file that lists the installed paths.[^4] The `pkgutil --forget` command deletes a receipt and leaves the installed files.[^7] A package ID in one source and not in the other can be a lead, but ordinary uninstallers remove receipts too.
 
@@ -476,3 +476,5 @@ The status example is an excerpt: it omits the `collected`, `event_time`, `tool_
 [^5]: [Eclectic Light, The silence of the BoMs](https://eclecticlight.co/2021/09/24/the-silence-of-the-boms-why-you-dont-know-what-macos-updates/) — that macOS updates have no package receipts and no BOM.
 [^6]: [Zscaler, Clipping Silver Sparrow's wings](https://www.zscaler.com/blogs/cybersecurity-best-practices/clipping-silver-sparrows-wings) — code that runs from a package before the install, with no completed install.
 [^7]: Apple, `man pkgutil(1)`, which ships with macOS — that `--forget` deletes a receipt, and that the receipt storage can change.
+[^8]: [MITRE ATT&CK, T1204.002 Malicious File](https://attack.mitre.org/techniques/T1204/002/) — a user who opens a malicious file, such as an installer package, to run code.
+[^9]: [MITRE ATT&CK, T1195.002 Compromise Software Supply Chain](https://attack.mitre.org/techniques/T1195/002/) — an attacker who changes software or its updates before the user receives it.

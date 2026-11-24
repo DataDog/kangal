@@ -110,7 +110,7 @@ The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `par
 - **Thread values.** `thread` holds each column as SQLite returned it. A blob, and text that is not valid UTF-8, become a base64 string in `thread`. A NaN or an infinite number becomes its text. `thread_values` gives the details of each such value, keyed by the JSON Pointer of the column. Each entry has `value_type`, and `sha1` and `original_length` for bytes, or `error` set to `out of range` for a number. NULL stays `null`.
 - **Timestamps** follow the `_time` and `_raw` convention. `_time` is UTC in RFC 3339 format. `_raw` keeps the source value. A rollout `timestamp` is a UTC string with milliseconds. A history `ts` is Unix seconds. A thread column is Unix seconds, or Unix milliseconds when the name ends in `_ms`. A time outside the years 0 to 9999 in UTC has `_raw` and `<name>_error` set to `out of range`, and no `_time`. A rollout `timestamp` with an offset, such as `9999-12-31T23:59:59-05:00`, can be in that range as written and outside it in UTC. File times are Unix nanoseconds in `_raw`.
 - **Local time.** The date folders and the time in a rollout file name are in local time, not UTC. Kangal does not read them as times. Use the line `timestamp`.
-- **Output volume.** Rollouts can be hundreds of megabytes, and one line can be several megabytes. Plan storage for this. Kangal reads one line at a time, so the memory that it needs is about the size of the longest line.
+- **Output volume.** Rollouts can be hundreds of megabytes, and one line can be several megabytes. Plan storage for this. Kangal reads one line at a time. The read buffer is 1 MiB. A longer line is read in parts and joined into one copy. Peak memory is a small multiple of the longest line, plus the 1 MiB read buffer, because Kangal keeps the parts, the joined line, the decoded value and the record of one line.
 - **Secrets.** Rollouts, history and thread rows contain prompt text and tool output verbatim. They can contain secret values.
 
 ## Field reference
@@ -193,7 +193,7 @@ The whole line. Kangal keeps the keys of the source and adds none. Current rollo
 
 **Source:** `entry.ts` of a history line
 
-`ts_time` is the time in UTC. `ts_raw` is the source number. `ts_error` is the reason when `ts` is not an integer or is outside the years 0 to 9999 (`out of range`). A line with no `ts` has none of the three keys.
+`ts_time` is the time in UTC. `ts_raw` is the source number. `ts_error` is the reason when `ts` is not an integer or is outside the years 0 to 9999 (`out of range`). A `ts` with the value `null` is not a number, so the record has `ts_raw` set to `null` and `ts_error`. This is different from a rollout `timestamp`, where `null` gives none of the three keys. A line with no `ts` has none of the three keys.
 
 ### `data.parse_error`
 
