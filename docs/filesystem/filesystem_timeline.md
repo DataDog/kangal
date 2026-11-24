@@ -345,7 +345,7 @@ Notes for walker values:
 - `stat_generation` is normally `null` for a bulk child entry.
 - `write_generation` is the Darwin write generation. Zero is not valid and becomes `null`.[^getattrlist]
 - `object_type` comes from the Darwin vnode type. A no-follow `fstatat` can recover an unavailable type.
-- `mode` is present only when the walker has both the object type and the permission bits. `access_mask` can be present without it.
+- `mode` is `null` when the walker lacks the object type or the permission bits. `access_mask` can still have a value then. Every key of the object is always present (see the [shared rule](../output/record-schema.md#file-metadata-object)).
 - `link_count` is the source-native count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
 - `changed_time` is the metadata-change time, not a creation time.
 

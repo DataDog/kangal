@@ -23,6 +23,20 @@ The `event_time_desc` field is a first-class part of the schema — analysts sho
 
 Every fact that Kangal records about a file or folder on disk is in one object with the keys below. A module page names each object, for example `data.file` for the main file of a record and `data.<role>_file` for another file in the same record, and links to this section.
 
+Where the object is:
+
+- `data.file`: the main file of the record.
+- `data.<role>_file`: another file of the same record. Each role has one name in all modules, for example `binary_file` (the file that a bundle or a service runs), `plist_file`, `receipt_file`, `bom_file`, `link_target_file` (the file at the end of a link), `entry_file` (a link entry that the module read through), `refused_component_file` (a path component that is a link that Kangal did not follow), `post_read_file` (a stat of the same path after a read, to see a change) and `observed_file` (the current identity in an integrity failure).
+- Nested forms: `file` in each item of a list (for example `data.dylibs[].file`), `file` or `<role>_file` in a nested object (for example `data.source_entry.file`, `data.<x>_observation.refused_component_file`, `data.acquisition.files.<name>.file`, `data.database.file`, `data.source_store_aliases[].link_target_file`), and `data.filesystem_observation.metadata` (the walker object of a walker record; the only role whose key does not end in `file`).
+
+Only a file metadata object has a key that ends in `_file`. A path string has a key that ends in `_path`, for example `journal_path`.
+
+Some keys stay beside the object:
+
+- Link text of a path component that is not the file of the record, for example `data.symlink_target` on a `collection_error` or `excluded_entry` record of a refused component. The file object of the record keeps its own `symlink_target`.
+- Read-limit sizes such as `content_file_size`, `manifest_file_size` or `plist_file_size`. They are diagnostics of the read: the number of bytes that the module saw against its read limit. They can differ from `logical_size`, which is the `st_size` of the stat.
+- Content hashes such as `content_sha1`. When the module hashed the whole file, the object also has the value as `sha1`.
+
 Every key in the table is always present, except the keys that the table marks as conditional. When a value is not available, the value is `null`. A returned zero is a valid zero.
 
 | Key | Type | Meaning |
@@ -39,7 +53,7 @@ Every key in the table is always present, except the keys that the table marks a
 | `logical_size` | integer | `st_size`, in bytes. |
 | `flags` | integer | `st_flags`. |
 | `stat_generation` | integer | `st_gen`. |
-| `write_generation` | integer | The Darwin write generation count. Only the walker gives it. |
+| `write_generation` | integer | The Darwin write generation count. Only the walker gives it. On an object with a source other than `walker`, the value is always `null`. On a walker object, `null` means that the walker had no valid count (Darwin gives zero for no count). |
 | `modified_time`, `modified_time_raw` | string | `st_mtimespec`. |
 | `changed_time`, `changed_time_raw` | string | `st_ctimespec` (the last change of the inode). |
 | `accessed_time`, `accessed_time_raw` | string | `st_atimespec`. |

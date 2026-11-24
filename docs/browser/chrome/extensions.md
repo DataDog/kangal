@@ -690,7 +690,7 @@ The number of manifest bytes that Kangal read.
 **Conditional:** only on a truncated manifest record
 
 The size of the manifest file in bytes. When the file grew during the read,
-it is the number of bytes that Kangal saw.
+it is the number of bytes that Kangal saw. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.manifest_truncated`
 
@@ -780,7 +780,7 @@ collection time with `collection time`.
 | `data.preferences_sha1` | SHA-1 of the bytes in `preferences_base64`, as lower-case hex |
 | `data.preferences_original_length` | The number of file bytes that Kangal read |
 | `data.parse_error` | The parse error text; only when the file did not parse |
-| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit |
+| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object. |
 | `data.preferences_truncated` | `true`; only when the file is larger than the read limit |
 | `data.skip_reason` | The read limit text; only when the file is larger than the read limit |
 | `data.evidence_partial` | `true`; only when the file is larger than the read limit |

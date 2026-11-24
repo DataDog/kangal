@@ -238,7 +238,7 @@ The number of file bytes that Kangal read; file metadata records only.
 
 **Source:** `Extensions.plist` file metadata
 
-The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only.
+The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.plist_truncated`
 

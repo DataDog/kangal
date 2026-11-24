@@ -162,7 +162,7 @@ All bytes of a plist that does not decode, in base64. A `file` record with a dec
 
 **Source:** Kangal derivation
 
-Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`.
+Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.skip_reason`
 

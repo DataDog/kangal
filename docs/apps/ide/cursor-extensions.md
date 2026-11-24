@@ -39,7 +39,7 @@ One record for each failed source. The run continues with the next source. Sourc
 - `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure or for a file above the read limit.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
-- `content_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. It is present only when `extensions.json` is larger than the read limit of 8 MiB.
+- `content_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. It is present only when `extensions.json` is larger than the read limit of 8 MiB. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 - `content_truncated`: `true` when `extensions.json` is larger than the read limit. `content_base64` then holds the first 8 MiB only.
 - `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
@@ -232,7 +232,7 @@ Present only when `package.json` is larger than the read limit of 8 MiB. The fir
 
 - `manifest_sha1`: the SHA-1 hex digest of the bytes that Kangal kept.
 - `manifest_original_length`: the number of bytes that Kangal kept.
-- `manifest_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. `manifest_file.logical_size` is the size from the `fstat`.
+- `manifest_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. `manifest_file.logical_size` is the size from the `fstat`. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 - `manifest_truncated`: `true`.
 - `skip_reason`: a sentence that gives the read limit.
 

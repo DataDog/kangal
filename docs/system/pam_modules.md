@@ -242,7 +242,7 @@ The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and thei
 
 **Source:** Read result
 
-On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. The value is the larger of the size from the `fstat` of the open file and the number of bytes that Kangal read. It is a lower limit: the file can be larger, because the file grew during the read and Kangal stopped the read at the limit. Compare it with `content_original_length` to know the minimum number of bytes that Kangal did not read.
+On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. The value is the larger of the size from the `fstat` of the open file and the number of bytes that Kangal read. It is a lower limit: the file can be larger, because the file grew during the read and Kangal stopped the read at the limit. Compare it with `content_original_length` to know the minimum number of bytes that Kangal did not read. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
 
 ### `data.rule_count`
 

@@ -244,7 +244,7 @@ Present when the `.bom` file of the name is a symbolic link or another non-regul
 
 **Source:** The target of the symbolic link, read without following it.
 
-On a `collection_error` record: the target of the symbolic link in the path of the source. On an `excluded_entry` record: the target of the excluded link. The field is absent when Kangal could not read the link.
+On a `collection_error` record: the target of the symbolic link in the path of the source. On an `excluded_entry` record: the target of the excluded link. The field is absent when Kangal could not read the link. This link text of a path component stays a plain key beside the file object, as the [shared section](../output/record-schema.md#file-metadata-object) says.
 
 ### `data.history_files_emitted`
 
