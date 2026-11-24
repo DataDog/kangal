@@ -78,15 +78,20 @@ func TestVSCodeExtensionsDoesNotFollowSymlinks(t *testing.T) {
 	exts, failed := splitExtensionRecords(recs)
 	data := exts[extDir].Data
 	text, _ := data["manifest_error"].(string)
-	if data == nil || data["evidence_partial"] != true || data["manifest_link_target"] != secret || !strings.HasPrefix(text, "read: ") || !strings.Contains(text, "symbolic link") {
-		t.Errorf("extension record = %v, want evidence_partial, manifest_link_target %s and a read manifest_error", data, secret)
+	if data == nil || data["evidence_partial"] != true || !strings.HasPrefix(text, "read: ") || !strings.Contains(text, "symbolic link") {
+		t.Errorf("extension record = %v, want evidence_partial and a read manifest_error", data)
 	}
-	if mode, _ := data["manifest_file_mode"].(string); !strings.HasPrefix(mode, "L") {
-		t.Errorf("manifest_file_mode = %v, want the Lstat mode of a symbolic link", data["manifest_file_mode"])
+	forbidStatKeys(t, data, "manifest_file_mode", "manifest_link_target")
+	if file := requireFileObject(t, data, "manifest_file", manifest, collection.FileSourceLstat); file["object_type"] != "symlink" || file["symlink_target"] != secret {
+		t.Errorf("manifest_file = %#v, want the Lstat object of a symbolic link to %s", file, secret)
 	}
 	idx := failed[index].Data
-	if idx == nil || idx["link_target"] != secretIndex || !strings.Contains(idx["error"].(string), "symbolic link") {
-		t.Errorf("index collection_error = %v, want link_target %s and a symbolic link error", idx, secretIndex)
+	if idx == nil || !strings.Contains(idx["error"].(string), "symbolic link") {
+		t.Errorf("index collection_error = %v, want a symbolic link error", idx)
+	}
+	forbidStatKeys(t, idx, "file_mode", "link_target")
+	if file := requireFileObject(t, idx, "file", index, collection.FileSourceLstat); file["object_type"] != "symlink" || file["symlink_target"] != secretIndex {
+		t.Errorf("index file = %#v, want the Lstat object of a symbolic link to %s", file, secretIndex)
 	}
 	if status["manifest_not_regular_skipped"] != 1 || status["manifest_errors"] != 0 || status["partial"] != true {
 		t.Errorf("status = %v, want manifest_not_regular_skipped 1, manifest_errors 0, partial true", status)
@@ -141,15 +146,21 @@ func TestVSCodeExtensionsDoesNotBlockOnFIFO(t *testing.T) {
 
 	exts, failed := splitExtensionRecords(res.recs)
 	data := exts[extDir].Data
-	if mode, _ := data["manifest_file_mode"].(string); data["evidence_partial"] != true || !strings.HasPrefix(mode, "p") {
-		t.Errorf("extension record = %v, want evidence_partial and a FIFO manifest_file_mode", data)
+	if data["evidence_partial"] != true {
+		t.Errorf("extension record = %v, want evidence_partial", data)
 	}
-	if _, ok := data["manifest_link_target"]; ok {
-		t.Errorf("extension record = %v, want no manifest_link_target for a FIFO", data)
+	forbidStatKeys(t, data, "manifest_file_mode", "manifest_link_target")
+	manifestFile := requireFileObject(t, data, "manifest_file", filepath.Join(extDir, "package.json"), collection.FileSourceLstat)
+	if _, ok := manifestFile["symlink_target"]; manifestFile["object_type"] != "fifo" || ok {
+		t.Errorf("manifest_file = %#v, want a FIFO object with no symlink_target", manifestFile)
 	}
 	idx := failed[index].Data
-	if mode, _ := idx["file_mode"].(string); idx == nil || !strings.HasPrefix(mode, "p") || !strings.Contains(idx["error"].(string), "not a regular file") {
-		t.Errorf("index collection_error = %v, want a FIFO file_mode and a not a regular file error", idx)
+	if idx == nil || !strings.Contains(idx["error"].(string), "not a regular file") {
+		t.Errorf("index collection_error = %v, want a not a regular file error", idx)
+	}
+	forbidStatKeys(t, idx, "file_mode")
+	if file := requireFileObject(t, idx, "file", index, collection.FileSourceLstat); file["object_type"] != "fifo" {
+		t.Errorf("index file = %#v, want a FIFO object", file)
 	}
 	if status["manifest_not_regular_skipped"] != 1 || status["partial"] != true {
 		t.Errorf("status = %v, want manifest_not_regular_skipped 1, partial true", status)
@@ -180,9 +191,15 @@ func TestVSCodeExtensionsKeepsPrefixOfLargeFiles(t *testing.T) {
 		data["evidence_partial"] != true || data["skip_reason"] == nil {
 		t.Errorf("extension record = %v, want the first 8 bytes, manifest_truncated, manifest_file_size 33 and evidence_partial", data)
 	}
+	if file := requireFileObject(t, data, "manifest_file", filepath.Join(extDir, "package.json"), collection.FileSourceFstat); file["object_type"] != "regular" || file["logical_size"] != int64(33) {
+		t.Errorf("manifest_file = %#v, want the fstat object of the regular file of 33 bytes", file)
+	}
 	idx := failed[index].Data
 	if idx == nil || idx["content_base64"] != base64.StdEncoding.EncodeToString([]byte(`[{"ident`)) || idx["content_truncated"] != true {
 		t.Errorf("index collection_error = %v, want the first 8 bytes and content_truncated", idx)
+	}
+	if file := requireFileObject(t, idx, "file", index, collection.FileSourceFstat); file["object_type"] != "regular" {
+		t.Errorf("index file = %#v, want the fstat object of a regular file", file)
 	}
 	if status["manifest_truncated_skipped"] != 1 || status["partial"] != true {
 		t.Errorf("status = %v, want manifest_truncated_skipped 1, partial true", status)
