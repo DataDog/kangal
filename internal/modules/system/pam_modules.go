@@ -76,7 +76,8 @@ type pamPolicyRoot struct {
 
 // pamModulesModule has two unexported seams for tests: the policy roots and
 // the module directories (a nil value means the production list), and
-// afterLstat, which runs between the lstat and the read of a policy file.
+// afterLstat, which runs between the lstat and the read (or the readlink) of
+// a policy entry.
 type pamModulesModule struct {
 	roots      []pamPolicyRoot
 	moduleDirs []string
@@ -396,6 +397,7 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 	hasContent := false
 	if lstatErr != nil {
 		r.readFailure(data, path, lstatErr)
+		data["file"] = collection.FileObjectNotObserved(path)
 	} else {
 		identity = pamIdentity(info)
 		// The object is the lstat of the entry, not of a descriptor.
@@ -403,13 +405,16 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 		switch {
 		case info.Mode()&fs.ModeSymlink != 0:
 			r.st.Add("policy_symlinks_count", 1)
+			if r.module.afterLstat != nil {
+				r.module.afterLstat(path)
+			}
 			target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, name, info)
+			options.SymlinkTargetError = collection.SymlinkTargetErrorText(readlinkErr, changed)
 			switch {
 			case changed != nil:
 				data["integrity_issues"] = []string{changed.Error()}
 				r.readFailure(data, path, changed)
 			case readlinkErr != nil:
-				options.SymlinkTargetError = readlinkErr.Error()
 				r.readFailure(data, path, readlinkErr)
 			default:
 				options.SymlinkTarget = target

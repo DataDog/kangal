@@ -1468,3 +1468,55 @@ func pamTestFile(t *testing.T, data map[string]any) map[string]any {
 	}
 	return file
 }
+
+// A policy link that is a different link after the lstat has a symlink object
+// with no target text and the reason "changed after lstat".
+func TestPamModulesPolicySymlinkChangedAfterLstat(t *testing.T) {
+	f := newPamFixture(t)
+	link := filepath.Join(f.policy, "linked")
+	if err := os.Symlink("/first/target", link); err != nil {
+		t.Fatal(err)
+	}
+	f.module.afterLstat = func(p string) {
+		if p != link {
+			return
+		}
+		replacement := filepath.Join(f.root, "replacement-link")
+		if err := os.Symlink("/second/target", replacement); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(replacement, p); err != nil {
+			t.Error(err)
+		}
+	}
+	res := f.collect()
+	d := res.file(t, "linked").Data
+	file, _ := d["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "changed policy link", file, "symlink_target", "symlink_target_error")
+	if file["object_type"] != "symlink" || file["symlink_target"] != nil || file["symlink_target_error"] != collection.SymlinkTargetChangedAfterLstat {
+		t.Errorf("file = %v, want a symlink object with symlink_target null and symlink_target_error %q", file, collection.SymlinkTargetChangedAfterLstat)
+	}
+	if d["read_error"] == nil || d["evidence_partial"] != true {
+		t.Errorf("read_error/evidence_partial = %v/%v", d["read_error"], d["evidence_partial"])
+	}
+}
+
+// A policy entry whose lstat fails has a not_observed file object.
+func TestPamModulesPolicyLstatFailureHasNotObservedFile(t *testing.T) {
+	f := newPamFixture(t)
+	conf := filepath.Join(f.root, strings.Repeat("n", 300))
+	f.module.roots = []pamPolicyRoot{{conf, 1, pamStyleConf}}
+	res := f.collect()
+	if res.err != nil || len(res.files) != 1 {
+		t.Fatalf("err = %v, policy file records = %d; want one record", res.err, len(res.files))
+	}
+	d := res.files[0].Data
+	file := pamTestFile(t, d)
+	assertSystemFileObjectKeys(t, "lstat failure", file)
+	if file["source"] != collection.FileSourceNotObserved || file["path"] != conf || file["inode"] != nil {
+		t.Errorf("file = %v, want a not_observed object of %s", file, conf)
+	}
+	if d["read_error"] == nil || d["evidence_partial"] != true {
+		t.Errorf("read_error/evidence_partial = %v/%v", d["read_error"], d["evidence_partial"])
+	}
+}

@@ -219,12 +219,12 @@ On `excluded_entry`: the text of the symbolic link in [`data.symlink_component`]
 
 **Source:** `stat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module link whose `readlink` failed has `symlink_target: null` and `symlink_target_error: "not read"`. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module link whose `readlink` failed has `symlink_target: null` and `symlink_target_error` with the `readlink` error text, or `"not read"` when Kangal did not try a `readlink`. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
 
-- `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` and `read_error`.
+- `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` with the `readlink` error and `read_error`. A policy link that is a different link after the `lstat` has `symlink_target: null`, `symlink_target_error: "changed after lstat"`, `read_error` and `integrity_issues`.
 - `fstat` for a module file: the descriptor that the shared SHA-1 service opened. This is also the source when the check of the service after the open failed.
 - `fstatat` for a module that is a symbolic link, a directory or another entry that is not a file: the `lstat` that the service made before it refused the path.
-- `not_observed` when Kangal has no metadata. A `pam_policy_file` record whose `lstat` failed has no `file` and has `read_error`.
+- `not_observed` when Kangal has no metadata. A `pam_policy_file` record whose `lstat` failed has a `not_observed` `file` and `read_error`.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 
