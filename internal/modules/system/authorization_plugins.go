@@ -920,8 +920,8 @@ func (w *authPluginsWalk) processEntry(ctx context.Context, dir authPluginsDir, 
 			w.stats.signingFailed++
 		}
 		data["signing_status"] = signing.status
-		// True only when the Apple anchor check ran and passed. Otherwise
-		// the record describes the codesign --display metadata.
+		// True only when the Apple anchor check ran and passed. When the
+		// check ran with another result, apple_signature_status holds it.
 		data["signing_verified"] = signing.verified
 		if signing.appleStatus != "" {
 			data["apple_signature_status"] = signing.appleStatus

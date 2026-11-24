@@ -294,7 +294,7 @@ error joined with a directory-integrity failure stays
 
 **Source:** Collector
 
-On every real bundle record. `true` only when Kangal ran the Apple anchor check (`codesign --verify` and `codesign --verify -R=anchor apple`) and the bundle passed it. Then `signing_status` is `signed-apple`. `false` on all other bundle records, including `signed-invalid`, unsigned and failed-inspection results. A `false` value tells you that the record describes the `codesign --display` metadata, which is not a cryptographic check. See [`data.signing_status`](#datasigning_status).
+On every real bundle record. `true` only when Kangal ran the Apple anchor check (`codesign --verify` and `codesign --verify -R=anchor apple`) and the bundle passed it. Then `signing_status` is `signed-apple`. `false` on all other bundle records, including `signed-invalid`, unsigned and failed-inspection results. A `false` value means that the bundle did not pass the Apple anchor check. When `apple_signature_status` is present, the check ran, and that key holds its result (for example `invalid` for a modified signature). When it is absent, the record has only the `codesign --display` metadata, which is not a cryptographic check. See [`data.signing_status`](#datasigning_status).
 
 ### `data.apple_signature_status`, `data.apple_signature_diagnostic`
 
