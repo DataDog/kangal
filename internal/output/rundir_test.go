@@ -13,7 +13,7 @@ import (
 func TestBaseDirName(t *testing.T) {
 	// A non-UTC zone proves that the name uses UTC.
 	start := time.Date(2026, 11, 16, 8, 38, 23, 0, time.FixedZone("CET", 3600))
-	if got, want := baseDirName(start, "Mert-MBP.local"), "20261116-073823-mert-mbp-kangal"; got != want {
+	if got, want := baseDirName(start, "Analyst-MBP.local"), "20261116-073823-analyst-mbp-kangal"; got != want {
 		t.Errorf("baseDirName() = %q, want %q", got, want)
 	}
 	if got, want := baseDirName(start, ""), "20261116-073823-kangal"; got != want {
@@ -27,12 +27,12 @@ func TestHostLabel(t *testing.T) {
 		host string
 		want string
 	}{
-		{name: "local suffix removed", host: "Mert-MBP.local", want: "mert-mbp"},
+		{name: "local suffix removed", host: "Analyst-MBP.local", want: "analyst-mbp"},
 		{name: "upper case local suffix removed", host: "HOST.LOCAL", want: "host"},
 		{name: "trailing root dot", host: "host.local.", want: "host"},
 		{name: "surrounding white space", host: " Host.local\n", want: "host"},
 		{name: "fqdn kept", host: "host1.corp.example.com", want: "host1.corp.example.com"},
-		{name: "spaces and symbols", host: "Mert's MacBook Pro", want: "mert-s-macbook-pro"},
+		{name: "spaces and symbols", host: "Analyst's MacBook Pro", want: "analyst-s-macbook-pro"},
 		{name: "path separators", host: "../evil/host", want: "evil-host"},
 		{name: "control bytes", host: "a\x00b\x1fc", want: "a-b-c"},
 		{name: "leading dash", host: "-host", want: "host"},
