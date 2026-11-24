@@ -207,8 +207,7 @@ True for the system directory; not signature verification.
 `true` for Apple's SIP-protected baseline
 (`/System/Library/CoreServices/SecurityAgentPlugins/`), `false` for the
 root-writable `/Library/Security/SecurityAgentPlugins/`. Location-based, not
-signature-based — check `signing_status` for the reported signing metadata,
-not a verified signature verdict.
+signature-based — check `signing_status` for the signing classification.
 
 ### `data.entry_type`
 
@@ -262,12 +261,23 @@ Kangal includes this field for non-bundle files and directories.
 
 Signing classification; only for real bundle directories.
 
-One of `signed-apple` (Apple platform signing leaf), `signed-third-party`
-(any other authority chain, e.g. Developer ID), `adhoc`, `unsigned`, or
-`signing-check-failed`. Strict enum for filtering; a signal, not a verdict.
-These statuses are **embedded signature metadata, not integrity verdicts**:
-`codesign --display` does not cryptographically verify the bundle, so a
-bundle modified after signing still reports the status it was signed with.
+One of `signed-apple` (Apple platform signing leaf that satisfies the Apple
+anchor), `signed-third-party` (any other authority chain, e.g. Developer ID),
+`adhoc`, `unsigned`, or `signing-check-failed`. Strict enum for filtering; a
+signal, not a verdict.
+`signed-apple` comes from `codesign --verify` and then
+`codesign --verify -R=anchor apple`. Kangal runs this check only when the
+leaf authority is `Apple Software Signing`, `macOS Software Signing` or
+`Software Signing` (exact match). `codesign --display` does not validate the
+chain, so a self-signed certificate can have one of these names. A bundle
+with such a name and a valid signature that does not satisfy the Apple anchor
+is `signed-third-party`. When the Apple anchor check failed, or the signature
+is not valid, the status is `signing-check-failed` and `signing_detail` has
+the reason. This failure does not set `evidence_partial`.
+The other statuses are **embedded signature metadata, not integrity
+verdicts**: `codesign --display` does not cryptographically verify the
+bundle, so a bundle modified after signing still reports the status it was
+signed with.
 `unsigned` is reported only when the codesign assessment itself said so; an
 error joined with a directory-integrity failure stays
 `signing-check-failed` with the full `signing_detail`.
@@ -276,7 +286,7 @@ error joined with a directory-integrity failure stays
 
 **Source:** Collector
 
-False on every real bundle record, including unsigned and failed-inspection results. This module does not do cryptographic signature verification.
+False on every real bundle record, including unsigned and failed-inspection results. It describes the `codesign --display` metadata. Only the `signed-apple` status uses a cryptographic check. See [`data.signing_status`](#datasigning_status).
 
 ### `data.signing_source`
 

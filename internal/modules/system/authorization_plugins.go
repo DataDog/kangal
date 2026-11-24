@@ -919,7 +919,7 @@ func (w *authPluginsWalk) processEntry(ctx context.Context, dir authPluginsDir, 
 			w.stats.signingFailed++
 		}
 		data["signing_status"] = signing.status
-		data["signing_verified"] = false // metadata inspection never performs cryptographic verification
+		data["signing_verified"] = false // describes the codesign --display metadata
 		if signing.source != "" {
 			data["signing_source"] = signing.source
 		}
@@ -1350,12 +1350,35 @@ func checkBundleSigning(ctx context.Context, handle collection.CodeSignHandle, p
 		s.status = signingFailed
 		s.detail = "codesign succeeded but reported no signing identity"
 	case isPlatformSigner(s.authorities):
-		s.status = signingApple
+		s.status, s.detail = verifyPlatformBundle(ctx, handle, path)
 	default:
 		s.status = signingThirdParty
 	}
 	log.Debug().Err(err).Str("path", path).Str("signing_status", s.status).Str("signing_detail", s.detail).Msg("authorization_plugins: bundle signing metadata inspected")
 	return s
+}
+
+// verifyPlatformBundle checks a platform leaf name with codesign --verify
+// -R=anchor apple, because a self-signed certificate can have any name. A
+// valid signature without the Apple anchor is third-party. A check that
+// failed is enrichment (R20) and never gives signed-apple.
+func verifyPlatformBundle(ctx context.Context, handle collection.CodeSignHandle, path string) (status, detail string) {
+	verified, err := handle.VerifyAppleBundle(ctx, path)
+	switch {
+	case serviceResultError(err, verified.Error) != nil:
+		return signingFailed, "Apple anchor verification: " + serviceResultError(err, verified.Error).Error()
+	case isVerifiedApple(verified):
+		return signingApple, ""
+	case verified.Status == "non_apple":
+		return signingThirdParty, ""
+	default:
+		return signingFailed, fmt.Sprintf("Apple anchor verification: status %s: %s", verified.Status, verified.Diagnostic)
+	}
+}
+
+// isVerifiedApple reports a valid signature that satisfies the Apple anchor.
+func isVerifiedApple(result collection.AppleSignatureResult) bool {
+	return result.SignatureValid != nil && *result.SignatureValid && result.AppleAnchor != nil && *result.AppleAnchor
 }
 
 // platformSigningLeaves holds Apple's full platform leaf authority names

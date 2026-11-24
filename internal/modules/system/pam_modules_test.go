@@ -102,10 +102,13 @@ func pamTestSum(raw []byte) string {
 }
 
 // pamTestSign is a code-signing handle for module files. The result func
-// gives the answer for a path.
+// gives the answer for a path. The verify func gives the Apple anchor
+// answer; without it, every file passes the Apple anchor check.
 type pamTestSign struct {
 	inspected []string
+	verified  []string
 	result    func(path string) (collection.CodeSignResult, error)
+	verify    func(path string) (collection.AppleSignatureResult, error)
 }
 
 var pamPlatformChain = []string{"macOS Software Signing", "Apple Code Signing Certification Authority", "Apple Root CA"}
@@ -124,6 +127,19 @@ func (*pamTestSign) InspectBundle(context.Context, string) (collection.CodeSignR
 
 func (*pamTestSign) VerifyAppleBundle(context.Context, string) (collection.AppleSignatureResult, error) {
 	return collection.AppleSignatureResult{}, errors.New("unexpected Apple verification call")
+}
+
+func (h *pamTestSign) VerifyAppleFile(_ context.Context, reference collection.FileReference) (collection.AppleSignatureResult, error) {
+	h.verified = append(h.verified, reference.Path)
+	if h.verify != nil {
+		return h.verify(reference.Path)
+	}
+	return pamVerifiedApple(), nil
+}
+
+func pamVerifiedApple() collection.AppleSignatureResult {
+	valid, anchor := true, true
+	return collection.AppleSignatureResult{Status: "apple", SignatureValid: &valid, AppleAnchor: &anchor, Source: "fixture"}
 }
 
 // pamFixture is a policy directory and two module directories in a temp
@@ -331,6 +347,7 @@ func TestPamModulesParseLines(t *testing.T) {
 			[]string{"auth required pam_a.so arg", "session required pam_b.so"}, []int{1, 4}, []int{3, 1},
 			[]string{"auth required \\\n  pam_a.so \\\n  arg", "session required pam_b.so"}},
 		{"continuation at end of file", "auth required pam_a.so \\", []string{"auth required pam_a.so \\"}, []int{1}, []int{1}, []string{"auth required pam_a.so \\"}},
+		{"continuation and line feed at end of file", "a \\\n", []string{"a"}, []int{1}, []int{1}, []string{"a \\"}},
 		{"continuation after white space", "auth required \\  \n pam_a.so\n", []string{"auth required pam_a.so"}, []int{1}, []int{2}, []string{"auth required \\  \n pam_a.so"}},
 		{"blank line ends a continuation", "auth required \\\n\nsession required pam_b.so\n",
 			[]string{"auth required", "session required pam_b.so"}, []int{1, 3}, []int{2, 1}, []string{"auth required \\\n", "session required pam_b.so"}},
@@ -759,6 +776,9 @@ func TestPamModulesFileGrowingDuringReadKeepsItsBytes(t *testing.T) {
 	if d["content_truncated"] != true || d["evidence_partial"] != true || d["content_original_length"] != len(content) || d["content_sha1"] != pamTestSum([]byte(content)) {
 		t.Errorf("content_truncated/evidence_partial/length/sha1 = %v/%v/%v/%v", d["content_truncated"], d["evidence_partial"], d["content_original_length"], d["content_sha1"])
 	}
+	if d["content"] != content {
+		t.Errorf("content = %q, want the text that Kangal read %q", d["content"], content)
+	}
 	if len(res.rules) != 1 || d["rule_count"] != 1 {
 		t.Errorf("rules = %d, want the one line that Kangal read", len(res.rules))
 	}
@@ -788,8 +808,11 @@ func TestPamModulesEnrichmentFailuresAreNotPartial(t *testing.T) {
 		t.Errorf("sha1_error/sha1 = %v/%v", ok["sha1_error"], ok["sha1"])
 	}
 	signing, _ := ok["signing"].(map[string]any)
-	if signing["error"] != "fixture signing failure" || signing["signed"] != false {
+	if signing["error"] != "fixture signing failure" {
 		t.Errorf("signing = %v", signing)
+	}
+	if _, present := signing["signed"]; present {
+		t.Error("signed is present when the signing check failed")
 	}
 	if _, present := signing["adhoc"]; present {
 		t.Error("adhoc is present when the signing check failed")
@@ -1077,6 +1100,64 @@ func TestPamModulesFailedObservationIsCountedOnce(t *testing.T) {
 		t.Errorf("referenced/references = %v/%v, want the rule", d["referenced"], d["references"])
 	}
 	pamWantStatus(t, res.status, map[string]any{"modules_unreferenced_count": 0})
+}
+
+// A self-signed certificate can have a platform leaf name. platform_signed
+// comes from the Apple anchor check, not from the displayed name.
+func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
+	valid, notAnchored := true, false
+	selfSigned := collection.AppleSignatureResult{Status: "non_apple", SignatureValid: &valid, AppleAnchor: &notAnchored}
+	tests := []struct {
+		name     string
+		verify   func(string) (collection.AppleSignatureResult, error)
+		platform any
+		present  bool
+		issues   int
+	}{
+		{"verified Apple file", func(string) (collection.AppleSignatureResult, error) { return pamVerifiedApple(), nil }, true, true, 0},
+		{"self-signed platform leaf name", func(string) (collection.AppleSignatureResult, error) { return selfSigned, nil }, false, true, 0},
+		{"verification failed", func(string) (collection.AppleSignatureResult, error) {
+			return collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}, errors.New("fixture verify timeout")
+		}, nil, false, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPamFixture(t)
+			module := f.lib("pam_x.so.2")
+			f.sign.result = func(string) (collection.CodeSignResult, error) {
+				return collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Source: "fixture"}, nil
+			}
+			f.sign.verify = test.verify
+			res := f.collect()
+			if res.err != nil {
+				t.Fatal(res.err)
+			}
+			d := res.module(t, module).Data
+			if got, present := d["platform_signed"]; present != test.present || got != test.platform {
+				t.Errorf("platform_signed = %v (present %v), want %v (present %v)", got, present, test.platform, test.present)
+			}
+			if !reflect.DeepEqual(d["signing"].(map[string]any)["authorities"], []string{"Software Signing"}) {
+				t.Errorf("signing = %v, want the displayed authorities", d["signing"])
+			}
+			if !slices.Equal(f.sign.verified, []string{module}) {
+				t.Errorf("verified = %v, want %v", f.sign.verified, module)
+			}
+			pamWantStatus(t, res.status, map[string]any{"enrichment_failed_count": test.issues, "partial": false})
+		})
+	}
+}
+
+// A third-party leaf name is not Apple, so it needs no anchor check.
+func TestPamModulesThirdPartyLeafSkipsAppleAnchor(t *testing.T) {
+	f := newPamFixture(t)
+	module := f.lib("pam_x.so.2")
+	f.sign.result = func(string) (collection.CodeSignResult, error) {
+		return collection.CodeSignResult{Signed: true, Authorities: []string{"Developer ID Application: Example (TEAM123456)"}}, nil
+	}
+	res := f.collect()
+	if d := res.module(t, module).Data; d["platform_signed"] != false || len(f.sign.verified) != 0 {
+		t.Errorf("platform_signed = %v, verified = %v", d["platform_signed"], f.sign.verified)
+	}
 }
 
 // codesign exits 1 with "code object is not signed at all" for a file without

@@ -325,3 +325,10 @@ func (*testCodeSignHandle) VerifyAppleBundle(ctx context.Context, _ string) (App
 	}
 	return AppleSignatureResult{Status: "unknown"}, nil
 }
+
+func (*testCodeSignHandle) VerifyAppleFile(ctx context.Context, _ FileReference) (AppleSignatureResult, error) {
+	if err := ctx.Err(); err != nil {
+		return AppleSignatureResult{}, err
+	}
+	return AppleSignatureResult{Status: "unknown"}, nil
+}

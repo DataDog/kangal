@@ -76,11 +76,14 @@ func usePolicyPlist(t *testing.T, content string) {
 }
 
 // authTestHandles builds enrichment handles whose shared code-signing
-// service returns result/err for every bundle inspection.
+// service returns result/err for every bundle inspection. Every bundle
+// passes the Apple anchor check unless a test sets AppleResult.
 func authTestHandles(result collection.CodeSignResult, err error) *systemTestEnrichmentHandles {
 	handles := newSystemTestEnrichmentHandles()
 	handles.CodeSign.BundleResult = result
 	handles.CodeSign.BundleErr = err
+	valid, anchored := true, true
+	handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "apple", SignatureValid: &valid, AppleAnchor: &anchored}
 	return handles
 }
 
@@ -288,19 +291,29 @@ func TestAuthPlugins_Canceled(t *testing.T) {
 
 func TestAuthPlugins_SigningStatusCases(t *testing.T) {
 	appleChain := []string{"Software Signing", "Apple Code Signing Certification Authority", "Apple Root CA"}
+	valid, anchored, notAnchored := true, true, false
+	appleVerified := collection.AppleSignatureResult{Status: "apple", SignatureValid: &valid, AppleAnchor: &anchored}
+	selfSigned := collection.AppleSignatureResult{Status: "non_apple", SignatureValid: &valid, AppleAnchor: &notAnchored}
+	verifyFailed := collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}
 	cases := []struct {
 		name       string
 		result     collection.CodeSignResult
 		err        error
+		apple      collection.AppleSignatureResult
+		appleErr   error
 		wantStatus string
 	}{
-		{"adhoc", collection.CodeSignResult{Identifier: "com.test.adhoc", Adhoc: true}, nil, signingAdhoc},
-		{"unsigned", collection.CodeSignResult{}, errors.New("test.bundle: code object is not signed at all"), signingUnsigned},
-		{"check failure", collection.CodeSignResult{}, errors.New("test.bundle: bundle format unrecognized"), signingFailed},
-		{"bare Apple platform leaf", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, signingApple},
+		{"adhoc", collection.CodeSignResult{Identifier: "com.test.adhoc", Adhoc: true}, nil, appleVerified, nil, signingAdhoc},
+		{"unsigned", collection.CodeSignResult{}, errors.New("test.bundle: code object is not signed at all"), appleVerified, nil, signingUnsigned},
+		{"check failure", collection.CodeSignResult{}, errors.New("test.bundle: bundle format unrecognized"), appleVerified, nil, signingFailed},
+		{"bare Apple platform leaf", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, appleVerified, nil, signingApple},
+		// A self-signed certificate can have a platform leaf name. Only the
+		// Apple anchor check gives signed-apple.
+		{"self-signed platform leaf name", collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Identifier: "com.evil.auth"}, nil, selfSigned, nil, signingThirdParty},
+		{"Apple anchor check failed", collection.CodeSignResult{Signed: true, Authorities: appleChain, Identifier: "com.apple.test"}, nil, verifyFailed, errors.New("fixture verify timeout"), signingFailed},
 		// An attacker-controlled leaf CN ending in "Software Signing" must not
 		// classify as Apple: the match is exact, never substring/suffix.
-		{"attacker suffix lookalike", collection.CodeSignResult{Signed: true, Authorities: []string{"Evil Software Signing", "Evil CA"}, Identifier: "com.evil.auth"}, nil, signingThirdParty},
+		{"attacker suffix lookalike", collection.CodeSignResult{Signed: true, Authorities: []string{"Evil Software Signing", "Evil CA"}, Identifier: "com.evil.auth"}, nil, appleVerified, nil, signingThirdParty},
 	}
 
 	for _, tc := range cases {
@@ -308,6 +321,7 @@ func TestAuthPlugins_SigningStatusCases(t *testing.T) {
 			thirdParty, _ := useFixtureDirs(t)
 			writeBundle(t, thirdParty, "Test")
 			handles := authTestHandles(tc.result, tc.err)
+			handles.CodeSign.AppleResult, handles.CodeSign.AppleErr = tc.apple, tc.appleErr
 
 			plugins := pluginRecords(collectWithHandles(t, handles))
 			if len(plugins) != 1 {

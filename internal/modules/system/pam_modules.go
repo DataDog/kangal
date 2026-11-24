@@ -465,6 +465,9 @@ func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, d
 		return raw, true
 	case errors.As(err, &truncated):
 		safefile.AddTruncatedBytes(data, "content", truncated)
+		if utf8.Valid(truncated.Raw) {
+			data["content"] = string(truncated.Raw)
+		}
 		r.readFailure(data, path, err)
 		return truncated.Raw, true
 	default:
@@ -807,15 +810,44 @@ func (r *pamRun) moduleData(ctx context.Context, path string, e *pamModuleEntry)
 	signing := info.toMap()
 	if info.Error == "" {
 		signing["adhoc"] = result.Adhoc
+	} else {
+		// A failed check does not show that the file has no signature.
+		delete(signing, "signed")
 	}
 	data["signing"] = signing
-	if len(result.Authorities) > 0 {
-		data["platform_signed"] = isPlatformSigner(result.Authorities)
-	}
 	if info.Error != "" {
 		r.enrichmentFailed(path, errors.New(info.Error))
 	}
+	if len(result.Authorities) > 0 {
+		platform, known, err := r.platformSigned(ctx, reference, result.Authorities)
+		if err != nil {
+			return nil, collection.FileIdentity{}, err
+		}
+		if known {
+			data["platform_signed"] = platform
+		}
+	}
 	return data, reference.Identity, nil
+}
+
+// platformSigned does not trust the displayed leaf name alone, because a
+// self-signed certificate can have any name. A platform leaf name must also
+// pass codesign --verify -R=anchor apple. A failed verification is enrichment
+// (R20): it gives an issue, does not set partial, and leaves the value
+// unknown.
+func (r *pamRun) platformSigned(ctx context.Context, reference collection.FileReference, authorities []string) (platform, known bool, err error) {
+	if !isPlatformSigner(authorities) {
+		return false, true, nil
+	}
+	verified, verifyErr := r.sign.VerifyAppleFile(ctx, reference)
+	if collection.CancelledFailure(ctx, verifyErr) {
+		return false, false, context.Cause(ctx)
+	}
+	if failure := serviceResultError(verifyErr, verified.Error); failure != nil {
+		r.enrichmentFailed(reference.Path, failure)
+		return false, false, nil
+	}
+	return isVerifiedApple(verified), true, nil
 }
 
 // pamLine is one logical line of a policy file: the text that OpenPAM
@@ -874,7 +906,13 @@ func parsePamLines(content []byte) []pamLine {
 		}
 		if ch == -1 {
 			trim()
-			if len(buf) > 0 {
+			switch {
+			case len(buf) == 0:
+			case lineStart == len(content):
+				// The file ends with the line feed of a continuation, so no
+				// physical line follows it.
+				emit(len(content)-1, lineNo-1)
+			default:
 				emit(len(content), lineNo)
 			}
 			return lines

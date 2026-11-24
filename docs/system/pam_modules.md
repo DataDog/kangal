@@ -50,7 +50,7 @@ Full Disk Access was not necessary on the tested host.
 - **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
 - **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
 - **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false` loads code from a place that root can change, for example `/usr/local/lib/pam`. An absolute module path in `/usr/lib/pam` has `module_in_standard_directory: true`. The stock rules use bare names, so an absolute path is unusual but is not a lead alone.
-- **Signing.** A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
+- **Signing.** Read `signing.error` first. When it is present, the check failed, and `signing.signed` and `signing.adhoc` are absent. A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. `platform_signed` comes from `codesign --verify -R=anchor apple`, not from the authority names. A self-signed certificate can have the name `Software Signing`. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
 - **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
 - **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
 - **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
@@ -60,7 +60,7 @@ Full Disk Access was not necessary on the tested host.
 | Observation | Suggests | Does not prove |
 |---|---|---|
 | A rule loads a module from outside `/usr/lib/pam`. | An unusual module location. | Who added it, and that a process loaded it. |
-| A loaded module is not Apple platform signed, is ad hoc signed or has no signature. | A third-party or planted module. | That a process loaded it. |
+| A loaded module has `platform_signed: false` (it does not satisfy `codesign --verify -R=anchor apple`), is ad hoc signed or has no signature. | A third-party or planted module. | That a process loaded it. |
 | A control flag that skips authentication. | A weakened service. | The intent. Kangal does not compute the effective chain. |
 | `sudo_local` has `pam_tid.so`. | Touch ID for `sudo` is on. | Who enabled it. |
 | A module is staged and unreferenced. | A module that is ready for use. | That a rule ever used it. |
@@ -212,7 +212,7 @@ The service name. A `pam_policy_file` record for a `pam_conf` file has no `servi
 
 **Source:** `stat` file mode
 
-`regular`, `symlink`, `directory`, `fifo`, `socket` or `other`. On a `pam_module` record, it is absent when Kangal cannot observe the file.
+`regular`, `symlink`, `directory`, `fifo`, `socket` or `other`. On a `pam_module` record, it is absent when Kangal cannot observe the file. On a `pam_policy_file` record, it is absent when the `lstat` failed. That record has no `metadata` and has `read_error`.
 
 ### `data.symlink_target`
 
@@ -230,7 +230,19 @@ File metadata: `source`, `device`, `inode`, `stat_generation`, `write_generation
 
 **Source:** Policy file bytes
 
-The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. If the file grew while Kangal read it, the keys hold the bytes that Kangal read, `content_truncated` is `true`, `content_file_size` gives the size, and the record is partial.
+The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. If the file grew while Kangal read it, the keys hold the bytes that Kangal read: `content` (when these bytes are valid UTF-8), `content_base64`, `content_sha1` and `content_original_length`. The record then also has [`content_truncated`](#datacontent_truncated) and [`content_file_size`](#datacontent_file_size), and it is partial.
+
+### `data.content_truncated`
+
+**Source:** Read result
+
+`true` when the file grew after the `lstat` or during the read. The content keys hold only the bytes that Kangal read. The record has `evidence_partial: true` and `skip_reason`. The key is absent on a file that Kangal read whole.
+
+### `data.content_file_size`
+
+**Source:** Read result
+
+On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. Compare it with `content_original_length` to know how many bytes Kangal did not read.
 
 ### `data.rule_count`
 
@@ -418,13 +430,13 @@ The SHA-1 of the whole module file. A symbolic link and a directory or other ent
 
 **Source:** `codesign` display through the shared code-signing service
 
-An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. It is absent when the check failed. A file with no signature has `signed: false` and `adhoc: false`, and has no `error`. Apple platform modules have no `team_id`. A symbolic link and a directory or other entry that is not a file have no `signing`. A failed check has `error` and does not set `partial`.
+An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. `signed` and `adhoc` are absent when the check failed, because a failed check does not show that the file has no signature. A file with no signature has `signed: false` and `adhoc: false`, and has no `error`. Apple platform modules have no `team_id`. A symbolic link and a directory or other entry that is not a file have no `signing`. A failed check has `error` and does not set `partial`.
 
 ### `data.platform_signed`
 
-**Source:** Derived: first authority
+**Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
 
-`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing`. The match is exact. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
+`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display` and the chain is not validated there, so a self-signed certificate can have one of these names. Such a file is `false`. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. When the Apple anchor check failed, for example on a timeout, the key is absent. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
 
 ### `data.policy_roots_count`
 
