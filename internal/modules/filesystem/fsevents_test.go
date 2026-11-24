@@ -304,6 +304,13 @@ func TestMultiMemberJournalRecords(t *testing.T) {
 		t.Errorf("status/pages/events = %#v/%d/%d, want two members, pages, and events",
 			status.Data, len(byKind["journal_page"]), len(byKind["fsevent"]))
 	}
+	// The journal path is a string, so its key does not end in _file.
+	for _, page := range byKind["journal_page"] {
+		file, _ := page.Data["file"].(map[string]any)
+		if _, old := page.Data["journal_file"]; old || page.Data["journal_path"] != file["path"] {
+			t.Errorf("journal_page journal_path, journal_file = %v, %v; want journal_path %v and no journal_file", page.Data["journal_path"], page.Data["journal_file"], file["path"])
+		}
+	}
 }
 
 func TestJournalLogs(t *testing.T) {
@@ -431,7 +438,7 @@ func TestStoreMetadata(t *testing.T) {
 		t.Errorf("event_id_hex = %v, want 0xFEDCBA9876543210", got)
 	}
 	for _, key := range []string{
-		"journal_file", "journal_name", "source_modified_time", "filename",
+		"journal_file", "journal_path", "journal_name", "source_modified_time", "filename",
 		"source_type", "event_id", "event_id_decimal",
 	} {
 		if _, exists := event.Data[key]; exists {
@@ -480,7 +487,7 @@ func TestStoreMetadata(t *testing.T) {
 		header["extra_flags"] != byte(2) || header["os"] != byte(19) {
 		t.Errorf("gzip member header = %#v, want fixed fixture metadata", header)
 	}
-	for _, key := range []string{"source_type", "journal_file", "journal_name", "source_modified_time"} {
+	for _, key := range []string{"source_type", "journal_file", "journal_path", "journal_name", "source_modified_time"} {
 		if _, exists := member.Data[key]; exists {
 			t.Errorf("gzip_member contains duplicate provenance key %q", key)
 		}

@@ -80,13 +80,13 @@ func (s *downloadsState) logFailure(path, stage string, err error) {
 // root, a profile directory or a History database that Kangal could not
 // acquire or open. The collection_error record has the account, the
 // chrome_profile and, for a refused symlink path component of any stage,
-// refused_component. A source_evidence record keeps the evidence after the
+// refused_component_file. A source_evidence record keeps the evidence after the
 // collection_error record. It returns only a sink error.
 func (s *downloadsState) sourceFailure(info profileInfo, path, stage string, err error, evidence map[string]any) error {
 	s.logFailure(path, stage, err)
 	fields := map[string]any{"chrome_profile": map[string]any{"directory": info.profileName, "browser": info.browserName}}
-	if refused := refusedComponent(err); refused != nil {
-		fields["refused_component"] = refused
+	if refused := refusedComponentFile(err); refused != nil {
+		fields["refused_component_file"] = refused
 	}
 	if e := s.st.Fail(collection.Failure{Source: path, Path: path, Stage: stage, Err: err, Username: info.username, Fields: fields}); e != nil {
 		return e
@@ -118,11 +118,11 @@ func (s *downloadsState) schemaIssue(info profileInfo, path string, err error, e
 // acquisition data or the table. It does nothing when evidence is nil. It
 // returns only a sink error.
 func (s *downloadsState) evidenceRecord(info profileInfo, path, stage string, err error, evidence map[string]any) error {
-	if refused := refusedComponent(err); refused != nil {
+	if refused := refusedComponentFile(err); refused != nil {
 		if evidence == nil {
 			evidence = map[string]any{}
 		}
-		evidence["refused_component"] = refused
+		evidence["refused_component_file"] = refused
 	}
 	if evidence == nil {
 		return nil
@@ -149,16 +149,19 @@ func acquisitionEvidence(acquired map[string]any) map[string]any {
 	return map[string]any{"acquisition": acquired}
 }
 
-// refusedComponent returns the evidence of a path component that is a
-// symlink, which Kangal did not follow, or nil for another error. file is
-// the file object of the fstatat of the link, with the link target.
-func refusedComponent(err error) map[string]any {
+// refusedComponentFile returns the file object of a path component that is
+// a symlink, which Kangal did not follow, or nil for another error. It is
+// the fstatat of the link, with the link target.
+func refusedComponentFile(err error) map[string]any {
 	var link *collection.FileSymlinkError
 	if !errors.As(err, &link) {
 		return nil
 	}
-	file := downloadFileObject(link.Component, link.Identity, collection.FileObjectOptions{SymlinkTarget: link.Target})
-	return map[string]any{"path": link.Component, "file": file, "target_followed": false}
+	options := collection.FileObjectOptions{SymlinkTarget: link.Target}
+	if link.Target == "" {
+		options.SymlinkTargetError = collection.SymlinkTargetNotRead
+	}
+	return downloadFileObject(link.Component, link.Identity, options)
 }
 
 // excludedProfileSymlink records one symlinked profile directory, which
@@ -192,7 +195,7 @@ func (s *downloadsState) excludedLinks(info profileInfo, source string, acquired
 			continue
 		}
 		fields := chromeProfileFields(info)
-		for _, key := range []string{"post_readlink_file", "target_followed"} {
+		for _, key := range []string{"post_read_file", "target_followed"} {
 			fields[key] = evidence[key]
 		}
 		file, _ := evidence["file"].(map[string]any)
@@ -323,10 +326,10 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 // downloadsProfileLink returns the evidence of the profile entry name of dir
 // that the listing showed as a symbolic link. file is the file object of
 // the fstatat of the entry (a not_observed object when it failed), and
-// post_readlink_file is the fstatat after the Readlink, or nil.
+// post_read_file is the fstatat after the Readlink, or nil.
 func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) (string, error)) (map[string]any, error) {
 	path := filepath.Join(dir.Name(), name)
-	evidence := map[string]any{"target_followed": false, "file": collection.FileObjectNotObserved(path), "post_readlink_file": nil, "target_association_unknown": true}
+	evidence := map[string]any{"target_followed": false, "file": collection.FileObjectNotObserved(path), "post_read_file": nil, "target_association_unknown": true}
 	st, err := downloadStat(dir, name)
 	if err == nil {
 		if downloadIdentity(st).Mode&unix.S_IFMT != unix.S_IFLNK {
@@ -343,7 +346,7 @@ func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) 
 
 // downloadsLinkObservation returns the evidence of the symbolic link name
 // of dir, whose fstatat is st: file is its file object with the link
-// target, and post_readlink_file is the fstatat after the Readlink, or nil
+// target, and post_read_file is the fstatat after the Readlink, or nil
 // when it failed.
 func downloadsLinkObservation(dir *os.File, name string, st unix.Stat_t, readlink func(int, string) (string, error)) (map[string]any, error) {
 	path := filepath.Join(dir.Name(), name)
@@ -352,10 +355,11 @@ func downloadsLinkObservation(dir *os.File, name string, st unix.Stat_t, readlin
 	if readErr != nil {
 		options.SymlinkTargetError = readErr.Error()
 	}
-	evidence := map[string]any{"target_followed": false, "file": downloadStatObject(path, st, options), "post_readlink_file": nil}
+	evidence := map[string]any{"target_followed": false, "file": downloadStatObject(path, st, options), "post_read_file": nil}
 	afterStat, statErr := downloadStat(dir, name)
 	if statErr == nil {
-		evidence["post_readlink_file"] = downloadStatObject(path, afterStat, collection.FileObjectOptions{})
+		// The link text is in file; this stat does not read it again.
+		evidence["post_read_file"] = downloadStatObject(path, afterStat, collection.FileObjectOptions{SymlinkTargetError: collection.SymlinkTargetNotRead})
 	}
 	err := errors.Join(readErr, statErr)
 	id, after := downloadIdentity(st), downloadIdentity(afterStat)

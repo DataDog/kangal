@@ -76,7 +76,7 @@ source, and `data.error` is `<stage>: <error text>`. The stage is
 `browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
 `sqlite_integrity`. The status record has a `source_errors` entry under the
 same path. `username` is the account of the home. The record also has
-`data.chrome_profile`, and `data.refused_component` when a path component of
+`data.chrome_profile`, and `data.refused_component_file` when a path component of
 the source is a symlink that Kangal did not follow, at any stage.
 
 ### `source_evidence`
@@ -107,7 +107,7 @@ There is also one record for each `History` path or `-wal`, `-shm` or
 by design, and does not read its target. The record does not set `partial`,
 and it counts in `symlinks_excluded`. It has `data.path`, `data.reason`
 (`symlink not followed`), `data.file` (the link, with its `symlink_target`),
-`data.post_readlink_file`, `data.target_followed` (`false`) and
+`data.post_read_file`, `data.target_followed` (`false`) and
 `data.chrome_profile`. A `History` link stops the read of that profile. Kangal
 does not copy a sidecar link, and reads the database without it. The
 acquisition entry of the link has `excluded_reason`. A link that changes while
@@ -525,11 +525,11 @@ False for rejected symlink or non-regular source
 `symlink not followed` for a stable symbolic link that Kangal excluded by
 design. The same path has an `excluded_entry` record.
 
-### `data.acquisition.files.<name>.post_readlink_file`
+### `data.acquisition.files.<name>.post_read_file`
 
 **Source:** `fstatat` of the link after the link-text read
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`; the link text is in `file`
 
 ### `data.acquisition.files.<name>.target_association_unknown`
 
@@ -586,11 +586,11 @@ False; link target content was not read
 
 The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink before the link-text read through the enumerated directory descriptor. Its `symlink_target` is the recorded link text, or `null` when unavailable. When the initial observation is unavailable, the object has source `not_observed`. Kangal does not read the target content.
 
-### `data.post_readlink_file`
+### `data.post_read_file`
 
 **Source:** `fstatat` of the profile link after the link-text read
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. A change between `data.file` and this object can prevent association with the original entry.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`. A change between `data.file` and this object can prevent association with the original entry.
 
 ### `data.target_association_unknown`
 
@@ -616,17 +616,11 @@ Table whose schema, query, or count failed
 
 Missing association key required to join the table; unassociated rows are visible
 
-### `data.refused_component`
+### `data.refused_component_file`
 
-**Source:** Refused source-path component, on `collection_error` and `source_evidence`
+**Source:** `fstatat` of the refused link, on `collection_error` and `source_evidence`
 
-Full source link `path`, `file` and `target_followed=false`; no target read. It comes for every failed stage whose error is a refused symlink component
-
-### `data.refused_component.file`
-
-**Source:** `fstatat` of the refused link
-
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused path component, with source `fstatat`. Its `symlink_target` is the recorded link text, or `null` when unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused source-path component, with source `fstatat`. Its `path` is the link path at which the source open stopped. Its `symlink_target` is the recorded link text; when Kangal has no link text, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. Kangal does not follow the link or read its target. It comes for every failed stage whose error is a refused symlink component
 
 For every source BLOB container, `value`, `hex`, and `base64` are strings and
 `length` is an integer number. `value` is a JSON string conversion; `hex` and
@@ -651,18 +645,6 @@ Entries for discovered `start_time`, `end_time`, and `last_access_time`
 **Source:** Companion query failure
 
 Error for the affected table
-
-### `data.refused_component.path`
-
-**Source:** Refused path component
-
-Link path at which source opening stopped
-
-### `data.refused_component.target_followed`
-
-**Source:** Safe source open
-
-False
 
 ### `data.timestamps.start_time.value`
 

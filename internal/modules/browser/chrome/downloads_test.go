@@ -330,7 +330,7 @@ func TestChromeDownloadsProfileLinkFailuresRetainObservations(t *testing.T) {
 					t.Fatalf("profile link uncertainty wrong: %v", d)
 				}
 				if scenario == "before stat failure" {
-					if file, _ := d["file"].(map[string]any); readCalled || file["source"] != collection.FileSourceNotObserved || d["post_readlink_file"] != nil {
+					if file, _ := d["file"].(map[string]any); readCalled || file["source"] != collection.FileSourceNotObserved || d["post_read_file"] != nil {
 						t.Fatal("failed before-stat invented observations")
 					}
 				} else if !readCalled || !sameDownloadFile(d["file"], initial) {
@@ -341,13 +341,13 @@ func TestChromeDownloadsProfileLinkFailuresRetainObservations(t *testing.T) {
 				}
 				dFile, _ := d["file"].(map[string]any)
 				target, _ := dFile["symlink_target"].(string)
-				if scenario == "stable" && (!sameDownloadFile(d["post_readlink_file"], initial) || target != "original-not-read") {
+				if scenario == "stable" && (!sameDownloadFile(d["post_read_file"], initial) || target != "original-not-read") {
 					t.Fatal("stable link evidence lost")
 				}
-				if scenario == "replacement" && (sameDownloadFile(d["post_readlink_file"], initial) || target != "replacement-not-read") {
+				if scenario == "replacement" && (sameDownloadFile(d["post_read_file"], initial) || target != "replacement-not-read") {
 					t.Fatal("replacement observations conflated")
 				}
-				if scenario == "after stat failure" && (d["post_readlink_file"] != nil || target != "original-not-read") {
+				if scenario == "after stat failure" && (d["post_read_file"] != nil || target != "original-not-read") {
 					t.Fatal("read prefix lost on failed after-stat")
 				}
 			}
@@ -640,7 +640,7 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 				}
 				file := browsertest.RequireFileObject(t, entry["file"], link, collection.FileSourceFstatat, "symlink")
 				browsertest.RequireNoKeys(t, entry, "identity", "identity_after", "symlink_target")
-				if !sameDownloadFile(file, before) || !sameDownloadFile(entry["post_readlink_file"], after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
+				if !sameDownloadFile(file, before) || !sameDownloadFile(entry["post_read_file"], after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
 					t.Fatalf("link observations conflated: %v", entry)
 				}
 				want := "original-not-read"
@@ -1184,12 +1184,8 @@ func TestChromeDownloadsAcquisitionFailureKeepsRefusedComponent(t *testing.T) {
 			t.Fatalf("unexpected collection_error %v", r.Data)
 		}
 		found = true
-		link, ok := r.Data["refused_component"].(map[string]any)
-		if !ok || link["path"] != profile || link["target_followed"] != false {
-			t.Fatalf("refused component lost: %v", r.Data)
-		}
-		file := browsertest.RequireFileObject(t, link["file"], profile, collection.FileSourceFstatat, "symlink")
-		browsertest.RequireNoKeys(t, link, "identity", "target")
+		browsertest.RequireNoKeys(t, r.Data, "refused_component")
+		file := browsertest.RequireFileObject(t, r.Data["refused_component_file"], profile, collection.FileSourceFstatat, "symlink")
 		if file["symlink_target"] != profile+"-target" || file["inode"] == uint64(0) {
 			t.Fatalf("missing link file: %v", file)
 		}
@@ -1228,11 +1224,8 @@ func TestChromeDownloadsAncestorSymlinkEvidence(t *testing.T) {
 		}
 		if r.Data["record_kind"] == "source_evidence" {
 			evidence++
-			link := r.Data["refused_component"].(map[string]any)
-			if link["path"] != library || link["target_followed"] != false {
-				t.Fatalf("bad link evidence %v", link)
-			}
-			file := browsertest.RequireFileObject(t, link["file"], library, collection.FileSourceFstatat, "symlink")
+			browsertest.RequireNoKeys(t, r.Data, "refused_component")
+			file := browsertest.RequireFileObject(t, r.Data["refused_component_file"], library, collection.FileSourceFstatat, "symlink")
 			if file["symlink_target"] != library+"-target" || file["inode"] == uint64(0) {
 				t.Fatalf("missing link file: %v", file)
 			}

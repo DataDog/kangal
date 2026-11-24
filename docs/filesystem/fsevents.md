@@ -189,7 +189,7 @@ Candidate text retained even when malformed. Check `valid` before using it as a 
 
 **Source:** `lstat(2)` / `fstatat(2)` / `fstat(2)` of the store, store entry or journal
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `journal_page` and parser-diagnostic records it describes the journal. `fsevent` records do not have it: one journal holds thousands of events with the same journal facts, so Kangal writes them once, on the journal's `volume_store`, `gzip_member` and `journal_page` records. To see the journal facts of an event, match its `source_path` with those records. The event's `event_time` is the journal modification time. It is metadata of the collected store file, not of the historical file named in an FSEvent.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `journal_page` and parser-diagnostic records it describes the journal. `fsevent` records do not have it: one journal holds thousands of events with the same journal facts, so Kangal writes them once, on the journal's `gzip_member` and `journal_page` records. A journal that Kangal rejected or could not read has no such records; its object is on its `volume_store` record (`entry_kind: source_error`). To see the journal facts of an event, match its `source_path` with those records. The event's `event_time` is the journal modification time. It is metadata of the collected store file, not of the historical file named in an FSEvent.
 
 `source` tells which stat gave the values:
 
@@ -205,11 +205,11 @@ Anchor discovery and event emission are separate reads of the same journal snaps
 
 **Journal provenance**
 
-### `data.journal_file`
+### `data.journal_path`
 
 **Source:** `.fseventsd` journal entry
 
-Absolute journal source path on page and parser-diagnostic records. A `fsevent` uses top-level `source_path`. A `gzip_member` uses top-level `source_path` and `data.file.path`.
+Absolute journal source path on page and parser-diagnostic records, as a string (the same value as `data.file.path`). The key was `journal_file`; a key that ends in `_file` is a file metadata object, so this path string ends in `_path`. A `fsevent` uses top-level `source_path`. A `gzip_member` uses top-level `source_path` and `data.file.path`.
 
 ### `data.journal_name`
 
@@ -574,7 +574,7 @@ Number of bytes captured by the diagnostic or UUID read.
 
 For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offset`. UUID evidence refers to bytes read from the companion file.
 
-UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.size`.
+UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.logical_size`.
 
 For `gzip_header` and `gzip_stream`, the evidence is the compressed journal from its start. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file, up to the 64 KiB raw diagnostic excerpt limit. Kangal does not read past that limit. A journal of 64 KiB or less is complete: `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. A larger journal keeps its first 64 KiB: `raw_length` is 65,536, `raw_sha256` and `raw_b64` cover only those bytes, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue that gives the number of bytes not read. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
 
