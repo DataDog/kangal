@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -296,12 +296,10 @@ have no source path. JSON omits `source_path` when empty.
 
 **Source:** Shared Darwin filesystem provider
 
-Every package record has this object. The first table uses the
-`data.filesystem_observation` prefix. The metadata table uses the
-`data.filesystem_observation.metadata` prefix. The object has all observation keys.
-Unavailable metadata values are `null`. Returned zero values are valid.
+Every package record has this object. The object has all observation keys.
+`metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 The [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata)
-explains the shared metadata source rules.
+explains the walker values.
 
 ### `data.filesystem_observation.root`
 
@@ -351,168 +349,17 @@ Link text for a symlink, or `null`. The provider does not follow the target. An 
 
 Combined entry-observation problem, or `null`. This value identifies entry metadata errors.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata, for example `getattrlistbulk`, `getattrlistbulk+fstatat` or `fstat`. `null` when the walker has no metadata. See the [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata_source).
+
 ### `data.filesystem_observation.metadata`
 
-**Source:** Darwin metadata source
+**Source:** Shared walker
 
-Full metadata object, described below.
-
-The table uses the `data.filesystem_observation.metadata` prefix.
-The object has all keys. Values that are not available are `null`. Numeric zero is valid.
-
-The root record usually has source `fstat`. Child records usually have
-source `getattrlistbulk`. A rare object-type fallback has source
-`getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Derived
-
-Metadata acquisition method: usually `fstat`, `getattrlistbulk`, or `getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** `ATTR_CMN_DEVID` or `stat.st_dev`
-
-Device identity. Bulk child records request `FSOPT_RETURN_REALDEV` and identify the physical backing volume. Root `fstat` can show the logical APFS volume-group device. The device and inode pair identifies an object.
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** `ATTR_CMN_FILEID` or `stat.st_ino`
-
-Object identifier on the device. Two paths with the same device and inode can be hard links or namespace aliases to one object.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** `stat.st_gen`
-
-Stat generation when available. It is usually `null` for a bulk child entry.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** `ATTR_CMN_GEN_COUNT`
-
-Darwin write generation when available. Zero is invalid and becomes `null`. This value is not `stat_generation`.
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** `ATTR_CMN_OBJTYPE` or fallback stat type
-
-Raw Darwin vnode type. A no-follow `fstatat` can recover a missing type. Separate transition-target checks do not replace this bulk field.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** `ATTR_CMN_ACCESSMASK` or stat mode
-
-Permission bits without the object-type bits.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Derived from returned type and access bits, or stat mode
-
-Combined POSIX object type and permission bits when both parts are available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** `ATTR_FILE_LINKCOUNT`, `ATTR_DIR_LINKCOUNT`, or `stat.st_nlink`
-
-Source-native link count. APFS directory bulk counts exclude `.` and `..`. Native stat counts can differ.
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** `ATTR_CMN_OWNERID` or `stat.st_uid`
-
-Numeric owner ID from the provider. Package attribution uses the opened directory UID.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** `ATTR_CMN_GRPID` or `stat.st_gid`
-
-Numeric group ID. The module does not resolve a group name.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** `ATTR_FILE_DATALENGTH`, `ATTR_DIR_DATALENGTH`, or `stat.st_size`
-
-Logical byte size. This is not physical allocation.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** `ATTR_CMN_FLAGS` or `stat.st_flags`
-
-Numeric Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as Unix seconds.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as nanoseconds.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as UTC RFC3339Nano text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as Unix seconds. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as nanoseconds. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as UTC RFC3339Nano text. Shared observation metadata. See [event_time](#event_time) for birth-time priority and the source used for opened directories or placeholders.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as Unix seconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as nanoseconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as UTC RFC3339Nano text. This is not creation time.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as Unix seconds.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as nanoseconds.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as UTC RFC3339Nano text.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
 
 ### `data.manifest_sha1`
 

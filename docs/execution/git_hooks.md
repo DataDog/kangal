@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates, Git metadata, and hook scripts<br>
 **Default paths**: `.git` candidates under `/`, selected home roots, and npm roots; then resolved Git config and hook paths<br>
 **Source code**: `internal/modules/execution/git_hooks.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -442,16 +442,14 @@ Present only when it differs from the absolute **`discovery_root`** string: the 
 The complete immutable observation for the `.git` candidate that produced this
 repository. It includes the discovery root, unresolved candidate path, name,
 entry type, matched interests, best-effort link text, and observation error.
-Its nested `metadata` map contains the metadata source and every standard key.
-An unavailable metadata value is `null`; a returned zero remains `0`. The same field is present on a
+Its nested `metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object). The same field is present on a
 `repo_resolve_error` record. It is not copied to derived hook records because
 their evidence is the hook path and their own `file` metadata, not the `.git`
 seed.
 
 **repository record (`record_kind: repository`)**
 
-All metadata keys exist. An unavailable value is `null`; an available zero stays `0`.
-`stat_generation` and `write_generation` describe different counters. Do not substitute one for the other.
+`stat_generation` and `write_generation` in `metadata` describe different counters. Do not substitute one for the other.
 
 ### `data.filesystem_observation.root`
 
@@ -501,161 +499,17 @@ Shared provider: link text; null for a non-link, empty string if link text was n
 
 Shared provider: error text, or null when no error was recorded
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata, for example `getattrlistbulk`, `getattrlistbulk+fstatat` or `fstat`. `null` when the walker has no metadata. See the [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata_source).
+
 ### `data.filesystem_observation.metadata`
 
-**Source:** Kangal record construction
+**Source:** Shared walker
 
-Shared provider: fixed metadata map described below
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Kangal record construction
-
-Metadata provider name
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** Kangal record construction
-
-Source device ID; bulk reads use the physical backing device, which can have a different ID from logical APFS stat devices
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** Kangal record construction
-
-Source inode number
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** Kangal record construction
-
-Native stat generation; not the bulk write generation
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** Kangal record construction
-
-Bulk ATTR_CMN_GEN_COUNT; zero from that attribute is unavailable
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** Kangal record construction
-
-Darwin vnode type
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** Kangal record construction
-
-Source permissions without type bits
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Kangal record construction
-
-Native stat mode with type and permission bits; not Go FileMode bits
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** Kangal record construction
-
-Source link count; bulk directory link counts can be different from stat.st_nlink
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** Kangal record construction
-
-Source owner UID
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** Kangal record construction
-
-Source group GID
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** Kangal record construction
-
-Source logical byte size
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** Kangal record construction
-
-Source file flags
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** Kangal record construction
-
-Access time: Unix seconds
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** Kangal record construction
-
-Access time: nanosecond component
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** Kangal record construction
-
-Access time: UTC RFC3339Nano
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** Kangal record construction
-
-Modification time: Unix seconds
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** Kangal record construction
-
-Modification time: nanosecond component
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** Kangal record construction
-
-Modification time: UTC RFC3339Nano
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** Kangal record construction
-
-Metadata change time: Unix seconds
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** Kangal record construction
-
-Metadata change time: nanosecond component
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** Kangal record construction
-
-Metadata change time: UTC RFC3339Nano
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** Kangal record construction
-
-Birth time: Unix seconds
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** Kangal record construction
-
-Birth time: nanosecond component
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** Kangal record construction
-
-Birth time: UTC RFC3339Nano
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the `.git` entry, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
 
 ### `data.hook_name`
 

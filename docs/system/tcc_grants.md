@@ -4,7 +4,7 @@
 **Evidence type**: SQLite<br>
 **Default paths**: `/Library/Application Support/com.apple.TCC/TCC.db`, `<user home>/Library/Application Support/com.apple.TCC/TCC.db`<br>
 **Source code**: `internal/modules/system/tcc_grants.go`<br>
-**Last updated**: 2026-11-23
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -331,69 +331,9 @@ TCC rows: `true` when a cell was truncated or a column name was replaced.
 
 ### `data.source_metadata`
 
-**Source:** `stat` of the database file
+**Source:** `fstatat` of the database file
 
-Database file metadata from `stat`. Included on TCC rows.
-
-### `data.source_metadata.path`
-
-**Source:** Derived
-
-Database path.
-
-### `data.source_metadata.mode`
-
-**Source:** `stat` of the database file
-
-Permission bits, for example `0644`.
-
-### `data.source_metadata.size`
-
-**Source:** `stat` of the database file
-
-Size in bytes.
-
-### `data.source_metadata.mod_time`
-
-**Source:** `stat` of the database file
-
-Modification time of the database file, UTC, RFC 3339.
-
-### `data.source_metadata.birth_time`
-
-**Source:** `stat` of the database file
-
-Creation time of the database file. Present only when the kernel reports it. It is not a grant time.
-
-### `data.source_metadata.uid`
-
-**Source:** `stat` of the database file
-
-Database file owner ID.
-
-### `data.source_metadata.gid`
-
-**Source:** `stat` of the database file
-
-Database file group ID.
-
-### `data.source_metadata.owner_user`
-
-**Source:** Directory services lookup of `uid` and `gid`
-
-Name for the database owner ID. Empty when the lookup fails.
-
-### `data.source_metadata.owner_group`
-
-**Source:** Directory services lookup of `uid` and `gid`
-
-Name for the database group ID. Empty when the lookup fails.
-
-### `data.source_metadata.hostname`
-
-**Source:** Derived
-
-Host name.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, with source `fstatat`. On TCC rows.
 
 ### `data.acquisition`
 

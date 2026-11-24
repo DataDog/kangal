@@ -4,7 +4,7 @@
 **Evidence type**: at job spool + output spool + at.allow/deny + `atq` + `com.apple.atrun` launchd state<br>
 **Default paths**: `/private/var/at/jobs`, `/var/at/jobs`, `/usr/lib/cron/jobs`, `/private/var/at/spool`, `/var/at/spool`, `/usr/lib/cron/spool`, `/private/var/at/at.deny`, `/usr/lib/cron/at.allow`, `/usr/lib/cron/at.deny`<br>
 **Source code**: `internal/modules/system/at_jobs.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -125,85 +125,7 @@ Job file basename. Included only on file-backed jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Metadata on file-backed records. Command-only jobs and `atrun_daemon` do not have this field.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
-
-### `data.file.nlink`
-
-**Source:** Filesystem metadata
-
-Positive link count, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field.
 
 ### `data.policy`
 

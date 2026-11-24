@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -554,79 +554,13 @@ Resolved UID value when supported and the depth limit permits it. Otherwise Kang
 
 **Source:** BTM archive or Kangal derivation
 
-`Lstat` metadata on parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `Lstat` but cannot read.
-
-### `data.file.path`
-
-**Source:** BTM archive or Kangal derivation
-
-Metadata source path.
-
-### `data.file.mode`
-
-**Source:** BTM archive or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** BTM archive or Kangal derivation
-
-File size in bytes.
-
-### `data.file.mod_time`
-
-**Source:** BTM archive or Kangal derivation
-
-File modification time, UTC RFC3339.
-
-### `data.file.birth_time`
-
-**Source:** BTM archive or Kangal derivation
-
-Positive file birth time, UTC RFC3339. Otherwise Kangal does not include this field.
-
-### `data.file.uid`
-
-**Source:** BTM archive or Kangal derivation
-
-File owner UID.
-
-### `data.file.gid`
-
-**Source:** BTM archive or Kangal derivation
-
-File owner GID.
-
-### `data.file.owner_user`
-
-**Source:** BTM archive or Kangal derivation
-
-Resolved owner name. Empty if unavailable.
-
-### `data.file.owner_group`
-
-**Source:** BTM archive or Kangal derivation
-
-Resolved group name. Empty if unavailable.
-
-### `data.file.hostname`
-
-**Source:** BTM archive or Kangal derivation
-
-Collection host name.
-
-### `data.file.sha1`
-
-**Source:** BTM archive or Kangal derivation
-
-File digest. Kangal does not include this field when unavailable.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the BTM store, from its `lstat`. On parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `lstat` but cannot read.
 
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** BTM archive or Kangal derivation
 
-Only for a store that is a symbolic link. `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, the record has neither field and has `integrity_issues: ["opened_file_mismatch"]`.
+Only for a store that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is absent and the record has `integrity_issues: ["opened_file_mismatch"]`.
 
 ### `data.team_id`
 

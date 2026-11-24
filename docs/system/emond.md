@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + plist (rule files) + client markers<br>
 **Default paths**: `/etc/emond.d/rules`, `/private/var/db/emondClients`<br>
 **Source code**: `internal/modules/system/emond.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -42,7 +42,7 @@ The module adds three issue kinds to `source_issues`. `read` is an entry that Ka
 
 - **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (capped at 256 KiB with `truncated: true` when exceeded). `<date>` values are emitted as RFC3339Nano UTC strings.
 - **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. When a file exceeds the read cap, `content_truncated: true` is set and the hash/content cover only the captured prefix.
-- **Timestamps**: `event_time`, and `file.mod_time` / `file.birth_time`, are RFC3339Nano UTC.
+- **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 Forensic considerations:
 
@@ -117,9 +117,9 @@ The client identifier whose presence arms the emond daemon (e.g. `com.apple.emon
 
 ### `data.file`
 
-**Source:** Filesystem `lstat`/`stat`.
+**Source:** Filesystem `lstat`
 
-Kangal includes this field only when entry metadata is available. File metadata object: `path`, `mode`, `size`, `uid`, `gid`, `owner_user`, `owner_group`, `mod_time`, `birth_time`, `hostname`, and `symlink_target` (symlinks only).
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available.
 
 ### `data.content_raw`
 
@@ -298,72 +298,6 @@ Failure description. It starts with the stage. `lstat` means that the directory 
 **Source:** Directory enumeration (`excluded_entry` record).
 
 Why Kangal left the directory out, with the symbolic link target.
-
-### `data.file.path`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem path.
-
-### `data.file.mode`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner user ID.
-
-### `data.file.gid`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner group ID.
-
-### `data.file.owner_user`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.file.hostname`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Host name at collection.
-
-### `data.file.mod_time`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.file.birth_time`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Link text, only when available.
 
 ### `data.plist.<binary_value>.length`
 

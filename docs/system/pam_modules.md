@@ -110,7 +110,7 @@ This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.a
 
 - Raw bytes use flat keys: `content_base64`, `content_sha1` and `content_original_length` for a file, and `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length` for a line. The text key `content` or `raw_line` is present only when the bytes are valid UTF-8. When they are not, the text fields that Kangal derives from the line (`logical_line`, `module`, `arguments`) show each bad byte as U+FFFD. The base64 key has the exact bytes.
 - Kangal does not cap a file or a line. The output writer splits a record larger than 920 KiB into `evidence_chunk` records without loss. Kangal does not limit the number of rules in a file or the number of references of a module.
-- Times come only from `stat`. `metadata` uses Unix seconds and nanoseconds (`*_sec`, `*_nsec`) and the matching UTC `*_formatted` text. The policy files and the modules have no timestamp inside them.
+- Times come only from `stat`. `metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object): each time is `<name>_time` (UTC RFC 3339) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). The policy files and the modules have no timestamp inside them.
 - `metadata.mode` is the decimal `st_mode`. For example, 33060 is octal 100444: a regular file with mode 0444.
 - `facility` and `control` are lowercase words. OpenPAM matches them without regard to case. The original case is in `raw_line`. `module` and `arguments` keep the case of the source.
 
@@ -225,7 +225,7 @@ Where a symbolic link points. Kangal reads the link text and does not follow it.
 
 **Source:** `stat`
 
-File metadata: `source`, `device`, `inode`, `stat_generation`, `write_generation`, `object_type`, `access_mask`, `mode`, `link_count`, `uid`, `gid`, `logical_size`, `flags`, and for each of `atime`, `mtime`, `ctime` and `btime` the keys `*_sec`, `*_nsec` and `*_formatted`. A value that Kangal could not observe is `null`. Zero is a real value. `source` is `fstatat` for a policy file and for a module that is a symbolic link. It is `fstat` for a module file. It is `not_observed` when Kangal has no metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object). In this object `path` is `null`. `source` is `fstatat` for a policy file and for a module that is a symbolic link. It is `fstat` for a module file. It is `not_observed` when Kangal has no metadata.
 
 ### `data.content`, `data.content_base64`, `data.content_sha1`, `data.content_original_length`
 

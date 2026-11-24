@@ -4,7 +4,7 @@
 **Evidence type**: cron tab files + system crontab + cron.allow/deny + `crontab -l`<br>
 **Default paths**: `/private/var/at/tabs`, `/var/at/tabs`, `/usr/lib/cron/tabs`, `/etc/crontab`, `/etc/cron.d`, `/usr/lib/cron/cron.allow`, `/usr/lib/cron/cron.deny`<br>
 **Source code**: `internal/modules/system/cron_jobs.go`<br>
-**Last updated**: 2026-11-18
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -61,7 +61,7 @@ This module adds: `files_emitted`, `jobs_emitted`, `error_records_emitted`, `cro
 - **Schedules:** standard 5-field schedules are stored as both the joined `schedule` string and split fields (`minute`, `hour`, `day_of_month`, `month`, `day_of_week`). Special schedules (`@daily`, `@reboot`, `@every_second`, `@<seconds>`) are stored in `special_schedule`, with the numeric form additionally surfaced via `numeric_seconds`.
 - **Command options vs command:** leading `-n`/`-q`/`--` tokens are extracted into `command_options`; the remainder is the literal `command`. Unknown dash-prefixed tokens are preserved in `command`.
 - **Percent payloads:** the first unescaped `%` in the command splits into `command_before_percent` and `stdin_payload_after_percent`. An escaped `\%` stays in the command and does not split it.
-- **File metadata:** common fields (`path`, `mode`, `size`, `mod_time`, `birth_time`, `uid`, `gid`, `owner_user`, `owner_group`, `hostname`, optional `sha1`, `symlink_target`) are nested under `data.file`.
+- **File metadata:** `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 - **Access control content:** `cron.allow`/`cron.deny` records include `content_raw`, `sha1`, and parsed users.
 - **Command streams:** Kangal keeps the full `crontab -l` stdout and stderr, with no size limit. Each stream has `_base64`, `_sha1` and `_original_length` keys. The `_raw` key holds the text when it is valid UTF-8. The stdout keys start with `command_output`. The stderr keys start with `command_stderr`.
 
@@ -129,79 +129,7 @@ User associated with the source. This is not proof of the actor who wrote a job.
 
 **Source:** Cron source file or parsed command output
 
-Filesystem metadata on file-derived records.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the cron source file, from its `lstat`. On file-derived records.
 
 ### `data.content_raw`
 

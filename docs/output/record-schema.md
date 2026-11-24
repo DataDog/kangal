@@ -18,3 +18,37 @@ Module records use this schema. Kangal does not include `source_path` when a rec
 | `data` | All parsed artifact fields in a verbose, lossless representation |
 
 The `event_time_desc` field is a first-class part of the schema — analysts should never have to guess what a timestamp means or trace it back to source code.
+
+## File metadata object
+
+Every fact that Kangal records about a file or folder on disk is in one object with the keys below. A module page names each object, for example `data.file` for the main file of a record and `data.<role>_file` for another file in the same record, and links to this section.
+
+Every key in the table is always present, except the keys that the table marks as conditional. When a value is not available, the value is `null`. A returned zero is a valid zero.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `path` | string | The path that Kangal observed. `null` only in an object that has no path. |
+| `source` | string | The stat that gave the values: `fstat` (the descriptor that Kangal read), `fstatat` or `lstat` (no read, or a symbolic link), `walker` (the shared filesystem walker), or `not_observed` (no stat; all other keys are `null`). |
+| `object_type` | string | `regular`, `directory`, `symlink`, `fifo`, `socket`, `char_device`, `block_device` or `other`. |
+| `mode` | integer | The full `st_mode`, with the file type bits. |
+| `access_mask` | integer | `st_mode` without the file type bits: the permission, setuid, setgid and sticky bits. |
+| `uid`, `gid` | integer | The numeric owner and group. |
+| `owner_user`, `owner_group` | string | The names of `uid` and `gid`, from a lookup that Kangal caches for the run. `null` when the lookup fails. A failed lookup does not make the record partial. |
+| `device`, `inode` | integer | The file identity. Use them to join with `filesystem_timeline`. |
+| `link_count` | integer | `st_nlink`. |
+| `logical_size` | integer | `st_size`, in bytes. |
+| `flags` | integer | `st_flags`. |
+| `stat_generation` | integer | `st_gen`. |
+| `write_generation` | integer | The Darwin write generation count. Only the walker gives it. |
+| `modified_time`, `modified_time_raw` | string | `st_mtimespec`. |
+| `changed_time`, `changed_time_raw` | string | `st_ctimespec` (the last change of the inode). |
+| `accessed_time`, `accessed_time_raw` | string | `st_atimespec`. |
+| `birth_time`, `birth_time_raw` | string | `st_birthtimespec`. `null` when the volume gives no birth time. |
+| `<name>_time_error` | string | Conditional. Only when the time is outside the years 0–9999 in UTC. The value is `"out of range"`, `<name>_time` is `null` and `<name>_time_raw` keeps the value. |
+| `symlink_target` | string | Conditional. Only when `object_type` is `symlink`: the link text, read without following the link. `null` when Kangal could not read it. |
+| `symlink_target_error` | string | Conditional. Only when the read of the link text failed. |
+| `sha1` | string | Conditional. Only when the module hashed the content. |
+
+Each `<name>_time` is RFC 3339 in UTC with nanoseconds, for example `2023-11-14T22:13:23.4Z`. Each `<name>_time_raw` is `"<seconds>.<nanoseconds>"` with nine nanosecond digits, for example `"1700000003.400000000"`. The raw value is exact for every time, also before 1970 and after the year 9999.
+
+`modified_time_raw` is not `modified_raw`. This object has a written exception to the field-name rule, so that all four times use one pattern.

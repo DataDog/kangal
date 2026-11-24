@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + file content + source/env-directive resolution<br>
 **Default paths**: per-user `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.zlogin`, `~/.zlogout` (under `$ZDOTDIR`), `~/.bash_profile`, `~/.bash_login`, `~/.bashrc`, `~/.bash_logout`, `~/.profile`, `~/.cshrc`, `~/.tcshrc`, `~/.login`, `~/.logout`; system-wide `/etc/zshenv`, `/etc/zprofile`, `/etc/zshrc`, `/etc/zlogin`, `/etc/zlogout`, `/etc/bashrc`, `/etc/profile`, `/etc/csh.cshrc`, `/etc/csh.login`, `/etc/csh.logout`, `/etc/paths`, `/etc/paths.d/*`, `/etc/profile.d/*`, and `/etc/{zshrc,bashrc,…}_$TERM_PROGRAM` variants; plus any file reached via a `source`/`.` directive.<br>
 **Source code**: `internal/modules/system/shell_startup_files.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -69,7 +69,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 ## Data formatting
 
 - **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set) carry no `content_*` fields. UTF-8 content (the normal case) is emitted verbatim in `content_raw`; non-UTF-8 content as `content_base64` with `content_binary: true`. Over the 640 KiB cap, `content_truncated: true` and the hash/content cover only the captured prefix.
-- **Timestamps**: `event_time`, and `file.mod_time` / `file.birth_time`, are RFC3339Nano UTC.
+- **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 ## Field reference
 
@@ -311,79 +311,7 @@ Why Kangal left a directory link out, with the link target. Only `excluded_entry
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Filesystem metadata. Not included on home-level or metadata failures.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Home-level records and metadata failures do not have this field.
 
 ### `data.homes`
 

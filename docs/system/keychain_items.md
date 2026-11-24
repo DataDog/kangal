@@ -4,7 +4,7 @@
 **Evidence type**: Security.framework item attributes + filesystem metadata<br>
 **Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
 **Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -327,9 +327,9 @@ Directory-service UID associated with the store. Kangal includes this field on i
 
 ### `data.source_store_metadata`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Discovered filesystem metadata on items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. Can be null when discovery has no metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. `null` when discovery has no metadata. For a symbolic link, the object also has `resolved_path` and `resolved_target`.
 
 ### `data.source_store_aliases`
 
@@ -363,9 +363,9 @@ Whether this alias is a symlink.
 
 ### `data.source_store_aliases[].metadata`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Filesystem metadata for this alias. Kangal includes all five alias keys.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of this alias, with the same extra keys as `data.source_store_metadata`.
 
 ### `data.source_was_symlink`
 
@@ -694,274 +694,6 @@ Processing outcome from the list below.
 
 Error/context diagnostic. Kangal does not include this field when empty.
 
-### `data.source_store_metadata.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_metadata.resolved_target.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_aliases[].metadata.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_aliases[].metadata.resolved_target.path`
-
-**Source:** Security.framework attributes or source-store observation
-
-Filesystem path.
-
-### `data.source_store_metadata.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_metadata.resolved_target.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_aliases[].metadata.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_aliases[].metadata.resolved_target.mode`
-
-**Source:** Security.framework attributes or source-store observation
-
-Permission bits in octal.
-
-### `data.source_store_metadata.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_metadata.resolved_target.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_aliases[].metadata.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_aliases[].metadata.resolved_target.size`
-
-**Source:** Security.framework attributes or source-store observation
-
-File byte count.
-
-### `data.source_store_metadata.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_metadata.resolved_target.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_aliases[].metadata.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_aliases[].metadata.resolved_target.mod_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-UTC RFC3339Nano modification time.
-
-### `data.source_store_metadata.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_metadata.resolved_target.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_aliases[].metadata.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_aliases[].metadata.resolved_target.uid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner UID.
-
-### `data.source_store_metadata.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_metadata.resolved_target.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_aliases[].metadata.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_aliases[].metadata.resolved_target.gid`
-
-**Source:** Security.framework attributes or source-store observation
-
-Owner GID.
-
-### `data.source_store_metadata.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when `data.source_store_metadata` contains filesystem metadata.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_metadata.resolved_target.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when the source metadata has a `resolved_target` object.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_aliases[].metadata.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field in the filesystem metadata for each store alias.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_aliases[].metadata.resolved_target.hostname`
-
-**Source:** Collection host, through `os.Hostname()`
-
-Collection host name; empty if the hostname lookup fails. Kangal includes this field when the alias metadata has a `resolved_target` object.
-This value does not identify the file owner or an actor.
-
-### `data.source_store_metadata.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_metadata.resolved_target.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_aliases[].metadata.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_aliases[].metadata.resolved_target.owner_user`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved owner name, or empty string.
-
-### `data.source_store_metadata.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_metadata.resolved_target.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_aliases[].metadata.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_aliases[].metadata.resolved_target.owner_group`
-
-**Source:** Security.framework attributes or source-store observation
-
-Resolved group name, or empty string.
-
-### `data.source_store_metadata.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.resolved_target.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.resolved_target.birth_time`
-
-**Source:** Security.framework attributes or source-store observation
-
-Positive birth time in UTC RFC3339Nano. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_metadata.resolved_target.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
-### `data.source_store_aliases[].metadata.resolved_target.symlink_target`
-
-**Source:** Security.framework attributes or source-store observation
-
-Readlink target when available. Otherwise Kangal does not include this field.
-
 ### `data.source_store_metadata.resolved_path`
 
 **Source:** Security.framework attributes or source-store observation
@@ -988,9 +720,9 @@ Safely resolved regular-file path. Only on symlink source metadata.
 
 ### `data.source_store_metadata.resolved_target`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Metadata of that regular file. Only on symlink source metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the source path is a symbolic link.
 
 ### `data.source_store_metadata.resolved_target.resolved_target`
 
@@ -1000,9 +732,9 @@ Metadata of that regular file. Only on symlink source metadata.
 
 ### `data.source_store_aliases[].metadata.resolved_target`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Source-store observation
 
-Metadata of that regular file. Only on symlink source metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the resolved regular file. Only when the alias is a symbolic link.
 
 ### `data.source_store_aliases[].metadata.resolved_target.resolved_target`
 

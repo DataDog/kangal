@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + app `Info.plist` + shell startup files + `launchctl` environment + filesystem + codesign/notarization<br>
 **Default paths**: launchd plist paths from [Launch Items](launch_items.md). App bundles under `/Applications`, `/System/Applications`, `/System/Library/CoreServices` and `~/Applications`. Shell startup files from [Shell Startup Files](shell_startup_files.md). Live `launchctl getenv` values for known DYLD variables, in the current bootstrap and in each discovered `gui/<uid>` bootstrap<br>
 **Source code**: `internal/modules/system/dyld_environment.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -219,9 +219,7 @@ Reason path resolution failed; only when non-empty.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Source file metadata when available. Kangal does not include this field for live values.
-
-The same fields apply under `data.file` and `data.dylibs[].file` when Kangal includes those containers.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source file, when available. Live values do not have this field. A shell startup file record gives this object unchanged.
 
 ### `data.carrier`
 
@@ -271,72 +269,6 @@ Only true when the per-variable enrichment limit skips paths. The variable value
 
 Skipped unique paths; only when positive.
 
-### `data.file.path`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem path.
-
-### `data.file.mode`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner user ID.
-
-### `data.file.gid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner group ID.
-
-### `data.file.owner_user`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.file.hostname`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Host name at collection.
-
-### `data.file.mod_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.file.birth_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Link text, only when available.
-
 ### `data.dylibs[].path`
 
 **Source:** Source DYLD carrier or Kangal derivation
@@ -353,7 +285,7 @@ Canonical path, only when different from path.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Filesystem metadata, only after a successful stat of a regular file.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the library, only after a successful `stat` of a regular file.
 
 ### `data.dylibs[].sha1`
 
@@ -984,73 +916,6 @@ These fields use full JSON paths. Fields apply only to the stated record or pare
 If file observation fails, signing and notarisation checks do not run. Both objects contain `false` and an error; notarisation has no `assessment_status`. The record can also have `dylib_unsigned` and `dylib_not_notarized`. Read `checksum_error` and both assessment errors before you interpret these values. A digest failure after successful observation lets both checks run. An assessment can use the containing bundle as `assessment_target`.[^implementation]
 
 All counters below occur on status records, including zero values.
-
-### `data.dylibs[].file.path`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem path.
-
-### `data.dylibs[].file.mode`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File permission bits in octal.
-
-### `data.dylibs[].file.size`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-File size in bytes.
-
-### `data.dylibs[].file.uid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner user ID.
-
-### `data.dylibs[].file.gid`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner group ID.
-
-### `data.dylibs[].file.owner_user`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.dylibs[].file.owner_group`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.dylibs[].file.hostname`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Host name at collection.
-
-### `data.dylibs[].file.mod_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.dylibs[].file.birth_time`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.dylibs[].file.symlink_target`
-
-**Source:** Source DYLD carrier or Kangal derivation
-
-Link text, only when available.
-
 
 ## Retention period
 

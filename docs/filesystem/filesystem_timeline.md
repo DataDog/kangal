@@ -4,7 +4,7 @@
 **Evidence type**: Live Darwin filesystem metadata enumeration<br>
 **Default paths**: Startup-disk namespace rooted at `/`<br>
 **Source code**: `internal/modules/filesystem/filesystem_timeline.go`<br>
-**Last updated**: 2026-11-22
+**Last updated**: 2026-11-24
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
@@ -150,8 +150,9 @@ This module adds:
 - Every supported metadata key is present on a `filesystem_entry` record.
   `null` means that the source did not return that value. Numeric zero remains
   a valid returned value.
-- Each available timestamp has raw Unix seconds, raw nanoseconds, and a UTC
-  RFC3339Nano string.
+- Each available timestamp is a pair: `<name>_time` (UTC RFC 3339 with
+  nanoseconds) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). See the
+  [file metadata object](../output/record-schema.md#file-metadata-object).
 - `event_time` uses the filesystem modification time when that field is
   available. It uses collection time only when modification time is
   unavailable.
@@ -326,186 +327,27 @@ Link text for a symlink, or `null`. The provider does not follow the target. An 
 
 Combined entry-observation problem, or `null`. The related failure also appears as a `coverage_error`.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata: normally `fstat` for the root record and `getattrlistbulk` for child records. A rare object-type fallback gives `getattrlistbulk+fstatat`. `null` when the walker has no metadata.
+
 ### `data.filesystem_observation.metadata`
 
-**Source:** Darwin metadata source
-
-Complete normalized metadata map described below.
-
-The table uses the `data.filesystem_observation.metadata` prefix.
-The object has all keys. Values that are not available are `null`. Numeric zero stays valid.
-
-The root record normally has source `fstat`. Child records normally have
-source `getattrlistbulk`. A rare object-type fallback has source
-`getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Derived
-
-Metadata acquisition method: normally `fstat`, `getattrlistbulk`, or `getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** `ATTR_CMN_DEVID` or `stat.st_dev`
-
-Device identity. Use it with `inode`. An inode is not globally unique. Bulk child records request `FSOPT_RETURN_REALDEV`, so this value identifies the physical backing volume. A root `fstat` record or a later `stat` command can instead show the logical APFS volume-group device. Check `source` before you treat this difference as an identity change.[^getattrlist]
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** `ATTR_CMN_FILEID` or `stat.st_ino`
-
-Object identifier on the device. Two paths with the same device and inode can be hard links or namespace aliases to one object.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** `stat.st_gen`
-
-Stat generation when available. It is normally `null` for a bulk child entry.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** `ATTR_CMN_GEN_COUNT`
-
-Darwin write generation when available. Zero is invalid and becomes `null`. This value is not `stat_generation`.[^getattrlist]
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** `ATTR_CMN_OBJTYPE` or fallback stat type
-
-Raw Darwin vnode type. A no-follow `fstatat` can recover an unavailable type. Separate transition-target checks do not replace this bulk field.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** `ATTR_CMN_ACCESSMASK` or stat mode
-
-Permission bits without the object-type bits.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Derived from returned type and access bits, or stat mode
-
-Combined POSIX object type and permission bits when both parts are available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** `ATTR_FILE_LINKCOUNT`, `ATTR_DIR_LINKCOUNT`, or `stat.st_nlink`
-
-Source-native link count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** `ATTR_CMN_OWNERID` or `stat.st_uid`
-
-Numeric owner ID. The module does not resolve an account name.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** `ATTR_CMN_GRPID` or `stat.st_gid`
-
-Numeric group ID. The module does not resolve a group name.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** `ATTR_FILE_DATALENGTH`, `ATTR_DIR_DATALENGTH`, or `stat.st_size`
-
-Logical byte size. This is not physical allocation.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** `ATTR_CMN_FLAGS` or `stat.st_flags`
-
-Numeric Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as Unix seconds.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as nanoseconds.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as UTC RFC3339Nano text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as Unix seconds. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as nanoseconds. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as UTC RFC3339Nano text. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as Unix seconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as nanoseconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as UTC RFC3339Nano text. This is not creation time.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as Unix seconds.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as nanoseconds.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as UTC RFC3339Nano text.
-
-### `data.coverage_issue.kind`
-
 **Source:** Shared walker
 
-Failure class: `root_discovery`, `walk`, `stat`, or `readlink`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism. The module uses `modified_time` for entry `event_time` when it is available.
 
-### `data.coverage_issue.path`
+Notes for walker values:
 
-**Source:** Shared walker
-
-Affected path. It can be empty for a provider-wide terminal failure.
-
-### `data.coverage_issue.error`
-
-**Source:** Shared walker
-
-Source error text. Use it to distinguish permission, I/O, decode, and validation failures.
+- Bulk child records request `FSOPT_RETURN_REALDEV`, so `device` identifies the physical backing volume. A root `fstat` record or a later `stat` command can show the logical APFS volume-group device. Check `metadata_source` before you treat this difference as an identity change.[^getattrlist]
+- `stat_generation` is normally `null` for a bulk child entry.
+- `write_generation` is the Darwin write generation. Zero is not valid and becomes `null`.[^getattrlist]
+- `object_type` comes from the Darwin vnode type. A no-follow `fstatat` can recover an unavailable type.
+- `mode` is present only when the walker has both the object type and the permission bits. `access_mask` can be present without it.
+- `link_count` is the source-native count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
+- `changed_time` is the metadata-change time, not a creation time.
 
 ## Forensic interpretation
 
@@ -554,32 +396,32 @@ The status example is missing.
       ],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777235,
-        "inode": 1152921500312103454,
-        "stat_generation": null,
-        "write_generation": 1,
-        "object_type": 1,
-        "access_mask": 292,
+        "path": "/System/Library/CoreServices/SystemVersion.plist",
+        "source": "walker",
+        "object_type": "regular",
         "mode": 33060,
-        "link_count": 1,
+        "access_mask": 292,
         "uid": 0,
         "gid": 0,
+        "owner_user": "root",
+        "owner_group": "wheel",
+        "device": 16777235,
+        "inode": 1152921500312103454,
+        "link_count": 1,
         "logical_size": 600,
         "flags": 524288,
-        "atime_sec": 1788416982,
-        "atime_nsec": 0,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_sec": 1788416982,
-        "mtime_nsec": 0,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_sec": 1788416982,
-        "ctime_nsec": 0,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "btime_sec": 1788416982,
-        "btime_nsec": 0,
-        "btime_formatted": "2026-09-03T06:29:42Z"
+        "stat_generation": null,
+        "write_generation": 1,
+        "modified_time": "2026-09-03T06:29:42Z",
+        "modified_time_raw": "1788416982.000000000",
+        "changed_time": "2026-09-03T06:29:42Z",
+        "changed_time_raw": "1788416982.000000000",
+        "accessed_time": "2026-09-03T06:29:42Z",
+        "accessed_time_raw": "1788416982.000000000",
+        "birth_time": "2026-09-03T06:29:42Z",
+        "birth_time_raw": "1788416982.000000000"
       }
     }
   }

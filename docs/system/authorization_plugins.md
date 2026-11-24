@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + codesign + SQLite (authorization database)<br>
 **Default paths**: `/Library/Security/SecurityAgentPlugins/`, `/System/Library/CoreServices/SecurityAgentPlugins/`, `/var/db/auth.db`, `/System/Library/Security/authorization.plist`<br>
 **Source code**: `internal/modules/system/authorization_plugins.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -226,12 +226,7 @@ Non-bundle entries do not carry an installed-plugin `join_state`.
 
 **Source:** Lstat
 
-Metadata in this reference; Kangal does not include this field on unreadable-entry records.
-
-Standard file metadata map (path, mode, size, uid, gid, owner_user,
-owner_group, mod_time, birth_time, hostname). `birth_time` is omitted when
-the filesystem does not report one. For symlink entries, `file.symlink_target` appears only when the link text was read and is not empty.
-A missing link target does not mean that the entry is not a symlink.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from its `lstat`. Unreadable-entry records do not have this field. For a symbolic link, `symlink_target` is `null` when Kangal could not read the link text.
 
 ### `data.integrity_issues`
 
@@ -605,72 +600,6 @@ Status only. Successfully read labels. Kangal does not include this field when e
 **Source:** Source diagnostics
 
 Status only. Kangal includes this field when not empty; shapes below.
-
-### `data.file.path`
-
-**Source:** Lstat / owner lookup
-
-File path.
-
-### `data.file.mode`
-
-**Source:** Lstat / owner lookup
-
-File permissions in octal text.
-
-### `data.file.mod_time`
-
-**Source:** Lstat / owner lookup
-
-File modification timestamp.
-
-### `data.file.owner_user`
-
-**Source:** Lstat / owner lookup
-
-Owner user name.
-
-### `data.file.owner_group`
-
-**Source:** Lstat / owner lookup
-
-Owner group name.
-
-### `data.file.hostname`
-
-**Source:** Lstat / owner lookup
-
-Host name.
-
-### `data.file.size`
-
-**Source:** Lstat / owner lookup
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Lstat / owner lookup
-
-Numeric owner user ID.
-
-### `data.file.gid`
-
-**Source:** Lstat / owner lookup
-
-Numeric owner group ID.
-
-### `data.file.birth_time`
-
-**Source:** Lstat / owner lookup
-
-Birth timestamp, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Lstat / owner lookup
-
-Link text, only when read and not empty.
 
 ### `data.mechanism_refs[]`
 

@@ -232,9 +232,10 @@ matching symlink needs a best-effort `readlink`.
 discovery evidence. `Metadata()` returns typed metadata with explicit field
 availability.
 `ObservationData()` returns an independent complete record map with root, path,
-name, entry type, interests, symlink text, observation error, metadata source,
-and every supported metadata key. An unavailable metadata value is `null`; a
-returned zero stays a valid zero. Do not emit separate available/unavailable
+name, entry type, interests, symlink text, observation error, the walker
+mechanism in `metadata_source`, and `metadata`: the FIELD file metadata object
+(`collection.FileObject`, source `walker`). An unavailable metadata value is
+`null`; a returned zero stays a valid zero. Do not emit separate available/unavailable
 field lists. Every filesystem consumer must add this complete observation to
 each candidate evidence record. Do not silently select a smaller walker field
 set. The candidate contains no file bytes. `Interests()` returns a caller-owned

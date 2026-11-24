@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + filesystem + codesign/notarization<br>
 **Default paths**: `/System/Library/LaunchDaemons`, `/System/Library/LaunchAgents`, `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`<br>
 **Source code**: `internal/modules/system/launchd.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -205,7 +205,7 @@ Arguments converted to strings; null when no argument array is available.
 
 **Source:** Filesystem
 
-Plist metadata. See the full table below.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the plist, from its `lstat`. `sha1` is present only for a custom-tag plist.
 
 ### `data.status`
 
@@ -230,78 +230,6 @@ Only after successful decoding. Known keys include Label, Program, ProgramArgume
 **Source:** Read or decoder error
 
 Only when plist reading or decoding fails.
-
-### `data.file.path`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem path.
-
-### `data.file.mode`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-File permission bits in octal.
-
-### `data.file.size`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-File size in bytes.
-
-### `data.file.uid`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner user ID.
-
-### `data.file.gid`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner group ID.
-
-### `data.file.owner_user`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Owner name; empty if name lookup fails.
-
-### `data.file.owner_group`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Group name; empty if name lookup fails.
-
-### `data.file.hostname`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Host name at collection.
-
-### `data.file.mod_time`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem modification time, RFC3339Nano UTC.
-
-### `data.file.birth_time`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Filesystem creation time, only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-Link text, only when available.
-
-### `data.file.sha1`
-
-**Source:** Launchd plist, source metadata or Kangal derivation
-
-SHA-1 of source plist bytes; only for custom items with non-empty bytes.
 
 ### `data.status.checked`
 

@@ -4,7 +4,7 @@
 **Evidence type**: System extensions database (`db.plist`) + staged bundles + codesign/notarization<br>
 **Default paths**: `/Library/SystemExtensions/db.plist` and staged bundles under `/Library/SystemExtensions/<uniqueID>/<identifier>.systemextension`<br>
 **Source code**: `internal/modules/system/system_extensions.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -195,7 +195,7 @@ Resolved or attempted disk bundle path. Only when a path is available.
 
 **Source:** Database entry or staged bundle observation
 
-Bundle `Lstat` metadata. Only after successful stat.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle, from its `lstat`. Only after a successful `lstat`.
 
 ### `data.staged_bundle_missing`
 
@@ -296,7 +296,7 @@ Orphan bundle stat failure. Only on that branch. The record then also has `evide
 
 **Source:** Database entry or staged bundle observation
 
-Orphan bundle metadata, or database metadata on a `database_file` record. An orphan stat placeholder has default metadata values.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the orphan bundle, or of the database on a `database_file` record. When the `lstat` fails, the object has source `not_observed`.
 
 ### `data.owning_application.bundle_path`
 
@@ -380,7 +380,7 @@ Length of parsed `extensionPolicies`. Always.
 
 **Source:** System-extension database
 
-Database file metadata. Always.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file. Always.
 
 ### `data.database.file_sha1`
 
@@ -405,204 +405,6 @@ Source `bootUUID`. Only when nonempty.
 **Source:** System-extension database
 
 Full normalised policies. Only when nonempty. Unknown source keys are kept. Dates and byte values use the same normalisation as `data.extension`.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
-
-### `data.database.file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.database.file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
-
-### `data.staged_bundle_file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.staged_bundle_file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
 
 ### `data.binary.path`
 

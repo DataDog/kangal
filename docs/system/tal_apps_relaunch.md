@@ -4,7 +4,7 @@
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -58,7 +58,7 @@ In the field reference, "Always" means on every `file` and `entry` record.
 
 ## Data formatting
 
-File times are UTC RFC3339Nano strings. `mode` is an octal permission string.
+`data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 `data.entry` and `data.other_top_level` keep unknown source keys. Nested plist
 bytes become bare base64 strings. Dates become bare RFC3339 strings. The output
 has no source-type tag for these values. Ordinary text can look like base64 or
@@ -138,7 +138,7 @@ Filename suffix. Always, possibly empty. No host-UUID validation.
 
 **Source:** ByHost login-window plist or its collection result
 
-Source file metadata. Always. Failed stat has only path and hostname.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source plist. Always. When the `lstat` fails, the object has source `not_observed`.
 
 ### `data.entry_count`
 
@@ -273,77 +273,11 @@ Non-dictionary member diagnostic. Only malformed members.
 
 Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed members.
 
-### `data.file.path`
-
-**Source:** Plist-path metadata
-
-Path of the observed file. Included even when stat fails.
-
-### `data.file.hostname`
-
-**Source:** Plist-path metadata
-
-Host name for the metadata observation. Included even when stat fails.
-
-### `data.file.mode`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Octal permission bits. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.size`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-File size in bytes. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.uid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner user ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.gid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner group ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_user`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_group`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.mod_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC RFC3339Nano modification time. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.birth_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.file.sha1`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-SHA-1 of raw plist bytes. Only when Kangal read the bytes: after a successful decode, a decode error, or a later TAL-array type error.
-
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** Plist-path `Lstat` and owner lookup
 
-Only for a plist path that is a symbolic link. `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, the record has neither field and has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
+Only for a plist path that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is absent and the record has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
 
 ## Retention period
 

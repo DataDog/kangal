@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON/JSONC files<br>
 **Default paths**: User home directories, with bounded IDE-interest pruning<br>
 **Source code**: `internal/modules/apps/ide/ide_automation.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -136,11 +136,7 @@ Full walker observation. See the nested fields below.
 Every candidate record has `data.filesystem_observation`. The module does not
 remove fields from this map.
 
-Every supported metadata key is present. Its value is `null` when the field is
-unavailable. A numeric zero is a valid returned value and is not the same as
-`null`.
-
-The `metadata` key is an object. Its field names below use that prefix.
+`metadata` is the [file metadata object](../../output/record-schema.md#file-metadata-object).
 
 ### `data.file_size`
 
@@ -254,161 +250,17 @@ Link text for a matching symlink, or `null`. The target is not read.
 
 Entry observation problem, or `null`.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata, for example `getattrlistbulk`, `getattrlistbulk+fstatat` or `fstat`. `null` when the walker has no metadata. See the [timeline field reference](../../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata_source).
+
 ### `data.filesystem_observation.metadata`
 
 **Source:** Shared filesystem walker
 
-Metadata object on every candidate observation. All supported keys are included; unavailable values are `null`. An available zero is not the same as `null`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Shared filesystem walker
-
-Observation method. This is normally `getattrlistbulk`, or `getattrlistbulk+fstatat` when the provider recovers an unusable object type.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** Shared filesystem walker
-
-`stat.st_gen`, when available. Bulk entries normally report this as unavailable.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** Shared filesystem walker
-
-Nonzero Darwin write-generation count, when available. Zero is invalid and is reported as unavailable. This is not `stat.st_gen`.
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** Shared filesystem walker
-
-Darwin vnode type returned by `getattrlistbulk`, or recovered by `fstatat` when the bulk type is unavailable or unusable.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** Shared filesystem walker
-
-POSIX permission bits returned by Darwin. They can be available when the object type is not.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Shared filesystem walker
-
-Combined POSIX type and access bits. After type recovery, the provider constructs it only when the bulk access mask is available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** Shared filesystem walker
-
-Source-native link count. For an APFS directory, this excludes the `.` and `..` entries and can differ from `stat.st_nlink`.
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** Shared filesystem walker
-
-Logical byte size.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** Shared filesystem walker
-
-Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
 
 ### `data.sha1`
 
@@ -605,9 +457,9 @@ Kangal includes all these fields. Error strings are empty when no error was reco
 
 ### `data.discovery_identity`
 
-**Source:** Identity observation
+**Source:** Shared filesystem walker
 
-Observation at the stage named above.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) that the walker gave at discovery. In this object `path` is `null`. `source` is the walker mechanism, for example `getattrlistbulk`.
 
 ### `data.opened_identity`
 
@@ -814,156 +666,6 @@ Birth time, nanoseconds.
 **Source:** Descriptor stat
 
 Birth time, nanoseconds.
-
-### `data.discovery_identity.source`
-
-**Source:** Shared filesystem walker
-
-Observation method. This is normally `getattrlistbulk`, or `getattrlistbulk+fstatat` when the provider recovers an unusable object type.
-
-### `data.discovery_identity.device`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.discovery_identity.inode`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.discovery_identity.stat_generation`
-
-**Source:** Shared filesystem walker
-
-`stat.st_gen`, when available. Bulk entries normally report this as unavailable.
-
-### `data.discovery_identity.write_generation`
-
-**Source:** Shared filesystem walker
-
-Nonzero Darwin write-generation count, when available. Zero is invalid and is reported as unavailable. This is not `stat.st_gen`.
-
-### `data.discovery_identity.object_type`
-
-**Source:** Shared filesystem walker
-
-Darwin vnode type returned by `getattrlistbulk`, or recovered by `fstatat` when the bulk type is unavailable or unusable.
-
-### `data.discovery_identity.access_mask`
-
-**Source:** Shared filesystem walker
-
-POSIX permission bits returned by Darwin. They can be available when the object type is not.
-
-### `data.discovery_identity.mode`
-
-**Source:** Shared filesystem walker
-
-Combined POSIX type and access bits. After type recovery, the provider constructs it only when the bulk access mask is available.
-
-### `data.discovery_identity.link_count`
-
-**Source:** Shared filesystem walker
-
-Source-native link count. For an APFS directory, this excludes the `.` and `..` entries and can differ from `stat.st_nlink`.
-
-### `data.discovery_identity.uid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.discovery_identity.gid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.discovery_identity.logical_size`
-
-**Source:** Shared filesystem walker
-
-Logical byte size.
-
-### `data.discovery_identity.flags`
-
-**Source:** Shared filesystem walker
-
-Darwin file flags.
-
-### `data.discovery_identity.atime_sec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.atime_nsec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.atime_formatted`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.mtime_sec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.mtime_nsec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.mtime_formatted`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_sec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_nsec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_formatted`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_sec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_nsec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_formatted`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
 
 ## Example output
 

@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + `kmutil showloaded` + KextPolicy SQLite + codesign/notarization<br>
 **Default paths**: `/Library/Extensions`, `/Library/StagedExtensions`, `/System/Library/Extensions`<br>
 **Source code**: `internal/modules/system/kernel_extensions.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -194,9 +194,9 @@ Command or missing-ID diagnostic. `null` when no error applies. A stat placehold
 
 ### `data.file`
 
-**Source:** Bundle-path `Lstat`
+**Source:** Bundle-path `lstat`
 
-Bundle path metadata. `null` on stat failure. See File metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle path, from its `lstat`. `null` when the `lstat` fails.
 
 ### `data.signing`
 
@@ -257,72 +257,6 @@ Plist read/decode error. Otherwise `null`.
 **Source:** Bundle-path `Lstat`
 
 Only on a bundle stat failure placeholder. An access change or deletion can cause this error. It does not show a rootkit.
-
-### `data.file.path`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Path of the observed file. Included when file metadata is available.
-
-### `data.file.mode`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-File mode bits. Included when file metadata is available.
-
-### `data.file.hostname`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Host name for the metadata observation. Included when file metadata is available.
-
-### `data.file.size`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-File size in bytes. Included when file metadata is available.
-
-### `data.file.uid`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Numeric file-owner user ID. Included when file metadata is available.
-
-### `data.file.gid`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Numeric file-owner group ID. Included when file metadata is available.
-
-### `data.file.owner_user`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Included when file metadata is available.
-
-### `data.file.owner_group`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Included when file metadata is available.
-
-### `data.file.mod_time`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-UTC RFC3339Nano modification time. Always. Included when file metadata is available.
-
-### `data.file.birth_time`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-UTC RFC3339Nano creation time. Only if available.
-
-### `data.file.symlink_target`
-
-**Source:** Bundle-path `Lstat` and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
 
 ### `data.signing.signed`
 
