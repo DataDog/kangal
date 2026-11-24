@@ -106,8 +106,8 @@ There is also one record for each `History` path or `-wal`, `-shm` or
 `-journal` sidecar that is a stable symbolic link. Kangal does not follow it,
 by design, and does not read its target. The record does not set `partial`,
 and it counts in `symlinks_excluded`. It has `data.path`, `data.reason`
-(`symlink not followed`), `data.symlink_target`, `data.identity`,
-`data.identity_after`, `data.target_followed` (`false`) and
+(`symlink not followed`), `data.file` (the link, with its `symlink_target`),
+`data.post_readlink_file`, `data.target_followed` (`false`) and
 `data.chrome_profile`. A `History` link stops the read of that profile. Kangal
 does not copy a sidecar link, and reads the database without it. The
 acquisition entry of the link has `excluded_reason`. A link that changes while
@@ -459,7 +459,6 @@ Chain indices have a gap, duplicate, or invalid type
 
 The `files.<name>` paths below are relative to `data.acquisition`.
 `<name>` is `History`, `History-wal`, `History-shm`, or `History-journal`.
-`identity.*` paths are relative to an acquired-file or profile-link identity.
 A file observation can contain only `present=false`; later fields depend on
 successful observation and copy. A failed acquisition can leave missing observations in the
 `files` map. Do not treat omitted fields as zero values.
@@ -495,11 +494,11 @@ One entry each for History, WAL, SHM, and rollback journal
 
 Whether the source file existed
 
-### `data.acquisition.files.<name>.identity`
+### `data.acquisition.files.<name>.file`
 
-**Source:** Source file metadata
+**Source:** `fstatat` of the source file, before the copy
 
-Device, inode, size, mode, UID, GID, modification time, and change time
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text; Kangal did not read the target content
 
 ### `data.acquisition.files.<name>.copied_bytes`
 
@@ -519,12 +518,6 @@ Lowercase SHA-1 of the copied source bytes
 
 False for rejected symlink or non-regular source
 
-### `data.acquisition.files.<name>.symlink_target`
-
-**Source:** Link text
-
-Recorded symlink text; no target content was read
-
 ### `data.acquisition.files.<name>.excluded_reason`
 
 **Source:** Derived safe-read result
@@ -532,11 +525,11 @@ Recorded symlink text; no target content was read
 `symlink not followed` for a stable symbolic link that Kangal excluded by
 design. The same path has an `excluded_entry` record.
 
-### `data.acquisition.files.<name>.identity_after`
+### `data.acquisition.files.<name>.post_readlink_file`
 
-**Source:** Post-observation link metadata
+**Source:** `fstatat` of the link after the link-text read
 
-Full identity after the descriptor-relative target read, or null if unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable
 
 ### `data.acquisition.files.<name>.target_association_unknown`
 
@@ -579,7 +572,7 @@ records in `evidence_partial_emitted` and has `partial: true`.
 
 The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
 
-Profile-link identities use the same metadata shape as acquired-file identities. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
+Profile-link file objects use the same shape as acquired-file objects. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
 
 ### `data.target_followed`
 
@@ -587,25 +580,17 @@ Profile-link identities use the same metadata shape as acquired-file identities.
 
 False; link target content was not read
 
-### `data.symlink_target`
+### `data.file`
 
-**Source:** Profile-link observation
+**Source:** `fstatat` of the profile link
 
-Recorded link text, or null when unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink before the link-text read through the enumerated directory descriptor. Its `symlink_target` is the recorded link text, or `null` when unavailable. When the initial observation is unavailable, the object has source `not_observed`. Kangal does not read the target content.
 
-### `data.identity`
+### `data.post_readlink_file`
 
+**Source:** `fstatat` of the profile link after the link-text read
 
-**Source:** Profile-link metadata
-
-Identity of the profile symlink before the link-text read through the enumerated directory descriptor. Null when the initial observation is unavailable. Kangal does not read the target content.
-
-### `data.identity_after`
-
-
-**Source:** Profile-link metadata
-
-Identity of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. An identity change can prevent association with the original entry.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. A change between `data.file` and this object can prevent association with the original entry.
 
 ### `data.target_association_unknown`
 
@@ -635,24 +620,13 @@ Missing association key required to join the table; unassociated rows are visibl
 
 **Source:** Refused source-path component, on `collection_error` and `source_evidence`
 
-Full source link `path`, `target`, `identity`, and `target_followed=false`; no target read. It comes for every failed stage whose error is a refused symlink component
+Full source link `path`, `file` and `target_followed=false`; no target read. It comes for every failed stage whose error is a refused symlink component
 
-### `data.refused_component.identity`
+### `data.refused_component.file`
 
-**Source:** Source link stat
+**Source:** `fstatat` of the refused link
 
-Device, Inode, Generation, Mode, LinkCount, UID, GID, Size, Flags, and the Sec/Nsec pairs for ATime, MTime, CTime, and BTime
-
-Evidence and source context
-
-For `data.refused_component.identity`, every member below is a JSON integer
-from the refused component's `stat`: `Device`, `Inode`, `Generation`, `Mode`,
-`LinkCount`, `UID`, `GID`, `Size`, and `Flags`. They identify the source entry,
-mode bits, ownership, size, and flags. Time members `ATimeSec`, `ATimeNsec`,
-`MTimeSec`, `MTimeNsec`, `CTimeSec`, `CTimeNsec`, `BTimeSec`, and `BTimeNsec`
-contain Unix seconds and nanoseconds for access, modification, metadata change,
-and birth time. These capitalised members differ from the lowercase acquired-file
-identity members above.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused path component, with source `fstatat`. Its `symlink_target` is the recorded link text, or `null` when unavailable
 
 For every source BLOB container, `value`, `hex`, and `base64` are strings and
 `length` is an integer number. `value` is a JSON string conversion; `hex` and
@@ -684,305 +658,11 @@ Error for the affected table
 
 Link path at which source opening stopped
 
-### `data.refused_component.target`
-
-**Source:** Link text
-
-Recorded target text; empty if unavailable
-
 ### `data.refused_component.target_followed`
 
 **Source:** Safe source open
 
 False
-
-### `data.identity.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity_after.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity_after.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity_after.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity_after.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity_after.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity_after.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity_after.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity_after.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity_after.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity_after.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity_after.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity_after.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity_after.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity_after.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity_after.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity_after.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity_after.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity_after.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity_after.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity_after.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity_after.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity_after.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity_after.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity_after.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
 
 ### `data.timestamps.start_time.value`
 
@@ -1028,7 +708,10 @@ This module does not show a fixed retention period. It reports rows in acquired 
 
 This existing example has a stated historical local origin, but no current
 receipt verifies that provenance. It is illustrative here. User, path, URL, GUID,
-file identity, and hash values are anonymised. The added `state_name` follows the
+file identity, and hash values are anonymised. The `file` objects keep the
+device, inode, size, mode, owner and times of the original example; their
+link count, flags, generation, access time, birth time and owner names are
+illustrative. The added `state_name` follows the
 stored state. The example has no transfer slices.
 
 ```json
@@ -1050,42 +733,62 @@ stored state. The example has no transfer slices.
       "files": {
         "History": {
           "copied_bytes": 637304832,
-          "identity": {
+          "file": {
+            "access_mask": 384,
+            "accessed_time": "2026-10-02T11:17:57.260528926Z",
+            "accessed_time_raw": "1790939877.260528926",
+            "birth_time": "2024-09-23T14:41:16.435004Z",
+            "birth_time_raw": "1727102476.435004000",
+            "changed_time": "2026-10-02T11:17:57.260528926Z",
+            "changed_time_raw": "1790939877.260528926",
             "device": 16777229,
-            "inode": 100,
-            "size": 637304832,
-            "mode": 33152,
-            "uid": 501,
+            "flags": 0,
             "gid": 20,
-            "mtime": {
-              "Sec": 1790939877,
-              "Nsec": 260528926
-            },
-            "ctime": {
-              "Sec": 1790939877,
-              "Nsec": 260528926
-            }
+            "inode": 100,
+            "link_count": 1,
+            "logical_size": 637304832,
+            "mode": 33152,
+            "modified_time": "2026-10-02T11:17:57.260528926Z",
+            "modified_time_raw": "1790939877.260528926",
+            "object_type": "regular",
+            "owner_group": "staff",
+            "owner_user": "john.doe",
+            "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History",
+            "source": "fstatat",
+            "stat_generation": 0,
+            "uid": 501,
+            "write_generation": null
           },
           "present": true,
           "sha1": "0000000000000000000000000000000000000000"
         },
         "History-journal": {
           "copied_bytes": 8720,
-          "identity": {
+          "file": {
+            "access_mask": 384,
+            "accessed_time": "2026-10-02T11:19:04.140880127Z",
+            "accessed_time_raw": "1790939944.140880127",
+            "birth_time": "2024-09-23T14:41:16.435004Z",
+            "birth_time_raw": "1727102476.435004000",
+            "changed_time": "2026-10-02T11:19:04.140880127Z",
+            "changed_time_raw": "1790939944.140880127",
             "device": 16777229,
-            "inode": 100,
-            "size": 8720,
-            "mode": 33152,
-            "uid": 501,
+            "flags": 0,
             "gid": 20,
-            "mtime": {
-              "Sec": 1790939944,
-              "Nsec": 140880127
-            },
-            "ctime": {
-              "Sec": 1790939944,
-              "Nsec": 140880127
-            }
+            "inode": 100,
+            "link_count": 1,
+            "logical_size": 8720,
+            "mode": 33152,
+            "modified_time": "2026-10-02T11:19:04.140880127Z",
+            "modified_time_raw": "1790939944.140880127",
+            "object_type": "regular",
+            "owner_group": "staff",
+            "owner_user": "john.doe",
+            "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History-journal",
+            "source": "fstatat",
+            "stat_generation": 0,
+            "uid": 501,
+            "write_generation": null
           },
           "present": true,
           "sha1": "0000000000000000000000000000000000000000"

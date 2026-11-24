@@ -42,8 +42,7 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/Pus
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
-- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
@@ -213,17 +212,11 @@ Any plist leaf; see Data formatting. No source leaf has a fixed type enforced by
 
 Artifact path; metadata-only records.
 
-### `data.size_bytes`
+### `data.file`
 
-**Source:** Kangal record construction
+**Source:** `lstat` of the plist
 
-File size from `Stat`; metadata-only records.
-
-### `data.mod_time`
-
-**Source:** Kangal record construction
-
-File modification time in UTC RFC3339Nano; metadata-only records.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of `PushNotifications.plist`, from the `lstat` that Kangal runs before the read; metadata-only records. Its `modified_time` is the `event_time`.
 
 ### `data.plist_base64`
 

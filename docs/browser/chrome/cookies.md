@@ -575,9 +575,8 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
-| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
 
 ### `collection_status`
 

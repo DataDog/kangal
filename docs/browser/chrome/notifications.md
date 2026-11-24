@@ -155,7 +155,7 @@ A whole source that failed. An SSTable whose footer or index block Kangal cannot
 
 A symlinked profile directory. `path` is the path of the symlink. The record also keeps the Chrome variant directory that has the symlink.
 
-An artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. `path` is the path of the link, and `symlink_target` is its target. A path that the directory listing or an earlier probe saw as a file that is not a link, but that the open sees as a link, is not excluded. It gives a `collection_error` record whose `integrity_issues` have `opened_file_mismatch`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, gives the same `collection_error` record, with `status: opened_file_mismatch`. This also applies to a `Preferences` link that changes while Kangal finds the profiles. Kangal runs the `Lstat` and the `Readlink` of a path relative to the open parent directory, as it does the open, so the link in the record is the link that the open saw. The directory listing can be old, so Kangal runs `Lstat` again on a `.log` file that the listing shows as a link. When the path is not a link now, Kangal opens and reads it as a regular file. A symbolic link at the Chrome variant directory is not an artifact path: it gives a `collection_error` record.
+An artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. `path` is the path of the link, and `file.symlink_target` is its target. A path that the directory listing or an earlier probe saw as a file that is not a link, but that the open sees as a link, is not excluded. It gives a `collection_error` record whose `integrity_issues` have `opened_file_mismatch`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, gives the same `collection_error` record, with `status: opened_file_mismatch`. This also applies to a `Preferences` link that changes while Kangal finds the profiles. Kangal runs the `Lstat` and the `Readlink` of a path relative to the open parent directory, as it does the open, so the link in the record is the link that the open saw. The directory listing can be old, so Kangal runs `Lstat` again on a `.log` file that the listing shows as a link. When the path is not a link now, Kangal opens and reads it as a regular file. A symbolic link at the Chrome variant directory is not an artifact path: it gives a `collection_error` record.
 
 **DATA collection conditions**
 
@@ -368,13 +368,13 @@ Diagnostic records use `record_kind = "parser_diagnostic"`. They keep the parser
 - Unparseable platform-notification keys, and short or malformed WriteBatch payloads.
 - CRC-mismatched physical WAL records: `crc_mismatch`, with the raw WAL record bytes.
 - Trailing partial WAL headers (`trailing_partial_header`) and empty-key deletions.
-- A WAL log whose parse stopped after it gave records. The record has `platform_log_parse_aborted`, `records_emitted_before_error`, `size_bytes` or `stat_error`, `mod_time` and `evidence_partial = true`.
+- A WAL log whose parse stopped after it gave records. The record has `platform_log_parse_aborted`, `records_emitted_before_error`, `file` (with `stat_error` when the entry stat failed) and `evidence_partial = true`.
 - SSTable data blocks that do not decode: `block_checksum_mismatch`, `block_decompress_failed`, `unknown_block_compression` or `block_handle_out_of_range`, with all raw block and trailer bytes in `raw` when Kangal read them. Only `block_handle_out_of_range`, which has no raw bytes, has `evidence_partial = true`.
 - SSTable block handles that the index repeats: `duplicate_block_handle`, with `block_offset` and the number of repeats in `error`. Chrome does not write repeated handles.
 - SSTable entries that do not decode: `malformed_block_entry`, `short_internal_key` or `unknown_value_type`, with the raw bytes in `raw` and `raw_value`.
 - An SSTable whose parse stopped after it gave records: `sstable_parse_aborted`, with the same fields as `platform_log_parse_aborted`.
 
-The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `source_format`, `ldb_op`, `ldb_seq`, `batch_offset` (WAL logs), `block_offset` and `entry_offset` (SSTables). Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
+The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `file`, `max_size_bytes`, `json_path`, `raw_type`, `source_format`, `ldb_op`, `ldb_seq`, `batch_offset` (WAL logs), `block_offset` and `entry_offset` (SSTables). Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
 
 ### `collection_error` records
 
@@ -388,10 +388,8 @@ One record for each whole source that failed. The record has the shape of the sh
 | `data.error` | `<stage>: <status>: <error text>`, then `; mode <mode>` and `; integrity issues: <list>` when they are known. The stage is `chrome_variant_directory_open`, `chrome_variant_directory_read`, `profile_directory_open`, `preferences_probe`, `preferences`, `platform_directory_open`, `platform_directory_read`, `platform_log_open`, `platform_log`, `platform_notifications`, `preference_notifications`, `sstable_stat`, `sstable_open` or `sstable`. The status is `stat_failed`, `open_failed`, `non_regular_file`, `integrity_mismatch`, `read_failed`, `size_limit_exceeded`, `sstable_unreadable` or another failure status |
 | `username` | Account of the home that has the source |
 | `data.status` | Failure status, as in `data.error`, when the stage has one |
-| `data.mode` | File mode of the source, when Kangal could stat it |
-| `data.mod_time` | Modification time of the source (RFC 3339, UTC), when Kangal could stat it. It is descriptive: the record `event_time` is the collection time |
-| `data.size_bytes` | Size of the source file in bytes, when known. For a WAL log the size of the directory entry |
-| `data.stat_error` | Error of the WAL log entry stat, when it failed |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source. `source` is `fstat` when the values come from the open descriptor, `lstat` or `fstatat` when they come from the `Lstat` before the open (`fstatat` relative to an open directory), and `not_observed` when Kangal has no stat. For a WAL log without an open, the `Lstat` of the directory entry. Its times are descriptive: the record `event_time` is the collection time |
+| `data.stat_error` | Error of the WAL log entry stat, when it failed. `data.file` is then `not_observed` |
 | `data.max_size_bytes` | Size limit, for a `Preferences` file with `size_limit_exceeded` |
 | `data.integrity_issues` | Integrity issues of the open, when there are some |
 | `data.records_emitted_before_error` | For the `platform_log` and `sstable` stages: records written before the parse error (0) |
@@ -413,8 +411,7 @@ One record for each symlinked profile directory. The record does not set `partia
 | `data.chrome_profile` | `directory` (the symlink name) and `browser` |
 | `data.chrome_variant` | Browser name of the Chrome variant directory |
 | `data.chrome_variant_path` | Path of the Chrome variant directory that has the symlink |
-| `data.chrome_variant_mode` | File mode of the Chrome variant directory |
-| `data.chrome_variant_mod_time` | Modification time of the Chrome variant directory (RFC 3339, UTC). It is descriptive: the record `event_time` is the collection time |
+| `data.chrome_variant_file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the Chrome variant directory, from the `fstat` of its open descriptor. Its times are descriptive: the record `event_time` is the collection time |
 
 
 One record for each artifact path that is a symbolic link. Kangal does not
@@ -428,9 +425,8 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.symlink_target` | Link target. When Kangal cannot read it, `data.symlink_target_error` gives the error instead |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat` (`source: fstatat` for an entry of the open profile or store directory), not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
-| `data.link_mode`, `data.link_mod_time`, `data.link_size_bytes` | `Lstat` metadata of the link, not of its target. Absent when Kangal has no link metadata |
 
 ### `data.error`
 
@@ -1843,12 +1839,11 @@ True when repeated values exceed the bound.
 
 Applicable limit; included with truncation.
 
-### `data.mod_time`
+### `data.file`
 
+**Source:** `fstat` of the open descriptor, or the `Lstat` before the open
 
-**Source:** Kangal diagnostic
-
-Source file modification time in UTC RFC3339Nano. Included on `parser_diagnostic` records with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"`.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file. Included on Preferences `parser_diagnostic` records (a `not_observed` object when Kangal could not stat the file) and on `parser_diagnostic` records with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"`. On these two, `modified_time` is the `event_time` when it is available.
 
 ### `data.evidence_partial`
 
@@ -1880,17 +1875,11 @@ Conditional source path, JSON path, expected type or observed type.
 
 Conditional source path, JSON path, expected type or observed type.
 
-### `data.size_bytes`
-
-**Source:** Kangal diagnostic
-
-Conditional source size or read bound.
-
 ### `data.max_size_bytes`
 
 **Source:** Kangal diagnostic
 
-Conditional source size or read bound.
+The read limit, for a `Preferences` file with `size_limit_exceeded`.
 
 ### `data.raw`
 

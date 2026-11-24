@@ -29,11 +29,11 @@ One item from `Installed Extensions`. The record has no `record_kind`.
 
 ### Directory entry
 
-One entry in the Extensions directory, including other files and directories. When Kangal cannot read the entry metadata, the record has `name`, `is_dir`, `stat_error` and `evidence_partial: true`. It then uses the collection time with `collection time`.
+One entry in the Extensions directory, including other files and directories. The record has `name`, `is_dir` and `file`. When Kangal cannot read the entry metadata, `file` is a `not_observed` object, and the record also has `stat_error` and `evidence_partial: true`. It then uses the collection time with `collection time`.
 
 ### File metadata record
 
-One record for an `Extensions.plist` that did not decode, that is larger than the read limit, or whose root is not a dictionary. It has `path`, `size_bytes`, `mod_time` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
+One record for an `Extensions.plist` that did not decode, that is larger than the read limit, or whose root is not a dictionary. It has `path`, `file` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
 
 ### `excluded_entry`
 
@@ -42,8 +42,7 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/Ext
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `symlink_target`: the link target. When Kangal cannot read the target, `symlink_target_error` gives the error.
-- `link_mode`, `link_mod_time` and `link_size_bytes`: the `Lstat` metadata of the link, not of its target.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat` (`source: fstatat` for `Extensions.plist`, an entry of the open `Extensions` directory), not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
@@ -199,17 +198,17 @@ Directory entry name; directory records only.
 
 Directory-entry type; directory records only.
 
-### `data.size_bytes`
+### `data.file`
+
+**Source:** `fstatat` of the entry, relative to the open Extensions directory
+
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the directory entry on directory records, or of `Extensions.plist` on file metadata records. On a directory record whose entry metadata Kangal cannot read, it is a `not_observed` object. Its `modified_time` is the `event_time` of the record.
+
+### `data.stat_error`
 
 **Source:** Kangal record construction
 
-Entry size from filesystem metadata on directory records. File size on file metadata records.
-
-### `data.mod_time`
-
-**Source:** Kangal record construction
-
-Entry or file modification time in UTC RFC3339Nano; directory records and file metadata records.
+Error of the entry `fstatat`; directory records only, when Kangal cannot read the entry metadata.
 
 ### `data.path`
 
