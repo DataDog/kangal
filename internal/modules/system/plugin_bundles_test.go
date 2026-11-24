@@ -351,9 +351,9 @@ func TestSharedPluginLinkReadFailurePreservesOriginalIdentity(t *testing.T) {
 	}
 	observed := pluginSourceObservation(t.Context(), link, err)
 	entry, _ := observed["file"].(map[string]any)
-	assertSystemFileObjectKeys(t, "source_entry.file", entry, "symlink_target")
-	if entry["object_type"] != "symlink" || entry["path"] != link || entry["inode"] != original.Inode || observed["observation_error"] == nil {
-		t.Errorf("source_entry.file = %v, want a symlink object of %q with inode %v; observation_error = %v, want non-nil", entry, link, original.Inode, observed["observation_error"])
+	assertSystemFileObjectKeys(t, "source_entry.file", entry, "symlink_target", "symlink_target_error")
+	if entry["object_type"] != "symlink" || entry["path"] != link || entry["inode"] != original.Inode || entry["symlink_target"] != nil || entry["symlink_target_error"] != collection.SymlinkTargetNotRead || observed["observation_error"] == nil {
+		t.Errorf("source_entry.file = %v, want a symlink object of %q with inode %v, symlink_target null and symlink_target_error %q; observation_error = %v, want non-nil", entry, link, original.Inode, collection.SymlinkTargetNotRead, observed["observation_error"])
 	}
 	for _, old := range []string{"path", "entry_type", "symlink_target", "metadata"} {
 		if _, ok := observed[old]; ok {
@@ -867,5 +867,33 @@ func TestPluginReferenceFileSource(t *testing.T) {
 		if got := pluginReferenceFile("/p/exec", reference, test.err)["source"]; got != test.want {
 			t.Errorf("%s: source = %v, want %s", test.name, got, test.want)
 		}
+	}
+}
+
+// A symlink whose readlink failed has no link text. Its file object has
+// symlink_target null and symlink_target_error "not read", for a refused
+// component and for a SHA-1 reference. A readlink error that the caller has
+// stays the error text.
+func TestPluginFileObjectSymlinkTargetNotRead(t *testing.T) {
+	link := collection.FileIdentity{Device: 1, Inode: 2, Mode: unix.S_IFLNK | 0o755}
+	for _, test := range []struct {
+		name      string
+		object    map[string]any
+		wantError string
+	}{
+		{name: "refused component", object: pluginRefusedFile(&collection.FileSymlinkError{Path: "/p/x", Component: "/p", Identity: link}), wantError: collection.SymlinkTargetNotRead},
+		{name: "reference", object: pluginReferenceFile("/p/exec", collection.FileReference{Path: "/p/exec", Identity: link}, &collection.FileSymlinkError{Path: "/p/exec", Component: "/p/exec", Identity: link}), wantError: collection.SymlinkTargetNotRead},
+		{name: "readlink error", object: pluginFileObject("/p", collection.FileSourceFstatat, link, "", errors.New("readlink failed")), wantError: "readlink failed"},
+	} {
+		if test.object["object_type"] != "symlink" || test.object["symlink_target"] != nil || test.object["symlink_target_error"] != test.wantError {
+			t.Errorf("%s: object_type = %v, symlink_target = %v, symlink_target_error = %v, want symlink, nil, %q", test.name, test.object["object_type"], test.object["symlink_target"], test.object["symlink_target_error"], test.wantError)
+		}
+	}
+	withTarget := pluginRefusedFile(&collection.FileSymlinkError{Path: "/p/x", Component: "/p", Target: "../q", Identity: link})
+	if withTarget["symlink_target"] != "../q" {
+		t.Errorf("symlink_target = %v, want ../q", withTarget["symlink_target"])
+	}
+	if _, ok := withTarget["symlink_target_error"]; ok {
+		t.Errorf("symlink_target_error = %v, want absent", withTarget["symlink_target_error"])
 	}
 }

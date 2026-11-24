@@ -151,12 +151,16 @@ const pluginStatFields = collection.FilesystemMetadataDevice | collection.Filesy
 // pluginFileObject returns the shared file object of one plugin stat. source
 // is the stat that gave identity (collection.FileSource*). target and
 // targetErr are the readlink result of a symlink; the object keeps them only
-// when identity is a symlink.
+// when identity is a symlink. A symlink with no link text and no readlink
+// error gets "not read": a refused link or a SHA-1 reference has an empty
+// target when its readlink failed.
 func pluginFileObject(path, source string, identity collection.FileIdentity, target string, targetErr error) map[string]any {
 	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, pluginStatFields)
 	options := collection.FileObjectOptions{SymlinkTarget: target}
 	if targetErr != nil {
 		options.SymlinkTargetError = targetErr.Error()
+	} else if target == "" {
+		options.SymlinkTargetError = collection.SymlinkTargetNotRead
 	}
 	return collection.FileObject(path, source, metadata, options)
 }

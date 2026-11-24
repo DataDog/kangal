@@ -229,7 +229,7 @@ Optional diagnostic object; shape below. No target read.
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
 ### `data.executable_original_path`
 
@@ -331,7 +331,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Refused ancestor
 
-Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
 ### `data.info_plist_observation.path`
 
@@ -349,13 +349,13 @@ Requested file path.
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested plist. Kangal does not read the link target.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed), not of the requested plist. Kangal does not read the link target.
 
 ### `data.executable_observation.refused_component_file`
 
 **Source:** Refused link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`), not of the requested executable. Kangal does not read the link target.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the refused link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error: "not read"` when `readlink` failed), not of the requested executable. Kangal does not read the link target.
 
 ### `data.code_signing.authority_chain_present`
 

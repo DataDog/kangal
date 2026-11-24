@@ -219,7 +219,7 @@ On `excluded_entry`: the text of the symbolic link in [`data.symlink_component`]
 
 **Source:** `stat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module link whose `readlink` failed has `symlink_target: null` and `symlink_target_error: "not read"`. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
 
 - `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` and `read_error`.
 - `fstat` for a module file: the descriptor that the shared SHA-1 service opened. This is also the source when the check of the service after the open failed.
