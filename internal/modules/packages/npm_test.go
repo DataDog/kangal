@@ -120,6 +120,18 @@ func TestNPMStreamProcessesMixedPackageCandidatesWithoutOrderDependency(t *testi
 	if got := byName["nested-name"].Data["filesystem_observation"]; !reflect.DeepEqual(got, childCandidate.ObservationData()) {
 		t.Errorf("filesystem_observation = %#v, want complete candidate observation", got)
 	}
+	for name, path := range map[string]string{"nested-name": nested, "global-name": globalPackage, "project-name": project} {
+		data := byName[name].Data
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := requireNPMFileObject(t, data, path)
+		if file["object_type"] != "directory" || file["modified_time"] != fi.ModTime().UTC().Format(time.RFC3339Nano) || file["birth_time"] == nil {
+			t.Errorf("%s file = %#v, want the fstat object of the package directory", name, file)
+		}
+		forbidNPMStatKeys(t, data)
+	}
 	if byName["global-name"].Hostname != "test-host" {
 		t.Errorf("hostname = %q, want snapshot hostname", byName["global-name"].Hostname)
 	}
@@ -292,9 +304,7 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"symlink_target",
 		"resolved_package_path",
 		"target_followed",
-		"dir_created",
-		"dir_modified",
-		"directory_identity",
+		"file",
 		"is_dependency",
 		"installed_by",
 		"installed_by_lookup_error",
@@ -381,6 +391,11 @@ func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *tes
 	if data["filesystem_observation"] == nil || packages[0].SourcePath != alias || data["path_installed"] != alias {
 		t.Errorf("symlink provenance = %#v", packages[0])
 	}
+	// The file object is the fstat of the opened target directory.
+	if file := requireNPMFileObject(t, data, resolved); file["object_type"] != "directory" {
+		t.Errorf("symlink file = %#v, want the target directory object", file)
+	}
+	forbidNPMStatKeys(t, data)
 	if data["evidence_partial"] != true || data["target_packages_unexpanded"] != true {
 		t.Errorf("linked-package coverage evidence = %#v", data)
 	}
@@ -1478,4 +1493,47 @@ func assertNPMContext(t *testing.T, record types.Record, dependency bool, instal
 func TestNPMPackagesStatusContract(t *testing.T) {
 	statustest.Completed(t, "npm_packages", module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}))
 	statustest.SinkFailure(t, module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), 1)
+}
+
+// npmFileObjectKeys are the keys that every file metadata object has (record
+// schema, "File metadata object").
+var npmFileObjectKeys = []string{
+	"path", "source", "object_type", "mode", "access_mask", "uid", "gid",
+	"owner_user", "owner_group", "device", "inode", "link_count", "logical_size",
+	"flags", "stat_generation", "write_generation",
+	"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+	"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+}
+
+// requireNPMFileObject returns data["file"]. It fails the test when it is not
+// an fstat file object of path with exactly the file object keys.
+func requireNPMFileObject(t *testing.T, data map[string]any, path string) map[string]any {
+	t.Helper()
+	object, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("data[file] = %#v (%T), want a file object", data["file"], data["file"])
+	}
+	if len(object) != len(npmFileObjectKeys) {
+		t.Errorf("data[file] has %d keys, want %d: %#v", len(object), len(npmFileObjectKeys), object)
+	}
+	for _, key := range npmFileObjectKeys {
+		if _, present := object[key]; !present {
+			t.Errorf("data[file] has no %q key: %#v", key, object)
+		}
+	}
+	if object["path"] != path || object["source"] != collection.FileSourceFstat {
+		t.Errorf("data[file] path, source = %v, %v, want %q, fstat", object["path"], object["source"], path)
+	}
+	return object
+}
+
+// forbidNPMStatKeys fails the test when data has a directory stat key
+// outside the file object.
+func forbidNPMStatKeys(t *testing.T, data map[string]any) {
+	t.Helper()
+	for _, key := range []string{"dir_created", "dir_modified", "directory_identity"} {
+		if _, present := data[key]; present {
+			t.Errorf("data has stat key %q outside the file object: %#v", key, data[key])
+		}
+	}
 }
