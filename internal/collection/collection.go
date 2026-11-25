@@ -38,6 +38,11 @@ const (
 	FilesystemInterestTimeline
 )
 
+// NPMPNPMStoreDirName is the pnpm virtual store directory directly under a
+// node_modules directory. The npm route enters only its <entry>/node_modules
+// package slots and its hoisted node_modules.
+const NPMPNPMStoreDirName = ".pnpm"
+
 // String returns the stable name used in plans, diagnostics, and logs.
 func (i FilesystemInterest) String() string {
 	switch i {

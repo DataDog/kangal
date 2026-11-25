@@ -45,7 +45,6 @@ const (
 	npmRequiredCandidateFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode
 	npmTimestampDirectory      = "directory"
 	npmTimestampObservedEntry  = "observed filesystem entry"
-	npmPNPMStoreName           = ".pnpm"
 )
 
 var (
@@ -216,12 +215,13 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 
 	installedByNames := newNPMBoundedCache[npmInstalledByCacheEntry](npmNameCacheCapacity)
 	usernames := newNPMBoundedCache[string](npmUsernameCacheCapacity)
+	storeLinks := npmStoreLinkVerdicts{}
 	summary, consumeErr := handle.Consume(ctx, collection.FilesystemCallbacks{Candidate: func(candidate collection.FilesystemCandidate) error {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
 		stats.candidates++
-		outcome, err := inspectNPMCandidate(ctx, candidate, hostname, installedByNames, usernames)
+		outcome, err := inspectNPMCandidate(ctx, candidate, hostname, installedByNames, usernames, storeLinks)
 		if err != nil {
 			return err
 		}
@@ -392,6 +392,7 @@ func inspectNPMCandidate(
 	hostname string,
 	names *npmBoundedCache[npmInstalledByCacheEntry],
 	usernames *npmBoundedCache[string],
+	storeLinks npmStoreLinkVerdicts,
 ) (npmOutcome, error) {
 	data := map[string]any{
 		"record_kind":            npmPackageRecordKind,
@@ -434,7 +435,7 @@ func inspectNPMCandidate(
 	// A store package directory counts also when a later step fails.
 	outcome.storePackage = inStore && !linkSlot
 	if linkSlot && inStore {
-		if candidate.ObservationError() == "" && npmStoreLinkTargetsStorePackage(candidate, store) {
+		if candidate.ObservationError() == "" && npmStoreLinkTargetsStorePackage(candidate, store, storeLinks) {
 			return npmOutcome{storeLinkExcluded: true}, nil
 		}
 		data["pnpm_store_link_retained"] = true
@@ -474,7 +475,7 @@ func inspectNPMCandidate(
 	data["file"] = npmDirectoryFileObject(access)
 	username := npmUsername(access.directoryBefore.UID, usernames)
 
-	isDependency, installedByPath := npmDependencyContext(candidate, anchor)
+	isDependency, installedByPath := npmDependencyContext(candidate, anchor, store, inStore)
 	data["is_dependency"] = isDependency
 	data["installed_by"] = ""
 	if isDependency {
@@ -619,7 +620,9 @@ type npmStore struct {
 // <node_modules>/.pnpm/node_modules/<slot>, where <slot> is a name or
 // @scope/name. It accepts only the names that the walker routes: a slot name
 // or store entry that starts with "." is pruned. It is lexical and makes no
-// system call.
+// system call. It must change together with the pnpm branches of
+// filesystemNPMPathReachable in internal/orchestration, which route these
+// paths.
 func npmPNPMStoreLocation(path string) (npmStore, bool) {
 	if name := filepath.Base(path); name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "@") {
 		return npmStore{}, false
@@ -635,16 +638,21 @@ func npmPNPMStoreLocation(path string) (npmStore, bool) {
 		return npmStore{}, false
 	}
 	parent := filepath.Dir(slotParent)
-	if filepath.Base(parent) == npmPNPMStoreName && filepath.Base(filepath.Dir(parent)) == "node_modules" {
+	if filepath.Base(parent) == collection.NPMPNPMStoreDirName && filepath.Base(filepath.Dir(parent)) == "node_modules" {
 		return npmStore{path: parent}, true
 	}
 	storePath := filepath.Dir(parent)
-	if filepath.Base(storePath) == npmPNPMStoreName && filepath.Base(filepath.Dir(storePath)) == "node_modules" &&
+	if filepath.Base(storePath) == collection.NPMPNPMStoreDirName && filepath.Base(filepath.Dir(storePath)) == "node_modules" &&
 		!strings.HasPrefix(filepath.Base(parent), ".") {
 		return npmStore{path: storePath, entry: filepath.Base(parent)}, true
 	}
 	return npmStore{}, false
 }
+
+// npmStoreLinkVerdicts caches, for one Stream call, the verdict of
+// npmStoreLinkTargetsStorePackage by the cleaned link target path. Many store
+// links point at the same store package, so each target is checked once.
+type npmStoreLinkVerdicts map[string]bool
 
 // npmStoreLinkTargetsStorePackage reports whether a link in a pnpm store
 // points, by its link text, at a package directory of a store entry in the
@@ -652,7 +660,7 @@ func npmPNPMStoreLocation(path string) (npmStore, bool) {
 // lstat of each path component below the store confirms that every one is a
 // real directory: the walker does not follow a symlinked store entry, and a
 // dangling link has no target. Such a link is kept as a record.
-func npmStoreLinkTargetsStorePackage(candidate collection.FilesystemCandidate, store npmStore) bool {
+func npmStoreLinkTargetsStorePackage(candidate collection.FilesystemCandidate, store npmStore, verdicts npmStoreLinkVerdicts) bool {
 	target := candidate.SymlinkTarget()
 	if target == "" {
 		return false
@@ -665,15 +673,24 @@ func npmStoreLinkTargetsStorePackage(candidate collection.FilesystemCandidate, s
 	if !ok || targetStore.path != store.path || targetStore.entry == "" {
 		return false
 	}
-	relative, err := filepath.Rel(store.path, target)
-	if err != nil {
-		return false
+	if verdict, ok := verdicts[target]; ok {
+		return verdict
 	}
-	path := store.path
-	for _, part := range strings.Split(relative, string(filepath.Separator)) {
-		path = filepath.Join(path, part)
+	verdict := npmStorePackageComponentsAreDirectories(target, len(store.path))
+	verdicts[target] = verdict
+	return verdict
+}
+
+// npmStorePackageComponentsAreDirectories lstats each path component of
+// target after its first storeLength bytes. Those bytes are the store path,
+// which npmPNPMStoreLocation derived from target by lexical parent steps.
+func npmStorePackageComponentsAreDirectories(target string, storeLength int) bool {
+	for index := storeLength + 1; index <= len(target); index++ {
+		if index < len(target) && target[index] != filepath.Separator {
+			continue
+		}
 		var stat unix.Stat_t
-		if err := npmLstat(path, &stat); err != nil || uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFDIR) {
+		if err := npmLstat(target[:index], &stat); err != nil || uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFDIR) {
 			return false
 		}
 	}
@@ -700,7 +717,8 @@ func npmRecordLinkTargetStore(candidate collection.FilesystemCandidate, resolved
 }
 
 func npmPathWithin(path, directory string) bool {
-	return path == directory || strings.HasPrefix(path, directory+string(filepath.Separator))
+	return path == directory ||
+		len(path) > len(directory) && path[len(directory)] == filepath.Separator && strings.HasPrefix(path, directory)
 }
 
 func npmIsNonDirectoryScopeContainer(candidate collection.FilesystemCandidate) bool {
@@ -1125,7 +1143,6 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"symlink_post_readlink_error",
 		"close_error",
 		"parse_error",
-		"validation_errors",
 		"missing_identity_fields",
 		"manifest_absent",
 		"pnpm_store_path",
@@ -1140,11 +1157,13 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 	}
 }
 
-func npmDependencyContext(candidate collection.FilesystemCandidate, anchor bool) (bool, string) {
+// npmDependencyContext takes the pnpm store location that
+// inspectNPMCandidate derived from the candidate path.
+func npmDependencyContext(candidate collection.FilesystemCandidate, anchor bool, store npmStore, inStore bool) (bool, string) {
 	if anchor {
 		return false, ""
 	}
-	if store, ok := npmPNPMStoreLocation(candidate.Path()); ok {
+	if inStore {
 		// pnpm does not record which package depends on a store package.
 		// installed_by is the project that owns the store.
 		storeNodeModules := filepath.Dir(store.path)

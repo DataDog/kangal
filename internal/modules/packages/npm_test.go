@@ -324,7 +324,6 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"symlink_post_readlink_error",
 		"close_error",
 		"parse_error",
-		"validation_errors",
 		"missing_identity_fields",
 		"manifest_absent",
 		"pnpm_store_path",
@@ -861,6 +860,47 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 		if status[key] != value {
 			t.Errorf("status[%s] = %#v, want %#v", key, status[key], value)
 		}
+	}
+}
+
+func TestNPMStoreLinkTargetIsCheckedOncePerStream(t *testing.T) {
+	preserveNPMTestOperations(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	dep := filepath.Join(store, "dep@2.0.0", "node_modules", "dep")
+	writeNPMManifest(t, dep, `{"name":"dep","version":"2.0.0"}`)
+	var links []collection.FilesystemCandidate
+	for _, entry := range []string{"a@1.0.0", "b@1.0.0"} {
+		link := filepath.Join(store, entry, "node_modules", "dep")
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join("..", "..", "dep@2.0.0", "node_modules", "dep"), link); err != nil {
+			t.Fatal(err)
+		}
+		links = append(links, newNPMTestCandidate(t, home, link, ""))
+	}
+	lstat := npmLstat
+	targetChecks := 0
+	npmLstat = func(path string, stat *unix.Stat_t) error {
+		if path == dep {
+			targetChecks++
+		}
+		return lstat(path, stat)
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: links}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 0 || len(statuses) != 1 || statuses[0].Data["pnpm_store_links_excluded"] != 2 {
+		t.Fatalf("records = %d ordinary, statuses = %#v; want both links excluded", len(ordinary), statuses)
+	}
+	if targetChecks != 1 {
+		t.Errorf("target lstat calls = %d, want 1", targetChecks)
 	}
 }
 
