@@ -761,31 +761,6 @@ func TestKeychainSourceCleanupRunsOnPanic(t *testing.T) {
 	_ = module.Stream(t.Context(), newTestCollectionRun(module), func(types.Record) error { return nil })
 }
 
-func TestDecodeSearchListIncludesUnexpectedNames(t *testing.T) {
-	root := map[string]any{
-		"effective_uid": uint64(502),
-		"entries": []any{
-			map[string]any{"index": uint64(0), "status": int64(0), "path": "/Users/analyst/Library/Keychains/login.keychain-db"},
-			map[string]any{"index": uint64(1), "status": int64(0), "path": "/Users/analyst/custom credential store"},
-			map[string]any{"index": uint64(2), "status": int64(-50)},
-		},
-	}
-	var encoded bytes.Buffer
-	if err := plist.NewBinaryEncoder(&encoded).Encode(root); err != nil {
-		t.Fatalf("encode fixture: %v", err)
-	}
-	result, err := decodeSearchList(encoded.Bytes(), 502)
-	if err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(result.Paths) != 2 || result.Paths[1] != "/Users/analyst/custom credential store" {
-		t.Fatalf("paths = %#v", result.Paths)
-	}
-	if len(result.Issues) != 1 {
-		t.Fatalf("issues = %#v, want one path conversion issue", result.Issues)
-	}
-}
-
 func TestAddKeychainCandidatePreservesSymlinkAliases(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "login.keychain-db")
@@ -1125,31 +1100,4 @@ func TestKeychainItemsFailureRecordsKeepTheStoreValues(t *testing.T) {
 			t.Errorf("username = %q, source_user_uid = %#v", got[0].Username, got[0].Data["source_user_uid"])
 		}
 	})
-}
-
-func TestSearchListCommandSetsOwnerHomeForSameUser(t *testing.T) {
-	t.Setenv("HOME", "/Users/someone-else")
-	owner := keychainUser{Username: "root", UID: 0, Home: "/var/root"}
-	cmd := searchListCommand(t.Context(), "/usr/local/bin/kangal", 0, owner)
-	if len(cmd.Args) != 2 || cmd.Args[1] != searchListArg {
-		t.Fatalf("args = %q, want the executable and %q", cmd.Args, searchListArg)
-	}
-	var homes []string
-	for _, kv := range cmd.Env {
-		if strings.HasPrefix(kv, "HOME=") {
-			homes = append(homes, kv)
-		}
-	}
-	if len(homes) != 1 || homes[0] != "HOME=/var/root" {
-		t.Fatalf("HOME entries = %q, want exactly HOME=/var/root (sudo keeps the caller's HOME)", homes)
-	}
-}
-
-func TestSearchListCommandUsesSudoForOtherUser(t *testing.T) {
-	owner := keychainUser{Username: "alice", UID: 501, Home: "/Users/alice"}
-	cmd := searchListCommand(t.Context(), "/usr/local/bin/kangal", 0, owner)
-	want := []string{"/usr/bin/sudo", "-n", "-H", "-u", "#501", "--", "/usr/local/bin/kangal", searchListArg}
-	if !slices.Equal(cmd.Args, want) {
-		t.Fatalf("args = %q, want %q", cmd.Args, want)
-	}
 }

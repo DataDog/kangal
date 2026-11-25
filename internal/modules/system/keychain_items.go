@@ -45,8 +45,6 @@ const (
 
 	errSecItemNotFound       = -25300
 	keychainDiscoveryTimeout = 5 * time.Second
-	searchListArg            = "__kangal_internal_keychain_search_list_v1"
-	maxListUsers             = 256
 	keychainSnapshotParent   = "/private/tmp"
 )
 
@@ -132,6 +130,8 @@ type keychainDiscoveryCoverage struct {
 	SearchListsAttempted  int
 	SearchListsSucceeded  int
 	SearchListsFailed     int
+	// SearchLists has one search list per user, for its search_list record.
+	SearchLists []keychainSearchList
 }
 
 type keychainItemsModule struct {
@@ -255,6 +255,18 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 
 	if err := stopIfCancelled(); err != nil {
 		return err
+	}
+
+	for _, list := range coverage.SearchLists {
+		if err := stopIfCancelled(); err != nil {
+			return err
+		}
+		if list.Error != "" {
+			st.Issue(collection.Issue{Kind: "configured_search_list", Path: list.Path, Error: list.Error, Account: list.Owner.Username})
+		}
+		if err := emitRecord(m.searchListRecord(list, collectedAt)); err != nil {
+			return err
+		}
 	}
 
 	for _, issue := range issues {
@@ -596,34 +608,43 @@ func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (s
 }
 
 func discoverFileKeychains(ctx context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-	var stores []keychainStore
 	users, issues, userDiscoveryComplete := discoverKeychainUsers(ctx)
+	return collectKeychainCandidates(ctx, users, issues, userDiscoveryComplete)
+}
+
+// collectKeychainCandidates finds the keychain stores of users: the entries
+// of each user's configured search list, then the files in the user's
+// Library/Keychains folder.
+func collectKeychainCandidates(ctx context.Context, users []keychainUser, issues []keychainDiscoveryIssue, userDiscoveryComplete bool) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+	var stores []keychainStore
 	coverage := keychainDiscoveryCoverage{UserDiscoveryComplete: userDiscoveryComplete}
 	seen := map[string]int{}
 
-	for userIndex, owner := range users {
+	for _, owner := range users {
 		if ctx.Err() != nil {
 			break
 		}
-		if userIndex >= maxListUsers {
+		coverage.SearchListsAttempted++
+		list := readKeychainSearchList(ctx, owner)
+		if ctx.Err() != nil {
+			// A cancelled read is not a search-list error; Finish records
+			// the cancellation.
+			break
+		}
+		coverage.SearchLists = append(coverage.SearchLists, list)
+		if list.Error != "" {
 			coverage.SearchListsFailed++
-			issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: owner.Home, Username: owner.Username, UID: owner.UID, Message: fmt.Sprintf("configured search list not queried because the bounded helper limit of %d users was reached", maxListUsers)})
 		} else {
-			coverage.SearchListsAttempted++
-			configured, err := configuredSearchList(ctx, owner)
-			if err != nil {
-				coverage.SearchListsFailed++
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: "Security.framework"})
-			} else {
-				coverage.SearchListsSucceeded++
-				for _, helperIssue := range configured.Issues {
-					issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: helperIssue})
-				}
-				for _, path := range configured.Paths {
-					if issue := addKeychainCandidate(&stores, seen, path, "configured_search_list", owner); issue != nil {
-						issues = append(issues, *issue)
-					}
-				}
+			coverage.SearchListsSucceeded++
+		}
+		listed := map[string]bool{}
+		for _, path := range list.Paths {
+			if listed[path] {
+				continue
+			}
+			listed[path] = true
+			if issue := addKeychainCandidate(&stores, seen, path, "configured_search_list", owner); issue != nil {
+				issues = append(issues, *issue)
 			}
 		}
 
@@ -815,108 +836,6 @@ func parseDSCLKeychainUsers(data []byte) ([]keychainUser, []keychainDiscoveryIss
 		users = append(users, keychainUser{Home: home, UID: uid, Username: names[0]})
 	}
 	return users, issues, complete
-}
-
-type configuredSearchListResult struct {
-	Paths  []string
-	Issues []string
-}
-
-// RunKeychainHelper handles the structured, noninteractive child mode
-// used to read the current effective user's Security.framework search list.
-// It is called by cmd/kangal before normal CLI dispatch.
-func RunKeychainHelper(args []string, output io.Writer) (bool, error) {
-	if len(args) != 1 || args[0] != searchListArg {
-		return false, nil
-	}
-	return true, writeSearchList(output)
-}
-
-// searchListCommand builds the search-list helper command for owner. For
-// another user it uses sudo -H, which sets HOME to that user's home. For
-// the user Kangal runs as, it sets HOME to owner's home: macOS sudo keeps
-// the caller's HOME, and Security.framework reads the search list from
-// HOME, so root would otherwise report the caller's keychains.
-func searchListCommand(ctx context.Context, executable string, euid uint64, owner keychainUser) *exec.Cmd {
-	if euid != owner.UID {
-		return exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
-	}
-	cmd := exec.CommandContext(ctx, executable, searchListArg)
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "HOME=") {
-			env = append(env, kv)
-		}
-	}
-	cmd.Env = append(env, "HOME="+owner.Home)
-	return cmd
-}
-
-func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSearchListResult, error) {
-	callCtx, cancel := context.WithTimeout(ctx, keychainDiscoveryTimeout)
-	defer cancel()
-	executable, err := os.Executable()
-	if err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("resolve kangal executable: %w", err)
-	}
-	cmd := searchListCommand(callCtx, executable, uint64(os.Geteuid()), owner)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	if err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("structured Security.framework search-list helper for uid %d: %w; stderr: %s", owner.UID, err, strings.TrimSpace(stderr.String()))
-	}
-	return decodeSearchList(stdout.Bytes(), owner.UID)
-}
-
-func decodeSearchList(data []byte, expectedUID uint64) (configuredSearchListResult, error) {
-	var root map[string]any
-	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&root); err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("decode configured search-list plist: %w", err)
-	}
-	effectiveUID, ok := keychainUint64(root["effective_uid"])
-	if !ok || effectiveUID != expectedUID {
-		return configuredSearchListResult{}, fmt.Errorf("search-list helper effective uid = %v, want %d", root["effective_uid"], expectedUID)
-	}
-	rawEntries, ok := root["entries"].([]any)
-	if !ok {
-		return configuredSearchListResult{}, fmt.Errorf("configured search-list entries have type %T, want array", root["entries"])
-	}
-	result := configuredSearchListResult{}
-	for index, rawEntry := range rawEntries {
-		entry, ok := rawEntry.(map[string]any)
-		if !ok {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d has type %T, want dictionary", index, rawEntry))
-			continue
-		}
-		status, statusOK := keychainInt64(entry["status"])
-		if !statusOK || status != 0 {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d path conversion status = %v", index, entry["status"]))
-			continue
-		}
-		path, pathOK := entry["path"].(string)
-		if !pathOK || path == "" {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d has no path", index))
-			continue
-		}
-		result.Paths = append(result.Paths, path)
-	}
-	return result, nil
-}
-
-func keychainUint64(value any) (uint64, bool) {
-	switch typed := value.(type) {
-	case uint64:
-		return typed, true
-	case int64:
-		return uint64(typed), typed >= 0
-	case int:
-		return uint64(typed), typed >= 0
-	}
-	return 0, false
-
 }
 
 func keychainInt64(value any) (int64, bool) {
