@@ -242,7 +242,10 @@ in this runtime review reference.
   manifest. Mark every routed package link partial with
   `target_packages_unexpanded=true`, and count it in
   `unexpanded_package_links_emitted`, unless its target is in a pnpm store
-  that the walker routes; do not privately walk the target subtree.
+  that the walker routes; do not privately walk the target subtree. Never
+  drop a pnpm store link: one whose fresh link text resolves to a routed
+  store package gets a compact non-partial record. Decide that from the
+  kernel resolution of the fresh link text, not from a lexical clean.
   Match npm local
   `node_modules` anchors and structural package slots without parsing manifests
   in the provider. Route a non-directory direct scope container once, but do not

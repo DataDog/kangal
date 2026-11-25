@@ -266,11 +266,32 @@ target validation or the manifest read fails. Count it in
 target is a package directory in a pnpm store that the walker routes (the
 store of the link's project or of an ancestor project in the same root): it
 sets `target_pnpm_store_path`, is not partial, and counts in
-`pnpm_store_package_links_emitted`. A link in a pnpm store whose link text
-names a package directory of the same store gets no record and counts in
-`pnpm_store_links_excluded`. Other consumers do not gain implicit
-permission to read a symlink target. This exception does not apply to a
-non-directory direct `@scope` entry. The npm parser must not resolve or
+`pnpm_store_package_links_emitted`. Each directory from that store to the
+target must be a real directory.
+
+A link in a pnpm store gets a compact, non-partial store link record
+(`discovery_role="pnpm_store_link"`, counted in `pnpm_store_links_emitted`)
+when all of these conditions are true:
+
+- the walker observation has no error;
+- a fresh `lstat` and `readlink` of the link agree with the walker
+  observation;
+- the fresh link text, followed one component at a time from the directory of
+  the link, goes through real directories only;
+- the text reaches a package slot of a store entry in the same store, and the
+  walker routes that slot.
+
+The kernel resolves `..` after it follows a symlink, so a lexical clean is not
+sufficient. The module does not treat a path as a store package slot when its
+slot or entry is named `node_modules` in a different letter case.
+
+The record keeps the link text, the resolved target, `target_pnpm_store_path`,
+the store entry that holds the link and the `lstat` file object of the link. It
+reads no manifest. Any other link in a store gets a normal package-slot link
+record with `pnpm_store_link_retained=true`.
+
+Other consumers do not gain implicit permission to read a symlink target.
+This exception does not apply to a non-directory direct `@scope` entry. The npm parser must not resolve or
 enumerate that scope container. Count reachable symlinks that were not followed
 in `symlinks_excluded`; they are not issues.
 Surface
@@ -372,7 +393,7 @@ win. Thus, a source key collision remains in `data.manifest` and cannot replace
 filesystem or integrity evidence. A present but unreadable, truncated,
 non-regular, or unsafe manifest produces partial evidence instead of being
 silently dropped. A malformed manifest keeps its raw bytes, a manifest without
-a string `name` or `version` sets `missing_identity_fields`, and an absent
+a non-empty string `name` or `version` sets `missing_identity_fields`, and an absent
 `package.json` (`ENOENT` on open) sets `manifest_absent`; none of these is
 partial, because no evidence is lost.
 
@@ -386,7 +407,9 @@ must not reread the parent until replacement or eviction. Any attribution
 diagnostic is a failed enrichment; it does not make the child partial
 (OUT-7). When no acceptable decoded name
 is available, use the path-derived fallback and emit
-`installed_by_lookup_error`. An oversized name must stay complete in the parent
+`installed_by_lookup_error`. A project parent (not a package slot) can have no
+non-empty string `name` or no `package.json`. That is not a failed lookup. Use
+the project directory name with no `installed_by_lookup_error`. An oversized name must stay complete in the parent
 record's `data.manifest`. The module must not retain a full package graph or wait
 for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal

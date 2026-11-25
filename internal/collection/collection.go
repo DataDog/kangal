@@ -38,10 +38,37 @@ const (
 	FilesystemInterestTimeline
 )
 
-// NPMPNPMStoreDirName is the pnpm virtual store directory directly under a
+// PNPMStoreDirName is the pnpm virtual store directory directly under a
 // node_modules directory. The npm route enters only its <entry>/node_modules
 // package slots and its hoisted node_modules.
-const NPMPNPMStoreDirName = ".pnpm"
+const PNPMStoreDirName = ".pnpm"
+
+// The npm route of the filesystem walker and the npm_packages module share
+// the npm layout names below. The walker routes a package slot only when
+// these names match. The module reads the pnpm store location of a path with
+// the same names. The table in internal/collection/npmlayouttest checks that
+// the two agree.
+
+// NPMScopeName reports whether name is an npm scope directory, such as
+// "@types".
+func NPMScopeName(name string) bool {
+	return len(name) > 1 && name[0] == '@'
+}
+
+// NPMPackageSlotName reports whether name is an unscoped package slot below
+// node_modules, or the package part of a scoped slot. A hidden name, a scope
+// name and node_modules are not slots: the walker starts a nested layout at
+// node_modules.
+func NPMPackageSlotName(name string) bool {
+	return name != "" && name[0] != '.' && name[0] != '@' && name != "node_modules"
+}
+
+// PNPMStoreEntryName reports whether name is a pnpm store entry that the npm
+// route enters, such as "left-pad@1.3.0" or "@scope+tool@1.0.0". The hoisted
+// .pnpm/node_modules is not an entry.
+func PNPMStoreEntryName(name string) bool {
+	return name != "" && name[0] != '.' && name != "node_modules"
+}
 
 // String returns the stable name used in plans, diagnostics, and logs.
 func (i FilesystemInterest) String() string {

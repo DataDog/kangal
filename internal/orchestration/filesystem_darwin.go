@@ -1121,10 +1121,10 @@ func filesystemNPMMatchesEntry(root, path string, entry fs.DirEntry) bool {
 
 	slot := parts[lastNodeModules+1:]
 	if len(slot) == 1 {
-		return filesystemNPMRegularPackageName(slot[0]) ||
+		return collection.NPMPackageSlotName(slot[0]) ||
 			filesystemNPMMatchesNonDirectoryScopeContainer(slot[0], entry)
 	}
-	return len(slot) == 2 && filesystemNPMScopeName(slot[0]) && filesystemNPMRegularPackageName(slot[1])
+	return len(slot) == 2 && collection.NPMScopeName(slot[0]) && collection.NPMPackageSlotName(slot[1])
 }
 
 func filesystemNPMPathHasNodeModulesSegment(path string) bool {
@@ -1133,7 +1133,7 @@ func filesystemNPMPathHasNodeModulesSegment(path string) bool {
 }
 
 func filesystemNPMMatchesNonDirectoryScopeContainer(name string, entry fs.DirEntry) bool {
-	return filesystemNPMScopeName(name) && !entry.IsDir()
+	return collection.NPMScopeName(name) && !entry.IsDir()
 }
 
 func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
@@ -1164,32 +1164,33 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 			continue
 		}
 
-		// The pnpm store branches below must change together with
-		// npmPNPMStoreLocation in internal/modules/packages, which reads the
-		// store location of the paths that they route.
+		// The names come from the shared npm layout predicates in
+		// internal/collection, which npm_packages also uses to read the pnpm
+		// store location of the paths routed here
+		// (internal/collection/npmlayouttest has the shared table).
 		slot := parts[lastNodeModules+1 : index+1]
 		switch len(slot) {
 		case 1:
-			if filesystemNPMScopeName(part) || filesystemNPMRegularPackageName(part) || part == collection.NPMPNPMStoreDirName {
+			if collection.NPMScopeName(part) || collection.NPMPackageSlotName(part) || part == collection.PNPMStoreDirName {
 				continue
 			}
 			return false
 		case 2:
-			if filesystemNPMScopeName(slot[0]) && filesystemNPMRegularPackageName(part) {
+			if collection.NPMScopeName(slot[0]) && collection.NPMPackageSlotName(part) {
 				continue
 			}
-			if !filesystemNPMScopeName(slot[0]) && part == "node_modules" {
+			if !collection.NPMScopeName(slot[0]) && part == "node_modules" {
 				// <package>/node_modules, or the hoisted .pnpm/node_modules.
 				lastNodeModules = index
 				continue
 			}
-			if slot[0] == collection.NPMPNPMStoreDirName && part != "" && !strings.HasPrefix(part, ".") {
+			if slot[0] == collection.PNPMStoreDirName && collection.PNPMStoreEntryName(part) {
 				// A pnpm store entry, such as .pnpm/<name>@<version>.
 				continue
 			}
 			return false
 		case 3:
-			if (filesystemNPMScopeName(slot[0]) || slot[0] == collection.NPMPNPMStoreDirName) && part == "node_modules" {
+			if (collection.NPMScopeName(slot[0]) || slot[0] == collection.PNPMStoreDirName) && part == "node_modules" {
 				lastNodeModules = index
 				continue
 			}
@@ -1214,14 +1215,6 @@ func filesystemNPMPathParts(root, path string) ([]string, bool) {
 		parts = append(parts, strings.Split(relative, string(filepath.Separator))...)
 	}
 	return parts, true
-}
-
-func filesystemNPMScopeName(name string) bool {
-	return strings.HasPrefix(name, "@") && len(name) > 1
-}
-
-func filesystemNPMRegularPackageName(name string) bool {
-	return name != "" && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "@")
 }
 
 func filesystemNPMPrunesLocalDirectory(name string) bool {

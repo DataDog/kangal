@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/npmlayouttest"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
@@ -332,6 +334,7 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"target_pnpm_store_path",
 		"integrity_error",
 		"integrity_issues",
+		"validation_errors",
 	}
 	manifest := make(map[string]any, len(collectorKeys)+1)
 	for _, key := range collectorKeys {
@@ -619,6 +622,7 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 }
 
 func TestNPMStreamKeepsManifestGapsWithoutPartialEvidence(t *testing.T) {
+	preserveNPMTestOperations(t)
 	home := t.TempDir()
 	project := filepath.Join(home, "private-project")
 	anchor := filepath.Join(project, "node_modules")
@@ -637,6 +641,20 @@ func TestNPMStreamKeepsManifestGapsWithoutPartialEvidence(t *testing.T) {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	var noVersionStat unix.Stat_t
+	if err := unix.Lstat(noVersion, &noVersionStat); err != nil {
+		t.Fatal(err)
+	}
+	// The no-version record fills the installed-by cache with its name, so
+	// its child does not read the no-version manifest again.
+	noVersionReads := 0
+	npmParentDirectoryPostFstat = func(fd int, stat *unix.Stat_t) error {
+		err := unix.Fstat(fd, stat)
+		if err == nil && stat.Ino == noVersionStat.Ino && stat.Dev == noVersionStat.Dev {
+			noVersionReads++
+		}
+		return err
 	}
 	candidates := []collection.FilesystemCandidate{
 		newNPMTestCandidate(t, home, anchor, ""),
@@ -693,9 +711,20 @@ func TestNPMStreamKeepsManifestGapsWithoutPartialEvidence(t *testing.T) {
 	if got := byPath[noManifestChild]["installed_by"]; got != "no-version" {
 		t.Errorf("installed_by = %#v, want no-version", got)
 	}
+	if noVersionReads != 0 {
+		t.Errorf("no-version manifest lookups = %d, want 0 (the cache has the name)", noVersionReads)
+	}
+	// The project has no name, so its packages use the project directory name
+	// with no lookup error.
+	for _, path := range []string{noVersion, noIdentity, wrongType, noManifest} {
+		if data := byPath[path]; data["installed_by"] != "private-project" || data["installed_by_lookup_error"] != nil {
+			t.Errorf("%s: installed_by = %#v, error = %#v; want private-project and no error", path, data["installed_by"], data["installed_by_lookup_error"])
+		}
+	}
 	status := statuses[0].Data
 	if status["partial"] != false || status["evidence_partial_emitted"] != 0 || status["read_errors"] != 0 ||
-		status["manifests_missing_identity_count"] != 4 || status["manifests_absent_count"] != 2 || status["packages_emitted"] != 5 {
+		status["manifests_missing_identity_count"] != 4 || status["manifests_absent_count"] != 2 || status["packages_emitted"] != 5 ||
+		status["installed_by_lookup_failed_count"] != 0 {
 		t.Errorf("status = %#v", status)
 	}
 	if _, ok := status["validation_errors"]; ok {
@@ -799,11 +828,14 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 	}
 	ordinary, statuses := splitNPMRecords(records)
 	byPath := map[string]map[string]any{}
+	recordsByPath := map[string]types.Record{}
 	for _, record := range ordinary {
 		byPath[record.SourcePath] = record.Data
+		recordsByPath[record.SourcePath] = record
 	}
-	// The three in-store links to real store package directories get no record.
-	wantPaths := []string{project, topLink, outsideLink, leftPad, dep, scoped, oddLink, danglingLink, linkedEntryLink}
+	// Each candidate has one record. The in-store links to real store
+	// package directories have compact link records.
+	wantPaths := []string{project, topLink, outsideLink, leftPad, dep, scoped, depLink, scopedLink, hoistedLink, oddLink, danglingLink, linkedEntryLink}
 	if len(ordinary) != len(wantPaths) || len(statuses) != 1 {
 		t.Fatalf("records = %d ordinary and %d status, want %d and 1: %v", len(ordinary), len(statuses), len(wantPaths), byPath)
 	}
@@ -822,6 +854,10 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 			t.Errorf("%s: dependency context = %#v, want installed_by project", path, data)
 		}
 	}
+	assertNPMStoreLinkRecord(t, recordsByPath[depLink], store, "left-pad@1.3.0", filepath.Join("..", "..", "dep@2.0.0", "node_modules", "dep"), dep)
+	assertNPMStoreLinkRecord(t, recordsByPath[scopedLink], store, "left-pad@1.3.0",
+		filepath.Join("..", "..", "..", "@scope+tool@1.0.0", "node_modules", "@scope", "tool"), scoped)
+	assertNPMStoreLinkRecord(t, recordsByPath[hoistedLink], store, "", filepath.Join("..", "dep@2.0.0", "node_modules", "dep"), dep)
 	top := byPath[topLink]
 	if top["target_pnpm_store_path"] != store || top["target_packages_unexpanded"] != nil || top["evidence_partial"] != false ||
 		top["name"] != "left-pad" || top["pnpm_store_path"] != nil {
@@ -834,7 +870,7 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 	for _, path := range []string{oddLink, danglingLink, linkedEntryLink} {
 		data := byPath[path]
 		if data["pnpm_store_link_retained"] != true || data["pnpm_store_path"] != store ||
-			data["target_packages_unexpanded"] != true || data["evidence_partial"] != true {
+			data["target_packages_unexpanded"] != true || data["evidence_partial"] != true || data["discovery_role"] != "package_directory" {
 			t.Errorf("%s: unexpected store link = %#v", path, data)
 		}
 	}
@@ -847,10 +883,11 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 	status := statuses[0].Data
 	want := map[string]any{
 		"candidates_count":                  len(candidates),
-		"evidence_emitted":                  len(wantPaths),
+		"evidence_emitted":                  len(candidates),
+		"symlinks_emitted":                  8,
 		"pnpm_store_packages_emitted":       3,
 		"pnpm_store_package_links_emitted":  1,
-		"pnpm_store_links_excluded":         3,
+		"pnpm_store_links_emitted":          3,
 		"pnpm_store_retained_links_emitted": 3,
 		"unexpanded_package_links_emitted":  4,
 		"evidence_partial_emitted":          4,
@@ -860,6 +897,55 @@ func TestNPMStreamCollectsPNPMStore(t *testing.T) {
 		if status[key] != value {
 			t.Errorf("status[%s] = %#v, want %#v", key, status[key], value)
 		}
+	}
+	if _, ok := status["pnpm_store_links_excluded"]; ok {
+		t.Errorf("status has the retired pnpm_store_links_excluded counter: %#v", status)
+	}
+}
+
+// assertNPMStoreLinkRecord checks the compact record of a link in a pnpm
+// store to a package directory of the same store.
+func assertNPMStoreLinkRecord(t *testing.T, record types.Record, store, entry, linkText, target string) {
+	t.Helper()
+	data := record.Data
+	if data == nil {
+		t.Fatalf("no store link record for target %s", target)
+	}
+	want := map[string]any{
+		"record_kind":            npmPackageRecordKind,
+		"discovery_role":         "pnpm_store_link",
+		"path_installed":         record.SourcePath,
+		"evidence_partial":       false,
+		"symlink":                true,
+		"symlink_target":         linkText,
+		"resolved_package_path":  target,
+		"target_followed":        false,
+		"target_pnpm_store_path": store,
+		"pnpm_store_path":        store,
+	}
+	for key, value := range want {
+		if data[key] != value {
+			t.Errorf("%s: data[%s] = %#v, want %#v", record.SourcePath, key, data[key], value)
+		}
+	}
+	if got, _ := data["pnpm_store_entry"].(string); got != entry {
+		t.Errorf("%s: pnpm_store_entry = %#v, want %q", record.SourcePath, data["pnpm_store_entry"], entry)
+	}
+	for _, key := range []string{"manifest", "manifest_path", "name", "target_packages_unexpanded", "pnpm_store_link_retained", "is_dependency", "installed_by"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s: compact store link record has %s: %#v", record.SourcePath, key, data[key])
+		}
+	}
+	if data["filesystem_observation"] == nil {
+		t.Errorf("%s: no filesystem_observation", record.SourcePath)
+	}
+	object, ok := data["file"].(map[string]any)
+	if !ok || object["path"] != record.SourcePath || object["source"] != collection.FileSourceLstat ||
+		object["object_type"] != "symlink" || object["symlink_target"] != linkText || object["birth_time"] == nil {
+		t.Errorf("%s: file = %#v, want the lstat object of the link", record.SourcePath, data["file"])
+	}
+	if record.EventTimeDesc != "pnpm store link creation time" || record.Username == "" {
+		t.Errorf("%s: event_time_desc = %q, username = %q", record.SourcePath, record.EventTimeDesc, record.Username)
 	}
 }
 
@@ -895,9 +981,17 @@ func TestNPMStoreLinkTargetIsCheckedOncePerStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
 	ordinary, statuses := splitNPMRecords(records)
-	if len(ordinary) != 0 || len(statuses) != 1 || statuses[0].Data["pnpm_store_links_excluded"] != 2 {
-		t.Fatalf("records = %d ordinary, statuses = %#v; want both links excluded", len(ordinary), statuses)
+	if len(ordinary) != 2 || len(statuses) != 1 || statuses[0].Data["pnpm_store_links_emitted"] != 2 ||
+		statuses[0].Data["partial"] != false || statuses[0].Data["evidence_partial_emitted"] != 0 {
+		t.Fatalf("records = %d ordinary, statuses = %#v; want two store link records", len(ordinary), statuses)
+	}
+	for _, record := range ordinary {
+		assertNPMStoreLinkRecord(t, record, store, filepath.Base(filepath.Dir(filepath.Dir(record.SourcePath))),
+			filepath.Join("..", "..", "dep@2.0.0", "node_modules", "dep"), dep)
 	}
 	if targetChecks != 1 {
 		t.Errorf("target lstat calls = %d, want 1", targetChecks)
@@ -928,50 +1022,59 @@ func TestNPMStoreLinkCoverageNeedsProjectStore(t *testing.T) {
 	if err := os.Symlink(filepath.Join(otherStore, "lib@1.0.0", "node_modules", "lib"), foreign); err != nil {
 		t.Fatal(err)
 	}
+	// The same link seen from a walk root below the workspace: the store is
+	// outside that root, so the walker of that root does not route it.
+	memberRoot := filepath.Join(home, "workspace", "packages")
 	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{
 		newNPMTestCandidate(t, home, covered, ""),
 		newNPMTestCandidate(t, home, foreign, ""),
+		newNPMTestCandidate(t, memberRoot, covered, ""),
 	}}))
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
-	ordinary, _ := splitNPMRecords(records)
-	if len(ordinary) != 2 {
-		t.Fatalf("records = %d, want 2", len(ordinary))
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
 	}
-	for _, record := range ordinary {
-		wantCovered := record.SourcePath == covered
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 3 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 3 and 1", len(ordinary), len(statuses))
+	}
+	for index, record := range ordinary {
+		wantCovered := index == 0
 		if (record.Data["target_pnpm_store_path"] == workspaceStore) != wantCovered ||
-			(record.Data["target_packages_unexpanded"] == true) == wantCovered {
-			t.Errorf("%s: record = %#v, covered = %t", record.SourcePath, record.Data, wantCovered)
+			(record.Data["target_packages_unexpanded"] == true) == wantCovered ||
+			(record.Data["evidence_partial"] == true) == wantCovered {
+			t.Errorf("record %d %s: record = %#v, covered = %t", index, record.SourcePath, record.Data, wantCovered)
 		}
+	}
+	status := statuses[0].Data
+	if status["pnpm_store_package_links_emitted"] != 1 || status["unexpanded_package_links_emitted"] != 2 ||
+		status["evidence_partial_emitted"] != 2 || status["partial"] != true {
+		t.Errorf("status = %#v", status)
 	}
 }
 
-func TestNPMPNPMStoreLocation(t *testing.T) {
-	nm := filepath.Join(string(filepath.Separator), "p", "node_modules")
-	tests := []struct {
-		path  string
-		ok    bool
-		store string
-		entry string
-	}{
-		{path: filepath.Join(nm, ".pnpm", "a@1", "node_modules", "a"), ok: true, store: filepath.Join(nm, ".pnpm"), entry: "a@1"},
-		{path: filepath.Join(nm, ".pnpm", "@s+b@1", "node_modules", "@s", "b"), ok: true, store: filepath.Join(nm, ".pnpm"), entry: "@s+b@1"},
-		{path: filepath.Join(nm, ".pnpm", "node_modules", "a"), ok: true, store: filepath.Join(nm, ".pnpm")},
-		{path: filepath.Join(nm, "a")},
-		{path: filepath.Join(nm, ".pnpm", "a@1", "node_modules", "a", "node_modules", "b")},
-		{path: filepath.Join(string(filepath.Separator), "p", ".pnpm", "a@1", "node_modules", "a")},
-		// The walker prunes these names, so they are not store package slots.
-		{path: filepath.Join(nm, ".pnpm", ".hidden", "node_modules", "a")},
-		{path: filepath.Join(nm, ".pnpm", "a@1", "node_modules", ".bin")},
-		{path: filepath.Join(nm, ".pnpm", "a@1", "node_modules", "@s")},
-	}
-	for _, test := range tests {
-		got, ok := npmPNPMStoreLocation(test.path)
-		if ok != test.ok || got.path != test.store || got.entry != test.entry {
-			t.Errorf("npmPNPMStoreLocation(%q) = %#v, %t; want %q, %q, %t", test.path, got, ok, test.store, test.entry, test.ok)
-		}
+// TestNPMPNPMStoreLocationSharedLayoutCases runs the table that the walker
+// tests also run. The module puts a path in a pnpm store only when the
+// walker routes it.
+func TestNPMPNPMStoreLocationSharedLayoutCases(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
+	for _, test := range npmlayouttest.Cases {
+		t.Run(test.Name, func(t *testing.T) {
+			if test.InStore && !test.Routed {
+				t.Fatal("table error: a store path must also be routed")
+			}
+			path := filepath.Join(append([]string{root}, test.Path...)...)
+			wantStore := ""
+			if test.InStore {
+				wantStore = filepath.Join(append([]string{root}, test.Store...)...)
+			}
+			got, ok := npmPNPMStoreLocation(path)
+			if ok != test.InStore || got.path != wantStore || got.entry != test.Entry {
+				t.Errorf("npmPNPMStoreLocation(%q) = %#v, %t; want %q, %q, %t", path, got, ok, wantStore, test.Entry, test.InStore)
+			}
+		})
 	}
 }
 
@@ -1660,6 +1763,305 @@ func TestNPMBoundedCacheIsBounded(t *testing.T) {
 	}
 	if _, ok := cache.get("a"); ok {
 		t.Error("oldest entry was not evicted")
+	}
+}
+
+// TestNPMStoreLinkVerdictFollowsKernelResolution checks that a link in a
+// pnpm store gets the compact store link record only when the kernel
+// resolves its fresh link text to the store package. The kernel resolves
+// ".." after it follows a symlink, so link text through a hidden link can
+// clean to a store package but load a different directory.
+func TestNPMStoreLinkVerdictFollowsKernelResolution(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	links := filepath.Join(store, "a@1.0.0", "node_modules")
+	dep := filepath.Join(store, "dep@2.0.0", "node_modules", "dep")
+	planted := filepath.Join(home, "dep@2.0.0", "node_modules", "dep")
+	writeNPMManifest(t, dep, `{"name":"dep","version":"2.0.0"}`)
+	writeNPMManifest(t, planted, `{"name":"dep","version":"6.6.6"}`)
+	if err := os.MkdirAll(filepath.Join(home, "m", "n", "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(links, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// .x is a hidden link that the walker does not route.
+	if err := os.Symlink(filepath.Join(home, "m", "n", "o"), filepath.Join(links, ".x")); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	tests := []struct {
+		name     string
+		text     string
+		covered  bool
+		resolved string
+	}{
+		{name: "relative", text: ".." + sep + ".." + sep + "dep@2.0.0" + sep + "node_modules" + sep + "dep", covered: true, resolved: dep},
+		{name: "through hidden link", text: ".x" + sep + ".." + sep + ".." + sep + ".." + sep + "dep@2.0.0" + sep + "node_modules" + sep + "dep", resolved: planted},
+		{name: "absolute with dot-dot", text: store + sep + "a@1.0.0" + sep + "node_modules" + sep + ".." + sep + ".." + sep + "dep@2.0.0" + sep + "node_modules" + sep + "dep", covered: true, resolved: dep},
+		{name: "absolute through hidden link", text: links + sep + ".x" + sep + ".." + sep + ".." + sep + ".." + sep + "dep@2.0.0" + sep + "node_modules" + sep + "dep", resolved: planted},
+	}
+	var candidates []collection.FilesystemCandidate
+	for index, test := range tests {
+		link := filepath.Join(links, fmt.Sprintf("dep%d", index))
+		if err := os.Symlink(test.text, link); err != nil {
+			t.Fatal(err)
+		}
+		candidates = append(candidates, newNPMTestCandidate(t, home, link, ""))
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != len(tests) || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want %d and 1", len(ordinary), len(statuses), len(tests))
+	}
+	for index, test := range tests {
+		record := ordinary[index]
+		t.Run(test.name, func(t *testing.T) {
+			if test.covered {
+				assertNPMStoreLinkRecord(t, record, store, "a@1.0.0", test.text, test.resolved)
+				return
+			}
+			data := record.Data
+			if data["discovery_role"] != "package_directory" || data["pnpm_store_link_retained"] != true ||
+				data["resolved_package_path"] != test.resolved || data["version"] != "6.6.6" ||
+				data["target_packages_unexpanded"] != true || data["evidence_partial"] != true {
+				t.Errorf("record = %#v, want a retained link record of the planted target", data)
+			}
+		})
+	}
+	status := statuses[0].Data
+	if status["pnpm_store_links_emitted"] != 2 || status["pnpm_store_retained_links_emitted"] != 2 || status["partial"] != true {
+		t.Errorf("status = %#v", status)
+	}
+}
+
+// TestNPMStoreLinkKeepsRecordWhenCheckFails checks the store links that keep
+// a normal link record: an observation error, a link replaced after the walk,
+// and link text that changed after the walk.
+func TestNPMStoreLinkKeepsRecordWhenCheckFails(t *testing.T) {
+	preserveNPMTestOperations(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	dep := filepath.Join(store, "dep@2.0.0", "node_modules", "dep")
+	writeNPMManifest(t, dep, `{"name":"dep","version":"2.0.0"}`)
+	links := filepath.Join(store, "a@1.0.0", "node_modules")
+	if err := os.MkdirAll(links, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	depText := filepath.Join("..", "..", "dep@2.0.0", "node_modules", "dep")
+	observed := filepath.Join(links, "observed")
+	replaced := filepath.Join(links, "replaced")
+	retexted := filepath.Join(links, "retexted")
+	for link, target := range map[string]string{
+		observed: depText,
+		replaced: depText,
+		retexted: depText,
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	candidates := []collection.FilesystemCandidate{
+		newNPMTestCandidate(t, home, observed, "bulk metadata incomplete"),
+		newNPMTestCandidate(t, home, replaced, ""),
+		newNPMTestCandidate(t, home, retexted, ""),
+	}
+	// The link is replaced after the walk, with the same text.
+	if err := os.Remove(replaced); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(depText, replaced); err != nil {
+		t.Fatal(err)
+	}
+	// The link text changes after the walk read it.
+	readlink := npmReadlink
+	npmReadlink = func(path string) (string, error) {
+		if path == retexted {
+			// Different text that also resolves to the store package.
+			return "../../dep@2.0.0/node_modules/./dep", nil
+		}
+		return readlink(path)
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != len(candidates) || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want %d and 1", len(ordinary), len(statuses), len(candidates))
+	}
+	for _, record := range ordinary {
+		data := record.Data
+		if data["discovery_role"] != "package_directory" || data["pnpm_store_link_retained"] != true || data["evidence_partial"] != true {
+			t.Errorf("%s: record = %#v, want a retained link record", record.SourcePath, data)
+		}
+	}
+	if ordinary[0].Data["observation_error"] != "bulk metadata incomplete" {
+		t.Errorf("observed link = %#v, want its observation error", ordinary[0].Data)
+	}
+	for _, record := range ordinary[1:3] {
+		if record.Data["integrity_error"] == nil {
+			t.Errorf("%s: record = %#v, want an integrity error", record.SourcePath, record.Data)
+		}
+	}
+	status := statuses[0].Data
+	if status["pnpm_store_links_emitted"] != 0 || status["pnpm_store_retained_links_emitted"] != len(candidates) || status["observation_errors"] != 1 {
+		t.Errorf("status = %#v", status)
+	}
+}
+
+// TestNPMStoreLinkToCaseVariantNodeModulesKeepsRecord checks a link whose
+// target slot is node_modules in a different letter case. On a volume that
+// ignores letter case, it opens a nested node_modules directory, which the
+// walker does not route as a package slot.
+func TestNPMStoreLinkToCaseVariantNodeModulesKeepsRecord(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	writeNPMManifest(t, filepath.Join(store, "dep@2.0.0", "node_modules", "node_modules"), `{"name":"hidden","version":"6.6.6"}`)
+	if _, err := os.Lstat(filepath.Join(store, "dep@2.0.0", "node_modules", "Node_Modules")); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("the temporary volume does not ignore letter case")
+	}
+	link := filepath.Join(store, "a@1.0.0", "node_modules", "case-variant")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "dep@2.0.0", "node_modules", "Node_Modules"), link); err != nil {
+		t.Fatal(err)
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{newNPMTestCandidate(t, home, link, "")},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	data := ordinary[0].Data
+	if data["pnpm_store_link_retained"] != true || data["target_packages_unexpanded"] != true || data["version"] != "6.6.6" ||
+		data["target_pnpm_store_path"] != nil || data["evidence_partial"] != true {
+		t.Errorf("case-variant link = %#v, want the unexpanded target manifest", data)
+	}
+	if status := statuses[0].Data; status["pnpm_store_links_emitted"] != 0 || status["partial"] != true {
+		t.Errorf("status = %#v", status)
+	}
+}
+
+// TestNPMStreamStorePackagesWithoutCompleteManifest checks a store directly
+// below a global node_modules root, the store of a project that has no
+// package.json, and package-slot parents without a name.
+func TestNPMStreamStorePackagesWithoutCompleteManifest(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalRoot := filepath.Join(home, "global", "lib", "node_modules")
+	globalPackage := filepath.Join(globalRoot, ".pnpm", "tool@1.0.0", "node_modules", "tool")
+	writeNPMManifest(t, globalPackage, `{"name":"tool","version":"1.0.0"}`)
+	storePackage := filepath.Join(home, "unnamed-project", "node_modules", ".pnpm", "open@1.0.0", "node_modules", "open")
+	writeNPMManifest(t, storePackage, `{"name":"open","version":"1.0.0"}`)
+	// A package slot without a name is a real lookup failure.
+	var candidates []collection.FilesystemCandidate
+	for _, slotParent := range []string{
+		filepath.Join(home, "named", "node_modules", "nameless"),
+		filepath.Join(home, "named", "node_modules", "@scope", "nameless"),
+	} {
+		child := filepath.Join(slotParent, "node_modules", "child")
+		writeNPMManifest(t, slotParent, `{"version":"1.0.0"}`)
+		writeNPMManifest(t, child, `{"name":"child","version":"1.0.0"}`)
+		candidates = append(candidates, newNPMTestCandidate(t, home, child, ""))
+	}
+	candidates = append([]collection.FilesystemCandidate{
+		newNPMTestCandidate(t, globalRoot, globalPackage, ""),
+		newNPMTestCandidate(t, home, storePackage, ""),
+	}, candidates...)
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != len(candidates) || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want %d and 1", len(ordinary), len(statuses), len(candidates))
+	}
+	global := ordinary[0].Data
+	if global["is_dependency"] != false || global["installed_by"] != "" || global["pnpm_store_entry"] != "tool@1.0.0" {
+		t.Errorf("global store package = %#v, want a top-level package", global)
+	}
+	if data := ordinary[1].Data; data["installed_by"] != "unnamed-project" || data["installed_by_lookup_error"] != nil {
+		t.Errorf("store package = %#v, want installed_by unnamed-project and no error", data)
+	}
+	for index, want := range []string{"nameless", "@scope/nameless"} {
+		if data := ordinary[2+index].Data; data["installed_by"] != want || data["installed_by_lookup_error"] == nil {
+			t.Errorf("child of %s = %#v, want a lookup error", want, data)
+		}
+	}
+	status := statuses[0].Data
+	if status["pnpm_store_packages_emitted"] != 2 || status["installed_by_lookup_failed_count"] != 2 || status["partial"] != false {
+		t.Errorf("status = %#v", status)
+	}
+}
+
+// TestNPMStreamCountsUnreadableStorePackage checks that a store package with
+// a read error is still a store package record.
+func TestNPMStreamCountsUnreadableStorePackage(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 file")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	unreadable := filepath.Join(store, "locked@1.0.0", "node_modules", "locked")
+	writeNPMManifest(t, unreadable, `{"name":"locked","version":"1.0.0"}`)
+	if err := os.Chmod(filepath.Join(unreadable, npmManifestName), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(unreadable, npmManifestName), 0o600) })
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{newNPMTestCandidate(t, home, unreadable, "")},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	if data := ordinary[0].Data; data["read_error"] == nil || data["pnpm_store_path"] != store || data["evidence_partial"] != true {
+		t.Errorf("unreadable store package = %#v, want a partial read error", data)
+	}
+	if status := statuses[0].Data; status["pnpm_store_packages_emitted"] != 1 || status["read_errors"] != 1 ||
+		status["partial"] != true || status["evidence_partial_emitted"] != 1 {
+		t.Errorf("status = %#v", status)
 	}
 }
 

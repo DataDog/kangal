@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/npmlayouttest"
 )
 
 type filesystemConsumeResult struct {
@@ -1058,6 +1059,9 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "pnpm store hidden entry pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", ".cache"), entryType: fs.ModeDir},
 		{name: "pnpm store lock file is not routed", path: filepath.Join(root, "project", "node_modules", ".pnpm", "lock.yaml"), entryType: 0, descend: true},
 		{name: "pnpm store outside node_modules pruned", path: filepath.Join(root, ".pnpm"), entryType: fs.ModeDir},
+		{name: "pnpm hoisted node_modules is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm hoisted scoped package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules", "@scope", "tool"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm store entry bin pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", ".bin"), entryType: fs.ModeDir},
 		{name: "hidden local directory pruned", path: filepath.Join(root, ".cache"), entryType: fs.ModeDir},
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
@@ -1086,6 +1090,28 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	rootEntry := filesystemTestDirEntry{name: "node_modules", typeMode: fs.ModeDir}
 	if filesystemNPMMatchesEntry(globalRoot, globalRoot, rootEntry) {
 		t.Fatal("explicit global node_modules root was routed as a local-project anchor")
+	}
+	storePackage := filepath.Join(globalRoot, collection.PNPMStoreDirName, "left-pad@1.3.0", "node_modules", "left-pad")
+	storeEntry := filesystemTestDirEntry{name: "left-pad", typeMode: fs.ModeDir}
+	if !filesystemNPMMatchesEntry(globalRoot, storePackage, storeEntry) || !filesystemNPMPathReachable(globalRoot, storePackage, true) {
+		t.Fatal("pnpm store directly below an explicit global node_modules root did not expose its package slot")
+	}
+}
+
+// TestFilesystemNPMSharedLayoutCases runs the table that the npm_packages
+// tests also run, so the walker routes each path that the module puts in a
+// pnpm store.
+func TestFilesystemNPMSharedLayoutCases(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
+	for _, test := range npmlayouttest.Cases {
+		t.Run(test.Name, func(t *testing.T) {
+			path := filepath.Join(append([]string{root}, test.Path...)...)
+			entry := filesystemTestDirEntry{name: filepath.Base(path), typeMode: fs.ModeDir}
+			routed := filesystemNPMMatchesEntry(root, path, entry) && filesystemNPMPathReachable(root, filepath.Dir(path), true)
+			if routed != test.Routed {
+				t.Errorf("routed(%q) = %t, want %t", path, routed, test.Routed)
+			}
+		})
 	}
 }
 
