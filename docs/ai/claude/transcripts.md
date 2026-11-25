@@ -4,7 +4,7 @@
 **Evidence type**: Claude Code CLI session transcripts (newline-delimited JSON)<br>
 **Default paths**: `~/.claude/projects/<encoded-dir>/` — session transcripts, subagent transcripts, and large tool outputs written to separate files<br>
 **Source code**: `internal/modules/ai/claude/transcripts.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -39,6 +39,26 @@ One path that exists but that Kangal did not collect. The path can be unreadable
 ### `excluded_entry`
 
 One path that Kangal does not collect by design. The reasons are `symlink`, `non_regular_file`, `unrecognized_entry` and `non_user_account`. The record has `path` and `reason`. It does not set `partial`.
+
+A path below a home that macOS protects is also an `excluded_entry`. See [Paths that macOS protects](#paths-that-macos-protects).
+
+### Paths that macOS protects
+
+Some reads below a home can give EPERM (`operation not permitted`). These reads are the open or stat of the home, of a directory or of a file. Kangal then uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects). A protected path has these records:
+
+- the `not_collected_entry` record, with the path metadata in `data.file`;
+- one `excluded_entry` record in place of the `collection_error` record.
+
+The `excluded_entry` record has these fields:
+
+- `reason`: `protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it`, or `protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it`.
+- `read_error`: `<reason>: <error>`, for example `directory_unreadable: operation not permitted`.
+- `uf_datavault`: `true` for a data vault, `false` for a path with no flag. It is `null` when Kangal could not read the file flags. Then `uf_datavault_error` gives the cause.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the path, when Kangal could stat it.
+
+The path is the home when the home has the `UF_DATAVAULT` flag and Kangal could not read the flags of the denied path. The record does not set `partial`, and the status record does not give the Full Disk Access instruction. The path is not in `source_read_errors` or `directory_errors`.
+
+An EPERM on the listing of an open directory stays a `collection_error`. In all other cases, EPERM stays a `collection_error` and sets `partial`. Its record then has `uf_datavault_error` when Kangal could not read the file flags.
 
 ### `collection_error`
 
@@ -322,6 +342,8 @@ Accompanies `content_b64`; explains that it holds the source bytes.
 | `non_user_account` | Kangal excluded a `/Users` entry such as `Shared` or `Guest`. | `excluded_entry` | `homes_excluded` |
 | `home_unresolved` | Kangal could not find the home of the invoking user. | `collection_error` | `source_read_errors` |
 
+For a path that macOS protects, the standard record is an `excluded_entry`, and the counter is `data_vaults_excluded` or `protected_by_macos_excluded`.
+
 ### `data.source`
 
 **Source:** Kangal
@@ -447,6 +469,12 @@ Always; the part of `source_read_errors` whose reason is `directory_unreadable`.
 **Source:** `excluded_entry` records
 
 Always; paths in the tree that Kangal did not read by design: `symlink`, `non_regular_file` and `unrecognized_entry`. This counter does not set `partial`.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** `excluded_entry` records
+
+Always, also when they are 0. Counts of paths below a home that macOS protects ([Paths that macOS protects](#paths-that-macos-protects)). `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. These counters do not set `partial`.
 
 ### `data.envelope_key_collisions_count`
 
