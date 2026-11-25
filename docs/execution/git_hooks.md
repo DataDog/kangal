@@ -39,6 +39,7 @@ One `.git` candidate that work-tree deduplication left out by design. Its work t
 
 A `.git` symbolic link whose target does not exist also gets an `excluded_entry` record. It counts in `dangling_git_links_excluded`. The target, or a directory in the target path, gives ENOENT. For example, the work tree was deleted, or its volume is not mounted. The target was not on the host at collection time, so Kangal collects no repository for the link. `data.path` is the link. `data.reason` is "the target of the .git symbolic link does not exist". The record has these fields:
 
+- `data.repository_path`: the absolute work tree path, as on a `repo_resolve_error` record.
 - `data.symlink_target`: the link text.
 - `data.symlink_target_resolved`: the link text joined to the directory of the link (one step, not the full chain).
 - `data.target_exists`: `false`. Kangal followed every link of the chain, and a path in it does not exist.
@@ -205,7 +206,7 @@ Short label for the repo (directory name of the work tree). Also present on ever
 
 **Source:** Filesystem — work tree root
 
-Absolute, cleaned path to the working tree. Also present on every hook record, and is the **join key** between a hook record and its repository record.
+Absolute, cleaned path to the working tree. Also present on every hook record, and is the **join key** between a hook record and its repository record. On the `excluded_entry` record of a `.git` link whose target does not exist, this field is the directory that holds the link, as on a `repo_resolve_error` record. No `repository` record has this path.
 
 ### `data.hook_count`
 

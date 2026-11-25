@@ -826,31 +826,17 @@ func (w *dyldEnvironmentWalk) forwardShellStartupError(r types.Record) error {
 }
 
 // forwardShellStartupExclusion records an excluded_entry of the nested shell
-// startup scan as an excluded_entry of this module. A path that macOS
-// protects keeps its counter (data_vaults_excluded or
-// protected_by_macos_excluded), its username and every field of the nested
-// record. Another path counts in shell_entries_excluded.
+// startup scan as an excluded_entry of this module (shell_entries_excluded).
+// A path that macOS protects is not forwarded: shell_startup_files records
+// it, and no DYLD evidence is lost, so this module stays complete.
 func (w *dyldEnvironmentWalk) forwardShellStartupExclusion(r types.Record) error {
 	path, _ := r.Data["path"].(string)
 	reason, _ := r.Data["reason"].(string)
-	var counter string
-	switch reason {
-	case collection.DataVaultReason:
-		counter = collection.DataVaultCounter
-	case collection.ProtectedByMacOSReason:
-		counter = collection.ProtectedByMacOSCounter
-	default:
-		return w.st.Excluded("shell_entries_excluded", path, reason)
+	if reason == collection.DataVaultReason || reason == collection.ProtectedByMacOSReason {
+		log.Debug().Str("path", path).Msg("dyld_environment: shell startup path protected by macOS; recorded by shell_startup_files, not forwarded")
+		return nil
 	}
-	fields := map[string]any{}
-	for key, value := range r.Data {
-		switch key {
-		case "record_kind", "path", "reason":
-			continue
-		}
-		fields[key] = value
-	}
-	return w.st.Exclude(collection.Exclusion{Counter: counter, Path: path, Reason: reason, Username: r.Username, Fields: fields})
+	return w.st.Excluded("shell_entries_excluded", path, reason)
 }
 
 // depthSkipped records a path that the app walk leaves out because of the

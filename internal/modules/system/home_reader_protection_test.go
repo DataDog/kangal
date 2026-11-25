@@ -254,33 +254,53 @@ func TestDyldEnvironmentExcludesProtectedLaunchdPaths(t *testing.T) {
 	}
 }
 
-// The nested shell startup scan keeps the counter and the fields of a path
-// that macOS protects when dyld_environment forwards its excluded_entry.
-func TestDyldEnvironmentForwardsProtectedShellExclusion(t *testing.T) {
-	w := &dyldEnvironmentWalk{stats: &dyldEnvironmentStats{}}
-	var recs []types.Record
-	w.st = collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName, Category: dyldEnvironmentCategory}, func(r types.Record) error {
-		recs = append(recs, r)
-		return nil
-	})
-	protection := collection.MacOSProtection{Kind: collection.FilesystemIssueDataVault}
-	exclusion := protection.Exclusion(collection.ProtectedRead{Path: "/Users/a", Username: "a", Stage: "lstat", Error: "denied"})
-	nested := types.Record{Username: "a", Data: map[string]any{"record_kind": collection.ExcludedRecordKind, "path": "/Users/a", "reason": exclusion.Reason}}
-	for k, v := range exclusion.Fields {
-		nested.Data[k] = v
-	}
-	if err := w.forwardShellStartupExclusion(nested); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.st.Finish(t.Context(), nil); err != nil {
-		t.Fatal(err)
-	}
-	status := recs[len(recs)-1]
-	if status.Data[collection.DataVaultCounter] != 1 || status.Data["shell_entries_excluded"] != nil {
-		t.Errorf("status = %v, want data_vaults_excluded 1 and no shell_entries_excluded", status.Data)
-	}
-	if recs[0].Username != "a" || recs[0].Data["uf_datavault"] != true || recs[0].Data["read_error"] != "lstat: denied" {
-		t.Errorf("forwarded record = %s %v, want the account and the nested fields", recs[0].Username, recs[0].Data)
+// A home that macOS protects in the nested shell startup scan is not
+// forwarded by dyld_environment: shell_startup_files records it, and no DYLD
+// evidence is lost. dyld_environment stays complete (decision D15). The
+// nested status still counts the home.
+func TestDyldEnvironmentDoesNotForwardProtectedShellHome(t *testing.T) {
+	for _, tc := range protectedFixtures {
+		if !tc.protected {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			_, overrides := prepareDyldEnvironmentTest(t)
+			home, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			setShellStartupProtection(t, tc, home, true, func(_ context.Context, path string) (uint32, error) {
+				if path == home {
+					return tc.flags, tc.flagsErr
+				}
+				return 0, errors.New("fixture: the home cannot be listed")
+			})
+			overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
+				return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
+			}
+			recs := collectDyldEnvironment(t, overrides)
+			status := dyldStatusRecord(t, recs)
+			nested, _ := status.Data["shell_startup_status"].(map[string]any)
+			if nested[tc.counter] != 1 {
+				t.Fatalf("shell_startup_status %s = %v, want 1: the nested scan must exclude the home", tc.counter, nested[tc.counter])
+			}
+			for _, r := range recs {
+				if r.Data["record_kind"] == collection.StatusRecordKind {
+					continue
+				}
+				if r.Data["path"] == home || r.Data["source_path"] == home || r.Data["home"] == home || r.SourcePath == home {
+					t.Errorf("record %v names the protected home, want none in dyld_environment", r.Data)
+				}
+			}
+			if status.Data["partial"] != false {
+				t.Errorf("partial = %v, want false", status.Data["partial"])
+			}
+			for _, counter := range []string{collection.DataVaultCounter, collection.ProtectedByMacOSCounter, "shell_entries_excluded"} {
+				if status.Data[counter] != 0 {
+					t.Errorf("status %s = %v, want 0", counter, status.Data[counter])
+				}
+			}
+		})
 	}
 }
 

@@ -881,7 +881,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			// describes the link and collects no repository for it (not
 			// partial).
 			log.Debug().Str("path", gitEntryPath).Err(accessErr).Msg("git_hooks: .git symlink target does not exist; excluded")
-			return st.Exclude(danglingGitLinkExclusion(candidate, accessErr))
+			return st.Exclude(danglingGitLinkExclusion(candidate, absWT, accessErr))
 		}
 		if accessErr != nil {
 			resolveStage := "git_entry_unreadable"
@@ -1045,8 +1045,9 @@ func (e *gitEntryDanglingLinkError) Unwrap() error { return e.err }
 // joined to the directory of the link (one lexical step), target_exists
 // false (after Kangal followed every link of the chain), the
 // error text, the file object of the link from the walker and the walker
-// observation.
-func danglingGitLinkExclusion(candidate collection.FilesystemCandidate, resolveErr error) collection.Exclusion {
+// observation, and repository_path, the absolute work tree path, as a
+// repo_resolve_error record has it.
+func danglingGitLinkExclusion(candidate collection.FilesystemCandidate, repoPath string, resolveErr error) collection.Exclusion {
 	path := candidate.Path()
 	// The pre-open check (validateGitEntrySymlink) makes sure the link text
 	// is present.
@@ -1056,6 +1057,7 @@ func danglingGitLinkExclusion(candidate collection.FilesystemCandidate, resolveE
 		resolved = filepath.Join(filepath.Dir(path), resolved)
 	}
 	fields := map[string]any{
+		"repository_path":         repoPath,
 		"symlink_target":          target,
 		"symlink_target_resolved": filepath.Clean(resolved),
 		"target_exists":           false,

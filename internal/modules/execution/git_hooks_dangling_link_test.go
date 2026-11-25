@@ -86,6 +86,13 @@ func TestGitHooksDanglingGitLinkIsExcluded(t *testing.T) {
 			if text, _ := rec.Data["target_error"].(string); !strings.Contains(text, "resolve .git symlink") || !strings.Contains(text, "no such file or directory") {
 				t.Errorf("target_error = %v, want the ENOENT resolve text", rec.Data["target_error"])
 			}
+			wantRepo, err := filepath.EvalSymlinks(workTree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rec.Data["repository_path"] != wantRepo {
+				t.Errorf("repository_path = %v, want the work tree %s", rec.Data["repository_path"], wantRepo)
+			}
 			if rec.Data["reason"] != gitHooksDanglingLinkReason {
 				t.Errorf("reason = %v, want %q", rec.Data["reason"], gitHooksDanglingLinkReason)
 			}
