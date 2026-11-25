@@ -145,7 +145,9 @@ A link into a pnpm store is different when the walker collects the target. The
 resolved target must be a package directory in `.pnpm/<entry>/node_modules`.
 The store must be in the same walk root. The link must be in the project that
 owns the store, or in a project below it, for example a workspace package.
-Each directory from the store to the target must be a real directory.
+Each directory from the `node_modules` directory that holds the store down to
+the parent of the target must open for reading. The target must be a real
+directory.
 
 The walker then collects the target and its dependencies from the store. The
 link record sets `target_pnpm_store_path` to the store. It does not set
@@ -161,10 +163,9 @@ writes a compact store link record with `discovery_role="pnpm_store_link"`. The
 walker collects the target directory as its own candidate, so the compact record
 does not read the target manifest and is not partial.
 
-The walker does not follow links, so each path component from the store to the
-target must be a real directory that the walker can list. The module reads the link again with
-`lstat` and `readlink`. The new values must agree with the walker observation.
-The module then follows the new link text one component at a time from the
+The walker does not follow links, and it must list each directory above the
+target. The module reads the link again with `lstat` and `readlink`. The new
+values must agree with the walker observation. The module then follows the new link text one component at a time from the
 directory of the link, as the kernel does. When the link text goes through a
 symlink, the link does not get a compact record. This rule applies even if the
 text without its `..` components names a store package.
@@ -642,6 +643,7 @@ The store entry that holds this package slot, for example `left-pad@1.3.0`. On a
 
 - the walker observation has an error or is incomplete;
 - the link text does not resolve, through real directories only, to a package directory of the same store;
+- a directory from the `node_modules` directory that holds the store down to the parent of the target does not open for reading;
 - a new check of the link failed.
 
 A link to a workspace package is an example. The record is a normal package-slot link record.

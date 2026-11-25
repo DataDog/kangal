@@ -266,8 +266,9 @@ target validation or the manifest read fails. Count it in
 target is a package directory in a pnpm store that the walker routes (the
 store of the link's project or of an ancestor project in the same root): it
 sets `target_pnpm_store_path`, is not partial, and counts in
-`pnpm_store_package_links_emitted`. Each directory from that store to the
-target must be a real directory.
+`pnpm_store_package_links_emitted`. Each directory from the `node_modules`
+directory that holds that store down to the parent of the target must open
+for reading with no-follow, and the target must be a real directory.
 
 A link in a pnpm store gets a compact, non-partial store link record
 (`discovery_role="pnpm_store_link"`, counted in `pnpm_store_links_emitted`)
@@ -279,7 +280,9 @@ when all of these conditions are true:
 - the fresh link text, followed one component at a time from the directory of
   the link, goes through real directories only;
 - the text reaches a package slot of a store entry in the same store, and the
-  walker routes that slot: each directory above it opens for reading.
+  walker routes that slot: each directory from the `node_modules` directory
+  that holds the store down to the parent of the slot opens for reading with
+  no-follow.
 
 The kernel resolves `..` after it follows a symlink, so a lexical clean is not
 sufficient. The module does not treat a path as a store package slot when its

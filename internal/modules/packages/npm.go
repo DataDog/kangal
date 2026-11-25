@@ -811,8 +811,8 @@ func npmStatIsDirectory(stat unix.Stat_t) bool {
 // npmRecordLinkTargetStore reports whether the resolved target of a package
 // link is a package directory in a pnpm store that the walker routes: the
 // store of the project that holds the link, or of an ancestor project (a
-// workspace root), inside the same walk root. Each directory from the store
-// to the target must be a real directory. It then records the store.
+// workspace root), inside the same walk root. npmStorePackageChain must
+// report that the walker routes the target. It then records the store.
 func npmRecordLinkTargetStore(
 	candidate collection.FilesystemCandidate,
 	resolved string,
