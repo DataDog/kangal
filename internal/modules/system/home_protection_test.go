@@ -677,14 +677,15 @@ func TestTCCGrantsOwnStagingEPERMStaysAFailure(t *testing.T) {
 	}
 }
 
-// A listing that fails after the open loses entries: EPERM from readdirent
-// stays a failure, also as root with Full Disk Access.
+// A listing that fails after the open loses entries: EPERM from readdir
+// stays a failure, also as root with Full Disk Access. "readdir" is the op
+// that os.File.ReadDir gives on darwin (os/dir_darwin.go).
 func TestMacOSProtectionListingEPERMStaysAFailure(t *testing.T) {
 	flags := func(context.Context, string) (uint32, error) { return collection.UFDataVault, nil }
 	root := func() bool { return true }
-	listing := &os.PathError{Op: "readdirent", Path: "/Users/a/Library/LaunchAgents", Err: syscall.EPERM}
+	listing := &os.PathError{Op: "readdir", Path: "/Users/a/Library/LaunchAgents", Err: syscall.EPERM}
 	if _, _, ok := macOSProtection(t.Context(), listing, listing.Path, flags, root); ok {
-		t.Error("readdirent EPERM is classified as protected, want a failure")
+		t.Error("readdir EPERM is classified as protected, want a failure")
 	}
 	open := &os.PathError{Op: "open", Path: listing.Path, Err: syscall.EPERM}
 	if _, denied, ok := macOSProtection(t.Context(), open, open.Path, flags, root); !ok || denied != open.Path {

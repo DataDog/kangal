@@ -82,8 +82,9 @@ func macOSProtection(ctx context.Context, err error, path string, entryFlags fun
 	var pathErr *fs.PathError
 	if errors.As(err, &pathErr) {
 		// A listing that failed after the open loses entries that the
-		// module had read: it stays a failure, as in the walker.
-		if pathErr.Op == "readdirent" {
+		// module had read: it stays a failure, as in the walker. On darwin
+		// os.File.ReadDir names this step "readdir" (os/dir_darwin.go).
+		if pathErr.Op == "readdir" {
 			return collection.MacOSProtection{}, denied, false
 		}
 		if filepath.IsAbs(pathErr.Path) {
