@@ -70,7 +70,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 - The read of a plist below a home that gives no bytes (`read`). The record also has `file`, the file object of the plist `lstat`.
 - A path that the nested shell startup scan records as protected. Kangal emits it again with its counter and all its fields. See [Shell startup files](shell_startup_files.md#excluded_entry).
 
-`path` is the path of the step, and `read_error` is `<stage>: <error>`. Only a failed open is checked: a listing that fails after the open stays a failure. When Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `path` is the home.
+`path` is the path of the step, and `read_error` is `<stage>: <error>`. Kangal checks only a failed open. A listing that fails after the open stays a failure. When Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `path` is the home.
 
 A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
@@ -745,13 +745,13 @@ On `collection_error` and `skipped_path` records of shell startup paths, when th
 
 **Source:** Nested shell startup scan
 
-On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The directory-service account name of the home. A `dyld_variable` record has it in `carrier.home_user`.
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. Also on a forwarded `excluded_entry` record of a home that macOS protects. The directory-service account name of the home. A `dyld_variable` record has it in `carrier.home_user`.
 
 ### `data.read_error`
 
-**Source:** Nested shell startup scan
+**Source:** Nested shell startup scan, or Kangal derivation — macOS protected-path rule
 
-On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `read_error` of the nested shell startup record: why the content is not available.
+On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. The `read_error` of the nested shell startup record: why the content is not available. Also on an `excluded_entry` record of a path that macOS protects, also a forwarded one. There it is the EPERM error as `<stage>: <error>`.
 
 ### `data.integrity_issues`
 
@@ -793,7 +793,19 @@ On `collection_error` and `skipped_path` records of shell startup paths, when th
 
 **Source:** Nested shell startup scan
 
-On `collection_error` and `skipped_path` records of shell startup paths, when the nested record has it. Only on a forwarded `collection_error` record of a home that is not searchable. The candidate startup paths that the nested scan did not check. See [shell_startup_files](shell_startup_files.md#dataunchecked_files).
+Only on a forwarded `collection_error` or `excluded_entry` record of a home that is not searchable. The candidate startup paths that the nested scan did not check. See [shell_startup_files](shell_startup_files.md#dataunchecked_files).
+
+### `data.uf_datavault`, `data.uf_datavault_error`
+
+**Source:** Kangal derivation — macOS protected-path rule
+
+On an `excluded_entry` record of a path that macOS protects, also a forwarded one. `uf_datavault` is `true` for a data vault, `false` for no flag, and `null` when Kangal could not read the file flags. `uf_datavault_error` tells why Kangal could not read the flags. It is also on a `collection_error` record when EPERM stays a failure and Kangal could not read the flags. See [`excluded_entry`](#excluded_entry).
+
+### `data.zdotdir_lookup_error`
+
+**Source:** Nested shell startup scan
+
+Only on a forwarded `excluded_entry` record of a home that macOS protects. The EPERM error of the `ZDOTDIR` lookup read of the `.zshenv` file of that home. See [shell_startup_files](shell_startup_files.md#excluded_entry).
 
 ### `data.shell_entries_excluded`
 

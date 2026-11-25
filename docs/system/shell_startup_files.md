@@ -176,7 +176,7 @@ Home path for a user candidate, when applicable.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-The directory-service account name of the home, when applicable. Not included for a home that only the file system gives. The `collection_error` record of a home that is not searchable also has this field.
+The directory-service account name of the home, when applicable. Not included for a home that only the file system gives. The `collection_error` record of a home that is not searchable also has this field. So does the `excluded_entry` record of a home that macOS protects.
 
 One exception is the home of the user that runs Kangal. That home keeps the account name from the
 account database (`user.Current`) in `home_user`, also when `dscl` failed or Kangal cannot list `/Users`. When the
@@ -304,13 +304,13 @@ Why Kangal did not collect a path. For a queued reference, the queue reached the
 
 **Source:** Collection result
 
-Only the `collection_error` record of a home that is not searchable has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
+Only the `collection_error` record of a home that is not searchable, or the `excluded_entry` record of a home that macOS protects, has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
 
 ### `data.read_error`, `data.uf_datavault`, `data.uf_datavault_error`, `data.zdotdir_lookup_error` on `excluded_entry`
 
 **Source:** Kangal derivation — macOS protected-path rule
 
-On the `excluded_entry` record of a path that macOS protects. `read_error` is the EPERM error as `<stage>: <error>`. `uf_datavault` is `true` for a data vault, `false` for no flag, and `null` when Kangal could not read the file flags. `uf_datavault_error` tells why Kangal could not read the flags. It is also on a `collection_error` record when EPERM stays a failure. `zdotdir_lookup_error` is the EPERM of the `.zshenv` lookup read on the record of a home that is not searchable. See [`excluded_entry`](#excluded_entry).
+On the `excluded_entry` record of a path that macOS protects. `read_error` is the EPERM error as `<stage>: <error>`. `uf_datavault` is `true` for a data vault, `false` for no flag, and `null` when Kangal could not read the file flags. `uf_datavault_error` tells why Kangal could not read the flags. It is also on a `collection_error` record when EPERM stays a failure and Kangal could not read the flags. `zdotdir_lookup_error` is the EPERM of the `.zshenv` lookup read on the record of a home that is not searchable. See [`excluded_entry`](#excluded_entry).
 
 ### `data.evidence_partial`
 
