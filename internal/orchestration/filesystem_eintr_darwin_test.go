@@ -289,3 +289,46 @@ func TestParallelFilesystemInterruptedReadRetryLimit(t *testing.T) {
 		})
 	}
 }
+
+// A read that gets EINTR and then a cancellation stops without a repeat and
+// without an EINTR walk error: the cancellation is the result of the walk.
+func TestParallelFilesystemInterruptedReadStopsOnCancellation(t *testing.T) {
+	root, target, _ := eintrTestFixture(t)
+	stopErr := errors.New("stop")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var targetFD atomic.Int64
+	targetFD.Store(-1)
+	var calls atomic.Int32
+	options := filesystemWalkOptions{descriptors: filesystemDescriptorHooks{openat: func(dirfd int, name string) (int, error) {
+		fd, err := unix.Openat(dirfd, name, filesystemDirectoryOpenFlags, 0)
+		if err == nil && name == filepath.Base(target) {
+			targetFD.Store(int64(fd))
+		}
+		return fd, err
+	}}}
+	read := func(fd int, common, directory, file uint32, buffer []byte, opts uint64) (int, error) {
+		if int64(fd) == targetFD.Load() {
+			calls.Add(1)
+			cancel(stopErr)
+			return 0, unix.EINTR
+		}
+		return bulkattr.Getattrlistbulk(fd, common, directory, file, buffer, opts)
+	}
+	walkErrs := map[string]error{}
+	_, err := filesystemWalkWithOptions(ctx, root, 1, 0, func(path string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			walkErrs[path] = walkErr
+		}
+		return nil
+	}, read, options)
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("walk error = %v, want the cancellation cause", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("interrupted reads = %d, want 1: no repeat after the cancellation", got)
+	}
+	if walkErr, ok := walkErrs[target]; ok {
+		t.Fatalf("walk error for %q = %v, want none after the cancellation", target, walkErr)
+	}
+}

@@ -39,13 +39,16 @@ const (
 // fails with EPERM. Use it only on that failure path: it reads the whole
 // parent directory. The parent is opened by path (a root-owned system
 // directory such as /private/var/db or /Users for an account home), without
-// following a final symbolic link.
-func EntryFlags(path string) (uint32, error) {
+// following a final symbolic link. ctx stops the EINTR repeats and the
+// listing.
+func EntryFlags(ctx context.Context, path string) (uint32, error) {
 	path = filepath.Clean(path)
 	parent, name := PrivateAliasPath(filepath.Dir(path)), filepath.Base(path)
-	ctx := context.Background()
 	fd, err := sysretry.Open(ctx, parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return 0, fmt.Errorf("open parent directory %q: %w (%w)", parent, err, cause)
+		}
 		return 0, fmt.Errorf("open parent directory %q: %w", parent, err)
 	}
 	defer unix.Close(fd)
@@ -54,11 +57,17 @@ func EntryFlags(path string) (uint32, error) {
 		return bulkattr.Getattrlistbulk(fd, entryFlagsAttributes, 0, 0, buffer, unix.FSOPT_PACK_INVAL_ATTRS)
 	}
 	for {
+		if err := context.Cause(ctx); err != nil {
+			return 0, err
+		}
 		count, err := read()
 		if err == unix.EINTR {
 			count, err = sysretry.AgainValue(ctx, read)
 		}
 		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return 0, fmt.Errorf("getattrlistbulk %q: %w (%w)", parent, err, cause)
+			}
 			return 0, fmt.Errorf("getattrlistbulk %q: %w", parent, err)
 		}
 		if count == 0 {

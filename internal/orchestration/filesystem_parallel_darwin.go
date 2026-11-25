@@ -71,7 +71,8 @@ type filesystemDescriptors struct {
 }
 
 // filesystemDescriptorHooks replace the directory system calls in tests. A
-// nil hook uses the system call.
+// nil hook uses the system call. A hook replaces only the system call: the
+// EINTR repeat (sysretry) is the same with and without a hook.
 type filesystemDescriptorHooks struct {
 	// openat opens a directory with filesystemDirectoryOpenFlags.
 	openat  func(dirfd int, name string) (int, error)
@@ -81,31 +82,39 @@ type filesystemDescriptorHooks struct {
 
 const filesystemDirectoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 
+// fstat is one fstat system call, or the test hook.
+func (m *filesystemDescriptors) fstat(fd int, stat *unix.Stat_t) error {
+	if m.hooks.fstat != nil {
+		return m.hooks.fstat(fd, stat)
+	}
+	return unix.Fstat(fd, stat)
+}
+
 // stat is an fstat that repeats after EINTR (sysretry).
 func (m *filesystemDescriptors) stat(ctx context.Context, fd int, stat *unix.Stat_t) error {
 	m.statCalls.Add(1)
-	hook := m.hooks.fstat
-	if hook == nil {
-		return sysretry.Fstat(ctx, fd, stat)
-	}
-	err := hook(fd, stat)
+	err := m.fstat(fd, stat)
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return hook(fd, stat) })
+		return sysretry.Again(ctx, func() error { return m.fstat(fd, stat) })
 	}
 	return err
+}
+
+// openat is one openat system call of a directory, or the test hook.
+func (m *filesystemDescriptors) openat(dirfd int, name string) (int, error) {
+	if m.hooks.openat != nil {
+		return m.hooks.openat(dirfd, name)
+	}
+	return unix.Openat(dirfd, name, filesystemDirectoryOpenFlags, 0)
 }
 
 // openDirectoryAt opens the directory name below dirfd without following a
 // symbolic link. dirfd can be unix.AT_FDCWD for an absolute name. The open
 // repeats after EINTR (sysretry).
 func (m *filesystemDescriptors) openDirectoryAt(ctx context.Context, dirfd int, name string) (int, error) {
-	hook := m.hooks.openat
-	if hook == nil {
-		return sysretry.Openat(ctx, dirfd, name, filesystemDirectoryOpenFlags, 0)
-	}
-	fd, err := hook(dirfd, name)
+	fd, err := m.openat(dirfd, name)
 	if err == unix.EINTR {
-		return sysretry.AgainValue(ctx, func() (int, error) { return hook(dirfd, name) })
+		return sysretry.AgainValue(ctx, func() (int, error) { return m.openat(dirfd, name) })
 	}
 	return fd, err
 }

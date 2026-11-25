@@ -6,6 +6,8 @@
 package filesystem
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"testing"
 
@@ -68,8 +70,13 @@ func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.
 	} {
 		data := emitted[index+1].Data
 		_, observed := data["filesystem_observation"]
+		// Flags that the walker did not observe are not known: null.
+		var wantFlag any = want.dataVault
+		if !want.observed {
+			wantFlag = nil
+		}
 		if data["record_kind"] != collection.ExcludedRecordKind || data["path"] != want.path || data["reason"] != want.reason ||
-			data["uf_datavault"] != want.dataVault || data["read_error"] != "operation not permitted" || observed != want.observed ||
+			data["uf_datavault"] != wantFlag || data["read_error"] != "operation not permitted" || observed != want.observed ||
 			(data["uf_datavault_error"] != nil) != !want.observed {
 			t.Errorf("excluded record %d = %#v, want %s with uf_datavault %v", index, data, want.path, want.dataVault)
 		}
@@ -85,5 +92,70 @@ func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.
 	}
 	if reasons := collection.PartialReasons(status); len(reasons) != 0 {
 		t.Errorf("PartialReasons = %v, want none (no Full Disk Access hint)", reasons)
+	}
+}
+
+// timelineProtectedHandle returns a handle that delivers the entry of a
+// data vault and then its exclusion.
+func timelineProtectedHandle(t *testing.T) *fakeTimelineFilesystemHandle {
+	t.Helper()
+	metadata := newTimelineTestMetadata(t, "getattrlistbulk", timelineTestIdentity(), 1, 7, timelineTestAllBulkFields())
+	entry := newTimelineTestCandidate(t, "/Library/Caches/com.apple.aned", fs.ModeDir, metadata, "", "")
+	issue := collection.FilesystemIssue{Kind: collection.FilesystemIssueDataVault, Path: entry.Path(), Error: "operation not permitted"}
+	exclusion, ok := collection.FilesystemIssueExclusion(issue, &entry)
+	if !ok {
+		t.Fatal("no exclusion for the data vault")
+	}
+	return &fakeTimelineFilesystemHandle{
+		deliveries: []timelineTestDelivery{{candidate: &entry}, {exclusion: &exclusion}},
+		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+	}
+}
+
+// A sink that rejects the excluded_entry stops the module at once.
+func TestFilesystemTimelineExclusionSinkRejection(t *testing.T) {
+	handle := timelineProtectedHandle(t)
+	sinkErr := errors.New("sink full")
+	attempts := 0
+	err := (module{}).Stream(t.Context(), newTimelineTestRun(t, handle), func(record types.Record) error {
+		attempts++
+		if record.Data["record_kind"] == collection.ExcludedRecordKind {
+			return sinkErr
+		}
+		return nil
+	})
+	if !errors.Is(err, sinkErr) {
+		t.Fatalf("Stream() error = %v, want the sink error", err)
+	}
+	if attempts != 2 {
+		t.Errorf("emit attempts = %d, want 2 (entry, excluded_entry) and no status", attempts)
+	}
+}
+
+// A cancellation before the exclusion returns its cause, and the module
+// emits no excluded_entry.
+func TestFilesystemTimelineExclusionCancellationKeepsCause(t *testing.T) {
+	handle := timelineProtectedHandle(t)
+	stopErr := errors.New("stop")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	handle.before = func(index int) {
+		if index == 1 {
+			cancel(stopErr)
+		}
+	}
+	var excluded int
+	err := (module{}).Stream(ctx, newTimelineTestRun(t, handle), func(record types.Record) error {
+		if record.Data["record_kind"] == collection.ExcludedRecordKind {
+			excluded++
+		}
+		// The production sink rejects records after a cancellation.
+		return context.Cause(ctx)
+	})
+	if !errors.Is(err, stopErr) {
+		t.Fatalf("Stream() error = %v, want the cancellation cause", err)
+	}
+	if excluded != 0 {
+		t.Errorf("excluded_entry records = %d, want none after the cancellation", excluded)
 	}
 }

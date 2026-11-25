@@ -503,8 +503,9 @@ const (
 	// (IssueKeepsEvidence).
 	FilesystemIssueProtectedByMacOS FilesystemIssueKind = "protected_by_macos"
 	// FilesystemIssueFirmlinkNotPresent means one side of a
-	// /usr/share/firmlinks entry does not exist on this Mac. The walker
-	// still walks the side that exists; only the duplicate check is not
+	// /usr/share/firmlinks entry does not exist on this Mac, and the other
+	// side is a directory or does not exist either (/AppleInternal). The
+	// walker still walks a side that exists; only the duplicate check is not
 	// set. It loses no evidence (IssueKeepsEvidence).
 	FilesystemIssueFirmlinkNotPresent FilesystemIssueKind = "firmlink_not_present"
 )

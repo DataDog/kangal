@@ -836,7 +836,7 @@ func TestStatShellHistoryAtRejectsNonChildNames(t *testing.T) {
 
 	for _, name := range []string{"", ".", "..", "../history", "nested/history", "/", "/tmp/history"} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := statShellHistoryAt(directory, name); err == nil {
+			if _, err := statShellHistoryAt(t.Context(), directory, name); err == nil {
 				t.Fatalf("statShellHistoryAt(%q) succeeded, want non-child name rejection", name)
 			}
 		})
@@ -858,12 +858,12 @@ func TestOpenVerifiedShellHistoryDirectoryDetectsReplacement(t *testing.T) {
 		t.Fatalf("open parent: %v", err)
 	}
 	t.Cleanup(func() { _ = parent.Close() })
-	before, err := statShellHistoryAt(parent, ".zsh_sessions")
+	before, err := statShellHistoryAt(t.Context(), parent, ".zsh_sessions")
 	if err != nil {
 		t.Fatalf("stat original directory: %v", err)
 	}
 
-	fd, issues, err := openVerifiedShellHistoryDirectory(before, func() (int, error) {
+	fd, issues, err := openVerifiedShellHistoryDirectory(t.Context(), before, func() (int, error) {
 		if err := os.Rename(originalPath, filepath.Join(parentPath, "original-away")); err != nil {
 			return -1, err
 		}
@@ -1216,19 +1216,19 @@ func TestStatusContractShellHistorySinkFailure(t *testing.T) {
 }
 
 // shellHistoryEPERMModule returns a module whose home open fails with
-// EPERM. The home has the file flags flags, and the process runs as root
-// with Full Disk Access when rootFDA is true.
-func shellHistoryEPERMModule(rootFDA bool, flags uint32, homes ...shellHistoryHome) shellHistoryModule {
+// EPERM. The home has the file flags flags (flagsErr when not nil), and the
+// process runs as root with Full Disk Access when rootFDA is true.
+func shellHistoryEPERMModule(rootFDA bool, flags uint32, flagsErr error, homes ...shellHistoryHome) shellHistoryModule {
 	module := shellHistoryFixtureModule(homes...)
 	module.access = shellHistoryAccess{
-		openHomeAt: func(int, string, int, uint32) (int, error) {
+		openHomeAt: func(context.Context, int, string, int, uint32) (int, error) {
 			return -1, unix.EPERM
 		},
-		entryFlags: func(path string) (uint32, error) {
+		entryFlags: func(_ context.Context, path string) (uint32, error) {
 			if len(homes) != 1 || path != homes[0].path {
 				return 0, errors.New("unexpected flags lookup for " + path)
 			}
-			return flags, nil
+			return flags, flagsErr
 		},
 		rootWithFullDiskAccess: func() bool { return rootFDA },
 	}
@@ -1251,6 +1251,11 @@ func shellHistoryOnlyExcluded(t *testing.T, records []types.Record, path, userna
 	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != reason ||
 		excluded[0].Data["uf_datavault"] != dataVault || excluded[0].Data["read_error"] == nil || excluded[0].Username != username {
 		t.Fatalf("excluded_entry records = %#v, want one record for %s with reason %q", excluded, path, reason)
+	}
+	// The record keeps the fstatat of the home and the failed step.
+	file, _ := excluded[0].Data["file"].(map[string]any)
+	if file == nil || file["path"] != path || file["source"] != collection.FileSourceFstatat || excluded[0].Data["skip_reason"] != "open_error" {
+		t.Errorf("excluded_entry file, skip_reason = %#v, %#v; want the fstatat object of %s and open_error", file, excluded[0].Data["skip_reason"], path)
 	}
 	if anchors := shellHistoryRecordsByKind(records, shellHistoryKindFile); len(anchors) != 0 {
 		t.Errorf("history_file records = %#v, want none", anchors)
@@ -1276,7 +1281,7 @@ func shellHistoryStatusPartial(t *testing.T, records []types.Record) {
 // Full Disk Access.
 func TestShellHistoryDataVaultHomeEPERMIsExcluded(t *testing.T) {
 	homePath := t.TempDir()
-	module := shellHistoryEPERMModule(false, collection.UFDataVault, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	module := shellHistoryEPERMModule(false, collection.UFDataVault, nil, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
 	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc", true)
 }
 
@@ -1284,7 +1289,7 @@ func TestShellHistoryDataVaultHomeEPERMIsExcluded(t *testing.T) {
 // (for example /private/var/db/lockdown) is protected_by_macos.
 func TestShellHistoryHomeEPERMAsRootWithFullDiskAccessIsProtected(t *testing.T) {
 	homePath := t.TempDir()
-	module := shellHistoryEPERMModule(true, 0, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	module := shellHistoryEPERMModule(true, 0, nil, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
 	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc", false)
 }
 
@@ -1292,8 +1297,21 @@ func TestShellHistoryHomeEPERMAsRootWithFullDiskAccessIsProtected(t *testing.T) 
 // flag is a privacy denial: a failure that sets partial.
 func TestShellHistoryHomeEPERMWithoutRootFullDiskAccessIsPartial(t *testing.T) {
 	homePath := t.TempDir()
-	module := shellHistoryEPERMModule(false, 0, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	module := shellHistoryEPERMModule(false, 0, nil, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
 	shellHistoryStatusPartial(t, collectShellHistory(t, module))
+}
+
+// When Kangal cannot read the flags of the home and does not run as root
+// with Full Disk Access, the failure keeps the flags error.
+func TestShellHistoryHomeEPERMFlagsErrorIsKeptOnTheFailure(t *testing.T) {
+	homePath := t.TempDir()
+	module := shellHistoryEPERMModule(false, 0, errors.New("no listing"), shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	records := collectShellHistory(t, module)
+	shellHistoryStatusPartial(t, records)
+	anchors := shellHistoryRecordsByKind(records, shellHistoryKindFile)
+	if len(anchors) != 1 || anchors[0].Data["uf_datavault_error"] != "no listing" {
+		t.Fatalf("history_file records = %#v, want one with uf_datavault_error", anchors)
+	}
 }
 
 // After a read that failed partway, data.sha1 is the SHA-1 of the recovered

@@ -81,7 +81,7 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 // talCollect emits the records of every home through st and writes the
 // counters to st.
 func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
-	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count", "symlinks_excluded"} {
+	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	log.Debug().
@@ -118,6 +118,15 @@ func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Tim
 // synchronization, so tests that set it must NOT call t.Parallel().
 var testHomeDirs []string
 
+// Test seams of the macOS protected-path rule. talReadDir lists one ByHost
+// directory. talEntryFlags and talRootWithFullDiskAccess run only after an
+// EPERM (collection.MacOSProtectionFor).
+var (
+	talReadDir                = os.ReadDir
+	talEntryFlags             = collection.EntryFlags
+	talRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
 func resolveTALHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	if testHomeDirs != nil {
 		homes := make([]userHome, 0, len(testHomeDirs))
@@ -134,16 +143,21 @@ func resolveTALHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 
 func collectTALFromHome(ctx context.Context, st *collection.Status, uh userHome, collectedAt time.Time) error {
 	byHostDir := filepath.Join(uh.Home, talByHostDir)
-	entries, err := os.ReadDir(byHostDir)
+	entries, err := talReadDir(byHostDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost directory; skipping")
 			return st.Excluded("byhost_directories_excluded", byHostDir, "absent")
 		}
-		// A failed source (R2, OUT-7): source_errors and a collection_error
-		// record.
+		// A directory that macOS protects is not partial (R6). Any other
+		// error is a failed source (R2, OUT-7): source_errors and a
+		// collection_error record.
+		protection, denied, protected := macOSProtectionBelow(ctx, err, byHostDir, uh.Home, talEntryFlags, talRootWithFullDiskAccess)
+		if protected {
+			return st.Exclude(protection.Exclusion(collection.ProtectedRead{Path: denied, Username: uh.Username, Stage: "list", Error: err.Error()}))
+		}
 		log.Debug().Err(err).Str("home", uh.Home).Str("dir", byHostDir).Msg("tal_apps_relaunch: cannot list ByHost directory; skipping home")
-		return st.SourceFailure(byHostDir, byHostDir, "list", err)
+		return st.SourceFailureWith(byHostDir, byHostDir, "list", err, protection.FailureFields())
 	}
 	var matches []string
 	for _, entry := range entries {

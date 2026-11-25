@@ -1458,9 +1458,15 @@ func (s *filesystemSource) addWalkIssue(
 		if timelineAffected {
 			timelineAffected, _, _ = s.timelineScope.disposition(path)
 		}
+		// The timeline gets the observed entry with a coverage error. Every
+		// consumer gets it with the exclusion of a path that macOS protects,
+		// so the exclusion keeps the observed flags (FilesystemIssueExclusion).
 		var candidate *collection.FilesystemCandidate
-		if timelineAffected {
+		switch {
+		case timelineAffected:
 			candidate = s.walkIssueCandidate(root, path, entry, consumer.interests, rootInterestMask)
+		case collection.IssueKeepsEvidence(string(issue.Kind)):
+			candidate = walkIssueObservation(root, path, entry, consumer.interests)
 		}
 		s.addIssue(consumer, issue, candidate, timelineAffected)
 	}
@@ -1555,6 +1561,24 @@ func (s *filesystemSource) walkIssueCandidate(
 		observedEntry.filesystemObservationError(),
 		filesystemInterestsFromMask(interestMask, matchedInterests[:0]),
 	)
+	if err != nil {
+		return nil
+	}
+	return &candidate
+}
+
+// walkIssueObservation returns the observed directory entry for the
+// exclusion of a path that macOS protects, for a consumer whose timeline
+// does not observe the path, or nil when the walker has no observation.
+// The candidate interests are the consumer interests; only its metadata and
+// observation go on the exclusion.
+func walkIssueObservation(root, path string, entry fs.DirEntry, interests []collection.FilesystemInterest) *collection.FilesystemCandidate {
+	observedEntry, ok := entry.(filesystemObservedDirEntry)
+	if !ok || !entry.IsDir() {
+		return nil
+	}
+	candidate, err := collection.NewFilesystemCandidateWithMetadata(root, path, entry.Type(), observedEntry.filesystemMetadata(), "",
+		observedEntry.filesystemObservationError(), interests)
 	if err != nil {
 		return nil
 	}

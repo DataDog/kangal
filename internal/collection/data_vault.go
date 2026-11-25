@@ -6,7 +6,6 @@ package collection
 import (
 	"errors"
 	"os"
-	"sync"
 	"syscall"
 )
 
@@ -34,7 +33,7 @@ const (
 type MacOSProtection struct {
 	Kind FilesystemIssueKind
 	// FlagsError is the error text when Kangal could not read the flags of
-	// the entry. The entry is then not a data vault.
+	// the entry. The entry is then not known to be a data vault.
 	FlagsError string
 }
 
@@ -55,7 +54,9 @@ func (p MacOSProtection) DataVault() bool {
 // Endpoint Security (EDR) block also gives EPERM; such a path is not a data
 // vault. MacOSProtectionFor calls entryFlags and
 // rootWithFullDiskAccess only for EPERM, so a caller pays for them only on
-// the failure path.
+// the failure path. When the result is false after EPERM and entryFlags
+// failed, FlagsError still has the error, so that the caller can add it to
+// the failure (FailureFields).
 func MacOSProtectionFor(err error, entryFlags func() (uint32, error), rootWithFullDiskAccess func() bool) (MacOSProtection, bool) {
 	if !errors.Is(err, syscall.EPERM) {
 		return MacOSProtection{}, false
@@ -64,28 +65,23 @@ func MacOSProtectionFor(err error, entryFlags func() (uint32, error), rootWithFu
 	if flagsErr == nil && flags&UFDataVault != 0 {
 		return MacOSProtection{Kind: FilesystemIssueDataVault}, true
 	}
-	if !rootWithFullDiskAccess() {
-		return MacOSProtection{}, false
-	}
-	protection := MacOSProtection{Kind: FilesystemIssueProtectedByMacOS}
+	var protection MacOSProtection
 	if flagsErr != nil {
 		protection.FlagsError = flagsErr.Error()
 	}
+	if !rootWithFullDiskAccess() {
+		return protection, false
+	}
+	protection.Kind = FilesystemIssueProtectedByMacOS
 	return protection, true
 }
 
-// rootWithFullDiskAccess keeps the result for the run. Kangal does not
-// change its effective UID while it runs, and HasFullDiskAccess also probes
-// one time.
-var rootWithFullDiskAccess = sync.OnceValue(func() bool {
-	return os.Geteuid() == 0 && HasFullDiskAccess()
-})
-
 // RootWithFullDiskAccess tells if the process runs as root (effective UID
-// 0) and has Full Disk Access. It checks one time for each process. A caller
-// keeps it in a function variable so that a test can replace it.
+// 0) and has Full Disk Access. HasFullDiskAccess probes one time for each
+// process. A caller keeps it in a function variable so that a test can
+// replace it.
 func RootWithFullDiskAccess() bool {
-	return rootWithFullDiskAccess()
+	return os.Geteuid() == 0 && HasFullDiskAccess()
 }
 
 // Counter returns the _excluded counter of the protection.
@@ -104,19 +100,57 @@ func (p MacOSProtection) Reason() string {
 	return ProtectedByMacOSReason
 }
 
-// Exclusion returns the excluded_entry of path: the counter and reason of
-// the protection, username, and the fields uf_datavault, uf_datavault_error
-// when Kangal could not read the flags, and read_error when readError is
-// not empty. A caller can add more fields to the returned Fields map.
-func (p MacOSProtection) Exclusion(path, username, readError string) Exclusion {
+// ProtectedRead is a read of a path that macOS denied (MacOSProtectionFor).
+type ProtectedRead struct {
+	// Path is the denied path. Username is the account of the path, or "".
+	Path, Username string
+	// Stage is the step that got the error, for example "open", "lstat" or
+	// "list". read_error is then "<stage>: <error>", as the error of a
+	// collection_error. Stage can be empty.
+	Stage string
+	// Error is the error text of the denied step. It can be empty.
+	Error string
+	// File is the file metadata object of Path (FileObject) from a stat
+	// before the denial, or nil when Kangal did not stat the path.
+	File map[string]any
+}
+
+// Exclusion returns the excluded_entry of read: the counter and reason of
+// the protection, the username, and these fields:
+//
+//   - uf_datavault: the flag; null when Kangal could not read the flags;
+//   - uf_datavault_error: why Kangal could not read the flags, if so;
+//   - read_error: "<stage>: <error>" when read.Error is not empty;
+//   - file: read.File when it is not nil.
+//
+// A caller can add more fields to the returned Fields map.
+func (p MacOSProtection) Exclusion(read ProtectedRead) Exclusion {
 	fields := map[string]any{"uf_datavault": p.DataVault()}
 	if p.FlagsError != "" {
+		fields["uf_datavault"] = nil
 		fields["uf_datavault_error"] = p.FlagsError
 	}
-	if readError != "" {
-		fields["read_error"] = readError
+	if read.Error != "" {
+		text := read.Error
+		if read.Stage != "" {
+			text = read.Stage + ": " + text
+		}
+		fields["read_error"] = text
 	}
-	return Exclusion{Counter: p.Counter(), Path: path, Reason: p.Reason(), Username: username, Fields: fields}
+	if read.File != nil {
+		fields["file"] = read.File
+	}
+	return Exclusion{Counter: p.Counter(), Path: read.Path, Reason: p.Reason(), Username: read.Username, Fields: fields}
+}
+
+// FailureFields returns the fields that a caller adds to the failure of a
+// path when MacOSProtectionFor gave false: uf_datavault_error when Kangal
+// could not read the flags, otherwise nil.
+func (p MacOSProtection) FailureFields() map[string]any {
+	if p.FlagsError == "" {
+		return nil
+	}
+	return map[string]any{"uf_datavault_error": p.FlagsError}
 }
 
 // filesystemFlagsNotObserved is the uf_datavault_error of a protected
@@ -136,7 +170,7 @@ func FilesystemIssueExclusion(issue FilesystemIssue, candidate *FilesystemCandid
 	if !protection.DataVault() && (candidate == nil || !candidate.Metadata().Has(FilesystemMetadataFlags)) {
 		protection.FlagsError = filesystemFlagsNotObserved
 	}
-	exclusion := protection.Exclusion(issue.Path, "", issue.Error)
+	exclusion := protection.Exclusion(ProtectedRead{Path: issue.Path, Error: issue.Error})
 	if candidate != nil {
 		exclusion.Fields["filesystem_observation"] = candidate.ObservationData()
 	}

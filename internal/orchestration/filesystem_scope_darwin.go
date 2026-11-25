@@ -221,10 +221,13 @@ func discoverFilesystemTimelineScope(
 				dataMode.IsDir(),
 			)
 			// /usr/share/firmlinks lists entries that only some Macs have,
-			// for example /AppleInternal. A missing side loses no evidence:
-			// the walk still reaches the Data side that exists. Only the
-			// duplicate check is not set for this firmlink.
-			if errors.Is(logicalErr, fs.ErrNotExist) || errors.Is(dataErr, fs.ErrNotExist) {
+			// for example /AppleInternal, where both sides are missing. A
+			// missing side loses no evidence when the other side is also
+			// missing or is a directory: the walk still reaches the side
+			// that exists. Only the duplicate check is not set for this
+			// firmlink. Any other error stays a coverage error.
+			if filesystemFirmlinkSideAbsent(logicalErr, dataErr, dataMode.IsDir()) ||
+				filesystemFirmlinkSideAbsent(dataErr, logicalErr, logicalMode.IsDir()) {
 				kind = collection.FilesystemIssueFirmlinkNotPresent
 				errorText = "firmlink not present on this Mac: " + errorText
 			}
@@ -357,6 +360,13 @@ func parseFilesystemFirmlinks(data []byte) ([]filesystemFirmlink, []collection.F
 		return strings.Compare(a.logicalPath, b.logicalPath)
 	})
 	return slices.Compact(firmlinks), issues
+}
+
+// filesystemFirmlinkSideAbsent tells if one firmlink side does not exist
+// (sideErr) and the other side (otherErr, otherDir) is missing too or is a
+// directory.
+func filesystemFirmlinkSideAbsent(sideErr, otherErr error, otherDir bool) bool {
+	return errors.Is(sideErr, fs.ErrNotExist) && (errors.Is(otherErr, fs.ErrNotExist) || (otherErr == nil && otherDir))
 }
 
 func filesystemFirmlinkValidationError(

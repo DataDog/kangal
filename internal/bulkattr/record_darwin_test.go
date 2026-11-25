@@ -63,4 +63,10 @@ func TestName(t *testing.T) {
 			t.Errorf("%s: error = %v, want %q", tc.name, err, tc.want)
 		}
 	}
+	// A reference that does not fit in the record is an error, not a panic.
+	for _, reference := range []int{-1, 5, 12} {
+		if _, err := Name(make([]byte, 12), reference, 12); err == nil || !strings.Contains(err.Error(), "name reference") {
+			t.Errorf("reference %d: error = %v, want the reference bounds error", reference, err)
+		}
+	}
 }

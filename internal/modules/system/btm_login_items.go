@@ -113,7 +113,8 @@ var btmRecordCounters = map[string]string{
 // counters to st.
 func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
 	for _, counter := range []string{"stores_count", "stores_excluded", "stores_unparsed_count", "symlinks_excluded",
-		"items_emitted", "containers_emitted", "files_emitted", "unresolved_references_emitted"} {
+		"items_emitted", "containers_emitted", "files_emitted", "unresolved_references_emitted",
+		collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	if ctx.Err() != nil {
@@ -162,7 +163,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		}
 		log.Debug().Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: checking artifact")
 
-		fi, err := os.Lstat(target.BTMPath)
+		fi, err := btmLoginItemsLstat(target.BTMPath)
 		if err != nil {
 			// A missing artifact is expected (most user homes have no legacy
 			// file): an excluded_entry record (R6). Any other access error
@@ -176,13 +177,13 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 				continue
 			}
 			log.Debug().Str("path", target.BTMPath).Err(err).Msg("btm_login_items: cannot access artifact; emitting error record")
-			if err := st.Fail(btmStoreFailure(target, "lstat", err, nil)); err != nil {
+			if err := failOrExcludeBTMStore(ctx, st, target, "lstat", err, nil); err != nil {
 				return err
 			}
 			continue
 		}
 
-		meta, raw, readErr := readBTMStoreWithMetadata(target.BTMPath, fi)
+		meta, raw, readErr := btmLoginItemsReadStore(target.BTMPath, fi)
 		eventTime, eventDesc := meta.eventTime()
 
 		var notRead *btmStoreNotReadError
@@ -215,7 +216,7 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		if readErr != nil {
 			// The store could not be read: a failed source (R2, OUT-7).
 			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: cannot read artifact; emitting error record")
-			if err := st.Fail(btmStoreFailure(target, "read", readErr, &meta)); err != nil {
+			if err := failOrExcludeBTMStore(ctx, st, target, "read", readErr, &meta); err != nil {
 				return err
 			}
 			continue
@@ -357,6 +358,17 @@ var btmLoginItemTargetsResolver = func(ctx context.Context) ([]btmLoginItemTarge
 	return targets, issues
 }
 
+// Test seams of the macOS protected-path rule. btmLoginItemsLstat and
+// btmLoginItemsReadStore are the lstat and the read of one store.
+// btmLoginItemsEntryFlags and btmLoginItemsRootWithFullDiskAccess run only
+// after an EPERM (collection.MacOSProtectionFor).
+var (
+	btmLoginItemsLstat                  = os.Lstat
+	btmLoginItemsReadStore              = readBTMStoreWithMetadata
+	btmLoginItemsEntryFlags             = collection.EntryFlags
+	btmLoginItemsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
 var btmStoreVersionRe = regexp.MustCompile(`BackgroundItems-v(\d+)\.btm$`)
 
 func btmStoreVersionFromPath(path string) string {
@@ -448,6 +460,37 @@ type archiveRef struct {
 	Index int
 	Value any
 	Raw   any
+}
+
+// failOrExcludeBTMStore records a store whose stage failed with err. A
+// store that macOS protects (macOSProtectionBelow) is an excluded_entry.
+// meta is the file metadata of the store, or nil before its lstat; the
+// excluded_entry keeps it as file when the denied path is the store. A read
+// error that kept a prefix of the store stays a failure, so that the
+// failure keeps the bytes. Any other error is a failed source, with
+// uf_datavault_error when Kangal could not read the file flags.
+func failOrExcludeBTMStore(ctx context.Context, st *collection.Status, target btmLoginItemTarget, stage string, err error, meta *fileMetadata) error {
+	failure := btmStoreFailure(target, stage, err, meta)
+	if failure.Fields["raw_btm_truncated"] == true {
+		return st.Fail(failure)
+	}
+	protection, denied, ok := macOSProtectionBelow(ctx, err, target.BTMPath, target.Home, btmLoginItemsEntryFlags, btmLoginItemsRootWithFullDiskAccess)
+	if !ok {
+		maps.Copy(failure.Fields, protection.FailureFields())
+		return st.Fail(failure)
+	}
+	read := collection.ProtectedRead{Path: denied, Username: target.Username, Stage: stage, Error: err.Error()}
+	if meta != nil && denied == target.BTMPath {
+		read.File = meta.toMap()
+	}
+	exclusion := protection.Exclusion(read)
+	// The excluded_entry keeps the store keys that the failure would keep.
+	for _, key := range []string{"source_type", "source_home", "btm_store_version"} {
+		if value, ok := failure.Fields[key]; ok {
+			exclusion.Fields[key] = value
+		}
+	}
+	return st.Exclude(exclusion)
 }
 
 // btmStoreFailure returns the failure of a store that the run cannot access

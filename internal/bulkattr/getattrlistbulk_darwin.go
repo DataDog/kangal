@@ -47,7 +47,7 @@ static int kangal_getattrlistbulk(
 import "C"
 
 import (
-	"fmt"
+	"errors"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -66,7 +66,7 @@ func Getattrlistbulk(
 	options uint64,
 ) (int, error) {
 	if len(buffer) == 0 {
-		return 0, fmt.Errorf("getattrlistbulk buffer must not be empty")
+		return 0, errors.New("getattrlistbulk buffer must not be empty")
 	}
 
 	var errorCode C.int

@@ -194,7 +194,6 @@ func (m transcriptsModule) collect(ctx context.Context, env transcriptsEnvelope,
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		st.Add("homes_count", 1)
 		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username}
 		if err := s.collectHome(home.path); err != nil {
 			return err
@@ -214,13 +213,15 @@ type transcriptsScan struct {
 func (s *transcriptsScan) collectHome(home string) error {
 	fi, err := os.Lstat(home)
 	if err != nil {
-		return s.failHome(home, "lstat", err)
+		return s.failHome(home, "lstat", nil, err)
 	}
 	homeDir, err := transcriptsOpenHome(home, fi)
 	if err != nil {
-		return s.failHome(home, "open", err)
+		return s.failHome(home, "open", fi, err)
 	}
 	defer homeDir.Close()
+	// homes_count counts only the homes that Kangal opened.
+	s.st.Add("homes_count", 1)
 
 	codexPath := filepath.Join(home, codexDirName)
 	codexInfo, err := safefile.LstatAt(homeDir, codexDirName)
@@ -248,14 +249,25 @@ func (s *transcriptsScan) collectHome(home string) error {
 // home that macOS protects (a data vault, or a path that root with Full Disk
 // Access cannot read) is an excluded_entry and does not set partial.
 // Without root or Full Disk Access, EPERM is a privacy denial and stays a
-// failure.
-func (s *transcriptsScan) failHome(home, stage string, err error) error {
-	if protection, ok := collection.MacOSProtectionFor(err, func() (uint32, error) {
-		return transcriptsEntryFlags(home)
-	}, transcriptsRootWithFullDiskAccess); ok {
-		return s.st.Exclude(protection.Exclusion(home, s.username, err.Error()))
+// failure. info is the Lstat of the home, or nil when the Lstat failed.
+func (s *transcriptsScan) failHome(home, stage string, info fs.FileInfo, err error) error {
+	var protection collection.MacOSProtection
+	ok := false
+	// After a cancellation the flags lookup fails with the cause: do not
+	// classify the home.
+	if context.Cause(s.ctx) == nil {
+		protection, ok = collection.MacOSProtectionFor(err, func() (uint32, error) {
+			return transcriptsEntryFlags(s.ctx, home)
+		}, transcriptsRootWithFullDiskAccess)
 	}
-	return s.fail(home, stage, err)
+	if ok {
+		read := collection.ProtectedRead{Path: home, Username: s.username, Stage: stage, Error: err.Error()}
+		if info != nil {
+			read.File = collection.FileObjectFromInfo(home, collection.FileSourceLstat, info, collection.FileObjectOptions{})
+		}
+		return s.st.Exclude(protection.Exclusion(read))
+	}
+	return s.st.Fail(collection.Failure{Source: home, Path: home, Stage: stage, Err: err, Username: s.username, Fields: protection.FailureFields()})
 }
 
 // fail records a failed source: a directory or a file that Kangal cannot

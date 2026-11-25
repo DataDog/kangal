@@ -4,6 +4,7 @@
 package collection
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -37,6 +38,8 @@ func TestMacOSProtectionFor(t *testing.T) {
 		{"no flag, root with Full Disk Access", eperm, noFlag, yes, true, FilesystemIssueProtectedByMacOS, false, ""},
 		{"flags unknown, root with Full Disk Access", eperm, flagsFail, yes, true, FilesystemIssueProtectedByMacOS, false, "no listing"},
 		{"no flag, no root or Full Disk Access", eperm, noFlag, no, false, "", false, ""},
+		// The caller adds the flags error to the failure (FailureFields).
+		{"flags unknown, no root or Full Disk Access", eperm, flagsFail, no, false, "", false, "no listing"},
 		{"EACCES", &fs.PathError{Op: "open", Path: "/x", Err: syscall.EACCES}, vault, yes, false, "", false, ""},
 		{"nil error", nil, vault, yes, false, "", false, ""},
 	} {
@@ -56,17 +59,31 @@ func TestMacOSProtectionFor(t *testing.T) {
 
 func TestMacOSProtectionExclusion(t *testing.T) {
 	vault := MacOSProtection{Kind: FilesystemIssueDataVault}
-	got := vault.Exclusion("/Library/Caches/x", "", "")
+	got := vault.Exclusion(ProtectedRead{Path: "/Library/Caches/x"})
 	if got.Counter != DataVaultCounter || got.Reason != DataVaultReason || got.Path != "/Library/Caches/x" ||
 		got.Username != "" || len(got.Fields) != 1 || got.Fields["uf_datavault"] != true {
 		t.Errorf("data vault exclusion = %+v", got)
 	}
-	protected := MacOSProtection{Kind: FilesystemIssueProtectedByMacOS, FlagsError: "no listing"}
-	got = protected.Exclusion("/private/var/db/lockdown", "_usbmuxd", "open: operation not permitted")
+	file := map[string]any{"path": "/private/var/db/lockdown", "source": FileSourceLstat}
+	protected := MacOSProtection{Kind: FilesystemIssueProtectedByMacOS}
+	got = protected.Exclusion(ProtectedRead{Path: "/private/var/db/lockdown", Username: "_usbmuxd", Stage: "open", Error: "operation not permitted", File: file})
 	if got.Counter != ProtectedByMacOSCounter || got.Reason != ProtectedByMacOSReason || got.Username != "_usbmuxd" ||
-		got.Fields["uf_datavault"] != false || got.Fields["uf_datavault_error"] != "no listing" ||
-		got.Fields["read_error"] != "open: operation not permitted" {
+		got.Fields["uf_datavault"] != false || got.Fields["uf_datavault_error"] != nil ||
+		got.Fields["read_error"] != "open: operation not permitted" || got.Fields["file"] == nil {
 		t.Errorf("protected exclusion = %+v", got)
+	}
+	// Flags that Kangal could not read are not known: uf_datavault is null.
+	unknown := MacOSProtection{Kind: FilesystemIssueProtectedByMacOS, FlagsError: "no listing"}
+	got = unknown.Exclusion(ProtectedRead{Path: "/p", Error: "operation not permitted"})
+	if value, ok := got.Fields["uf_datavault"]; !ok || value != nil || got.Fields["uf_datavault_error"] != "no listing" ||
+		got.Fields["read_error"] != "operation not permitted" {
+		t.Errorf("unknown flags exclusion = %+v; want uf_datavault null", got)
+	}
+	if fields := unknown.FailureFields(); fields["uf_datavault_error"] != "no listing" || len(fields) != 1 {
+		t.Errorf("FailureFields = %v", fields)
+	}
+	if fields := protected.FailureFields(); fields != nil {
+		t.Errorf("FailureFields without a flags error = %v, want nil", fields)
 	}
 }
 
@@ -83,7 +100,7 @@ func TestFilesystemIssueExclusion(t *testing.T) {
 		t.Errorf("data vault exclusion = %+v, %v", got, ok)
 	}
 	got, ok = FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueProtectedByMacOS, Path: "/p", Error: "operation not permitted"}, nil)
-	if !ok || got.Counter != ProtectedByMacOSCounter || got.Fields["uf_datavault"] != false || got.Fields["uf_datavault_error"] != filesystemFlagsNotObserved {
+	if value, present := got.Fields["uf_datavault"]; !ok || got.Counter != ProtectedByMacOSCounter || !present || value != nil || got.Fields["uf_datavault_error"] != filesystemFlagsNotObserved {
 		t.Errorf("protected exclusion = %+v, %v", got, ok)
 	}
 }
@@ -98,12 +115,18 @@ func TestEntryFlagsReadsTheParentListing(t *testing.T) {
 	if err := syscall.Chflags(path, 0x1); err != nil {
 		t.Fatal(err)
 	}
-	flags, err := EntryFlags(path)
+	flags, err := EntryFlags(t.Context(), path)
 	if err != nil || flags != 0x1 {
 		t.Fatalf("EntryFlags = %#x, %v; want 0x1", flags, err)
 	}
-	if _, err := EntryFlags(filepath.Join(dir, "missing")); err == nil {
+	if _, err := EntryFlags(t.Context(), filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("EntryFlags(missing) error = nil, want not listed")
+	}
+	stopErr := errors.New("stop")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(stopErr)
+	if _, err := EntryFlags(ctx, path); !errors.Is(err, stopErr) {
+		t.Fatalf("EntryFlags(cancelled) error = %v, want the cause", err)
 	}
 }
 

@@ -1270,11 +1270,11 @@ func TestTranscriptsHomeEPERMIsExcludedOnlyWhenMacOSProtectsIt(t *testing.T) {
 	transcriptsOpenHome = func(string, fs.FileInfo) (*os.File, error) {
 		return nil, &fs.PathError{Op: "open", Path: "home", Err: syscall.EPERM}
 	}
-	transcriptsEntryFlags = func(path string) (uint32, error) {
+	transcriptsEntryFlags = func(_ context.Context, path string) (uint32, error) {
 		if path == vault {
 			return collection.UFDataVault, nil
 		}
-		return 0, nil
+		return 0, errors.New("no listing")
 	}
 	useHomes(t,
 		transcriptsHome{path: vault, username: "_svc", uid: 250},
@@ -1294,13 +1294,18 @@ func TestTranscriptsHomeEPERMIsExcludedOnlyWhenMacOSProtectsIt(t *testing.T) {
 			failed[rec.Data["source"]] = true
 		}
 		rec, ok := excluded[vault]
-		if !ok || rec.Data["reason"] != collection.DataVaultReason || rec.Data["uf_datavault"] != true || rec.Data["read_error"] == nil || rec.Username != "_svc" {
+		if !ok || rec.Data["reason"] != collection.DataVaultReason || rec.Data["uf_datavault"] != true || rec.Data["read_error"] != "open: open home: operation not permitted" || rec.Username != "_svc" {
 			t.Errorf("rootFDA=%v: data-vault home excluded_entry = %v (found %v)", rootFDA, rec.Data, ok)
 		}
+		// The excluded_entry keeps the Lstat of the home.
+		codexFileObject(t, rec.Data, vault, collection.FileSourceLstat)
 		wantCounter(t, status, collection.DataVaultCounter, 1)
+		// A home that Kangal did not open is not counted as scanned.
+		wantCounter(t, status, "homes_count", 0)
 		if rootFDA {
 			rec, ok := excluded[other]
-			if !ok || rec.Data["reason"] != collection.ProtectedByMacOSReason || rec.Data["uf_datavault"] != false || rec.Username != testAccount {
+			if value, present := rec.Data["uf_datavault"]; !ok || rec.Data["reason"] != collection.ProtectedByMacOSReason || !present || value != nil ||
+				rec.Data["uf_datavault_error"] != "no listing" || rec.Username != testAccount {
 				t.Errorf("rootFDA=true: protected home excluded_entry = %v (found %v)", rec.Data, ok)
 			}
 			wantCounter(t, status, collection.ProtectedByMacOSCounter, 1)
@@ -1310,6 +1315,11 @@ func TestTranscriptsHomeEPERMIsExcludedOnlyWhenMacOSProtectsIt(t *testing.T) {
 		} else {
 			if !failed[other] {
 				t.Error("rootFDA=false: EPERM on a home with no flag is not a failed source")
+			}
+			for _, rec := range byKind(recs, collection.ErrorRecordKind) {
+				if rec.Data["source"] == other && rec.Data["uf_datavault_error"] != "no listing" {
+					t.Errorf("rootFDA=false: collection_error = %v, want uf_datavault_error", rec.Data)
+				}
 			}
 			wantCounter(t, status, collection.ProtectedByMacOSCounter, 0)
 			if !isPartial(status) {

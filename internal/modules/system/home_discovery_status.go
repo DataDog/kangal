@@ -8,7 +8,9 @@ package system
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -16,14 +18,19 @@ import (
 )
 
 // addHomeDiscovery writes the home discovery outcome to the module status
-// (ACQ-6, OUT-4). It adds accounts_excluded, homes_excluded and one issue
-// for each other discovery issue. A shared_home or home_without_account
-// issue loses no evidence, so it does not set partial. A failed source
-// (dscl, /Users) is not written here: emitHomeDiscoveryFailures writes it
-// to source_errors and emits its collection_error record.
+// (ACQ-6, OUT-4). It adds accounts_excluded, homes_excluded, the two
+// counters of the homes that macOS protects (at 0, OUT-4) and one issue for
+// each other discovery issue. A shared_home or home_without_account issue
+// loses no evidence, so it does not set partial. A failed source (dscl,
+// /Users) and a home that macOS protects are not written here:
+// emitHomeDiscoveryFailures writes them.
 func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 	accountsExcluded, homesExcluded := 0, 0
 	for _, issue := range issues {
+		if issue.Excluded != nil {
+			// excludeProtectedHomes emits its excluded_entry record.
+			continue
+		}
 		switch issue.Reason {
 		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "users_dir_unreadable":
 			// emitHomeDiscoveryFailures records a failed source.
@@ -39,12 +46,73 @@ func addHomeDiscovery(st *collection.Status, issues []dsclDiscoveryIssue) {
 	}
 	st.Add("accounts_excluded", accountsExcluded)
 	st.Add("homes_excluded", homesExcluded)
+	st.Add(collection.DataVaultCounter, 0)
+	st.Add(collection.ProtectedByMacOSCounter, 0)
+}
+
+// excludeProtectedHomes emits one excluded_entry record for each home that
+// macOS protects (Excluded set, protectHomes). Such a home is not partial
+// and has no source issue.
+func excludeProtectedHomes(st *collection.Status, issues []dsclDiscoveryIssue) error {
+	for _, issue := range issues {
+		if issue.Excluded == nil {
+			continue
+		}
+		if err := st.Exclude(*issue.Excluded); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// macOSProtection applies the macOS protected-path rule
+// (collection.MacOSProtectionFor) to err, the error of a read of path. The
+// denied path is the path of the *fs.PathError in err when it is absolute,
+// for example an ancestor that a no-follow walk opened, otherwise path.
+// entryFlags reads the flags of the denied entry in the listing of its
+// parent. entryFlags and rootWithFullDiskAccess run only for EPERM. The
+// result has the denied path.
+func macOSProtection(ctx context.Context, err error, path string, entryFlags func(context.Context, string) (uint32, error), rootWithFullDiskAccess func() bool) (collection.MacOSProtection, string, bool) {
+	denied := path
+	// After a cancellation the flags lookup fails with the cause: do not
+	// classify the path.
+	if context.Cause(ctx) != nil {
+		return collection.MacOSProtection{}, denied, false
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && filepath.IsAbs(pathErr.Path) {
+		denied = pathErr.Path
+	}
+	protection, ok := collection.MacOSProtectionFor(err, func() (uint32, error) {
+		return entryFlags(ctx, denied)
+	}, rootWithFullDiskAccess)
+	return protection, denied, ok
+}
+
+// macOSProtectionBelow is macOSProtection for a path below home. When
+// Kangal cannot read the flags of the denied entry, for example because its
+// parent directory is in a data vault, and home has the UF_DATAVAULT flag,
+// the denied path is home: the EPERM comes from the home. An empty home is
+// no home.
+func macOSProtectionBelow(ctx context.Context, err error, path, home string, entryFlags func(context.Context, string) (uint32, error), rootWithFullDiskAccess func() bool) (collection.MacOSProtection, string, bool) {
+	protection, denied, ok := macOSProtection(ctx, err, path, entryFlags, rootWithFullDiskAccess)
+	if protection.FlagsError == "" || home == "" || denied == home {
+		return protection, denied, ok
+	}
+	if homeProtection, homeOK := collection.MacOSProtectionFor(err, func() (uint32, error) {
+		return entryFlags(ctx, home)
+	}, func() bool { return false }); homeOK && homeProtection.DataVault() {
+		return homeProtection, home, true
+	}
+	return protection, denied, ok
 }
 
 // emitHomeDiscoveryFailures records each failed discovery source with
 // st.SourceFailure (R1, OUT-7): a source_errors entry and a collection_error
 // record. The source is "dscl" or the users directory path, and the error
-// text is "<stage>: <error>". The record has the status envelope.
+// text is "<stage>: <error>". The record has the status envelope. Then it
+// emits the excluded_entry of each home that macOS protects
+// (excludeProtectedHomes).
 //
 // When ctx is done, it emits no record and returns context.Cause(ctx). A
 // failure that the cancellation caused (collection.CancelledFailure) is not
@@ -70,7 +138,7 @@ func emitHomeDiscoveryFailures(ctx context.Context, st *collection.Status, issue
 			return err
 		}
 	}
-	return nil
+	return excludeProtectedHomes(st, issues)
 }
 
 // dsclFailureKinds maps each failed-dscl reason to its stage name. The

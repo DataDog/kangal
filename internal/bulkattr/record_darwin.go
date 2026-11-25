@@ -7,6 +7,7 @@ package bulkattr
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ import (
 // on cannot be framed.
 func RecordLength(buffer []byte, offset, minLength int) (int, error) {
 	if len(buffer)-offset < 4 {
-		return 0, fmt.Errorf("has no length field")
+		return 0, errors.New("has no length field")
 	}
 	length := int(binary.LittleEndian.Uint32(buffer[offset : offset+4]))
 	if length < minLength {
@@ -40,6 +41,9 @@ func RecordLength(buffer []byte, offset, minLength int) (int, error) {
 // end of the fixed attribute data, and end inside record. The name is one
 // directory entry name: not empty, not "." or "..", with no "/" or NUL.
 func Name(record []byte, reference, dataEnd int) (string, error) {
+	if reference < 0 || reference > len(record)-8 {
+		return "", fmt.Errorf("name reference at %d is outside record length %d", reference, len(record))
+	}
 	nameOffset := int(int32(binary.LittleEndian.Uint32(record[reference : reference+4])))
 	nameLength := int(binary.LittleEndian.Uint32(record[reference+4 : reference+8]))
 	nameStart := reference + nameOffset
@@ -51,11 +55,11 @@ func Name(record []byte, reference, dataEnd int) (string, error) {
 	}
 	nameBytes := record[nameStart : nameStart+nameLength]
 	if nameBytes[len(nameBytes)-1] != 0 {
-		return "", fmt.Errorf("name is not NUL-terminated")
+		return "", errors.New("name is not NUL-terminated")
 	}
 	name := string(nameBytes[:len(nameBytes)-1])
 	if strings.IndexByte(name, 0) >= 0 {
-		return "", fmt.Errorf("name contains an embedded NUL")
+		return "", errors.New("name contains an embedded NUL")
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
 		return "", fmt.Errorf("invalid directory entry name %q", name)
