@@ -1098,6 +1098,58 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	}
 }
 
+// TestFilesystemSourceRoutesCaseVariantNPMLayout walks a tree whose
+// node_modules and .pnpm directories have a different letter case. The
+// default macOS volume ignores letter case, so npm and Node use them as the
+// usual layout. The candidates keep the names on the disk.
+func TestFilesystemSourceRoutesCaseVariantNPMLayout(t *testing.T) {
+	root := t.TempDir()
+	anchor := filepath.Join(root, "variant", "Node_Modules")
+	writeFilesystemTestFile(t, filepath.Join(anchor, "pkg", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(anchor, ".PNPM", "a@1.0.0", "NODE_MODULES", "a", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(anchor, ".PNPM", "lock.yaml"))
+	request := filesystemRequest{
+		interests: []collection.FilesystemInterest{collection.FilesystemInterestNPMManifests},
+		consumers: []sourceConsumer{{
+			moduleName:          "npm_packages",
+			filesystemInterests: []collection.FilesystemInterest{collection.FilesystemInterestNPMManifests},
+		}},
+	}
+	source, handles, err := newFilesystemSource(
+		t.Context(),
+		request,
+		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
+		func(_ context.Context, path string, fn fs.WalkDirFunc) error { return filepath.WalkDir(path, fn) },
+		16,
+		filesystemIssueLimit,
+	)
+	if err != nil {
+		t.Fatalf("newFilesystemSource() error = %v", err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	if err := source.Prepare(t.Context()); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	npmResult := consumeFilesystem(t, handles["npm_packages"])
+	if err := source.Run(t.Context()); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	npm := receiveFilesystemResult(t, npmResult)
+	if npm.err != nil {
+		t.Fatalf("Consume() error = %v", npm.err)
+	}
+	want := []string{
+		anchor,
+		filepath.Join(anchor, ".PNPM", "a@1.0.0", "NODE_MODULES", "a"),
+		filepath.Join(anchor, "pkg"),
+	}
+	got := filesystemCandidatePaths(npm.candidates)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("npm candidate paths = %v, want %v", got, want)
+	}
+}
+
 // TestFilesystemNPMSharedLayoutCases runs the table that the npm_packages
 // tests also run, so the walker routes each path that the module puts in a
 // pnpm store.

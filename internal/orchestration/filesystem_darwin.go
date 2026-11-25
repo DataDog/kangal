@@ -1090,7 +1090,7 @@ func filesystemGitHooksPrunesDirectory(path string) bool {
 }
 
 func filesystemNPMMatchesEntry(root, path string, entry fs.DirEntry) bool {
-	if filepath.Base(root) != "node_modules" && !filesystemNPMPathHasNodeModulesSegment(path) {
+	if !collection.NPMNodeModulesName(filepath.Base(root)) && !filesystemNPMPathHasNodeModulesSegment(path) {
 		return false
 	}
 	parts, ok := filesystemNPMPathParts(root, path)
@@ -1101,7 +1101,7 @@ func filesystemNPMMatchesEntry(root, path string, entry fs.DirEntry) bool {
 	current := len(parts) - 1
 	lastNodeModules := -1
 	for index := current; index >= 0; index-- {
-		if parts[index] == "node_modules" {
+		if collection.NPMNodeModulesName(parts[index]) {
 			lastNodeModules = index
 			break
 		}
@@ -1109,7 +1109,7 @@ func filesystemNPMMatchesEntry(root, path string, entry fs.DirEntry) bool {
 	if lastNodeModules == current {
 		// The first node_modules below a home root is a local-project anchor.
 		for _, part := range parts[:current] {
-			if part == "node_modules" {
+			if collection.NPMNodeModulesName(part) {
 				return false
 			}
 		}
@@ -1127,9 +1127,30 @@ func filesystemNPMMatchesEntry(root, path string, entry fs.DirEntry) bool {
 	return len(slot) == 2 && collection.NPMScopeName(slot[0]) && collection.NPMPackageSlotName(slot[1])
 }
 
+// filesystemNPMPathHasNodeModulesSegment reports whether path has a
+// node_modules component in any letter case. It checks the exact name first,
+// so the usual layout costs one search, as before.
 func filesystemNPMPathHasNodeModulesSegment(path string) bool {
-	segment := string(filepath.Separator) + "node_modules"
-	return strings.HasSuffix(path, segment) || strings.Contains(path, segment+string(filepath.Separator))
+	segment := string(filepath.Separator) + collection.NPMNodeModulesDirName
+	if strings.HasSuffix(path, segment) || strings.Contains(path, segment+string(filepath.Separator)) {
+		return true
+	}
+	for index := strings.IndexByte(path, filepath.Separator); index >= 0; {
+		start := index + 1
+		next := strings.IndexByte(path[start:], filepath.Separator)
+		end := len(path)
+		if next >= 0 {
+			end = start + next
+		}
+		if collection.NPMNodeModulesName(path[start:end]) {
+			return true
+		}
+		if next < 0 {
+			break
+		}
+		index = end
+	}
+	return false
 }
 
 func filesystemNPMMatchesNonDirectoryScopeContainer(name string, entry fs.DirEntry) bool {
@@ -1147,13 +1168,14 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 	// The home-relative Go package cache is a fixed, documented boundary. The GOPATH
 	// environment variable is not read: under sudo -E it is the analyst's value, and it
 	// must not change what Kangal collects (pitfall C1).
-	if filepath.Base(root) != "node_modules" && len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
+	if !collection.NPMNodeModulesName(filepath.Base(root)) && len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
 		return false
 	}
 
 	lastNodeModules := -1
 	for index, part := range parts {
-		if part == "node_modules" {
+		if collection.NPMNodeModulesName(part) {
+			// node_modules, or the hoisted .pnpm/node_modules.
 			lastNodeModules = index
 			continue
 		}
@@ -1171,7 +1193,7 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 		slot := parts[lastNodeModules+1 : index+1]
 		switch len(slot) {
 		case 1:
-			if collection.NPMScopeName(part) || collection.NPMPackageSlotName(part) || part == collection.PNPMStoreDirName {
+			if collection.NPMScopeName(part) || collection.NPMPackageSlotName(part) || collection.PNPMStoreName(part) {
 				continue
 			}
 			return false
@@ -1179,21 +1201,14 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 			if collection.NPMScopeName(slot[0]) && collection.NPMPackageSlotName(part) {
 				continue
 			}
-			if !collection.NPMScopeName(slot[0]) && part == "node_modules" {
-				// <package>/node_modules, or the hoisted .pnpm/node_modules.
-				lastNodeModules = index
-				continue
-			}
-			if slot[0] == collection.PNPMStoreDirName && collection.PNPMStoreEntryName(part) {
+			if collection.PNPMStoreName(slot[0]) && collection.PNPMStoreEntryName(part) {
 				// A pnpm store entry, such as .pnpm/<name>@<version>.
 				continue
 			}
 			return false
 		case 3:
-			if (collection.NPMScopeName(slot[0]) || slot[0] == collection.PNPMStoreDirName) && part == "node_modules" {
-				lastNodeModules = index
-				continue
-			}
+			// The loop handles each node_modules part above, so a third
+			// component below node_modules is never a layout step.
 			return false
 		default:
 			return false
@@ -1208,8 +1223,8 @@ func filesystemNPMPathParts(root, path string) ([]string, bool) {
 		return nil, false
 	}
 	parts := make([]string, 0, 8)
-	if filepath.Base(root) == "node_modules" {
-		parts = append(parts, "node_modules")
+	if collection.NPMNodeModulesName(filepath.Base(root)) {
+		parts = append(parts, filepath.Base(root))
 	}
 	if relative != "." {
 		parts = append(parts, strings.Split(relative, string(filepath.Separator))...)

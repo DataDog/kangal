@@ -410,7 +410,7 @@ func inspectNPMCandidate(
 		outcome.partial = true
 	}
 
-	anchor := candidate.Name() == "node_modules" && candidate.Path() != candidate.Root()
+	anchor := collection.NPMNodeModulesName(candidate.Name()) && candidate.Path() != candidate.Root()
 	outcome.anchor = anchor
 	if anchor {
 		data["discovery_role"] = "local_node_modules_anchor"
@@ -624,29 +624,26 @@ type npmStore struct {
 // (collection.NPMPackageSlotName, collection.NPMScopeName and
 // collection.PNPMStoreEntryName). It is lexical and makes no system call.
 //
-// A slot or entry name that is node_modules in a different letter case is
-// not a store slot. The default macOS volume ignores letter case. Thus, link
-// text that names "Node_Modules" opens a node_modules directory. The walker
-// does not route that directory as a package slot.
+// node_modules and .pnpm match in any letter case, as in the walker. The
+// store path and entry keep the names in path.
 func npmPNPMStoreLocation(path string) (npmStore, bool) {
-	name := filepath.Base(path)
-	if !collection.NPMPackageSlotName(name) || strings.EqualFold(name, "node_modules") {
+	if !collection.NPMPackageSlotName(filepath.Base(path)) {
 		return npmStore{}, false
 	}
 	slotParent := filepath.Dir(path)
 	if collection.NPMScopeName(filepath.Base(slotParent)) {
 		slotParent = filepath.Dir(slotParent)
 	}
-	if filepath.Base(slotParent) != "node_modules" {
+	if !collection.NPMNodeModulesName(filepath.Base(slotParent)) {
 		return npmStore{}, false
 	}
 	parent := filepath.Dir(slotParent)
-	if filepath.Base(parent) == collection.PNPMStoreDirName && filepath.Base(filepath.Dir(parent)) == "node_modules" {
+	if collection.PNPMStoreName(filepath.Base(parent)) && collection.NPMNodeModulesName(filepath.Base(filepath.Dir(parent))) {
 		return npmStore{path: parent}, true
 	}
 	storePath := filepath.Dir(parent)
-	if filepath.Base(storePath) == collection.PNPMStoreDirName && filepath.Base(filepath.Dir(storePath)) == "node_modules" &&
-		collection.PNPMStoreEntryName(filepath.Base(parent)) && !strings.EqualFold(filepath.Base(parent), "node_modules") {
+	if collection.PNPMStoreName(filepath.Base(storePath)) && collection.NPMNodeModulesName(filepath.Base(filepath.Dir(storePath))) &&
+		collection.PNPMStoreEntryName(filepath.Base(parent)) {
 		return npmStore{path: storePath, entry: filepath.Base(parent)}, true
 	}
 	return npmStore{}, false
@@ -843,7 +840,7 @@ func npmPathWithin(path, directory string) bool {
 func npmIsNonDirectoryScopeContainer(candidate collection.FilesystemCandidate) bool {
 	return !candidate.Type().IsDir() &&
 		collection.NPMScopeName(candidate.Name()) &&
-		filepath.Base(filepath.Dir(candidate.Path())) == "node_modules"
+		collection.NPMNodeModulesName(filepath.Base(filepath.Dir(candidate.Path())))
 }
 
 func npmScopeContainerOutcome(
@@ -1307,7 +1304,7 @@ func npmDependencyContext(candidate collection.FilesystemCandidate, anchor bool,
 		return true, filepath.Dir(storeNodeModules)
 	}
 	relative, err := filepath.Rel(candidate.Root(), candidate.Path())
-	if err == nil && filepath.Base(candidate.Root()) == "node_modules" {
+	if err == nil && collection.NPMNodeModulesName(filepath.Base(candidate.Root())) {
 		parts := strings.Split(relative, string(filepath.Separator))
 		if len(parts) == 1 || len(parts) == 2 && strings.HasPrefix(parts[0], "@") {
 			return false, ""
@@ -1318,7 +1315,7 @@ func npmDependencyContext(candidate collection.FilesystemCandidate, anchor bool,
 
 func npmOwningPackagePath(path string) string {
 	for directory := filepath.Dir(path); directory != string(filepath.Separator) && directory != "."; directory = filepath.Dir(directory) {
-		if filepath.Base(directory) == "node_modules" {
+		if collection.NPMNodeModulesName(filepath.Base(directory)) {
 			return filepath.Dir(directory)
 		}
 	}
@@ -1330,13 +1327,13 @@ func npmOwningPackagePath(path string) string {
 // installed_by parent is a project.
 func npmIsPackageSlot(path string) bool {
 	parent := filepath.Base(filepath.Dir(path))
-	return parent == "node_modules" ||
-		collection.NPMScopeName(parent) && filepath.Base(filepath.Dir(filepath.Dir(path))) == "node_modules"
+	return collection.NPMNodeModulesName(parent) ||
+		collection.NPMScopeName(parent) && collection.NPMNodeModulesName(filepath.Base(filepath.Dir(filepath.Dir(path))))
 }
 
 func npmPackageNameFromPath(path string) string {
 	name, parent := filepath.Base(path), filepath.Base(filepath.Dir(path))
-	if collection.NPMScopeName(parent) && filepath.Base(filepath.Dir(filepath.Dir(path))) == "node_modules" {
+	if collection.NPMScopeName(parent) && collection.NPMNodeModulesName(filepath.Base(filepath.Dir(filepath.Dir(path)))) {
 		return parent + "/" + name
 	}
 	return name

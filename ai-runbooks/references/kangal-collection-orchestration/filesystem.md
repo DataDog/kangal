@@ -183,7 +183,10 @@ change these exclusions (pitfall C1). Inside `node_modules`,
 prune hidden `.bin` and unrelated package content. Enter the pnpm store
 `.pnpm` only at `.pnpm/<entry>/node_modules` and the hoisted
 `.pnpm/node_modules`, and route their package slots; prune other store
-content. An
+content. Match `node_modules` and `.pnpm` in any letter case (the shared
+`collection` predicates, which compare the length first): the default macOS
+volume ignores letter case, and on a case-sensitive volume a variant only adds
+records. An
 explicit npm global root remains reachable even when its parent home path would
 be pruned. Within
 an installed package, descend only where the npm layout can lead to another
@@ -285,8 +288,8 @@ when all of these conditions are true:
   no-follow.
 
 The kernel resolves `..` after it follows a symlink, so a lexical clean is not
-sufficient. The module does not treat a path as a store package slot when its
-slot or entry is named `node_modules` in a different letter case.
+sufficient. A slot or entry named `node_modules` in any letter case is a
+nested `node_modules` directory, not a store package slot.
 
 The record keeps the link text, the resolved target, `target_pnpm_store_path`,
 the store entry that holds the link and the `lstat` file object of the link. It

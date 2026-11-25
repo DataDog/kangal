@@ -98,9 +98,8 @@ When changing this contract, test at least:
   for each pnpm store link whose fresh link text resolves through real
   directories to a routed store package, keeps a normal link record for a
   link through a hidden symlink and `..`, reads the store location with the
-  layout predicates of the walker plus a module-only letter-case rule for
-  `node_modules` (a shared table that both sides run records the difference),
-  leaves
+  layout predicates of the walker, which match `node_modules` and `.pnpm` in
+  any letter case (a shared table that both sides run), leaves
   blocked scope containers unresolved, retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with

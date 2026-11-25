@@ -4,8 +4,7 @@
 // Package npmlayouttest holds the npm and pnpm layout cases that the shared
 // walker tests and the npm_packages module tests both run. The walker routes
 // a path and the module reads its pnpm store location from the same path. The
-// table keeps the two sides in agreement, and it records the known
-// differences, such as a case-variant node_modules slot.
+// table keeps the two sides in agreement.
 package npmlayouttest
 
 // Case is one directory path below a home root.
@@ -41,11 +40,16 @@ var Cases = []Case{
 	{Name: "hoisted scoped store package", Path: path("node_modules", "@s", "b"), Routed: true, InStore: true, Store: storePath},
 	{Name: "slot named node_modules", Path: path("a@1", "node_modules", "node_modules")},
 	{Name: "scoped slot named node_modules", Path: path("a@1", "node_modules", "@s", "node_modules")},
-	// The walker routes a slot name that is node_modules in a different
-	// letter case, but on a volume that ignores letter case it opens a
-	// node_modules directory. The module does not put it in a store.
-	{Name: "case-variant slot named node_modules", Path: path("a@1", "node_modules", "Node_Modules"), Routed: true},
-	{Name: "case-variant store entry named node_modules", Path: path("Node_Modules", "node_modules", "x"), Routed: true},
+	// node_modules and .pnpm match in any letter case, because the default
+	// macOS volume ignores letter case. The record keeps the name on the disk.
+	{Name: "case-variant slot named node_modules", Path: path("a@1", "node_modules", "Node_Modules")},
+	{Name: "case-variant hoisted node_modules as an entry", Path: path("Node_Modules", "node_modules", "x"), Routed: true},
+	{Name: "case-variant node_modules package", Path: []string{"p", "Node_Modules", "a"}, Routed: true},
+	{Name: "case-variant store directory", Path: []string{"p", "node_modules", ".PNPM", "a@1", "node_modules", "a"},
+		Routed: true, InStore: true, Store: []string{"p", "node_modules", ".PNPM"}, Entry: "a@1"},
+	{Name: "case-variant store and entry node_modules", Path: []string{"p", "NODE_MODULES", ".Pnpm", "a@1", "NODE_MODULES", "a"},
+		Routed: true, InStore: true, Store: []string{"p", "NODE_MODULES", ".Pnpm"}, Entry: "a@1"},
+	{Name: "case-variant hoisted store package", Path: path("NODE_MODULES", "a"), Routed: true, InStore: true, Store: storePath},
 	{Name: "hidden slot", Path: path("a@1", "node_modules", ".bin")},
 	{Name: "scope directory", Path: path("a@1", "node_modules", "@s")},
 	{Name: "hidden store entry", Path: path(".hidden", "node_modules", "a")},

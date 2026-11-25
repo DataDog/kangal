@@ -1973,6 +1973,58 @@ func TestNPMStoreLinkToUnlistableStoreEntryKeepsRecord(t *testing.T) {
 	}
 }
 
+// TestNPMStreamCollectsCaseVariantPNPMStore uses a pnpm layout whose
+// node_modules and .pnpm directories have a different letter case. The
+// walker routes it, so the store packages and links are store records that
+// keep the names on the disk.
+func TestNPMStreamCollectsCaseVariantPNPMStore(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(home, "project")
+	anchor := filepath.Join(project, "Node_Modules")
+	store := filepath.Join(anchor, ".PNPM")
+	dep := filepath.Join(store, "dep@2.0.0", "NODE_MODULES", "dep")
+	link := filepath.Join(store, "a@1.0.0", "NODE_MODULES", "dep")
+	linkText := filepath.Join("..", "..", "dep@2.0.0", "NODE_MODULES", "dep")
+	writeNPMManifest(t, project, `{"name":"project","version":"1.0.0"}`)
+	writeNPMManifest(t, dep, `{"name":"dep","version":"2.0.0"}`)
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(linkText, link); err != nil {
+		t.Fatal(err)
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: []collection.FilesystemCandidate{
+		newNPMTestCandidate(t, home, anchor, ""),
+		newNPMTestCandidate(t, home, dep, ""),
+		newNPMTestCandidate(t, home, link, ""),
+	}}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 3 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 3 and 1", len(ordinary), len(statuses))
+	}
+	if data := ordinary[0].Data; data["discovery_role"] != "local_node_modules_anchor" || ordinary[0].SourcePath != project {
+		t.Errorf("anchor = %#v, want the project anchor", data)
+	}
+	if data := ordinary[1].Data; data["pnpm_store_path"] != store || data["pnpm_store_entry"] != "dep@2.0.0" ||
+		data["installed_by"] != "project" || data["evidence_partial"] != false {
+		t.Errorf("store package = %#v", data)
+	}
+	assertNPMStoreLinkRecord(t, ordinary[2], store, "a@1.0.0", linkText, dep)
+	if status := statuses[0].Data; status["pnpm_store_links_emitted"] != 1 || status["pnpm_store_packages_emitted"] != 1 ||
+		status["anchors_emitted"] != 1 || status["partial"] != false {
+		t.Errorf("status = %#v", status)
+	}
+}
+
 // TestNPMStoreLinkToCaseVariantNodeModulesKeepsRecord checks a link whose
 // target slot is node_modules in a different letter case. On a volume that
 // ignores letter case, it opens a nested node_modules directory, which the

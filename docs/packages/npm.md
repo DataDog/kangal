@@ -96,6 +96,13 @@ component `node_modules` bypasses these home-route exclusions.
 Within an installed package, the walker prunes `.bin` and unrelated package content. It descends only
 where npm layout can lead to another structural package slot.
 
+The walker and the module accept `node_modules` and `.pnpm` in any letter case,
+for example `Node_Modules` or `.PNPM`. The default macOS volume ignores letter
+case, so npm and Node use these directories as the usual layout. The records
+keep the names on the disk. On a volume that does not ignore letter case, the
+walker also routes such a directory. This can give extra records, but it does
+not lose evidence.
+
 The pnpm virtual store is the `.pnpm` directory directly below a
 `node_modules` directory.[^pnpm-layout] It holds the packages of one project.
 The pnpm global store is a different directory. It holds the package files
@@ -170,19 +177,12 @@ directory of the link, as the kernel does. When the link text goes through a
 symlink, the link does not get a compact record. This rule applies even if the
 text without its `..` components names a store package.
 
-The default macOS volume ignores letter case. A target slot or store entry can
-have the name `node_modules` in a different letter case, for example
-`Node_Modules`. Such a link opens a `node_modules` directory, so it does not get
-a compact record. The same rule applies to a project link into a store: it stays partial. Kangal does
-not compare other names in the link text with the names on the disk. Thus,
-`resolved_package_path` can have a letter case that is different from the name
-on the disk.
-
-Known limit: the walker routes only the exact names `node_modules` and `.pnpm`.
-If one of these directories has a different letter case on the disk, the
-walker does not collect the packages below it. A link with the exact name in
-its text still gets a compact record or a non-partial link record. This record
-does not show that the target was not collected.
+A target slot named `node_modules` in any letter case, for example
+`Node_Modules`, is not a package slot. It is a nested `node_modules` directory.
+Such a link does not get a compact record, and a project link to it stays
+partial. Kangal does not compare other names in the link text with the names on
+the disk. Thus, `resolved_package_path` can have a letter case that is
+different from the name on the disk.
 
 Any other store link gets a package-slot link record with
 `pnpm_store_link_retained=true`. Examples are:
