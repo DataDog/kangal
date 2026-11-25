@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
 **Default paths**: `~/.vscode/extensions` (and user-specific equivalents)<br>
 **Source code**: `internal/modules/apps/ide/vscode.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -44,6 +44,20 @@ One record for each failed source. The run continues with the next source. Sourc
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
+### `excluded_entry`
+
+One record for each path that macOS protects. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The `stat` of a `~/.vscode/extensions` root. `data.read_error` is `stat: <error>`.
+- The open of a root for its listing. `data.read_error` is `read_dir: <error>`.
+- The open of an `extensions.json` file. `data.read_error` is `read: <error>`. The record keeps `data.file`, the [file metadata object](../../output/record-schema.md#file-metadata-object) of the file.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is empty. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
+
 ### `collection_status`
 
 The module ends with one standard status record. See [Status record](../../output/status-record.md) for the standard fields. This module adds:
@@ -55,6 +69,7 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `manifest_unparsed_count`: the number of `package.json` files that Kangal reads but cannot parse. The extension record keeps the raw bytes, so these files do not set `partial`.
 - `manifest_not_regular_skipped`: the number of `package.json` entries that are a symbolic link or another entry that is not a regular file. Kangal does not read them. Each one gives an issue of kind `manifest_not_regular` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
 - `manifest_truncated_skipped`: the number of `package.json` files that are larger than the read limit of 8 MiB. Each one gives an issue of kind `manifest_truncated` and an extension record that keeps the first 8 MiB. A value above 0 sets `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 ## Data formatting
 
@@ -420,6 +435,7 @@ The status record of the same run:
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 0,
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 0,
     "extensions_emitted": 1,
     "homes_count": 1,
@@ -428,6 +444,7 @@ The status record of the same run:
     "manifest_truncated_skipped": 0,
     "manifest_unparsed_count": 0,
     "partial": true,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 2,
     "source_errors": {
