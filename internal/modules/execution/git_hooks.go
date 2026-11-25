@@ -33,6 +33,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -464,7 +465,54 @@ type gitEntryAccess struct {
 	symlink    bool
 }
 
-func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryAccess, error) {
+// gitHooksCalls are the git_hooks system calls on evidence paths. Go sends SIGURG to preempt
+// goroutines, and Darwin can then end one of these calls with EINTR. Each call repeats after EINTR
+// (sysretry). Tests replace a call to return EINTR; a replacement changes only the system call,
+// never the repeat.
+var gitHooksCalls = struct {
+	open    func(path string, flags int, mode uint32) (int, error)
+	fstat   func(fd int, stat *unix.Stat_t) error
+	fstatat func(dirfd int, path string, stat *unix.Stat_t, flags int) error
+	lstat   func(path string, stat *unix.Stat_t) error
+}{unix.Open, unix.Fstat, unix.Fstatat, unix.Lstat}
+
+// gitHooksOpen opens path with flags and repeats after EINTR.
+func gitHooksOpen(ctx context.Context, path string, flags int) (int, error) {
+	fd, err := gitHooksCalls.open(path, flags, 0)
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, func() (int, error) { return gitHooksCalls.open(path, flags, 0) })
+	}
+	return fd, err
+}
+
+// gitHooksFstat is fstat that repeats after EINTR.
+func gitHooksFstat(ctx context.Context, fd int, stat *unix.Stat_t) error {
+	err := gitHooksCalls.fstat(fd, stat)
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, func() error { return gitHooksCalls.fstat(fd, stat) })
+	}
+	return err
+}
+
+// gitHooksFstatat is fstatat that repeats after EINTR.
+func gitHooksFstatat(ctx context.Context, dirfd int, path string, stat *unix.Stat_t, flags int) error {
+	err := gitHooksCalls.fstatat(dirfd, path, stat, flags)
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, func() error { return gitHooksCalls.fstatat(dirfd, path, stat, flags) })
+	}
+	return err
+}
+
+// gitHooksLstat is lstat that repeats after EINTR.
+func gitHooksLstat(ctx context.Context, path string, stat *unix.Stat_t) error {
+	err := gitHooksCalls.lstat(path, stat)
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, func() error { return gitHooksCalls.lstat(path, stat) })
+	}
+	return err
+}
+
+func openGitEntryCandidate(ctx context.Context, candidate collection.FilesystemCandidate) (*gitEntryAccess, error) {
 	metadata := candidate.Metadata()
 	if !metadata.Has(gitEntryRequiredMetadata) {
 		var issues []string
@@ -483,7 +531,7 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 	openedPath := path
 	symlink := candidate.Type()&fs.ModeSymlink != 0
 	if symlink {
-		if err := validateGitEntrySymlink(candidate, "git-entry-pre-open"); err != nil {
+		if err := validateGitEntrySymlink(ctx, candidate, "git-entry-pre-open"); err != nil {
 			return nil, err
 		}
 		resolved, err := filepath.EvalSymlinks(path)
@@ -497,13 +545,13 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 	if !symlink && candidate.Type().IsDir() {
 		flags |= unix.O_DIRECTORY
 	}
-	fd, err := unix.Open(openedPath, flags, 0)
+	fd, err := gitHooksOpen(ctx, openedPath, flags)
 	if err != nil {
 		var validationErr error
 		if symlink {
-			validationErr = validateGitEntrySymlink(candidate, "git-entry-open-failed")
+			validationErr = validateGitEntrySymlink(ctx, candidate, "git-entry-open-failed")
 		} else {
-			validationErr = validateGitEntryPath(candidate, "git-entry-open-failed")
+			validationErr = validateGitEntryPath(ctx, candidate, "git-entry-open-failed")
 		}
 		if validationErr != nil {
 			return nil, errors.Join(validationErr, fmt.Errorf("git_hooks: open .git entry %q: %w", openedPath, err))
@@ -516,7 +564,7 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 		return nil, fmt.Errorf("git_hooks: create descriptor wrapper for .git entry %q", openedPath)
 	}
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
+	if err := gitHooksFstat(ctx, fd, &stat); err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("git_hooks: stat opened .git entry %q: %w", openedPath, err),
 			file.Close(),
@@ -542,7 +590,7 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 				file.Close(),
 			)
 		}
-	} else if err := validateGitEntrySymlink(candidate, "git-entry-post-open"); err != nil {
+	} else if err := validateGitEntrySymlink(ctx, candidate, "git-entry-post-open"); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
 
@@ -551,15 +599,15 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 	}, nil
 }
 
-func (a *gitEntryAccess) probe() (gitEntryProbe, error) {
+func (a *gitEntryAccess) probe(ctx context.Context) (gitEntryProbe, error) {
 	if a.directory {
 		var head unix.Stat_t
-		headErr := unix.Fstatat(int(a.file.Fd()), "HEAD", &head, 0)
+		headErr := gitHooksFstatat(ctx, int(a.file.Fd()), "HEAD", &head, 0)
 		if headErr == nil {
 			return gitEntryLikely, nil
 		}
 		var config unix.Stat_t
-		configErr := unix.Fstatat(int(a.file.Fd()), "config", &config, 0)
+		configErr := gitHooksFstatat(ctx, int(a.file.Fd()), "config", &config, 0)
 		if configErr == nil {
 			return gitEntryLikely, nil
 		}
@@ -589,13 +637,13 @@ func (a *gitEntryAccess) resolveGitDirectory() (string, error) {
 	return parseOpenedGitDirPointer(a.file, a.path)
 }
 
-func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandidate, stage string) error {
+func (a *gitEntryAccess) validateAndClose(ctx context.Context, candidate collection.FilesystemCandidate, stage string) error {
 	if a == nil {
 		return nil
 	}
 	var validationErr error
 	var descriptor unix.Stat_t
-	if err := unix.Fstat(int(a.file.Fd()), &descriptor); err != nil {
+	if err := gitHooksFstat(ctx, int(a.file.Fd()), &descriptor); err != nil {
 		validationErr = gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "descriptor_stat_failed", err)
 	} else {
 		observed := fileIdentityFromUnixStat(descriptor)
@@ -607,9 +655,9 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 	}
 
 	if a.symlink {
-		validationErr = errors.Join(validationErr, validateGitEntrySymlink(candidate, stage+"-symlink"))
+		validationErr = errors.Join(validationErr, validateGitEntrySymlink(ctx, candidate, stage+"-symlink"))
 		var target unix.Stat_t
-		if err := unix.Lstat(a.openedPath, &target); err != nil {
+		if err := gitHooksLstat(ctx, a.openedPath, &target); err != nil {
 			validationErr = errors.Join(validationErr,
 				gitEntryStatIntegrityError(candidate, stage+"-target-path", collection.FileIdentity{}, "target_path_stat_failed", err))
 		} else {
@@ -626,7 +674,7 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 		}
 	} else {
 		var pathStat unix.Stat_t
-		if err := unix.Lstat(candidate.Path(), &pathStat); err != nil {
+		if err := gitHooksLstat(ctx, candidate.Path(), &pathStat); err != nil {
 			validationErr = errors.Join(validationErr,
 				gitEntryStatIntegrityError(candidate, stage+"-path", collection.FileIdentity{}, "path_stat_failed", err))
 		} else {
@@ -648,9 +696,9 @@ func (a *gitEntryAccess) validateAndClose(candidate collection.FilesystemCandida
 	return validationErr
 }
 
-func validateGitEntrySymlink(candidate collection.FilesystemCandidate, stage string) error {
+func validateGitEntrySymlink(ctx context.Context, candidate collection.FilesystemCandidate, stage string) error {
 	var stat unix.Stat_t
-	if err := unix.Lstat(candidate.Path(), &stat); err != nil {
+	if err := gitHooksLstat(ctx, candidate.Path(), &stat); err != nil {
 		return gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "symlink_lstat_failed", err)
 	}
 	observed := fileIdentityFromUnixStat(stat)
@@ -678,9 +726,9 @@ func validateGitEntrySymlink(candidate collection.FilesystemCandidate, stage str
 	return nil
 }
 
-func validateGitEntryPath(candidate collection.FilesystemCandidate, stage string) error {
+func validateGitEntryPath(ctx context.Context, candidate collection.FilesystemCandidate, stage string) error {
 	var stat unix.Stat_t
-	if err := unix.Lstat(candidate.Path(), &stat); err != nil {
+	if err := gitHooksLstat(ctx, candidate.Path(), &stat); err != nil {
 		return gitEntryStatIntegrityError(candidate, stage, collection.FileIdentity{}, "path_stat_failed", err)
 	}
 	observed := fileIdentityFromUnixStat(stat)
@@ -865,7 +913,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			absWT = filepath.Clean(ev)
 		}
 
-		access, accessErr := openGitEntryCandidate(candidate)
+		access, accessErr := openGitEntryCandidate(ctx, candidate)
 		if accessErr != nil {
 			resolveStage := "git_entry_unreadable"
 			message := "git_hooks: cannot open routed .git entry"
@@ -878,7 +926,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, resolveStage, accessErr)
 		}
 		emitAccessFailure := func(resolveStage string, resolveErr error) error {
-			if validationErr := access.validateAndClose(candidate, "git-entry-post-parse"); validationErr != nil {
+			if validationErr := access.validateAndClose(ctx, candidate, "git-entry-post-parse"); validationErr != nil {
 				resolveStage = "git_entry_integrity"
 				resolveErr = errors.Join(resolveErr, validationErr)
 			}
@@ -889,10 +937,10 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, resolveStage, resolveErr)
 		}
 
-		probe, probeErr := access.probe()
+		probe, probeErr := access.probe(ctx)
 		switch probe {
 		case gitEntryNotGit:
-			if validationErr := access.validateAndClose(candidate, "git-entry-post-probe"); validationErr != nil {
+			if validationErr := access.validateAndClose(ctx, candidate, "git-entry-post-probe"); validationErr != nil {
 				return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, "git_entry_integrity", validationErr)
 			}
 			log.Debug().Str("path", gitEntryPath).Msg("git_hooks: skipping non-git path matching .git name")
@@ -909,7 +957,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		}
 
 		if _, duplicate := seenWorkTrees[absWT]; duplicate {
-			if validationErr := access.validateAndClose(candidate, "git-entry-duplicate"); validationErr != nil {
+			if validationErr := access.validateAndClose(ctx, candidate, "git-entry-duplicate"); validationErr != nil {
 				return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, "git_entry_integrity", validationErr)
 			}
 			return st.Excluded("duplicate_repositories_excluded", gitEntryPath,
@@ -935,7 +983,7 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			log.Debug().Err(buildErr).Msg("git_hooks: building record failed")
 			return emitAccessFailure("build_record", buildErr)
 		}
-		if validationErr := access.validateAndClose(candidate, "git-entry-post-parse"); validationErr != nil {
+		if validationErr := access.validateAndClose(ctx, candidate, "git-entry-post-parse"); validationErr != nil {
 			log.Debug().Str("path", gitEntryPath).Err(validationErr).Msg("git_hooks: routed .git entry changed during parsing")
 			return emitResolvePlaceholder(ctx, emitCandidate, hostname, discoveryRoot, absWT, gitEntryPath, "git_entry_integrity", validationErr)
 		}
@@ -1137,12 +1185,12 @@ const (
 // .git directory is never silently dropped; only when BOTH HEAD and config are
 // fs.ErrNotExist is it gitEntryNotGit. This compatibility helper uses the same
 // no-follow descriptor probe as the streamed candidate path.
-func probeGitEntry(gitEntryPath string, isDir bool) (gitEntryProbe, error) {
+func probeGitEntry(ctx context.Context, gitEntryPath string, isDir bool) (gitEntryProbe, error) {
 	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	if isDir {
 		flags |= unix.O_DIRECTORY
 	}
-	fd, err := unix.Open(gitEntryPath, flags, 0)
+	fd, err := gitHooksOpen(ctx, gitEntryPath, flags)
 	if err != nil {
 		return gitEntryUnreadable, fmt.Errorf("git_hooks: open .git entry %q: %w", gitEntryPath, err)
 	}
@@ -1151,7 +1199,7 @@ func probeGitEntry(gitEntryPath string, isDir bool) (gitEntryProbe, error) {
 		_ = unix.Close(fd)
 		return gitEntryUnreadable, fmt.Errorf("git_hooks: create descriptor wrapper for .git entry %q", gitEntryPath)
 	}
-	probe, probeErr := (&gitEntryAccess{file: f, path: gitEntryPath, directory: isDir}).probe()
+	probe, probeErr := (&gitEntryAccess{file: f, path: gitEntryPath, directory: isDir}).probe(ctx)
 	if closeErr := f.Close(); closeErr != nil {
 		probeErr = errors.Join(probeErr, fmt.Errorf("git_hooks: close .git entry %q: %w", gitEntryPath, closeErr))
 		if probe == gitEntryNotGit {
@@ -1198,8 +1246,8 @@ func gitDirLooksLikeRepo(gitDir string) bool {
 	return false
 }
 
-func parseGitDirPointer(gitFile string) (string, error) {
-	fd, err := unix.Open(gitFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+func parseGitDirPointer(ctx context.Context, gitFile string) (string, error) {
+	fd, err := gitHooksOpen(ctx, gitFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return "", fmt.Errorf("git_hooks: open .git pointer %q: %w", gitFile, err)
 	}
@@ -1278,10 +1326,10 @@ type hooksBaseResolution struct {
 //   - The target has no hooks/, modules/ or config that validates: base is the target, because the
 //     redirect was requested. commondirErr and commonPath record the failure.
 //   - The target validates: base is the target, with no error.
-func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
+func resolveHooksBaseDir(ctx context.Context, gitDir string) hooksBaseResolution {
 	gitDir = filepath.Clean(gitDir)
 	commondirPath := filepath.Join(gitDir, "commondir")
-	f, err := openGitHooksCommondir(commondirPath)
+	f, err := openGitHooksCommondir(ctx, commondirPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return hooksBaseResolution{base: gitDir}
@@ -1348,8 +1396,8 @@ func resolveHooksBaseDir(gitDir string) hooksBaseResolution {
 // openGitHooksCommondir opens a commondir file without following a final symlink and without blocking
 // on a FIFO, then confirms that the descriptor is a regular file. Kangal only reads it. A missing file returns an
 // error that matches fs.ErrNotExist.
-func openGitHooksCommondir(commondirPath string) (*os.File, error) {
-	fd, err := unix.Open(commondirPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+func openGitHooksCommondir(ctx context.Context, commondirPath string) (*os.File, error) {
+	fd, err := gitHooksOpen(ctx, commondirPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("git_hooks: open commondir %q: %w", commondirPath, err)
 	}
@@ -1359,7 +1407,7 @@ func openGitHooksCommondir(commondirPath string) (*os.File, error) {
 		return nil, fmt.Errorf("git_hooks: create descriptor wrapper for commondir %q", commondirPath)
 	}
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
+	if err := gitHooksFstat(ctx, fd, &stat); err != nil {
 		return nil, errors.Join(fmt.Errorf("git_hooks: stat opened commondir %q: %w", commondirPath, err), f.Close())
 	}
 	if uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
@@ -1584,8 +1632,10 @@ var errGitHooksConfigNotRegular = errors.New("git_hooks: config path is not a re
 // descriptor is a regular file. It follows a symlink, as Git does (for example a dotfile manager's
 // ~/.gitconfig link); the post-open Fstat checks the target. A missing file returns an error that
 // matches fs.ErrNotExist; a non-regular target returns an error that matches errGitHooksConfigNotRegular.
+// The config parse has no module context, so the EINTR repeat (at most sysretry.Limit) uses none.
 func openGitHooksConfigFile(cfgPath string) (*os.File, error) {
-	fd, err := unix.Open(cfgPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	ctx := context.Background()
+	fd, err := gitHooksOpen(ctx, cfgPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("git_hooks: open config file %q: %w", cfgPath, err)
 	}
@@ -1595,7 +1645,7 @@ func openGitHooksConfigFile(cfgPath string) (*os.File, error) {
 		return nil, fmt.Errorf("git_hooks: create descriptor wrapper for config file %q", cfgPath)
 	}
 	var stat unix.Stat_t
-	if err := unix.Fstat(fd, &stat); err != nil {
+	if err := gitHooksFstat(ctx, fd, &stat); err != nil {
 		return nil, errors.Join(fmt.Errorf("git_hooks: stat opened config file %q: %w", cfgPath, err), f.Close())
 	}
 	if uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
@@ -3333,7 +3383,7 @@ func buildRepoRecord(ctx context.Context, workTree, gitDir, discoveryRoot, hostn
 		return nil, context.Cause(ctx)
 	}
 	gitDir = filepath.Clean(gitDir)
-	hb := resolveHooksBaseDir(gitDir)
+	hb := resolveHooksBaseDir(ctx, gitDir)
 	hookBase := canonicalOutputPath(hb.base)
 
 	wtFi, err := os.Stat(workTree)
@@ -3795,7 +3845,7 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map
 
 	// Follow a symlinked hook, as Git does, but never block. O_NONBLOCK opens a FIFO at once, also
 	// when it replaced the file after the caller's type check. The fd Stat below rejects it.
-	fd, err := unix.Open(hookPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := gitHooksOpen(ctx, hookPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, false, time.Time{}, fmt.Errorf("git_hooks: open hook %q: %w", hookPath, err)
 	}

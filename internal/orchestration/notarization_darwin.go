@@ -147,7 +147,7 @@ func (s *notarizationService) assessFileLeader(ctx context.Context, reference co
 		return collection.NotarizationResult{}, err
 	}
 	result, commandErr := s.runAssessment(ctx, reference.Path, assessment, false)
-	validationErr := opened.validateAndClose("notarization-post-command")
+	validationErr := opened.validateAndClose(ctx, "notarization-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "notarization-post-command-full-path")
 	}
@@ -187,7 +187,7 @@ func (s *notarizationService) assessBundleLeader(ctx context.Context, path strin
 		return collection.NotarizationResult{}, err
 	}
 	result, commandErr := s.runAssessment(ctx, path, assessment, true)
-	validationErr := opened.validateAndClose("notarization-bundle-post-command")
+	validationErr := opened.validateAndClose(ctx, "notarization-bundle-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullDirectory(ctx, path, identity, "notarization-bundle-post-command-full-path")
 	}

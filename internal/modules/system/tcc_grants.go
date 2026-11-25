@@ -30,6 +30,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 
 	sqlite "modernc.org/sqlite"
@@ -402,7 +403,7 @@ func tccLstat(ctx context.Context, path string) (os.FileInfo, error) {
 	}
 	defer func() { _ = dir.Close() }()
 	var stat unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(ctx, int(dir.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, &os.PathError{Op: "lstat", Path: path, Err: err}
 	}
 	return newTCCStatInfo(filepath.Base(path), stat), nil
@@ -430,7 +431,7 @@ func tccOpenLeaf(ctx context.Context, path string) (*os.File, error) {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(ctx, int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -1937,7 +1938,7 @@ func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo, maxBytes int) ([]
 		return nil, nil, fmt.Errorf("missing lstat metadata for %s", path)
 	}
 
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
 	}
@@ -1981,7 +1982,7 @@ func readAtOutputSpoolFileNoFollow(path string, lstatInfo os.FileInfo, maxBytes 
 	if !ok {
 		return nil, false, openIssues, fmt.Errorf("missing lstat metadata for %s", path)
 	}
-	fd, openErr := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	fd, openErr := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if openErr != nil {
 		return nil, false, openIssues, openErr
 	}

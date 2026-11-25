@@ -172,7 +172,7 @@ func validateFileForSecurityTool(ctx context.Context, reference collection.FileR
 	if err != nil {
 		return err
 	}
-	if err := opened.validateAndClose(stage); err != nil {
+	if err := opened.validateAndClose(ctx, stage); err != nil {
 		return err
 	}
 	return revalidateFullPath(ctx, reference.Path, reference.Identity, stage+"-full-path")
@@ -192,13 +192,13 @@ func openVerifiedDirectory(ctx context.Context, path string, expected collection
 		return nil, collection.FileIdentity{}, err
 	}
 	var before unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), base, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifiedFstatat(ctx, int(parent.Fd()), base, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, collection.FileIdentity{}, errors.Join(fileStatIntegrityError(cleaned, "directory-pre-open", expected, err), parent.Close())
 	}
 	identity := fileIdentityFromStat(before)
 	modeType := uint32(before.Mode) & uint32(unix.S_IFMT)
 	if modeType == uint32(unix.S_IFLNK) {
-		target, readlinkErr := readlinkAt(parent, base)
+		target, readlinkErr := readlinkAt(ctx, parent, base)
 		return nil, identity, errors.Join(&collection.FileSymlinkError{Path: cleaned, Component: cleaned, Target: target, Identity: identity, ReadlinkError: readlinkErr}, readlinkErr, parent.Close())
 	}
 	if modeType != uint32(unix.S_IFDIR) {
@@ -209,7 +209,7 @@ func openVerifiedDirectory(ctx context.Context, path string, expected collection
 			return nil, identity, errors.Join(&collection.FileIntegrityError{Path: cleaned, Stage: "directory-pre-open", Expected: expected, Observed: identity, Issues: issues}, parent.Close())
 		}
 	}
-	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := verifiedOpenat(ctx, int(parent.Fd()), base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, identity, errors.Join(fileStatIntegrityError(cleaned, "directory-open", identity, err), parent.Close())
 	}
@@ -219,7 +219,7 @@ func openVerifiedDirectory(ctx context.Context, path string, expected collection
 		return nil, identity, errors.Join(errors.New("create directory from opened descriptor"), parent.Close())
 	}
 	var opened unix.Stat_t
-	if err := unix.Fstat(fd, &opened); err != nil {
+	if err := verifiedFstat(ctx, fd, &opened); err != nil {
 		return nil, identity, errors.Join(fileStatIntegrityError(cleaned, "directory-open", identity, err), dir.Close(), parent.Close())
 	}
 	openedIdentity := fileIdentityFromStat(opened)
@@ -229,19 +229,19 @@ func openVerifiedDirectory(ctx context.Context, path string, expected collection
 	return &verifiedDirectory{dir: dir, parent: parent, base: base, path: cleaned, expected: openedIdentity}, openedIdentity, nil
 }
 
-func (d *verifiedDirectory) validateAndClose(stage string) error {
+func (d *verifiedDirectory) validateAndClose(ctx context.Context, stage string) error {
 	if d == nil {
 		return nil
 	}
 	var validationErr error
 	var descriptor unix.Stat_t
-	if err := unix.Fstat(int(d.dir.Fd()), &descriptor); err != nil {
+	if err := verifiedFstat(ctx, int(d.dir.Fd()), &descriptor); err != nil {
 		validationErr = fileStatIntegrityError(d.path, stage, d.expected, err)
 	} else if observed := fileIdentityFromStat(descriptor); len(fileIdentityIssues(d.expected, observed)) > 0 {
 		validationErr = &collection.FileIntegrityError{Path: d.path, Stage: stage, Expected: d.expected, Observed: observed, Issues: fileIdentityIssues(d.expected, observed)}
 	}
 	var pathStat unix.Stat_t
-	if err := unix.Fstatat(int(d.parent.Fd()), d.base, &pathStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifiedFstatat(ctx, int(d.parent.Fd()), d.base, &pathStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		validationErr = errors.Join(validationErr, fileStatIntegrityError(d.path, stage+"-path", d.expected, err))
 	} else if observed := fileIdentityFromStat(pathStat); len(fileIdentityIssues(d.expected, observed)) > 0 {
 		validationErr = errors.Join(validationErr, &collection.FileIntegrityError{Path: d.path, Stage: stage + "-path", Expected: d.expected, Observed: observed, Issues: fileIdentityIssues(d.expected, observed)})
@@ -257,7 +257,7 @@ func validateBundleDirectory(ctx context.Context, path, stage string) (collectio
 	if err != nil {
 		return identity, err
 	}
-	if err := opened.validateAndClose(stage); err != nil {
+	if err := opened.validateAndClose(ctx, stage); err != nil {
 		return identity, err
 	}
 	return identity, revalidateFullDirectory(ctx, path, identity, stage+"-full-path")
@@ -268,7 +268,7 @@ func revalidateFullDirectory(ctx context.Context, path string, expected collecti
 	if err != nil {
 		return directoryRevalidationError(ctx.Err(), path, expected, observed, stage, err)
 	}
-	return opened.validateAndClose(stage)
+	return opened.validateAndClose(ctx, stage)
 }
 
 func directoryRevalidationError(ctxErr error, path string, expected, observed collection.FileIdentity, stage string, err error) error {

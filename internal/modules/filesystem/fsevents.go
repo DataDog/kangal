@@ -30,6 +30,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -264,7 +265,7 @@ func defaultStorePaths(ctx context.Context) ([]string, error) {
 		return paths, err
 	}
 
-	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	count, err := sysretry.Getfsstat(ctx, nil, unix.MNT_NOWAIT)
 	if err != nil {
 		return paths, fmt.Errorf("counting mounted filesystems: %w", err)
 	}
@@ -273,7 +274,7 @@ func defaultStorePaths(ctx context.Context) ([]string, error) {
 			return paths, err
 		}
 		mounts := make([]unix.Statfs_t, count+8)
-		n, getErr := unix.Getfsstat(mounts, unix.MNT_NOWAIT)
+		n, getErr := sysretry.Getfsstat(ctx, mounts, unix.MNT_NOWAIT)
 		if getErr != nil {
 			return paths, fmt.Errorf("enumerating mounted filesystems: %w", getErr)
 		}
@@ -1078,7 +1079,7 @@ func openPinnedDirectory(path string, lstatInfo os.FileInfo) (*os.File, os.FileI
 	if !ok {
 		return nil, nil, nil, fmt.Errorf("missing lstat identity for %s", path)
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open directory %s without following symlinks: %w", path, err)
 	}
@@ -1108,7 +1109,7 @@ func openPinnedDirectory(path string, lstatInfo os.FileInfo) (*os.File, os.FileI
 // for a symlink after the caller's lstat cannot redirect the open.
 // before is the identity from that lstat; a mismatch means name was replaced.
 func openRegularAt(dirFD int, name, path string, before statIdentity) (*os.File, os.FileInfo, []string, error) {
-	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(context.Background(), dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open file %s without following symlinks: %w", path, err)
 	}
@@ -1257,13 +1258,18 @@ func closeDebug(file *os.File, path string) {
 // ancestor resolution pinned to the caller's directory descriptor. path is
 // used only for display. Also returns a statIdentity for validating an open.
 func lstatAtMeta(dirFD int, name, path string) (fileMeta, statIdentity, error) {
-	return readEntryMeta(dirFD, name, path, unix.Readlinkat)
+	return readEntryMeta(dirFD, name, path, fseventsReadlinkat)
+}
+
+// fseventsReadlinkat is readlinkat that repeats after EINTR (sysretry).
+func fseventsReadlinkat(dirfd int, name string, buffer []byte) (int, error) {
+	return sysretry.Readlinkat(context.Background(), dirfd, name, buffer)
 }
 
 // readEntryMeta keeps a private readlink seam for metadata-failure tests.
 func readEntryMeta(dirFD int, name, path string, readlink func(int, string, []byte) (int, error)) (fileMeta, statIdentity, error) {
 	var raw unix.Stat_t
-	if err := unix.Fstatat(dirFD, name, &raw, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(context.Background(), dirFD, name, &raw, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fileMeta{}, statIdentity{}, fmt.Errorf("stat %s without following symlinks: %w", path, err)
 	}
 	mode := decodeFileMode(uint32(raw.Mode))

@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -268,7 +269,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 // own symlink and returns the bundle record payload with its event time.
 func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, path, name string, dirFd int) (map[string]any, time.Time, string) {
 	var stat unix.Stat_t
-	observeErr := unix.Fstatat(dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	observeErr := sysretry.Fstatat(ctx, dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
 	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "notarization": nil}
 	observation := pluginEntryObservation(path, name)
 	data["source_entry"] = observation

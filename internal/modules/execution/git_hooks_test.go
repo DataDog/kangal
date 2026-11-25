@@ -599,7 +599,7 @@ func TestParseGitDirPointer_crlf(t *testing.T) {
 	if err := os.WriteFile(gitf, []byte("gitdir: "+rel+"\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseGitDirPointer(gitf)
+	got, err := parseGitDirPointer(t.Context(), gitf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestParseGitDirPointer_absolute(t *testing.T) {
 	if err := os.WriteFile(gitf, []byte("gitdir: "+absTarget+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseGitDirPointer(gitf)
+	got, err := parseGitDirPointer(t.Context(), gitf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +644,7 @@ func TestParseGitDirPointerReportsScannerError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := parseGitDirPointer(gitf)
+	_, err := parseGitDirPointer(t.Context(), gitf)
 	if !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("parseGitDirPointer error = %v, want bufio.ErrTooLong", err)
 	}
@@ -993,7 +993,7 @@ func TestResolveHooksBaseDir_configOnlyCommon(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoGit, "commondir"), []byte(rel+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hb := resolveHooksBaseDir(filepath.Clean(repoGit))
+	hb := resolveHooksBaseDir(t.Context(), filepath.Clean(repoGit))
 	want := filepath.Clean(common)
 	if hb.base != want {
 		t.Fatalf("resolveHooksBaseDir base = %q, want %q", hb.base, want)
@@ -1018,7 +1018,7 @@ func TestResolveHooksBaseDir_oversizedCommondir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "commondir"), big, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hb := resolveHooksBaseDir(gitDir)
+	hb := resolveHooksBaseDir(t.Context(), gitDir)
 	if hb.commondirErr == nil {
 		t.Fatalf("commondirErr = nil, want non-nil for an oversized commondir file")
 	}
@@ -2945,7 +2945,7 @@ func TestProbeGitEntry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := tc.setup(t, t.TempDir())
-			got, err := probeGitEntry(p, tc.isDir)
+			got, err := probeGitEntry(t.Context(), p, tc.isDir)
 			if got != tc.want {
 				t.Errorf("probeGitEntry(%q, %v) probe = %d, want %d", p, tc.isDir, got, tc.want)
 			}
@@ -2970,7 +2970,7 @@ func TestProbeGitEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
-		got, err := probeGitEntry(p, false)
+		got, err := probeGitEntry(t.Context(), p, false)
 		if got != gitEntryUnreadable {
 			t.Errorf("probeGitEntry(%q, false) probe = %d, want gitEntryUnreadable", p, got)
 		}
