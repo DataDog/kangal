@@ -153,7 +153,7 @@ func TestDiscoverFilesystemTimelineScopeDoesNotSuppressUnverifiedFirmlink(t *tes
 		},
 		readFile: func(string) ([]byte, error) { return []byte("/Users\tUsers\n"), nil },
 		lstat: func(string) (collection.FilesystemMetadata, os.FileMode, error) {
-			return collection.FilesystemMetadata{}, 0, os.ErrNotExist
+			return collection.FilesystemMetadata{}, 0, unix.EPERM
 		},
 	})
 	if len(issues) != 1 || issues[0].Kind != collection.FilesystemIssueStat {

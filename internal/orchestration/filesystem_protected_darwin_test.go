@@ -7,9 +7,12 @@ package orchestration
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -140,5 +143,59 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 				t.Errorf("timeline coverage candidate = %v, %v; want the observed entry", candidate.Path(), ok)
 			}
 		})
+	}
+}
+
+func TestDiscoverFilesystemTimelineScopeFirmlinkNotPresent(t *testing.T) {
+	present := map[string]bool{
+		"/Users":                     true,
+		"/System/Volumes/Data/Users": true,
+		"/System/Volumes/Data/pkg":   true, // Data side only, as on macOS 26
+		"/denied":                    true,
+		"/datamissing":               true, // logical side only
+	}
+	scope, issues := discoverFilesystemTimelineScope(t.Context(), filesystemTimelineScopeOperations{
+		mounts: func() ([]filesystemMountInfo, error) {
+			return []filesystemMountInfo{{path: "/", source: "/dev/disk3s1s1", filesystem: "apfs", flags: unix.MNT_LOCAL}}, nil
+		},
+		readFile: func(string) ([]byte, error) {
+			return []byte("/AppleInternal\tAppleInternal\n/pkg\tpkg\n/Users\tUsers\n/denied\tdenied\n/datamissing\tdatamissing\n"), nil
+		},
+		lstat: func(path string) (collection.FilesystemMetadata, os.FileMode, error) {
+			if path == "/System/Volumes/Data/denied" {
+				return collection.FilesystemMetadata{}, 0, unix.EPERM
+			}
+			if !present[path] {
+				return collection.FilesystemMetadata{}, 0, unix.ENOENT
+			}
+			metadata, err := collection.NewFilesystemMetadata("lstat", collection.FileIdentity{Device: 7, Inode: uint64(len(filepath.Base(path)))},
+				filesystemVnodeDirectory, 0, collection.FilesystemMetadataDevice|collection.FilesystemMetadataInode|collection.FilesystemMetadataObjectType)
+			return metadata, os.ModeDir, err
+		},
+	})
+	kinds := map[string]collection.FilesystemIssueKind{}
+	for _, issue := range issues {
+		kinds[issue.Path] = issue.Kind
+	}
+	want := map[string]collection.FilesystemIssueKind{
+		"/System/Volumes/Data/AppleInternal": collection.FilesystemIssueFirmlinkNotPresent,
+		"/System/Volumes/Data/pkg":           collection.FilesystemIssueFirmlinkNotPresent,
+		"/System/Volumes/Data/denied":        collection.FilesystemIssueStat,
+		"/System/Volumes/Data/datamissing":   collection.FilesystemIssueFirmlinkNotPresent,
+	}
+	if fmt.Sprint(kinds) != fmt.Sprint(want) {
+		t.Fatalf("issue kinds = %v, want %v", kinds, want)
+	}
+	for _, issue := range issues {
+		if issue.Kind == collection.FilesystemIssueFirmlinkNotPresent && !strings.HasPrefix(issue.Error, "firmlink not present on this Mac: ") {
+			t.Errorf("issue error = %q, want the firmlink not present prefix and both errors", issue.Error)
+		}
+	}
+	// The Data side that exists is still walked: no boundary for it.
+	if observe, descend, _ := scope.disposition("/System/Volumes/Data/pkg/file"); !observe || !descend {
+		t.Errorf("Data-only firmlink side disposition = (%t, %t), want walked", observe, descend)
+	}
+	if !collection.IssueKeepsEvidence(string(collection.FilesystemIssueFirmlinkNotPresent)) {
+		t.Error("firmlink_not_present must keep evidence (no partial)")
 	}
 }

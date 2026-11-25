@@ -8,7 +8,9 @@ package orchestration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -211,15 +213,25 @@ func discoverFilesystemTimelineScope(
 		logicalMetadata, logicalMode, logicalErr := operations.lstat(firmlink.logicalPath)
 		dataMetadata, dataMode, dataErr := operations.lstat(firmlink.dataPath)
 		if logicalErr != nil || dataErr != nil || !logicalMode.IsDir() || !dataMode.IsDir() {
+			kind := collection.FilesystemIssueStat
+			errorText := filesystemFirmlinkValidationError(
+				logicalErr,
+				dataErr,
+				logicalMode.IsDir(),
+				dataMode.IsDir(),
+			)
+			// /usr/share/firmlinks lists entries that only some Macs have,
+			// for example /AppleInternal. A missing side loses no evidence:
+			// the walk still reaches the Data side that exists. Only the
+			// duplicate check is not set for this firmlink.
+			if errors.Is(logicalErr, fs.ErrNotExist) || errors.Is(dataErr, fs.ErrNotExist) {
+				kind = collection.FilesystemIssueFirmlinkNotPresent
+				errorText = "firmlink not present on this Mac: " + errorText
+			}
 			issues = append(issues, collection.FilesystemIssue{
-				Kind: collection.FilesystemIssueStat,
-				Path: firmlink.dataPath,
-				Error: filesystemFirmlinkValidationError(
-					logicalErr,
-					dataErr,
-					logicalMode.IsDir(),
-					dataMode.IsDir(),
-				),
+				Kind:  kind,
+				Path:  firmlink.dataPath,
+				Error: errorText,
 			})
 			continue
 		}

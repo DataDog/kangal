@@ -112,6 +112,9 @@ var (
 		// records the path. A live collection cannot read its content.
 		string(FilesystemIssueDataVault):        true,
 		string(FilesystemIssueProtectedByMacOS): true,
+		// A firmlink side that does not exist on this Mac; the side that
+		// exists is still walked.
+		string(FilesystemIssueFirmlinkNotPresent): true,
 	}
 
 	// extraFieldReservedKeys are the keys that the fields of Fail and

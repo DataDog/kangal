@@ -501,6 +501,11 @@ const (
 	// It loses no evidence that a live collection can get
 	// (IssueKeepsEvidence).
 	FilesystemIssueProtectedByMacOS FilesystemIssueKind = "protected_by_macos"
+	// FilesystemIssueFirmlinkNotPresent means one side of a
+	// /usr/share/firmlinks entry does not exist on this Mac. The walker
+	// still walks the side that exists; only the duplicate check is not
+	// set. It loses no evidence (IssueKeepsEvidence).
+	FilesystemIssueFirmlinkNotPresent FilesystemIssueKind = "firmlink_not_present"
 )
 
 // FilesystemIssue describes one retained source issue. A summary keeps only a

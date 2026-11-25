@@ -122,6 +122,9 @@ func (m module) Stream(
 			case collection.FilesystemIssueDataVault, collection.FilesystemIssueProtectedByMacOS:
 				// The entry record is already out. macOS protects its content.
 				return st.Exclude(timelineProtectedExclusion(coverageError))
+			case collection.FilesystemIssueFirmlinkNotPresent:
+				// No evidence is lost; source_issues keeps the path.
+				return nil
 			}
 			if err := st.Emit(timelineCoverageRecord(snapshot, coverageError)); err != nil {
 				return err

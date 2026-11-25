@@ -99,10 +99,11 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 	}{
 		{"protected paths only", FilesystemSummary{
 			DataVaultsNotDescended: 1, ProtectedByMacOSNotDescended: 1,
-			IssueCount: 2, KeptEvidenceIssueCount: 2,
+			IssueCount: 3, KeptEvidenceIssueCount: 3,
 			Issues: []FilesystemIssue{
 				{Kind: FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"},
 				{Kind: FilesystemIssueProtectedByMacOS, Path: "/private/var/db/lockdown", Error: "operation not permitted"},
+				{Kind: FilesystemIssueFirmlinkNotPresent, Path: "/System/Volumes/Data/AppleInternal", Error: "firmlink not present on this Mac"},
 			},
 		}, false},
 		{"kept issues beyond the sample", FilesystemSummary{IssueCount: 5, KeptEvidenceIssueCount: 5}, false},
