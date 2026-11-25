@@ -249,16 +249,8 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 	log.Debug().Msg("keychain_items: starting collection")
 	stores, issues, coverage := discover(ctx)
 	stats.UserDiscoveryComplete = coverage.UserDiscoveryComplete
-	stats.SearchListsAttempted = len(coverage.SearchLists)
 	if coverage.SearchListInterrupted {
 		stats.SearchListsAttempted++
-	}
-	for _, list := range coverage.SearchLists {
-		if list.Error != "" {
-			stats.SearchListsFailed++
-		} else {
-			stats.SearchListsSucceeded++
-		}
 	}
 	stats.StoresDiscovered = len(stores)
 	log.Debug().Int("stores", len(stores)).Int("issues", len(issues)).Msg("keychain_items: discovery complete")
@@ -271,8 +263,14 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 		if err := stopIfCancelled(); err != nil {
 			return err
 		}
+		// Count each list with its issue and record, as emitDiscoveryIssue
+		// does, so a cancellation leaves counters that match the issues.
+		stats.SearchListsAttempted++
 		if list.Error != "" {
+			stats.SearchListsFailed++
 			st.Issue(collection.Issue{Kind: "configured_search_list", Path: list.Path, Error: list.Error, Account: list.Owner.Username})
+		} else {
+			stats.SearchListsSucceeded++
 		}
 		if err := emitRecord(m.searchListRecord(list, collectedAt)); err != nil {
 			return err
@@ -634,7 +632,7 @@ func collectKeychainCandidates(ctx context.Context, users []keychainUser, issues
 		if ctx.Err() != nil {
 			break
 		}
-		list := readKeychainSearchList(ctx, owner)
+		list := keychainSearchListReader(ctx, owner)
 		if ctx.Err() != nil {
 			coverage.SearchListInterrupted = true
 			break

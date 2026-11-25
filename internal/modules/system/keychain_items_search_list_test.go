@@ -7,14 +7,18 @@ package system
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -91,6 +95,8 @@ func TestResolveKeychainDbNameMatchesSecurity(t *testing.T) {
 		{"outside Library/Keychains keeps the name", other + "/both.keychain", other + "/both.keychain"},
 		{"outside, -db only", other + "/dbonly.keychain", other + "/dbonly.keychain"},
 		{"another Library/Keychains folder", other + "/Library/Keychains/x.keychain", other + "/Library/Keychains/x.keychain-db"},
+		{"substring match, as Security.framework", home + "/Library/KeychainsOld/y.keychain", home + "/Library/KeychainsOld/y.keychain-db"},
+		{"no slash before Library", other + "/fooLibrary/Keychains/z.keychain", other + "/fooLibrary/Keychains/z.keychain"},
 		{"system folder", "/Library/Keychains/System.keychain", "/Library/Keychains/System.keychain"},
 		{"System folder", "/System/Library/Keychains/x.keychain", "/System/Library/Keychains/x.keychain"},
 		{"relative", "rel.keychain", "rel.keychain"},
@@ -129,6 +135,9 @@ func TestReadKeychainSearchListSourcesAndDefaults(t *testing.T) {
 		{name: "DefaultKeychain", keychains: []string{"login.keychain-db"}, body: keychainTestBody("<key>DefaultKeychain</key><array>" + keychainTestEntry("~/Library/Keychains/other.keychain") + keychainTestEntry("/tmp/second.keychain") + "</array>"), wantSource: "default", wantReason: "DLDBSearchList absent", wantEntries: []string{"DefaultKeychain:other.keychain-db"}},
 		{name: "empty DefaultKeychain", keychains: []string{"login.keychain-db"}, body: keychainTestBody("<key>DefaultKeychain</key><array/>"), wantSource: "default", wantReason: "DLDBSearchList absent", wantEntries: []string{}},
 		{name: "invalid DefaultKeychain", keychains: []string{"login.keychain-db"}, body: keychainTestBody("<key>DefaultKeychain</key><array><dict><key>DbName</key><string>/tmp/x</string></dict></array>"), wantSource: "default", wantReason: "DLDBSearchList absent", wantEntries: []string{"login_keychain:login.keychain-db"}, wantInvalid: 1},
+		{name: "DefaultKeychain not an array", keychains: []string{"login.keychain-db"}, body: keychainTestBody("<key>DefaultKeychain</key><string>x</string>"), wantSource: "default", wantReason: "DLDBSearchList absent", wantEntries: []string{"login_keychain:login.keychain-db"}},
+		{name: "only the first DefaultKeychain entry", keychains: []string{"login.keychain-db"}, body: keychainTestBody("<key>DefaultKeychain</key><array><dict><key>DbName</key><string>/tmp/x</string></dict>" + keychainTestEntry("/tmp/second.keychain") + "</array>"), wantSource: "default", wantReason: "DLDBSearchList absent", wantEntries: []string{"login_keychain:login.keychain-db"}, wantInvalid: 1},
+		{name: "relative DbName has no resolved_path", body: keychainTestBody("<key>DLDBSearchList</key><array>" + keychainTestEntry("rel.keychain") + "</array>"), wantSource: "preferences", wantEntries: []string{"DLDBSearchList:"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -139,6 +148,9 @@ func TestReadKeychainSearchListSourcesAndDefaults(t *testing.T) {
 			list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
 			if list.Error != "" {
 				t.Fatalf("Error = %q", list.Error)
+			}
+			if present := list.Data["preferences_present"]; present != (test.body != nil) {
+				t.Errorf("preferences_present = %v, want %v", present, test.body != nil)
 			}
 			gotReason, _ := list.Data["search_list_default_reason"].(string)
 			if list.Data["search_list_source"] != test.wantSource || gotReason != test.wantReason {
@@ -214,16 +226,20 @@ func TestReadKeychainSearchListKeepsRawPreferences(t *testing.T) {
 }
 
 // TestReadKeychainSearchListDecodesBinaryPlist checks the binary form that
-// Security.framework writes, and the reason of an ignored entry.
+// Security.framework writes, and the reason of an ignored entry. The fixture
+// is testdata/keychain_items/security-binary.plist, made with
+// `plutil -convert binary1`.
 func TestReadKeychainSearchListDecodesBinaryPlist(t *testing.T) {
 	home := keychainTestHome(t, "login.keychain-db")
-	path := writeKeychainPreferences(t, home, "<key>DLDBSearchList</key><array><dict><key>DbName</key><string>/tmp/x</string><key>GUID</key><string>"+keychainTestGUID+"</string><key>SubserviceType</key><true/></dict>"+keychainTestEntry("~/Library/Keychains/login.keychain")+"</array>")
-	if out, err := exec.Command("/usr/bin/plutil", "-convert", "binary1", path).CombinedOutput(); err != nil {
-		t.Fatalf("plutil: %v %s", err, out)
+	raw, err := os.ReadFile(filepath.Join("testdata", "keychain_items", "security-binary.plist"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
 	}
-	raw, _ := os.ReadFile(path)
 	if !strings.HasPrefix(string(raw), "bplist00") {
 		t.Fatalf("fixture is not a binary plist")
+	}
+	if err := os.WriteFile(filepath.Join(home, "Library", "Preferences", keychainPreferencesName), raw, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
 	}
 	list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
 	if list.Error != "" || len(list.Paths) != 1 || list.Paths[0] != filepath.Join(home, "Library", "Keychains", "login.keychain-db") {
@@ -232,6 +248,77 @@ func TestReadKeychainSearchListDecodesBinaryPlist(t *testing.T) {
 	want := []map[string]any{{"entry_source": "DLDBSearchList", "entry_index": 0, "reason": "SubserviceType is not a number"}}
 	if got := list.Data["invalid_entries"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("invalid_entries = %#v, want %#v", got, want)
+	}
+	if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
+		t.Errorf("sha1/length = %v/%v", list.Data["preferences_sha1"], list.Data["preferences_original_length"])
+	}
+}
+
+// TestKeychainSearchEntryNameRules checks the entry rules of
+// Security.framework, as `security list-keychains -d user` showed them.
+func TestKeychainSearchEntryNameRules(t *testing.T) {
+	entry := func(guid any, subservice any) map[string]any {
+		value := map[string]any{"DbName": "/tmp/a.keychain", "GUID": guid}
+		if subservice != nil {
+			value["SubserviceType"] = subservice
+		}
+		return value
+	}
+	tests := []struct {
+		name       string
+		value      any
+		wantReason string
+	}{
+		{"valid", entry(keychainTestGUID, uint64(6)), ""},
+		{"no SubserviceType", entry(keychainTestGUID, nil), ""},
+		{"float SubserviceType", entry(keychainTestGUID, 6.5), ""},
+		{"float32 SubserviceType", entry(keychainTestGUID, float32(6)), ""},
+		{"text after the GUID", entry(keychainTestGUID+"junk", nil), ""},
+		{"upper case GUID", entry(strings.ToUpper(keychainTestGUID), nil), ""},
+		{"not a dictionary", "/tmp/a.keychain", "entry is string, not a dictionary"},
+		{"DbName not a string", map[string]any{"DbName": uint64(5), "GUID": keychainTestGUID}, "DbName is not a string"},
+		{"GUID not a string", entry(uint64(5), nil), "GUID is not a string"},
+		{"GUID without braces", entry(strings.Trim(keychainTestGUID, "{}"), nil), "GUID is not a canonical GUID"},
+		{"GUID with a short group", entry("{87191ca3-0fc9-11d4-849a-000502b5212}", nil), "GUID is not a canonical GUID"},
+		{"GUID with an extra group", entry("{87191ca3-0fc9-11d4-849a-000502b52122-0000}", nil), "GUID is not a canonical GUID"},
+		// Security.framework accepts this text; Kangal does not (see the docs).
+		{"GUID with a sign", entry("{+7191ca3-0fc9-11d4-849a-000502b52122}", nil), "GUID is not a canonical GUID"},
+		{"string SubserviceType", entry(keychainTestGUID, "6"), "SubserviceType is not a number"},
+		{"boolean SubserviceType", entry(keychainTestGUID, true), "SubserviceType is not a number"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			name, reason := keychainSearchEntryName(test.value)
+			if reason != test.wantReason {
+				t.Errorf("reason = %q, want %q", reason, test.wantReason)
+			}
+			if test.wantReason == "" && name != "/tmp/a.keychain" {
+				t.Errorf("name = %q, want /tmp/a.keychain", name)
+			}
+		})
+	}
+}
+
+// TestReadKeychainSearchListMapsVarHome checks a home under /var, which is a
+// symbolic link to /private/var: homeKey maps the path, so the no-follow walk
+// can open the file.
+func TestReadKeychainSearchListMapsVarHome(t *testing.T) {
+	home := t.TempDir()
+	if !strings.HasPrefix(home, "/var/") && !strings.HasPrefix(home, "/tmp/") {
+		t.Skipf("temp dir %q is not under /var or /tmp", home)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "Library", "Preferences"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+	// The missing path has the spelling of source_path, not the /private one.
+	if list.Error != "" || list.Data["preferences_present"] != false || list.Data["missing_component_path"] != list.Path {
+		t.Fatalf("absent file: Error = %q, missing_component_path = %v, want %q", list.Error, list.Data["missing_component_path"], list.Path)
+	}
+	path := writeKeychainPreferences(t, home, "<key>DLDBSearchList</key><array>"+keychainTestEntry("/tmp/a.keychain")+"</array>")
+	list = readKeychainSearchList(t.Context(), keychainTestOwner(home))
+	if list.Error != "" || list.Path != path || list.Data["preferences_present"] != true || len(list.Paths) != 1 {
+		t.Fatalf("Error = %q, Path = %q, Paths = %q", list.Error, list.Path, list.Paths)
 	}
 }
 
@@ -283,8 +370,8 @@ func TestReadKeychainSearchListFailuresKeepEvidence(t *testing.T) {
 		if !strings.HasPrefix(list.Error, "open: ") || !strings.Contains(list.Error, target) || list.Data["evidence_partial"] != true || len(list.Paths) != 0 {
 			t.Fatalf("list = %#v", list)
 		}
-		if list.Data["symlink_target"] != target || list.Data["symlink_component_path"] != path {
-			t.Errorf("symlink fields = %v, %v", list.Data["symlink_target"], list.Data["symlink_component_path"])
+		if list.Data["symlink_target"] != target || list.Data["symlink_component_path"] != path || list.Data["preferences_present"] != true {
+			t.Errorf("symlink fields = %v, %v, preferences_present = %v", list.Data["symlink_target"], list.Data["symlink_component_path"], list.Data["preferences_present"])
 		}
 	})
 	t.Run("symlinked Preferences folder is not followed", func(t *testing.T) {
@@ -301,8 +388,15 @@ func TestReadKeychainSearchListFailuresKeepEvidence(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
-		if !strings.Contains(list.Error, "symlink") || list.Data["read_error"] == nil {
+		if !strings.Contains(list.Error, "symlink") || list.Data["read_error"] == nil || list.Data["evidence_partial"] != true {
 			t.Fatalf("list = %#v", list)
+		}
+		if list.Data["symlink_component_path"] != prefs || list.Data["symlink_target"] != realPrefs {
+			t.Errorf("symlink fields = %v, %v", list.Data["symlink_component_path"], list.Data["symlink_target"])
+		}
+		// Kangal did not look past the link, so it does not know if the file exists.
+		if present, ok := list.Data["preferences_present"]; ok {
+			t.Errorf("preferences_present = %v, want no value", present)
 		}
 	})
 	t.Run("file above the read limit keeps a prefix and the whole SHA-1", func(t *testing.T) {
@@ -313,15 +407,105 @@ func TestReadKeychainSearchListFailuresKeepEvidence(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
-		if !strings.HasPrefix(list.Error, "read: ") || list.Data["read_error"] == nil || list.Data["preferences_truncated"] != true || list.Data["evidence_partial"] != true {
+		if !strings.HasPrefix(list.Error, "read limit: ") || list.Data["preferences_truncated"] != true || list.Data["evidence_partial"] != true || list.Data["skip_reason"] == nil {
 			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
 		}
-		if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != int64(len(raw)) {
-			t.Errorf("sha1/length = %v/%v, want the whole file", list.Data["preferences_sha1"], list.Data["preferences_original_length"])
+		// The read was complete: the limit is not a read failure.
+		if _, ok := list.Data["read_error"]; ok {
+			t.Errorf("read_error = %v, want none", list.Data["read_error"])
+		}
+		if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) || list.Data["preferences_file_size"] != int64(len(raw)) {
+			t.Errorf("sha1/length/size = %v/%v/%v, want the whole file", list.Data["preferences_sha1"], list.Data["preferences_original_length"], list.Data["preferences_file_size"])
+		}
+		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(raw[:pluginPlistLimit]) {
+			t.Errorf("preferences_base64 is not the first %d bytes", pluginPlistLimit)
 		}
 		file, _ := list.Data["file"].(map[string]any)
 		if file["sha1"] != sha1Sum(raw) {
 			t.Errorf("file sha1 = %v", file["sha1"])
+		}
+	})
+	t.Run("file at the read limit is not truncated", func(t *testing.T) {
+		home := keychainTestHome(t)
+		path := filepath.Join(home, "Library", "Preferences", keychainPreferencesName)
+		raw := []byte(strings.Repeat("a", pluginPlistLimit))
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+		if !strings.HasPrefix(list.Error, "decode: ") || list.Data["preferences_truncated"] != nil || list.Data["evidence_partial"] != nil {
+			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
+		}
+		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(raw) || list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
+			t.Errorf("bytes, sha1 or length differ from the whole file")
+		}
+	})
+	t.Run("relaxed XML header keeps the bytes", func(t *testing.T) {
+		home := keychainTestHome(t)
+		path := filepath.Join(home, "Library", "Preferences", keychainPreferencesName)
+		raw := []byte(`<?xml version=1.0 encoding=UTF-8?><plist version=1.0><dict><key>DLDBSearchList</key><array>` + keychainTestEntry("/tmp/a.keychain") + `</array></dict></plist>`)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+		if list.Error != "" || list.Data["plist_normalized"] != true || len(list.Paths) != 1 {
+			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
+		}
+		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(raw) || list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
+			t.Errorf("bytes, sha1 or length differ from the file")
+		}
+	})
+	t.Run("missing Preferences folder", func(t *testing.T) {
+		home := keychainTestHome(t)
+		prefs := filepath.Join(home, "Library", "Preferences")
+		if err := os.Remove(prefs); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+		if list.Error != "" || list.Data["preferences_present"] != false || list.Data["missing_component_path"] != prefs {
+			t.Fatalf("Error = %q, present = %v, missing = %v", list.Error, list.Data["preferences_present"], list.Data["missing_component_path"])
+		}
+	})
+	t.Run("missing file", func(t *testing.T) {
+		home := keychainTestHome(t)
+		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+		if list.Error != "" || list.Data["preferences_present"] != false || list.Data["missing_component_path"] != list.Path {
+			t.Fatalf("Error = %q, present = %v, missing = %v", list.Error, list.Data["preferences_present"], list.Data["missing_component_path"])
+		}
+	})
+	t.Run("Preferences is a file", func(t *testing.T) {
+		home := keychainTestHome(t)
+		prefs := filepath.Join(home, "Library", "Preferences")
+		if err := os.Remove(prefs); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+		if err := os.WriteFile(prefs, nil, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+		if !strings.HasPrefix(list.Error, "open: ") || list.Data["read_error"] == nil {
+			t.Fatalf("list = %#v", list)
+		}
+		if present, ok := list.Data["preferences_present"]; ok {
+			t.Errorf("preferences_present = %v, want no value", present)
+		}
+	})
+	t.Run("relative home", func(t *testing.T) {
+		// The file exists relative to the working directory, so an Lstat
+		// without the absolute-path check would find it.
+		t.Chdir(keychainTestHome(t))
+		if err := os.MkdirAll(filepath.Join("relative", "home", "Library", "Preferences"), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join("relative", "home", "Library", "Preferences", keychainPreferencesName), nil, 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		list := readKeychainSearchList(t.Context(), keychainUser{Home: "relative/home", UID: 501, Username: "analyst"})
+		if !strings.HasPrefix(list.Error, "open: ") || list.Data["read_error"] == nil {
+			t.Fatalf("list = %#v", list)
+		}
+		if present, ok := list.Data["preferences_present"]; ok {
+			t.Errorf("preferences_present = %v, want no value", present)
 		}
 	})
 	t.Run("unreadable plist", func(t *testing.T) {
@@ -350,11 +534,11 @@ func TestCollectKeychainCandidatesUsesConfiguredSearchList(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 	missing := filepath.Join(home, "missing.keychain-db")
-	writeKeychainPreferences(t, home, "<key>DLDBSearchList</key><array>"+keychainTestEntry(custom)+keychainTestEntry("~/Library/Keychains/login.keychain")+keychainTestEntry(custom)+keychainTestEntry(missing)+keychainTestEntry(missing)+"</array>")
+	writeKeychainPreferences(t, home, "<key>DLDBSearchList</key><array>"+keychainTestEntry(custom)+keychainTestEntry("~/Library/Keychains/login.keychain")+keychainTestEntry(custom)+keychainTestEntry(missing)+keychainTestEntry(missing)+keychainTestEntry("rel.keychain")+"</array>")
 	owner := keychainTestOwner(home)
 	stores, issues, coverage := collectKeychainCandidates(t.Context(), []keychainUser{owner}, nil, true)
-	if len(issues) != 1 || issues[0].Stage != "store_validation" || issues[0].Path != missing {
-		t.Fatalf("issues = %#v, want one store_validation issue for the repeated missing entry", issues)
+	if len(issues) != 2 || issues[0].Stage != "store_validation" || issues[0].Path != missing || issues[1].Stage != "store_validation" || issues[1].Path != "rel.keychain" {
+		t.Fatalf("issues = %#v, want one store_validation issue for the repeated missing entry and one for the relative entry", issues)
 	}
 	if len(coverage.SearchLists) != 1 || coverage.SearchLists[0].Error != "" || coverage.SearchListInterrupted {
 		t.Fatalf("coverage = %#v", coverage)
@@ -412,6 +596,159 @@ func TestKeychainItemsEmitsSearchListRecords(t *testing.T) {
 		status.Data["search_list_errors"] != 1 || status.Data["partial"] != true || status.Data["source_issue_count"] != 1 {
 		t.Errorf("status = %#v", status.Data)
 	}
+}
+
+// TestCollectKeychainCandidatesStopsOnInterruptedRead checks a cancellation
+// during the search-list read of the first of two users: the read is
+// attempted but not kept, and the second user is not read.
+func TestCollectKeychainCandidatesStopsOnInterruptedRead(t *testing.T) {
+	first := keychainTestOwner(keychainTestHome(t, "login.keychain-db"))
+	second := keychainTestOwner(keychainTestHome(t, "login.keychain-db"))
+	ctx, cancel := context.WithCancel(t.Context())
+	reads := 0
+	previous := keychainSearchListReader
+	t.Cleanup(func() { keychainSearchListReader = previous })
+	keychainSearchListReader = func(ctx context.Context, owner keychainUser) keychainSearchList {
+		reads++
+		cancel()
+		return previous(ctx, owner)
+	}
+	stores, _, coverage := collectKeychainCandidates(ctx, []keychainUser{first, second}, nil, true)
+	if reads != 1 || !coverage.SearchListInterrupted || len(coverage.SearchLists) != 0 || len(stores) != 0 {
+		t.Fatalf("reads = %d, coverage = %#v, stores = %d", reads, coverage, len(stores))
+	}
+}
+
+// TestReadKeychainPreferencesReadFailure checks a read failure after the
+// open: the bytes read are kept with a prefix SHA-1, not as the whole file.
+func TestReadKeychainPreferencesReadFailure(t *testing.T) {
+	home := keychainTestHome(t)
+	path := writeKeychainPreferences(t, home, "")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	readErr := errors.New("synthetic read failure")
+	list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
+	list.readPreferences(t.Context(), io.MultiReader(strings.NewReader("<?xml"), iotest.ErrReader(readErr)), info)
+	if !strings.HasPrefix(list.Error, "read: ") || list.Data["read_error"] != readErr.Error() || list.Data["evidence_partial"] != true {
+		t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
+	}
+	if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString([]byte("<?xml")) || list.Data["preferences_prefix_sha1"] != sha1Sum([]byte("<?xml")) || list.Data["preferences_truncated"] != true {
+		t.Errorf("kept bytes = %v, %v, %v", list.Data["preferences_base64"], list.Data["preferences_prefix_sha1"], list.Data["preferences_truncated"])
+	}
+	for _, key := range []string{"preferences_sha1", "preferences_original_length", "search_list_source"} {
+		if _, ok := list.Data[key]; ok {
+			t.Errorf("%s = %v, want no value after a read failure", key, list.Data[key])
+		}
+	}
+	if file, _ := list.Data["file"].(map[string]any); file == nil || file["sha1"] != nil {
+		t.Errorf("file = %#v, want the stat without sha1", file)
+	}
+
+	t.Run("over the read limit", func(t *testing.T) {
+		kept := []byte(strings.Repeat("a", pluginPlistLimit))
+		list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
+		list.readPreferences(t.Context(), io.MultiReader(strings.NewReader(string(kept)+"tail"), iotest.ErrReader(readErr)), info)
+		if !strings.HasPrefix(list.Error, "read: ") || list.Data["skip_reason"] == nil || list.Data["preferences_file_size"] != info.Size() || list.Data["preferences_truncated"] != true {
+			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
+		}
+		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(kept) || list.Data["preferences_prefix_sha1"] != sha1Sum(kept) {
+			t.Errorf("kept bytes or prefix SHA-1 differ from the first %d bytes", pluginPlistLimit)
+		}
+		for _, key := range []string{"preferences_sha1", "preferences_original_length"} {
+			if _, ok := list.Data[key]; ok {
+				t.Errorf("%s = %v, want no value after a read failure", key, list.Data[key])
+			}
+		}
+	})
+}
+
+// TestReadKeychainPreferencesLengthIsTheHashedStream checks that, for a file
+// over the read limit, preferences_original_length counts the bytes that
+// Kangal hashed, also when they differ from the fstat size.
+func TestReadKeychainPreferencesLengthIsTheHashedStream(t *testing.T) {
+	home := keychainTestHome(t)
+	path := writeKeychainPreferences(t, home, "")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	stream := []byte(strings.Repeat("a", pluginPlistLimit+10))
+	list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
+	list.readPreferences(t.Context(), strings.NewReader(string(stream)), info)
+	if list.Data["preferences_original_length"] != len(stream) || list.Data["preferences_sha1"] != sha1Sum(stream) || list.Data["preferences_file_size"] != info.Size() {
+		t.Errorf("length/sha1/size = %v/%v/%v, want %d bytes hashed and the fstat size %d", list.Data["preferences_original_length"], list.Data["preferences_sha1"], list.Data["preferences_file_size"], len(stream), info.Size())
+	}
+}
+
+// TestKeychainItemsSearchListEmitStops checks the search_list emit loop: a
+// rejected record stops the run at once, and a cancellation leaves counters
+// that agree with the issues written.
+func TestKeychainItemsSearchListEmitStops(t *testing.T) {
+	good := readKeychainSearchList(t.Context(), keychainTestOwner(keychainTestHome(t)))
+	badHome := keychainTestHome(t)
+	if err := os.WriteFile(filepath.Join(badHome, "Library", "Preferences", keychainPreferencesName), []byte("garbage"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	bad := readKeychainSearchList(t.Context(), keychainTestOwner(badHome))
+	module := func() keychainItemsModule {
+		m := emptyKeychainModule(t)
+		m.discover = func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+			return nil, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchLists: []keychainSearchList{good, bad}, SearchListInterrupted: true}
+		}
+		return m
+	}
+	t.Run("sink rejection", func(t *testing.T) {
+		sentinel := errors.New("stop")
+		calls := 0
+		err := module().Stream(t.Context(), newTestCollectionRun(module()), func(types.Record) error {
+			calls++
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) || calls != 1 {
+			t.Fatalf("Stream = %v after %d calls, want the sink error after 1 call", err, calls)
+		}
+	})
+	t.Run("cancellation", func(t *testing.T) {
+		stopErr := errors.New("stop the keychain run")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		var records []types.Record
+		err := module().Stream(ctx, newTestCollectionRun(module()), func(record types.Record) error {
+			records = append(records, record)
+			cancel(stopErr)
+			return nil
+		})
+		if !errors.Is(err, stopErr) {
+			t.Errorf("Stream = %v, want the cancel cause", err)
+		}
+		if len(records) != 2 || records[0].Data["record_kind"] != keychainRecordSearchList {
+			t.Fatalf("records = %#v, want one search_list record and the status", records)
+		}
+		status := keychainStatus(t, records)
+		// The interrupted read and the emitted list are attempted; the
+		// failed list was not reached, so it is neither an error nor an issue.
+		if status.Data["search_lists_attempted_count"] != 2 || status.Data["search_lists_succeeded_count"] != 1 ||
+			status.Data["search_list_errors"] != 0 || status.Data["source_issue_count"] != 0 || status.Data["termination"] != collection.TerminationCancelled {
+			t.Errorf("status = %#v", status.Data)
+		}
+	})
+	t.Run("cancellation with a sink that rejects after it", func(t *testing.T) {
+		stopErr := errors.New("stop the keychain run")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		calls := 0
+		err := module().Stream(ctx, newTestCollectionRun(module()), func(types.Record) error {
+			calls++
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			cancel(stopErr)
+			return nil
+		})
+		if !errors.Is(err, stopErr) || calls != 2 {
+			t.Errorf("Stream = %v after %d calls, want the cancel cause after the search_list record and the rejected status", err, calls)
+		}
+	})
 }
 
 func keychainTestKeys(data map[string]any) []string {

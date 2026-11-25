@@ -12,9 +12,7 @@ package system
 #include <Security/Security.h>
 #include <copyfile.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 enum {
 	KANGAL_ERR_UNSAFE_QUERY = -67600,

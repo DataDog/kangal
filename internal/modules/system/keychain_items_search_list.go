@@ -7,8 +7,11 @@ package system
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,6 +54,10 @@ type keychainSearchList struct {
 	Error     string
 }
 
+// keychainSearchListReader is readKeychainSearchList; tests replace it to
+// cancel a read. A test that replaces it must not call t.Parallel.
+var keychainSearchListReader = readKeychainSearchList
+
 // readKeychainSearchList reads the search list of owner as Security.framework
 // does for SecKeychainCopyDomainSearchList(kSecPreferencesDomainUser): it
 // reads the preferences file directly (not through cfprefsd), uses the
@@ -63,55 +70,104 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 		Owner: owner, Path: path,
 		Data: map[string]any{"record_kind": keychainRecordSearchList, "source_user_uid": owner.UID},
 	}
-	// fail records a failure to open or read the file. The bytes that were
-	// read stay in Data.
-	fail := func(stage string, err error) keychainSearchList {
-		list.Data["read_error"] = err.Error()
-		list.Data["evidence_partial"] = true
-		list.Error = stage + ": " + err.Error()
-		return list
-	}
-
-	file, err := openPluginPath(ctx, homeKey(path), false)
-	var link *collection.FileSymlinkError
-	isLink := errors.As(err, &link)
-	if !isLink && errors.Is(err, unix.ENOENT) {
-		list.Data["preferences_present"] = false
-		list.resolve(nil)
-		return list
-	}
-	list.Data["preferences_present"] = true
+	opened := homeKey(path)
+	file, err := openPluginPath(ctx, opened, false)
 	if err != nil {
-		if isLink {
+		var link *collection.FileSymlinkError
+		switch {
+		case errors.As(err, &link):
 			list.Data["symlink_component_path"] = link.Component
 			list.Data["symlink_target"] = link.Target
+			if link.Component == opened {
+				list.Data["preferences_present"] = true
+			}
+		case errors.Is(err, unix.ENOENT):
+			list.Data["preferences_present"] = false
+			list.Data["missing_component_path"] = keychainMissingComponent(path)
+			list.resolve(nil)
+			return list
+		default:
+			// The no-follow walk found no symbolic link before the failure, so
+			// an Lstat of the file follows none.
+			var stat unix.Stat_t
+			if filepath.IsAbs(opened) && unix.Lstat(opened, &stat) == nil {
+				list.Data["preferences_present"] = true
+			}
 		}
-		return fail("open", err)
+		list.fail("open", err)
+		return list
 	}
 	defer func() { _ = file.Close() }()
+	list.Data["preferences_present"] = true
 	info, err := file.Stat()
 	if err != nil {
-		return fail("stat", err)
+		list.fail("stat", err)
+		return list
 	}
-	list.EventTime = info.ModTime().UTC()
-	raw, digest, oversized, readErr := readPluginPlist(ctx, file)
+	list.readPreferences(ctx, file, info)
+	return list
+}
+
+// fail records a failure to open or read the preferences file.
+func (l *keychainSearchList) fail(stage string, err error) {
+	l.Data["read_error"] = err.Error()
+	l.Data["evidence_partial"] = true
+	l.Error = stage + ": " + err.Error()
+}
+
+// keychainMissingComponent returns the first component of path, an absolute
+// path, that does not exist, in the spelling of path. It checks each prefix
+// through homeKey, as the no-follow walk opened it. The walk found no
+// symbolic link before the missing component, so the Lstat calls follow none.
+func keychainMissingComponent(path string) string {
+	prefix := ""
+	for _, component := range strings.Split(strings.TrimPrefix(filepath.Clean(path), "/"), "/") {
+		prefix += "/" + component
+		var stat unix.Stat_t
+		if errors.Is(unix.Lstat(homeKey(prefix), &stat), unix.ENOENT) {
+			return prefix
+		}
+	}
+	return path
+}
+
+// readPreferences reads, decodes and resolves the opened preferences file,
+// source, whose fstat is info.
+func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Reader, info fs.FileInfo) {
+	l.EventTime = info.ModTime().UTC()
+	counted := &keychainCountingReader{reader: source}
+	raw, digest, oversized, readErr := readPluginPlist(ctx, counted)
 	options := collection.FileObjectOptions{}
 	if readErr == nil {
 		// readPluginPlist hashes the whole stream, also past the limit.
 		options.SHA1 = digest
 	}
-	list.Data["file"] = collection.FileObjectFromInfo(path, collection.FileSourceFstat, info, options)
+	l.Data["file"] = collection.FileObjectFromInfo(l.Path, collection.FileSourceFstat, info, options)
 	switch {
 	case readErr != nil:
-		safefile.AddUnparsedBytes(list.Data, "preferences", raw, nil)
-		return fail("read", readErr)
+		// raw is only the bytes that Kangal kept before the failure: its
+		// SHA-1 is a prefix SHA-1 (OUT-5).
+		if oversized {
+			truncated := &safefile.TruncatedError{Path: l.Path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
+			safefile.AddTruncatedBytes(l.Data, "preferences", truncated)
+			delete(l.Data, "preferences_sha1")
+			delete(l.Data, "preferences_original_length")
+		}
+		l.Data["preferences_base64"] = base64.StdEncoding.EncodeToString(raw)
+		l.Data["preferences_prefix_sha1"] = sha1Sum(raw)
+		l.Data["preferences_truncated"] = true
+		l.fail("read", readErr)
+		return
 	case oversized:
-		truncated := &safefile.TruncatedError{Path: path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
-		safefile.AddTruncatedBytes(list.Data, "preferences", truncated)
-		// The SHA-1 and length of the whole file, not of the kept prefix.
-		list.Data["preferences_sha1"] = digest
-		list.Data["preferences_original_length"] = info.Size()
-		return fail("read", truncated)
+		// The read was complete, but Kangal does not decode a file above
+		// the read limit (BOUNDS), so the list is not resolved.
+		truncated := &safefile.TruncatedError{Path: l.Path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
+		safefile.AddTruncatedBytes(l.Data, "preferences", truncated)
+		// The SHA-1 and length of the whole stream, not of the kept prefix.
+		l.Data["preferences_sha1"] = digest
+		l.Data["preferences_original_length"] = counted.count
+		l.Error = "read limit: " + truncated.Error()
+		return
 	}
 
 	object, decodeMode, decodeErr := decodePluginPlist(raw)
@@ -123,25 +179,36 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	case decodeErr != nil:
 		// A decode failure keeps the whole file and its parse_error; it is
 		// not a read failure.
-		safefile.AddUnparsedBytes(list.Data, "preferences", raw, decodeErr)
-		list.Error = "decode: " + decodeErr.Error()
-		return list
+		safefile.AddUnparsedBytes(l.Data, "preferences", raw, decodeErr)
+		l.Error = "decode: " + decodeErr.Error()
+		return
 	case decodeMode != "":
-		list.Data["plist_normalized"] = true
-		safefile.AddUnparsedBytes(list.Data, "preferences", raw, nil)
+		l.Data["plist_normalized"] = true
+		safefile.AddUnparsedBytes(l.Data, "preferences", raw, nil)
 	default:
 		// The read was complete and not oversized, so raw is the whole file
 		// and digest is its SHA-1.
-		list.Data["preferences_sha1"] = digest
-		list.Data["preferences_original_length"] = len(raw)
+		l.Data["preferences_sha1"] = digest
+		l.Data["preferences_original_length"] = len(raw)
 	}
 	values := map[string]any{}
-	list.Data["preferences"] = installHistoryStandIns(prefs, "", values)
+	l.Data["preferences"] = installHistoryStandIns(prefs, "", values)
 	if len(values) > 0 {
-		list.Data["preferences_values"] = values
+		l.Data["preferences_values"] = values
 	}
-	list.resolve(prefs)
-	return list
+	l.resolve(prefs)
+}
+
+// keychainCountingReader counts the bytes read from reader.
+type keychainCountingReader struct {
+	reader io.Reader
+	count  int
+}
+
+func (c *keychainCountingReader) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.count += n
+	return n, err
 }
 
 // resolve sets the search-list entries from prefs, the decoded preferences
