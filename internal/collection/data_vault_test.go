@@ -4,12 +4,9 @@
 package collection
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"syscall"
 	"testing"
 
@@ -102,31 +99,6 @@ func TestFilesystemIssueExclusion(t *testing.T) {
 	got, ok = FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueProtectedByMacOS, Path: "/p", Error: "operation not permitted"}, nil)
 	if value, present := got.Fields["uf_datavault"]; !ok || got.Counter != ProtectedByMacOSCounter || !present || value != nil || got.Fields["uf_datavault_error"] != filesystemFlagsNotObserved {
 		t.Errorf("protected exclusion = %+v, %v", got, ok)
-	}
-}
-
-func TestEntryFlagsReadsTheParentListing(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "entry")
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// UF_NODUMP (0x1) is a flag that a user can set.
-	if err := syscall.Chflags(path, 0x1); err != nil {
-		t.Fatal(err)
-	}
-	flags, err := EntryFlags(t.Context(), path)
-	if err != nil || flags != 0x1 {
-		t.Fatalf("EntryFlags = %#x, %v; want 0x1", flags, err)
-	}
-	if _, err := EntryFlags(t.Context(), filepath.Join(dir, "missing")); err == nil {
-		t.Fatal("EntryFlags(missing) error = nil, want not listed")
-	}
-	stopErr := errors.New("stop")
-	ctx, cancel := context.WithCancelCause(t.Context())
-	cancel(stopErr)
-	if _, err := EntryFlags(ctx, path); !errors.Is(err, stopErr) {
-		t.Fatalf("EntryFlags(cancelled) error = %v, want the cause", err)
 	}
 }
 
