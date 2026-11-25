@@ -7,17 +7,14 @@ package system
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -156,28 +153,14 @@ func (r *installHistoryRun) collectHistory(ctx context.Context) error {
 
 	data := map[string]any{"record_kind": installHistoryFileKind}
 	modified := installHistoryFileObject("file", path, collection.FileSourceFstat, info, data)
-	setFileObjectSHA1(data, "file", sha1Sum(raw))
-	object, decodeMode, decodeErr := decodePluginPlist(raw)
-	var entries []any
-	if decodeErr == nil {
-		// Only a plist array has entries. Any other root keeps its bytes.
-		var isArray bool
-		if entries, isArray = object.([]any); !isArray {
-			decodeErr = fmt.Errorf("root is %T, not an array", object)
-		}
-	}
-	switch {
-	case decodeErr != nil:
-		safefile.AddUnparsedBytes(data, "install_history", raw, decodeErr)
+	digest := sha1Sum(raw)
+	setFileObjectSHA1(data, "file", digest)
+	// Only a plist array has entries. Any other root keeps its bytes.
+	object, decodeErr := decodePlistEvidence(data, "install_history", raw, digest, plistArrayRoot)
+	entries, _ := object.([]any)
+	if decodeErr != nil {
 		r.st.Add("history_unparsed_count", 1)
-	case decodeMode != "":
-		data["plist_normalized"] = true
-		safefile.AddUnparsedBytes(data, "install_history", raw, nil)
-	default:
-		data["install_history_sha1"] = sha1Sum(raw)
-		data["install_history_original_length"] = len(raw)
-	}
-	if decodeErr == nil {
+	} else {
 		data["entry_count"] = len(entries)
 	}
 	if err := r.emit("history_files_emitted", path, modified, "InstallHistory.plist modification time; usually the last recorded install, not proven", data); err != nil {
@@ -211,11 +194,7 @@ func (r *installHistoryRun) emitEntry(path string, index int, element any) error
 			eventTime, eventDesc = date, "InstallHistory entry date: when macOS recorded this install (UTC)"
 		}
 	}
-	values := map[string]any{}
-	data["entry"] = installHistoryStandIns(element, "", values)
-	if len(values) > 0 {
-		data["entry_values"] = values
-	}
+	addPlistValues(data, "entry", element)
 	return r.emit("history_entries_emitted", path, eventTime, eventDesc, data)
 }
 
@@ -406,26 +385,15 @@ func (r *installHistoryRun) readReceipt(dir *os.File, name, path string, lstat f
 		return time.Time{}, modified, false
 	}
 	// The read is whole and of the same file as the object.
-	setFileObjectSHA1(data, "receipt_file", sha1Sum(raw))
+	digest := sha1Sum(raw)
+	setFileObjectSHA1(data, "receipt_file", digest)
 
-	object, decodeMode, decodeErr := decodePluginPlist(raw)
-	switch {
-	case decodeErr != nil:
-		safefile.AddUnparsedBytes(data, "receipt", raw, decodeErr)
+	object, decodeErr := decodePlistEvidence(data, "receipt", raw, digest, nil)
+	if decodeErr != nil {
 		r.st.Add("receipts_unparsed_count", 1)
 		return time.Time{}, modified, false
-	case decodeMode != "":
-		data["plist_normalized"] = true
-		safefile.AddUnparsedBytes(data, "receipt", raw, nil)
-	default:
-		data["receipt_sha1"] = sha1Sum(raw)
-		data["receipt_original_length"] = len(raw)
 	}
-	values := map[string]any{}
-	data["receipt"] = installHistoryStandIns(object, "", values)
-	if len(values) > 0 {
-		data["receipt_values"] = values
-	}
+	addPlistValues(data, "receipt", object)
 	if fields, isDict := object.(map[string]any); isDict {
 		installDate, ok = installHistoryDate(fields["InstallDate"], "install_date", data)
 	}
@@ -463,45 +431,4 @@ func installHistoryDate(value any, prefix string, data map[string]any) (time.Tim
 	}
 	data[prefix+"_time"] = text
 	return date, true
-}
-
-// installHistoryStandIns returns a copy of a decoded plist value that JSON
-// can carry (FIELD stand-in rule). Bytes become base64 text, a NaN or
-// infinite real becomes its text, and a date becomes its UTC RFC 3339 text.
-// values receives the details of each stand-in, keyed by JSON Pointer.
-func installHistoryStandIns(value any, pointer string, values map[string]any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for key, child := range v {
-			out[key] = installHistoryStandIns(child, pointer+"/"+jsonPointerEscaper.Replace(key), values)
-		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for index, child := range v {
-			out[index] = installHistoryStandIns(child, pointer+"/"+strconv.Itoa(index), values)
-		}
-		return out
-	case []byte:
-		values[pointer] = map[string]any{"value_type": "bytes", "sha1": sha1Sum(v), "original_length": len(v)}
-		return base64.StdEncoding.EncodeToString(v)
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			values[pointer] = map[string]any{"value_type": "float", "error": "out of range"}
-			return strconv.FormatFloat(v, 'g', -1, 64)
-		}
-	case float32:
-		if f := float64(v); math.IsNaN(f) || math.IsInf(f, 0) {
-			values[pointer] = map[string]any{"value_type": "float", "error": "out of range"}
-			return strconv.FormatFloat(f, 'g', -1, 32)
-		}
-	case time.Time:
-		date := v.UTC()
-		if year := date.Year(); year < 0 || year > 9999 {
-			values[pointer] = map[string]any{"value_type": "date", "error": "out of range"}
-		}
-		return date.Format(time.RFC3339Nano)
-	}
-	return value
 }

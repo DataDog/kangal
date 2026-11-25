@@ -21,7 +21,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
-	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -155,32 +154,16 @@ func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Read
 		return
 	}
 
-	object, decodeMode, decodeErr := decodePluginPlist(raw)
-	prefs, isDict := object.(map[string]any)
-	if decodeErr == nil && !isDict {
-		decodeErr = fmt.Errorf("root is %T, not a dictionary", object)
-	}
-	switch {
-	case decodeErr != nil:
-		// A decode failure keeps the whole file and its parse_error; it is
-		// not a read failure.
-		safefile.AddUnparsedBytes(l.Data, "preferences", raw, decodeErr)
+	// The read was complete, so raw is the whole file and digest is its
+	// SHA-1. A decode failure keeps the whole file and its parse_error; it is
+	// not a read failure.
+	object, decodeErr := decodePlistEvidence(l.Data, "preferences", raw, digest, plistDictRoot)
+	if decodeErr != nil {
 		l.Error = "decode: " + decodeErr.Error()
 		return
-	case decodeMode != "":
-		l.Data["plist_normalized"] = true
-		safefile.AddUnparsedBytes(l.Data, "preferences", raw, nil)
-	default:
-		// The read was complete, so raw is the whole file and digest is its
-		// SHA-1.
-		l.Data["preferences_sha1"] = digest
-		l.Data["preferences_original_length"] = len(raw)
 	}
-	values := map[string]any{}
-	l.Data["preferences"] = installHistoryStandIns(prefs, "", values)
-	if len(values) > 0 {
-		l.Data["preferences_values"] = values
-	}
+	prefs := object.(map[string]any)
+	addPlistValues(l.Data, "preferences", prefs)
 	l.resolve(prefs)
 }
 

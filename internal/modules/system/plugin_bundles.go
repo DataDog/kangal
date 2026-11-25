@@ -6,12 +6,10 @@
 package system
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +25,6 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
-	"howett.net/plist"
 )
 
 const pluginPlistLimit = 8 << 20
@@ -366,7 +363,7 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 					data["info_plist_raw"] = pluginRawData(raw)
 					data["info_plist_truncated"] = true
 				} else {
-					object, decodeMode, decodeErr := decodePluginPlist(raw)
+					object, decodeMode, decodeErr := decodeRawPlist(raw)
 					if decodeErr != nil {
 						pluginEvidenceError(module, data, decodeErr)
 						data["info_plist_raw"] = pluginRawData(raw)
@@ -644,69 +641,4 @@ func normalizePluginPlist(value any) any {
 		}
 	}
 	return value
-}
-
-// decodePluginPlist retries supported relaxed headers on owned bytes only.
-// The caller retains the original stream digest and original bytes on failure.
-// The pinned plist decoder re-panics with a runtime slice error on some
-// malformed binary plists (for example a data object declaring an overflowing
-// extended length); a panic would terminate the whole collector, so panics
-// are contained as errors and flow into the retained raw-evidence path.
-func decodePluginPlist(raw []byte) (object any, decodeMode string, decodeErr error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			object, decodeMode = nil, ""
-			decodeErr = fmt.Errorf("plist decoder panic: %v", recovered)
-		}
-	}()
-	_, err := plist.Unmarshal(raw, &object)
-	if err == nil {
-		return object, "", nil
-	}
-	normalized, changed := normalizeXMLHeader(raw)
-	if !changed {
-		return nil, "", err
-	}
-	object = nil
-	if _, fallbackErr := plist.Unmarshal(normalized, &object); fallbackErr != nil {
-		return nil, "", fmt.Errorf("original plist decoder: %w; relaxed Apple XML decoder: %w", err, fallbackErr)
-	}
-	return object, "relaxed_apple_xml", nil
-}
-
-// Header recovery must not rewrite matching literal text in the plist body.
-func normalizeXMLHeader(raw []byte) ([]byte, bool) {
-	probe, changed := normalizeRelaxedAppleXMLPlist(raw)
-	if !changed {
-		return raw, false
-	}
-	decoder := xml.NewDecoder(bytes.NewReader(probe))
-	for {
-		token, err := decoder.Token()
-		if err != nil {
-			return raw, false
-		}
-		start, ok := token.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if start.Name.Local != "plist" {
-			return raw, false
-		}
-		// The supported repairs insert quotes only. Map the probe header back
-		// to its original byte boundary; never use the repaired body as evidence.
-		end := 0
-		for _, value := range probe[:int(decoder.InputOffset())] {
-			if end < len(raw) && value == raw[end] {
-				end++
-			} else if value != '"' {
-				return raw, false
-			}
-		}
-		header, changed := normalizeRelaxedAppleXMLPlist(raw[:end])
-		if !changed {
-			return raw, false
-		}
-		return append(header, raw[end:]...), true
-	}
 }

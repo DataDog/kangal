@@ -455,7 +455,7 @@ func TestSharedPluginDecoderPanicContained(t *testing.T) {
 	if decodeErr != nil {
 		t.Fatal(decodeErr)
 	}
-	object, decodeMode, err := decodePluginPlist(raw)
+	object, decodeMode, err := decodeRawPlist(raw)
 	if err == nil || object != nil || decodeMode != "" {
 		t.Fatalf("decoder panic not contained: object=%v decode_mode=%q err=%v", object, decodeMode, err)
 	}

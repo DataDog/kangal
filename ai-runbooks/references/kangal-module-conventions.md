@@ -495,12 +495,16 @@ Rules:
   `parse_error` while emission continues. A successful retry sets
   `plist_normalized: true` and keeps the raw bytes per OUT-6. The retry step is
   `normalizeXMLHeader` in
-  [plugin_bundles.go](../../internal/modules/system/plugin_bundles.go): it
+  [plist_evidence.go](../../internal/modules/system/plist_evidence.go): it
   repairs only the header and wraps `normalizeRelaxedAppleXMLPlist`
   (`system/plist.go`), which alone also rewrites matching text in the body.
   Outside the `system` package, copy both unchanged, names included, until a shared helper
-  exists (a tracked follow-up). Reference for the retry: `decodePluginPlist`
-  in the same file (decoder panics contained as errors); its
+  exists (a tracked follow-up). Reference for the retry: `decodeRawPlist`
+  in the same file (decoder panics contained as errors). Inside the `system`
+  package, `decodePlistEvidence` in the same file decodes the whole bytes of
+  one plist file and writes the BOUNDS artifact-retention keys, and
+  `addPlistValues` writes the decoded value with its FIELD stand-ins. The
+  plugin-bundle reader (`plugin_bundles.go`) uses `decodeRawPlist` only; its
   `info_plist_decode_mode` key predates `plist_normalized`.
 - **JSON.** Decode into `any` (a top-level array or scalar is valid) with
   `json.NewDecoder` and `UseNumber()`, then a second `Decode` that
