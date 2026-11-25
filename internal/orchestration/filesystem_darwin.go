@@ -817,7 +817,7 @@ func (s *filesystemSource) walkDenialKind(entry fs.DirEntry, walkErr error) coll
 func filesystemEntryFlags(entry fs.DirEntry) (uint32, error) {
 	observed, ok := entry.(filesystemObservedDirEntry)
 	if !ok || !observed.filesystemMetadata().Has(collection.FilesystemMetadataFlags) {
-		return 0, fmt.Errorf("the walker has no file flags for the entry")
+		return 0, errors.New("the walker has no file flags for the entry")
 	}
 	return observed.filesystemMetadata().Identity().Flags, nil
 }

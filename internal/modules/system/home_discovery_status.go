@@ -80,8 +80,15 @@ func macOSProtection(ctx context.Context, err error, path string, entryFlags fun
 		return collection.MacOSProtection{}, denied, false
 	}
 	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && filepath.IsAbs(pathErr.Path) {
-		denied = pathErr.Path
+	if errors.As(err, &pathErr) {
+		// A listing that failed after the open loses entries that the
+		// module had read: it stays a failure, as in the walker.
+		if pathErr.Op == "readdirent" {
+			return collection.MacOSProtection{}, denied, false
+		}
+		if filepath.IsAbs(pathErr.Path) {
+			denied = pathErr.Path
+		}
 	}
 	protection, ok := collection.MacOSProtectionFor(err, func() (uint32, error) {
 		return entryFlags(ctx, denied)

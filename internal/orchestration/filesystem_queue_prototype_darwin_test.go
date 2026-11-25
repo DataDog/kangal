@@ -157,7 +157,7 @@ func prototypeScan(ctx context.Context, root string, anchor int, job prototypeDi
 		}
 		parseErr := visitFilesystemBulkEntries(buffer, n, func(e filesystemBulkDirEntry) error {
 			path := filepath.Join(job.path, e.Name())
-			classified, classifyErr := classifyFilesystemBulkEntry(t.Context(), fd, e)
+			classified, classifyErr := classifyFilesystemBulkEntry(ctx, fd, e)
 			// Cache only directories that have child directories. Empty or file-only
 			// leaves must not evict parent handles that queued work can reuse.
 			if cache != nil && classified.IsDir() && !cacheAttempted {
