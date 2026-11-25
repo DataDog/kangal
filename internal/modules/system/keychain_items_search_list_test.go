@@ -620,10 +620,23 @@ func TestReadKeychainPreferencesReadFailure(t *testing.T) {
 		t.Errorf("file = %#v, want the stat without sha1", file)
 	}
 
+	t.Run("cancelled read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
+		list.readPreferences(ctx, strings.NewReader("<?xml"), info)
+		if list.Data["read_error"] != context.Canceled.Error() || list.Data["preferences_base64"] != "" {
+			t.Errorf("read_error = %v, preferences_base64 = %v, want the cancellation and no bytes", list.Data["read_error"], list.Data["preferences_base64"])
+		}
+		if _, ok := list.Data["search_list_source"]; ok {
+			t.Errorf("search_list_source = %v, want no value", list.Data["search_list_source"])
+		}
+	})
 }
 
 // TestReadKeychainSearchListDecodesLargeFile checks that Kangal reads and
-// decodes the whole preferences file, also above 8 MiB (no size cap, D11).
+// decodes the whole preferences file, with no size cap. The 9 MiB value is
+// above the 8 MiB parse limit that other plist readers use.
 func TestReadKeychainSearchListDecodesLargeFile(t *testing.T) {
 	home := keychainTestHome(t)
 	padding := strings.Repeat("p", 9<<20)
@@ -637,7 +650,8 @@ func TestReadKeychainSearchListDecodesLargeFile(t *testing.T) {
 		t.Fatalf("Error = %q, Paths = %q, data keys = %v", list.Error, list.Paths, keychainTestKeys(list.Data))
 	}
 	if prefs, _ := list.Data["preferences"].(map[string]any); prefs["Padding"] != padding {
-		t.Errorf("preferences lost the large value")
+		value, _ := prefs["Padding"].(string)
+		t.Errorf("Padding has %d bytes, want %d", len(value), len(padding))
 	}
 	if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
 		t.Errorf("sha1/length = %v/%v, want the whole file", list.Data["preferences_sha1"], list.Data["preferences_original_length"])

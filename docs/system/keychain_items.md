@@ -22,7 +22,7 @@ For each user, Kangal also reads the configured keychain search list from `~/Lib
 
 ### `search_list`
 
-Kangal writes one `search_list` record for each user, with the keychain search list from `com.apple.security.plist` (see [Configured search list](#configured-search-list)). A read failure gives `read_error` and `preferences_truncated`, and a decode failure gives `parse_error`.
+Kangal writes one `search_list` record for each user, with the keychain search list from `com.apple.security.plist` (see [Configured search list](#configured-search-list)). A failure to open or read the file gives `read_error`, and a decode failure gives `parse_error`.
 
 ### `keychain_item`
 
@@ -107,7 +107,7 @@ The source of these rules is a test on macOS 26 by the Kangal developers. The te
 
 Kangal does not follow symbolic links in any path component of the file path. A symbolic link is a `read_error`, with `symlink_component_path` and `symlink_target`. A file that is absent is not an error.
 
-Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A file that Kangal cannot read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
+Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A very large record is written as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
 
 Kangal and Security.framework can give different lists in these conditions:
 
@@ -198,7 +198,7 @@ On `search_list` records: the length of the whole file in bytes, as Kangal read 
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, when a read fails, or when `plist_normalized` is true.
+On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, after a failure while Kangal reads the open file, or when `plist_normalized` is true.
 
 ### `data.parse_error`
 
@@ -216,7 +216,7 @@ On `search_list` records: true when the file decoded only after Kangal repaired 
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: true when a read fails, so the record keeps only part of the file. `preferences_base64` has the bytes that Kangal read before the failure, and `preferences_prefix_sha1` is their SHA-1. The record also has `read_error` and `evidence_partial: true`.
+On `search_list` records: true after a failure while Kangal reads the open file, so the record keeps only part of the file. `preferences_base64` has the bytes that Kangal read before the failure, and `preferences_prefix_sha1` is their SHA-1. The record also has `read_error` and `evidence_partial: true`.
 
 ### `data.symlink_component_path`
 
@@ -651,7 +651,7 @@ Structured directory discovery and fallback coverage result.
 
 **Source:** Security.framework attributes or source-store observation
 
-Users whose search-list preferences Kangal tried to read. When the run is cancelled, the count stops at the user that Kangal was then processing. It includes that user, also when Kangal wrote no `search_list` record for that user.
+Users whose search-list preferences Kangal tried to read. When the run is cancelled, this count can be lower than the number of files that Kangal read. It can also include users with no `search_list` record.
 
 ### `data.search_lists_succeeded_count`
 

@@ -135,9 +135,9 @@ func keychainMissingComponent(path string) string {
 // source, whose fstat is info.
 func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Reader, info fs.FileInfo) {
 	l.EventTime = info.ModTime().UTC()
-	// Kangal reads and decodes the whole file, with no size limit (decision
-	// D11): a planted large file must not hide its entries. The output
-	// writer splits a large record into linked chunks.
+	// Kangal reads and decodes the whole file, with no size limit: a planted
+	// large file must not hide its entries. The output writer splits a large
+	// record into linked chunks.
 	raw, readErr := io.ReadAll(pluginContextReader{ctx: ctx, reader: source})
 	digest := sha1Sum(raw)
 	options := collection.FileObjectOptions{}
