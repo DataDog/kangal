@@ -83,8 +83,17 @@ func (s *downloadsState) logFailure(path, stage string, err error) {
 // refused_component_file. A source_evidence record keeps the evidence after the
 // collection_error record. It returns only a sink error.
 func (s *downloadsState) sourceFailure(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	return s.sourceFailureWith(info, path, stage, err, evidence, nil)
+}
+
+// sourceFailureWith is sourceFailure with more fields on the
+// collection_error record. extra can be nil.
+func (s *downloadsState) sourceFailureWith(info profileInfo, path, stage string, err error, evidence, extra map[string]any) error {
 	s.logFailure(path, stage, err)
 	fields := map[string]any{"chrome_profile": map[string]any{"directory": info.profileName, "browser": info.browserName}}
+	for k, v := range extra {
+		fields[k] = v
+	}
 	if refused := refusedComponentFile(err); refused != nil {
 		fields["refused_component_file"] = refused
 	}
@@ -216,6 +225,7 @@ func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit f
 	st.Add("download_errors", 0)
 	st.Add(profilesExcludedCounter, 0)
 	st.Add(browser.SymlinksExcludedCounter, 0)
+	addProtectedCounters(st)
 	err := s.collect(m)
 	st.Add("profiles_count", s.profiles)
 	st.Add("downloads_emitted", s.downloads)
@@ -245,12 +255,20 @@ func (s *downloadsState) collect(m downloadsModule) error {
 		for _, variant := range chromeVariants {
 			root := filepath.Join(home, "Library", "Application Support", variant.dir)
 			info := profileInfo{username: filepath.Base(home), browserName: variant.name}
-			dir, err := downloadsOpenDirectory(root)
+			dir, err := downloadsOpenRoot(root)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				if err = s.sourceFailure(info, root, "browser_discovery", err, nil); err != nil {
+				// A browser root that macOS protects is not partial.
+				protected, fields := protectedRead(s.ctx, err, root, home, info.username, "browser_discovery", nil)
+				if protected != nil {
+					if err := s.st.Exclude(*protected); err != nil {
+						return err
+					}
+					continue
+				}
+				if err = s.sourceFailureWith(info, root, "browser_discovery", err, nil, fields); err != nil {
 					return err
 				}
 				continue
@@ -372,6 +390,9 @@ func downloadsLinkObservation(dir *os.File, name string, st unix.Stat_t, readlin
 	}
 	return evidence, err
 }
+
+// downloadsOpenRoot opens a browser root. Tests replace it.
+var downloadsOpenRoot = downloadsOpenDirectory
 
 // downloadsOpenDirectory opens every component without following symlinks.
 func downloadsOpenDirectory(path string) (*os.File, error) {

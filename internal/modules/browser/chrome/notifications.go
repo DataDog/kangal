@@ -139,6 +139,31 @@ func (stats *collectionStats) failSource(info profileInfo, path, stage string, e
 	return nil
 }
 
+// failOrExcludeVariant records the failed open of the Chrome variant
+// directory path below home. A directory that macOS protects
+// (protectedRead) is an excluded_entry with fields. Any other error is a
+// failed source (failSource) with uf_datavault_error when Kangal could not
+// read the flags. It returns only a callback error.
+func (stats *collectionStats) failOrExcludeVariant(ctx context.Context, info profileInfo, home, path, phase string, loc *notificationProfileLocation, fields map[string]any) error {
+	file, _ := fields["file"].(map[string]any)
+	protected, failureFields := protectedRead(ctx, loc.err, path, home, info.username, phase, file)
+	if protected == nil {
+		for k, v := range failureFields {
+			fields[k] = v
+		}
+		return stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, loc.integrityIssues), fields)
+	}
+	for k, v := range fields {
+		if k != "file" {
+			protected.Fields[k] = v
+		}
+	}
+	if e := stats.st.Exclude(*protected); e != nil {
+		return fmt.Errorf("%w: %w", errNotificationCallback, e)
+	}
+	return nil
+}
+
 // notificationProfileData returns the chrome_profile value of info, with
 // the same keys as the chrome_profile of a data record.
 func notificationProfileData(info profileInfo) map[string]any {
@@ -321,7 +346,13 @@ outer:
 				if strings.HasPrefix(phase, "chrome_variant_directory_") {
 					fields["chrome_variant"] = loc.browserName
 				}
-				diagErr := stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, loc.integrityIssues), fields)
+				var diagErr error
+				if phase == "chrome_variant_directory_open" {
+					// A variant directory that macOS protects is not partial.
+					diagErr = stats.failOrExcludeVariant(ctx, info, home, path, phase, loc, fields)
+				} else {
+					diagErr = stats.failSource(info, path, phase, notificationSourceError(loc.status, loc.err, loc.info, loc.integrityIssues), fields)
+				}
 				loc.close()
 				if diagErr != nil {
 					streamErr = fmt.Errorf("user %s profile %s profile directory failure: %w", info.username, info.profileName, diagErr)
@@ -408,6 +439,7 @@ outer:
 	st.Add("preferences_unparsed_count", stats.preferencesUnparsed)
 	st.Add(profilesExcludedCounter, 0)
 	st.Add(browser.SymlinksExcludedCounter, 0)
+	addProtectedCounters(st)
 	return st.Finish(ctx, streamErr)
 }
 
@@ -425,7 +457,7 @@ func findNotificationProfiles(ctx context.Context, home string) ([]notificationP
 			continue
 		}
 
-		openedChromeDir := openRegularDir(chromeDir)
+		openedChromeDir := notificationsOpenVariantDir(chromeDir)
 		if openedChromeDir.err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				closeProfileLocations(profiles)
@@ -972,6 +1004,10 @@ func openRegularFile(path string) notificationOpenedFile {
 	closeOnError = false
 	return notificationOpenedFile{file: f, info: fi, infoSource: collection.FileSourceFstat, status: "ok", integrityIssues: warnings}
 }
+
+// notificationsOpenVariantDir opens a Chrome variant directory. Tests
+// replace it.
+var notificationsOpenVariantDir = openRegularDir
 
 func openRegularDir(path string) notificationOpenedDir {
 	lfi, err := os.Lstat(path)

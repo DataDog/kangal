@@ -9,7 +9,7 @@
 - Same layout under `Google/Chrome Canary`, `Google/Chrome Beta`, and `Chromium`
 
 **Source code**: `internal/modules/browser/chrome/extensions.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -92,6 +92,17 @@ One record for each symlinked profile directory. Kangal does not follow
 profile symlinks, so the profile is out of scope by design. There is also one
 record for each artifact path that is a symbolic link: `Preferences`, the `Extensions` directory, an extension or version directory, a `manifest.json`, `_metadata`, or `_metadata/verified_contents.json`. When the `Extensions` directory is a link, Kangal still writes the Preferences-only records. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
+
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The listing of a Chrome variant directory, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `profile_discovery: <error>`.
+- The `lstat` of the `Preferences` entry of a profile. `data.read_error` is `profile_discovery: <error>`.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
 
 ### `collection_status`
 
@@ -838,6 +849,8 @@ This module adds:
   could not open or read. A value above 0 sets `partial`.
 - `source_issues` of kind `manifest` or `extension_directory`: one for each
   item error record.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
+
 ## Example output
 
 These illustrative examples use anonymised account and collection values.
@@ -974,6 +987,7 @@ values. One version manifest is absent, so `partial` is `true`.
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 1,
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 1,
     "extension_directory_errors": 0,
     "extensions_emitted": 42,
@@ -983,6 +997,7 @@ values. One version manifest is absent, so `partial` is `true`.
     "profiles_count": 3,
     "profiles_excluded": 0,
     "partial": true,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 42,
     "source_issue_count": 1,

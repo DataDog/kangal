@@ -22,15 +22,31 @@ import (
 
 // safariRun holds the state of one Safari module run. All records go
 // through st.Emit.
+//
+// ctx is the context of the run. The flags lookup of the macOS
+// protected-path rule uses it (protectedFailure).
 type safariRun struct {
+	ctx      context.Context
 	module   string
 	hostname string
 	st       *collection.Status
 }
 
+// Test seams of the macOS protected-path rule. safariLstat and
+// safariLstatAt stat an artifact path. safariEntryFlags and
+// safariRootWithFullDiskAccess run only after an EPERM
+// (collection.MacOSProtectionAt).
+var (
+	safariLstat                  = os.Lstat
+	safariLstatAt                = safefile.LstatAt
+	safariEntryFlags             = collection.EntryFlags
+	safariRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
 // newSafariRun starts the status of one Safari module run. The status
 // record uses the time at which the run starts (the NewStatus default).
-func newSafariRun(run *collection.Run, module, hostname string, fn func(types.Record) error) *safariRun {
+// The status has the two counters of the protected-path rule at 0.
+func newSafariRun(ctx context.Context, run *collection.Run, module, hostname string, fn func(types.Record) error) *safariRun {
 	env := collection.StatusEnvelope{
 		Module:   module,
 		Category: "browser",
@@ -39,7 +55,10 @@ func newSafariRun(run *collection.Run, module, hostname string, fn func(types.Re
 	if run != nil {
 		env.CollectionID = run.Snapshot().CollectionID()
 	}
-	return &safariRun{module: module, hostname: hostname, st: collection.NewStatus(env, fn)}
+	st := collection.NewStatus(env, fn)
+	st.Add(collection.DataVaultCounter, 0)
+	st.Add(collection.ProtectedByMacOSCounter, 0)
+	return &safariRun{ctx: ctx, module: module, hostname: hostname, st: st}
 }
 
 // emitCounted sends one record and adds 1 to counter.
@@ -62,11 +81,13 @@ func (r *safariRun) counted(counter string) func(types.Record) error {
 // by design, also when its target does not exist: it becomes an
 // excluded_entry record with the link target, counts in symlinks_excluded
 // and does not set partial. A link that changes after the Lstat is a failed
-// source marked opened_file_mismatch. An absent path adds 1 to artifacts_excluded. Any
+// source marked opened_file_mismatch. An absent path adds 1 to artifacts_excluded. A
+// path that macOS protects is an excluded_entry (protectedFailure). Any
 // other Lstat error is a failed source. ok is false for an absent path, a
-// symbolic link and a failed Lstat; err is then only a sink error.
-func (r *safariRun) statArtifact(path, username string) (fi os.FileInfo, ok bool, err error) {
-	fi, err = os.Lstat(path)
+// symbolic link and a failed Lstat; err is then only a sink error. home is
+// the account home of path.
+func (r *safariRun) statArtifact(home, path, username string) (fi os.FileInfo, ok bool, err error) {
+	fi, err = safariLstat(path)
 	if err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, false, browser.ExcludeSymlinkPath(r.st, path, username, fi, nil, func(err error) error {
@@ -79,14 +100,14 @@ func (r *safariRun) statArtifact(path, username string) (fi os.FileInfo, ok bool
 		r.st.Add("artifacts_excluded", 1)
 		return nil, false, nil
 	}
-	return nil, false, r.sourceFailed(path, "stat", err)
+	return nil, false, r.protectedFailure(home, path, username, "stat", err)
 }
 
 // statArtifactAt is statArtifact for the entry name of the open directory
 // dir. It runs the Lstat and reads a link target relative to dir.
-func (r *safariRun) statArtifactAt(dir *os.File, name, username string) (fi os.FileInfo, ok bool, err error) {
+func (r *safariRun) statArtifactAt(home string, dir *os.File, name, username string) (fi os.FileInfo, ok bool, err error) {
 	path := filepath.Join(dir.Name(), name)
-	fi, err = safefile.LstatAt(dir, name)
+	fi, err = safariLstatAt(dir, name)
 	if err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return nil, false, browser.ExcludeSymlinkAt(r.st, dir, name, username, fi, nil, func(err error) error {
@@ -99,7 +120,23 @@ func (r *safariRun) statArtifactAt(dir *os.File, name, username string) (fi os.F
 		r.st.Add("artifacts_excluded", 1)
 		return nil, false, nil
 	}
-	return nil, false, r.sourceFailed(path, "stat", err)
+	return nil, false, r.protectedFailure(home, path, username, "stat", err)
+}
+
+// protectedFailure records err, the error of a read of path below home at
+// stage. A path that macOS protects (collection.MacOSProtectionAt) is an
+// excluded_entry with the username: not partial, no collection_error. Any
+// other error is a failed source (sourceFailed), with uf_datavault_error
+// when Kangal could not read the flags. Never give it an error of Kangal's
+// own staging. It returns only a sink error.
+func (r *safariRun) protectedFailure(home, path, username, stage string, err error) error {
+	protection, denied, ok := collection.MacOSProtectionAt(r.ctx, err, path, home, safariEntryFlags, safariRootWithFullDiskAccess)
+	if ok {
+		return r.st.Exclude(protection.Exclusion(collection.ProtectedRead{Path: denied, Username: username, Stage: stage, Error: err.Error()}))
+	}
+	err = browser.ChangedAfterLstat(err)
+	log.Debug().Err(err).Str("path", path).Str("stage", stage).Msg(r.module + ": source failed")
+	return r.st.SourceFailureWith(path, path, stage, err, protection.FailureFields())
 }
 
 // sourceFailed records a failed source (R1). The source is the path.
