@@ -62,9 +62,19 @@ One source environment block that is not a dictionary. The record has `source_ty
 
 A path that the nested shell startup scan leaves out by design. The path is a startup directory that is a symbolic link to a file or to no file. Kangal emits it again as a record of this module. The record has `path` and `reason`. It does not set `partial`.
 
-A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in these steps:
 
-The record has `path` (the home), `read_error` (`lstat: <error>`) and `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+- The no-follow `lstat` of a home in home discovery. `path` is the home, and `read_error` is `lstat: <error>`.
+- The listing of a per-user launchd directory (`read_dir`), and the `lstat` of a per-user launchd plist (`lstat`).
+- The `lstat` of a home `Applications` app root, a walk error below it (`walk`), and the `lstat` of an app `Info.plist` below it (`lstat`).
+- The read of a plist below a home that gives no bytes (`read`). The record also has `file`, the file object of the plist `lstat`.
+- A path that the nested shell startup scan records as protected. Kangal emits it again with its counter and all its fields. See [Shell startup files](shell_startup_files.md#excluded_entry).
+
+`path` is the path of the step, and `read_error` is `<stage>: <error>`. Only a failed open is checked: a listing that fails after the open stays a failure. When Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `path` is the home.
+
+A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record also has `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the failure record then has `uf_datavault_error`.
 
 ### `collection_status`
 
@@ -74,7 +84,8 @@ This module adds these fields. The [field reference](#field-reference) describes
 
 - Scanned sets: `dyld_source_types`, `variables_matched`, `launchctl_variables`, `launchctl_scopes`, `app_roots` and `uses_shell_startup_collection`.
 - The nested `shell_startup_status`.
-- Home discovery counters: `accounts_excluded`, `homes_excluded`, `data_vaults_excluded` and `protected_by_macos_excluded`.
+- Home discovery counters: `accounts_excluded` and `homes_excluded`.
+- Counters of the paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`. They are always present.
 - Record and error counters: `dyld_variables_emitted`, `plist_error_records_emitted`, `plist_unparsed_count`, `plist_read_errors`, `error_records_emitted` and `malformed_environment_emitted`.
 - launchd counters: `launchd_dirs_scanned_count`, `launchd_dirs_excluded` and `launchd_plists_checked_count`.
 - App counters: `app_roots_scanned_count`, `app_roots_excluded`, `app_bundles_checked_count`, `app_info_plists_checked_count` and `app_depth_limit_skipped`.
@@ -849,7 +860,7 @@ Status only. Included when home discovery ran. Count of `/Users` entries that ar
 
 **Source:** Kangal derivation — home discovery
 
-Status only. Included when home discovery ran, also when the counts are 0. Counts of homes that macOS protects. `data_vaults_excluded` counts the homes with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the homes with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
+Status only. Always present, also when the counts are 0. Counts of homes and paths below homes that macOS protects. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
 
 ### `data.raw_sha1`
 

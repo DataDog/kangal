@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -303,6 +305,10 @@ func (s *shellStartupStats) addTo(st *collection.Status) {
 	st.Add("readlink_errors", s.readlinkErrors)
 	st.Add("depth_limit_skipped", s.depthSkipped)
 	st.Add("symlink_dirs_excluded", 0)
+	// The two counters of the macOS protected-path rule are present also
+	// when this run does not report its home discovery (OUT-4).
+	st.Add(collection.DataVaultCounter, 0)
+	st.Add(collection.ProtectedByMacOSCounter, 0)
 	st.Add("error_records_emitted", s.errorRecords)
 	st.Set("ref_cap_reached", s.refCapReached)
 }
@@ -386,10 +392,11 @@ func (w *shellStartupWalk) collect(ctx context.Context, targets shellStartupTarg
 // lstat means the directory is not searchable for us, so every candidate there
 // would fail identically; that is collapsed into a single home-level record (so
 // an inaccessible home is surfaced once, not multiplied into one misleading
-// record per filename). This is the common signal that the collection needs
-// Full Disk Access or root for another user's home.
+// record per filename). Without root or Full Disk Access, this is the common
+// signal that the collection needs them for another user's home. A home that
+// macOS protects is one excluded_entry instead (homeFailure).
 func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
-	zdotdir, err := w.resolveZDotDir(ctx, h.Home)
+	zdotdir, zshenvDenied, err := w.resolveZDotDir(ctx, h.Home)
 	if err != nil {
 		return err
 	}
@@ -400,7 +407,7 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fi, err := os.Lstat(t.path)
+		fi, err := shellStartupLstat(t.path)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				w.stats.filesAbsent++
@@ -415,12 +422,11 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 			// unreadable; it falls through to a per-file partial record so the
 			// readable files directly under the home are still collected.
 			if errors.Is(err, fs.ErrPermission) && filepath.Dir(t.path) == filepath.Clean(h.Home) {
-				w.stats.homesUnreadable++
-				log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: home directory not searchable; surfacing once and skipping its candidates (needs Full Disk Access or root)")
-				// The home is a whole source (R2). The failure keeps the
+				log.Debug().Str("path", t.path).Err(err).Msg("shell_startup_files: home directory not searchable; surfacing once and skipping its candidates")
+				// The home is a whole source (R2). The record keeps the
 				// account and the candidate paths that the run did not
 				// check (R10).
-				return w.homeFailure(ctx, h, err, candidates[i:])
+				return w.homeFailure(ctx, h, err, candidates[i:], zshenvDenied)
 			}
 			w.stats.unreadableFiles++
 			w.readIssue(t, err.Error())
@@ -433,6 +439,9 @@ func (w *shellStartupWalk) processHome(ctx context.Context, h shellHome) error {
 		if err := w.emitFileRecord(ctx, t, fi); err != nil {
 			return err
 		}
+	}
+	if err := w.zdotdirReadDenied(ctx, h, zshenvDenied); err != nil {
+		return err
 	}
 
 	// fish sources every *.fish under ~/.config/fish/conf.d at startup.
@@ -1000,14 +1009,22 @@ func (w *shellStartupWalk) resolveReferences(parent shellTarget, content []byte)
 // home). This catches the evasion where dotfiles are relocated outside $HOME.
 // Best-effort: any read/parse failure falls back to the home directory.
 //
-// A read failure other than an absent file is a collection_error record. The
-// returned error is non-nil only on cancellation or a sink failure.
-func (w *shellStartupWalk) resolveZDotDir(ctx context.Context, home string) (string, error) {
+// A read failure other than an absent file is a collection_error record. An
+// EPERM on the .zshenv of the home is returned as denied instead: the
+// candidate checks of processHome tell if the whole home is denied
+// (homeFailure), else zdotdirReadDenied records it. The returned error is
+// non-nil only on cancellation or a sink failure.
+func (w *shellStartupWalk) resolveZDotDir(ctx context.Context, home string) (string, *shellDeniedRead, error) {
 	zdotdir := home
-	probe := func(path string) error {
-		content, err := readShellFileBestEffort(path)
+	var denied *shellDeniedRead
+	probe := func(path string, inHome bool) error {
+		content, err := shellStartupReadZDotDirFile(path)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			if inHome && errors.Is(err, syscall.EPERM) {
+				denied = &shellDeniedRead{path: path, err: err}
 				return nil
 			}
 			return w.sourceFailure(ctx, path, "zdotdir_lookup", err)
@@ -1018,14 +1035,47 @@ func (w *shellStartupWalk) resolveZDotDir(ctx context.Context, home string) (str
 		return nil
 	}
 	for _, root := range w.systemRoots {
-		if err := probe(filepath.Join(root, "zshenv")); err != nil {
-			return home, err
+		if err := probe(filepath.Join(root, "zshenv"), false); err != nil {
+			return home, nil, err
 		}
 	}
-	if err := probe(filepath.Join(home, ".zshenv")); err != nil {
-		return home, err
+	if err := probe(filepath.Join(home, ".zshenv"), true); err != nil {
+		return home, nil, err
 	}
-	return zdotdir, nil
+	return zdotdir, denied, nil
+}
+
+// shellDeniedRead is the EPERM of the ZDOTDIR lookup read of the .zshenv of
+// a home.
+type shellDeniedRead struct {
+	path string
+	err  error
+}
+
+// Test seams of the home reads and of the macOS protected-path rule.
+// shellStartupEntryFlags and shellStartupRootWithFullDiskAccess run only
+// after an EPERM (collection.MacOSProtectionFor).
+var (
+	shellStartupLstat                  = os.Lstat
+	shellStartupReadZDotDirFile        = readShellFileBestEffort
+	shellStartupEntryFlags             = collection.EntryFlags
+	shellStartupRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
+// zdotdirReadDenied records the EPERM of the ZDOTDIR lookup read of the
+// .zshenv of h, when there is one. A path that macOS protects
+// (macOSProtectionBelow) is one excluded_entry and does not set partial
+// (R6). Otherwise it is a collection_error at the zdotdir_lookup stage, with
+// the FailureFields of the rule. It runs only on the failure path.
+func (w *shellStartupWalk) zdotdirReadDenied(ctx context.Context, h shellHome, denied *shellDeniedRead) error {
+	if denied == nil {
+		return nil
+	}
+	protection, path, ok := macOSProtectionBelow(ctx, denied.err, denied.path, h.Home, shellStartupEntryFlags, shellStartupRootWithFullDiskAccess)
+	if ok {
+		return w.st.Exclude(protection.Exclusion(collection.ProtectedRead{Path: path, Username: h.Username, Stage: "zdotdir_lookup", Error: denied.err.Error()}))
+	}
+	return w.sourceFailureWith(ctx, denied.path, "zdotdir_lookup", denied.err, protection.FailureFields())
 }
 
 // shellStartupDedupeKey resolves real files to a canonical path so the same
@@ -1195,10 +1245,16 @@ func (w *shellStartupWalk) readIssue(t shellTarget, errMsg string) {
 // pattern) that the run cannot read. st.SourceFailure writes
 // source_errors[path] and one collection_error record (R1, R2).
 func (w *shellStartupWalk) sourceFailure(ctx context.Context, path, stage string, err error) error {
+	return w.sourceFailureWith(ctx, path, stage, err, nil)
+}
+
+// sourceFailureWith is sourceFailure with fields on the collection_error
+// record. fields can be nil.
+func (w *shellStartupWalk) sourceFailureWith(ctx context.Context, path, stage string, err error, fields map[string]any) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if emitErr := w.st.SourceFailure(path, path, stage, err); emitErr != nil {
+	if emitErr := w.st.SourceFailureWith(path, path, stage, err, fields); emitErr != nil {
 		return emitErr
 	}
 	w.stats.errorRecords++
@@ -1209,7 +1265,13 @@ func (w *shellStartupWalk) sourceFailure(ctx context.Context, path, stage string
 // (R1, R2). The collection_error record has the home owner as its username
 // and keeps home_user and unchecked_files: the candidate paths (also the
 // $ZDOTDIR paths) that the run did not check (R10).
-func (w *shellStartupWalk) homeFailure(ctx context.Context, h shellHome, err error, unchecked []shellTarget) error {
+//
+// A home that macOS protects (collection.MacOSProtectionFor, with the flags
+// of the home) is one excluded_entry with the same fields instead. It does
+// not set partial (R6). The EPERM of the ZDOTDIR lookup read of the
+// .zshenv of the home, zshenvDenied, then goes in zdotdir_lookup_error.
+// Otherwise zshenvDenied gets its own record (zdotdirReadDenied).
+func (w *shellStartupWalk) homeFailure(ctx context.Context, h shellHome, err error, unchecked []shellTarget, zshenvDenied *shellDeniedRead) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -1221,6 +1283,24 @@ func (w *shellStartupWalk) homeFailure(ctx context.Context, h shellHome, err err
 	if h.Username != "" {
 		fields["home_user"] = h.Username
 	}
+	// The flags lookup runs only on this failure path, and never after a
+	// cancellation (the check above).
+	protection, protected := collection.MacOSProtectionFor(err, func() (uint32, error) {
+		return shellStartupEntryFlags(ctx, h.Home)
+	}, shellStartupRootWithFullDiskAccess)
+	if protected {
+		exclusion := protection.Exclusion(collection.ProtectedRead{Path: h.Home, Username: h.Username, Stage: "lstat", Error: err.Error()})
+		maps.Copy(exclusion.Fields, fields)
+		if zshenvDenied != nil {
+			exclusion.Fields["zdotdir_lookup_error"] = zshenvDenied.err.Error()
+		}
+		return w.st.Exclude(exclusion)
+	}
+	if emitErr := w.zdotdirReadDenied(ctx, h, zshenvDenied); emitErr != nil {
+		return emitErr
+	}
+	w.stats.homesUnreadable++
+	maps.Copy(fields, protection.FailureFields())
 	if emitErr := w.st.Fail(collection.Failure{Source: h.Home, Path: h.Home, Stage: "lstat", Err: err, Username: h.Username, Fields: fields}); emitErr != nil {
 		return emitErr
 	}

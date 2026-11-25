@@ -244,6 +244,46 @@ func (w *dyldEnvironmentWalk) sourceFailure(ctx context.Context, source, path, s
 	return nil
 }
 
+// Test seams of the reads below a home and of the macOS protected-path
+// rule. dyldEntryFlags and dyldRootWithFullDiskAccess run only after an
+// EPERM (collection.MacOSProtectionFor).
+var (
+	dyldReadDir                = os.ReadDir
+	dyldLstat                  = os.Lstat
+	dyldEntryFlags             = collection.EntryFlags
+	dyldRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
+// failOrExclude records a failed read of path at stage. For a path below
+// the home of home, it first applies the macOS protected-path rule
+// (macOSProtectionBelow), only on this failure path: a path that macOS
+// protects is one excluded_entry (with file, the file object of path, when
+// it is not nil) and does not set partial (R6). Any other error is a failed
+// source with the FailureFields of the rule (R1, R2). The returned error is
+// non-nil only on cancellation or a sink failure.
+func (w *dyldEnvironmentWalk) failOrExclude(ctx context.Context, path, stage string, err error, home userHome, file map[string]any) error {
+	var fields map[string]any
+	if home.Home != "" && strings.HasPrefix(path, home.Home+string(filepath.Separator)) {
+		protection, denied, ok := macOSProtectionBelow(ctx, err, path, home.Home, dyldEntryFlags, dyldRootWithFullDiskAccess)
+		if ok {
+			read := collection.ProtectedRead{Path: denied, Username: home.Username, Stage: stage, Error: err.Error()}
+			if denied == path {
+				read.File = file
+			}
+			return w.st.Exclude(protection.Exclusion(read))
+		}
+		fields = protection.FailureFields()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if emitErr := w.st.SourceFailureWith(path, path, stage, err, fields); emitErr != nil {
+		return emitErr
+	}
+	w.stats.errorRecords++
+	return nil
+}
+
 // emitDataRecord emits one record of this module for path with the run's
 // collection time.
 func (w *dyldEnvironmentWalk) emitDataRecord(path, eventDesc string, data map[string]any) error {
@@ -252,16 +292,17 @@ func (w *dyldEnvironmentWalk) emitDataRecord(path, eventDesc string, data map[st
 }
 
 // reportPlistError reports a plist that Kangal cannot decode. A read that
-// gives no bytes is a failed source (collection_error). Otherwise a
+// gives no bytes is a failed source (collection_error), or an excluded_entry
+// when macOS protects the plist below home (failOrExclude). Otherwise a
 // plist_error record keeps the raw bytes. When it keeps all bytes, the plist
 // is a neutral plist_unparsed_count (R4). When it keeps only a prefix, the
 // record has evidence_partial, and the status gets a read issue and
 // plist_read_errors (R2).
-func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string, readErr error, raw []byte, meta fileMetadata) error {
+func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string, readErr error, raw []byte, meta fileMetadata, home userHome) error {
 	var partial *partialFileReadError
 	isPartial := errors.As(readErr, &partial)
 	if len(raw) == 0 && !isPartial {
-		return w.sourceFailure(ctx, path, path, "read", readErr)
+		return w.failOrExclude(ctx, path, "read", readErr, home, meta.toMap())
 	}
 	errMsg := "plist decode failed: " + readErr.Error()
 	data := map[string]any{}
@@ -390,7 +431,7 @@ func (w *dyldEnvironmentWalk) scanLaunchd(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(target.Dir)
+		entries, err := dyldReadDir(target.Dir)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				w.stats.launchdDirsAbsent++
@@ -398,7 +439,7 @@ func (w *dyldEnvironmentWalk) scanLaunchd(ctx context.Context) error {
 				continue
 			}
 			log.Debug().Err(err).Str("dir", target.Dir).Msg("dyld_environment: cannot read launchd directory; launchd DYLD variables there are uncollected")
-			if err := w.sourceFailure(ctx, target.Dir, target.Dir, "read_dir", err); err != nil {
+			if err := w.failOrExclude(ctx, target.Dir, "read_dir", err, target.userHome(), nil); err != nil {
 				return err
 			}
 			continue
@@ -426,14 +467,14 @@ func (w *dyldEnvironmentWalk) scanLaunchd(ctx context.Context) error {
 }
 
 func (w *dyldEnvironmentWalk) processLaunchdPlist(ctx context.Context, path string, target launchdTarget) error {
-	fi, err := os.Lstat(path)
+	fi, err := dyldLstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist absent; skipping")
 			return nil
 		}
 		log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist disappeared before stat; cannot inspect")
-		return w.sourceFailure(ctx, path, path, "lstat", err)
+		return w.failOrExclude(ctx, path, "lstat", err, target.userHome(), nil)
 	}
 	meta := buildFileMetadata(path, fi)
 	eventTime, eventDesc := meta.eventTime()
@@ -442,7 +483,7 @@ func (w *dyldEnvironmentWalk) processLaunchdPlist(ctx context.Context, path stri
 	pl, raw, err := decodePlist(path)
 	if err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("dyld_environment: launchd plist decode failed; DYLD EnvironmentVariables cannot be inspected")
-		return w.reportPlistError(ctx, path, err, raw, meta)
+		return w.reportPlistError(ctx, path, err, raw, meta, target.userHome())
 	}
 	env, ok, malformed := environmentMapFromAny(pl["EnvironmentVariables"])
 	if malformed {
@@ -518,7 +559,7 @@ func dyldAppRoots(ctx context.Context, override []string, homes func(context.Con
 }
 
 func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home userHome) error {
-	info, err := os.Lstat(root)
+	info, err := dyldLstat(root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			w.stats.appRootsAbsent++
@@ -526,7 +567,7 @@ func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home
 			return nil
 		}
 		log.Debug().Err(err).Str("root", root).Msg("dyld_environment: cannot stat app root; app LSEnvironment values there are uncollected")
-		return w.sourceFailure(ctx, root, root, "lstat", err)
+		return w.failOrExclude(ctx, root, "lstat", err, home, nil)
 	}
 	if !info.IsDir() {
 		log.Debug().Str("root", root).Msg("dyld_environment: configured app root is not a directory")
@@ -540,7 +581,7 @@ func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home
 		}
 		if walkErr != nil {
 			log.Debug().Err(walkErr).Str("path", path).Msg("dyld_environment: app root walk error; subtree may be incomplete")
-			return w.sourceFailure(ctx, path, path, "walk", walkErr)
+			return w.failOrExclude(ctx, path, "walk", walkErr, home, nil)
 		}
 		if path == root {
 			return nil
@@ -583,14 +624,14 @@ func (w *dyldEnvironmentWalk) processAppBundle(ctx context.Context, appPath stri
 	w.stats.appBundlesChecked++
 
 	infoPath := filepath.Join(appPath, "Contents", "Info.plist")
-	fi, err := os.Lstat(infoPath)
+	fi, err := dyldLstat(infoPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			log.Debug().Str("app", appPath).Msg("dyld_environment: app has no Info.plist; skipping")
 			return nil
 		}
 		log.Debug().Err(err).Str("path", infoPath).Msg("dyld_environment: cannot stat app Info.plist; LSEnvironment cannot be inspected")
-		return w.sourceFailure(ctx, infoPath, infoPath, "lstat", err)
+		return w.failOrExclude(ctx, infoPath, "lstat", err, home, nil)
 	}
 	meta := buildFileMetadata(infoPath, fi)
 	eventTime, eventDesc := meta.eventTime()
@@ -599,7 +640,7 @@ func (w *dyldEnvironmentWalk) processAppBundle(ctx context.Context, appPath stri
 	pl, raw, err := decodePlist(infoPath)
 	if err != nil {
 		log.Debug().Err(err).Str("path", infoPath).Msg("dyld_environment: app Info.plist decode failed; LSEnvironment cannot be inspected")
-		return w.reportPlistError(ctx, infoPath, err, raw, meta)
+		return w.reportPlistError(ctx, infoPath, err, raw, meta, home)
 	}
 	env, ok, malformed := environmentMapFromAny(pl["LSEnvironment"])
 	if malformed {
@@ -667,9 +708,7 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 		case collection.ExcludedRecordKind:
 			// A path that the shell startup scan leaves out by design is
 			// left out here too (R6).
-			path, _ := r.Data["path"].(string)
-			reason, _ := r.Data["reason"].(string)
-			return w.st.Excluded("shell_entries_excluded", path, reason)
+			return w.forwardShellStartupExclusion(r)
 		case shellStartupKindFile:
 		default:
 			log.Debug().
@@ -784,6 +823,34 @@ func (w *dyldEnvironmentWalk) forwardShellStartupError(r types.Record) error {
 	}
 	w.stats.errorRecords++
 	return nil
+}
+
+// forwardShellStartupExclusion records an excluded_entry of the nested shell
+// startup scan as an excluded_entry of this module. A path that macOS
+// protects keeps its counter (data_vaults_excluded or
+// protected_by_macos_excluded), its username and every field of the nested
+// record. Another path counts in shell_entries_excluded.
+func (w *dyldEnvironmentWalk) forwardShellStartupExclusion(r types.Record) error {
+	path, _ := r.Data["path"].(string)
+	reason, _ := r.Data["reason"].(string)
+	var counter string
+	switch reason {
+	case collection.DataVaultReason:
+		counter = collection.DataVaultCounter
+	case collection.ProtectedByMacOSReason:
+		counter = collection.ProtectedByMacOSCounter
+	default:
+		return w.st.Excluded("shell_entries_excluded", path, reason)
+	}
+	fields := map[string]any{}
+	for key, value := range r.Data {
+		switch key {
+		case "record_kind", "path", "reason":
+			continue
+		}
+		fields[key] = value
+	}
+	return w.st.Exclude(collection.Exclusion{Counter: counter, Path: path, Reason: reason, Username: r.Username, Fields: fields})
 }
 
 // depthSkipped records a path that the app walk leaves out because of the
@@ -1109,6 +1176,10 @@ func (w *dyldEnvironmentWalk) addStatus() {
 	st.Add("shell_symlinks_count", w.stats.shellSymlinks)
 	st.Add("shell_non_regular_files_count", w.stats.shellNonRegularFiles)
 	st.Add("shell_entries_excluded", 0)
+	// The two counters of the macOS protected-path rule are present also
+	// when no home was discovered (OUT-4).
+	st.Add(collection.DataVaultCounter, 0)
+	st.Add(collection.ProtectedByMacOSCounter, 0)
 	// A discovery that the context stopped is not a source failure.
 	if w.homesDiscovered && !w.discoveryCancelled {
 		addHomeDiscovery(st, w.homeIssues)
