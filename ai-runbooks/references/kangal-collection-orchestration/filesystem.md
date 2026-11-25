@@ -408,7 +408,7 @@ issue that keeps evidence (`collection.IssueKeepsEvidence`) is never a
 protects (`data_vault`, `protected_by_macos`) also comes as one ready-made
 `collection.Exclusion` through the `Exclusion` callback, which the timeline
 gives to `st.Exclude`. Every current consumer (Git hooks, IDE automation,
-npm and the timeline) sets the callback, so each protected path has its
+npm and the timeline) sets the callback. So each protected path has its
 `excluded_entry` in every walker module whose route needs that subtree. A consumer without that callback
 gets the count in `FilesystemSummary.Excluded`, so each path still counts one
 time under `data_vaults_excluded` or `protected_by_macos_excluded`. A

@@ -142,7 +142,7 @@ One source failure that reduced coverage or made an observation partial. It can 
 
 ### `excluded_entry`
 
-One directory that macOS protects: a data vault, or a directory that root with Full Disk Access cannot open. Kangal cannot read its content on a live system. The `filesystem_entry` record of the directory is also in the output. The record has `path`, `reason`, `read_error` (the error of the open or the `fstat` of the directory), `uf_datavault` and, when the walker observed the entry, `filesystem_observation`. `uf_datavault_error` is present when the walker did not observe the file flags. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+One directory that macOS protects: a data vault, or a directory that root with Full Disk Access cannot open. Kangal cannot read its content on a live system. The `filesystem_entry` record of the directory is also in the output. The record has `path`, `reason`, `read_error`, `uf_datavault` and, when the walker observed the entry, `filesystem_observation`. `read_error` is the error of the open or the `fstat` of the directory. `uf_datavault_error` is present when the walker did not observe the file flags. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 
 ### `collection_error`
 
