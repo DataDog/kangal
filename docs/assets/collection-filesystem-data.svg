@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1260" viewBox="0 0 1080 1260" role="img" aria-labelledby="title description">
   <title id="title">Shared Darwin filesystem data flow</title>
-  <desc id="description">Selected plans activate Git hooks, IDE, npm, and timeline interests in one Darwin filesystem provider. During Run, the provider discovers partitioned roots, reads timeline scope controls, and uses four directory readers with separate 64 KiB getattrlistbulk buffers and a capacity-16 parent descriptor cache. Entry order is unspecified. It decodes complete metadata observations and routes items immediately through four separate capacity-64 queues. Git, IDE, and npm parse their artifacts. The timeline emits every in-scope observation and every non-symlink coverage failure without opening paths or enriching metadata. The provider keeps no complete catalog or file content.</desc>
+  <desc id="description">Selected plans activate Git hooks, IDE, npm, and timeline interests in one Darwin filesystem provider. During Run, the provider discovers partitioned roots, reads timeline scope controls, and uses four directory readers with separate 64 KiB getattrlistbulk buffers and a capacity-16 parent descriptor cache. Entry order is unspecified. It decodes complete metadata observations and routes items immediately through four separate capacity-64 queues. Git, IDE, and npm parse their artifacts. The timeline emits every in-scope observation and every non-symlink coverage failure that loses evidence, without opening paths or enriching metadata. Each module also emits an excluded entry for each path that macOS protects. The provider keeps no complete catalog or file content.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
       <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
@@ -53,7 +53,7 @@
   <rect x="205" y="604" width="670" height="84" class="box route"/>
   <text x="540" y="633" text-anchor="middle" class="t">Apply the union of selected policies and route immediately</text>
   <text x="540" y="657" text-anchor="middle" class="s">One interest cannot hide a path from another interest that needs the subtree</text>
-  <text x="540" y="678" text-anchor="middle" class="s">Timeline also receives each non-symlink coverage failure as an ordered item</text>
+  <text x="540" y="678" text-anchor="middle" class="s">Every route receives protected-path exclusions; timeline also receives coverage failures</text>
 
   <path d="M540 688 V706 H35 V1107" fill="none" stroke="#475569" stroke-width="2"/>
   <path d="M35 769 H65" class="line"/>
@@ -94,12 +94,12 @@
   <rect x="65" y="1054" width="360" height="106" class="box limit"/>
   <text x="245" y="1083" text-anchor="middle" class="t">Timeline queue · capacity 64</text>
   <text x="245" y="1107" text-anchor="middle" class="s">every in-scope observation</text>
-  <text x="245" y="1128" text-anchor="middle" class="s">every non-symlink coverage failure</text>
+  <text x="245" y="1128" text-anchor="middle" class="s">every coverage failure that loses evidence</text>
   <text x="245" y="1149" text-anchor="middle" class="s">full queue back-pressures the worker</text>
   <path d="M425 1107 L500 1107" class="line"/>
   <rect x="500" y="1054" width="515" height="106" class="box consumer"/>
   <text x="757" y="1083" text-anchor="middle" class="t">Timeline module emits metadata only</text>
-  <text x="757" y="1107" text-anchor="middle" class="s">filesystem_entry · coverage_error · collection_status</text>
+  <text x="757" y="1107" text-anchor="middle" class="s">filesystem_entry · coverage_error · excluded_entry · status</text>
   <text x="757" y="1128" text-anchor="middle" class="s">No path open · content read · enrichment · catalog · spool</text>
   <text x="757" y="1149" text-anchor="middle" class="s">Other modules do not wait for timeline completion</text>
 

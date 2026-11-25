@@ -566,6 +566,15 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
   `/Users` entry, a directory-service home that is a symlink or not a
   directory, or an `Lstat` failure other than `ENOENT`) is a `source_issues`
   entry and sets `partial`: that home's evidence is not collected.
+  Exception: `collection.MacOSProtectionFor` can classify an `EPERM` on a
+  home, or on a path below it, as a protected path. That path is one
+  `excluded_entry` from `MacOSProtection.Exclusion(collection.ProtectedRead{…})`.
+  Count it in `data_vaults_excluded` or `protected_by_macos_excluded` (both
+  added at 0). It is not `partial` and has no `collection_error`
+  ([Paths that macOS protects](../../docs/output/status-record.md#paths-that-macos-protects)).
+  Call the classifier only on the failure path. When it returns false, the
+  `EPERM` stays a failure, with `FailureFields()` added to its fields. Never
+  classify an error of Kangal's own staging or temporary files.
 - A home found only under `/Users`, with no account record, has `Username: ""`
   and a `home_without_account` issue in the status record. That home is still
   collected (not `partial`, OUT-4). The status record's `Username` is `""`.

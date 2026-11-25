@@ -104,6 +104,12 @@ One item that the module could not write. For example, a display-history or USB 
 
 The evidence that the module holds for a failed source: the raw command output, or the metadata and a raw prefix of a display-history plist. The record has `source`, `stage` when known, and the raw or file fields. It comes right before the `collection_error` record of the same source. It has `evidence_partial: true` when it keeps only a prefix of the raw bytes.
 
+### `excluded_entry`
+
+A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record has `data.path` (the home), `data.read_error` (`lstat: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+
 ### `collection_error`
 
 One whole source that failed. This does not mean the source contained no devices. The record has the standard shape: `source`, `error` and an optional `path`. The `error` text starts with the stage. The source is one of these:
@@ -130,6 +136,7 @@ This module adds:
 - `ioreg_stderr`: the full stderr of the `ioreg` run, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `ioreg_stderr_base64`.
 - issue kind `stderr`: one line of stderr from a `system_profiler` or `ioreg` run that succeeded. This issue does not set `partial`.
 - the classification fields `evidence_scope`, `connection_scope`, `physical_external` and `plugged_external`, with diagnostic values
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes that macOS protects. Each one is also an `excluded_entry` record. They are present when home discovery ran, also when they are 0, and they do not set `partial`.
 
 Each failed source has an entry in `source_errors`, keyed by its path or by the command name (`system_profiler`, `ioreg`). A failed shared `log show` uses `unified_log` and the text `<phase>: <error>`. A shared-handle `Consume` error uses `unified_log` and the text `consume: <error>`. An unavailable shared handle uses `unified_log` and the text `acquire: <error>`, and the module then stops with termination `failed`. A failed home-discovery source uses `dscl` or `/Users`.
 
@@ -234,7 +241,7 @@ Kangal record kind and classification. Included on each record.
 
 The value is one of the record kinds below. `"display_adapter"` is the GPU parent, always emitted per GPU. `"display_history"` is one summary per display-history plist. `"audio_device_filtered"` keeps non-plugged audio rows with `filter_reason`. `"usb_device_children"` and `"usb_device_plugins"` are linked semantic subtrees with `parent` identity.
 
-`"display"`, `"display_adapter"`, `"display_history"`, `"display_history_mappings"`, `"display_history_display"`, `"display_history_identity"`, `"display_history_set"`, `"display_history_config"`, `"audio_device"`, `"audio_device_filtered"`, `"thunderbolt_bus"`, `"usb_device"`, `"usb_device_children"`, `"usb_device_plugins"`, `"usb_device_field"`, `"device_log_event"`, `"device_log_stream_trailer"`, `"malformed_entry"`, `"evidence_chunk"`, `"item_error"`, `"source_evidence"`, `"collection_error"`, or `"collection_status"`. See the source-specific fields for diagnostic record contents.
+`"display"`, `"display_adapter"`, `"display_history"`, `"display_history_mappings"`, `"display_history_display"`, `"display_history_identity"`, `"display_history_set"`, `"display_history_config"`, `"audio_device"`, `"audio_device_filtered"`, `"thunderbolt_bus"`, `"usb_device"`, `"usb_device_children"`, `"usb_device_plugins"`, `"usb_device_field"`, `"device_log_event"`, `"device_log_stream_trailer"`, `"malformed_entry"`, `"evidence_chunk"`, `"item_error"`, `"source_evidence"`, `"excluded_entry"`, `"collection_error"`, or `"collection_status"`. See the source-specific fields for diagnostic record contents.
 
 ### `data.evidence_scope`
 
@@ -1336,6 +1343,12 @@ Status only. Included when home discovery ran. Count of directory-service accoun
 **Source:** Kangal derivation — display-history home discovery
 
 Status only. Included when home discovery ran. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Kangal derivation — home discovery
+
+Status only. Included when home discovery ran, also when the counts are 0. Counts of homes that macOS protects. `data_vaults_excluded` counts the homes with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the homes with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
 
 ### `data.display_history_homes_excluded`
 

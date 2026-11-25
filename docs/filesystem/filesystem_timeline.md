@@ -65,15 +65,22 @@ The route follows these rules:
 - If a firmlink mapping cannot be read or validated, it records the failure and
   does not suppress that Data-side path. This can cause duplicate path evidence,
   but it avoids silent loss of a unique path.
-- One side of a firmlink mapping can be missing on this Mac, for example
-  `/AppleInternal` or the logical side of `/pkg`. Then it records an issue of
-  kind `firmlink_not_present` in `source_issues`. This issue does not write a
-  `coverage_error` record and does not set `partial`. The walk still enters
-  the side that exists.
-- If macOS does not let Kangal open a directory, also as root with Full Disk
-  Access, the directory keeps its `filesystem_entry` record and gets an
+- A firmlink mapping can be missing on this Mac. One side does not exist,
+  and the other side is a directory or also does not exist. Examples are
+  `/AppleInternal`, where both sides do not exist, and the logical side of
+  `/pkg`. Then it records an issue of kind `firmlink_not_present` in
+  `source_issues`. This issue does not write a `coverage_error` record and
+  does not set `partial`. The walk still enters a side that exists. Any other
+  error on a side is a coverage error.
+- macOS does not let Kangal open some directories. Only its Apple service can
+  read a data vault. Root with Full Disk Access also cannot read some other
+  directories. Such
+  a directory keeps its `filesystem_entry` record and gets an
   `excluded_entry` record. The walk does not enter it. See
   [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+- The timeline has no records for the content of such a directory. Do not
+  use the absence of records below it as proof that it is empty. Check the
+  `excluded_entry` records before you make a conclusion about a path.
 
 Directory symlinks are not followed. The entry record keeps the symlink's own
 metadata and best-effort link text. Apple specifies that

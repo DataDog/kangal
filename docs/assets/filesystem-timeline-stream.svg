@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1040" height="820" viewBox="0 0 1040 820" role="img" aria-labelledby="title description">
   <title id="title">Filesystem timeline streaming and record flow</title>
-  <desc id="description">One shared Darwin worker reads directory metadata in getattrlistbulk batches. It normalizes each observation and streams entry observations and non-symlink coverage failures through the timeline route's capacity-64 queue. The module immediately emits filesystem entry and coverage error records. When collection ends without an error, the module emits one collection status record. Cancellation or output failure can stop the stream without that status. Back-pressure is bounded, and neither the provider nor module retains a complete filesystem catalog, file content, or disk spool.</desc>
+  <desc id="description">One shared Darwin worker reads directory metadata in getattrlistbulk batches. It normalizes each observation. It streams entry observations, non-symlink coverage failures that lose evidence, and exclusions of protected paths through the capacity-64 timeline queue. The module immediately emits filesystem entry, coverage error and excluded entry records. A protected directory gets an excluded entry, not a coverage error. When collection ends without an error, the module emits one collection status record. Cancellation or output failure can stop the stream without that status. Back-pressure is bounded, and neither the provider nor module retains a complete filesystem catalog, file content, or disk spool.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
       <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
@@ -41,7 +41,7 @@
   <path d="M520 322 L520 355" class="line"/>
   <rect x="260" y="356" width="520" height="82" class="box queue"/>
   <text x="520" y="386" text-anchor="middle" class="t">Timeline route · capacity 64</text>
-  <text x="520" y="410" text-anchor="middle" class="s">Entry observations and non-symlink coverage failures share one ordered stream</text>
+  <text x="520" y="410" text-anchor="middle" class="s">Entries, coverage failures and exclusions share one ordered stream</text>
   <text x="520" y="429" text-anchor="middle" class="s">A full queue applies measured back-pressure to the walk</text>
 
   <path d="M520 438 L520 471" class="line"/>
@@ -61,8 +61,8 @@
   <text x="180" y="689" text-anchor="middle" class="s">Use mtime, else collection time</text>
 
   <rect x="380" y="614" width="280" height="98" class="box record"/>
-  <text x="520" y="644" text-anchor="middle" class="t">coverage_error</text>
-  <text x="520" y="668" text-anchor="middle" class="s">Emit each source coverage failure</text>
+  <text x="520" y="644" text-anchor="middle" class="t">coverage_error · excluded_entry</text>
+  <text x="520" y="668" text-anchor="middle" class="s">Each coverage failure; each protected path</text>
   <text x="520" y="689" text-anchor="middle" class="s">Attach the observation when available</text>
 
   <rect x="720" y="614" width="280" height="98" class="box record"/>

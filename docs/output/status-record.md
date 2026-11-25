@@ -34,7 +34,7 @@ Each other integer field is a counter. Its suffix gives its meaning:
 | `_emitted` | The records of one kind that the module wrote. | No |
 | `_errors` | The items that failed, for example files that Kangal could not read. | Yes, above 0 |
 | `_skipped` | The items that a limit or a condition left out. | Yes, above 0 |
-| `_excluded` | The items that are absent or out of scope by design. | No |
+| `_excluded` | The items that are absent or out of scope by design. Also the paths that macOS does not let Kangal read ([Paths that macOS protects](#paths-that-macos-protects)). | No |
 | `_count` | A neutral count. | No |
 
 A measurement ends in its unit, for example `_ms` or `_bytes`. The
@@ -99,34 +99,37 @@ walk failure goes to `source_errors["filesystem"]`.
 | `symlinks_excluded` | The symbolic links that the walker did not follow, by design. |
 | `mount_boundaries_not_descended` | The mount points that the walker did not enter, by design. |
 | `firmlink_duplicates_not_descended` | The firmlink paths that the walker did not enter again, by design. |
-| `data_vaults_excluded` | The data vaults that the walker did not enter. See [Paths that macOS protects](#paths-that-macos-protects). |
-| `protected_by_macos_excluded` | The other directories that macOS protects and that the walker did not enter. See [Paths that macOS protects](#paths-that-macos-protects). |
+| `data_vaults_excluded` | The data vaults that the walker or the module did not read. See [Paths that macOS protects](#paths-that-macos-protects). |
+| `protected_by_macos_excluded` | The other paths that macOS protects and that the walker or the module did not read. See [Paths that macOS protects](#paths-that-macos-protects). |
 | `queue_capacity` | The size of the queue between the walker and the module. |
 | `backpressure_events` | The number of times that the walker waited for the module. |
 | `backpressure_duration_ms` | The total time that the walker waited for the module. |
 
 For the filesystem timeline, an issue of kind `firmlink_not_present` shows
-that one side of a `/usr/share/firmlinks` entry does not exist on this Mac.
-An example is `/AppleInternal`. The walker still walks the side that exists.
-This issue does not set `partial`.
+that a `/usr/share/firmlinks` entry is not on this Mac. One side does not
+exist, and the other side is a directory or also does not exist. An example
+is `/AppleInternal`, where both sides do not exist. The walker still walks a
+side that exists. This issue does not set `partial`. Any other error on a
+firmlink side is an issue of kind `stat`, and it sets `partial`.
 
 ## Paths that macOS protects
 
 macOS does not let root with Full Disk Access read some paths. Only an Apple
 service with a special entitlement can read them. An open or a stat of such a
 path gives EPERM (`operation not permitted`). Full Disk Access does not
-change this result. Kangal records each of these paths, but they do not set
-`partial` and do not give the Full Disk Access instruction.
+change this result. The modules below record each of these paths at the steps
+that their pages give. These paths do not set `partial`, and they do not give
+the Full Disk Access instruction.
 
 After EPERM, Kangal uses these rules:
 
 1. The entry has the `UF_DATAVAULT` file flag (`0x80`). The path is a data
    vault. Kangal reads the flag from the listing of the parent directory,
    because a stat of the path itself also gives EPERM.
-2. The entry has no `UF_DATAVAULT` flag, and Kangal runs as root with Full
-   Disk Access. The path is protected by macOS. Some paths, for example
-   `/private/var/db/lockdown`, have no flag but stop root with Full Disk
-   Access.
+2. The entry has no `UF_DATAVAULT` flag, or Kangal could not read its flags,
+   and Kangal runs as root with Full Disk Access. The path is protected by
+   macOS. Some paths, for example `/private/var/db/lockdown`, have no flag,
+   but root with Full Disk Access cannot read them.
 3. In all other cases, EPERM stays a failure and sets `partial`. Without root
    or without Full Disk Access, the usual cause is macOS privacy control.
    A run as root with Full Disk Access can fix it.
@@ -134,24 +137,38 @@ After EPERM, Kangal uses these rules:
 | Item | Data vault | Protected by macOS |
 |---|---|---|
 | Walker issue kind in `source_issues` | `data_vault` | `protected_by_macos` |
-| Status counter, in every module | `data_vaults_excluded` | `protected_by_macos_excluded` |
-| `uf_datavault` on the `excluded_entry` | `true` | `false` |
+| Status counter | `data_vaults_excluded` | `protected_by_macos_excluded` |
+| `uf_datavault` on the `excluded_entry` | `true` | `false`, or `null` when the flag is not known |
 
-Each protected path counts one time in its counter. The walker does not
-enter a protected directory. The filesystem timeline keeps the entry record
-of the directory with its metadata and writes one `excluded_entry` for it.
-The other modules that use the walker have only the counters and
-`source_issues`. A module that opens account homes writes an
-`excluded_entry` for a protected home.
+These modules use the rules:
 
-The `excluded_entry` has `read_error`, the text of the EPERM error. When
-Kangal could not read the file flags, it also has `uf_datavault_error`. Then
-`uf_datavault` is `false`, but the flag is not known.
+- each module that uses the filesystem walker;
+- each module that opens account homes and that has the two counters in its
+  status record. Its page gives the paths that it checks.
+
+These modules write each protected path as one `excluded_entry` record and
+count it one time. The counters are present also when they are 0. The walker
+does not enter a protected directory. The filesystem timeline also keeps the
+entry record of the directory with its metadata.
+
+The `excluded_entry` record has these fields:
+
+- `read_error`: the text of the EPERM error. A module can add the step that
+  failed before the text, as `<stage>: <error>`, for example `open: ...`.
+- `uf_datavault`: the flag. It is `null` when Kangal could not read the file
+  flags.
+- `uf_datavault_error`: the reason that Kangal could not read the file flags.
+  It is present only then.
+- `file`: the [file metadata object](record-schema.md#file-metadata-object)
+  of the path, when Kangal did a stat of the path before the EPERM.
+
+When EPERM stays a failure and Kangal could not read the file flags, the
+failure record also has `uf_datavault_error`.
 
 An Endpoint Security (EDR) product that blocks a read also gives EPERM. For
 root with Full Disk Access, Kangal then records the path as protected by
-macOS, with `uf_datavault: false`. Compare these paths with the EDR policy of
-the host before you accept this label.
+macOS. Compare these paths with the EDR policy of the host before you accept
+this label.
 
 [What Kangal covers](coverage.md#filesystem-walker) lists protected paths
 that a live collection cannot read.

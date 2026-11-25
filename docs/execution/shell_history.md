@@ -38,7 +38,7 @@ One record for each path that the module does not read by design. The path is a 
 
 A home that macOS protects is also excluded. When the open of a home gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault: its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it" and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS: its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it" and it counts in `protected_by_macos_excluded`.
 
-For example, `/var/db/lockdown` (`_usbmuxd`) has no flag but stops root with Full Disk Access. The EPERM can come from the open of the home or of its parent directory. The record has `data.uf_datavault`, `data.read_error` and the accounts of the home in `username` and `data.account_names`. When Kangal could not read the file flags, the record also has `data.uf_datavault_error`. In all other cases, EPERM on a home is a read error and sets `partial`. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time and closes it at once. If that open fails for any reason, Kangal does not have confirmed Full Disk Access.
+For example, `/var/db/lockdown` (`_usbmuxd`) has no flag but stops root with Full Disk Access. The EPERM can come from the stat or the open of the home, or from the open of its parent directory. The record has `data.uf_datavault`, `data.read_error`, `data.skip_reason` and the accounts of the home in `username` and `data.account_names`. When Kangal did a stat of the home before the EPERM, the record also has `data.file`. When Kangal could not read the file flags, the record has `data.uf_datavault_error`, and `data.uf_datavault` is `null`. In all other cases, EPERM on a home is a read error and sets `partial`. The `history_file` record of that home then also has `data.uf_datavault_error` when Kangal could not read the file flags. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time and closes it at once. If that open fails for any reason, Kangal does not have confirmed Full Disk Access.
 
 ### `collection_error`
 
@@ -105,13 +105,13 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 **Source:** Directory Services account name
 
-Account that has the home that Kangal inspects. On the `excluded_entry` record of a home that does not exist or of a home that macOS protects, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
+Account that has the home that Kangal inspects. Some `excluded_entry` records are for a home that does not exist or for a home that macOS protects. On these records, it is the one account that has the home. It is empty when multiple accounts share one home. One selected account would then be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
 
 ### `data.account_names`
 
 **Source:** Directory Services account names
 
-Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records, and on the `excluded_entry` record of a home that does not exist or of a home that macOS protects. Use this field when `username` is empty because a home is shared.
+Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records. Also present on the `excluded_entry` record of a home that does not exist or that macOS protects. Use this field when `username` is empty because a home is shared.
 
 ### `collected`
 
@@ -177,7 +177,7 @@ Normally the absolute path to the file or diagnostic source represented by the r
 
 **Source:** Filesystem — `fstat` of the read descriptor, or `fstatat` without following a link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` only when Kangal read the whole file. After a read that failed partway, the prefix hash is only in `data.sha1`. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. Not present when the source could not be statted.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` only when Kangal read the whole file. After a read that failed partway, the prefix hash is only in `data.sha1`. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. On the `excluded_entry` record of a home that macOS protects, it is the `fstatat` of the home (source `fstatat`). Not present when the source could not be statted.
 
 ### `data.sha1`
 
@@ -277,7 +277,7 @@ The `collection_status` record counts these sources in [`integrity_errors`](#dat
 
 **Source:** Derived — acquisition result
 
-One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `read_error`, or `integrity_mismatch`. Use it with `file.object_type` and `read_error` to distinguish policy from access failure.
+One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `read_error`, or `integrity_mismatch`. Use it with `file.object_type` and `read_error` to distinguish policy from access failure. On the `excluded_entry` record of a home that macOS protects, it is the step that gave EPERM: `open_error` or `stat_error`.
 
 ### `data.command`
 

@@ -50,6 +50,12 @@ A source failed. Kangal emits one record for each failed source. `data.source` i
 
 A failed `profiles` command that printed plist output is not a failed source. Kangal parses the output, and the status `source_errors["profiles"]` has the error.
 
+### `excluded_entry`
+
+A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record has `data.path` (the home), `data.read_error` (`lstat: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+
 ### `collection_status`
 
 The last record of the run. It uses the [standard status fields](../output/status-record.md).
@@ -68,6 +74,7 @@ This module adds:
 - `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
 - `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
 - `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
@@ -125,7 +132,7 @@ For **file**, **hook**, and **managed_script** records: file birth time when ava
 
 **Source:** Derived
 
-One of: `file`, `hook`, `managed_script`, `profile_payload`, `profiles_output`, `collection_error`, `collection_status`.
+One of: `file`, `hook`, `managed_script`, `profile_payload`, `profiles_output`, `excluded_entry`, `collection_error`, `collection_status`.
 
 **collection_status conditions**
 
@@ -170,7 +177,7 @@ The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quote
 
 **Source:** Derived
 
-The path `/Users` or `/usr/bin/profiles`. Included only on `collection_error` records for `/Users` and `profiles`.
+The path `/Users` or `/usr/bin/profiles`. Included on `collection_error` records for `/Users` and `profiles`. On an `excluded_entry` record, the home that macOS protects.
 
 ### `username`
 
@@ -182,7 +189,7 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner. For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: empty string (collection is host-wide, not tied to a single preference file owner).
+For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner. For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths. For an **excluded_entry** record: the account of the home, when the directory service gives one. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: empty string (collection is host-wide, not tied to a single preference file owner).
 
 ---
 
@@ -772,6 +779,8 @@ The file and hook excerpts are not from that run.
     "evidence_partial_emitted": 35,
     "accounts_excluded": 81,
     "homes_excluded": 2,
+    "data_vaults_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "source_issue_count": 37,
     "source_issues": [
       {"kind": "shared_home", "path": "/var/root", "account": "daemon", "error": "another account uses this home, so Kangal collects it once, for that account, and not again for daemon"},

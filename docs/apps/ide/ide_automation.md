@@ -22,6 +22,10 @@ Kangal collects `hooks.json` and `tasks.json` candidates from user homes within 
 
 Each candidate record describes one discovered `hooks.json` or `tasks.json` entry. Readable files include the content that Kangal keeps.
 
+### `excluded_entry`
+
+One directory that macOS protects. The shared walker did not enter it. `data.path` and `source_path` are its path. `data.reason` tells why. The record also has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial. See [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects).
+
 ### `collection_error`
 
 One failed stage of the filesystem stream of this module. `data.source` is `filesystem`. `data.error` starts with the stage. `acquire:` shows that the module cannot get its filesystem stream. `consume:` shows that the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
@@ -35,7 +39,7 @@ The module writes the standard [status record](../../output/status-record.md) as
 This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path counts one time and is also in `source_issues`. They do not set `partial`. See [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects).
+- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path has one `excluded_entry` record, counts one time and is also in `source_issues`. They do not set `partial`. See [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects).
 - `candidates_count`: candidates that the module started to process.
 - `evidence_emitted`: candidate records written.
 - `observation_errors`: candidates with an observation error.
@@ -413,7 +417,7 @@ Present only with `integrity_issues`, when the `fstat` after the read succeeds. 
 
 **Source:** Derived
 
-`collection_error` or `collection_status`.
+`excluded_entry`, `collection_error` or `collection_status`.
 
 **Candidate evidence conditions**
 

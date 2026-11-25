@@ -35,7 +35,7 @@ One `.git` candidate that could not be resolved. Its timestamp is a missing-time
 
 ### `excluded_entry`
 
-One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` tells why the module left it out. The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
+One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` tells why the module left it out. A directory that macOS protects also gets an `excluded_entry` record, counted in `data_vaults_excluded` or `protected_by_macos_excluded`. Its `data.path` is the protected directory. It has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
 
 ### `collection_error`
 
@@ -50,7 +50,7 @@ The module writes the standard [status record](../output/status-record.md) as it
 This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path counts one time and is also in `source_issues`. They do not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path has one `excluded_entry` record, counts one time and is also in `source_issues`. They do not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 - `candidates_count`: `.git` candidates that the module started to process.
 - `evidence_emitted`: `repository`, `hook` and `repo_resolve_error` records written.
 - `repositories_emitted`, `hooks_emitted`: records written of each kind.

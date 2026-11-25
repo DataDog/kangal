@@ -36,7 +36,7 @@ The module does not copy a component file larger than 8 MiB, and the scope is `m
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status and errors use `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind, except status, errors and excluded entries use `record_kind`. Run-level `collection_meta` records are separate.
 
 ### `tcc_grant`
 
@@ -54,6 +54,22 @@ The result for one scope. Once per scope, after its rows.
 
 A source that failed as a whole: a database, `dscl` or the `/Users` listing. For a database, right after its `tcc_scope_outcome`. For `dscl` and `/Users`, before the first scope. The record has the standard shape: `source`, `error` and `path`. `source` is the `source_errors` key: the database path, `dscl` or `/Users`. For a user database, `username` is the scope account name.
 
+### `excluded_entry`
+
+A home or a database that macOS protects. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in these steps:
+
+- The no-follow `lstat` of a home in the shared home discovery. `data.path` is the home.
+- The no-follow walk of a home before the module opens its database. `data.path` is the path that the walk error names: the home or one of its parent directories.
+- The first `lstat` of a database (stage `lstat`), or the read of a database (the stage is the failure phase, `stage`). `data.path` is the database, or the path that the error names. For a user database, `data.path` is the home when Kangal cannot read the file flags of the entry and the home has the `UF_DATAVAULT` flag.
+
+A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record has `data.read_error` (`<stage>: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. After a read failure, the record also has `data.file`, the [file metadata object](../output/record-schema.md#file-metadata-object) of the database from its first `lstat`. `username` is the account of the home or the scope, when there is one.
+
+A home record comes before the first scope. A database record comes right after the `tcc_scope_outcome` of its scope, which has `scope_state` `protected_by_macos`. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no source issue.
+
+In all other cases, EPERM stays a failure and sets `partial`. A home stays a `home_unreadable` issue. A database scope stays `blocked` or `malformed` with a `collection_error` record. That record also has `data.uf_datavault_error` when Kangal could not read the file flags.
+
 ### `collection_status`
 
 The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields.
@@ -63,10 +79,11 @@ This module adds:
 - the scope counts: `scope_count`, `scopes_read_count`, `scopes_partial_errors`, `scopes_blocked_errors`, `scopes_malformed_errors`, `scopes_symlink_refused_skipped`, `scopes_non_regular_refused_skipped`, `scopes_integrity_refused_skipped`, `scopes_interrupted_skipped` and `artifacts_excluded`
 - the row counts: `grants_emitted`, `table_rows_emitted` and `rows_skipped`
 - the home discovery counts: `accounts_excluded` and `homes_excluded`
+- the counts of paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`
 
-The Field reference describes each counter. A scope that is neither `read` nor `absent` adds to an `_errors` or `_skipped` counter, so it sets `partial`.
+The Field reference describes each counter. A scope that is neither `read`, `absent` nor `protected_by_macos` adds to an `_errors` or `_skipped` counter, so it sets `partial`.
 
-Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists. If `partial` is `true`, check the `scopes_*` counters, `source_errors` and `source_issues`. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing.
+Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read every scope that exists, except the paths that macOS protects. If `partial` is `true`, check the `scopes_*` counters, `source_errors` and `source_issues`. If `termination` is `cancelled` or `failed`, the run ended early. A `collection_error` record names each failed database, a failed `dscl` source, or an unreadable `/Users` listing.
 
 The keys of `source_errors` are:
 
@@ -85,7 +102,7 @@ Each `source_issues` entry is one home discovery issue. A record with `evidence_
 | `shared_home` | Several accounts share one home. Each other account has one issue. The `path` is the home as discovery gives it. The `account` gives the account name when it is known. The `error` text names the account. | No |
 | `home_symlink` | A directory-service home that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
 | `home_not_directory` | A directory-service home that is not a directory, for example `/dev/null`. The module does not collect its database. | Yes |
-| `home_unreadable` | A directory-service home that the no-follow walk could not read. The `error` text holds the walk error. The module does not collect its database. | Yes |
+| `home_unreadable` | A directory-service home that the no-follow walk could not read. The `error` text holds the walk error. The module does not collect its database. A home that macOS protects is an [`excluded_entry`](#excluded_entry) record instead. | Yes |
 | `unlisted_home_symlink` | A `/Users` folder that is a symbolic link. The module does not follow it and does not collect its database. | Yes |
 
 The module counts `/Users/Shared` and entries that are neither a directory nor a symbolic link only in `homes_excluded`. It counts an account without a usable home only in `accounts_excluded`.
@@ -333,7 +350,7 @@ TCC rows: `true` when a cell was truncated or a column name was replaced.
 
 **Source:** `fstatat` of the database file
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, with source `fstatat`. On TCC rows. On a scope outcome, only when the database file itself is a symbolic link: the object of the link, with `symlink_target` (the `readlink` text) or `symlink_target_error`. The module does not follow the link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, with source `fstatat`. On TCC rows. On a scope outcome, only when the database file itself is a symbolic link: the object of the link, with `symlink_target` (the `readlink` text) or `symlink_target_error`. The module does not follow the link. On an `excluded_entry` record of a database that macOS protects after a read failure, the object from the first `lstat`.
 
 ### `data.acquisition`
 
@@ -352,7 +369,7 @@ The staged copy is not an atomic snapshot. A concurrent writer can change it dur
 `acquisition` is absent when the module did not start to read the files. This happens in these cases:
 
 - The scope is `absent`.
-- The first `lstat` fails, and the scope is `blocked`.
+- The first `lstat` fails, and the scope is `blocked` or `protected_by_macos`.
 - The database file is a symbolic link or not a regular file.
 - Cancellation comes before the first `lstat`.
 
@@ -508,7 +525,7 @@ TCC grants only: `bundle_id` (0), `absolute_path` (1), or `unmapped (client_type
 
 **Source:** Derived
 
-Complete database path on a scope outcome or database error. A discovery error uses `/usr/bin/dscl` or `/Users`.
+Complete database path on a scope outcome or database error. A discovery error uses `/usr/bin/dscl` or `/Users`. On an `excluded_entry` record, the path that macOS protects.
 
 ### `data.scope_state`
 
@@ -527,8 +544,9 @@ The `scope_state` values are:
 - `non_regular_refused`: a component is not a regular file.
 - `integrity_refused`: a file changed identity during staging.
 - `interrupted`: the run was cancelled.
+- `protected_by_macos`: the first `lstat` or the read gave EPERM, and macOS protects the database (see [`excluded_entry`](#excluded_entry)). `errors` keeps the error text.
 
-A scope in the `blocked`, `malformed` or refused state also gets a `collection_error` record. An `interrupted` scope gets one when a read error came first. The `read`, `partial` and `absent` states get none.
+A scope in the `blocked`, `malformed` or refused state also gets a `collection_error` record. An `interrupted` scope gets one when a read error came first. The `read`, `partial` and `absent` states get none. A `protected_by_macos` scope gets an `excluded_entry` record and no `collection_error` record.
 
 ### `data.grants_emitted`
 
@@ -612,7 +630,7 @@ Scope outcome: Every error for the scope. Present when there is one. Examples ar
 
 **Source:** Derived
 
-`collection_status` or `collection_error`.
+`collection_status`, `collection_error` or `excluded_entry`.
 
 ### `data.source`
 
@@ -697,6 +715,30 @@ Status: Accounts that are not homes. These accounts have no home value, a `/var/
 **Source:** `/Users` listing
 
 Status: `/Users/Shared` and `/Users` entries that are neither a directory nor a symbolic link. Always present. It does not set `partial`.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Derived — home discovery and database reads
+
+Status only. Counts of homes and databases that macOS protects. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. Always present. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
+
+### `data.read_error`
+
+**Source:** Derived
+
+Excluded entry: the EPERM error of the protected path, as `<stage>: <error>`.
+
+### `data.uf_datavault`
+
+**Source:** File flags from the listing of the parent directory
+
+Excluded entry: `true` when the path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags after EPERM. Included on an `excluded_entry` record, and on a database `collection_error` record, only when the flags lookup failed.
 
 ## Join with sudo_history
 
@@ -1003,10 +1045,12 @@ The records below are anonymised live output. They come from a root run with Ful
   "data": {
     "accounts_excluded": 86,
     "artifacts_excluded": 50,
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 0,
     "grants_emitted": 170,
     "homes_excluded": 2,
     "partial": false,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 226,
     "rows_skipped": 0,

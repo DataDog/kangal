@@ -295,7 +295,7 @@ On a `jsonl_file` record when Kangal could not open the file, or the file change
 
 **Source:** Kangal
 
-On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a home that macOS protects also has `read_error`, the error of the stat or of the open, and `uf_datavault`. It has `uf_datavault_error` when Kangal could not read the file flags.
+On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a home that macOS protects also has `read_error` and `uf_datavault`. `read_error` is `<stage>: <error>`, where the stage is `lstat` or `open`. After a failed open, the record also has `file`, the [file metadata object](../../output/record-schema.md#file-metadata-object) of the `lstat` of the home. When Kangal could not read the file flags, the record has `uf_datavault_error`, and `uf_datavault` is `null`. When EPERM on a home stays a failure, its `collection_error` record has `uf_datavault_error` if Kangal could not read the file flags.
 
 ### `data.accounts_excluded`
 
@@ -313,7 +313,7 @@ Entries of `/Users` that are not homes, such as `Shared`. They do not set `parti
 
 **Source:** Derived
 
-The homes that Kangal scanned.
+The homes that Kangal opened and scanned. A home that Kangal could not open, or that macOS protects, is not in this count.
 
 ### `data.codex_homes_count`
 

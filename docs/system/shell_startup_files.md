@@ -43,6 +43,10 @@ Each failure also has an entry in the status `source_errors`.
 
 A startup directory that is a symbolic link to a file or to no file. A shell does not read such a link as a directory, so Kangal leaves it out by design. The record has `path` and `reason`. It does not set `partial`.
 
+A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record has `path` (the home), `read_error` (`lstat: <error>`) and `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+
 ### `collection_status`
 
 The last record of each run uses the standard fields of the [status record](../output/status-record.md).
@@ -50,7 +54,7 @@ The last record of each run uses the standard fields of the [status record](../o
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
 - Scanned sets: `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`.
-- Home discovery counters: `accounts_excluded` and `homes_excluded`.
+- Home discovery counters: `accounts_excluded`, `homes_excluded`, `data_vaults_excluded` and `protected_by_macos_excluded`.
 - Scan counters: `homes_scanned_count`, `system_roots_scanned_count`, `dirs_scanned_count`, `subdirs_recursed_count`, `symlinks_count`, `symlink_dirs_followed_count` and `non_regular_files_count`.
 - Emission counters: `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted` and `error_records_emitted`.
 - Exclusion and skip counters: `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_excluded`, `symlink_dirs_excluded`, `depth_limit_skipped`, `files_excluded` and `truncated_files_skipped`.
@@ -129,7 +133,7 @@ For a path, the text starts with the stage:
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Candidate or referenced path. On a `collection_error` record, the failed path. On an `excluded_entry` record, the directory link.
+Candidate or referenced path. On a `collection_error` record, the failed path. On an `excluded_entry` record, the directory link or the home that macOS protects.
 
 ### `data.canonical_source_path`
 
@@ -384,6 +388,12 @@ Status only. Included when this run discovers the homes. Count of directory-serv
 **Source:** Kangal derivation — home discovery
 
 Status only. Included when this run discovers the homes. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Kangal derivation — home discovery
+
+Status only. Included when this run discovers the homes, also when the counts are 0. Counts of homes that macOS protects. `data_vaults_excluded` counts the homes with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the homes with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
 
 ### `data.system_roots_scanned_count`
 

@@ -7,5 +7,6 @@ Access. When macOS stops a read, the module writes the failure to its
 `collection_status` record. See [Status record](../output/status-record.md).
 
 macOS does not let root with Full Disk Access read data vaults and some other
-paths. Kangal records these paths, but they do not make the run partial. See
+paths. Some modules record these paths with the rules in
 [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+These paths do not make the run partial.

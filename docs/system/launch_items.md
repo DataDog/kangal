@@ -39,6 +39,17 @@ One record for each failed source. Collection continues with the other sources. 
 
 One record for each scan directory that does not exist. Most homes have no `Library/LaunchAgents` directory. No evidence is missing. `data.path` gives the directory, and `data.reason` is `absent`. The record uses the collection time as `event_time`.
 
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in two steps:
+
+- The no-follow `lstat` of a home in home discovery. `data.path` is the home, and `data.read_error` is `lstat: <error>`.
+- The listing of a scan directory. `data.path` is the directory, and `data.read_error` is `list: <error>`. When Kangal cannot read the file flags of the directory and the home has the `UF_DATAVAULT` flag, `data.path` is the home.
+
+A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue.
+
+In all other cases, EPERM stays a failure and sets `partial`. A home stays a `home_unreadable` issue. A scan directory stays a `collection_error` record, which also has `data.uf_datavault_error` when Kangal could not read the file flags.
+
 ### `collection_status`
 
 The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
@@ -50,6 +61,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `plist_unparsed_count`: item records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
 - `plist_truncated_skipped`: item records with `evidence_partial` for a plist that is cut at 8 MiB. Each one is also a `file_truncated` issue in `source_issues`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and scan directories that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 `source_errors` has one entry for each failed source, keyed by its `data.source`.
 
@@ -107,7 +119,7 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-For a file outside any home, the file owner (`data.file.owner_user`). Empty on `collection_error`, `excluded_entry` and `collection_status` records.
+For a file outside any home, the file owner (`data.file.owner_user`). Empty on `collection_error`, `excluded_entry` and `collection_status` records. One exception: the `excluded_entry` record of a home or per-user directory that macOS protects has the account of the home.
 
 ### `data.record_kind`
 
@@ -157,13 +169,31 @@ Status query domain: `system` or `gui/<uid>`. Empty for a global agent without a
 
 **Source:** Filesystem
 
-Plist path. On a `collection_error` record other than `dscl`, the path of the failed source. On an `excluded_entry` record, the scan directory that does not exist.
+Plist path. On a `collection_error` record other than `dscl`, the path of the failed source. On an `excluded_entry` record, the scan directory that does not exist, or the home or scan directory that macOS protects.
 
 ### `data.reason`
 
 **Source:** Derived
 
-Why Kangal excluded the path: `absent` (the scan directory does not exist). Included only on `excluded_entry` records.
+Why Kangal excluded the path: `absent` (the scan directory does not exist), or one of the two reasons of a path that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. Included only on `excluded_entry` records of such a path. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a `collection_error` record after EPERM, only when the flags lookup failed.
 
 ### `data.autorun`
 
@@ -563,6 +593,8 @@ This example shows the record structure. Live-test notes for this example are no
     "plist_truncated_skipped": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
+    "data_vaults_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "evidence_partial_emitted": 0,
     "source_issue_count": 0,
     "source_errors": {
