@@ -399,41 +399,15 @@ func TestReadKeychainSearchListFailuresKeepEvidence(t *testing.T) {
 			t.Errorf("preferences_present = %v, want no value", present)
 		}
 	})
-	t.Run("file above the read limit keeps a prefix and the whole SHA-1", func(t *testing.T) {
+	t.Run("large file that does not decode keeps all bytes", func(t *testing.T) {
 		home := keychainTestHome(t)
 		path := filepath.Join(home, "Library", "Preferences", keychainPreferencesName)
-		raw := []byte(strings.Repeat("a", pluginPlistLimit+1))
+		raw := []byte(strings.Repeat("a", 9<<20))
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatalf("write: %v", err)
 		}
 		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
-		if !strings.HasPrefix(list.Error, "read limit: ") || list.Data["preferences_truncated"] != true || list.Data["evidence_partial"] != true || list.Data["skip_reason"] == nil {
-			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
-		}
-		// The read was complete: the limit is not a read failure.
-		if _, ok := list.Data["read_error"]; ok {
-			t.Errorf("read_error = %v, want none", list.Data["read_error"])
-		}
-		if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) || list.Data["preferences_file_size"] != int64(len(raw)) {
-			t.Errorf("sha1/length/size = %v/%v/%v, want the whole file", list.Data["preferences_sha1"], list.Data["preferences_original_length"], list.Data["preferences_file_size"])
-		}
-		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(raw[:pluginPlistLimit]) {
-			t.Errorf("preferences_base64 is not the first %d bytes", pluginPlistLimit)
-		}
-		file, _ := list.Data["file"].(map[string]any)
-		if file["sha1"] != sha1Sum(raw) {
-			t.Errorf("file sha1 = %v", file["sha1"])
-		}
-	})
-	t.Run("file at the read limit is not truncated", func(t *testing.T) {
-		home := keychainTestHome(t)
-		path := filepath.Join(home, "Library", "Preferences", keychainPreferencesName)
-		raw := []byte(strings.Repeat("a", pluginPlistLimit))
-		if err := os.WriteFile(path, raw, 0o600); err != nil {
-			t.Fatalf("write: %v", err)
-		}
-		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
-		if !strings.HasPrefix(list.Error, "decode: ") || list.Data["preferences_truncated"] != nil || list.Data["evidence_partial"] != nil {
+		if !strings.HasPrefix(list.Error, "decode: ") || list.Data["parse_error"] == nil || list.Data["evidence_partial"] != nil || list.Data["preferences_truncated"] != nil {
 			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
 		}
 		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(raw) || list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
@@ -646,39 +620,32 @@ func TestReadKeychainPreferencesReadFailure(t *testing.T) {
 		t.Errorf("file = %#v, want the stat without sha1", file)
 	}
 
-	t.Run("over the read limit", func(t *testing.T) {
-		kept := []byte(strings.Repeat("a", pluginPlistLimit))
-		list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
-		list.readPreferences(t.Context(), io.MultiReader(strings.NewReader(string(kept)+"tail"), iotest.ErrReader(readErr)), info)
-		if !strings.HasPrefix(list.Error, "read: ") || list.Data["skip_reason"] == nil || list.Data["preferences_file_size"] != info.Size() || list.Data["preferences_truncated"] != true {
-			t.Fatalf("Error = %q, data keys = %v", list.Error, keychainTestKeys(list.Data))
-		}
-		if list.Data["preferences_base64"] != base64.StdEncoding.EncodeToString(kept) || list.Data["preferences_prefix_sha1"] != sha1Sum(kept) {
-			t.Errorf("kept bytes or prefix SHA-1 differ from the first %d bytes", pluginPlistLimit)
-		}
-		for _, key := range []string{"preferences_sha1", "preferences_original_length"} {
-			if _, ok := list.Data[key]; ok {
-				t.Errorf("%s = %v, want no value after a read failure", key, list.Data[key])
-			}
-		}
-	})
 }
 
-// TestReadKeychainPreferencesLengthIsTheHashedStream checks that, for a file
-// over the read limit, preferences_original_length counts the bytes that
-// Kangal hashed, also when they differ from the fstat size.
-func TestReadKeychainPreferencesLengthIsTheHashedStream(t *testing.T) {
+// TestReadKeychainSearchListDecodesLargeFile checks that Kangal reads and
+// decodes the whole preferences file, also above 8 MiB (no size cap, D11).
+func TestReadKeychainSearchListDecodesLargeFile(t *testing.T) {
 	home := keychainTestHome(t)
-	path := writeKeychainPreferences(t, home, "")
-	info, err := os.Stat(path)
+	padding := strings.Repeat("p", 9<<20)
+	path := writeKeychainPreferences(t, home, "<key>DLDBSearchList</key><array>"+keychainTestEntry("/tmp/large.keychain")+"</array><key>Padding</key><string>"+padding+"</string>")
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("stat: %v", err)
+		t.Fatalf("read: %v", err)
 	}
-	stream := []byte(strings.Repeat("a", pluginPlistLimit+10))
-	list := keychainSearchList{Owner: keychainTestOwner(home), Path: path, Data: map[string]any{}}
-	list.readPreferences(t.Context(), strings.NewReader(string(stream)), info)
-	if list.Data["preferences_original_length"] != len(stream) || list.Data["preferences_sha1"] != sha1Sum(stream) || list.Data["preferences_file_size"] != info.Size() {
-		t.Errorf("length/sha1/size = %v/%v/%v, want %d bytes hashed and the fstat size %d", list.Data["preferences_original_length"], list.Data["preferences_sha1"], list.Data["preferences_file_size"], len(stream), info.Size())
+	list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
+	if list.Error != "" || list.Data["evidence_partial"] != nil || len(list.Paths) != 1 || list.Paths[0] != "/tmp/large.keychain" {
+		t.Fatalf("Error = %q, Paths = %q, data keys = %v", list.Error, list.Paths, keychainTestKeys(list.Data))
+	}
+	if prefs, _ := list.Data["preferences"].(map[string]any); prefs["Padding"] != padding {
+		t.Errorf("preferences lost the large value")
+	}
+	if list.Data["preferences_sha1"] != sha1Sum(raw) || list.Data["preferences_original_length"] != len(raw) {
+		t.Errorf("sha1/length = %v/%v, want the whole file", list.Data["preferences_sha1"], list.Data["preferences_original_length"])
+	}
+	for _, key := range []string{"preferences_truncated", "preferences_base64", "skip_reason", "preferences_file_size", "read_error"} {
+		if _, ok := list.Data[key]; ok {
+			t.Errorf("%s = %v, want no value", key, list.Data[key])
+		}
 	}
 }
 

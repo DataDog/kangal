@@ -22,7 +22,7 @@ For each user, Kangal also reads the configured keychain search list from `~/Lib
 
 ### `search_list`
 
-Kangal writes one `search_list` record for each user, with the keychain search list from `com.apple.security.plist` (see [Configured search list](#configured-search-list)). A read failure gives `read_error`, a decode failure gives `parse_error`, and a file larger than the read limit gives `preferences_truncated`.
+Kangal writes one `search_list` record for each user, with the keychain search list from `com.apple.security.plist` (see [Configured search list](#configured-search-list)). A read failure gives `read_error` and `preferences_truncated`, and a decode failure gives `parse_error`.
 
 ### `keychain_item`
 
@@ -76,7 +76,7 @@ This module adds:
 - the query result: `stores_queried_count`, `store_errors`, `class_queries_attempted_count`, `class_queries_succeeded_count`, `class_queries_empty_count`, `class_query_errors`, `conversion_errors` and `class_outcomes`
 - the record count: `items_emitted`
 
-Each failed class query, failed discovery item, attribute-conversion issue and store integrity issue is also a `source_issues` entry. The kinds are `class_query`, the discovery stage (for example `store_validation`), `attribute_conversion` and `source_integrity`. A search list that Kangal cannot read or decode, or whose file is larger than the read limit, is a `configured_search_list` entry with the preferences file as its path.
+Each failed class query, failed discovery item, attribute-conversion issue and store integrity issue is also a `source_issues` entry. The kinds are `class_query`, the discovery stage (for example `store_validation`), `attribute_conversion` and `source_integrity`. A search list that Kangal cannot read or decode is a `configured_search_list` entry with the preferences file as its path.
 
 The Field reference below describes each field.
 
@@ -107,13 +107,12 @@ The source of these rules is a test on macOS 26 by the Kangal developers. The te
 
 Kangal does not follow symbolic links in any path component of the file path. A symbolic link is a `read_error`, with `symlink_component_path` and `symlink_target`. A file that is absent is not an error.
 
-A file that Kangal cannot read or decode increases `search_list_errors`, which sets `partial`. A file larger than the read limit of 8 MiB also increases `search_list_errors`. The record then keeps the bytes that Kangal read, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
+Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A file that Kangal cannot read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
 
 Kangal and Security.framework can give different lists in these conditions:
 
 - **Symbolic link:** Security.framework follows a symbolic link to the file or to a folder in its path. Kangal uses no configured entry from that file.
 - **File that does not decode, or a file at a folder position in the path:** Security.framework uses its default list. Kangal uses no configured entry for that user.
-- **File larger than the read limit:** Kangal does not decode the file and uses no configured entry from it. The list of Security.framework can contain entries from that file.
 - **GUID text:** Security.framework also accepts some GUID text that is not canonical, for example a `+` sign, a `0x` prefix, or no hyphen between the last two groups. Kangal lists these entries in `invalid_entries` and does not use them.
 - **Symbolic links in entry paths:** Security.framework shows the path after it resolves symbolic links, for example `/private/tmp/a.keychain` for `/tmp/a.keychain`. Kangal keeps the configured path in `resolved_path`. The item records of the store give the resolved file.
 
@@ -169,7 +168,7 @@ On `search_list` records with `preferences_present: false`: the first path, from
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the decoded root dictionary with all source keys, for example `DLDBSearchList` and `DefaultKeychain`, and unknown keys. A value that JSON cannot hold is a stand-in: a data value is base64 text, and a NaN or infinite real is text. A date is text in the RFC 3339 form, in UTC. `preferences_values` describes each stand-in, and each date outside years 0–9999. The record does not have this field when the file is absent or larger than the read limit. It also does not have it when Kangal cannot read or decode the file.
+On `search_list` records: the decoded root dictionary with all source keys, for example `DLDBSearchList` and `DefaultKeychain`, and unknown keys. A value that JSON cannot hold is a stand-in: a data value is base64 text, and a NaN or infinite real is text. A date is text in the RFC 3339 form, in UTC. `preferences_values` describes each stand-in, and each date outside years 0–9999. The record does not have this field when the file is absent, or when Kangal cannot read or decode the file.
 
 ### `data.preferences_values`
 
@@ -187,7 +186,7 @@ On `search_list` records: the SHA-1 of the whole file. The record does not have 
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records after a failure while Kangal reads the open file: the SHA-1 of the bytes that Kangal kept (no more than the read limit). It is not the SHA-1 of the whole file.
+On `search_list` records after a failure while Kangal reads the open file: the SHA-1 of the bytes that Kangal read before the failure. It is not the SHA-1 of the whole file.
 
 ### `data.preferences_original_length`
 
@@ -199,7 +198,7 @@ On `search_list` records: the length of the whole file in bytes, as Kangal read 
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, when a read fails, when the file is larger than the read limit, or when `plist_normalized` is true.
+On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, when a read fails, or when `plist_normalized` is true.
 
 ### `data.parse_error`
 
@@ -217,22 +216,7 @@ On `search_list` records: true when the file decoded only after Kangal repaired 
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: true when the record keeps only part of the file, with `evidence_partial: true`. This occurs in two conditions:
-
-- The file is larger than the read limit of 8 MiB. `preferences_base64` has the first 8 MiB, and `skip_reason` gives the limit. `preferences_sha1` and `preferences_original_length` describe the whole file. Kangal does not decode the file. The record has no `read_error`, because the read was complete.
-- A read fails. `preferences_base64` has the bytes that Kangal kept (no more than the read limit), and `preferences_prefix_sha1` is their SHA-1. The record has `read_error`. When Kangal read more than the read limit before the failure, the record also has `skip_reason` and `preferences_file_size`.
-
-### `data.preferences_file_size`
-
-**Source:** `com.apple.security.plist`
-
-On `search_list` records for a file larger than the read limit: the file size in bytes from `fstat`. `preferences_original_length` is the number of bytes that Kangal read and hashed. The two values are different only when the file changed during the read. After a read failure, the record does not have `preferences_original_length`.
-
-### `data.skip_reason`
-
-**Source:** Derived
-
-On `search_list` records for a file larger than the read limit: the reason that Kangal did not decode the file, with the limit in bytes.
+On `search_list` records: true when a read fails, so the record keeps only part of the file. `preferences_base64` has the bytes that Kangal read before the failure, and `preferences_prefix_sha1` is their SHA-1. The record also has `read_error` and `evidence_partial: true`.
 
 ### `data.symlink_component_path`
 
@@ -250,7 +234,7 @@ On `search_list` records: the target of that symbolic link.
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: `preferences` when the entries come from `DLDBSearchList`, or `default` when Security.framework uses its default list. `search_list_default_reason` gives the reason for `default`. The record does not have this field when Kangal cannot read or decode the file, or when the file is larger than the read limit. Then Kangal does not know the list, and the record also does not have `search_list_entries`.
+On `search_list` records: `preferences` when the entries come from `DLDBSearchList`, or `default` when Security.framework uses its default list. `search_list_default_reason` gives the reason for `default`. The record does not have this field when Kangal cannot read or decode the file. Then Kangal does not know the list, and the record also does not have `search_list_entries`.
 
 ### `data.search_list_default_reason`
 
@@ -577,7 +561,7 @@ Error text on `class_query` records.
 
 **Source:** Derived
 
-`true` on a record that keeps only part of its evidence: a `keychain_item` record with an attribute-conversion issue, a `class_query` record and a `discovery_issue` record. Each such record sets `partial` on the status. On a `search_list` record: Kangal could not open or read the preferences file, or the file is larger than the read limit. A `search_list` record with a `parse_error` keeps the whole file, so it does not have `evidence_partial`. `search_list_errors` sets `partial` for these records.
+`true` on a record that keeps only part of its evidence: a `keychain_item` record with an attribute-conversion issue, a `class_query` record and a `discovery_issue` record. Each such record sets `partial` on the status. On a `search_list` record: Kangal could not open or read the preferences file. A `search_list` record with a `parse_error` keeps the whole file, so it does not have `evidence_partial`. `search_list_errors` sets `partial` for these records.
 
 ### `data.message`
 
@@ -679,7 +663,7 @@ Users whose search list Kangal read, or whose preferences file is absent.
 
 **Source:** Security.framework attributes or source-store observation
 
-Users whose `com.apple.security.plist` Kangal could not read or decode, or is larger than the read limit. A value above 0 sets `partial`.
+Users whose `com.apple.security.plist` Kangal could not read or decode. A value above 0 sets `partial`.
 
 ### `data.discovery_errors`
 

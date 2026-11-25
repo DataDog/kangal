@@ -135,38 +135,23 @@ func keychainMissingComponent(path string) string {
 // source, whose fstat is info.
 func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Reader, info fs.FileInfo) {
 	l.EventTime = info.ModTime().UTC()
-	counted := &keychainCountingReader{reader: source}
-	raw, digest, oversized, readErr := readPluginPlist(ctx, counted)
+	// Kangal reads and decodes the whole file, with no size limit (decision
+	// D11): a planted large file must not hide its entries. The output
+	// writer splits a large record into linked chunks.
+	raw, readErr := io.ReadAll(pluginContextReader{ctx: ctx, reader: source})
+	digest := sha1Sum(raw)
 	options := collection.FileObjectOptions{}
 	if readErr == nil {
-		// readPluginPlist hashes the whole stream, also past the limit.
 		options.SHA1 = digest
 	}
 	l.Data["file"] = collection.FileObjectFromInfo(l.Path, collection.FileSourceFstat, info, options)
-	switch {
-	case readErr != nil:
-		// raw is only the bytes that Kangal kept before the failure: its
-		// SHA-1 is a prefix SHA-1 (OUT-5).
-		if oversized {
-			truncated := &safefile.TruncatedError{Path: l.Path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
-			safefile.AddTruncatedBytes(l.Data, "preferences", truncated)
-			delete(l.Data, "preferences_sha1")
-			delete(l.Data, "preferences_original_length")
-		}
+	if readErr != nil {
+		// raw is only the bytes before the failure: its SHA-1 is a prefix
+		// SHA-1 (OUT-5).
 		l.Data["preferences_base64"] = base64.StdEncoding.EncodeToString(raw)
-		l.Data["preferences_prefix_sha1"] = sha1Sum(raw)
+		l.Data["preferences_prefix_sha1"] = digest
 		l.Data["preferences_truncated"] = true
 		l.fail("read", readErr)
-		return
-	case oversized:
-		// The read was complete, but Kangal does not decode a file above
-		// the read limit (BOUNDS), so the list is not resolved.
-		truncated := &safefile.TruncatedError{Path: l.Path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
-		safefile.AddTruncatedBytes(l.Data, "preferences", truncated)
-		// The SHA-1 and length of the whole stream, not of the kept prefix.
-		l.Data["preferences_sha1"] = digest
-		l.Data["preferences_original_length"] = counted.count
-		l.Error = "read limit: " + truncated.Error()
 		return
 	}
 
@@ -186,8 +171,8 @@ func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Read
 		l.Data["plist_normalized"] = true
 		safefile.AddUnparsedBytes(l.Data, "preferences", raw, nil)
 	default:
-		// The read was complete and not oversized, so raw is the whole file
-		// and digest is its SHA-1.
+		// The read was complete, so raw is the whole file and digest is its
+		// SHA-1.
 		l.Data["preferences_sha1"] = digest
 		l.Data["preferences_original_length"] = len(raw)
 	}
@@ -197,18 +182,6 @@ func (l *keychainSearchList) readPreferences(ctx context.Context, source io.Read
 		l.Data["preferences_values"] = values
 	}
 	l.resolve(prefs)
-}
-
-// keychainCountingReader counts the bytes read from reader.
-type keychainCountingReader struct {
-	reader io.Reader
-	count  int
-}
-
-func (c *keychainCountingReader) Read(p []byte) (int, error) {
-	n, err := c.reader.Read(p)
-	c.count += n
-	return n, err
 }
 
 // resolve sets the search-list entries from prefs, the decoded preferences
