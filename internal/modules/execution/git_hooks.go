@@ -488,7 +488,16 @@ func openGitEntryCandidate(candidate collection.FilesystemCandidate) (*gitEntryA
 		}
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			return nil, fmt.Errorf("git_hooks: resolve .git symlink %q: %w", path, err)
+			err = fmt.Errorf("git_hooks: resolve .git symlink %q: %w", path, err)
+			if errors.Is(err, fs.ErrNotExist) {
+				// The link itself can go away after the pre-open check: that
+				// is a changed entry, not a missing target.
+				if validationErr := validateGitEntrySymlink(candidate, "git-entry-dangling"); validationErr != nil {
+					return nil, errors.Join(validationErr, err)
+				}
+				return nil, &gitEntryDanglingLinkError{err: err}
+			}
+			return nil, err
 		}
 		openedPath = filepath.Clean(resolved)
 	}
@@ -866,6 +875,14 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 		}
 
 		access, accessErr := openGitEntryCandidate(candidate)
+		var danglingErr *gitEntryDanglingLinkError
+		if errors.As(accessErr, &danglingErr) {
+			// The target was not on the host at collection time: Kangal
+			// describes the link and collects no repository for it (not
+			// partial).
+			log.Debug().Str("path", gitEntryPath).Err(accessErr).Msg("git_hooks: .git symlink target does not exist; excluded")
+			return st.Exclude(danglingGitLinkExclusion(candidate, accessErr))
+		}
 		if accessErr != nil {
 			resolveStage := "git_entry_unreadable"
 			message := "git_hooks: cannot open routed .git entry"
@@ -1009,6 +1026,46 @@ func finishGitHooks(ctx context.Context, st *collection.Status, stats *gitHooksS
 	return st.Finish(ctx, err)
 }
 
+// gitHooksDanglingLinksCounter counts the routed .git symlinks whose target,
+// or a component of the target, does not exist.
+const gitHooksDanglingLinksCounter = "dangling_git_links_excluded"
+
+// gitHooksDanglingLinkReason is the excluded_entry reason of such a link.
+const gitHooksDanglingLinkReason = "the target of the .git symbolic link does not exist"
+
+// gitEntryDanglingLinkError is the resolve error of a routed .git symlink
+// whose target, or a component of the target, does not exist (ENOENT).
+type gitEntryDanglingLinkError struct{ err error }
+
+func (e *gitEntryDanglingLinkError) Error() string { return e.err.Error() }
+func (e *gitEntryDanglingLinkError) Unwrap() error { return e.err }
+
+// danglingGitLinkExclusion returns the excluded_entry of a routed .git
+// symlink whose target does not exist. It keeps the link text, the target
+// joined to the directory of the link (one lexical step), target_exists
+// false (after Kangal followed every link of the chain), the
+// error text, the file object of the link from the walker and the walker
+// observation.
+func danglingGitLinkExclusion(candidate collection.FilesystemCandidate, resolveErr error) collection.Exclusion {
+	path := candidate.Path()
+	// The pre-open check (validateGitEntrySymlink) makes sure the link text
+	// is present.
+	target := candidate.SymlinkTarget()
+	resolved := target
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(filepath.Dir(path), resolved)
+	}
+	fields := map[string]any{
+		"symlink_target":          target,
+		"symlink_target_resolved": filepath.Clean(resolved),
+		"target_exists":           false,
+		"target_error":            resolveErr.Error(),
+		"file":                    collection.FileObject(path, collection.FileSourceWalker, candidate.Metadata(), collection.FileObjectOptions{SymlinkTarget: target}),
+		"filesystem_observation":  candidate.ObservationData(),
+	}
+	return collection.Exclusion{Counter: gitHooksDanglingLinksCounter, Path: path, Reason: gitHooksDanglingLinkReason, Fields: fields}
+}
+
 // addGitHooksStatus adds the module counters, the default Git installation
 // and the system config issues to the status record.
 func addGitHooksStatus(st *collection.Status, stats *gitHooksStats) {
@@ -1024,6 +1081,7 @@ func addGitHooksStatus(st *collection.Status, stats *gitHooksStats) {
 		{"observation_errors", stats.observationErrors},
 		// st.Excluded adds each duplicate; 0 creates the key.
 		{"duplicate_repositories_excluded", 0},
+		{gitHooksDanglingLinksCounter, 0},
 		{"parser_errors", stats.parserErrorCount()},
 		{"hook_read_errors", stats.hookReadErrors},
 		{"hook_directory_errors", stats.hookDirectoryErrors},

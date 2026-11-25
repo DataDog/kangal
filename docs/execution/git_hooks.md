@@ -37,6 +37,17 @@ One `.git` candidate that could not be resolved. Its timestamp is a missing-time
 
 One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` tells why the module left it out. A directory that macOS protects also gets an `excluded_entry` record, counted in `data_vaults_excluded` or `protected_by_macos_excluded`. Its `data.path` is the protected directory. It has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
 
+A `.git` symbolic link whose target does not exist also gets an `excluded_entry` record. It counts in `dangling_git_links_excluded`. The target, or a directory in the target path, gives ENOENT. For example, the work tree was deleted, or its volume is not mounted. The target was not on the host at collection time, so Kangal collects no repository for the link. `data.path` is the link. `data.reason` is "the target of the .git symbolic link does not exist". The record has these fields:
+
+- `data.symlink_target`: the link text.
+- `data.symlink_target_resolved`: the link text joined to the directory of the link (one step, not the full chain).
+- `data.target_exists`: `false`. Kangal followed every link of the chain, and a path in it does not exist.
+- `data.target_error`: the resolve error text.
+- `data.file`: the file metadata object of the link, from the walker.
+- `data.filesystem_observation`: the walker observation of the link.
+
+Any other resolve failure of a `.git` link, for example a link loop or an I/O error, stays a `repo_resolve_error` record and sets `partial`.
+
 ### `collection_error`
 
 One failed source. `data.source` is `filesystem` for a failed stage of the filesystem stream of this module. `data.error` then starts with the stage: `acquire:` or `consume:`. `data.source` is `xcode-select` when the collector cannot read `/var/db/xcode_select_link` as a symlink. A "not exist" result is not a failure. `data.error` then starts with `readlink:` and `data.path` is the link path. The same text is in `source_errors` of the status record, under the same source name.
@@ -57,6 +68,7 @@ This module adds:
 - `resolve_errors`: `repo_resolve_error` records written.
 - `observation_errors`: candidates whose shared observation has an error.
 - `duplicate_repositories_excluded`: `excluded_entry` records written. Each one is a candidate that work-tree deduplication left out.
+- `dangling_git_links_excluded`: `excluded_entry` records written for `.git` symbolic links whose target does not exist. They are not in `resolve_errors`, and they do not set `partial`.
 - `parser_errors`: the sum of the parser counters below.
 - `hook_read_errors`, `hook_directory_errors`, `modules_walk_errors`: the sums of `hooks_read_error_count`, `hooks_dir_read_error_count` and `modules_walk_error_count` of the repository records.
 - `config_truncated_skipped`: repository records with `core_hooks_path_config_truncated: true`.
@@ -721,7 +733,13 @@ True when the per-hook record would have exceeded the Datadog ~1 MiB per-entry l
 
 **Source:** `readlink` of the entry
 
-Link text on a directory placeholder or a walk placeholder when the entry is a symlink and the module could read the link. A read hook and a non-regular hook entry have the link text in `data.entry_file.symlink_target` instead.
+Link text on a directory placeholder or a walk placeholder when the entry is a symlink and the module could read the link. A read hook and a non-regular hook entry have the link text in `data.entry_file.symlink_target` instead. On the `excluded_entry` record of a `.git` link whose target does not exist, this field has the link text of that link.
+
+### `data.symlink_target_resolved`, `data.target_exists`, `data.target_error`
+
+**Source:** Derived — `EvalSymlinks` of a routed `.git` symbolic link
+
+These fields occur only on the `excluded_entry` record of a `.git` link whose target does not exist. `symlink_target_resolved` is the link text joined to the directory of the link, in one step. `target_exists` is `false` after Kangal followed every link of the chain. `target_error` is the resolve error text. See [`excluded_entry`](#excluded_entry).
 
 ### `data.hooks_executable_count`
 
@@ -1052,6 +1070,7 @@ shows the status fields of a clean run with small illustrative counts:
     "resolve_errors": 0,
     "observation_errors": 0,
     "duplicate_repositories_excluded": 0,
+    "dangling_git_links_excluded": 0,
     "parser_errors": 0,
     "hook_read_errors": 0,
     "hook_directory_errors": 0,
