@@ -465,10 +465,10 @@ func inspectNPMCandidate(
 		}
 	}
 	if npmIsNonDirectoryScopeContainer(candidate) {
-		return npmScopeContainerOutcome(candidate, hostname, data, outcome), nil
+		return npmScopeContainerOutcome(candidate, hostname, data, outcome, usernames), nil
 	}
 	if !anchor && npmIsNonDirectorySlotEntry(candidate) {
-		return npmNonDirectorySlotOutcome(candidate), nil
+		return npmNonDirectorySlotOutcome(candidate, usernames), nil
 	}
 	linkSlot := !anchor && candidate.Type()&fs.ModeSymlink != 0
 	// A store package directory counts also when a later step fails.
@@ -487,7 +487,7 @@ func inspectNPMCandidate(
 		if linkSlot {
 			npmMarkTargetUnexpanded(data, &outcome)
 		}
-		return npmPlaceholder(candidate, hostname, data, outcome, "observation_error", npmIncompleteObservationError(candidate)), nil
+		return npmPlaceholder(candidate, hostname, data, outcome, usernames, "observation_error", npmIncompleteObservationError(candidate)), nil
 	}
 
 	access, field, err := openNPMPackageCandidate(candidate, anchor)
@@ -503,7 +503,7 @@ func inspectNPMCandidate(
 		default:
 			outcome.openError = true
 		}
-		return npmPlaceholder(candidate, hostname, data, outcome, field, err.Error()), nil
+		return npmPlaceholder(candidate, hostname, data, outcome, usernames, field, err.Error()), nil
 	}
 	data["path_installed"] = access.displayPath
 	if access.anchorLink {
@@ -892,6 +892,7 @@ func npmScopeContainerOutcome(
 	hostname string,
 	data map[string]any,
 	outcome npmOutcome,
+	usernames *npmBoundedCache[string],
 ) npmOutcome {
 	data["discovery_role"] = "scope_container"
 	data["target_followed"] = false
@@ -913,6 +914,7 @@ func npmScopeContainerOutcome(
 			hostname,
 			data,
 			outcome,
+			usernames,
 			"observation_error",
 			npmIncompleteObservationError(candidate),
 		)
@@ -922,6 +924,7 @@ func npmScopeContainerOutcome(
 		hostname,
 		data,
 		outcome,
+		usernames,
 		"non_regular_reason",
 		data["non_regular_reason"].(string),
 	)
@@ -983,16 +986,14 @@ func npmIsNonDirectorySlotEntry(candidate collection.FilesystemCandidate) bool {
 
 // npmNonDirectorySlotOutcome returns the excluded_entry of a non-directory
 // entry in a package slot. The record keeps the complete walker observation.
-func npmNonDirectorySlotOutcome(candidate collection.FilesystemCandidate) npmOutcome {
+func npmNonDirectorySlotOutcome(candidate collection.FilesystemCandidate, usernames *npmBoundedCache[string]) npmOutcome {
 	exclusion := collection.Exclusion{
 		Counter: npmNonDirectorySlotsExcluded,
 		Path:    candidate.Path(),
 		Reason:  npmNonDirectorySlotReason,
 		Fields:  map[string]any{"filesystem_observation": candidate.ObservationData()},
 	}
-	if candidate.Metadata().Has(collection.FilesystemMetadataUID) {
-		exclusion.Username = strconv.FormatUint(uint64(candidate.Identity().UID), 10)
-	}
+	exclusion.Username = npmObservedUsername(candidate, usernames)
 	return npmOutcome{exclusion: &exclusion}
 }
 
@@ -1429,6 +1430,11 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"pnpm_store_entry",
 		"pnpm_store_link_retained",
 		"target_pnpm_store_path",
+		"anchor_link_not_followed",
+		"resolved_node_modules_path",
+		"target_exists",
+		"target_file",
+		"target_resolution_error",
 		"integrity_error",
 		"integrity_issues",
 		// validation_errors is a retired collector field. A manifest key
@@ -1687,17 +1693,29 @@ func npmIncompleteObservationError(candidate collection.FilesystemCandidate) str
 	return missing
 }
 
-func npmPlaceholder(candidate collection.FilesystemCandidate, hostname string, data map[string]any, outcome npmOutcome, field, message string) npmOutcome {
+// npmObservedUsername returns the account name of the walker-observed owner
+// UID (npmUsername), or "" when the observation has no UID.
+func npmObservedUsername(candidate collection.FilesystemCandidate, usernames *npmBoundedCache[string]) string {
+	if !candidate.Metadata().Has(collection.FilesystemMetadataUID) {
+		return ""
+	}
+	return npmUsername(candidate.Identity().UID, usernames)
+}
+
+func npmPlaceholder(
+	candidate collection.FilesystemCandidate,
+	hostname string,
+	data map[string]any,
+	outcome npmOutcome,
+	usernames *npmBoundedCache[string],
+	field, message string,
+) npmOutcome {
 	data[field], data["evidence_partial"] = message, true
 	outcome.partial = true
 	identity := candidate.Identity()
-	username := ""
-	if candidate.Metadata().Has(collection.FilesystemMetadataUID) {
-		username = strconv.FormatUint(uint64(identity.UID), 10)
-	}
 	outcome.record = npmRecord(
 		hostname,
-		username,
+		npmObservedUsername(candidate, usernames),
 		data["path_installed"].(string),
 		identity,
 		candidate.Metadata().Has(collection.FilesystemMetadataBirthTime),

@@ -335,6 +335,11 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"integrity_error",
 		"integrity_issues",
 		"validation_errors",
+		"anchor_link_not_followed",
+		"resolved_node_modules_path",
+		"target_exists",
+		"target_file",
+		"target_resolution_error",
 	}
 	manifest := make(map[string]any, len(collectorKeys)+1)
 	for _, key := range collectorKeys {

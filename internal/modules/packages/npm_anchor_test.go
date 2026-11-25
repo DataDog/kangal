@@ -7,9 +7,11 @@ package packages
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -223,9 +225,16 @@ func TestNPMStreamExcludesNonDirectoryPackageSlotEntries(t *testing.T) {
 // with a manifest and returns its record and the status record.
 func streamOneNPMAnchorLink(t *testing.T, base, linkText string) (types.Record, types.Record) {
 	t.Helper()
+	return streamOneNPMAnchorLinkWithManifest(t, base, linkText, `{"name":"linked-project","version":"1"}`)
+}
+
+// streamOneNPMAnchorLinkWithManifest is streamOneNPMAnchorLink with the
+// project manifest content.
+func streamOneNPMAnchorLinkWithManifest(t *testing.T, base, linkText, manifest string) (types.Record, types.Record) {
+	t.Helper()
 	project := filepath.Join(base, "project")
 	anchor := filepath.Join(project, "node_modules")
-	writeNPMManifest(t, project, `{"name":"linked-project","version":"1"}`)
+	writeNPMManifest(t, project, manifest)
 	if err := os.Symlink(linkText, anchor); err != nil {
 		t.Fatal(err)
 	}
@@ -307,5 +316,93 @@ func TestNPMAnchorLinkChangeAfterReadIsIntegrityError(t *testing.T) {
 	}
 	if status.Data["integrity_errors"] != 1 {
 		t.Errorf("status = %#v, want one integrity error", status.Data)
+	}
+}
+
+// TestNPMAnchorLinkManifestCannotFakeTargetFields checks that a project
+// manifest cannot put the collector's link description fields on the record.
+// The dangling link has no resolved path or target file, so a promoted
+// manifest key would fill them.
+func TestNPMAnchorLinkManifestCannotFakeTargetFields(t *testing.T) {
+	manifest := `{"name":"linked-project","version":"1","anchor_link_not_followed":"fake",` +
+		`"resolved_node_modules_path":"/fake","target_exists":true,"target_file":{"path":"/fake"},` +
+		`"target_resolution_error":"fake"}`
+	record, _ := streamOneNPMAnchorLinkWithManifest(t, t.TempDir(), "missing", manifest)
+	data := record.Data
+	if data["anchor_link_not_followed"] != true || data["target_exists"] != false {
+		t.Errorf("anchor_link_not_followed, target_exists = %#v, %#v, want true, false",
+			data["anchor_link_not_followed"], data["target_exists"])
+	}
+	for _, key := range []string{"resolved_node_modules_path", "target_file", "target_resolution_error"} {
+		if value, present := data[key]; present {
+			t.Errorf("%s = %#v, want no key: the manifest value must stay in data.manifest", key, value)
+		}
+	}
+	source, ok := data["manifest"].(map[string]any)
+	if !ok || source["resolved_node_modules_path"] != "/fake" {
+		t.Errorf("manifest = %#v, want the source keys kept in data.manifest", data["manifest"])
+	}
+}
+
+// npmTestUsername is the account name of uid, or the decimal UID when the
+// lookup fails, as npmUsername gives it.
+func npmTestUsername(t *testing.T, uid uint32) string {
+	t.Helper()
+	key := strconv.FormatUint(uint64(uid), 10)
+	if entry, err := user.LookupId(key); err == nil {
+		return entry.Username
+	}
+	return key
+}
+
+// TestNPMStreamResolvesUsernameOnEveryRecordKind checks that placeholder
+// records, symlinked anchor records and excluded entries use the account
+// name of the owner UID, as package records do (ACQ-6), and that a
+// candidate without UID metadata keeps an empty username.
+func TestNPMStreamResolvesUsernameOnEveryRecordKind(t *testing.T) {
+	base := t.TempDir()
+	modules := filepath.Join(base, "project", "node_modules")
+	if err := os.MkdirAll(modules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	slotFile := filepath.Join(modules, "leaked-token.txt")
+	scopeFile := filepath.Join(modules, "@scope")
+	for _, path := range []string{slotFile, scopeFile} {
+		if err := os.WriteFile(path, []byte("not a package"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkedProject := filepath.Join(base, "linked")
+	writeNPMManifest(t, linkedProject, `{"name":"linked","version":"1"}`)
+	linkedAnchor := filepath.Join(linkedProject, "node_modules")
+	if err := os.Symlink("missing", linkedAnchor); err != nil {
+		t.Fatal(err)
+	}
+	noUID := filepath.Join(modules, "no-uid")
+	if err := os.WriteFile(noUID, []byte("not a package"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	candidates := []collection.FilesystemCandidate{
+		newNPMTestCandidate(t, base, slotFile, ""),
+		newNPMTestCandidate(t, base, scopeFile, ""),
+		newNPMTestCandidate(t, base, linkedAnchor, ""),
+		newNPMTestCandidateWithFields(t, base, noUID, npmAllTestMetadataFields()&^collection.FilesystemMetadataUID, ""),
+	}
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{candidates: candidates}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	ordinary, _ := splitNPMRecords(records)
+	if len(ordinary) != len(candidates) {
+		t.Fatalf("records = %d, want %d", len(ordinary), len(candidates))
+	}
+	want := npmTestUsername(t, candidates[0].Identity().UID)
+	for index, record := range ordinary[:3] {
+		if record.Username != want {
+			t.Errorf("record %d (%s, %v) username = %q, want %q", index, record.SourcePath, record.Data["record_kind"], record.Username, want)
+		}
+	}
+	if got := ordinary[3].Username; got != "" {
+		t.Errorf("username without UID metadata = %q, want empty", got)
 	}
 }

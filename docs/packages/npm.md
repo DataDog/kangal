@@ -300,9 +300,11 @@ identifies a pnpm store link to a package directory of the same store.
 
 ### `excluded_entry`
 
-One file or other non-directory entry in a package slot. The status helper
-writes it, with `data.path`, `data.reason` and the complete walker observation
-in `data.filesystem_observation`. It is not a package and it is not partial.
+Each record describes one file or other non-directory entry in a package
+slot. It has the `data.path` and `data.reason` keys that the
+[status record](../output/status-record.md) page defines for `excluded_entry`.
+It also has the complete walker observation in `data.filesystem_observation`. The reason is
+`entry in a package slot is not a directory; it is not a package`.
 `non_directory_slot_entries_excluded` counts these records.
 
 ### `collection_error`
@@ -413,7 +415,8 @@ Kangal also keeps non-conflicting keys verbatim at the `data` top level.
 Each source mirror is omitted when its key is missing from the source.
 A source value can be `null`. The parser does not enforce the npm schema.
 
-Both record kinds have these envelope fields.
+Every record kind has these envelope fields. Each section gives the value for
+each record kind.
 
 ### `source_path`
 
@@ -426,14 +429,16 @@ manifest-read or parse errors. The candidate anchor path stays in
 `data.filesystem_observation.path` and `data.node_modules_path`.
 
 For a package-slot symlink or blocked scope container, this field keeps the
-candidate slot path. It does not use the resolved target path. Status records
+candidate slot path. It does not use the resolved target path. On an
+`excluded_entry` record, it is the path of the excluded entry. Status records
 have no source path. JSON omits `source_path` when empty.
 
 ### `data.filesystem_observation`
 
 **Source:** Shared Darwin filesystem provider
 
-Every package record has this object. The object has all observation keys.
+Every package record and every `excluded_entry` record has this object.
+The object has all observation keys.
 `metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 The [timeline field reference](../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata)
 explains the walker values.
@@ -660,25 +665,25 @@ Safely resolved package directory. Occurs after the parser opens a package-slot 
 
 **Source:** Module candidate processing
 
-The absolute path that the link text of a symlinked `node_modules` anchor resolves to. The module resolves the text one time and does not open or list this path. Present only when the target exists.
+The absolute path that the link text of a symlinked `node_modules` anchor resolves to. The module resolves the text one time and does not open or list this path. It is present only when the target exists.
 
 ### `data.target_exists`
 
 **Source:** Module candidate processing
 
-On a symlinked `node_modules` anchor, `true` when the link target exists, and `false` when the link is dangling. Not present when the resolution fails for a different reason; then `target_resolution_error` gives the reason.
+On a symlinked `node_modules` anchor, the value is `true` when the link target exists and `false` when the link is dangling. When the resolution fails for a different reason, this field is not present, and `target_resolution_error` gives the reason.
 
 ### `data.target_file`
 
 **Source:** `lstat` of the resolved target
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the target of a symlinked `node_modules` anchor, with source `lstat`. Its `path` is `resolved_node_modules_path`. Present only when the target exists.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the target of a symlinked `node_modules` anchor, with source `lstat`. Its `path` is `resolved_node_modules_path`. It is present only when the target exists.
 
 ### `data.target_resolution_error`
 
 **Source:** Module candidate processing
 
-The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result, for a reason other than a missing path. An example is a link loop. The target only describes the link, so this field does not set `evidence_partial`.
+The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result. An example is a link loop. When the resolved target does not exist, the module sets `target_exists` to `false` and does not set this field. The target only describes the link, so this field does not set `evidence_partial`.
 
 ### `data.target_packages_unexpanded`
 
@@ -833,10 +838,11 @@ Records from an opened package or project directory use its owner UID for
 system account lookup. If lookup fails, the username is the decimal UID.
 This rule also applies after a later manifest-read or parse error.
 
-Placeholder records use the observed UID as a decimal string. If UID metadata
-is not available, their username is an empty string. A compact store link
-record uses the owner UID of the link for the same lookup. Directory ownership
-does not prove who ran npm. Status records use an empty username string.
+Placeholder records and `excluded_entry` records use the observed UID of the
+walker for the same lookup. If UID metadata is not available, their username
+is an empty string. A compact store link record uses the owner UID of the link
+for the same lookup. Directory ownership does not prove who ran npm. Status
+records use an empty username string.
 
 ### `event_time`
 
@@ -849,7 +855,7 @@ available modification time and then collection time. Directory timestamps are
 approximate and can change after a clean install, reinstall, copy, or move. Use
 them for relative sequence analysis, not as exact installation times.
 
-For `collection_error`, `event_time` is collection time.
+For `collection_error` and `excluded_entry`, `event_time` is collection time.
 
 ### `event_time_desc`
 
@@ -865,7 +871,8 @@ A compact store link record reports `pnpm store link creation time`, the birth
 time of the link. When the link has no birth time, it reports
 `pnpm store link modification time`. The label reports collection time when no
 filesystem timestamp is available. On `collection_error`, the label is
-`collection_time (source error)`.
+`collection_time (source error)`. On `excluded_entry`, the label is
+`collection_time (excluded entry)`.
 
 ### `data.name`
 
