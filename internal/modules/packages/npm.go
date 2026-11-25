@@ -51,6 +51,7 @@ const (
 var (
 	npmFstat           = unix.Fstat
 	npmLstat           = unix.Lstat
+	npmOpenDirectory   = unix.Open
 	npmReadlink        = os.Readlink
 	npmFileClose       = (*os.File).Close
 	npmDescriptorClose = unix.Close
@@ -766,27 +767,41 @@ func npmStoreLinkTarget(linkPath, linkText string, store npmStore, targets *npmB
 	return target, true
 }
 
-// npmStorePackageChain reports whether the store and each directory from it
-// to target are real directories. The walker does not follow a symlink, so
-// it routes target only then. target is below storePath. The verdict is
-// cached by target, because many store links point at the same store
-// package.
+// npmStorePackageChain reports whether the walker routes target, a package
+// slot below storePath. The walker does not follow a symlink, and it must
+// list each directory above target to find it. Thus the node_modules
+// directory that holds the store, the store and each directory below it
+// down to the parent of target must open as directories with no-follow and
+// read access. target itself must be a real directory. The verdict is cached
+// by target, because many store links point at the same store package.
 func npmStorePackageChain(target, storePath string, targets *npmBoundedCache[bool]) bool {
 	if verdict, ok := targets.get(target); ok {
 		return verdict
 	}
 	verdict := true
-	for index := len(storePath); verdict && index <= len(target); index++ {
-		if index < len(target) && target[index] != filepath.Separator {
-			continue
+	for index := len(filepath.Dir(storePath)); verdict && index < len(target); index++ {
+		if target[index] == filepath.Separator {
+			verdict = npmDirectoryIsListable(target[:index])
 		}
-		var stat unix.Stat_t
-		if err := npmLstat(target[:index], &stat); err != nil || !npmStatIsDirectory(stat) {
-			verdict = false
-		}
+	}
+	var stat unix.Stat_t
+	if err := npmLstat(target, &stat); err != nil || !npmStatIsDirectory(stat) {
+		verdict = false
 	}
 	targets.put(target, verdict)
 	return verdict
+}
+
+// npmDirectoryIsListable reports whether path opens as a directory with
+// no-follow and read access, as the walker opens a directory to list it.
+func npmDirectoryIsListable(path string) bool {
+	fd, err := npmOpenDirectory(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	// A close failure does not change what the walker could list.
+	_ = npmDescriptorClose(fd)
+	return true
 }
 
 func npmStatIsDirectory(stat unix.Stat_t) bool {

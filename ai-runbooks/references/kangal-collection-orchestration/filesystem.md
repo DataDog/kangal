@@ -279,7 +279,7 @@ when all of these conditions are true:
 - the fresh link text, followed one component at a time from the directory of
   the link, goes through real directories only;
 - the text reaches a package slot of a store entry in the same store, and the
-  walker routes that slot.
+  walker routes that slot: each directory above it opens for reading.
 
 The kernel resolves `..` after it follows a symlink, so a lexical clean is not
 sufficient. The module does not treat a path as a store package slot when its

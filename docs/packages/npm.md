@@ -162,7 +162,7 @@ walker collects the target directory as its own candidate, so the compact record
 does not read the target manifest and is not partial.
 
 The walker does not follow links, so each path component from the store to the
-target must be a real directory. The module reads the link again with
+target must be a real directory that the walker can list. The module reads the link again with
 `lstat` and `readlink`. The new values must agree with the walker observation.
 The module then follows the new link text one component at a time from the
 directory of the link, as the kernel does. When the link text goes through a
@@ -205,8 +205,9 @@ Collector-owned top-level keys always win. Thus, a manifest key such as
 `filesystem_observation` or `file` remains available in `data.manifest` (for
 example `data.manifest.file`) but cannot replace the collector's evidence or
 file metadata object. If the collector has no value for a reserved
-diagnostic key, the module does not mirror the source value under that name. If
-a present manifest is too large for the retained
+diagnostic key, the module does not mirror the source value under that name.
+
+If a present manifest is too large for the retained
 buffer, its complete byte length and SHA-1 remain available. The module does
 not parse an incomplete JSON prefix. Unreadable, non-regular, linked,
 changed, or truncated manifests produce partial records with the
@@ -265,8 +266,8 @@ filesystem did not return the value; numeric zero remains a valid value.
 ### `package`
 
 Each candidate produces one `package` record. The `discovery_role` identifies
-a package slot, a local project anchor, a blocked scope container, or a pnpm
-store link to a package directory of the same store.
+a package slot, a local project anchor or a blocked scope container. It also
+identifies a pnpm store link to a package directory of the same store.
 
 ### `collection_error`
 
@@ -505,9 +506,13 @@ The record keeps the complete walker observation, the original path and the
 available raw or parsed data. It also keeps the applicable diagnostic. It keeps
 the whole-stream SHA-1 when the read completes. A truncated JSON prefix is not parsed as a complete
 manifest. Invalid UTF-8 retained bytes use base64 so JSON output does not
-replace or lose the original byte values. A blocked scope-container record has no manifest or child package names. It
+replace or lose the original byte values.
+
+A blocked scope-container record has no manifest or child package names. It
 sets `evidence_partial=true` and `scope_packages_unexpanded=true`. This is a
-visible coverage boundary, not an empty scope. A package-slot link record can contain a complete target manifest, but it still
+visible coverage boundary, not an empty scope.
+
+A package-slot link record can contain a complete target manifest, but it still
 sets `evidence_partial=true` and `target_packages_unexpanded=true`. The module
 does not list nested package names below the link target. This is a second
 explicit coverage boundary. A link into a collected pnpm store sets
@@ -756,6 +761,7 @@ Individual integrity diagnostics for the candidate, target, or manifest.
 Records from an opened package or project directory use its owner UID for
 system account lookup. If lookup fails, the username is the decimal UID.
 This rule also applies after a later manifest-read or parse error.
+
 Placeholder records use the observed UID as a decimal string. If UID metadata
 is not available, their username is an empty string. A compact store link
 record uses the owner UID of the link for the same lookup. Directory ownership
@@ -782,8 +788,11 @@ Label that describes `event_time`. A successfully opened package or project
 directory reports directory creation time or directory modification time. A
 placeholder record reports observed filesystem entry creation time or observed
 filesystem entry modification time. This neutral label does not claim that the
-observed entry is a directory. A compact store link record reports
-`pnpm store link creation time`, the birth time of the link. The label reports collection time when no
+observed entry is a directory.
+
+A compact store link record reports `pnpm store link creation time`, the birth
+time of the link. When the link has no birth time, it reports
+`pnpm store link modification time`. The label reports collection time when no
 filesystem timestamp is available. On `collection_error`, the label is
 `collection_time (source error)`.
 
@@ -815,7 +824,9 @@ identifies the evidence path. It does not prove package installation.
 
 **Source:** Opened directory `fstat`, or the `lstat` of a store link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the package or project directory that the module opened, or of the link on a compact store link record. Present after the module opens the directory, and on a compact store link record. The object of an opened directory has source `fstat`. For a package-slot link, the object describes the resolved target directory, and its `path` is `resolved_package_path`. For a local `node_modules` anchor, it describes the project directory. On a compact store link record, the object is the `lstat` of the link itself (source `lstat`, `object_type` `symlink`), with the link text in `symlink_target`. Its `birth_time` is `null` when the walker has no birth time for the link.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the package or project directory that the module opened, or of the link on a compact store link record. Present after the module opens the directory, and on a compact store link record. The object of an opened directory has source `fstat`. For a package-slot link, the object describes the resolved target directory, and its `path` is `resolved_package_path`. For a local `node_modules` anchor, it describes the project directory.
+
+On a compact store link record, the object is the `lstat` of the link itself (source `lstat`, `object_type` `symlink`), with the link text in `symlink_target`. Its `birth_time` is `null` when the walker has no birth time for the link.
 
 `birth_time` often correlates with package installation, but `npm ci`, reinstall, copy, or move operations can reset it. `modified_time` changes on package rebuilds, updates and other directory changes, so it is a less stable installation indicator. A zero timestamp from the descriptor is the valid Unix epoch value, not an unavailable value.
 
@@ -837,9 +848,10 @@ without depending on candidate order, using bounded context or a safe on-demand
 parent-manifest read. The collection-scoped cache holds at most 1,024 entries,
 and each decoded parent name can use at most 4 KiB. A larger name remains
 complete in the parent record's `data.manifest`. The child uses the parent name
-derived from its path and reports `installed_by_lookup_error`. `installed_by` is
-empty for top-level global packages. For a package directory in a pnpm store,
-`installed_by` is the project that owns the store. When the parent is a project
+derived from its path and reports `installed_by_lookup_error`.
+
+`installed_by` is empty for top-level global packages. For a package directory
+in a pnpm store, `installed_by` is the name of the project that owns the store. When the parent is a project
 without a non-empty string `name` or without `package.json`, the value is the
 project directory name, with no lookup error.
 

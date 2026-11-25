@@ -1925,6 +1925,54 @@ func TestNPMStoreLinkKeepsRecordWhenCheckFails(t *testing.T) {
 	}
 }
 
+// TestNPMStoreLinkToUnlistableStoreEntryKeepsRecord checks a link whose
+// target is below a directory that the walker cannot list. The kernel can
+// still resolve the link, so the link record reads the target manifest.
+func TestNPMStoreLinkToUnlistableStoreEntryKeepsRecord(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists a mode 0311 directory")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, "project", "node_modules", ".pnpm")
+	hidden := filepath.Join(store, "evil@1.0.0", "node_modules")
+	writeNPMManifest(t, filepath.Join(hidden, "evil"), `{"name":"evil","version":"1.0.0"}`)
+	link := filepath.Join(store, "a@1.0.0", "node_modules", "evil")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "evil@1.0.0", "node_modules", "evil"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hidden, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		candidates: []collection.FilesystemCandidate{newNPMTestCandidate(t, home, link, "")},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d ordinary and %d status, want 1 and 1", len(ordinary), len(statuses))
+	}
+	data := ordinary[0].Data
+	if data["pnpm_store_link_retained"] != true || data["name"] != "evil" || data["target_packages_unexpanded"] != true ||
+		data["target_pnpm_store_path"] != nil || data["evidence_partial"] != true {
+		t.Errorf("link = %#v, want a retained record with the target manifest", data)
+	}
+	if status := statuses[0].Data; status["pnpm_store_links_emitted"] != 0 || status["partial"] != true {
+		t.Errorf("status = %#v", status)
+	}
+}
+
 // TestNPMStoreLinkToCaseVariantNodeModulesKeepsRecord checks a link whose
 // target slot is node_modules in a different letter case. On a volume that
 // ignores letter case, it opens a nested node_modules directory, which the
@@ -2069,6 +2117,7 @@ func preserveNPMTestOperations(t *testing.T) {
 	t.Helper()
 	fstat := npmFstat
 	lstat := npmLstat
+	openDirectory := npmOpenDirectory
 	readlink := npmReadlink
 	fileClose := npmFileClose
 	descriptorClose := npmDescriptorClose
@@ -2079,6 +2128,7 @@ func preserveNPMTestOperations(t *testing.T) {
 	t.Cleanup(func() {
 		npmFstat = fstat
 		npmLstat = lstat
+		npmOpenDirectory = openDirectory
 		npmReadlink = readlink
 		npmFileClose = fileClose
 		npmDescriptorClose = descriptorClose
