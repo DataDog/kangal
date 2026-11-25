@@ -283,7 +283,7 @@ in this runtime review reference.
   SHA-1 over bytes already acquired for parsing, bounded raw evidence,
   truncation accounting, or an artifact-specific pre/post comparison stays
   local and must not trigger a duplicate service read. The whole-file SHA-1
-  of an over-limit artifact follows
+  of a known capped reader's over-limit artifact follows
   [BOUNDS artifact retention](kangal-module-conventions.md#bounds-limits); a
   defect there is not an A7 finding. Follow the orchestration contract's
   [file identity and SHA-1 enrichment](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment).
@@ -346,9 +346,12 @@ the threats every module always defends:
   reading (B1, B3).
 - **W2 Artifact values steering privileged work.** A path, binary or tool
   chosen from artifact content (B4, B5).
-- **W3 Resource exhaustion.** Artifact size or count driving unbounded
-  memory, CPU or subprocesses, or a record past the encoded-size limit (A9,
-  B6).
+- **W3 Resource exhaustion.** Artifact count driving unbounded memory, CPU
+  or subprocesses, or a record past the encoded-size limit (A9, B6). The size
+  of an artifact file is not W3: Kangal reads the evidence whole and the
+  output writer splits large records into linked chunk records (BOUNDS no
+  read limit). Size limits
+  apply only to data that is not evidence (BOUNDS).
 - **W4 Evidence hidden or misclassified.** Parser confusion, forged record
   boundaries, truncation without a marker, a forged value that makes its
   record fail to encode (A9), or a non-execution presented as an execution.
@@ -370,17 +373,19 @@ Rules:
 The approved specification records which threats apply to the artifact,
 their mitigations, and the accepted residuals. The bounds policy in
 `kangal-module-conventions.md` (BOUNDS) defines the limits used against W3.
+The BOUNDS list of known capped readers holds caps that are follow-ups. Do not
+raise them again as findings.
 
 **B1 - No `O_NOFOLLOW` plus post-open identity check** - *Major*
 - **Smell:** `os.Open` or `os.ReadFile` on a user-writable path; a read that
   misses an ACQ-2 safety step (`O_NOFOLLOW`, the ancestor walk when an
   ancestor is user-writable, or the post-open `Fstat` type and baseline
-  check); a user-writable file read as root with no read size limit
-  (BOUNDS); or
-  ACQ-3 staging without a no-follow open, an `O_EXCL` copy, or a surfaced
+  check); or ACQ-3 staging without a no-follow open, an `O_EXCL` copy, or a surfaced
   sidecar-copy failure. Missing `O_CLOEXEC` or `O_NONBLOCK` is B2.
 - **Why:** an attacker can swap a directory or file between enumeration and read,
   redirecting Kangal's elevated access.
+- **Not a smell:** a whole read of an artifact file with no read limit. That
+  is the BOUNDS rule.
 - **Fix:** apply ACQ-2 (ACQ-3 for staging) in `kangal-module-conventions.md`;
   mirror `openPathUsing` in `plugin_bundles.go` for direct artifact reads. Planned SHA-1 enrichment uses the shared file-identity
   service instead of another module-local open/hash path.
@@ -441,13 +446,13 @@ their mitigations, and the accepted residuals. The bounds policy in
   the bounds policy (BOUNDS in `kangal-module-conventions.md`), or with a
   value other than its row's, that neither a declared exception in the
   approved specification nor a user decision ID (severity contract) approves;
-  or a custom depth or
-  nesting pre-parser for JSON or plist.
+  a new read or parse cap on an artifact file (BOUNDS no read limit); or a
+  custom depth or nesting pre-parser for JSON or plist.
 - **Why:** each invented limit creates a new edge (what is cut, how it is
   marked, counted and tested) that the next review attacks.
 - **Fix:** use the policy value, or record the exception and its reason in
-  the specification (in a fix without one, a user decision ID). Gate parsing with
-  the byte cap and the real decoder's errors.
+  the specification (in a fix without one, a user decision ID). Read an
+  artifact file whole and gate parsing with the real decoder's errors only.
 
 ## C. Determinism and schema stability
 

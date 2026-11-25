@@ -284,12 +284,9 @@ Author steps:
    [File identity and SHA-1 enrichment](../../references/kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment)
    defines it, and pass the returned `FileReference` to `Digest`, `Inspect` or
    `Assess`. Surface symlink and integrity errors as evidence.
-4. Hash bytes the module itself reads locally. A plist, JSON or text artifact
-   over the parse limit gets its whole-file `_sha1` either from the module's
-   own read streamed to the end of the file, or from `run.SHA1` when the module
-   stops reading at the limit, after checking that the identity the service
-   reports matches the module's own `Fstat`
-   ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)).
+4. Hash bytes the module itself reads locally. The module reads a plist, JSON
+   or text artifact whole, with no read limit, so its `_sha1` is over the whole
+   file ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)).
 
 The contract is
 [File identity and SHA-1 enrichment](../../references/kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment)

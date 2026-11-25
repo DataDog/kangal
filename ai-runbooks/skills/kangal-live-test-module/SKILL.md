@@ -113,8 +113,8 @@ Module-specific live cases:
 
 - `ide_automation`: a safe `hooks.json` or `tasks.json` under a reachable home
   path; JSONC, malformed input, a matching symlink (target not read), and a file
-  over the parse limit (BOUNDS: retained prefix, full length and whole-file
-  SHA-1, not parsed).
+  over its 8 MiB limit (a known capped reader, BOUNDS: retained prefix, full
+  length and whole-file SHA-1, not parsed).
 - `git_hooks`: directory, pointer-file, linked-worktree, and safe `.git`
   symlink seeds. Compare hook paths, executable state, preview, and whole-file
   SHA-1 with read-only commands. A hook read, hook-directory, submodule-walk,
@@ -362,10 +362,12 @@ for the database), and a root-only file
 with `/usr/bin/sudo -- /bin/cat '<file>'` into a pre-created target of that
 name under the stdout-redirect rule.
 
-A plist, JSON or text artifact over the parse limit is not decoded
-([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)
-artifact retention): check its `_truncated`, `_original_length`, `_sha1` and
-chunk records instead of its keys. A decoded structure omitted for record size
+Kangal reads and decodes a plist, JSON or text artifact whole, with no read
+limit ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)):
+for a large file, check its keys, its whole-file `_sha1` and
+`_original_length`, and the chunk records. Only a known capped reader (BOUNDS)
+leaves a file over its limit not decoded: check its `_truncated`,
+`_original_length`, `_sha1` and chunk records instead of its keys. A decoded structure omitted for record size
 is replaced by chunked file bytes: check `<container>_truncated`,
 `<container>_encoded_length` and the chunk records.
 

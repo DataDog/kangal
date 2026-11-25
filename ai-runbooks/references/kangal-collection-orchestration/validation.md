@@ -128,7 +128,8 @@ When changing this contract, test at least:
 - per-interest pruning descends whenever any selected interest needs a subtree,
   so Git, npm, and the timeline route cannot be hidden by a narrower
   policy; and
-- the IDE parser uses no-follow open and identity checks, retains at most 8 MiB,
+- the IDE parser (a known capped reader, BOUNDS) uses no-follow open and
+  identity checks, retains at most 8 MiB,
   hashes the complete stream with SHA-1, skips incomplete JSON parsing, and
   emits status or partial evidence for every usable failure path;
 - `Run.SHA1` permits declared access and rejects unknown, undeclared, or missing

@@ -49,7 +49,8 @@ This prevents an internal wall-clock cutoff from discarding retained evidence
 on a host where the Unified Log store takes longer to scan.
 
 Read each NDJSON line once, bounded by the provider's 8 MiB line limit
-(`unifiedLogMaxLineBytes`, a provider limit outside [BOUNDS](../kangal-module-conventions.md#bounds-limits)). Decode its one
+(`unifiedLogMaxLineBytes`, a provider limit with no [BOUNDS](../kangal-module-conventions.md#bounds-limits)
+row; BOUNDS lists it as a known capped reader). Decode its one
 value once with `json.Decoder.UseNumber` into an object. A second `Decode` on
 the same line must return `io.EOF`. A `null` or non-object value, a second
 value or malformed trailing bytes make the line a malformed item ([ACQ-4](../kangal-module-conventions.md#acq-4-plist-and-json)'s
