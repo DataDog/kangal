@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON/JSONC files<br>
 **Default paths**: User home directories, with bounded IDE-interest pruning<br>
 **Source code**: `internal/modules/apps/ide/ide_automation.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -34,7 +34,7 @@ The module writes the standard [status record](../../output/status-record.md) as
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `data_vaults_not_descended`, `protected_by_macos_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `candidates_count`: candidates that the module started to process.
 - `evidence_emitted`: candidate records written.
 - `observation_errors`: candidates with an observation error.

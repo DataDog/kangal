@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -188,7 +188,7 @@ The module writes the standard [status record](../output/status-record.md) as it
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `data_vaults_not_descended`, `protected_by_macos_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `candidates_count`: candidates that the module inspected.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: manifests with a non-empty string name and version. Valid local project manifests are included.

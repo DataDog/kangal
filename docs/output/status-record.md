@@ -57,7 +57,8 @@ These items do not set `partial`:
 - A symbolic link that Kangal leaves out by design.
 
 The issue kinds `shared_home`, `home_without_account`,
-`stderr`, `reported_count_unparsed` and `enrichment` keep the evidence.
+`stderr`, `reported_count_unparsed`, `enrichment`, `data_vault`,
+`protected_by_macos` and `firmlink_not_present` keep the evidence.
 
 A source that fails because the run stopped gets no `source_errors` entry.
 A specific cause, for example `signal: interrupt`, goes under
@@ -98,9 +99,61 @@ walk failure goes to `source_errors["filesystem"]`.
 | `symlinks_excluded` | The symbolic links that the walker did not follow, by design. |
 | `mount_boundaries_not_descended` | The mount points that the walker did not enter, by design. |
 | `firmlink_duplicates_not_descended` | The firmlink paths that the walker did not enter again, by design. |
+| `data_vaults_not_descended` | The data vaults that the walker did not enter. See [Paths that macOS protects](#paths-that-macos-protects). |
+| `protected_by_macos_not_descended` | The other directories that macOS protects and that the walker did not enter. See [Paths that macOS protects](#paths-that-macos-protects). |
 | `queue_capacity` | The size of the queue between the walker and the module. |
 | `backpressure_events` | The number of times that the walker waited for the module. |
 | `backpressure_duration_ms` | The total time that the walker waited for the module. |
+
+For the filesystem timeline, an issue of kind `firmlink_not_present` shows
+that one side of a `/usr/share/firmlinks` entry does not exist on this Mac.
+An example is `/AppleInternal`. The walker still walks the side that exists.
+This issue does not set `partial`.
+
+## Paths that macOS protects
+
+macOS does not let root with Full Disk Access read some paths. Only an Apple
+service with a special entitlement can read them. An open or a stat of such a
+path gives EPERM (`operation not permitted`). Full Disk Access does not
+change this result. Kangal records each of these paths, but they do not set
+`partial` and do not give the Full Disk Access instruction.
+
+After EPERM, Kangal uses these rules:
+
+1. The entry has the `UF_DATAVAULT` file flag (`0x80`). The path is a data
+   vault. Kangal reads the flag from the listing of the parent directory,
+   because a stat of the path itself also gives EPERM.
+2. The entry has no `UF_DATAVAULT` flag, and Kangal runs as root with Full
+   Disk Access. The path is protected by macOS. Some paths, for example
+   `/private/var/db/lockdown`, have no flag but stop root with Full Disk
+   Access.
+3. In all other cases, EPERM stays a failure and sets `partial`. Without root
+   or without Full Disk Access, the usual cause is macOS privacy control.
+   A run as root with Full Disk Access can fix it.
+
+| Item | Data vault | Protected by macOS |
+|---|---|---|
+| Walker issue kind in `source_issues` | `data_vault` | `protected_by_macos` |
+| Walker status key | `data_vaults_not_descended` | `protected_by_macos_not_descended` |
+| `excluded_entry` counter | `data_vaults_excluded` | `protected_by_macos_excluded` |
+| `uf_datavault` on the `excluded_entry` | `true` | `false` |
+
+The walker does not enter a protected directory. The filesystem timeline
+keeps the entry record of the directory with its metadata. The other modules
+that use the walker have only the counters and `source_issues`. A module that
+opens account homes writes an `excluded_entry` for a protected home.
+
+The `excluded_entry` has `read_error`, the text of the EPERM error. When
+Kangal could not read the file flags, it also has `uf_datavault_error`. Then
+`uf_datavault` is `false`, but the flag is not known.
+
+An Endpoint Security (EDR) product that blocks a read also gives EPERM. For
+root with Full Disk Access, Kangal then records the path as protected by
+macOS, with `uf_datavault: false`. Compare these paths with the EDR policy of
+the host before you accept this label.
+
+[What Kangal covers](coverage.md#filesystem-walker) lists protected paths
+that a live collection cannot read.
 
 ## Unified Log status keys
 

@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates, Git metadata, and hook scripts<br>
 **Default paths**: `.git` candidates under `/`, selected home roots, and npm roots; then resolved Git config and hook paths<br>
 **Source code**: `internal/modules/execution/git_hooks.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -49,7 +49,7 @@ The module writes the standard [status record](../output/status-record.md) as it
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `data_vaults_not_descended`, `protected_by_macos_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. In a combined filesystem run, the source counters describe the one shared walk, not only Git.
 - `candidates_count`: `.git` candidates that the module started to process.
 - `evidence_emitted`: `repository`, `hook` and `repo_resolve_error` records written.
 - `repositories_emitted`, `hooks_emitted`: records written of each kind.
@@ -1039,6 +1039,8 @@ shows the status fields of a clean run with small illustrative counts:
     "symlinks_excluded": 0,
     "mount_boundaries_not_descended": 0,
     "firmlink_duplicates_not_descended": 0,
+    "data_vaults_not_descended": 0,
+    "protected_by_macos_not_descended": 0,
     "queue_capacity": 64,
     "backpressure_events": 0,
     "backpressure_duration_ms": 0,

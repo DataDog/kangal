@@ -4,7 +4,7 @@
 **Evidence type**: Live Darwin filesystem metadata enumeration<br>
 **Default paths**: Startup-disk namespace rooted at `/`<br>
 **Source code**: `internal/modules/filesystem/filesystem_timeline.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
@@ -65,6 +65,15 @@ The route follows these rules:
 - If a firmlink mapping cannot be read or validated, it records the failure and
   does not suppress that Data-side path. This can cause duplicate path evidence,
   but it avoids silent loss of a unique path.
+- One side of a firmlink mapping can be missing on this Mac, for example
+  `/AppleInternal` or the logical side of `/pkg`. Then it records an issue of
+  kind `firmlink_not_present` in `source_issues`. This issue does not write a
+  `coverage_error` record and does not set `partial`. The walk still enters
+  the side that exists.
+- If macOS does not let Kangal open a directory, also as root with Full Disk
+  Access, the directory keeps its `filesystem_entry` record and gets an
+  `excluded_entry` record. The walk does not enter it. See
+  [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 
 Directory symlinks are not followed. The entry record keeps the symlink's own
 metadata and best-effort link text. Apple specifies that
@@ -124,6 +133,10 @@ One observed namespace path with its full shared-walker observation.
 
 One source failure that reduced coverage or made an observation partial. It can include the affected entry observation.
 
+### `excluded_entry`
+
+One directory that macOS protects: a data vault, or a directory that root with Full Disk Access cannot open. Kangal cannot read its content on a live system. The `filesystem_entry` record of the directory is also in the output. The record has `path`, `reason`, `read_error` (the open error), `uf_datavault` and, when the walker observed the entry, `filesystem_observation`. `uf_datavault_error` is present when the walker did not observe the file flags. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
 ### `collection_error`
 
 One failed stage of the shared filesystem source that has no `coverage_error` record. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, or `consume:` when the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
@@ -134,9 +147,11 @@ The module writes the standard [status record](../output/status-record.md) as it
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `data_vaults_not_descended`, `protected_by_macos_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `entries_emitted`: `filesystem_entry` records written.
-- `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal is not in this count.
+- `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal, paths that macOS protects and `firmlink_not_present` issues are not in this count.
+- `data_vaults_excluded`: `excluded_entry` records for data vaults.
+- `protected_by_macos_excluded`: `excluded_entry` records for other directories that macOS protects.
 - `observation_errors`: entry records whose observation contains an error.
 - `symlinks_emitted`: entry records whose observed type is a symlink.
 - `getattrlistbulk_fstatat_emitted`: entry records that needed the object-type fallback.
@@ -156,7 +171,7 @@ This module adds:
 - `event_time` uses the filesystem modification time when that field is
   available. It uses collection time only when modification time is
   unavailable.
-- `event_time` on `coverage_error` and `collection_error` is diagnostic collection time.
+- `event_time` on `coverage_error`, `excluded_entry` and `collection_error` is diagnostic collection time.
 - Entry order is unspecified. `getattrlistbulk(2)` does not define a stable
   directory-entry order.[^getattrlistbulk]
 
@@ -224,7 +239,7 @@ All record kinds have the envelope fields, except where stated.
 
 **Source:** Shared walker
 
-Full observation. Entry records have this object. Coverage records have it when an observation is available.
+Full observation. Entry records have this object. Coverage records and `excluded_entry` records have it when an observation is available.
 
 The table uses the `data.filesystem_observation` prefix. Every
 `filesystem_entry` has this object. A `coverage_error` also has this object
@@ -253,7 +268,7 @@ Modification time for `filesystem_entry`. Collection time when modification time
 
 **Source:** Derived
 
-Exact source used for `event_time`: `filesystem modification time`, `collection time (filesystem modification time unavailable)`, `collection time (coverage error)`, `collection_time (source error)`, or the standard status value.
+Exact source used for `event_time`: `filesystem modification time`, `collection time (filesystem modification time unavailable)`, `collection time (coverage error)`, `collection_time (excluded entry)`, `collection_time (source error)`, or the standard status value.
 
 ### `source_path`
 
@@ -265,7 +280,7 @@ The observed or affected absolute path. A terminal provider failure can have no 
 
 **Source:** Derived
 
-`filesystem_entry`, `coverage_error`, `collection_error`, or `collection_status`.
+`filesystem_entry`, `coverage_error`, `excluded_entry`, `collection_error`, or `collection_status`.
 
 **coverage_error conditions**
 
