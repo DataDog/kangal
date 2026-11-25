@@ -389,6 +389,18 @@ observation, `discovery_role="scope_container"`, `target_followed=false`,
 package names are unavailable. Any later expansion must be an explicit central
 provider policy; the module must not start a private walk.
 
+A local `node_modules` anchor that is a symlink is not followed, by user
+decision. The module checks the link with a fresh `lstat` and `readlink`
+relative to the opened project directory, and reads the sibling project
+manifest. It resolves the link text one time and does an `lstat` of the result,
+without an open or a listing of the target. The record has
+`anchor_link_not_followed=true`, `resolved_node_modules_path`, `target_exists`
+and `target_file`. It is not partial, also when the link is dangling, and
+`anchor_link_targets_excluded` counts it. A file or another non-directory
+entry in a package slot, other than a blocked scope container, is not a
+package. The module writes it as an `excluded_entry` with the complete walker
+observation and counts it in `non_directory_slot_entries_excluded`.
+
 The module, not the provider, owns manifest opening, device/inode checks,
 bounded content retention, JSON parsing, and lowercase whole-stream SHA-1. It
 reads with a 64 KiB buffer and retains at most 8 MiB. On success,

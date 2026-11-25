@@ -200,6 +200,33 @@ with `discovery_role="scope_container"`, `target_followed=false`, and
 observation and the link text when the scope container is a symlink. It cannot
 name packages below the blocked container.
 
+A local `node_modules` anchor can be a symlink. For example, a build tool or
+an application can link it to a directory in a different location. Kangal does
+not follow this link. Thus, the packages behind the link are not collected, by
+design. The record sets `anchor_link_not_followed=true` and
+`target_followed=false`. It is not partial, also when the link is dangling.
+
+The module opens the project directory that holds the link. It reads the link
+again with `lstat` and `readlink`, relative to that directory. The new values
+must agree with the walker observation. The record keeps the new link text in
+`symlink_target`. The module reads the sibling project manifest, as for a
+normal anchor.
+
+The module then resolves the link text one time, as the kernel does, and does
+an `lstat` of the result. It does not open or list the target. The record gets
+`resolved_node_modules_path`, `target_exists=true` and `target_file`. A
+dangling link gives `target_exists=false`. Any other resolution failure gives
+`target_resolution_error`. This error does not set `evidence_partial`, because
+the target only describes the link.
+
+A package slot can also hold a file or another entry that is not a directory
+or a symlink, for example `node_modules/notes.txt`. Node can load such a file
+with `require`, but it is not a package. The module does not read the file and
+writes no `package` record for it. It writes an `excluded_entry` record with
+the path, the reason and the complete walker observation. A direct `@scope`
+entry that is not a directory is a blocked scope container, as described
+above. An entry with an observation error keeps its partial `package` record.
+
 The module puts the complete parsed object in `data.manifest`. It also mirrors
 non-conflicting manifest keys at the `data` top level for compatibility.
 Collector-owned top-level keys always win. Thus, a manifest key such as
@@ -266,9 +293,17 @@ filesystem did not return the value; numeric zero remains a valid value.
 
 ### `package`
 
-Each candidate produces one `package` record. The `discovery_role` identifies
+Each candidate produces one `package` record, except a non-directory entry in
+a package slot (`excluded_entry`). The `discovery_role` identifies
 a package slot, a local project anchor or a blocked scope container. It also
 identifies a pnpm store link to a package directory of the same store.
+
+### `excluded_entry`
+
+One file or other non-directory entry in a package slot. The status helper
+writes it, with `data.path`, `data.reason` and the complete walker observation
+in `data.filesystem_observation`. It is not a package and it is not partial.
+`non_directory_slot_entries_excluded` counts these records.
 
 ### `collection_error`
 
@@ -283,14 +318,16 @@ The module writes the standard [status record](../output/status-record.md) as it
 This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
-- `candidates_count`: candidates that the module inspected. Each candidate gives one `package` record, so this value is equal to `evidence_emitted` when collection completes.
+- `candidates_count`: candidates that the module inspected. Each candidate gives one `package` record or one `excluded_entry` record. When collection completes, this value is equal to `evidence_emitted` plus `non_directory_slot_entries_excluded`.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: records with a parsed manifest. Local project manifests and manifests with missing identity fields are included.
 - `anchors_emitted`: candidates with the local anchor discovery role.
+- `anchor_link_targets_excluded`: local `node_modules` anchors that are symlinks. Kangal does not follow these links, so this counter does not set `partial`.
+- `non_directory_slot_entries_excluded`: `excluded_entry` records for files and other non-directory entries in a package slot. This counter does not set `partial`.
 - `scope_containers_emitted`: direct scope entries that are not directories. The module does not expand them.
 - `unexpanded_package_links_emitted`: package-slot links whose target packages are not collected. The parser does not list the target packages, also when it can read the target manifest.
 - `symlinks_emitted`: candidates observed as symlinks.
-- `non_regular_emitted`: candidates that the module cannot use as directories.
+- `non_regular_emitted`: candidates that the module cannot use as directories, for example a blocked scope container.
 - `observation_errors`: candidates with a shared-observation error.
 - `open_errors`: candidates with a directory-open error.
 - `read_errors`: candidates with a manifest-read or close error. An absent `package.json` is not a read error.
@@ -305,7 +342,7 @@ This module adds:
 - `pnpm_store_links_emitted`: compact store link records. Each is a link in a pnpm store to a package directory of the same store. These records are not partial.
 - `pnpm_store_retained_links_emitted`: links in a pnpm store that do not get a compact store link record. Each has a package-slot link record.
 
-Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A link into a collected pnpm store and a compact store link record are not coverage boundaries. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
+Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A link into a collected pnpm store and a compact store link record are not coverage boundaries. A symlinked `node_modules` anchor and an excluded non-directory entry are out of scope by design. They are not partial. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
 
 ## Data formatting
 
@@ -476,6 +513,7 @@ read did not reach end-of-file.
 
 `package` for each candidate evidence record.
 
+`excluded_entry` identifies a non-directory entry in a package slot.
 `collection_error` and `collection_status` identify the diagnostic records.
 
 Every package record has `record_kind`, `discovery_role`, `path_installed`,
@@ -492,7 +530,7 @@ A candidate can produce partial evidence for these conditions:
 - the walker observation is incomplete;
 - a package-slot link target subtree is not expanded, and the target is not in a collected pnpm store;
 - a package-slot link is unsafe;
-- a candidate is not a directory;
+- a `node_modules` anchor is a file or another entry that is not a directory or a symlink;
 - a direct scope container cannot be expanded;
 - the package or manifest cannot be opened safely;
 - the manifest changes during collection;
@@ -518,7 +556,8 @@ sets `evidence_partial=true` and `target_packages_unexpanded=true`. The module
 does not list nested package names below the link target. This is a second
 explicit coverage boundary. A link into a collected pnpm store sets
 `target_pnpm_store_path` and is not partial. A compact store link record is
-not partial.
+not partial. A symlinked `node_modules` anchor sets
+`anchor_link_not_followed=true` and is not partial.
 
 **collection_status conditions**
 
@@ -585,19 +624,19 @@ Original bytes kept for a truncated manifest. This number excludes base64 expans
 
 **Source:** Module candidate processing
 
-`true` when package or discovery evidence is not full. Package-slot links are partial because the parser does not expand target packages. A link into a collected pnpm store and a compact store link record are not partial.
+`true` when package or discovery evidence is not full. Package-slot links are partial because the parser does not expand target packages. A link into a collected pnpm store, a compact store link record and a symlinked `node_modules` anchor are not partial.
 
 ### `data.symlink`
 
 **Source:** Module candidate processing
 
-`true` for a resolved package-slot link, a compact store link record, or an observed scope-container link.
+`true` for a resolved package-slot link, a compact store link record, a symlinked `node_modules` anchor, or an observed scope-container link.
 
 ### `data.symlink_target`
 
 **Source:** Module candidate processing
 
-Candidate link text. For a package-slot link and a compact store link record, the module reads it again with `readlink` and keeps the new text. A scope-container record keeps the walker text. For early package-link failures, use `filesystem_observation.symlink_target` instead.
+Candidate link text. For a package-slot link, a symlinked `node_modules` anchor and a compact store link record, the module reads it again with `readlink` and keeps the new text. A scope-container record keeps the walker text. For early package-link failures, use `filesystem_observation.symlink_target` instead.
 
 ### `data.resolved_package_path`
 
@@ -609,7 +648,37 @@ Safely resolved package directory. Occurs after the parser opens a package-slot 
 
 **Source:** Module candidate processing
 
-`true` after the parser opens a package-slot link target. `false` for a blocked scope container and for a compact store link record. This does not show that the manifest read completed.
+`true` after the parser opens a package-slot link target. `false` for a blocked scope container, a compact store link record and a symlinked `node_modules` anchor. This does not show that the manifest read completed.
+
+### `data.anchor_link_not_followed`
+
+**Source:** Module candidate processing
+
+`true` for a local `node_modules` anchor that is a symlink. Kangal does not follow the link, so the packages behind it are not in the output, by design. The record is not partial because of it.
+
+### `data.resolved_node_modules_path`
+
+**Source:** Module candidate processing
+
+The absolute path that the link text of a symlinked `node_modules` anchor resolves to. The module resolves the text one time and does not open or list this path. Present only when the target exists.
+
+### `data.target_exists`
+
+**Source:** Module candidate processing
+
+On a symlinked `node_modules` anchor, `true` when the link target exists, and `false` when the link is dangling. Not present when the resolution fails for a different reason; then `target_resolution_error` gives the reason.
+
+### `data.target_file`
+
+**Source:** `lstat` of the resolved target
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the target of a symlinked `node_modules` anchor, with source `lstat`. Its `path` is `resolved_node_modules_path`. Present only when the target exists.
+
+### `data.target_resolution_error`
+
+**Source:** Module candidate processing
+
+The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result, for a reason other than a missing path. An example is a link loop. The target only describes the link, so this field does not set `evidence_partial`.
 
 ### `data.target_packages_unexpanded`
 
