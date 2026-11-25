@@ -6,6 +6,7 @@
 package orchestration
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io/fs"
@@ -81,9 +82,9 @@ func TestFilesystemTransitionTraversal(t *testing.T) {
 					}
 					options := filesystemWalkOptions{
 						admitTransition: func(path string) bool { return sourcePolicy.anyActiveInterestDescends(root, path) },
-						observeTransition: func(fd int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
+						observeTransition: func(ctx context.Context, fd int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 							probes++
-							return filesystemCaptureTransition(fd, entry)
+							return filesystemCaptureTransition(ctx, fd, entry)
 						},
 					}
 					_, err = filesystemWalkWithOptions(t.Context(), root, 1, capacity, func(path string, entry fs.DirEntry, walkErr error) error {

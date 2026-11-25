@@ -6,6 +6,7 @@
 package orchestration
 
 import (
+	"context"
 	"fmt"
 
 	"golang.org/x/sys/unix"
@@ -15,9 +16,9 @@ import (
 // identify entries whose bulk inode belongs to the underlying entry, not the
 // target reached by open. Observe that target through the same parent before
 // publishing discovery. Never replace the original metadata with target data.
-func filesystemCaptureTransition(parent int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
+func filesystemCaptureTransition(ctx context.Context, parent int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 	var stat unix.Stat_t
-	if err := unix.Fstatat(parent, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := filesystemFstatat(ctx, parent, entry.Name(), &stat); err != nil {
 		return entry, fmt.Errorf("observe directory transition target %q: %w", entry.Name(), err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -39,4 +40,15 @@ func validateFilesystemEntryIdentity(entry filesystemBulkDirEntry, stat unix.Sta
 		return nil
 	}
 	return validateFilesystemBulkIdentity(entry.metadata, stat, operation)
+}
+
+// filesystemFstatat observes name below directoryFD without following a
+// final symbolic link. It retries a call that a signal interrupted
+// (filesystemEINTRRetries). The retry check runs only after EINTR.
+func filesystemFstatat(ctx context.Context, directoryFD int, name string, stat *unix.Stat_t) error {
+	err := unix.Fstatat(directoryFD, name, stat, unix.AT_SYMLINK_NOFOLLOW)
+	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
+		err = unix.Fstatat(directoryFD, name, stat, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	return err
 }

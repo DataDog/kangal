@@ -6,6 +6,7 @@
 package orchestration
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -126,7 +127,9 @@ func (e *filesystemClassificationError) Error() string { return e.err.Error() }
 func (e *filesystemClassificationError) Unwrap() error { return e.err }
 
 func closeFilesystemDirectory(fd int, path string) error {
-	if err := unix.Close(fd); err != nil {
+	// Never retry close: Darwin releases the descriptor before close returns
+	// EINTR.
+	if err := unix.Close(fd); err != nil && err != unix.EINTR {
 		return fmt.Errorf("close filesystem directory %q: %w", path, err)
 	}
 	return nil
@@ -135,7 +138,7 @@ func closeFilesystemDirectory(fd int, path string) error {
 // classifyFilesystemBulkEntry uses the open parent descriptor only when the
 // bulk result cannot classify an entry. AT_SYMLINK_NOFOLLOW keeps this
 // discovery fallback on the directory entry itself.
-func classifyFilesystemBulkEntry(directoryFD int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
+func classifyFilesystemBulkEntry(ctx context.Context, directoryFD int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 	// A native transition marker itself identifies a directory. Its target is
 	// observed separately, only if a selected interest can descend into it.
 	if entry.transition {
@@ -153,7 +156,7 @@ func classifyFilesystemBulkEntry(directoryFD int, entry filesystemBulkDirEntry) 
 	}
 
 	var stat unix.Stat_t
-	if err := unix.Fstatat(directoryFD, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := filesystemFstatat(ctx, directoryFD, entry.Name(), &stat); err != nil {
 		classificationErr := fmt.Errorf("fstatat entry classification for %q: %w", entry.Name(), err)
 		return filesystemBulkEntryClassificationError(entry, classificationErr)
 	}

@@ -9,6 +9,7 @@ package orchestration
 // performance baseline. Production acquisition uses parallelFilesystemWalkDir.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -103,7 +104,7 @@ func getattrlistbulkWalkDirectory(
 		err = visitFilesystemBulkEntries(buffer, entryCount, func(entry filesystemBulkDirEntry) error {
 			path := filepath.Join(directoryPath, entry.Name())
 			var classificationErr error
-			entry, classificationErr = classifyFilesystemBulkEntry(directoryFD, entry)
+			entry, classificationErr = classifyFilesystemBulkEntry(context.Background(), directoryFD, entry)
 			// Match the timeline base: one partial observation and typed error.
 			callbackErr := fn(path, entry, classificationErr)
 			if callbackErr != nil {

@@ -43,7 +43,13 @@ func canonicalFilesystemRoot(path string) (string, error) {
 	}
 	// Returned length, attrreference (offset + length), then the path bytes.
 	buffer := make([]byte, 12+unix.PathMax)
-	if code := C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer))); code != 0 {
+	code := C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer)))
+	// A signal can interrupt getattrlist (EINTR). Retry it a bounded number
+	// of times; the caller has no context.
+	for attempt := 0; unix.Errno(code) == unix.EINTR && attempt < filesystemEINTRRetries; attempt++ {
+		code = C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer)))
+	}
+	if code != 0 {
 		return "", unix.Errno(code)
 	}
 	return decodeFilesystemRootPath(buffer)

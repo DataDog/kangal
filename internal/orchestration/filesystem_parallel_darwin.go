@@ -65,11 +65,55 @@ type filesystemDescriptors struct {
 	open      atomic.Int64
 	peak      atomic.Int64
 	statCalls atomic.Int64
+	// Test hooks. A nil hook uses unix.Openat, unix.Fstat or unix.Close.
+	openatHook func(int, string, int, uint32) (int, error)
+	fstatHook  func(int, *unix.Stat_t) error
+	closeHook  func(int) error
 }
 
-func (m *filesystemDescriptors) stat(fd int, stat *unix.Stat_t) error {
+const filesystemDirectoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+
+// filesystemEINTRRetries is the largest number of times that the walker
+// repeats one system call that a signal interrupted (EINTR). Go sends
+// SIGURG to preempt goroutines, and Darwin can then end an open or a stat
+// with EINTR. The caller gets the error when the retries are used up or the
+// context stops.
+const filesystemEINTRRetries = 100
+
+// stat retries an fstat that a signal interrupted (filesystemEINTRRetries).
+// The retry check runs only after EINTR.
+func (m *filesystemDescriptors) stat(ctx context.Context, fd int, stat *unix.Stat_t) error {
 	m.statCalls.Add(1)
+	err := m.fstat(fd, stat)
+	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
+		err = m.fstat(fd, stat)
+	}
+	return err
+}
+
+func (m *filesystemDescriptors) fstat(fd int, stat *unix.Stat_t) error {
+	if m.fstatHook != nil {
+		return m.fstatHook(fd, stat)
+	}
 	return unix.Fstat(fd, stat)
+}
+
+func (m *filesystemDescriptors) openat(dirfd int, name string) (int, error) {
+	if m.openatHook != nil {
+		return m.openatHook(dirfd, name, filesystemDirectoryOpenFlags, 0)
+	}
+	return unix.Openat(dirfd, name, filesystemDirectoryOpenFlags, 0)
+}
+
+// openDirectoryAt opens the directory name below dirfd without following a
+// symbolic link. It retries an open that a signal interrupted
+// (filesystemEINTRRetries). The retry check runs only after EINTR.
+func (m *filesystemDescriptors) openDirectoryAt(ctx context.Context, dirfd int, name string) (int, error) {
+	fd, err := m.openat(dirfd, name)
+	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
+		fd, err = m.openat(dirfd, name)
+	}
+	return fd, err
 }
 
 type filesystemOpenedDirectory struct {
@@ -77,9 +121,9 @@ type filesystemOpenedDirectory struct {
 	key filesystemCacheKey
 }
 
-func filesystemCheckOpened(fd int, job filesystemDirectory, m *filesystemDescriptors) (filesystemOpenedDirectory, error) {
+func filesystemCheckOpened(ctx context.Context, fd int, job filesystemDirectory, m *filesystemDescriptors) (filesystemOpenedDirectory, error) {
 	var stat unix.Stat_t
-	err := m.stat(fd, &stat)
+	err := m.stat(ctx, fd, &stat)
 	// Directory type is already known from bulk metadata. Compare an inode
 	// when available; otherwise keep the opened identity for cache/cycle checks
 	// without inventing a bulk value or dropping the subtree. Classification
@@ -103,8 +147,19 @@ func (m *filesystemDescriptors) opened() {
 }
 
 func (m *filesystemDescriptors) close(fd int) error {
-	err := unix.Close(fd)
+	var err error
+	if m.closeHook != nil {
+		err = m.closeHook(fd)
+	} else {
+		err = unix.Close(fd)
+	}
 	m.open.Add(-1)
+	// Never retry close. Darwin releases the descriptor before close returns
+	// EINTR, and another worker can get the same number at once. A second
+	// close could close that worker's directory.
+	if err == unix.EINTR {
+		return nil
+	}
 	return err
 }
 
@@ -137,7 +192,7 @@ func filesystemOpen(ctx context.Context, root string, anchor int, job filesystem
 			}
 			return filesystemOpenedDirectory{}, cause
 		}
-		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		next, openErr := m.openDirectoryAt(ctx, fd, part)
 		if openErr == nil {
 			m.opened()
 		}
@@ -154,14 +209,19 @@ func filesystemOpen(ctx context.Context, root string, anchor int, job filesystem
 		}
 		fd = next
 	}
-	return filesystemCheckOpened(fd, job, m)
+	return filesystemCheckOpened(ctx, fd, job, m)
 }
 
 type filesystemWalkOptions struct {
 	// Admission is a read-only scope check, not a module callback. Nil admits
 	// all paths. Source routing and counters remain on the coordinator.
 	admitTransition   func(string) bool
-	observeTransition func(int, filesystemBulkDirEntry) (filesystemBulkDirEntry, error)
+	observeTransition func(context.Context, int, filesystemBulkDirEntry) (filesystemBulkDirEntry, error)
+	// Test hooks for the directory descriptors. Nil uses unix.Openat,
+	// unix.Fstat and unix.Close.
+	openat  func(int, string, int, uint32) (int, error)
+	fstat   func(int, *unix.Stat_t) error
+	closeFD func(int) error
 }
 
 func filesystemScan(ctx context.Context, root string, anchor int, job filesystemDirectory, buffer []byte, publish func(*filesystemBatch) bool, pool *sync.Pool, m *filesystemDescriptors, cache *filesystemDirectoryCache, read filesystemBulkReader, options filesystemWalkOptions) {
@@ -217,10 +277,10 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 		}
 		parseErr := visitFilesystemBulkEntries(buffer, n, func(e filesystemBulkDirEntry) error {
 			path := filepath.Join(job.path, e.Name())
-			classified, classifyErr := classifyFilesystemBulkEntry(fd, e)
+			classified, classifyErr := classifyFilesystemBulkEntry(ctx, fd, e)
 			if classifyErr == nil && classified.transition &&
 				(options.admitTransition == nil || options.admitTransition(path)) {
-				classified, classifyErr = options.observeTransition(fd, classified)
+				classified, classifyErr = options.observeTransition(ctx, fd, classified)
 				if classifyErr != nil {
 					classified, classifyErr = filesystemBulkEntryClassificationError(classified, classifyErr)
 				}
@@ -278,9 +338,9 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 		return metrics, err
 	}
 	// Do not return atomics after use; the returned value contains scalar metrics only.
-	m := &filesystemDescriptors{}
+	m := &filesystemDescriptors{openatHook: options.openat, fstatHook: options.fstat, closeHook: options.closeFD}
 	var cache *filesystemDirectoryCache
-	anchor, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	anchor, err := filesystemOpenRoot(ctx, root)
 	if err != nil {
 		return metrics, normalizeFilesystemWalkCallbackError(root, true, fn(root, nil, err))
 	}
@@ -298,7 +358,7 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 		}
 	}()
 	var stat unix.Stat_t
-	if err := m.stat(anchor, &stat); err != nil {
+	if err := m.stat(ctx, anchor, &stat); err != nil {
 		return metrics, normalizeFilesystemWalkCallbackError(root, true, fn(root, nil, err))
 	}
 	metadata, err := filesystemMetadataFromStat(stat, "fstat")
@@ -421,6 +481,16 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 	// The final empty result can win the select when cancellation is also
 	// ready. Do not report success merely because it completed the job count.
 	return metrics, context.Cause(ctx)
+}
+
+// filesystemOpenRoot opens the walk root without following a final symbolic
+// link. It retries an open that a signal interrupted (filesystemEINTRRetries).
+func filesystemOpenRoot(ctx context.Context, root string) (int, error) {
+	fd, err := unix.Open(root, filesystemDirectoryOpenFlags, 0)
+	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
+		fd, err = unix.Open(root, filesystemDirectoryOpenFlags, 0)
+	}
+	return fd, err
 }
 
 func filesystemAncestorCycle(key filesystemCacheKey, ancestors *filesystemWalkAncestor) error {

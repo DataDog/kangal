@@ -807,9 +807,15 @@ func filesystemDirectoryIDFromMetadata(metadata collection.FilesystemMetadata) (
 	return filesystemDirectoryID{device: identity.Device, inode: identity.Inode}, true
 }
 
+// lstatFilesystemCandidate retries an lstat that a signal interrupted. Its
+// callers have no context, so only filesystemEINTRRetries stops the retries.
 func lstatFilesystemCandidate(path string) (collection.FilesystemMetadata, fs.FileMode, error) {
 	var stat unix.Stat_t
-	if err := unix.Lstat(path, &stat); err != nil {
+	err := unix.Lstat(path, &stat)
+	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries; attempt++ {
+		err = unix.Lstat(path, &stat)
+	}
+	if err != nil {
 		return collection.FilesystemMetadata{}, 0, err
 	}
 	metadata, err := filesystemMetadataFromStat(stat, "lstat")
