@@ -490,8 +490,9 @@ func (s *Status) sampleIssueLocked(i Issue) {
 
 // AddFilesystemSummary writes the shared walker summary under the OUT-4 key
 // set. The walker issues join source_issues, and the walker issue count
-// joins source_issue_count. A prepare or walk error goes to
-// source_errors["filesystem"].
+// joins source_issue_count. sum.Excluded adds to its _excluded counters;
+// data_vaults_excluded and protected_by_macos_excluded are always present.
+// A prepare or walk error goes to source_errors["filesystem"].
 func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -508,12 +509,19 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		"symlinks_excluded":                 sum.SymlinksExcluded,
 		"mount_boundaries_not_descended":    sum.MountBoundariesNotDescended,
 		"firmlink_duplicates_not_descended": sum.FirmlinkDuplicatesNotDescended,
-		"data_vaults_not_descended":         sum.DataVaultsNotDescended,
-		"protected_by_macos_not_descended":  sum.ProtectedByMacOSNotDescended,
 		"queue_capacity":                    sum.QueueCapacity,
 		"backpressure_events":               sum.BackpressureEvents,
 		"backpressure_duration_ms":          sum.BackpressureDuration.Milliseconds(),
 	})
+	// The paths that macOS protects count under the same counters in every
+	// module. A path that the module took with the Exclusion callback
+	// already counts through Exclude.
+	for _, counter := range []string{DataVaultCounter, ProtectedByMacOSCounter} {
+		s.counters[counter] += 0
+	}
+	for counter, n := range sum.Excluded {
+		s.counters[counter] += n
+	}
 	for _, issue := range sum.Issues {
 		s.sampleIssueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
 	}

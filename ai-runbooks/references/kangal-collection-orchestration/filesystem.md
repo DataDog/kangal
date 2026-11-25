@@ -387,10 +387,14 @@ Emit one `filesystem_entry` with the complete `filesystem_observation` for each
 candidate. Use its available modification time as `event_time`; otherwise use
 collection time and count the fallback. Emit one `coverage_error` for each
 non-symlink `FilesystemCoverageError`; attach the complete observation when the
-delivery has a candidate. Two issue kinds keep evidence and are exceptions:
-`data_vault` and `protected_by_macos` give an `excluded_entry` through
-`st.Exclude`, and `firmlink_not_present` gives no record (it stays in
-`source_issues`). Its event time is diagnostic collection time. A
+delivery has a candidate. Its event time is diagnostic collection time. An
+issue that keeps evidence (`collection.IssueKeepsEvidence`) is never a
+`FilesystemCoverageError`; it stays in `source_issues`. A directory that macOS
+protects (`data_vault`, `protected_by_macos`) also comes as one ready-made
+`collection.Exclusion` through the `Exclusion` callback, which the timeline
+gives to `st.Exclude`. A consumer without that callback gets the count in
+`FilesystemSummary.Excluded`, so each path counts one time under
+`data_vaults_excluded` or `protected_by_macos_excluded` in every module. A
 symlink candidate remains an entry record and expected no-follow behavior does
 not produce a coverage record or make status partial by itself.
 

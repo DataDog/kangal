@@ -195,7 +195,7 @@ func (m transcriptsModule) collect(ctx context.Context, env transcriptsEnvelope,
 			return context.Cause(ctx)
 		}
 		st.Add("homes_count", 1)
-		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username, uid: home.uid}
+		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username}
 		if err := s.collectHome(home.path); err != nil {
 			return err
 		}
@@ -209,7 +209,6 @@ type transcriptsScan struct {
 	env      transcriptsEnvelope
 	st       *collection.Status
 	username string
-	uid      uint64
 }
 
 func (s *transcriptsScan) collectHome(home string) error {
@@ -254,10 +253,7 @@ func (s *transcriptsScan) failHome(home, stage string, err error) error {
 	if protection, ok := collection.MacOSProtectionFor(err, func() (uint32, error) {
 		return transcriptsEntryFlags(home)
 	}, transcriptsRootWithFullDiskAccess); ok {
-		return s.st.Exclude(collection.Exclusion{
-			Counter: protection.Counter(), Path: home, Reason: protection.Reason(),
-			Username: s.username, Fields: protection.Fields(err.Error()),
-		})
+		return s.st.Exclude(protection.Exclusion(home, s.username, err.Error()))
 	}
 	return s.fail(home, stage, err)
 }

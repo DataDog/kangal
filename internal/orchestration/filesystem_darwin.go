@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 const (
@@ -73,6 +74,8 @@ type filesystemDelivery struct {
 	candidate     collection.FilesystemCandidate
 	coverageError collection.FilesystemCoverageError
 	coverage      bool
+	exclusion     collection.Exclusion
+	excluded      bool
 	terminal      bool
 	summary       collection.FilesystemSummary
 }
@@ -83,8 +86,6 @@ type filesystemConsumerStats struct {
 	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
-	dataVaults           int
-	protectedByMacOS     int
 	keptEvidenceIssues   int
 	backpressureEvents   int
 	backpressureDuration time.Duration
@@ -137,6 +138,9 @@ func (h *filesystemHandle) Consume(
 	if !h.consumer.consumed.CompareAndSwap(false, true) {
 		return collection.FilesystemSummary{}, errFilesystemConsumeRepeat
 	}
+	// excluded counts the exclusions that the module did not take. The
+	// summary gives them to the module status (FilesystemSummary.Excluded).
+	var excluded map[string]int
 	for {
 		select {
 		case delivery := <-h.consumer.queue:
@@ -147,7 +151,22 @@ func (h *filesystemHandle) Consume(
 				return collection.FilesystemSummary{}, cause
 			}
 			if delivery.terminal {
-				return delivery.summary.Clone(), nil
+				summary := delivery.summary.Clone()
+				summary.Excluded = excluded
+				return summary, nil
+			}
+			if delivery.excluded {
+				if callbacks.Exclusion == nil {
+					if excluded == nil {
+						excluded = map[string]int{}
+					}
+					excluded[delivery.exclusion.Counter]++
+					continue
+				}
+				if err := callbacks.Exclusion(delivery.exclusion); err != nil {
+					return collection.FilesystemSummary{}, err
+				}
+				continue
 			}
 			if delivery.coverage {
 				if callbacks.CoverageError == nil {
@@ -613,7 +632,7 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 		if walkErr != nil && !errors.As(walkErr, &classificationErr) {
 			kind := collection.FilesystemIssueWalk
 			var openErr *filesystemDirectoryOpenError
-			if errors.As(walkErr, &openErr) && errors.Is(walkErr, unix.EPERM) {
+			if errors.As(walkErr, &openErr) {
 				kind = s.walkDenialKind(entry, walkErr)
 			}
 			s.addWalkIssue(root, path, entry, rootInterestMask, collection.FilesystemIssue{
@@ -777,12 +796,12 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 	})
 }
 
-// walkDenialKind classifies an EPERM from the open or fstat of a directory
-// (filesystemDirectoryOpenError).
-// macOS protects a data vault (UF_DATAVAULT flag in the bulk listing of the
-// parent) and some other directories also from root with Full Disk Access.
-// Their entry stays in the stream; the walker only does not enter them.
-// Other EPERM errors stay walk issues. It runs only on the EPERM path.
+// walkDenialKind classifies an error from the open or fstat of a directory
+// (filesystemDirectoryOpenError). macOS protects a data vault (UF_DATAVAULT
+// flag in the bulk listing of the parent) and some other directories also
+// from root with Full Disk Access. Their entry stays in the stream; the
+// walker only does not enter them. collection.MacOSProtectionFor accepts
+// only EPERM; other errors stay walk issues.
 func (s *filesystemSource) walkDenialKind(entry fs.DirEntry, walkErr error) collection.FilesystemIssueKind {
 	protection, ok := collection.MacOSProtectionFor(walkErr, func() (uint32, error) {
 		return filesystemEntryFlags(entry)
@@ -844,15 +863,11 @@ func filesystemDirectoryIDFromMetadata(metadata collection.FilesystemMetadata) (
 	return filesystemDirectoryID{device: identity.Device, inode: identity.Inode}, true
 }
 
-// lstatFilesystemCandidate retries an lstat that a signal interrupted. Its
-// callers have no context, so only filesystemEINTRRetries stops the retries.
+// lstatFilesystemCandidate is an lstat that repeats after EINTR (sysretry).
+// Its callers have no context, so only sysretry.Limit stops the repeats.
 func lstatFilesystemCandidate(path string) (collection.FilesystemMetadata, fs.FileMode, error) {
 	var stat unix.Stat_t
-	err := unix.Lstat(path, &stat)
-	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries; attempt++ {
-		err = unix.Lstat(path, &stat)
-	}
-	if err != nil {
+	if err := sysretry.Fstatat(context.Background(), unix.AT_FDCWD, path, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return collection.FilesystemMetadata{}, 0, err
 	}
 	metadata, err := filesystemMetadataFromStat(stat, "lstat")
@@ -1553,16 +1568,15 @@ func (s *filesystemSource) addIssue(
 	streamCoverage bool,
 ) {
 	consumer.stats.issueCount++
+	// An issue that keeps evidence is not a coverage loss. When it is a path
+	// that the walker excluded by design, the consumer gets it as one
+	// exclusion, and Consume counts it when the module does not take it.
 	if collection.IssueKeepsEvidence(string(issue.Kind)) {
 		consumer.stats.keptEvidenceIssues++
-		switch issue.Kind {
-		case collection.FilesystemIssueDataVault:
-			consumer.stats.dataVaults++
-		case collection.FilesystemIssueProtectedByMacOS:
-			consumer.stats.protectedByMacOS++
+		if exclusion, ok := collection.FilesystemIssueExclusion(issue, candidate); ok {
+			_ = s.sendDelivery(s.ctx, consumer, filesystemDelivery{exclusion: exclusion, excluded: true})
 		}
-	}
-	if streamCoverage &&
+	} else if streamCoverage &&
 		slices.Contains(consumer.interests, collection.FilesystemInterestTimeline) {
 		coverageError := collection.NewFilesystemCoverageError(issue, candidate)
 		// A detached consumer or canceled collection cannot accept more durable
@@ -1594,8 +1608,6 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
-		summary.DataVaultsNotDescended = stats.dataVaults
-		summary.ProtectedByMacOSNotDescended = stats.protectedByMacOS
 		summary.KeptEvidenceIssueCount = stats.keptEvidenceIssues
 		summary.QueueCapacity = cap(consumer.queue)
 		summary.BackpressureEvents = stats.backpressureEvents

@@ -97,8 +97,10 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 			if err := source.Prepare(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			timeline := consumeFilesystem(t, handles["filesystem_timeline"])
-			git := consumeFilesystem(t, handles["git_hooks"])
+			// The timeline takes the exclusions; git_hooks gets them counted
+			// in its summary.
+			timeline := consumeFilesystemWithExclusions(t, handles["filesystem_timeline"], true)
+			git := consumeFilesystemWithExclusions(t, handles["git_hooks"], false)
 			if err := source.Run(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -119,16 +121,33 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 				if tc.wantKind != collection.FilesystemIssueWalk {
 					kept = 1
 				}
-				vaults, protected := 0, 0
-				switch tc.wantKind {
-				case collection.FilesystemIssueDataVault:
-					vaults = 1
-				case collection.FilesystemIssueProtectedByMacOS:
-					protected = 1
+				if summary.IssueCount != 1 || summary.KeptEvidenceIssueCount != kept {
+					t.Errorf("%s: summary = %+v, want 1 issue, %d kept", name, summary, kept)
 				}
-				if summary.IssueCount != 1 || summary.KeptEvidenceIssueCount != kept ||
-					summary.DataVaultsNotDescended != vaults || summary.ProtectedByMacOSNotDescended != protected {
-					t.Errorf("%s: summary = %+v, want 1 issue, %d kept, %d data vaults, %d protected", name, summary, kept, vaults, protected)
+			}
+			counter := ""
+			switch tc.wantKind {
+			case collection.FilesystemIssueDataVault:
+				counter = collection.DataVaultCounter
+			case collection.FilesystemIssueProtectedByMacOS:
+				counter = collection.ProtectedByMacOSCounter
+			}
+			// Each protected path counts one time: as an exclusion that the
+			// timeline takes, or in the git_hooks summary.
+			if counter == "" {
+				if len(timelineResult.exclusions) != 0 || len(gitResult.summary.Excluded) != 0 || len(timelineResult.summary.Excluded) != 0 {
+					t.Errorf("exclusions = %+v, git_hooks excluded = %v; want none", timelineResult.exclusions, gitResult.summary.Excluded)
+				}
+			} else {
+				if len(timelineResult.exclusions) != 1 || timelineResult.exclusions[0].Counter != counter || timelineResult.exclusions[0].Path != dir ||
+					timelineResult.exclusions[0].Fields["filesystem_observation"] == nil {
+					t.Errorf("timeline exclusions = %+v, want one %s for %q with the observation", timelineResult.exclusions, counter, dir)
+				}
+				if len(timelineResult.summary.Excluded) != 0 {
+					t.Errorf("timeline summary excluded = %v, want none: the module took the exclusion", timelineResult.summary.Excluded)
+				}
+				if got := gitResult.summary.Excluded; len(got) != 1 || got[counter] != 1 {
+					t.Errorf("git_hooks summary excluded = %v, want %s 1", got, counter)
 				}
 			}
 			// The timeline keeps the entry record and gets the observed entry
@@ -136,11 +155,16 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 			if got := filesystemCandidatePaths(timelineResult.candidates); !slices.Contains(got, dir) {
 				t.Errorf("timeline candidates = %v, want %q", got, dir)
 			}
-			if len(timelineResult.coverageErrors) != 1 || timelineResult.coverageErrors[0].Issue().Kind != tc.wantKind {
-				t.Fatalf("timeline coverage deliveries = %+v, want one %s", timelineResult.coverageErrors, tc.wantKind)
-			}
-			if candidate, ok := timelineResult.coverageErrors[0].Candidate(); !ok || candidate.Path() != dir {
-				t.Errorf("timeline coverage candidate = %v, %v; want the observed entry", candidate.Path(), ok)
+			// Only an issue that loses evidence is a coverage error.
+			if counter == "" {
+				if len(timelineResult.coverageErrors) != 1 || timelineResult.coverageErrors[0].Issue().Kind != tc.wantKind {
+					t.Fatalf("timeline coverage deliveries = %+v, want one %s", timelineResult.coverageErrors, tc.wantKind)
+				}
+				if candidate, ok := timelineResult.coverageErrors[0].Candidate(); !ok || candidate.Path() != dir {
+					t.Errorf("timeline coverage candidate = %v, %v; want the observed entry", candidate.Path(), ok)
+				}
+			} else if len(timelineResult.coverageErrors) != 0 {
+				t.Fatalf("timeline coverage deliveries = %+v, want none", timelineResult.coverageErrors)
 			}
 		})
 	}

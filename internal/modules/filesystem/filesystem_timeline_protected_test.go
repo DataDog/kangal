@@ -14,9 +14,9 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// A directory that macOS protects keeps its entry record and gets an
-// excluded_entry with uf_datavault. A missing firmlink side gets no record.
-// Neither sets partial or counts as a coverage error.
+// A directory that macOS protects keeps its entry record and gets one
+// excluded_entry with uf_datavault, counted one time. A missing firmlink
+// side gets no record. Neither sets partial or counts as a coverage error.
 func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.T) {
 	metadata := newTimelineTestMetadata(t, "getattrlistbulk", timelineTestIdentity(), 1, 7, timelineTestAllBulkFields())
 	vaultEntry := newTimelineTestCandidate(t, "/Library/Caches/com.apple.aned", fs.ModeDir, metadata, "", "")
@@ -25,20 +25,21 @@ func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.
 		{Kind: collection.FilesystemIssueProtectedByMacOS, Path: "/private/var/db/lockdown", Error: "operation not permitted"},
 		{Kind: collection.FilesystemIssueFirmlinkNotPresent, Path: "/System/Volumes/Data/AppleInternal", Error: "firmlink not present on this Mac: observe logical path: no such file or directory"},
 	}
-	vault := collection.NewFilesystemCoverageError(issues[0], &vaultEntry)
-	protected := collection.NewFilesystemCoverageError(issues[1], nil)
-	firmlink := collection.NewFilesystemCoverageError(issues[2], nil)
+	vault, ok := collection.FilesystemIssueExclusion(issues[0], &vaultEntry)
+	if !ok {
+		t.Fatal("no exclusion for the data vault")
+	}
+	protected, ok := collection.FilesystemIssueExclusion(issues[1], nil)
+	if !ok {
+		t.Fatal("no exclusion for the protected directory")
+	}
 	handle := &fakeTimelineFilesystemHandle{
 		deliveries: []timelineTestDelivery{
-			{coverageError: &firmlink},
 			{candidate: &vaultEntry},
-			{coverageError: &vault},
-			{coverageError: &protected},
+			{exclusion: &vault},
+			{exclusion: &protected},
 		},
-		summary: collection.FilesystemSummary{
-			DataVaultsNotDescended: 1, ProtectedByMacOSNotDescended: 1,
-			IssueCount: 3, KeptEvidenceIssueCount: 3, Issues: issues,
-		},
+		summary: collection.FilesystemSummary{IssueCount: 3, KeptEvidenceIssueCount: 3, Issues: issues},
 	}
 	var emitted []types.Record
 	if err := (module{}).Stream(t.Context(), newTimelineTestRun(t, handle), func(record types.Record) error {
@@ -76,9 +77,11 @@ func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.
 	status := emitted[3].Data
 	if status["partial"] != false || status["coverage_errors"] != 0 ||
 		status[collection.DataVaultCounter] != 1 || status[collection.ProtectedByMacOSCounter] != 1 ||
-		status["data_vaults_not_descended"] != 1 || status["protected_by_macos_not_descended"] != 1 ||
 		status["source_issue_count"] != 3 {
-		t.Errorf("status = %#v, want not partial with the protected counters", status)
+		t.Errorf("status = %#v, want not partial with each protected path counted one time", status)
+	}
+	if _, ok := status["data_vaults_not_descended"]; ok {
+		t.Errorf("status has data_vaults_not_descended: %#v", status)
 	}
 	if reasons := collection.PartialReasons(status); len(reasons) != 0 {
 		t.Errorf("PartialReasons = %v, want none (no Full Disk Access hint)", reasons)

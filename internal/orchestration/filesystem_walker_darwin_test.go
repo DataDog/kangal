@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 )
 
@@ -211,7 +212,7 @@ func TestGetattrlistbulkWalkDirClassifiesUnclassifiedDirectoryAndVisitsSubtree(t
 		buffer []byte,
 		options uint64,
 	) (int, error) {
-		count, err := darwinGetattrlistbulk(
+		count, err := bulkattr.Getattrlistbulk(
 			directoryFD,
 			commonAttributes,
 			directoryAttributes,
@@ -297,7 +298,7 @@ func TestGetattrlistbulkWalkDirClassifiesReturnedVnodeNoneAndVisitsSubtree(t *te
 		buffer []byte,
 		options uint64,
 	) (int, error) {
-		count, err := darwinGetattrlistbulk(
+		count, err := bulkattr.Getattrlistbulk(
 			directoryFD,
 			commonAttributes,
 			directoryAttributes,
@@ -708,7 +709,7 @@ func TestGetattrlistbulkWalkDirectoryReportsMalformedBatchAndContinues(t *testin
 		options uint64,
 	) (int, error) {
 		if directoryFD != fd {
-			return darwinGetattrlistbulk(
+			return bulkattr.Getattrlistbulk(
 				directoryFD,
 				commonAttributes,
 				directoryAttributes,

@@ -25,6 +25,7 @@ import (
 type filesystemConsumeResult struct {
 	candidates     []collection.FilesystemCandidate
 	coverageErrors []collection.FilesystemCoverageError
+	exclusions     []collection.Exclusion
 	summary        collection.FilesystemSummary
 	err            error
 }
@@ -2987,11 +2988,19 @@ func writeFilesystemTestFile(t *testing.T, path string) {
 
 func consumeFilesystem(t *testing.T, handle collection.FilesystemHandle) <-chan filesystemConsumeResult {
 	t.Helper()
+	return consumeFilesystemWithExclusions(t, handle, false)
+}
+
+// consumeFilesystemWithExclusions consumes handle. With takeExclusions, it
+// sets the Exclusion callback; without it, the summary counts them.
+func consumeFilesystemWithExclusions(t *testing.T, handle collection.FilesystemHandle, takeExclusions bool) <-chan filesystemConsumeResult {
+	t.Helper()
 	result := make(chan filesystemConsumeResult, 1)
 	go func() {
 		var candidates []collection.FilesystemCandidate
 		var coverageErrors []collection.FilesystemCoverageError
-		summary, err := handle.Consume(t.Context(), collection.FilesystemCallbacks{
+		var exclusions []collection.Exclusion
+		callbacks := collection.FilesystemCallbacks{
 			Candidate: func(candidate collection.FilesystemCandidate) error {
 				candidates = append(candidates, candidate)
 				return nil
@@ -3000,10 +3009,18 @@ func consumeFilesystem(t *testing.T, handle collection.FilesystemHandle) <-chan 
 				coverageErrors = append(coverageErrors, coverageError)
 				return nil
 			},
-		})
+		}
+		if takeExclusions {
+			callbacks.Exclusion = func(exclusion collection.Exclusion) error {
+				exclusions = append(exclusions, exclusion)
+				return nil
+			}
+		}
+		summary, err := handle.Consume(t.Context(), callbacks)
 		result <- filesystemConsumeResult{
 			candidates:     candidates,
 			coverageErrors: coverageErrors,
+			exclusions:     exclusions,
 			summary:        summary,
 			err:            err,
 		}

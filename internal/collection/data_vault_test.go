@@ -41,7 +41,7 @@ func TestMacOSProtectionFor(t *testing.T) {
 		{"nil error", nil, vault, yes, false, "", false, ""},
 	} {
 		got, ok := MacOSProtectionFor(tc.err, tc.flags, tc.rootFDA)
-		if ok != tc.want || got.Kind != tc.wantKind || got.DataVault != tc.wantVault || got.FlagsError != tc.wantFlagEr {
+		if ok != tc.want || got.Kind != tc.wantKind || got.DataVault() != tc.wantVault || got.FlagsError != tc.wantFlagEr {
 			t.Errorf("%s: MacOSProtectionFor = %+v, %v; want kind %q, data vault %v, flags error %q, %v",
 				tc.name, got, ok, tc.wantKind, tc.wantVault, tc.wantFlagEr, tc.want)
 		}
@@ -54,21 +54,37 @@ func TestMacOSProtectionFor(t *testing.T) {
 	}
 }
 
-func TestMacOSProtectionRecordFields(t *testing.T) {
-	vault := MacOSProtection{Kind: FilesystemIssueDataVault, DataVault: true}
-	if vault.Counter() != DataVaultCounter || vault.Reason() != DataVaultReason {
-		t.Errorf("data vault counter, reason = %q, %q", vault.Counter(), vault.Reason())
-	}
-	if got := vault.Fields(""); len(got) != 1 || got["uf_datavault"] != true {
-		t.Errorf("data vault fields = %v", got)
+func TestMacOSProtectionExclusion(t *testing.T) {
+	vault := MacOSProtection{Kind: FilesystemIssueDataVault}
+	got := vault.Exclusion("/Library/Caches/x", "", "")
+	if got.Counter != DataVaultCounter || got.Reason != DataVaultReason || got.Path != "/Library/Caches/x" ||
+		got.Username != "" || len(got.Fields) != 1 || got.Fields["uf_datavault"] != true {
+		t.Errorf("data vault exclusion = %+v", got)
 	}
 	protected := MacOSProtection{Kind: FilesystemIssueProtectedByMacOS, FlagsError: "no listing"}
-	if protected.Counter() != ProtectedByMacOSCounter || protected.Reason() != ProtectedByMacOSReason {
-		t.Errorf("protected counter, reason = %q, %q", protected.Counter(), protected.Reason())
+	got = protected.Exclusion("/private/var/db/lockdown", "_usbmuxd", "open: operation not permitted")
+	if got.Counter != ProtectedByMacOSCounter || got.Reason != ProtectedByMacOSReason || got.Username != "_usbmuxd" ||
+		got.Fields["uf_datavault"] != false || got.Fields["uf_datavault_error"] != "no listing" ||
+		got.Fields["read_error"] != "open: operation not permitted" {
+		t.Errorf("protected exclusion = %+v", got)
 	}
-	got := protected.Fields("open: operation not permitted")
-	if got["uf_datavault"] != false || got["uf_datavault_error"] != "no listing" || got["read_error"] != "open: operation not permitted" {
-		t.Errorf("protected fields = %v", got)
+}
+
+func TestFilesystemIssueExclusion(t *testing.T) {
+	if _, ok := FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueFirmlinkNotPresent, Path: "/x"}, nil); ok {
+		t.Error("firmlink_not_present gave an exclusion")
+	}
+	if _, ok := FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueWalk, Path: "/x"}, nil); ok {
+		t.Error("walk gave an exclusion")
+	}
+	got, ok := FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueDataVault, Path: "/v", Error: "operation not permitted"}, nil)
+	if !ok || got.Counter != DataVaultCounter || got.Fields["uf_datavault"] != true || got.Fields["read_error"] != "operation not permitted" ||
+		got.Fields["uf_datavault_error"] != nil || got.Fields["filesystem_observation"] != nil {
+		t.Errorf("data vault exclusion = %+v, %v", got, ok)
+	}
+	got, ok = FilesystemIssueExclusion(FilesystemIssue{Kind: FilesystemIssueProtectedByMacOS, Path: "/p", Error: "operation not permitted"}, nil)
+	if !ok || got.Counter != ProtectedByMacOSCounter || got.Fields["uf_datavault"] != false || got.Fields["uf_datavault_error"] != filesystemFlagsNotObserved {
+		t.Errorf("protected exclusion = %+v, %v", got, ok)
 	}
 }
 
@@ -98,8 +114,8 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 		wantPartial bool
 	}{
 		{"protected paths only", FilesystemSummary{
-			DataVaultsNotDescended: 1, ProtectedByMacOSNotDescended: 1,
 			IssueCount: 3, KeptEvidenceIssueCount: 3,
+			Excluded: map[string]int{DataVaultCounter: 1, ProtectedByMacOSCounter: 1},
 			Issues: []FilesystemIssue{
 				{Kind: FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"},
 				{Kind: FilesystemIssueProtectedByMacOS, Path: "/private/var/db/lockdown", Error: "operation not permitted"},
@@ -122,9 +138,9 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 		if data["partial"] != tc.wantPartial {
 			t.Errorf("%s: partial = %v, want %v", tc.name, data["partial"], tc.wantPartial)
 		}
-		if data["data_vaults_not_descended"] != tc.summary.DataVaultsNotDescended ||
-			data["protected_by_macos_not_descended"] != tc.summary.ProtectedByMacOSNotDescended {
-			t.Errorf("%s: not-descended counts = %v, %v", tc.name, data["data_vaults_not_descended"], data["protected_by_macos_not_descended"])
+		if data[DataVaultCounter] != tc.summary.Excluded[DataVaultCounter] ||
+			data[ProtectedByMacOSCounter] != tc.summary.Excluded[ProtectedByMacOSCounter] {
+			t.Errorf("%s: excluded counts = %v, %v", tc.name, data[DataVaultCounter], data[ProtectedByMacOSCounter])
 		}
 		if reasons := PartialReasons(data); !tc.wantPartial && len(tc.summary.Issues) == tc.summary.IssueCount && len(reasons) != 0 {
 			t.Errorf("%s: PartialReasons = %v, want none (no Full Disk Access hint)", tc.name, reasons)

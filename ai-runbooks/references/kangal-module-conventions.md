@@ -238,8 +238,9 @@ The helper cannot make these decisions:
   - an issue of a kind in `collection.IssueKeepsEvidence`;
   - a scope boundary of the shared filesystem provider
     (`pruned_directories`, `symlinks_excluded`,
-    `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`,
-    `data_vaults_not_descended`, `protected_by_macos_not_descended`;
+    `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`;
+    a directory that macOS protects, counted in `data_vaults_excluded` or
+    `protected_by_macos_excluded`;
     [orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)).
     A symlink that the walker does not follow is not an issue.
 - Write a count mismatch as an issue, which sets `partial`, not as the

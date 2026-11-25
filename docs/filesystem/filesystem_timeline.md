@@ -147,11 +147,11 @@ The module writes the standard [status record](../output/status-record.md) as it
 
 This module adds:
 
-- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `data_vaults_not_descended`, `protected_by_macos_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `entries_emitted`: `filesystem_entry` records written.
 - `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal, paths that macOS protects and `firmlink_not_present` issues are not in this count.
-- `data_vaults_excluded`: `excluded_entry` records for data vaults.
-- `protected_by_macos_excluded`: `excluded_entry` records for other directories that macOS protects.
+- `data_vaults_excluded`: `excluded_entry` records for data vaults. Each path counts one time.
+- `protected_by_macos_excluded`: `excluded_entry` records for other directories that macOS protects. Each path counts one time.
 - `observation_errors`: entry records whose observation contains an error.
 - `symlinks_emitted`: entry records whose observed type is a symlink.
 - `getattrlistbulk_fstatat_emitted`: entry records that needed the object-type fallback.

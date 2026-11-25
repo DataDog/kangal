@@ -24,12 +24,15 @@ import "C"
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 // canonicalFilesystemRoot asks the filesystem for its stored path spelling.
@@ -43,14 +46,17 @@ func canonicalFilesystemRoot(path string) (string, error) {
 	}
 	// Returned length, attrreference (offset + length), then the path bytes.
 	buffer := make([]byte, 12+unix.PathMax)
-	code := C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer)))
-	// A signal can interrupt getattrlist (EINTR). Retry it a bounded number
-	// of times; the caller has no context.
-	for attempt := 0; unix.Errno(code) == unix.EINTR && attempt < filesystemEINTRRetries; attempt++ {
-		code = C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer)))
+	getFullpath := func() unix.Errno {
+		return unix.Errno(C.kangal_get_fullpath((*C.char)(unsafe.Pointer(name)), unsafe.Pointer(&buffer[0]), C.size_t(len(buffer))))
+	}
+	code := getFullpath()
+	// A signal can interrupt getattrlist (EINTR). The caller has no context,
+	// so only sysretry.Limit stops the repeats.
+	if code == unix.EINTR {
+		code = sysretry.AgainErrno(context.Background(), getFullpath)
 	}
 	if code != 0 {
-		return "", unix.Errno(code)
+		return "", code
 	}
 	return decodeFilesystemRootPath(buffer)
 }

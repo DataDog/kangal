@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/bits"
 	"path/filepath"
 	"reflect"
@@ -563,28 +564,31 @@ type FilesystemSummary struct {
 	SymlinksExcluded               int
 	MountBoundariesNotDescended    int
 	FirmlinkDuplicatesNotDescended int
-	// DataVaultsNotDescended and ProtectedByMacOSNotDescended count the
-	// directories that macOS protects (issues of kind data_vault and
-	// protected_by_macos). The walker keeps each entry and does not enter it.
-	DataVaultsNotDescended       int
-	ProtectedByMacOSNotDescended int
-	QueueCapacity                int
-	BackpressureEvents           int
-	BackpressureDuration         time.Duration
-	IssueCount                   int
+	QueueCapacity                  int
+	BackpressureEvents             int
+	BackpressureDuration           time.Duration
+	IssueCount                     int
 	// KeptEvidenceIssueCount counts the issues in IssueCount whose kind
 	// loses no evidence (IssueKeepsEvidence). They do not set partial.
 	KeptEvidenceIssueCount int
-	Issues                 []FilesystemIssue
-	IssuesTruncated        bool
-	PrepareError           string
-	WalkError              string
+	// Excluded counts, by _excluded counter, the walker exclusions
+	// (FilesystemIssueExclusion) that the module did not take with the
+	// Exclusion callback. AddFilesystemSummary adds them to the counters. An
+	// exclusion that the module took counts through Status.Exclude, so each
+	// path counts one time.
+	Excluded        map[string]int
+	Issues          []FilesystemIssue
+	IssuesTruncated bool
+	PrepareError    string
+	WalkError       string
 }
 
-// Clone returns an independent copy of the summary's retained slices.
+// Clone returns an independent copy of the summary's retained slices and
+// maps.
 func (s FilesystemSummary) Clone() FilesystemSummary {
 	s.Roots = slices.Clone(s.Roots)
 	s.Issues = slices.Clone(s.Issues)
+	s.Excluded = maps.Clone(s.Excluded)
 	return s
 }
 
@@ -628,10 +632,16 @@ func (e *FilesystemSourceError) Unwrap() error {
 // FilesystemCallbacks receives one module's serial bounded filesystem stream.
 // Candidate is required. CoverageError is optional because narrow artifact
 // modules retain source failures in their terminal summary, while broad
-// inventory modules can also emit each failure as it occurs.
+// inventory modules can also emit each failure as it occurs. Exclusion is
+// optional: it gets each path that the walker excluded by design, for
+// example a directory that macOS protects (FilesystemIssueExclusion). A
+// module that emits it calls Status.Exclude. Without the callback, the
+// summary counts the path in Excluded. An issue that keeps evidence
+// (IssueKeepsEvidence) never goes to CoverageError.
 type FilesystemCallbacks struct {
 	Candidate     func(FilesystemCandidate) error
 	CoverageError func(FilesystemCoverageError) error
+	Exclusion     func(Exclusion) error
 }
 
 // FilesystemHandle consumes one module's pre-registered bounded stream.

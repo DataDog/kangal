@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/bulkattr"
 )
 
 type prototypeDirectory struct {
@@ -142,7 +144,7 @@ func prototypeScan(ctx context.Context, root string, anchor int, job prototypeDi
 	}
 	cacheAttempted := false
 	for context.Cause(ctx) == nil {
-		n, readErr := darwinGetattrlistbulk(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
+		n, readErr := bulkattr.Getattrlistbulk(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
 		if errors.Is(readErr, unix.EINTR) {
 			continue
 		}
@@ -564,7 +566,7 @@ func prototypePerformance(t *testing.T, variants []prototypeVariant) {
 						err = getattrlistbulkWalkDir(root, fn)
 					} else if strings.HasPrefix(variant.name, "integrated") {
 						var stats filesystemMetrics
-						stats, err = filesystemWalkWithCache(t.Context(), root, workers, variant.cacheSize, fn, darwinGetattrlistbulk)
+						stats, err = filesystemWalkWithCache(t.Context(), root, workers, variant.cacheSize, fn, bulkattr.Getattrlistbulk)
 						metrics = prototypeMetrics{PendingPeak: stats.PendingPeak, OpenPeak: stats.OpenPeak, CacheHits: stats.CacheHits, CacheMisses: stats.CacheMisses, CacheEvictions: stats.CacheEvictions}
 					} else {
 						metrics, err = prototypeWalkWithCache(t.Context(), root, workers, variant.cacheSize, fn)

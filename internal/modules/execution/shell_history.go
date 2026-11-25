@@ -32,6 +32,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -117,12 +118,19 @@ type shellHistoryAccess struct {
 	rootWithFullDiskAccess func() bool
 }
 
+// openShellHistoryHomeAt is unix.Openat that repeats after EINTR
+// (sysretry). Go sends SIGURG to preempt goroutines, and Darwin can then end
+// an open with EINTR.
+func openShellHistoryHomeAt(dirfd int, name string, flags int, mode uint32) (int, error) {
+	return sysretry.Openat(context.Background(), dirfd, name, flags, mode)
+}
+
 func (access shellHistoryAccess) withDefaults() shellHistoryAccess {
 	if access.openDirectory == nil {
 		access.openDirectory = openShellHistoryDirectoryPath
 	}
 	if access.openHomeAt == nil {
-		access.openHomeAt = unix.Openat
+		access.openHomeAt = openShellHistoryHomeAt
 	}
 	if access.entryFlags == nil {
 		access.entryFlags = collection.EntryFlags
@@ -137,13 +145,11 @@ func (access shellHistoryAccess) withDefaults() shellHistoryAccess {
 // data vault or protected_by_macos) as an excluded_entry. sourceErr is the
 // error of the open.
 func excludeShellHistoryProtectedHome(home shellHistoryHome, protection collection.MacOSProtection, sourceErr error, state *shellHistoryRunState) error {
-	fields := protection.Fields(sourceErr.Error())
+	exclusion := protection.Exclusion(home.path, home.recordUsername(), sourceErr.Error())
 	if len(home.accountNames) > 0 {
-		fields["account_names"] = slices.Clone(home.accountNames)
+		exclusion.Fields["account_names"] = slices.Clone(home.accountNames)
 	}
-	return state.st.Exclude(collection.Exclusion{
-		Counter: protection.Counter(), Path: home.path, Reason: protection.Reason(), Username: home.recordUsername(), Fields: fields,
-	})
+	return state.st.Exclude(exclusion)
 }
 
 var _ registry.Module = shellHistoryModule{}

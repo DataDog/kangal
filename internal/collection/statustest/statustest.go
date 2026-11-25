@@ -44,8 +44,6 @@ var (
 		"pruned_directories":                true,
 		"mount_boundaries_not_descended":    true,
 		"firmlink_duplicates_not_descended": true,
-		"data_vaults_not_descended":         true,
-		"protected_by_macos_not_descended":  true,
 		"queue_capacity":                    true,
 		"backpressure_events":               true,
 		// Unified Log key set.

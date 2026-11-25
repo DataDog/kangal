@@ -22,7 +22,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 type filesystemDirectory struct {
@@ -65,53 +67,45 @@ type filesystemDescriptors struct {
 	open      atomic.Int64
 	peak      atomic.Int64
 	statCalls atomic.Int64
-	// Test hooks. A nil hook uses unix.Openat, unix.Fstat or unix.Close.
-	openatHook func(int, string, int, uint32) (int, error)
-	fstatHook  func(int, *unix.Stat_t) error
-	closeHook  func(int) error
+	hooks     filesystemDescriptorHooks
+}
+
+// filesystemDescriptorHooks replace the directory system calls in tests. A
+// nil hook uses the system call.
+type filesystemDescriptorHooks struct {
+	// openat opens a directory with filesystemDirectoryOpenFlags.
+	openat  func(dirfd int, name string) (int, error)
+	fstat   func(fd int, stat *unix.Stat_t) error
+	closeFD func(fd int) error
 }
 
 const filesystemDirectoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 
-// filesystemEINTRRetries is the largest number of times that the walker
-// repeats one system call that a signal interrupted (EINTR). Go sends
-// SIGURG to preempt goroutines, and Darwin can then end an open or a stat
-// with EINTR. The caller gets the error when the retries are used up or the
-// context stops.
-const filesystemEINTRRetries = 100
-
-// stat retries an fstat that a signal interrupted (filesystemEINTRRetries).
-// The retry check runs only after EINTR.
+// stat is an fstat that repeats after EINTR (sysretry).
 func (m *filesystemDescriptors) stat(ctx context.Context, fd int, stat *unix.Stat_t) error {
 	m.statCalls.Add(1)
-	err := m.fstat(fd, stat)
-	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
-		err = m.fstat(fd, stat)
+	hook := m.hooks.fstat
+	if hook == nil {
+		return sysretry.Fstat(ctx, fd, stat)
+	}
+	err := hook(fd, stat)
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, func() error { return hook(fd, stat) })
 	}
 	return err
 }
 
-func (m *filesystemDescriptors) fstat(fd int, stat *unix.Stat_t) error {
-	if m.fstatHook != nil {
-		return m.fstatHook(fd, stat)
-	}
-	return unix.Fstat(fd, stat)
-}
-
-func (m *filesystemDescriptors) openat(dirfd int, name string) (int, error) {
-	if m.openatHook != nil {
-		return m.openatHook(dirfd, name, filesystemDirectoryOpenFlags, 0)
-	}
-	return unix.Openat(dirfd, name, filesystemDirectoryOpenFlags, 0)
-}
-
 // openDirectoryAt opens the directory name below dirfd without following a
-// symbolic link. It retries an open that a signal interrupted
-// (filesystemEINTRRetries). The retry check runs only after EINTR.
+// symbolic link. dirfd can be unix.AT_FDCWD for an absolute name. The open
+// repeats after EINTR (sysretry).
 func (m *filesystemDescriptors) openDirectoryAt(ctx context.Context, dirfd int, name string) (int, error) {
-	fd, err := m.openat(dirfd, name)
-	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
-		fd, err = m.openat(dirfd, name)
+	hook := m.hooks.openat
+	if hook == nil {
+		return sysretry.Openat(ctx, dirfd, name, filesystemDirectoryOpenFlags, 0)
+	}
+	fd, err := hook(dirfd, name)
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, func() (int, error) { return hook(dirfd, name) })
 	}
 	return fd, err
 }
@@ -157,8 +151,8 @@ func (m *filesystemDescriptors) opened() {
 
 func (m *filesystemDescriptors) close(fd int) error {
 	var err error
-	if m.closeHook != nil {
-		err = m.closeHook(fd)
+	if m.hooks.closeFD != nil {
+		err = m.hooks.closeFD(fd)
 	} else {
 		err = unix.Close(fd)
 	}
@@ -226,11 +220,8 @@ type filesystemWalkOptions struct {
 	// all paths. Source routing and counters remain on the coordinator.
 	admitTransition   func(string) bool
 	observeTransition func(context.Context, int, filesystemBulkDirEntry) (filesystemBulkDirEntry, error)
-	// Test hooks for the directory descriptors. Nil uses unix.Openat,
-	// unix.Fstat and unix.Close.
-	openat  func(int, string, int, uint32) (int, error)
-	fstat   func(int, *unix.Stat_t) error
-	closeFD func(int) error
+	// descriptors are test hooks for the directory system calls.
+	descriptors filesystemDescriptorHooks
 }
 
 func filesystemScan(ctx context.Context, root string, anchor int, job filesystemDirectory, buffer []byte, publish func(*filesystemBatch) bool, pool *sync.Pool, m *filesystemDescriptors, cache *filesystemDirectoryCache, read filesystemBulkReader, options filesystemWalkOptions) {
@@ -275,8 +266,14 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 	cacheAttempted := false
 	for context.Cause(ctx) == nil {
 		n, readErr := read(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
-		if errors.Is(readErr, unix.EINTR) {
-			continue
+		if readErr != nil && errors.Is(readErr, unix.EINTR) {
+			n, readErr = sysretry.AgainValue(ctx, func() (int, error) {
+				return read(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
+			})
+			if errors.Is(readErr, unix.EINTR) && context.Cause(ctx) != nil {
+				// The walk stops; the cancellation is its result.
+				break
+			}
 		}
 		if readErr != nil {
 			_ = emit(filesystemEvent{path: job.path, entry: job.entry, err: readErr})
@@ -348,9 +345,9 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 		return metrics, err
 	}
 	// Do not return atomics after use; the returned value contains scalar metrics only.
-	m := &filesystemDescriptors{openatHook: options.openat, fstatHook: options.fstat, closeHook: options.closeFD}
+	m := &filesystemDescriptors{hooks: options.descriptors}
 	var cache *filesystemDirectoryCache
-	anchor, err := filesystemOpenRoot(ctx, root)
+	anchor, err := m.openDirectoryAt(ctx, unix.AT_FDCWD, root)
 	if err != nil {
 		return metrics, normalizeFilesystemWalkCallbackError(root, true, fn(root, nil, err))
 	}
@@ -493,16 +490,6 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 	return metrics, context.Cause(ctx)
 }
 
-// filesystemOpenRoot opens the walk root without following a final symbolic
-// link. It retries an open that a signal interrupted (filesystemEINTRRetries).
-func filesystemOpenRoot(ctx context.Context, root string) (int, error) {
-	fd, err := unix.Open(root, filesystemDirectoryOpenFlags, 0)
-	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
-		fd, err = unix.Open(root, filesystemDirectoryOpenFlags, 0)
-	}
-	return fd, err
-}
-
 func filesystemAncestorCycle(key filesystemCacheKey, ancestors *filesystemWalkAncestor) error {
 	for ancestor := ancestors; ancestor != nil; ancestor = ancestor.parent {
 		if key.device == ancestor.key.device && key.inode == ancestor.key.inode {
@@ -523,7 +510,7 @@ func parallelFilesystemWalkDir(ctx context.Context, root string, fn fs.WalkDirFu
 
 func parallelFilesystemWalkDirWithOptions(ctx context.Context, root string, fn fs.WalkDirFunc, options filesystemWalkOptions) error {
 	started := time.Now()
-	stats, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, filesystemDirectoryCacheCapacity, fn, darwinGetattrlistbulk, options)
+	stats, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, filesystemDirectoryCacheCapacity, fn, bulkattr.Getattrlistbulk, options)
 	log.Debug().Str("source", "filesystem").Str("root", root).
 		Int("directory_readers", filesystemDirectoryWorkers).
 		Int("directory_cache_capacity", filesystemDirectoryCacheCapacity).

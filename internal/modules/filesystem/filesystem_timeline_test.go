@@ -24,6 +24,7 @@ import (
 type timelineTestDelivery struct {
 	candidate     *collection.FilesystemCandidate
 	coverageError *collection.FilesystemCoverageError
+	exclusion     *collection.Exclusion
 }
 
 type fakeTimelineFilesystemHandle struct {
@@ -62,6 +63,13 @@ func (h *fakeTimelineFilesystemHandle) Consume(
 				return collection.FilesystemSummary{}, errors.New("coverage-error callback is nil")
 			}
 			if err := callbacks.CoverageError(*delivery.coverageError); err != nil {
+				return collection.FilesystemSummary{}, err
+			}
+		case delivery.exclusion != nil:
+			if callbacks.Exclusion == nil {
+				return collection.FilesystemSummary{}, errors.New("exclusion callback is nil")
+			}
+			if err := callbacks.Exclusion(*delivery.exclusion); err != nil {
 				return collection.FilesystemSummary{}, err
 			}
 		default:

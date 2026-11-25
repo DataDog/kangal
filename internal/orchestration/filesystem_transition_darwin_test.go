@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 )
 
@@ -38,7 +39,7 @@ func TestFilesystemTransitionTraversal(t *testing.T) {
 						t.Fatal(err)
 					}
 					read := func(fd int, common, dirs, files uint32, buffer []byte, options uint64) (int, error) {
-						n, err := darwinGetattrlistbulk(fd, common, dirs, files, buffer, options)
+						n, err := bulkattr.Getattrlistbulk(fd, common, dirs, files, buffer, options)
 						offset := 0
 						for range n {
 							length := int(binary.LittleEndian.Uint32(buffer[offset:]))

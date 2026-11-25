@@ -10,6 +10,8 @@ import (
 	"fmt"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 // getattrlistbulk(2) documents that SF_FIRMLINK and ATTR_DIR_MOUNTSTATUS
@@ -18,7 +20,7 @@ import (
 // publishing discovery. Never replace the original metadata with target data.
 func filesystemCaptureTransition(ctx context.Context, parent int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 	var stat unix.Stat_t
-	if err := filesystemFstatat(ctx, parent, entry.Name(), &stat); err != nil {
+	if err := sysretry.Fstatat(ctx, parent, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return entry, fmt.Errorf("observe directory transition target %q: %w", entry.Name(), err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -40,15 +42,4 @@ func validateFilesystemEntryIdentity(entry filesystemBulkDirEntry, stat unix.Sta
 		return nil
 	}
 	return validateFilesystemBulkIdentity(entry.metadata, stat, operation)
-}
-
-// filesystemFstatat observes name below directoryFD without following a
-// final symbolic link. It retries a call that a signal interrupted
-// (filesystemEINTRRetries). The retry check runs only after EINTR.
-func filesystemFstatat(ctx context.Context, directoryFD int, name string, stat *unix.Stat_t) error {
-	err := unix.Fstatat(directoryFD, name, stat, unix.AT_SYMLINK_NOFOLLOW)
-	for attempt := 0; err == unix.EINTR && attempt < filesystemEINTRRetries && context.Cause(ctx) == nil; attempt++ {
-		err = unix.Fstatat(directoryFD, name, stat, unix.AT_SYMLINK_NOFOLLOW)
-	}
-	return err
 }
