@@ -43,13 +43,12 @@ var keychainGUIDPattern = regexp.MustCompile(`^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[
 // addKeychainCandidate. Error is the read or decode failure, which counts in
 // search_list_errors.
 type keychainSearchList struct {
-	Owner         keychainUser
-	Path          string
-	Data          map[string]any
-	EventTime     time.Time
-	EventTimeDesc string
-	Paths         []string
-	Error         string
+	Owner     keychainUser
+	Path      string
+	Data      map[string]any
+	EventTime time.Time
+	Paths     []string
+	Error     string
 }
 
 // readKeychainSearchList reads the search list of owner as Security.framework
@@ -64,7 +63,11 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 		Owner: owner, Path: path,
 		Data: map[string]any{"record_kind": keychainRecordSearchList, "source_user_uid": owner.UID},
 	}
+	// fail records a failure to open or read the file. The bytes that were
+	// read stay in Data.
 	fail := func(stage string, err error) keychainSearchList {
+		list.Data["read_error"] = err.Error()
+		list.Data["evidence_partial"] = true
 		list.Error = stage + ": " + err.Error()
 		return list
 	}
@@ -74,13 +77,11 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	isLink := errors.As(err, &link)
 	if !isLink && errors.Is(err, unix.ENOENT) {
 		list.Data["preferences_present"] = false
-		list.resolve(nil, "preferences file absent")
+		list.resolve(nil)
 		return list
 	}
 	list.Data["preferences_present"] = true
 	if err != nil {
-		list.Data["read_error"] = err.Error()
-		list.Data["evidence_partial"] = true
 		if isLink {
 			list.Data["symlink_component_path"] = link.Component
 			list.Data["symlink_target"] = link.Target
@@ -90,12 +91,9 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
-		list.Data["read_error"] = err.Error()
-		list.Data["evidence_partial"] = true
 		return fail("stat", err)
 	}
 	list.EventTime = info.ModTime().UTC()
-	list.EventTimeDesc = "com.apple.security.plist modification time; last write of the keychain preferences, not proven to be a search-list change"
 	raw, digest, oversized, readErr := readPluginPlist(ctx, file)
 	options := collection.FileObjectOptions{}
 	if readErr == nil {
@@ -106,8 +104,6 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	switch {
 	case readErr != nil:
 		safefile.AddUnparsedBytes(list.Data, "preferences", raw, nil)
-		list.Data["read_error"] = readErr.Error()
-		list.Data["evidence_partial"] = true
 		return fail("read", readErr)
 	case oversized:
 		truncated := &safefile.TruncatedError{Path: path, Raw: raw, Size: info.Size(), Limit: pluginPlistLimit}
@@ -115,7 +111,6 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 		// The SHA-1 and length of the whole file, not of the kept prefix.
 		list.Data["preferences_sha1"] = digest
 		list.Data["preferences_original_length"] = info.Size()
-		list.Data["read_error"] = truncated.Error()
 		return fail("read", truncated)
 	}
 
@@ -126,13 +121,18 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	}
 	switch {
 	case decodeErr != nil:
+		// A decode failure keeps the whole file and its parse_error; it is
+		// not a read failure.
 		safefile.AddUnparsedBytes(list.Data, "preferences", raw, decodeErr)
-		return fail("decode", decodeErr)
+		list.Error = "decode: " + decodeErr.Error()
+		return list
 	case decodeMode != "":
 		list.Data["plist_normalized"] = true
 		safefile.AddUnparsedBytes(list.Data, "preferences", raw, nil)
 	default:
-		list.Data["preferences_sha1"] = sha1Sum(raw)
+		// The read was complete and not oversized, so raw is the whole file
+		// and digest is its SHA-1.
+		list.Data["preferences_sha1"] = digest
 		list.Data["preferences_original_length"] = len(raw)
 	}
 	values := map[string]any{}
@@ -140,7 +140,7 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 	if len(values) > 0 {
 		list.Data["preferences_values"] = values
 	}
-	list.resolve(prefs, "")
+	list.resolve(prefs)
 	return list
 }
 
@@ -153,9 +153,7 @@ func readKeychainSearchList(ctx context.Context, owner keychainUser) keychainSea
 //     array gives an empty list;
 //   - otherwise the login keychain, when login.keychain or
 //     login.keychain-db exists.
-//
-// absentReason is the default reason when prefs is nil.
-func (l *keychainSearchList) resolve(prefs map[string]any, absentReason string) {
+func (l *keychainSearchList) resolve(prefs map[string]any) {
 	entries := []map[string]any{}
 	invalid := []map[string]any{}
 	add := func(source string, index int, name string) {
@@ -172,11 +170,8 @@ func (l *keychainSearchList) resolve(prefs map[string]any, absentReason string) 
 		// it as a store_validation issue.
 		l.Paths = append(l.Paths, resolved)
 	}
-	collect := func(source string, values []any, limit int) {
+	collect := func(source string, values []any) {
 		for index, value := range values {
-			if len(entries) == limit {
-				return
-			}
 			name, reason := keychainSearchEntryName(value)
 			if reason != "" {
 				invalid = append(invalid, map[string]any{"entry_source": source, "entry_index": index, "reason": reason})
@@ -186,7 +181,7 @@ func (l *keychainSearchList) resolve(prefs map[string]any, absentReason string) 
 		}
 	}
 
-	defaultReason := absentReason
+	defaultReason := "preferences file absent"
 	if prefs != nil {
 		raw, present := prefs[keychainSearchListKey]
 		values, isArray := raw.([]any)
@@ -198,7 +193,7 @@ func (l *keychainSearchList) resolve(prefs map[string]any, absentReason string) 
 		case len(values) == 0:
 			defaultReason = ""
 		default:
-			collect(keychainSearchListKey, values, -1)
+			collect(keychainSearchListKey, values)
 			defaultReason = ""
 			if len(entries) == 0 {
 				defaultReason = "no valid DLDBSearchList entry"
@@ -211,12 +206,11 @@ func (l *keychainSearchList) resolve(prefs map[string]any, absentReason string) 
 		l.Data["search_list_source"] = "default"
 		l.Data["search_list_default_reason"] = defaultReason
 		defaults, isArray := prefs[keychainDefaultKeychainKey].([]any)
-		switch {
-		case isArray && len(defaults) == 0:
-		case isArray:
-			collect(keychainDefaultKeychainKey, defaults[:1], 1)
+		emptyDefault := isArray && len(defaults) == 0
+		if isArray && !emptyDefault {
+			collect(keychainDefaultKeychainKey, defaults[:1])
 		}
-		if len(entries) == 0 && !(isArray && len(defaults) == 0) {
+		if len(entries) == 0 && !emptyDefault {
 			login := filepath.Join(l.Owner.Home, "Library", "Keychains", "login.keychain")
 			if keychainPathExists(login) || keychainPathExists(login+"-db") {
 				add(keychainLoginEntrySource, -1, login)
@@ -290,7 +284,7 @@ func keychainPathExists(path string) bool {
 }
 
 func (m keychainItemsModule) searchListRecord(list keychainSearchList, collectedAt time.Time) types.Record {
-	eventTime, eventTimeDesc := list.EventTime, list.EventTimeDesc
+	eventTime, eventTimeDesc := list.EventTime, "com.apple.security.plist modification time; last write of the keychain preferences, not proven to be a search-list change"
 	if eventTime.IsZero() {
 		eventTime, eventTimeDesc = collectedAt, "collection_time (keychain preferences file modification time unavailable)"
 	}

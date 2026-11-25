@@ -31,7 +31,7 @@ func keychainTestModule(t *testing.T, stores []keychainStore, issues []keychainD
 	t.Helper()
 	return keychainItemsModule{
 		discover: func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-			return stores, issues, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 1, SearchListsSucceeded: 1}
+			return stores, issues, keychainDiscoveryCoverage{UserDiscoveryComplete: true}
 		},
 		query: query,
 		prepare: func(store keychainStore) (string, func() error, []string, error) {
@@ -558,7 +558,7 @@ func TestKeychainSourceFinalizeFailureIsDurableAndIncomplete(t *testing.T) {
 	store := keychainStore{Path: "/synthetic.keychain-db", ResolvedPath: "/synthetic.keychain-db", Username: "analyst", UID: 502}
 	module := keychainItemsModule{
 		discover: func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-			return []keychainStore{store}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 1, SearchListsSucceeded: 1}
+			return []keychainStore{store}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true}
 		},
 		prepare: func(keychainStore) (string, func() error, []string, error) {
 			return "/dev/fd/123", func() error { return cleanupErr }, nil, nil
@@ -592,7 +592,7 @@ func TestKeychainSourceFinalizeFailureDoesNotStopLaterStores(t *testing.T) {
 	queried := map[string]int{}
 	module := keychainItemsModule{
 		discover: func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-			return []keychainStore{first, second}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 1, SearchListsSucceeded: 1}
+			return []keychainStore{first, second}, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true}
 		},
 		prepare: func(store keychainStore) (string, func() error, []string, error) {
 			if store.Path == first.Path {

@@ -127,11 +127,13 @@ type keychainDiscoveryIssue struct {
 
 type keychainDiscoveryCoverage struct {
 	UserDiscoveryComplete bool
-	SearchListsAttempted  int
-	SearchListsSucceeded  int
-	SearchListsFailed     int
 	// SearchLists has one search list per user, for its search_list record.
+	// A list with an Error is a failed list.
 	SearchLists []keychainSearchList
+	// SearchListInterrupted is true when cancellation stopped a search-list
+	// read. That read is attempted, but it is not in SearchLists and is not
+	// a search-list error; Finish records the cancellation.
+	SearchListInterrupted bool
 }
 
 type keychainItemsModule struct {
@@ -247,9 +249,17 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 	log.Debug().Msg("keychain_items: starting collection")
 	stores, issues, coverage := discover(ctx)
 	stats.UserDiscoveryComplete = coverage.UserDiscoveryComplete
-	stats.SearchListsAttempted = coverage.SearchListsAttempted
-	stats.SearchListsSucceeded = coverage.SearchListsSucceeded
-	stats.SearchListsFailed = coverage.SearchListsFailed
+	stats.SearchListsAttempted = len(coverage.SearchLists)
+	if coverage.SearchListInterrupted {
+		stats.SearchListsAttempted++
+	}
+	for _, list := range coverage.SearchLists {
+		if list.Error != "" {
+			stats.SearchListsFailed++
+		} else {
+			stats.SearchListsSucceeded++
+		}
+	}
 	stats.StoresDiscovered = len(stores)
 	log.Debug().Int("stores", len(stores)).Int("issues", len(issues)).Msg("keychain_items: discovery complete")
 
@@ -624,19 +634,12 @@ func collectKeychainCandidates(ctx context.Context, users []keychainUser, issues
 		if ctx.Err() != nil {
 			break
 		}
-		coverage.SearchListsAttempted++
 		list := readKeychainSearchList(ctx, owner)
 		if ctx.Err() != nil {
-			// A cancelled read is not a search-list error; Finish records
-			// the cancellation.
+			coverage.SearchListInterrupted = true
 			break
 		}
 		coverage.SearchLists = append(coverage.SearchLists, list)
-		if list.Error != "" {
-			coverage.SearchListsFailed++
-		} else {
-			coverage.SearchListsSucceeded++
-		}
 		listed := map[string]bool{}
 		for _, path := range list.Paths {
 			if listed[path] {

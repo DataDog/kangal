@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
@@ -202,8 +203,9 @@ func TestReadKeychainSearchListKeepsRawPreferences(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if !list.EventTime.Equal(info.ModTime().UTC()) || !strings.HasPrefix(list.EventTimeDesc, "com.apple.security.plist modification time") {
-		t.Errorf("event time = %v %q, want the file modification time %v", list.EventTime, list.EventTimeDesc, info.ModTime())
+	record := keychainItemsModule{}.searchListRecord(list, time.Now().UTC())
+	if !record.EventTime.Equal(info.ModTime().UTC()) || !strings.HasPrefix(record.EventTimeDesc, "com.apple.security.plist modification time") {
+		t.Errorf("event time = %v %q, want the file modification time %v", record.EventTime, record.EventTimeDesc, info.ModTime())
 	}
 	invalid, _ := list.Data["invalid_entries"].([]map[string]any)
 	if len(invalid) != 0 {
@@ -245,6 +247,14 @@ func TestReadKeychainSearchListFailuresKeepEvidence(t *testing.T) {
 		list := readKeychainSearchList(t.Context(), keychainTestOwner(home))
 		if !strings.HasPrefix(list.Error, "decode: ") || list.Data["parse_error"] == nil || list.Data["preferences_base64"] == nil || len(list.Paths) != 0 {
 			t.Fatalf("list = %#v", list)
+		}
+		if _, ok := list.Data["read_error"]; ok {
+			t.Errorf("read_error = %v, want none for a decode failure", list.Data["read_error"])
+		}
+		// The failed list gives no configured_search_list store.
+		_, _, coverage := collectKeychainCandidates(t.Context(), []keychainUser{keychainTestOwner(home)}, nil, true)
+		if len(coverage.SearchLists) != 1 || coverage.SearchLists[0].Error == "" || len(coverage.SearchLists[0].Paths) != 0 || coverage.SearchListInterrupted {
+			t.Fatalf("coverage = %#v", coverage)
 		}
 	})
 	t.Run("root is not a dictionary", func(t *testing.T) {
@@ -346,7 +356,7 @@ func TestCollectKeychainCandidatesUsesConfiguredSearchList(t *testing.T) {
 	if len(issues) != 1 || issues[0].Stage != "store_validation" || issues[0].Path != missing {
 		t.Fatalf("issues = %#v, want one store_validation issue for the repeated missing entry", issues)
 	}
-	if coverage.SearchListsAttempted != 1 || coverage.SearchListsSucceeded != 1 || coverage.SearchListsFailed != 0 || len(coverage.SearchLists) != 1 {
+	if len(coverage.SearchLists) != 1 || coverage.SearchLists[0].Error != "" || coverage.SearchListInterrupted {
 		t.Fatalf("coverage = %#v", coverage)
 	}
 	provenance := map[string][]string{}
@@ -374,7 +384,7 @@ func TestKeychainItemsEmitsSearchListRecords(t *testing.T) {
 	bad := readKeychainSearchList(t.Context(), keychainUser{Home: badHome, UID: 0, Username: "root"})
 	m := emptyKeychainModule(t)
 	m.discover = func(context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-		return nil, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchListsAttempted: 2, SearchListsSucceeded: 1, SearchListsFailed: 1, SearchLists: []keychainSearchList{good, bad}}
+		return nil, nil, keychainDiscoveryCoverage{UserDiscoveryComplete: true, SearchLists: []keychainSearchList{good, bad}}
 	}
 	var records []types.Record
 	if err := m.Stream(t.Context(), newTestCollectionRun(m), func(r types.Record) error {
@@ -398,21 +408,9 @@ func TestKeychainItemsEmitsSearchListRecords(t *testing.T) {
 	if len(issues) != 1 || issues[0]["kind"] != "configured_search_list" || issues[0]["path"] != bad.Path || issues[0]["account"] != "root" {
 		t.Errorf("source_issues = %#v", status.Data["source_issues"])
 	}
-	if status.Data["search_list_errors"] != 1 || status.Data["partial"] != true || status.Data["source_issue_count"] != 1 {
+	if status.Data["search_lists_attempted_count"] != 2 || status.Data["search_lists_succeeded_count"] != 1 ||
+		status.Data["search_list_errors"] != 1 || status.Data["partial"] != true || status.Data["source_issue_count"] != 1 {
 		t.Errorf("status = %#v", status.Data)
-	}
-}
-
-// TestCollectKeychainCandidatesCountsFailedSearchList checks the counters
-// of a preferences file that does not decode.
-func TestCollectKeychainCandidatesCountsFailedSearchList(t *testing.T) {
-	home := keychainTestHome(t)
-	if err := os.WriteFile(filepath.Join(home, "Library", "Preferences", keychainPreferencesName), []byte("<plist><dict>"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	_, _, coverage := collectKeychainCandidates(t.Context(), []keychainUser{keychainTestOwner(home)}, nil, true)
-	if coverage.SearchListsAttempted != 1 || coverage.SearchListsSucceeded != 0 || coverage.SearchListsFailed != 1 || len(coverage.SearchLists) != 1 || len(coverage.SearchLists[0].Paths) != 0 {
-		t.Fatalf("coverage = %#v", coverage)
 	}
 }
 
