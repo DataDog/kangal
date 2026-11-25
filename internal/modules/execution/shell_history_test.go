@@ -1216,34 +1216,48 @@ func TestStatusContractShellHistorySinkFailure(t *testing.T) {
 }
 
 // shellHistoryEPERMModule returns a module whose home open fails with
-// EPERM, with the Full Disk Access result fda and the users root usersRoot.
-func shellHistoryEPERMModule(fda bool, usersRoot string, homes ...shellHistoryHome) shellHistoryModule {
+// EPERM. The home has the file flags flags, and the process runs as root
+// with Full Disk Access when rootFDA is true.
+func shellHistoryEPERMModule(rootFDA bool, flags uint32, homes ...shellHistoryHome) shellHistoryModule {
 	module := shellHistoryFixtureModule(homes...)
 	module.access = shellHistoryAccess{
 		openHomeAt: func(int, string, int, uint32) (int, error) {
 			return -1, unix.EPERM
 		},
-		fullDiskAccess: func() bool { return fda },
-		usersRoot:      usersRoot,
+		entryFlags: func(path string) (uint32, error) {
+			if len(homes) != 1 || path != homes[0].path {
+				return 0, errors.New("unexpected flags lookup for " + path)
+			}
+			return flags, nil
+		},
+		rootWithFullDiskAccess: func() bool { return rootFDA },
 	}
 	return module
 }
 
-func shellHistoryOnlyExcluded(t *testing.T, records []types.Record, path, username string) {
+// shellHistoryOnlyExcluded checks that the run has one excluded_entry for
+// path, with the reason and counter of a data vault (dataVault true) or of
+// a path that macOS protects without the flag.
+func shellHistoryOnlyExcluded(t *testing.T, records []types.Record, path, username string, dataVault bool) {
 	t.Helper()
 	if verr := statustest.Validate(records); verr != nil {
 		t.Fatalf("Validate: %v", verr)
 	}
+	counter, reason, other := collection.ProtectedByMacOSCounter, collection.ProtectedByMacOSReason, collection.DataVaultCounter
+	if dataVault {
+		counter, reason, other = collection.DataVaultCounter, collection.DataVaultReason, collection.ProtectedByMacOSCounter
+	}
 	excluded := shellHistoryRecordsByKind(records, collection.ExcludedRecordKind)
-	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != collection.DataVaultReason || excluded[0].Username != username {
-		t.Fatalf("excluded_entry records = %#v, want one data-vault record for %s", excluded, path)
+	if len(excluded) != 1 || excluded[0].Data["path"] != path || excluded[0].Data["reason"] != reason ||
+		excluded[0].Data["uf_datavault"] != dataVault || excluded[0].Data["read_error"] == nil || excluded[0].Username != username {
+		t.Fatalf("excluded_entry records = %#v, want one record for %s with reason %q", excluded, path, reason)
 	}
 	if anchors := shellHistoryRecordsByKind(records, shellHistoryKindFile); len(anchors) != 0 {
 		t.Errorf("history_file records = %#v, want none", anchors)
 	}
 	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
-	if len(status) != 1 || status[0].Data["partial"] != false || status[0].Data["data_vault_homes_excluded"] != 1 || status[0].Data["read_errors"] != 0 {
-		t.Fatalf("status = %#v, want not partial with data_vault_homes_excluded 1", status)
+	if len(status) != 1 || status[0].Data["partial"] != false || status[0].Data[counter] != 1 || status[0].Data[other] != 0 || status[0].Data["read_errors"] != 0 {
+		t.Fatalf("status = %#v, want not partial with %s 1", status, counter)
 	}
 }
 
@@ -1258,48 +1272,27 @@ func shellHistoryStatusPartial(t *testing.T, records []types.Record) {
 	}
 }
 
-func TestShellHistoryKnownDataVaultHomeIsExcludedWithoutRead(t *testing.T) {
-	for _, path := range []string{"/var/db/appinstalld", "/var/db/installcoordinationd", "/private/var/db/lockdown"} {
-		module := shellHistoryFixtureModule(shellHistoryHome{accountNames: []string{"_svc"}, path: path})
-		opened := false
-		module.access = shellHistoryAccess{
-			openDirectory: func(context.Context, string) (*os.File, error) {
-				opened = true
-				return nil, errors.New("unexpected open")
-			},
-			openHomeAt: func(int, string, int, uint32) (int, error) {
-				opened = true
-				return -1, errors.New("unexpected open")
-			},
-			fullDiskAccess: func() bool { return false },
-		}
-		records := collectShellHistory(t, module)
-		if opened {
-			t.Errorf("%s: the module opened a known data-vault home", path)
-		}
-		shellHistoryOnlyExcluded(t, records, path, "_svc")
-	}
-}
-
-func TestShellHistoryServiceHomeEPERMWithFullDiskAccessIsExcluded(t *testing.T) {
+// A home with the UF_DATAVAULT flag is a data vault, also without root or
+// Full Disk Access.
+func TestShellHistoryDataVaultHomeEPERMIsExcluded(t *testing.T) {
 	homePath := t.TempDir()
-	module := shellHistoryEPERMModule(true, filepath.Join(t.TempDir(), "Users"), shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
-	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc")
+	module := shellHistoryEPERMModule(false, collection.UFDataVault, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc", true)
 }
 
-func TestShellHistoryServiceHomeEPERMWithoutFullDiskAccessIsPartial(t *testing.T) {
+// EPERM for root with Full Disk Access on a home with no UF_DATAVAULT flag
+// (for example /private/var/db/lockdown) is protected_by_macos.
+func TestShellHistoryHomeEPERMAsRootWithFullDiskAccessIsProtected(t *testing.T) {
 	homePath := t.TempDir()
-	module := shellHistoryEPERMModule(false, filepath.Join(t.TempDir(), "Users"), shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
-	shellHistoryStatusPartial(t, collectShellHistory(t, module))
+	module := shellHistoryEPERMModule(true, 0, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
+	shellHistoryOnlyExcluded(t, collectShellHistory(t, module), homePath, "_kangaltestsvc", false)
 }
 
-func TestShellHistoryUserHomeEPERMWithFullDiskAccessIsPartial(t *testing.T) {
-	usersRoot := t.TempDir()
-	homePath := filepath.Join(usersRoot, "kangaltestuser")
-	if err := os.Mkdir(homePath, 0o700); err != nil {
-		t.Fatalf("Mkdir: %v", err)
-	}
-	module := shellHistoryEPERMModule(true, usersRoot, shellHistoryHome{accountNames: []string{"kangaltestuser"}, path: homePath})
+// Without root or Full Disk Access, EPERM on a home with no UF_DATAVAULT
+// flag is a privacy denial: a failure that sets partial.
+func TestShellHistoryHomeEPERMWithoutRootFullDiskAccessIsPartial(t *testing.T) {
+	homePath := t.TempDir()
+	module := shellHistoryEPERMModule(false, 0, shellHistoryHome{accountNames: []string{"_kangaltestsvc"}, path: homePath})
 	shellHistoryStatusPartial(t, collectShellHistory(t, module))
 }
 

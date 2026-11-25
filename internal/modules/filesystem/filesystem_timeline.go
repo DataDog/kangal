@@ -118,6 +118,11 @@ func (m module) Stream(
 			if err := context.Cause(ctx); err != nil {
 				return err
 			}
+			switch coverageError.Issue().Kind {
+			case collection.FilesystemIssueDataVault, collection.FilesystemIssueProtectedByMacOS:
+				// The entry record is already out. macOS protects its content.
+				return st.Exclude(timelineProtectedExclusion(coverageError))
+			}
 			if err := st.Emit(timelineCoverageRecord(snapshot, coverageError)); err != nil {
 				return err
 			}
@@ -200,7 +205,40 @@ func finishTimeline(ctx context.Context, st *collection.Status, stats *timelineS
 	st.Add("getattrlistbulk_fstatat_emitted", stats.getattrlistbulkFstatat)
 	st.Add("object_type_unavailable_emitted", stats.objectTypeUnavailable)
 	st.Add("event_time_fallback_emitted", stats.eventTimeFallback)
+	// st.Exclude adds to these; Add 0 keeps each key present.
+	st.Add(collection.DataVaultCounter, 0)
+	st.Add(collection.ProtectedByMacOSCounter, 0)
 	return st.Finish(ctx, err)
+}
+
+// timelineFlagsNotObserved is the uf_datavault_error of a protected
+// directory whose file flags the walker did not observe.
+const timelineFlagsNotObserved = "the walker did not observe the file flags of the entry"
+
+// timelineProtectedExclusion is the excluded_entry of a directory that macOS
+// protects (a data vault or protected_by_macos). The walker kept the entry
+// record and did not enter the directory. The record keeps the open error,
+// uf_datavault and the walker observation of the entry.
+func timelineProtectedExclusion(coverageError collection.FilesystemCoverageError) collection.Exclusion {
+	issue := coverageError.Issue()
+	protection := collection.MacOSProtection{
+		Kind:      issue.Kind,
+		DataVault: issue.Kind == collection.FilesystemIssueDataVault,
+	}
+	candidate, observed := coverageError.Candidate()
+	if !protection.DataVault && (!observed || !candidate.Metadata().Has(collection.FilesystemMetadataFlags)) {
+		protection.FlagsError = timelineFlagsNotObserved
+	}
+	fields := protection.Fields(issue.Error)
+	if observed {
+		fields["filesystem_observation"] = candidate.ObservationData()
+	}
+	return collection.Exclusion{
+		Counter: protection.Counter(),
+		Path:    issue.Path,
+		Reason:  protection.Reason(),
+		Fields:  fields,
+	}
 }
 
 func timelineEntryRecord(

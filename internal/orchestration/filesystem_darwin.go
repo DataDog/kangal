@@ -83,6 +83,9 @@ type filesystemConsumerStats struct {
 	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
+	dataVaults           int
+	protectedByMacOS     int
+	keptEvidenceIssues   int
 	backpressureEvents   int
 	backpressureDuration time.Duration
 	issueCount           int
@@ -176,11 +179,13 @@ type filesystemSource struct {
 	walkDir               filesystemWalkDir
 	observePartition      filesystemPartitionObservation
 	canonicalRoot         func(string) (string, error)
-	issueLimit            int
-	onBackpressure        func(string)
-	consumers             []*filesystemConsumer
-	byModule              map[string]*filesystemConsumer
-	matches               []filesystemConsumerMatch
+	// rootWithFullDiskAccess runs only after an EPERM walk error.
+	rootWithFullDiskAccess func() bool
+	issueLimit             int
+	onBackpressure         func(string)
+	consumers              []*filesystemConsumer
+	byModule               map[string]*filesystemConsumer
+	matches                []filesystemConsumerMatch
 
 	mu              sync.Mutex
 	prepared        bool
@@ -262,19 +267,20 @@ func newFilesystemSource(
 
 	sourceCtx, cancel := context.WithCancelCause(ctx)
 	source := &filesystemSource{
-		ctx:                   sourceCtx,
-		cancel:                cancel,
-		interests:             slices.Clone(request.interests),
-		discoverRoots:         discoverRoots,
-		discoverTimelineScope: defaultFilesystemTimelineScope,
-		walkDir:               walkDir,
-		observePartition:      lstatFilesystemCandidate,
-		canonicalRoot:         canonicalFilesystemRoot,
-		issueLimit:            issueLimit,
-		byModule:              make(map[string]*filesystemConsumer, len(request.consumers)),
-		matches:               make([]filesystemConsumerMatch, 0, len(request.consumers)),
-		activeConsumers:       len(request.consumers),
-		runDone:               make(chan struct{}),
+		ctx:                    sourceCtx,
+		cancel:                 cancel,
+		interests:              slices.Clone(request.interests),
+		discoverRoots:          discoverRoots,
+		discoverTimelineScope:  defaultFilesystemTimelineScope,
+		walkDir:                walkDir,
+		observePartition:       lstatFilesystemCandidate,
+		canonicalRoot:          canonicalFilesystemRoot,
+		rootWithFullDiskAccess: collection.RootWithFullDiskAccess,
+		issueLimit:             issueLimit,
+		byModule:               make(map[string]*filesystemConsumer, len(request.consumers)),
+		matches:                make([]filesystemConsumerMatch, 0, len(request.consumers)),
+		activeConsumers:        len(request.consumers),
+		runDone:                make(chan struct{}),
 	}
 	handles := make(map[string]collection.FilesystemHandle, len(request.consumers))
 	for _, requested := range request.consumers {
@@ -605,8 +611,13 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 		}
 		var classificationErr *filesystemClassificationError
 		if walkErr != nil && !errors.As(walkErr, &classificationErr) {
+			kind := collection.FilesystemIssueWalk
+			var openErr *filesystemDirectoryOpenError
+			if errors.As(walkErr, &openErr) && errors.Is(walkErr, unix.EPERM) {
+				kind = s.walkDenialKind(entry, walkErr)
+			}
 			s.addWalkIssue(root, path, entry, rootInterestMask, collection.FilesystemIssue{
-				Kind:  collection.FilesystemIssueWalk,
+				Kind:  kind,
 				Path:  path,
 				Error: walkErr.Error(),
 			})
@@ -764,6 +775,32 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 		}
 		return nil
 	})
+}
+
+// walkDenialKind classifies an EPERM from the open or fstat of a directory
+// (filesystemDirectoryOpenError).
+// macOS protects a data vault (UF_DATAVAULT flag in the bulk listing of the
+// parent) and some other directories also from root with Full Disk Access.
+// Their entry stays in the stream; the walker only does not enter them.
+// Other EPERM errors stay walk issues. It runs only on the EPERM path.
+func (s *filesystemSource) walkDenialKind(entry fs.DirEntry, walkErr error) collection.FilesystemIssueKind {
+	protection, ok := collection.MacOSProtectionFor(walkErr, func() (uint32, error) {
+		return filesystemEntryFlags(entry)
+	}, s.rootWithFullDiskAccess)
+	if !ok {
+		return collection.FilesystemIssueWalk
+	}
+	return protection.Kind
+}
+
+// filesystemEntryFlags returns the file flags that the bulk listing of the
+// parent gave for entry.
+func filesystemEntryFlags(entry fs.DirEntry) (uint32, error) {
+	observed, ok := entry.(filesystemObservedDirEntry)
+	if !ok || !observed.filesystemMetadata().Has(collection.FilesystemMetadataFlags) {
+		return 0, fmt.Errorf("the walker has no file flags for the entry")
+	}
+	return observed.filesystemMetadata().Identity().Flags, nil
 }
 
 func (s *filesystemSource) isNestedPartition(root, path string, entry fs.DirEntry) bool {
@@ -1516,6 +1553,15 @@ func (s *filesystemSource) addIssue(
 	streamCoverage bool,
 ) {
 	consumer.stats.issueCount++
+	if collection.IssueKeepsEvidence(string(issue.Kind)) {
+		consumer.stats.keptEvidenceIssues++
+		switch issue.Kind {
+		case collection.FilesystemIssueDataVault:
+			consumer.stats.dataVaults++
+		case collection.FilesystemIssueProtectedByMacOS:
+			consumer.stats.protectedByMacOS++
+		}
+	}
 	if streamCoverage &&
 		slices.Contains(consumer.interests, collection.FilesystemInterestTimeline) {
 		coverageError := collection.NewFilesystemCoverageError(issue, candidate)
@@ -1548,6 +1594,9 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
+		summary.DataVaultsNotDescended = stats.dataVaults
+		summary.ProtectedByMacOSNotDescended = stats.protectedByMacOS
+		summary.KeptEvidenceIssueCount = stats.keptEvidenceIssues
 		summary.QueueCapacity = cap(consumer.queue)
 		summary.BackpressureEvents = stats.backpressureEvents
 		summary.BackpressureDuration = stats.backpressureDuration

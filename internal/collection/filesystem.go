@@ -491,6 +491,16 @@ const (
 	FilesystemIssueStat FilesystemIssueKind = "stat"
 	// FilesystemIssueReadlink means symlink text could not be read.
 	FilesystemIssueReadlink FilesystemIssueKind = "readlink"
+	// FilesystemIssueDataVault means macOS denied the open of a directory
+	// that has the UF_DATAVAULT flag. Only its Apple service can read it.
+	// The entry keeps its record; only its content is not walked. It loses
+	// no evidence that a live collection can get (IssueKeepsEvidence).
+	FilesystemIssueDataVault FilesystemIssueKind = "data_vault"
+	// FilesystemIssueProtectedByMacOS means macOS denied the open of a
+	// directory with no UF_DATAVAULT flag to root with Full Disk Access.
+	// It loses no evidence that a live collection can get
+	// (IssueKeepsEvidence).
+	FilesystemIssueProtectedByMacOS FilesystemIssueKind = "protected_by_macos"
 )
 
 // FilesystemIssue describes one retained source issue. A summary keeps only a
@@ -548,14 +558,22 @@ type FilesystemSummary struct {
 	SymlinksExcluded               int
 	MountBoundariesNotDescended    int
 	FirmlinkDuplicatesNotDescended int
-	QueueCapacity                  int
-	BackpressureEvents             int
-	BackpressureDuration           time.Duration
-	IssueCount                     int
-	Issues                         []FilesystemIssue
-	IssuesTruncated                bool
-	PrepareError                   string
-	WalkError                      string
+	// DataVaultsNotDescended and ProtectedByMacOSNotDescended count the
+	// directories that macOS protects (issues of kind data_vault and
+	// protected_by_macos). The walker keeps each entry and does not enter it.
+	DataVaultsNotDescended       int
+	ProtectedByMacOSNotDescended int
+	QueueCapacity                int
+	BackpressureEvents           int
+	BackpressureDuration         time.Duration
+	IssueCount                   int
+	// KeptEvidenceIssueCount counts the issues in IssueCount whose kind
+	// loses no evidence (IssueKeepsEvidence). They do not set partial.
+	KeptEvidenceIssueCount int
+	Issues                 []FilesystemIssue
+	IssuesTruncated        bool
+	PrepareError           string
+	WalkError              string
 }
 
 // Clone returns an independent copy of the summary's retained slices.

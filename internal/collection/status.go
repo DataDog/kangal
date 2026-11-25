@@ -108,6 +108,10 @@ var (
 		// enriches (for example at_jobs, when at -c fails and the record has
 		// the spool file content).
 		"enrichment": true,
+		// macOS protects the directory: the walker keeps the entry and
+		// records the path. A live collection cannot read its content.
+		string(FilesystemIssueDataVault):        true,
+		string(FilesystemIssueProtectedByMacOS): true,
 	}
 
 	// extraFieldReservedKeys are the keys that the fields of Fail and
@@ -501,6 +505,8 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		"symlinks_excluded":                 sum.SymlinksExcluded,
 		"mount_boundaries_not_descended":    sum.MountBoundariesNotDescended,
 		"firmlink_duplicates_not_descended": sum.FirmlinkDuplicatesNotDescended,
+		"data_vaults_not_descended":         sum.DataVaultsNotDescended,
+		"protected_by_macos_not_descended":  sum.ProtectedByMacOSNotDescended,
 		"queue_capacity":                    sum.QueueCapacity,
 		"backpressure_events":               sum.BackpressureEvents,
 		"backpressure_duration_ms":          sum.BackpressureDuration.Milliseconds(),
@@ -509,7 +515,9 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		s.sampleIssueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
 	}
 	s.issueCount += max(sum.IssueCount, len(sum.Issues))
-	if sum.IssueCount > 0 {
+	// An issue that keeps evidence (IssueKeepsEvidence) does not set
+	// partial, also when the sample does not hold it.
+	if sum.IssueCount > sum.KeptEvidenceIssueCount {
 		s.filesystemLossy = true
 	}
 	if sum.PrepareError != "" {

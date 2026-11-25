@@ -116,6 +116,15 @@ func (m *filesystemDescriptors) openDirectoryAt(ctx context.Context, dirfd int, 
 	return fd, err
 }
 
+// filesystemDirectoryOpenError marks a failed open or fstat of a directory
+// before its listing starts. Only such an error can mean that macOS protects
+// the directory; an error in the middle of a listing loses entries. It is
+// made only on the failure path.
+type filesystemDirectoryOpenError struct{ err error }
+
+func (e *filesystemDirectoryOpenError) Error() string { return e.err.Error() }
+func (e *filesystemDirectoryOpenError) Unwrap() error { return e.err }
+
 type filesystemOpenedDirectory struct {
 	fd  int
 	key filesystemCacheKey
@@ -250,6 +259,7 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 	}
 	opened, err := filesystemOpenCached(ctx, root, anchor, job, m, cache)
 	if err != nil {
+		err = &filesystemDirectoryOpenError{err: err}
 		batch.events = append(batch.events, filesystemEvent{path: job.path, entry: job.entry, err: err})
 		flush(true)
 		return

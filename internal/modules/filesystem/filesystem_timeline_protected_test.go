@@ -1,0 +1,83 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//go:build darwin
+
+package filesystem
+
+import (
+	"io/fs"
+	"testing"
+
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/types"
+)
+
+// A directory that macOS protects keeps its entry record and gets an
+// excluded_entry with uf_datavault. It does not set partial or count as a
+// coverage error.
+func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.T) {
+	metadata := newTimelineTestMetadata(t, "getattrlistbulk", timelineTestIdentity(), 1, 7, timelineTestAllBulkFields())
+	vaultEntry := newTimelineTestCandidate(t, "/Library/Caches/com.apple.aned", fs.ModeDir, metadata, "", "")
+	issues := []collection.FilesystemIssue{
+		{Kind: collection.FilesystemIssueDataVault, Path: vaultEntry.Path(), Error: "operation not permitted"},
+		{Kind: collection.FilesystemIssueProtectedByMacOS, Path: "/private/var/db/lockdown", Error: "operation not permitted"},
+	}
+	vault := collection.NewFilesystemCoverageError(issues[0], &vaultEntry)
+	protected := collection.NewFilesystemCoverageError(issues[1], nil)
+	handle := &fakeTimelineFilesystemHandle{
+		deliveries: []timelineTestDelivery{
+			{candidate: &vaultEntry},
+			{coverageError: &vault},
+			{coverageError: &protected},
+		},
+		summary: collection.FilesystemSummary{
+			DataVaultsNotDescended: 1, ProtectedByMacOSNotDescended: 1,
+			IssueCount: 2, KeptEvidenceIssueCount: 2, Issues: issues,
+		},
+	}
+	var emitted []types.Record
+	if err := (module{}).Stream(t.Context(), newTimelineTestRun(t, handle), func(record types.Record) error {
+		emitted = append(emitted, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if verr := statustest.Validate(emitted); verr != nil {
+		t.Fatalf("Validate: %v", verr)
+	}
+	if len(emitted) != 4 {
+		t.Fatalf("records = %d, want entry, two excluded entries and status", len(emitted))
+	}
+	if emitted[0].Data["record_kind"] != filesystemTimelineEntryRecord || emitted[0].SourcePath != vaultEntry.Path() {
+		t.Errorf("first record = %#v, want the data-vault entry record", emitted[0].Data)
+	}
+	for index, want := range []struct {
+		path      string
+		reason    string
+		dataVault bool
+		observed  bool
+	}{
+		{vaultEntry.Path(), collection.DataVaultReason, true, true},
+		{"/private/var/db/lockdown", collection.ProtectedByMacOSReason, false, false},
+	} {
+		data := emitted[index+1].Data
+		_, observed := data["filesystem_observation"]
+		if data["record_kind"] != collection.ExcludedRecordKind || data["path"] != want.path || data["reason"] != want.reason ||
+			data["uf_datavault"] != want.dataVault || data["read_error"] != "operation not permitted" || observed != want.observed ||
+			(data["uf_datavault_error"] != nil) != !want.observed {
+			t.Errorf("excluded record %d = %#v, want %s with uf_datavault %v", index, data, want.path, want.dataVault)
+		}
+	}
+	status := emitted[3].Data
+	if status["partial"] != false || status["coverage_errors"] != 0 ||
+		status[collection.DataVaultCounter] != 1 || status[collection.ProtectedByMacOSCounter] != 1 ||
+		status["data_vaults_not_descended"] != 1 || status["protected_by_macos_not_descended"] != 1 ||
+		status["source_issue_count"] != 2 {
+		t.Errorf("status = %#v, want not partial with the protected counters", status)
+	}
+	if reasons := collection.PartialReasons(status); len(reasons) != 0 {
+		t.Errorf("PartialReasons = %v, want none (no Full Disk Access hint)", reasons)
+	}
+}
