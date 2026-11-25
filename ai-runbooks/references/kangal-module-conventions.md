@@ -449,11 +449,12 @@ Rules:
 
 - Open with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, walking path
   components with `Openat` when any ancestor is user-writable.
-- Make each `x/sys/unix` or `syscall` open, stat and readlink call through
-  `internal/sysretry`, with the module context when there is one. Go sends
-  `SIGURG` to preempt goroutines, and Darwin can then end the call with
-  `EINTR`; `x/sys/unix` does not repeat it. The `os` package repeats its own
-  calls. Never repeat `close`.
+- Make each `x/sys/unix` or `syscall` open, stat, readlink or `getfsstat` call through
+  `internal/sysretry`. Go sends `SIGURG` to preempt goroutines, and Darwin can
+  then end the call with `EINTR`; `x/sys/unix` does not repeat it. The `os`
+  package repeats its own calls. If the calling function has a context, pass
+  it. If not, pass `context.Background()`. `sysretry.Limit` stops the repeat.
+  Never repeat `close`.
 - After opening, confirm `Fstat` reports the expected type (a regular file,
   or a directory for a directory open) and compare it with the baseline
   source, recording a mismatch as an integrity issue:
