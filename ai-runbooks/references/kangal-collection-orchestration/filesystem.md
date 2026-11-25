@@ -97,7 +97,10 @@ check before each repeat. A call that still returns `EINTR` is an issue for that
 directory. A cancellation during the repeats ends the walk with its cause and
 no `EINTR` issue. Never repeat `close`: Darwin releases the descriptor before
 `close` returns `EINTR`. A test hook replaces only the system call, never the
-repeat. This limit is a provider limit, outside BOUNDS.
+repeat. This limit is a provider limit, outside BOUNDS. The same rule applies
+to the shared SHA-1, bundle and security providers, the mount snapshot
+(`getfsstat`), and every module `open`, `openat`, `fstat`, `fstatat`, `lstat`
+and `readlinkat` on an evidence path (ACQ-2).
 
 The coordinator retains pending directory jobs and their ancestor identities,
 not completed paths or file contents. The pending list is uncapped and can grow
