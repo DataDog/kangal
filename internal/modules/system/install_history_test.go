@@ -1150,3 +1150,50 @@ func installHistoryTestObject(t *testing.T, data map[string]any, key string) map
 	assertSystemFileObjectKeys(t, key, object, extra...)
 	return object
 }
+
+// TestInstallHistoryDecodesLargeFiles checks that Kangal reads and decodes
+// the whole history file and the whole receipt, with no size cap: a 9 MiB
+// valid plist is decoded and is not partial.
+func TestInstallHistoryDecodesLargeFiles(t *testing.T) {
+	fx := newInstallHistoryFixture(t)
+	padding := strings.Repeat("p", 9<<20)
+	history := installHistoryXML("<array><dict><key>displayName</key><string>" + padding + "</string></dict></array>")
+	receipt := installHistoryXML("<dict><key>PackageIdentifier</key><string>com.example.large</string><key>Padding</key><string>" + padding + "</string></dict>")
+	installHistoryTestFile(t, fx.history, history)
+	installHistoryTestFile(t, filepath.Join(fx.storeA, "com.example.large.plist"), receipt)
+	records := installHistoryStream(t)
+
+	file := installHistoryKind(records, "install_history_file")[0].Data
+	if file["install_history_sha1"] != sha1Sum(history) || file["install_history_original_length"] != len(history) || file["entry_count"] != 1 {
+		t.Errorf("history sha1/length/entry_count = %v/%v/%v, want the whole file and 1 entry", file["install_history_sha1"], file["install_history_original_length"], file["entry_count"])
+	}
+	entries := installHistoryKind(records, "install_history_entry")
+	if len(entries) != 1 {
+		t.Fatalf("entry records = %d, want 1", len(entries))
+	}
+	if entry, _ := entries[0].Data["entry"].(map[string]any); entry["displayName"] != padding {
+		got, _ := entry["displayName"].(string)
+		t.Errorf("entry displayName has %d bytes, want %d", len(got), len(padding))
+	}
+
+	receipts := installHistoryKind(records, "package_receipt")
+	if len(receipts) != 1 {
+		t.Fatalf("receipt records = %d, want 1", len(receipts))
+	}
+	data := receipts[0].Data
+	if data["receipt_sha1"] != sha1Sum(receipt) || data["receipt_original_length"] != len(receipt) {
+		t.Errorf("receipt sha1/length = %v/%v, want the whole file", data["receipt_sha1"], data["receipt_original_length"])
+	}
+	if fields, _ := data["receipt"].(map[string]any); fields["Padding"] != padding {
+		got, _ := fields["Padding"].(string)
+		t.Errorf("receipt Padding has %d bytes, want %d", len(got), len(padding))
+	}
+	for _, rec := range []map[string]any{file, data} {
+		for _, key := range []string{"parse_error", "read_error", "evidence_partial", "install_history_truncated", "receipt_truncated"} {
+			if value, present := rec[key]; present {
+				t.Errorf("%s %s = %v, want no value", rec["record_kind"], key, value)
+			}
+		}
+	}
+	installHistoryWantPartial(t, installHistoryStatus(records), false)
+}

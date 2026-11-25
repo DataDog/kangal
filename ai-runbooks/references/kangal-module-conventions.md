@@ -371,6 +371,18 @@ a value other than its row's is a user decision: a specification exception, or
 a row in the fix ledger's "Decisions" table when there is no specification.
 Never add one silently.
 
+**No read limit on an artifact file (user rule).** Do not cap the read or the
+decode of an artifact file only as a defence against a large or planted file:
+read and decode the whole file and keep the evidence whole. Record size is
+not a reason for a read limit, because the output writer splits an oversized
+record into linked chunks (OUT-6). A large file that decodes is not partial.
+These readers follow the rule and have no parse limit: the plugin-bundle
+`Info.plist` reader (`readPluginPlist`: `directory_service_plugins`,
+`preference_panes`, `spotlight_importers`, `quicklook_plugins`),
+`install_history` and the `keychain_items` search-list reader. The parse-limit
+rows below stay for the readers that still use them until each one is moved
+to the rule.
+
 | Limit | Value |
 |---|---|
 | Encoded record size, measured on the JSON line | 920 KiB (`920 << 10`) |

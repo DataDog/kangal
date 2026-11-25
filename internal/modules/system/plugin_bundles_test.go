@@ -206,11 +206,19 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 	}
 }
 
-func TestSharedPluginBundleOversizedPlist(t *testing.T) {
+// TestSharedPluginBundleDecodesLargePlist checks that the plugin-bundle
+// reader (directory_service_plugins, preference_panes, spotlight_importers
+// and quicklook_plugins) reads and decodes the whole Info.plist, with no size
+// cap: a 9 MiB valid plist is decoded and is not partial. The output writer
+// splits the large record into linked chunks.
+func TestSharedPluginBundleDecodesLargePlist(t *testing.T) {
 	root := prefTestRoot(t)
-	path := prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
-	raw := []byte(strings.Repeat("x", pluginPlistLimit+513))
-	if err := os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), raw, 0600); err != nil {
+	values := prefTestValues()
+	padding := strings.Repeat("p", 9<<20)
+	values["Padding"] = padding
+	path := prefTestBundle(t, root, "fixture.prefPane", values, plist.XMLFormat)
+	raw, err := os.ReadFile(filepath.Join(path, "Contents", "Info.plist"))
+	if err != nil {
 		t.Fatal(err)
 	}
 	records, sha, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "system"}), &prefTestSign{})
@@ -222,11 +230,24 @@ func TestSharedPluginBundleOversizedPlist(t *testing.T) {
 		t.Errorf("parent evidence_chunked = %v, want true", parent.Data["evidence_chunked"])
 	}
 	data := pluginTestReconstructData(t, records, parent)
-	if data["evidence_partial"] != true || data["info_plist_truncated"] != true || data["info_plist_sha1"] != sha1Sum(raw) || data["info_plist"] != nil {
-		t.Errorf("partial = %v, want true; info_plist_truncated = %v, want true; info_plist_sha1 = %v, want %v; info_plist = %v, want nil", data["evidence_partial"], data["info_plist_truncated"], data["info_plist_sha1"], sha1Sum(raw), data["info_plist"])
+	if data["evidence_partial"] != false || data["info_plist_sha1"] != sha1Sum(raw) || data["info_plist_raw"] != nil {
+		t.Errorf("evidence_partial = %v, want false; info_plist_sha1 = %v, want %v; info_plist_raw present = %v, want false", data["evidence_partial"], data["info_plist_sha1"], sha1Sum(raw), data["info_plist_raw"] != nil)
 	}
-	if data["info_plist_raw"].(map[string]any)["length"] != float64(pluginPlistLimit) || len(sha.observed) != 0 {
-		t.Errorf("info_plist_raw.length = %v, want %d; sha observed = %d, want 0", data["info_plist_raw"].(map[string]any)["length"], pluginPlistLimit, len(sha.observed))
+	if _, present := data["info_plist_truncated"]; present {
+		t.Errorf("info_plist_truncated = %v, want no value", data["info_plist_truncated"])
+	}
+	if errs, _ := data["errors"].([]any); len(errs) != 0 {
+		t.Errorf("errors = %v, want none", errs)
+	}
+	info, _ := data["info_plist"].(map[string]any)
+	if got, _ := info["Padding"].(string); got != padding {
+		t.Errorf("info_plist.Padding has %d bytes, want %d", len(got), len(padding))
+	}
+	if len(sha.observed) != 1 {
+		t.Errorf("executable SHA-1 requests = %d, want 1: a decoded plist leads to the executable", len(sha.observed))
+	}
+	if status := prefTestStatus(t, records); status["evidence_partial_emitted"] != 0 {
+		t.Errorf("evidence_partial_emitted = %v, want 0", status["evidence_partial_emitted"])
 	}
 }
 
@@ -424,15 +445,18 @@ type pluginFailingReader struct{ err error }
 
 func (r pluginFailingReader) Read([]byte) (int, error) { return 0, r.err }
 
-func TestSharedPluginOversizedReadErrorKeepsTruncation(t *testing.T) {
+// TestSharedPluginReadErrorKeepsReadBytes checks that a read failure after
+// more than 8 MiB keeps every byte read before the failure, with no digest.
+func TestSharedPluginReadErrorKeepsReadBytes(t *testing.T) {
 	sentinel := errors.New("fixture tail read failed")
-	source := io.MultiReader(strings.NewReader(strings.Repeat("x", pluginPlistLimit+513)), pluginFailingReader{err: sentinel})
-	raw, digest, truncated, err := readPluginPlist(t.Context(), source)
-	if !errors.Is(err, sentinel) || !truncated || len(raw) != pluginPlistLimit || digest != "" {
-		t.Fatalf("failed prefix evidence: length=%d digest=%q truncated=%v error=%v", len(raw), digest, truncated, err)
+	const length = 8<<20 + 513
+	source := io.MultiReader(strings.NewReader(strings.Repeat("x", length)), pluginFailingReader{err: sentinel})
+	raw, digest, err := readPluginPlist(t.Context(), source)
+	if !errors.Is(err, sentinel) || len(raw) != length || digest != "" {
+		t.Fatalf("failed read evidence: length=%d, want %d; digest=%q, want none; error=%v", len(raw), length, digest, err)
 	}
 	if raw[0] != 'x' || raw[len(raw)-1] != 'x' {
-		t.Fatal("retained prefix changed")
+		t.Fatal("read bytes changed")
 	}
 }
 
