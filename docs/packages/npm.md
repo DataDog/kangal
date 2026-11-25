@@ -325,6 +325,7 @@ This module adds:
 - `packages_emitted`: records with a parsed manifest. Local project manifests and manifests with missing identity fields are included.
 - `anchors_emitted`: candidates with the local anchor discovery role.
 - `anchor_link_targets_excluded`: local `node_modules` anchors that are symlinks. Kangal does not follow these links, so this counter does not set `partial`.
+- `anchor_link_resolution_failed_count`: symlinked `node_modules` anchors with `target_resolution_error`. The target only describes the link, so this count does not set `partial`.
 - `non_directory_slot_entries_excluded`: `excluded_entry` records for files and other non-directory entries in a package slot. This counter does not set `partial`.
 - `scope_containers_emitted`: direct scope entries that are not directories. The module does not expand them.
 - `unexpanded_package_links_emitted`: package-slot links whose target packages are not collected. The parser does not list the target packages, also when it can read the target manifest.
@@ -683,7 +684,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Module candidate processing
 
-The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result. An example is a link loop. When the resolved target does not exist, the module sets `target_exists` to `false` and does not set this field. The target only describes the link, so this field does not set `evidence_partial`.
+The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result. An example is a link loop. When the resolved target does not exist, the module sets `target_exists` to `false` and does not set this field. The target only describes the link, so this field does not set `evidence_partial`. `anchor_link_resolution_failed_count` in the status record counts these records.
 
 ### `data.target_packages_unexpanded`
 

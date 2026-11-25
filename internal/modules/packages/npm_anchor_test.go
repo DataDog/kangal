@@ -113,7 +113,7 @@ func TestNPMStreamDescribesSymlinkedAnchorWithoutFollowing(t *testing.T) {
 			status := statuses[0].Data
 			if status["partial"] != false || status["anchor_link_targets_excluded"] != 1 || status["anchors_emitted"] != 1 ||
 				status["unexpanded_package_links_emitted"] != 0 || status["non_regular_emitted"] != 0 ||
-				status["packages_emitted"] != 1 {
+				status["packages_emitted"] != 1 || status["anchor_link_resolution_failed_count"] != 0 {
 				t.Errorf("status = %#v", status)
 			}
 		})
@@ -301,6 +301,10 @@ func TestNPMAnchorLinkTargetFailureIsNotPartial(t *testing.T) {
 	}
 	if data["evidence_partial"] != false || data["name"] != "linked-project" || status.Data["partial"] != false {
 		t.Errorf("record = %#v, status partial = %#v, want a complete project record", data, status.Data["partial"])
+	}
+	// The failed description is an enrichment failure: it is counted (OUT-7).
+	if status.Data["anchor_link_resolution_failed_count"] != 1 {
+		t.Errorf("anchor_link_resolution_failed_count = %#v, want 1", status.Data["anchor_link_resolution_failed_count"])
 	}
 }
 

@@ -112,6 +112,7 @@ type npmStats struct {
 	storeLinks         int
 	storeLinksRetained int
 	anchorLinks        int
+	anchorLinkFailures int
 }
 
 type npmOutcome struct {
@@ -140,6 +141,9 @@ type npmOutcome struct {
 	storeLinkRetained bool
 	// anchorLink is a node_modules anchor that is a symlink.
 	anchorLink bool
+	// anchorLinkFailed is an anchor link whose target description failed
+	// (target_resolution_error). It is an enrichment failure, not partial.
+	anchorLinkFailed bool
 	// exclusion, when set, is written with Status.Exclude instead of record.
 	exclusion *collection.Exclusion
 }
@@ -204,6 +208,9 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	}
 	if outcome.anchorLink {
 		s.anchorLinks++
+	}
+	if outcome.anchorLinkFailed {
+		s.anchorLinkFailures++
 	}
 }
 
@@ -318,6 +325,7 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"pnpm_store_links_emitted", stats.storeLinks},
 		{"pnpm_store_retained_links_emitted", stats.storeLinksRetained},
 		{npmAnchorLinkTargetsExcluded, stats.anchorLinks},
+		{"anchor_link_resolution_failed_count", stats.anchorLinkFailures},
 	} {
 		st.Add(counter.name, counter.value)
 	}
@@ -509,7 +517,7 @@ func inspectNPMCandidate(
 	if access.anchorLink {
 		data["symlink"] = true
 		data["symlink_target"] = access.symlinkTarget
-		npmDescribeAnchorLinkTarget(candidate.Path(), access.symlinkTarget, data)
+		outcome.anchorLinkFailed = !npmDescribeAnchorLinkTarget(candidate.Path(), access.symlinkTarget, data)
 	}
 	if access.symlink {
 		outcome.symlink = true
@@ -1041,9 +1049,9 @@ func openNPMAnchorLink(candidate collection.FilesystemCandidate) (*npmPackageAcc
 // data: resolved_node_modules_path, target_exists and target_file (the lstat
 // of the resolved path). It resolves the fresh link text once and does not
 // open, enter or list the target. A dangling link gives target_exists=false.
-// Any other failure gives only target_resolution_error. The target only
-// describes the link, so a failure here is not partial.
-func npmDescribeAnchorLinkTarget(linkPath, linkText string, data map[string]any) {
+// Any other failure gives only target_resolution_error and returns false. The
+// target only describes the link, so a failure here is not partial.
+func npmDescribeAnchorLinkTarget(linkPath, linkText string, data map[string]any) bool {
 	target := linkText
 	if !filepath.IsAbs(target) {
 		// Not filepath.Join: a lexical clean of ".." is wrong after a symlink
@@ -1054,28 +1062,29 @@ func npmDescribeAnchorLinkTarget(linkPath, linkText string, data map[string]any)
 	resolved, err := npmEvalSymlinks(target)
 	if npmTargetAbsent(err) {
 		data["target_exists"] = false
-		return
+		return true
 	}
 	if err == nil {
 		resolved, err = filepath.Abs(resolved)
 	}
 	if err != nil {
 		data["target_resolution_error"] = fmt.Sprintf("resolve node_modules anchor link: %v", err)
-		return
+		return false
 	}
 	resolved = filepath.Clean(resolved)
 	var stat unix.Stat_t
 	if err := npmLstat(resolved, &stat); err != nil {
 		if npmTargetAbsent(err) {
 			data["target_exists"] = false
-			return
+			return true
 		}
 		data["target_resolution_error"] = fmt.Sprintf("lstat resolved node_modules anchor target %q: %v", resolved, err)
-		return
+		return false
 	}
 	data["resolved_node_modules_path"] = resolved
 	data["target_exists"] = true
 	data["target_file"] = npmStatFileObject(resolved, collection.FileSourceLstat, npmIdentityFromStat(stat), "", npmStatFields)
+	return true
 }
 
 // npmTargetAbsent reports whether err shows that a path does not exist.
