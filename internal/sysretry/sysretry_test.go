@@ -205,7 +205,7 @@ func TestSystemCallHelpers(t *testing.T) {
 	}
 	buffer := make([]byte, 16)
 	if count, err := Readlinkat(t.Context(), dirFD, "link", buffer); err != nil || string(buffer[:count]) != "file" {
-		t.Fatalf("Readlinkat(link) = %q, %v; want file", buffer[:count], err)
+		t.Fatalf("Readlinkat(link) = %q, %d, %v; want the target file", buffer[:max(count, 0)], count, err)
 	}
 	if _, err := Readlinkat(t.Context(), dirFD, "file", buffer); err != unix.EINVAL {
 		t.Fatalf("Readlinkat(file) error = %v, want EINVAL", err)

@@ -5,7 +5,7 @@
 
 // Package sysretry repeats a system call that a signal interrupted (EINTR).
 // Go sends SIGURG to preempt goroutines, and Darwin can then end an open, a
-// stat or a getattrlistbulk call with EINTR.
+// stat, a readlink, a getfsstat or a getattrlistbulk call with EINTR.
 //
 // Each helper makes the first call inline. Only after EINTR does it loop:
 // before each repeat it checks the context and the limit. The success path

@@ -610,61 +610,92 @@ func readlinkAt(ctx context.Context, parent *os.File, name string) (string, erro
 	return "", fmt.Errorf("symlink target for %q exceeds 64 KiB", name)
 }
 
-// verifiedOpenCalls are the system calls of the verified file and directory
-// opens that the shared SHA-1, bundle and security providers use. Go sends
-// SIGURG to preempt goroutines, and Darwin can then end one of these calls
-// with EINTR. Each call repeats after EINTR (sysretry). Tests replace a call
-// to return EINTR; a replacement changes only the system call, never the
-// repeat.
-var verifiedOpenCalls = struct {
-	open       func(path string, flags int, mode uint32) (int, error)
-	openat     func(dirfd int, path string, flags int, mode uint32) (int, error)
-	fstat      func(fd int, stat *unix.Stat_t) error
-	fstatat    func(dirfd int, path string, stat *unix.Stat_t, flags int) error
-	readlinkat func(dirfd int, path string, buffer []byte) (int, error)
-}{unix.Open, unix.Openat, unix.Fstat, unix.Fstatat, unix.Readlinkat}
+// verifiedInterrupt is a test seam for the system calls of the verified file
+// and directory opens of the shared SHA-1, bundle, code-signing and
+// notarization providers. Go sends SIGURG to preempt goroutines, and Darwin
+// can then end one of their system calls with EINTR. Each call repeats after EINTR (sysretry). A test
+// can set verifiedInterrupt. If it returns true for a call name and its name
+// argument, that call returns EINTR and the system call does not run. The call
+// names are "open", "openat", "fstat", "fstatat" and "readlinkat". For fstat,
+// the name argument is "". The seam is nil in production, and it never changes
+// the repeat.
+var verifiedInterrupt func(call, name string) bool
+
+func verifiedInterrupted(call, name string) bool {
+	return verifiedInterrupt != nil && verifiedInterrupt(call, name)
+}
 
 // verifiedOpen opens path with flags and repeats after EINTR.
 func verifiedOpen(ctx context.Context, path string, flags int) (int, error) {
-	fd, err := verifiedOpenCalls.open(path, flags, 0)
+	open := func() (int, error) {
+		if verifiedInterrupted("open", path) {
+			return -1, unix.EINTR
+		}
+		return unix.Open(path, flags, 0)
+	}
+	fd, err := open()
 	if err == unix.EINTR {
-		return sysretry.AgainValue(ctx, func() (int, error) { return verifiedOpenCalls.open(path, flags, 0) })
+		return sysretry.AgainValue(ctx, open)
 	}
 	return fd, err
 }
 
 // verifiedOpenat opens name below dirfd with flags and repeats after EINTR.
 func verifiedOpenat(ctx context.Context, dirfd int, name string, flags int) (int, error) {
-	fd, err := verifiedOpenCalls.openat(dirfd, name, flags, 0)
+	openat := func() (int, error) {
+		if verifiedInterrupted("openat", name) {
+			return -1, unix.EINTR
+		}
+		return unix.Openat(dirfd, name, flags, 0)
+	}
+	fd, err := openat()
 	if err == unix.EINTR {
-		return sysretry.AgainValue(ctx, func() (int, error) { return verifiedOpenCalls.openat(dirfd, name, flags, 0) })
+		return sysretry.AgainValue(ctx, openat)
 	}
 	return fd, err
 }
 
 // verifiedFstat is fstat that repeats after EINTR.
 func verifiedFstat(ctx context.Context, fd int, stat *unix.Stat_t) error {
-	err := verifiedOpenCalls.fstat(fd, stat)
+	fstat := func() error {
+		if verifiedInterrupted("fstat", "") {
+			return unix.EINTR
+		}
+		return unix.Fstat(fd, stat)
+	}
+	err := fstat()
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return verifiedOpenCalls.fstat(fd, stat) })
+		return sysretry.Again(ctx, fstat)
 	}
 	return err
 }
 
 // verifiedFstatat is fstatat that repeats after EINTR.
 func verifiedFstatat(ctx context.Context, dirfd int, name string, stat *unix.Stat_t, flags int) error {
-	err := verifiedOpenCalls.fstatat(dirfd, name, stat, flags)
+	fstatat := func() error {
+		if verifiedInterrupted("fstatat", name) {
+			return unix.EINTR
+		}
+		return unix.Fstatat(dirfd, name, stat, flags)
+	}
+	err := fstatat()
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return verifiedOpenCalls.fstatat(dirfd, name, stat, flags) })
+		return sysretry.Again(ctx, fstatat)
 	}
 	return err
 }
 
 // verifiedReadlinkat is readlinkat that repeats after EINTR.
 func verifiedReadlinkat(ctx context.Context, dirfd int, name string, buffer []byte) (int, error) {
-	count, err := verifiedOpenCalls.readlinkat(dirfd, name, buffer)
+	readlinkat := func() (int, error) {
+		if verifiedInterrupted("readlinkat", name) {
+			return -1, unix.EINTR
+		}
+		return unix.Readlinkat(dirfd, name, buffer)
+	}
+	count, err := readlinkat()
 	if err == unix.EINTR {
-		return sysretry.AgainValue(ctx, func() (int, error) { return verifiedOpenCalls.readlinkat(dirfd, name, buffer) })
+		return sysretry.AgainValue(ctx, readlinkat)
 	}
 	return count, err
 }

@@ -19,58 +19,21 @@ import (
 	"github.com/DataDog/kangal/internal/sysretry"
 )
 
-// verifiedEINTRCounts counts the EINTR results that interruptVerifiedOpenCalls
-// gave, by system call.
-type verifiedEINTRCounts struct {
-	open, openat, fstat, fstatat, readlinkat int
-}
-
-// interruptVerifiedOpenCalls makes each verified open system call return
-// EINTR once before each real call. The test must not run in parallel: it
-// replaces the package seam and restores it with t.Cleanup.
-func interruptVerifiedOpenCalls(t *testing.T) *verifiedEINTRCounts {
+// interruptVerifiedCalls makes every second call of each verified system call
+// return EINTR, so each call gets EINTR once before it runs. It returns the
+// EINTR count by call name. The test must not run in parallel: it sets the
+// package seam and clears it with t.Cleanup.
+func interruptVerifiedCalls(t *testing.T) map[string]int {
 	t.Helper()
-	saved := verifiedOpenCalls
-	t.Cleanup(func() { verifiedOpenCalls = saved })
-	counts := &verifiedEINTRCounts{}
-	var openPending, openatPending, fstatPending, fstatatPending, readlinkatPending bool
-	// interrupt tells if this call returns EINTR: every second call does.
-	interrupt := func(pending *bool, count *int) bool {
-		*pending = !*pending
-		if *pending {
-			*count++
+	t.Cleanup(func() { verifiedInterrupt = nil })
+	counts := map[string]int{}
+	pending := map[string]bool{}
+	verifiedInterrupt = func(call, _ string) bool {
+		pending[call] = !pending[call]
+		if pending[call] {
+			counts[call]++
 		}
-		return *pending
-	}
-	verifiedOpenCalls.open = func(path string, flags int, mode uint32) (int, error) {
-		if interrupt(&openPending, &counts.open) {
-			return -1, unix.EINTR
-		}
-		return saved.open(path, flags, mode)
-	}
-	verifiedOpenCalls.openat = func(dirfd int, path string, flags int, mode uint32) (int, error) {
-		if interrupt(&openatPending, &counts.openat) {
-			return -1, unix.EINTR
-		}
-		return saved.openat(dirfd, path, flags, mode)
-	}
-	verifiedOpenCalls.fstat = func(fd int, stat *unix.Stat_t) error {
-		if interrupt(&fstatPending, &counts.fstat) {
-			return unix.EINTR
-		}
-		return saved.fstat(fd, stat)
-	}
-	verifiedOpenCalls.fstatat = func(dirfd int, path string, stat *unix.Stat_t, flags int) error {
-		if interrupt(&fstatatPending, &counts.fstatat) {
-			return unix.EINTR
-		}
-		return saved.fstatat(dirfd, path, stat, flags)
-	}
-	verifiedOpenCalls.readlinkat = func(dirfd int, path string, buffer []byte) (int, error) {
-		if interrupt(&readlinkatPending, &counts.readlinkat) {
-			return -1, unix.EINTR
-		}
-		return saved.readlinkat(dirfd, path, buffer)
+		return pending[call]
 	}
 	return counts
 }
@@ -87,7 +50,7 @@ func TestFileSHA1ServiceRepeatsInterruptedSystemCalls(t *testing.T) {
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
-	counts := interruptVerifiedOpenCalls(t)
+	counts := interruptVerifiedCalls(t)
 	service := newSHA1TestService(t, 1)
 
 	result := digestSHA1TestFile(t, service, observeSHA1TestFile(t, service, path))
@@ -95,31 +58,38 @@ func TestFileSHA1ServiceRepeatsInterruptedSystemCalls(t *testing.T) {
 	if want := hex.EncodeToString(sum[:]); result.Digest != want {
 		t.Errorf("Digest() = %q, want %q", result.Digest, want)
 	}
-	// A symbolic link is still evidence: its target is read after EINTR.
+	// A symbolic link is still evidence. The provider reads its target after
+	// EINTR.
 	_, err := service.Observe(t.Context(), link)
 	var symlinkErr *collection.FileSymlinkError
 	if !errors.As(err, &symlinkErr) || symlinkErr.Target != path || symlinkErr.ReadlinkError != nil {
 		t.Fatalf("Observe(link) error = %v, want a symlink error with target %q", err, path)
 	}
-	// The bundle and security providers share the verified directory open.
+	// The bundle, code-signing and notarization providers share the verified
+	// directory open.
 	if _, err := validateBundleDirectory(t.Context(), nested, "eintr"); err != nil {
 		t.Fatalf("validateBundleDirectory() error = %v, want nil", err)
 	}
-	if counts.open == 0 || counts.openat == 0 || counts.fstat == 0 || counts.fstatat == 0 || counts.readlinkat == 0 {
-		t.Fatalf("EINTR results = %+v, want at least one for each system call", *counts)
+	for _, call := range []string{"open", "openat", "fstat", "fstatat", "readlinkat"} {
+		if counts[call] == 0 {
+			t.Errorf("%s EINTR results = 0, want at least one (all: %v)", call, counts)
+		}
 	}
 }
 
-// A call that returns EINTR on every try stays a failure: the error keeps
-// EINTR, and the call ran Limit+1 times.
+// TestFileSHA1ServiceReportsPersistentEINTR checks that a call that returns
+// EINTR on every attempt stays a failure: the error keeps EINTR, and the call
+// ran Limit+1 times.
 func TestFileSHA1ServiceReportsPersistentEINTR(t *testing.T) {
 	path := writeSHA1TestFile(t, resolvedSHA1TempDir(t), "artifact", []byte("x"))
-	saved := verifiedOpenCalls
-	t.Cleanup(func() { verifiedOpenCalls = saved })
+	t.Cleanup(func() { verifiedInterrupt = nil })
 	calls := 0
-	verifiedOpenCalls.openat = func(int, string, int, uint32) (int, error) {
+	verifiedInterrupt = func(call, _ string) bool {
+		if call != "openat" {
+			return false
+		}
 		calls++
-		return -1, unix.EINTR
+		return true
 	}
 	service := newSHA1TestService(t, 1)
 	if _, err := service.Observe(t.Context(), path); !errors.Is(err, unix.EINTR) {

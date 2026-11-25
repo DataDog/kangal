@@ -8,73 +8,57 @@ package execution
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// gitHooksEINTRCounts counts the EINTR results that interruptGitHooksCalls
-// gave, by system call.
-type gitHooksEINTRCounts struct {
-	mu                          sync.Mutex
-	open, fstat, fstatat, lstat int
+// gitHooksEINTRCalls records the EINTR count by call name and each call that
+// repeated after its EINTR.
+type gitHooksEINTRCalls struct {
+	mu sync.Mutex
+	// interrupted counts the EINTR results by call name.
+	interrupted map[string]int
+	// repeated holds the "call path" of each call that ran after an EINTR of
+	// the same call on the same path.
+	repeated map[string]bool
 }
 
-// interruptGitHooksCalls makes each git_hooks system call return EINTR once
-// before each real call. The test must not run in parallel: it replaces the
-// package seam and restores it with t.Cleanup.
-func interruptGitHooksCalls(t *testing.T) *gitHooksEINTRCounts {
+// interruptGitHooksCalls makes every second call of each git_hooks system call
+// return EINTR, so each call gets EINTR once before it runs. The test must not
+// run in parallel: it sets the package seam and clears it with t.Cleanup.
+func interruptGitHooksCalls(t *testing.T) *gitHooksEINTRCalls {
 	t.Helper()
-	saved := gitHooksCalls
-	t.Cleanup(func() { gitHooksCalls = saved })
-	counts := &gitHooksEINTRCounts{}
-	var openPending, fstatPending, fstatatPending, lstatPending bool
-	// interrupt tells if this call returns EINTR: every second call does.
-	interrupt := func(pending *bool, count *int) bool {
-		counts.mu.Lock()
-		defer counts.mu.Unlock()
-		*pending = !*pending
-		if *pending {
-			*count++
+	t.Cleanup(func() { gitHooksInterrupt = nil })
+	calls := &gitHooksEINTRCalls{interrupted: map[string]int{}, repeated: map[string]bool{}}
+	pending := map[string]bool{}
+	// lastPath is the path of the last call that got EINTR, by call name.
+	lastPath := map[string]string{}
+	gitHooksInterrupt = func(call, path string) bool {
+		calls.mu.Lock()
+		defer calls.mu.Unlock()
+		pending[call] = !pending[call]
+		if pending[call] {
+			calls.interrupted[call]++
+			lastPath[call] = path
+		} else if lastPath[call] == path {
+			calls.repeated[call+" "+path] = true
 		}
-		return *pending
+		return pending[call]
 	}
-	gitHooksCalls.open = func(path string, flags int, mode uint32) (int, error) {
-		if interrupt(&openPending, &counts.open) {
-			return -1, unix.EINTR
-		}
-		return saved.open(path, flags, mode)
-	}
-	gitHooksCalls.fstat = func(fd int, stat *unix.Stat_t) error {
-		if interrupt(&fstatPending, &counts.fstat) {
-			return unix.EINTR
-		}
-		return saved.fstat(fd, stat)
-	}
-	gitHooksCalls.fstatat = func(dirfd int, path string, stat *unix.Stat_t, flags int) error {
-		if interrupt(&fstatatPending, &counts.fstatat) {
-			return unix.EINTR
-		}
-		return saved.fstatat(dirfd, path, stat, flags)
-	}
-	gitHooksCalls.lstat = func(path string, stat *unix.Stat_t) error {
-		if interrupt(&lstatPending, &counts.lstat) {
-			return unix.EINTR
-		}
-		return saved.lstat(path, stat)
-	}
-	return counts
+	return calls
 }
 
 // TestStream_gitHooksRepeatsInterruptedSystemCalls interrupts each git_hooks
 // system call once. The module still opens the .git entry, the commondir,
 // the config and every hook, and loses no record.
 func TestStream_gitHooksRepeatsInterruptedSystemCalls(t *testing.T) {
-	scan := filepath.Join(t.TempDir(), "scan")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := filepath.Join(root, "scan")
 	repo := filepath.Join(scan, "proj")
 	gitDir := filepath.Join(repo, ".git")
 	if err := os.MkdirAll(filepath.Join(gitDir, "hooks"), 0o755); err != nil {
@@ -102,7 +86,7 @@ func TestStream_gitHooksRepeatsInterruptedSystemCalls(t *testing.T) {
 	}
 
 	useSearchRoots(t, scan)
-	counts := interruptGitHooksCalls(t)
+	calls := interruptGitHooksCalls(t)
 	var mod gitHooksModule
 	var records []types.Record
 	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -112,8 +96,8 @@ func TestStream_gitHooksRepeatsInterruptedSystemCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := theRepoRecord(t, records)
-	if o, _ := rec.Data["core_hooks_path_config_origin"].(string); !strings.Contains(o, "config") {
-		t.Fatalf("core_hooks_path_config_origin = %q, want a config file", o)
+	if o, _ := rec.Data["core_hooks_path_config_origin"].(string); o != filepath.Join(gitDir, "config") {
+		t.Fatalf("core_hooks_path_config_origin = %q, want %q", o, filepath.Join(gitDir, "config"))
 	}
 	if hc, _ := rec.Data["hook_count"].(int); hc != 2 {
 		t.Fatalf("hook_count = %d, want 2", hc)
@@ -121,10 +105,16 @@ func TestStream_gitHooksRepeatsInterruptedSystemCalls(t *testing.T) {
 	assertHookSHA(t, records, rec, "pre-commit", sha1Hex(defaultBody))
 	assertHookSHA(t, records, rec, "pre-push", sha1Hex(extraBody))
 	assertHookFieldBool(t, records, rec, "pre-push", "active_by_git", true)
-	counts.mu.Lock()
-	defer counts.mu.Unlock()
-	if counts.open == 0 || counts.fstat == 0 || counts.fstatat == 0 || counts.lstat == 0 {
-		t.Fatalf("EINTR results = open %d, fstat %d, fstatat %d, lstat %d; want at least one each",
-			counts.open, counts.fstat, counts.fstatat, counts.lstat)
+	calls.mu.Lock()
+	defer calls.mu.Unlock()
+	for _, call := range []string{"open", "fstat", "fstatat", "lstat"} {
+		if calls.interrupted[call] == 0 {
+			t.Errorf("%s EINTR results = 0, want at least one (all: %v)", call, calls.interrupted)
+		}
+	}
+	// The .git probe stats HEAD first. Its EINTR must repeat that stat: a
+	// fallback to the config stat would hide a lost repeat.
+	if !calls.repeated["fstatat HEAD"] {
+		t.Errorf("repeated calls = %v, want the HEAD fstatat repeated after its EINTR", calls.repeated)
 	}
 }

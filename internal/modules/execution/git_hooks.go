@@ -465,49 +465,74 @@ type gitEntryAccess struct {
 	symlink    bool
 }
 
-// gitHooksCalls are the git_hooks system calls on evidence paths. Go sends SIGURG to preempt
-// goroutines, and Darwin can then end one of these calls with EINTR. Each call repeats after EINTR
-// (sysretry). Tests replace a call to return EINTR; a replacement changes only the system call,
-// never the repeat.
-var gitHooksCalls = struct {
-	open    func(path string, flags int, mode uint32) (int, error)
-	fstat   func(fd int, stat *unix.Stat_t) error
-	fstatat func(dirfd int, path string, stat *unix.Stat_t, flags int) error
-	lstat   func(path string, stat *unix.Stat_t) error
-}{unix.Open, unix.Fstat, unix.Fstatat, unix.Lstat}
+// gitHooksInterrupt is a test seam for the git_hooks system calls on evidence paths. Go sends SIGURG
+// to preempt goroutines, and Darwin can then end one of these calls with EINTR. Each call repeats
+// after EINTR (sysretry). A test can set gitHooksInterrupt. If it returns true for a call name and
+// its path argument, that call returns EINTR and the system call does not run. The call names are
+// "open", "fstat", "fstatat" and "lstat". For fstat, the path argument is "". The seam is nil in
+// production, and it never changes the repeat.
+var gitHooksInterrupt func(call, path string) bool
+
+func gitHooksInterrupted(call, path string) bool {
+	return gitHooksInterrupt != nil && gitHooksInterrupt(call, path)
+}
 
 // gitHooksOpen opens path with flags and repeats after EINTR.
 func gitHooksOpen(ctx context.Context, path string, flags int) (int, error) {
-	fd, err := gitHooksCalls.open(path, flags, 0)
+	open := func() (int, error) {
+		if gitHooksInterrupted("open", path) {
+			return -1, unix.EINTR
+		}
+		return unix.Open(path, flags, 0)
+	}
+	fd, err := open()
 	if err == unix.EINTR {
-		return sysretry.AgainValue(ctx, func() (int, error) { return gitHooksCalls.open(path, flags, 0) })
+		return sysretry.AgainValue(ctx, open)
 	}
 	return fd, err
 }
 
 // gitHooksFstat is fstat that repeats after EINTR.
 func gitHooksFstat(ctx context.Context, fd int, stat *unix.Stat_t) error {
-	err := gitHooksCalls.fstat(fd, stat)
+	fstat := func() error {
+		if gitHooksInterrupted("fstat", "") {
+			return unix.EINTR
+		}
+		return unix.Fstat(fd, stat)
+	}
+	err := fstat()
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return gitHooksCalls.fstat(fd, stat) })
+		return sysretry.Again(ctx, fstat)
 	}
 	return err
 }
 
 // gitHooksFstatat is fstatat that repeats after EINTR.
 func gitHooksFstatat(ctx context.Context, dirfd int, path string, stat *unix.Stat_t, flags int) error {
-	err := gitHooksCalls.fstatat(dirfd, path, stat, flags)
+	fstatat := func() error {
+		if gitHooksInterrupted("fstatat", path) {
+			return unix.EINTR
+		}
+		return unix.Fstatat(dirfd, path, stat, flags)
+	}
+	err := fstatat()
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return gitHooksCalls.fstatat(dirfd, path, stat, flags) })
+		return sysretry.Again(ctx, fstatat)
 	}
 	return err
 }
 
 // gitHooksLstat is lstat that repeats after EINTR.
 func gitHooksLstat(ctx context.Context, path string, stat *unix.Stat_t) error {
-	err := gitHooksCalls.lstat(path, stat)
+	lstat := func() error {
+		if gitHooksInterrupted("lstat", path) {
+			return unix.EINTR
+		}
+		return unix.Lstat(path, stat)
+	}
+	err := lstat()
 	if err == unix.EINTR {
-		return sysretry.Again(ctx, func() error { return gitHooksCalls.lstat(path, stat) })
+		return sysretry.Again(ctx, lstat)
 	}
 	return err
 }
@@ -1632,7 +1657,8 @@ var errGitHooksConfigNotRegular = errors.New("git_hooks: config path is not a re
 // descriptor is a regular file. It follows a symlink, as Git does (for example a dotfile manager's
 // ~/.gitconfig link); the post-open Fstat checks the target. A missing file returns an error that
 // matches fs.ErrNotExist; a non-regular target returns an error that matches errGitHooksConfigNotRegular.
-// The config parse has no module context, so the EINTR repeat (at most sysretry.Limit) uses none.
+// The config parser has no module context, so the EINTR repeat uses context.Background() and stops
+// after sysretry.Limit repeats.
 func openGitHooksConfigFile(cfgPath string) (*os.File, error) {
 	ctx := context.Background()
 	fd, err := gitHooksOpen(ctx, cfgPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC)
