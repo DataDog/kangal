@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem + code signing/Gatekeeper<br>
 **Default paths**: `/System/Library/Spotlight`, `/Library/Spotlight`, each discovered local account's `~/Library/Spotlight`<br>
 **Source code**: `internal/modules/system/spotlight_importers.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 

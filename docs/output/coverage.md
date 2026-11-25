@@ -59,8 +59,8 @@ Do not use missing coverage as proof that an artifact does not exist.
 
 macOS does not let root with Full Disk Access read data vaults and some other
 paths. The walker does not enter such a directory. The timeline keeps its
-entry record. Each module that uses the walker writes one `excluded_entry`
-record for the path. Its status record counts the path one time, in
+entry record. Each module that uses the walker, and whose route needs that
+subtree, writes one `excluded_entry` record for the path. Its status record counts the path one time, in
 `data_vaults_excluded` or `protected_by_macos_excluded`. These paths do not
 set `partial`. The rules are in
 [Paths that macOS protects](status-record.md#paths-that-macos-protects).

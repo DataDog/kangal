@@ -358,10 +358,11 @@ every item on each review of this page, per
 - warn that the automatic `all` group includes it and can produce millions of
   records and multiple gigabytes;
 - state the root plus Full Disk Access requirement and explain that denied
-  paths are coverage evidence;
+  paths are coverage evidence, except a path that macOS protects, which is an
+  `excluded_entry` ([Paths that macOS protects](../../../docs/output/status-record.md#paths-that-macos-protects));
 - show separate readable diagrams for startup-disk mount/firmlink scope and
   bounded entry/error/status streaming;
-- document `filesystem_entry`, `coverage_error`, and `collection_status`,
+- document `filesystem_entry`, `coverage_error`, `excluded_entry`, and `collection_status`,
   including every nested observation and coverage field and every status
   field that the module adds;
 - distinguish the bounded status issue sample

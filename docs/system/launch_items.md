@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + filesystem + codesign/notarization<br>
 **Default paths**: `/System/Library/LaunchDaemons`, `/System/Library/LaunchAgents`, `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`<br>
 **Source code**: `internal/modules/system/launchd.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -175,7 +175,7 @@ Plist path. On a `collection_error` record other than `dscl`, the path of the fa
 
 **Source:** Derived
 
-Why Kangal excluded the path: `absent` (the scan directory does not exist), or one of the two reasons of a path that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+Why Kangal excluded the path. It is `absent` when the scan directory does not exist. Otherwise it is one of the two reasons of a path that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
 
 ### `data.read_error`
 

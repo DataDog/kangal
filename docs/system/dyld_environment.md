@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + app `Info.plist` + shell startup files + `launchctl` environment + filesystem + codesign/notarization<br>
 **Default paths**: launchd plist paths from [Launch Items](launch_items.md). App bundles under `/Applications`, `/System/Applications`, `/System/Library/CoreServices` and `~/Applications`. Shell startup files from [Shell Startup Files](shell_startup_files.md). Live `launchctl getenv` values for known DYLD variables, in the current bootstrap and in each discovered `gui/<uid>` bootstrap<br>
 **Source code**: `internal/modules/system/dyld_environment.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 

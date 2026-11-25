@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem + code signing/Gatekeeper<br>
 **Default paths**: `/System/Library/QuickLook`, `/Library/QuickLook`, each discovered local account's `~/Library/QuickLook`<br>
 **Source code**: `internal/modules/system/quicklook_plugins.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 

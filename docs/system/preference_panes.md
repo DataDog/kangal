@@ -4,7 +4,7 @@
 **Evidence type**: Bundle files, property lists, file identity, and reported code-signing metadata<br>
 **Default paths**: `/System/Library/PreferencePanes/`, `/Library/PreferencePanes/`, and each discovered local user's `~/Library/PreferencePanes/`<br>
 **Source code**: `internal/modules/system/preference_panes.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 

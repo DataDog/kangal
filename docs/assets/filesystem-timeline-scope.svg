@@ -63,7 +63,7 @@
   <text x="790" y="516" text-anchor="middle" class="t">Fail-safe scope behavior</text>
   <text x="790" y="540" text-anchor="middle" class="s">Mount snapshot failure: stop descent at /</text>
   <text x="790" y="561" text-anchor="middle" class="s">Unverified firmlink: do not suppress its Data path</text>
-  <text x="790" y="582" text-anchor="middle" class="s">Scope problem: coverage error (absent firmlink: issue)</text>
+  <text x="790" y="582" text-anchor="middle" class="s">Absent firmlink side: issue only, not partial</text>
 
   <path d="M250 599 L250 636" class="line"/>
   <path d="M790 599 L790 636" class="line"/>

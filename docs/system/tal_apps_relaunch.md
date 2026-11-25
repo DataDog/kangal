@@ -4,7 +4,7 @@
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -211,7 +211,7 @@ Source `Path`. Only when a nonempty string. Does not prove execution. On a `coll
 
 **Source:** Kangal derivation
 
-Why Kangal excluded the path: `absent` (the ByHost directory does not exist), or one of the two reasons of a home that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+Why Kangal excluded the path. It is `absent` when the ByHost directory does not exist. Otherwise it is one of the two reasons of a home that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
 
 ### `data.read_error`
 

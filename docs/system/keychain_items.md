@@ -4,7 +4,7 @@
 **Evidence type**: Security.framework item attributes + filesystem metadata<br>
 **Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
 **Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -52,7 +52,7 @@ Kangal applies these rules at these steps:
 - The listing of a `~/Library/Keychains` directory. `data.read_error` is `list: <error>`.
 - The `lstat` of a data-protection `keychain-2.db` store. `data.read_error` is `lstat: <error>`.
 
-`path` is the path that got EPERM. For a path in a home, when Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `path` is the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
+`path` is the path that got EPERM. Sometimes Kangal cannot read the file flags of a path in a home. If the home has the `UF_DATAVAULT` flag, `path` is then the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
 
 Such a path does not set `partial`. It has no `discovery_issue` record, no `collection_error` record, no `source_issues` entry, and it does not count in `discovery_errors`. A protected home does not set `user_discovery_complete` to `false`. In all other cases, EPERM stays a discovery failure and sets `partial`.
 

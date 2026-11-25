@@ -4,7 +4,7 @@
 **Evidence type**: SQLite<br>
 **Default paths**: `/Library/Application Support/com.apple.TCC/TCC.db`, `<user home>/Library/Application Support/com.apple.TCC/TCC.db`<br>
 **Source code**: `internal/modules/system/tcc_grants.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -60,7 +60,7 @@ A home or a database that macOS protects. Kangal uses the rules in [Paths that m
 
 - The no-follow `lstat` of a home in the shared home discovery. `data.path` is the home.
 - The no-follow walk of a home before the module opens its database. `data.path` is the path that the walk error names: the home or one of its parent directories.
-- The first `lstat` of a database (stage `lstat`), or the read of a database (the stage is the failure phase, `stage`). `data.path` is the database, or the path that the error names. For a user database, `data.path` is the home when Kangal cannot read the file flags of the entry and the home has the `UF_DATAVAULT` flag.
+- The first `lstat` of a database (stage `lstat`), or the read of a database (`data.read_error` starts with `stage:`). `data.path` is the database, or the path that the error names. For a user database, `data.path` is the home when Kangal cannot read the file flags of the entry and the home has the `UF_DATAVAULT` flag.
 
 A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 

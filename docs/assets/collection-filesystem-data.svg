@@ -53,7 +53,7 @@
   <rect x="205" y="604" width="670" height="84" class="box route"/>
   <text x="540" y="633" text-anchor="middle" class="t">Apply the union of selected policies and route immediately</text>
   <text x="540" y="657" text-anchor="middle" class="s">One interest cannot hide a path from another interest that needs the subtree</text>
-  <text x="540" y="678" text-anchor="middle" class="s">Every route receives protected-path exclusions; timeline also receives coverage failures</text>
+  <text x="540" y="678" text-anchor="middle" class="s">Each route that needs the subtree gets its exclusions; timeline also gets coverage failures</text>
 
   <path d="M540 688 V706 H35 V1107" fill="none" stroke="#475569" stroke-width="2"/>
   <path d="M35 769 H65" class="line"/>

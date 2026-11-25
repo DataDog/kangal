@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -193,7 +193,7 @@ Canonical BTM file path. Kangal includes this field on parsed records. Kangal do
 
 **Source:** BTM archive or Kangal derivation
 
-Target user home. Kangal includes this field only when the target has a home, also on a BTM store `collection_error` record and on the `excluded_entry` record of a store that macOS protects.
+Target user home. Kangal includes this field only when the target has a home. It is also on a BTM store `collection_error` record. It is also on the `excluded_entry` record of a store that macOS protects.
 
 ### `data.btm_store_version`
 
