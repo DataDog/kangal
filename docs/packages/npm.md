@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -14,7 +14,7 @@ Installed npm package artifacts contain package names, versions, paths and manif
 
 ### What Kangal collects
 
-Kangal collects package candidates from global roots and structural `node_modules` paths, including nested packages. It can read manifests through package-slot symlinks without walking their target subtrees.[^pnpm-layout] Manifest dependency lists do not limit discovery.
+Kangal collects package candidates from global roots and structural `node_modules` paths, including nested packages. It also collects the package directories in a pnpm store (`node_modules/.pnpm`). It can read manifests through package-slot symlinks without walking their target subtrees.[^pnpm-layout] Manifest dependency lists do not limit discovery.
 
 ## Artifacts used
 
@@ -93,8 +93,16 @@ It also excludes `Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Publ
 `Downloads`, and `__pycache__`. It also excludes home-relative `go/pkg` trees.
 The `GOPATH` environment variable does not change these exclusions. An explicit root with final path
 component `node_modules` bypasses these home-route exclusions.
-Within an installed package, the walker prunes `.bin`, `.pnpm`, and unrelated package content. It descends only
+Within an installed package, the walker prunes `.bin` and unrelated package content. It descends only
 where npm layout can lead to another structural package slot.
+
+The walker enters the pnpm virtual store, `.pnpm`, directly below a
+`node_modules` directory.[^pnpm-layout] In the store, it enters only
+`.pnpm/<entry>/node_modules` and the hoisted `.pnpm/node_modules`. A store
+entry name is `<name>@<version>`, for example `left-pad@1.3.0` or
+`@scope+tool@1.0.0`. The package slots in these directories are normal
+candidates. The walker prunes all other store content, for example
+`.pnpm/lock.yaml` and hidden directories in the store.
 
 Interest policies remain separate. When `ide_automation` and `npm_packages` run
 together, the IDE rule can prune `node_modules` from the IDE route while the npm
@@ -119,11 +127,30 @@ It tries to validate the resolved package and read that package's manifest
 through the same safe, bounded flow. It does not enumerate the target subtree
 or a nested `node_modules` below that target. Thus, packages reachable only
 through the link target are not collected through this path. The link record
-always sets `target_packages_unexpanded=true` and `evidence_partial=true`,
-whether or not target or manifest access succeeds. The output keeps the
-original candidate path, link text, complete walker observation, and available
-resolved-target evidence. An unsafe or unavailable target adds its specific
-diagnostic; it is not silently skipped.
+sets `target_packages_unexpanded=true` and `evidence_partial=true`, whether or
+not target or manifest access succeeds. The output keeps the original candidate
+path, link text, complete walker observation, and available resolved-target
+evidence. An unsafe or unavailable target adds its specific diagnostic; it is
+not silently skipped.
+
+A link into a pnpm store is different when the walker collects the target. The
+resolved target must be a package directory in `.pnpm/<entry>/node_modules`.
+The store must be in the same walk root, and the link must be in the project
+that owns the store or in a project below it, for example a workspace package.
+The walker then collects the target and its dependencies from the store. The
+link record sets `target_pnpm_store_path` to the store and does not set
+`target_packages_unexpanded` or `evidence_partial`. A link into a different
+project's store stays partial.
+
+In the store, pnpm puts the dependencies of a package next to it as links to
+other store entries. The module writes no record for a store link when its link
+text points to a package directory of the same store. The walker collects that
+directory as its own candidate. The status record counts these links in
+`pnpm_store_links_excluded`. Each path component from the store to the target
+must be a real directory, because the walker does not follow links. Any other
+store link gets a package-slot link record with `pnpm_store_link_retained=true`.
+Examples are a link to a workspace package, a link through a linked store
+entry, a dangling link, and a link with an observation error.
 
 A non-directory direct `@scope` entry is different from a package-slot link.
 The npm parser does not open or resolve it. It emits one durable partial record
@@ -141,10 +168,20 @@ file metadata object. If the collector has no value for a reserved
 diagnostic key, the module does not mirror the source value under that name. If
 a present manifest is too large for the retained
 buffer, its complete byte length and SHA-1 remain available. The module does
-not parse an incomplete JSON prefix. Missing, unreadable, non-regular,
+not parse an incomplete JSON prefix. Unreadable, non-regular, linked,
 changed, or truncated manifests produce partial records with the
 available raw and metadata evidence. A malformed manifest keeps its full raw
-bytes, so the parse failure alone does not make the record partial. When retained manifest bytes are valid
+bytes, so the parse failure alone does not make the record partial.
+
+A directory without `package.json` sets `manifest_absent=true`. This occurs
+only when the open of `package.json` fails because the file does not exist. The
+record keeps the directory evidence, so it is not partial. Other open failures
+are read errors and make the record partial.
+
+npm requires `name` and `version` only for a package that is published.[^npm-name-version]
+A private project or an application extension can omit them. When `name` or
+`version` is not a non-empty string, the record sets `missing_identity_fields`.
+The record keeps the full parsed manifest, so it is not partial. When retained manifest bytes are valid
 UTF-8, `manifest_raw` contains readable text and `manifest_raw_encoding` is
 `utf-8`. When they are not valid UTF-8, `manifest_raw` contains base64 and the
 encoding field is `base64`. When present, `manifest_retained_bytes` counts the
@@ -163,6 +200,12 @@ entry is replaced or evicted. The parent attribution is enrichment, so a
 diagnostic does not make the child partial. The module does not keep a complete package graph, wait
 for the walk to finish, or perform a private recursive scan.
 
+The pnpm store layout does not record which package uses a store package. For
+a package directory in a store, `is_dependency` is `true` and `installed_by` is
+the name of the project that owns the store. A store directly below a global
+root gives `is_dependency=false` and an empty `installed_by`. The top-level
+links of a project show its direct dependencies.
+
 Every candidate evidence record includes the complete shared observation at
 `data.filesystem_observation`. It contains the root, unresolved candidate path,
 entry type, matched interests, link text, observation error, and all standard
@@ -174,7 +217,8 @@ filesystem did not return the value; numeric zero remains a valid value.
 ### `package`
 
 Each candidate produces one `package` record. The `discovery_role` identifies
-a package slot, a local project anchor, or a blocked scope container.
+a package slot, a local project anchor, or a blocked scope container. A pnpm
+store link to a package directory of the same store has no record.
 
 ### `collection_error`
 
@@ -191,22 +235,27 @@ This module adds:
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `candidates_count`: candidates that the module inspected.
 - `evidence_emitted`: `package` records written, partial records included.
-- `packages_emitted`: manifests with a non-empty string name and version. Valid local project manifests are included.
+- `packages_emitted`: records with a parsed manifest. Local project manifests and manifests with missing identity fields are included.
 - `anchors_emitted`: candidates with the local anchor discovery role.
 - `scope_containers_emitted`: direct scope entries that are not directories. The module does not expand them.
-- `unexpanded_package_links_emitted`: package-slot links. The parser does not list the target packages, also when it can read the target manifest.
+- `unexpanded_package_links_emitted`: package-slot links whose target packages are not collected. The parser does not list the target packages, also when it can read the target manifest.
 - `symlinks_emitted`: candidates observed as symlinks.
 - `non_regular_emitted`: candidates that the module cannot use as directories.
 - `observation_errors`: candidates with a shared-observation error.
 - `open_errors`: candidates with a directory-open error.
-- `read_errors`: candidates with a manifest-read or close error.
+- `read_errors`: candidates with a manifest-read or close error. An absent `package.json` is not a read error.
 - `manifest_unparsed_count`: manifests that are not valid JSON. The full raw manifest is in `manifest_raw`, so this count does not make the status partial.
-- `validation_errors`: manifests without a non-empty string name or version.
+- `manifests_missing_identity_count`: parsed manifests without a non-empty string `name` or `version`. The manifest is kept, so this count does not make the status partial.
+- `manifests_absent_count`: package or project directories without `package.json`. This count does not make the status partial.
 - `integrity_errors`: candidates with an integrity diagnostic.
 - `truncated_manifests_skipped`: manifests larger than the 8 MiB retained-content limit.
 - `installed_by_lookup_failed_count`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads. The attribution is enrichment, so this counter does not set `partial`.
+- `pnpm_store_packages_emitted`: package directories in a pnpm store.
+- `pnpm_store_package_links_emitted`: package-slot links whose target is a package directory in a pnpm store that the walker collects. These links are not partial.
+- `pnpm_store_links_excluded`: links in a pnpm store to a package directory of the same store. They have no record, because the walker collects the target directory.
+- `pnpm_store_retained_links_emitted`: links in a pnpm store that the module did not exclude. Each has a package-slot link record.
 
-Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
+Scope containers, package-slot links and non-regular entries are coverage boundaries by design. Each such record has `evidence_partial: true`, because the packages below it are not in the output. A link into a collected pnpm store is not a coverage boundary. A record with `evidence_partial: true` makes the status partial. Expected provider no-follow issues alone do not make the status partial.
 
 ## Data formatting
 
@@ -391,14 +440,13 @@ walker metadata is in `filesystem_observation.metadata`.
 A candidate can produce partial evidence for these conditions:
 
 - the walker observation is incomplete;
-- a package-slot link target subtree is not expanded;
+- a package-slot link target subtree is not expanded, and the target is not in a collected pnpm store;
 - a package-slot link is unsafe;
 - a candidate is not a directory;
 - a direct scope container cannot be expanded;
 - the package or manifest cannot be opened safely;
 - the manifest changes during collection;
-- the read fails;
-- required package identity is absent;
+- the read fails, for a reason other than an absent `package.json`;
 - a parent name exceeds the 4 KiB attribution limit;
 - another parent-attribution read, parse, validation, integrity, or storage
   diagnostic occurs; or
@@ -413,7 +461,8 @@ sets `evidence_partial=true` and `scope_packages_unexpanded=true`. This is a
 visible coverage boundary, not an empty scope. A package-slot link record can contain a complete target manifest, but it still
 sets `evidence_partial=true` and `target_packages_unexpanded=true`. The module
 does not list nested package names below the link target. This is a second
-explicit coverage boundary.
+explicit coverage boundary. A link into a collected pnpm store sets
+`target_pnpm_store_path` and is not partial.
 
 **collection_status conditions**
 
@@ -432,7 +481,7 @@ distinguish a clean empty result from incomplete discovery or parsing.
 
 **Source:** Decoded `package.json`
 
-Full decoded source object. JSON `null` stays `null` and produces validation errors. Kangal keeps conflicting source keys inside this container.
+Full decoded source object. JSON `null` stays `null` and sets `missing_identity_fields`. Kangal keeps conflicting source keys inside this container.
 
 ### `data.node_modules_path`
 
@@ -480,7 +529,7 @@ Original bytes kept for a truncated manifest. This number excludes base64 expans
 
 **Source:** Module candidate processing
 
-`true` when package or discovery evidence is not full. Package-slot links are always partial because the parser does not expand target packages.
+`true` when package or discovery evidence is not full. Package-slot links are partial because the parser does not expand target packages. A link into a collected pnpm store is not partial.
 
 ### `data.symlink`
 
@@ -510,7 +559,31 @@ Safely resolved package directory. Only occurs after the parser opens a package-
 
 **Source:** Module candidate processing
 
-`true` for every routed package-slot link, including failed access. The parser does not list target packages.
+`true` for a routed package-slot link, including failed access. The parser does not list target packages. Not set for a link into a collected pnpm store.
+
+### `data.target_pnpm_store_path`
+
+**Source:** Module candidate processing
+
+The pnpm store (`.pnpm` directory) that holds the resolved target of a package-slot link. The walker collects the packages in this store, so the link is not partial.
+
+### `data.pnpm_store_path`
+
+**Source:** Module candidate processing
+
+The pnpm store (`.pnpm` directory) that holds this package slot. Occurs on package directories and links in a store.
+
+### `data.pnpm_store_entry`
+
+**Source:** Module candidate processing
+
+The store entry that holds this package slot, for example `left-pad@1.3.0`. Not set for the hoisted `.pnpm/node_modules`.
+
+### `data.pnpm_store_link_retained`
+
+**Source:** Module candidate processing
+
+`true` for a link in a pnpm store that the module did not exclude. Its link text does not point, through real directories only, to a package directory of the same store. A link to a workspace package is an example. The record is a normal package-slot link record.
 
 ### `data.scope_packages_unexpanded`
 
@@ -534,7 +607,13 @@ Error from an attempt to open a candidate or project directory safely.
 
 **Source:** Module candidate processing
 
-Error from manifest access or reading. A non-regular manifest also sets this field.
+Error from manifest access or reading. A non-regular or linked manifest also sets this field. An absent `package.json` sets `manifest_absent` instead.
+
+### `data.manifest_absent`
+
+**Source:** Module candidate processing
+
+`true` when the package or project directory has no `package.json`. The record keeps the directory evidence and is not partial.
 
 ### `data.close_error`
 
@@ -590,13 +669,11 @@ The module could not read, resolve, or safely validate a package-slot link.
 
 The kept full manifest was not valid JSON. The full raw manifest is in `manifest_raw`, so this field alone does not set `evidence_partial`.
 
-### `data.validation_errors`
+### `data.missing_identity_fields`
 
 **Source:** Module candidate processing
 
-Source `name` or `version` was not a non-empty string. Kangal keeps parsed source keys in `data.manifest`.
-
-Candidates with invalid source name or version.
+The identity fields, `name` and/or `version`, that are not a non-empty string in the manifest. npm requires them only for a published package. Kangal keeps parsed source keys in `data.manifest`, so the record is not partial.
 
 ### `data.installed_by_lookup_error`
 
@@ -656,15 +733,15 @@ filesystem timestamp is available. On `collection_error`, the label is
 
 **Source:** package.json - `name`
 
-Source package name. A non-empty string is required for package validation;
-Kangal keeps other values in the output with `validation_errors`.
+Source package name. When it is not a non-empty string, Kangal keeps the value
+and adds `name` to `missing_identity_fields`.
 
 ### `data.version`
 
 **Source:** package.json - `version`
 
-Source package version. A non-empty string is required for package validation;
-Kangal keeps other values in the output with `validation_errors`.
+Source package version. When it is not a non-empty string, Kangal keeps the
+value and adds `version` to `missing_identity_fields`.
 
 ### `data.path_installed`
 
@@ -703,7 +780,8 @@ parent-manifest read. The collection-scoped cache holds at most 1,024 entries,
 and each decoded parent name can use at most 4 KiB. A larger name remains
 complete in the parent record's `data.manifest`. The child uses the parent name
 derived from its path and reports `installed_by_lookup_error`. `installed_by` is
-empty for top-level global packages.
+empty for top-level global packages. For a package directory in a pnpm store,
+`installed_by` is the project that owns the store.
 
 ### `data.dependencies`
 
@@ -932,5 +1010,6 @@ The status example is missing.
 [^npm-package-json]: [npm Docs: `package.json`](https://docs.npmjs.com/files/package.json/) — manifest fields and their semantics.
 [^npm-dependencies]: [npm Docs: Specifying dependencies and devDependencies](https://docs.npmjs.com/specifying-dependencies-and-devdependencies-in-a-package-json-file/)
 [^pnpm-layout]: [pnpm Docs: Symlinked `node_modules` structure](https://pnpm.io/symlinked-node-modules-structure)
+[^npm-name-version]: [npm Docs: package.json, `name` and `version`](https://docs.npmjs.com/cli/v11/configuring-npm/package-json#name)
 [^nvm-global]: [nvm README](https://github.com/nvm-sh/nvm) — NVM global package roots below version-specific Node directories.
 [^apple-getattrlistbulk]: [Apple XNU: `getattrlistbulk(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlistbulk.2)

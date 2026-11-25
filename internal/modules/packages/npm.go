@@ -45,6 +45,7 @@ const (
 	npmRequiredCandidateFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode
 	npmTimestampDirectory      = "directory"
 	npmTimestampObservedEntry  = "observed filesystem entry"
+	npmPNPMStoreName           = ".pnpm"
 )
 
 var (
@@ -89,10 +90,15 @@ type npmStats struct {
 	openErrors         int
 	readErrors         int
 	manifestUnparsed   int
-	validationErrors   int
+	missingIdentity    int
+	manifestAbsent     int
 	integrityErrors    int
 	truncatedManifests int
 	parentLookupFailed int
+	storePackages      int
+	storePackageLinks  int
+	storeLinksExcluded int
+	storeLinksRetained int
 }
 
 type npmOutcome struct {
@@ -108,10 +114,18 @@ type npmOutcome struct {
 	openError          bool
 	readError          bool
 	manifestUnparsed   bool
-	validationError    bool
+	missingIdentity    bool
+	manifestAbsent     bool
 	integrityError     bool
 	truncated          bool
 	parentLookupFailed bool
+	storePackage       bool
+	storePackageLink   bool
+	// storeLinkExcluded is a pnpm store link to a package directory of the
+	// same store. The walker routes that directory, so no record is written
+	// for the link.
+	storeLinkExcluded bool
+	storeLinkRetained bool
 }
 
 func (s *npmStats) apply(outcome npmOutcome) {
@@ -145,8 +159,11 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	if outcome.manifestUnparsed {
 		s.manifestUnparsed++
 	}
-	if outcome.validationError {
-		s.validationErrors++
+	if outcome.missingIdentity {
+		s.missingIdentity++
+	}
+	if outcome.manifestAbsent {
+		s.manifestAbsent++
 	}
 	if outcome.integrityError {
 		s.integrityErrors++
@@ -156,6 +173,18 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	}
 	if outcome.parentLookupFailed {
 		s.parentLookupFailed++
+	}
+	if outcome.storePackage {
+		s.storePackages++
+	}
+	if outcome.storePackageLink {
+		s.storePackageLinks++
+	}
+	if outcome.storeLinkExcluded {
+		s.storeLinksExcluded++
+	}
+	if outcome.storeLinkRetained {
+		s.storeLinksRetained++
 	}
 }
 
@@ -197,6 +226,9 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 			return err
 		}
 		stats.apply(outcome)
+		if outcome.storeLinkExcluded {
+			return nil
+		}
 		if outcome.partial {
 			log.Debug().Str("path", candidate.Path()).Msg("npm_packages: captured partial candidate evidence")
 		}
@@ -252,10 +284,15 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"open_errors", stats.openErrors},
 		{"read_errors", stats.readErrors},
 		{"manifest_unparsed_count", stats.manifestUnparsed},
-		{"validation_errors", stats.validationErrors},
+		{"manifests_missing_identity_count", stats.missingIdentity},
+		{"manifests_absent_count", stats.manifestAbsent},
 		{"integrity_errors", stats.integrityErrors},
 		{"truncated_manifests_skipped", stats.truncatedManifests},
 		{"installed_by_lookup_failed_count", stats.parentLookupFailed},
+		{"pnpm_store_packages_emitted", stats.storePackages},
+		{"pnpm_store_package_links_emitted", stats.storePackageLinks},
+		{"pnpm_store_links_excluded", stats.storeLinksExcluded},
+		{"pnpm_store_retained_links_emitted", stats.storeLinksRetained},
 	} {
 		st.Add(counter.name, counter.value)
 	}
@@ -380,21 +417,41 @@ func inspectNPMCandidate(
 	} else {
 		data["discovery_role"] = "package_directory"
 	}
+	store, inStore := npmStore{}, false
+	if !anchor {
+		store, inStore = npmPNPMStoreLocation(candidate.Path())
+	}
+	if inStore {
+		data["pnpm_store_path"] = store.path
+		if store.entry != "" {
+			data["pnpm_store_entry"] = store.entry
+		}
+	}
 	if npmIsNonDirectoryScopeContainer(candidate) {
 		return npmScopeContainerOutcome(candidate, hostname, data, outcome), nil
 	}
-	if !anchor && candidate.Type()&fs.ModeSymlink != 0 {
-		data["target_packages_unexpanded"] = true
-		data["evidence_partial"] = true
-		outcome.unexpandedPkgLink = true
-		outcome.partial = true
+	linkSlot := !anchor && candidate.Type()&fs.ModeSymlink != 0
+	// A store package directory counts also when a later step fails.
+	outcome.storePackage = inStore && !linkSlot
+	if linkSlot && inStore {
+		if candidate.ObservationError() == "" && npmStoreLinkTargetsStorePackage(candidate, store) {
+			return npmOutcome{storeLinkExcluded: true}, nil
+		}
+		data["pnpm_store_link_retained"] = true
+		outcome.storeLinkRetained = true
 	}
 	if !candidate.Metadata().Has(npmRequiredCandidateFields) {
 		outcome.observationError = true
+		if linkSlot {
+			npmMarkTargetUnexpanded(data, &outcome)
+		}
 		return npmPlaceholder(candidate, hostname, data, outcome, "observation_error", npmIncompleteObservationError(candidate)), nil
 	}
 
 	access, field, err := openNPMPackageCandidate(candidate, anchor)
+	if linkSlot && (err != nil || !npmRecordLinkTargetStore(candidate, access.resolvedTargetPath, data, &outcome)) {
+		npmMarkTargetUnexpanded(data, &outcome)
+	}
 	if err != nil {
 		switch field {
 		case "integrity_error":
@@ -450,7 +507,12 @@ func inspectNPMCandidate(
 		data["evidence_partial"] = true
 		outcome.partial, outcome.truncated = true, true
 	}
-	if readErr != nil {
+	if readResult.absent {
+		// The package directory has no package.json. Nothing is lost: the
+		// record keeps the directory evidence.
+		data["manifest_absent"] = true
+		outcome.manifestAbsent = true
+	} else if readErr != nil {
 		data["read_error"] = readErr.Error()
 		addNPMManifestRaw(data, readResult.retained)
 		data["evidence_partial"] = true
@@ -501,18 +563,21 @@ func inspectNPMCandidate(
 			addNPMManifestData(data, raw)
 			name, nameOK := raw["name"].(string)
 			version, versionOK := raw["version"].(string)
-			var validation []string
+			// npm requires name and version only for a published package. A
+			// private project or an application bundle can omit them. The
+			// manifest is kept in full, so this is not partial evidence.
+			var missing []string
 			if !nameOK || name == "" {
-				validation = append(validation, "package name is missing or is not a non-empty string")
+				missing = append(missing, "name")
 			}
 			if !versionOK || version == "" {
-				validation = append(validation, "package version is missing or is not a non-empty string")
+				missing = append(missing, "version")
 			}
-			if len(validation) > 0 {
-				data["validation_errors"] = validation
-				data["evidence_partial"] = true
-				outcome.partial, outcome.validationError = true, true
-			} else {
+			if len(missing) > 0 {
+				data["missing_identity_fields"] = missing
+				outcome.missingIdentity = true
+			}
+			if nameOK && name != "" {
 				var cacheErr error
 				if outcome.integrityError {
 					cacheErr = fmt.Errorf("parent package candidate %q failed integrity validation", access.displayPath)
@@ -524,12 +589,118 @@ func inspectNPMCandidate(
 					name,
 					cacheErr,
 				)
-				outcome.packageRecord = true
 			}
+			outcome.packageRecord = true
 		}
 	}
 	outcome.record = npmRecord(hostname, username, access.displayPath, access.directoryBefore, true, true, npmTimestampDirectory, data)
 	return outcome, nil
+}
+
+// npmMarkTargetUnexpanded marks a package link whose target subtree the
+// walker does not route.
+func npmMarkTargetUnexpanded(data map[string]any, outcome *npmOutcome) {
+	data["target_packages_unexpanded"] = true
+	data["evidence_partial"] = true
+	outcome.unexpandedPkgLink = true
+	outcome.partial = true
+}
+
+// npmStore is the pnpm virtual store that holds a package slot: path is the
+// .pnpm directory, and entry is the store entry (for example
+// "left-pad@1.3.0"). entry is empty for the hoisted .pnpm/node_modules.
+type npmStore struct {
+	path  string
+	entry string
+}
+
+// npmPNPMStoreLocation reports the pnpm store of a package slot path:
+// <node_modules>/.pnpm/<entry>/node_modules/<slot> or
+// <node_modules>/.pnpm/node_modules/<slot>, where <slot> is a name or
+// @scope/name. It accepts only the names that the walker routes: a slot name
+// or store entry that starts with "." is pruned. It is lexical and makes no
+// system call.
+func npmPNPMStoreLocation(path string) (npmStore, bool) {
+	if name := filepath.Base(path); name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "@") {
+		return npmStore{}, false
+	}
+	slotParent := filepath.Dir(path)
+	if scope := filepath.Base(slotParent); strings.HasPrefix(scope, "@") {
+		if len(scope) < 2 {
+			return npmStore{}, false
+		}
+		slotParent = filepath.Dir(slotParent)
+	}
+	if filepath.Base(slotParent) != "node_modules" {
+		return npmStore{}, false
+	}
+	parent := filepath.Dir(slotParent)
+	if filepath.Base(parent) == npmPNPMStoreName && filepath.Base(filepath.Dir(parent)) == "node_modules" {
+		return npmStore{path: parent}, true
+	}
+	storePath := filepath.Dir(parent)
+	if filepath.Base(storePath) == npmPNPMStoreName && filepath.Base(filepath.Dir(storePath)) == "node_modules" &&
+		!strings.HasPrefix(filepath.Base(parent), ".") {
+		return npmStore{path: storePath, entry: filepath.Base(parent)}, true
+	}
+	return npmStore{}, false
+}
+
+// npmStoreLinkTargetsStorePackage reports whether a link in a pnpm store
+// points, by its link text, at a package directory of a store entry in the
+// same store. The walker routes that directory as its own candidate. An
+// lstat of each path component below the store confirms that every one is a
+// real directory: the walker does not follow a symlinked store entry, and a
+// dangling link has no target. Such a link is kept as a record.
+func npmStoreLinkTargetsStorePackage(candidate collection.FilesystemCandidate, store npmStore) bool {
+	target := candidate.SymlinkTarget()
+	if target == "" {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(candidate.Path()), target)
+	}
+	target = filepath.Clean(target)
+	targetStore, ok := npmPNPMStoreLocation(target)
+	if !ok || targetStore.path != store.path || targetStore.entry == "" {
+		return false
+	}
+	relative, err := filepath.Rel(store.path, target)
+	if err != nil {
+		return false
+	}
+	path := store.path
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		path = filepath.Join(path, part)
+		var stat unix.Stat_t
+		if err := npmLstat(path, &stat); err != nil || uint32(stat.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFDIR) {
+			return false
+		}
+	}
+	return true
+}
+
+// npmRecordLinkTargetStore reports whether the resolved target of a package
+// link is a package directory in a pnpm store that the walker routes: the
+// store of the project that holds the link, or of an ancestor project (a
+// workspace root), inside the same walk root. It then records the store.
+func npmRecordLinkTargetStore(candidate collection.FilesystemCandidate, resolved string, data map[string]any, outcome *npmOutcome) bool {
+	store, ok := npmPNPMStoreLocation(resolved)
+	if !ok || store.entry == "" {
+		return false
+	}
+	storeNodeModules := filepath.Dir(store.path)
+	project := filepath.Dir(storeNodeModules)
+	if !npmPathWithin(storeNodeModules, candidate.Root()) || !npmPathWithin(candidate.Path(), project) {
+		return false
+	}
+	data["target_pnpm_store_path"] = store.path
+	outcome.storePackageLink = true
+	return true
+}
+
+func npmPathWithin(path, directory string) bool {
+	return path == directory || strings.HasPrefix(path, directory+string(filepath.Separator))
 }
 
 func npmIsNonDirectoryScopeContainer(candidate collection.FilesystemCandidate) bool {
@@ -692,12 +863,15 @@ type npmManifestReadResult struct {
 	bytesRead int64
 	sha1      string
 	truncated bool
+	// absent is true when the open of package.json failed with ENOENT.
+	absent bool
 }
 
 func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadResult, collection.FileIdentity, collection.FileIdentity, error) {
 	var result npmManifestReadResult
 	fd, err := unix.Openat(int(directory.Fd()), npmManifestName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
+		result.absent = errors.Is(err, unix.ENOENT)
 		return result, collection.FileIdentity{}, collection.FileIdentity{}, fmt.Errorf("open package.json relative to package directory: %w", err)
 	}
 	manifest := os.NewFile(uintptr(fd), npmManifestName)
@@ -952,6 +1126,12 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"close_error",
 		"parse_error",
 		"validation_errors",
+		"missing_identity_fields",
+		"manifest_absent",
+		"pnpm_store_path",
+		"pnpm_store_entry",
+		"pnpm_store_link_retained",
+		"target_pnpm_store_path",
 		"integrity_error",
 		"integrity_issues":
 		return true
@@ -963,6 +1143,15 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 func npmDependencyContext(candidate collection.FilesystemCandidate, anchor bool) (bool, string) {
 	if anchor {
 		return false, ""
+	}
+	if store, ok := npmPNPMStoreLocation(candidate.Path()); ok {
+		// pnpm does not record which package depends on a store package.
+		// installed_by is the project that owns the store.
+		storeNodeModules := filepath.Dir(store.path)
+		if storeNodeModules == candidate.Root() {
+			return false, ""
+		}
+		return true, filepath.Dir(storeNodeModules)
 	}
 	relative, err := filepath.Rel(candidate.Root(), candidate.Path())
 	if err == nil && filepath.Base(candidate.Root()) == "node_modules" {

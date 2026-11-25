@@ -93,7 +93,8 @@ When changing this contract, test at least:
   and does not parse manifests in the provider;
 - npm parsing is bounded and order-independent, emits the full walker
   observation and lowercase SHA-1, uses explicit safe package-link target
-  manifest handling, marks the unexpanded target subtree as partial, leaves
+  manifest handling, marks the unexpanded target subtree as partial unless
+  the target is in a routed pnpm store, leaves
   blocked scope containers unresolved, retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with

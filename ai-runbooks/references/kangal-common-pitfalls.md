@@ -241,7 +241,8 @@ in this runtime review reference.
   handling that retains the original observation. Attempt only its target
   manifest. Mark every routed package link partial with
   `target_packages_unexpanded=true`, and count it in
-  `unexpanded_package_links_emitted`; do not privately walk the target subtree.
+  `unexpanded_package_links_emitted`, unless its target is in a pnpm store
+  that the walker routes; do not privately walk the target subtree.
   Match npm local
   `node_modules` anchors and structural package slots without parsing manifests
   in the provider. Route a non-directory direct scope container once, but do not

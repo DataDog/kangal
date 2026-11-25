@@ -1167,7 +1167,7 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 		slot := parts[lastNodeModules+1 : index+1]
 		switch len(slot) {
 		case 1:
-			if filesystemNPMScopeName(part) || filesystemNPMRegularPackageName(part) {
+			if filesystemNPMScopeName(part) || filesystemNPMRegularPackageName(part) || part == filesystemNPMPNPMStoreName {
 				continue
 			}
 			return false
@@ -1176,12 +1176,17 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 				continue
 			}
 			if !filesystemNPMScopeName(slot[0]) && part == "node_modules" {
+				// <package>/node_modules, or the hoisted .pnpm/node_modules.
 				lastNodeModules = index
+				continue
+			}
+			if slot[0] == filesystemNPMPNPMStoreName && part != "" && !strings.HasPrefix(part, ".") {
+				// A pnpm store entry, such as .pnpm/<name>@<version>.
 				continue
 			}
 			return false
 		case 3:
-			if filesystemNPMScopeName(slot[0]) && part == "node_modules" {
+			if (filesystemNPMScopeName(slot[0]) || slot[0] == filesystemNPMPNPMStoreName) && part == "node_modules" {
 				lastNodeModules = index
 				continue
 			}
@@ -1207,6 +1212,11 @@ func filesystemNPMPathParts(root, path string) ([]string, bool) {
 	}
 	return parts, true
 }
+
+// filesystemNPMPNPMStoreName is the pnpm virtual store directory directly
+// under a node_modules directory. The npm route enters only its
+// <entry>/node_modules package slots and its hoisted node_modules.
+const filesystemNPMPNPMStoreName = ".pnpm"
 
 func filesystemNPMScopeName(name string) bool {
 	return strings.HasPrefix(name, "@") && len(name) > 1

@@ -166,7 +166,10 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "plain", "lib", "ignored.js"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "plain", "node_modules", "nested", "package.json"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "@scope", "scoped", "package.json"))
-	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "hidden", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "lock.yaml"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg", "lib", "ignored.js"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", ".hidden", "node_modules", "ignored", "package.json"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "bad-slot"))
 	if err := os.Symlink("plain", filepath.Join(root, "project", "node_modules", "linked-slot")); err != nil {
 		t.Fatalf("Symlink(linked-slot) error = %v", err)
@@ -224,6 +227,7 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 
 	wantNPM := []string{
 		filepath.Join(root, "project", "node_modules"),
+		filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg"),
 		filepath.Join(root, "project", "node_modules", "@scope", "scoped"),
 		filepath.Join(root, "project", "node_modules", "bad-slot"),
 		filepath.Join(root, "project", "node_modules", "linked-slot"),
@@ -1041,7 +1045,19 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "nested package", path: filepath.Join(root, "project", "node_modules", "plain", "node_modules", "child"), entryType: fs.ModeDir, match: true, descend: true},
 		{name: "package content pruned", path: filepath.Join(root, "project", "node_modules", "plain", "lib"), entryType: fs.ModeDir},
 		{name: "bin store pruned", path: filepath.Join(root, "project", "node_modules", ".bin"), entryType: fs.ModeDir},
-		{name: "pnpm store pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm"), entryType: fs.ModeDir},
+		{name: "pnpm store is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store entry is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm scoped store entry is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "@scope+tool@2.0.0"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store entry node_modules is not routed", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "left-pad"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm store dependency link", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "dep"), entryType: fs.ModeSymlink, match: true, descend: true},
+		{name: "pnpm store scoped package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "@scope+tool@2.0.0", "node_modules", "@scope", "tool"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm hoisted link", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules", "dep"), entryType: fs.ModeSymlink, match: true, descend: true},
+		{name: "pnpm store package content pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "left-pad", "lib"), entryType: fs.ModeDir},
+		{name: "pnpm store entry content pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "other"), entryType: fs.ModeDir},
+		{name: "pnpm store hidden entry pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", ".cache"), entryType: fs.ModeDir},
+		{name: "pnpm store lock file is not routed", path: filepath.Join(root, "project", "node_modules", ".pnpm", "lock.yaml"), entryType: 0, descend: true},
+		{name: "pnpm store outside node_modules pruned", path: filepath.Join(root, ".pnpm"), entryType: fs.ModeDir},
 		{name: "hidden local directory pruned", path: filepath.Join(root, ".cache"), entryType: fs.ModeDir},
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
