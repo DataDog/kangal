@@ -112,7 +112,7 @@ A file that Kangal cannot read or decode increases `search_list_errors`, which s
 Kangal and Security.framework can give different lists in these conditions:
 
 - **Symbolic link:** Security.framework follows a symbolic link to the file or to a folder in its path. Kangal uses no configured entry from that file.
-- **File that does not decode, or a path component that is a file:** Security.framework uses its default list. Kangal uses no configured entry for that user.
+- **File that does not decode, or a file at a folder position in the path:** Security.framework uses its default list. Kangal uses no configured entry for that user.
 - **File larger than the read limit:** Kangal does not decode the file and uses no configured entry from it. The list of Security.framework can contain entries from that file.
 - **GUID text:** Security.framework also accepts some GUID text that is not canonical, for example a `+` sign, a `0x` prefix, or no hyphen between the last two groups. Kangal lists these entries in `invalid_entries` and does not use them.
 - **Symbolic links in entry paths:** Security.framework shows the path after it resolves symbolic links, for example `/private/tmp/a.keychain` for `/tmp/a.keychain`. Kangal keeps the configured path in `resolved_path`. The item records of the store give the resolved file.
@@ -157,7 +157,7 @@ Original store path, not the snapshot. On `search_list` records: the path of `co
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: true when the preferences file exists, also as a symbolic link. It is false when the file, or a folder in its path, does not exist. Then `missing_component_path` gives the first path that does not exist. The record does not have this field when Kangal cannot tell. Examples are a folder in the path that is a symbolic link, and a path component that is a file, for example `~/Library/Preferences`.
+On `search_list` records: true when the preferences file exists, also as a symbolic link. It is false when the file, or a folder in its path, does not exist. Then `missing_component_path` gives the first path that does not exist. The record does not have this field when Kangal cannot tell. Examples are a folder in the path that is a symbolic link, and a file at a folder position, such as a file at `~/Library/Preferences`.
 
 ### `data.missing_component_path`
 
@@ -169,37 +169,37 @@ On `search_list` records with `preferences_present: false`: the first path, from
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the decoded root dictionary with all source keys, for example `DLDBSearchList` and `DefaultKeychain`, and unknown keys. A value that JSON cannot hold is a stand-in: a data value is base64 text, and a NaN or infinite real is text. A date is RFC 3339 text in UTC. `preferences_values` describes each stand-in, and each date outside years 0–9999. The record does not have this field when the file is absent, when Kangal cannot read or decode the file, or when the file is larger than the read limit.
+On `search_list` records: the decoded root dictionary with all source keys, for example `DLDBSearchList` and `DefaultKeychain`, and unknown keys. A value that JSON cannot hold is a stand-in: a data value is base64 text, and a NaN or infinite real is text. A date is text in the RFC 3339 form, in UTC. `preferences_values` describes each stand-in, and each date outside years 0–9999. The record does not have this field when the file is absent or larger than the read limit. It also does not have it when Kangal cannot read or decode the file.
 
 ### `data.preferences_values`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: a map from the JSON Pointer of each stand-in value in `preferences` to its details (`value_type`, and `sha1` and `original_length` for bytes, or `error`). Present only when `preferences` has a stand-in value.
+On `search_list` records: a map from the JSON Pointer of each stand-in value in `preferences` to its details (`value_type`, and `sha1` and `original_length` for bytes, or `error`). The record has this field only when `preferences` has a stand-in value.
 
 ### `data.preferences_sha1`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the SHA-1 of the whole file. The record does not have this field after a read failure. It has `preferences_prefix_sha1` instead.
+On `search_list` records: the SHA-1 of the whole file. The record does not have this field after a read failure. After a failure while Kangal reads the open file, it has `preferences_prefix_sha1` instead.
 
 ### `data.preferences_prefix_sha1`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records after a read failure: the SHA-1 of the bytes that Kangal kept, at most the read limit. It is not the SHA-1 of the whole file.
+On `search_list` records after a failure while Kangal reads the open file: the SHA-1 of the bytes that Kangal kept (no more than the read limit). It is not the SHA-1 of the whole file.
 
 ### `data.preferences_original_length`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the length of the whole file in bytes, as Kangal read it. The record does not have this field after a read failure. Then `file.logical_size` gives the size from `fstat`.
+On `search_list` records: the length of the whole file in bytes, as Kangal read it. The record does not have this field after a read failure. After a failure while Kangal reads the open file, `file.logical_size` gives the size from `fstat`.
 
 ### `data.preferences_base64`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records: the bytes that Kangal read, base64-encoded. Present when the file does not decode, when a read fails, when the file is larger than the read limit, or when `plist_normalized` is true.
+On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, when a read fails, when the file is larger than the read limit, or when `plist_normalized` is true.
 
 ### `data.parse_error`
 
@@ -220,13 +220,13 @@ On `search_list` records: true when the file decoded only after Kangal repaired 
 On `search_list` records: true when the record keeps only part of the file, with `evidence_partial: true`. This occurs in two conditions:
 
 - The file is larger than the read limit of 8 MiB. `preferences_base64` has the first 8 MiB, and `skip_reason` gives the limit. `preferences_sha1` and `preferences_original_length` describe the whole file. Kangal does not decode the file. The record has no `read_error`, because the read was complete.
-- A read fails. `preferences_base64` has the bytes that Kangal kept, at most the read limit, and `preferences_prefix_sha1` is their SHA-1. The record has `read_error`. When the file is also larger than the read limit, the record also has `skip_reason` and `preferences_file_size`.
+- A read fails. `preferences_base64` has the bytes that Kangal kept (no more than the read limit), and `preferences_prefix_sha1` is their SHA-1. The record has `read_error`. When Kangal read more than the read limit before the failure, the record also has `skip_reason` and `preferences_file_size`.
 
 ### `data.preferences_file_size`
 
 **Source:** `com.apple.security.plist`
 
-On `search_list` records for a file larger than the read limit: the file size in bytes from `fstat`. `preferences_original_length` is the number of bytes that Kangal read and hashed. The two values are different only when the file changed during the read.
+On `search_list` records for a file larger than the read limit: the file size in bytes from `fstat`. `preferences_original_length` is the number of bytes that Kangal read and hashed. The two values are different only when the file changed during the read. After a read failure, the record does not have `preferences_original_length`.
 
 ### `data.skip_reason`
 
@@ -667,7 +667,7 @@ Structured directory discovery and fallback coverage result.
 
 **Source:** Security.framework attributes or source-store observation
 
-Users whose search-list preferences Kangal tried to read. When the run is cancelled, the count stops at the last `search_list` record that Kangal wrote, so it can be lower than the number of files that Kangal read.
+Users whose search-list preferences Kangal tried to read. When the run is cancelled, the count stops at the user that Kangal was then processing. It includes that user, also when Kangal wrote no `search_list` record for that user.
 
 ### `data.search_lists_succeeded_count`
 
