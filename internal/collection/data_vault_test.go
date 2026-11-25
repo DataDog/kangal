@@ -170,3 +170,51 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 		}
 	}
 }
+
+// MacOSProtectionAt names the denied path of the *fs.PathError, names a
+// data-vault home when the flags of the denied entry are unknown, keeps a
+// failed listing (readdir) as a failure, and does not classify after a
+// cancellation.
+func TestMacOSProtectionAt(t *testing.T) {
+	home := "/Users/a"
+	dir := home + "/Library/X"
+	open := &fs.PathError{Op: "open", Path: dir, Err: syscall.EPERM}
+	root := func() bool { return true }
+	noRoot := func() bool { return false }
+	flagsBy := func(byPath map[string]uint32) func(context.Context, string) (uint32, error) {
+		return func(_ context.Context, path string) (uint32, error) {
+			if flags, ok := byPath[path]; ok {
+				return flags, nil
+			}
+			return 0, errors.New("fixture: no listing")
+		}
+	}
+	cancelled, cancel := context.WithCancelCause(t.Context())
+	cancel(errors.New("fixture stop"))
+	for _, tc := range []struct {
+		name       string
+		ctx        context.Context
+		err        error
+		path, home string
+		flags      map[string]uint32
+		rootFDA    func() bool
+		wantOK     bool
+		wantDenied string
+		wantVault  bool
+	}{
+		{name: "data vault at the PathError path", ctx: t.Context(), err: fmt.Errorf("list: %w", open), path: "/other", flags: map[string]uint32{dir: UFDataVault}, rootFDA: noRoot, wantOK: true, wantDenied: dir, wantVault: true},
+		{name: "relative PathError path keeps path", ctx: t.Context(), err: &fs.PathError{Op: "open", Path: "X", Err: syscall.EPERM}, path: dir, flags: map[string]uint32{dir: 0}, rootFDA: root, wantOK: true, wantDenied: dir},
+		{name: "flags unknown, data-vault home", ctx: t.Context(), err: open, path: dir, home: home, flags: map[string]uint32{home: UFDataVault}, rootFDA: noRoot, wantOK: true, wantDenied: home, wantVault: true},
+		{name: "flags unknown, home without the flag, no root", ctx: t.Context(), err: open, path: dir, home: home, flags: map[string]uint32{home: 0}, rootFDA: noRoot, wantDenied: dir},
+		{name: "flags unknown, no home, root with Full Disk Access", ctx: t.Context(), err: open, path: dir, rootFDA: root, wantOK: true, wantDenied: dir},
+		{name: "readdir stays a failure", ctx: t.Context(), err: &fs.PathError{Op: "readdir", Path: dir, Err: syscall.EPERM}, path: dir, flags: map[string]uint32{dir: UFDataVault}, rootFDA: root, wantDenied: dir},
+		{name: "cancelled", ctx: cancelled, err: open, path: dir, flags: map[string]uint32{dir: UFDataVault}, rootFDA: root, wantDenied: dir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			protection, denied, ok := MacOSProtectionAt(tc.ctx, tc.err, tc.path, tc.home, flagsBy(tc.flags), tc.rootFDA)
+			if ok != tc.wantOK || denied != tc.wantDenied || protection.DataVault() != tc.wantVault {
+				t.Fatalf("MacOSProtectionAt = %+v, %q, %v; want ok %v, denied %q, data vault %v", protection, denied, ok, tc.wantOK, tc.wantDenied, tc.wantVault)
+			}
+		})
+	}
+}

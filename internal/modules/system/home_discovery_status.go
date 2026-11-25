@@ -8,9 +8,7 @@ package system
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -66,53 +64,16 @@ func excludeProtectedHomes(st *collection.Status, issues []dsclDiscoveryIssue) e
 }
 
 // macOSProtection applies the macOS protected-path rule
-// (collection.MacOSProtectionFor) to err, the error of a read of path. The
-// denied path is the path of the *fs.PathError in err when it is absolute,
-// for example an ancestor that a no-follow walk opened, otherwise path.
-// entryFlags reads the flags of the denied entry in the listing of its
-// parent. entryFlags and rootWithFullDiskAccess run only for EPERM. The
-// result has the denied path.
+// (collection.MacOSProtectionAt) to err, the error of a read of path that
+// is not below a known home. The result has the denied path.
 func macOSProtection(ctx context.Context, err error, path string, entryFlags func(context.Context, string) (uint32, error), rootWithFullDiskAccess func() bool) (collection.MacOSProtection, string, bool) {
-	denied := path
-	// After a cancellation the flags lookup fails with the cause: do not
-	// classify the path.
-	if context.Cause(ctx) != nil {
-		return collection.MacOSProtection{}, denied, false
-	}
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) {
-		// A listing that failed after the open loses entries that the
-		// module had read: it stays a failure, as in the walker. On darwin
-		// os.File.ReadDir names this step "readdir" (os/dir_darwin.go).
-		if pathErr.Op == "readdir" {
-			return collection.MacOSProtection{}, denied, false
-		}
-		if filepath.IsAbs(pathErr.Path) {
-			denied = pathErr.Path
-		}
-	}
-	protection, ok := collection.MacOSProtectionFor(err, func() (uint32, error) {
-		return entryFlags(ctx, denied)
-	}, rootWithFullDiskAccess)
-	return protection, denied, ok
+	return collection.MacOSProtectionAt(ctx, err, path, "", entryFlags, rootWithFullDiskAccess)
 }
 
-// macOSProtectionBelow is macOSProtection for a path below home. When
-// Kangal cannot read the flags of the denied entry, for example because its
-// parent directory is in a data vault, and home has the UF_DATAVAULT flag,
-// the denied path is home: the EPERM comes from the home. An empty home is
-// no home.
+// macOSProtectionBelow is macOSProtection for a path below home
+// (collection.MacOSProtectionAt). An empty home is no home.
 func macOSProtectionBelow(ctx context.Context, err error, path, home string, entryFlags func(context.Context, string) (uint32, error), rootWithFullDiskAccess func() bool) (collection.MacOSProtection, string, bool) {
-	protection, denied, ok := macOSProtection(ctx, err, path, entryFlags, rootWithFullDiskAccess)
-	if protection.FlagsError == "" || home == "" || denied == home {
-		return protection, denied, ok
-	}
-	if homeProtection, homeOK := collection.MacOSProtectionFor(err, func() (uint32, error) {
-		return entryFlags(ctx, home)
-	}, func() bool { return false }); homeOK && homeProtection.DataVault() {
-		return homeProtection, home, true
-	}
-	return protection, denied, ok
+	return collection.MacOSProtectionAt(ctx, err, path, home, entryFlags, rootWithFullDiskAccess)
 }
 
 // emitHomeDiscoveryFailures records each failed discovery source with
