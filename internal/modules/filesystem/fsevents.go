@@ -108,6 +108,10 @@ type collector struct {
 	st         *collection.Status
 	stats      collectionStats
 	seenStores map[fileID]seenStore
+	// eventFlags holds the decoded event_flags object per flags value,
+	// because journals repeat a few flags values. Records share the map and
+	// do not change it.
+	eventFlags map[uint32]map[string]any
 }
 
 type fileID struct {
@@ -201,6 +205,7 @@ func newCollector(snapshot collection.Snapshot, emit func(types.Record) error) *
 			CollectedAt:  collectedAt,
 		}, emit),
 		seenStores: make(map[fileID]seenStore),
+		eventFlags: make(map[uint32]map[string]any),
 	}
 }
 
@@ -716,6 +721,7 @@ func (c *collector) parseJournal(ctx context.Context, store *storeInfo, journal 
 	c.stats.dateAnchors += len(anchors)
 
 	// Only the collection pass contributes emitted page and event counts.
+	var estimate approximateTimeMemo
 	return parseGZIPDLS(ctx, io.NewSectionReader(source, 0, journal.Meta.Size), parserCallbacks{
 		OnMember: func(member *parsedGZIPMember) error {
 			c.stats.gzipMembers++
@@ -727,7 +733,7 @@ func (c *collector) parseJournal(ctx context.Context, store *storeInfo, journal 
 		},
 		OnEvent: func(event *parsedEvent) error {
 			c.stats.events++
-			return c.emitFSEvent(store, journal, event, anchors)
+			return c.emitFSEvent(store, journal, event, anchors, &estimate)
 		},
 		OnIssue: func(issue parseIssue) error {
 			return c.recordParseIssue(store, journal, issue, "event_collection", source)
@@ -769,8 +775,12 @@ func (c *collector) emitGZIPMember(store *storeInfo, journal *journalInfo, membe
 		"source journal modification time (not FSEvent occurrence time)", data)
 }
 
-func (c *collector) emitFSEvent(store *storeInfo, journal *journalInfo, event *parsedEvent, anchors []dateAnchor) error {
-	flags := decodeEventFlags(event.Flags)
+func (c *collector) emitFSEvent(store *storeInfo, journal *journalInfo, event *parsedEvent, anchors []dateAnchor, estimate *approximateTimeMemo) error {
+	flags, ok := c.eventFlags[event.Flags]
+	if !ok {
+		flags = decodeEventFlags(event.Flags)
+		c.eventFlags[event.Flags] = flags
+	}
 	data := map[string]any{
 		"record_kind": "fsevent",
 		"volume_root": store.VolumeRoot,
@@ -785,7 +795,7 @@ func (c *collector) emitFSEvent(store *storeInfo, journal *journalInfo, event *p
 		"event_id_hex":     hexPadded64(event.EventID),
 		"path":             event.Path,
 		"event_flags":      flags,
-		"approximate_time": approximateTime(event.EventID, anchors, journal.Meta.ModTime),
+		"approximate_time": estimate.get(event.EventID, anchors, journal.Meta.ModTime),
 	}
 	// The map value is a boxed uint32; comparing against a bare 0 would compare
 	// against an int and never match.
@@ -1586,17 +1596,35 @@ func anchorRange(lower, upper dateAnchor) (time.Time, time.Time, bool) {
 	return start, end, conflicts
 }
 
-func approximateTime(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
-	fallbackDate := dateOnly(fallback)
-	lower := dateAnchor{EventID: eventID, Date: fallbackDate, Method: "current_journal_mtime"}
-	upper := lower
-	lowerFound := false
-	upperFound := false
+// approximateTimeMemo keeps the last approximate_time object of one journal
+// pass. The object depends only on the anchor position of the event ID, and
+// consecutive events usually have the same position. Records share the map and
+// do not change it.
+type approximateTimeMemo struct {
+	idx   int
+	exact bool
+	value map[string]any
+}
 
-	// anchors is sorted ascending by EventID and unique per EventID (see
-	// normalizeDateAnchors), so the bounding anchors can be binary-searched
-	// instead of scanned; this runs once per emitted event.
-	idx, exact := slices.BinarySearchFunc(anchors, eventID, func(a dateAnchor, id uint64) int {
+// get returns approximateTime(eventID, anchors, fallback). Every call of one
+// memo must use the same anchors and fallback.
+func (m *approximateTimeMemo) get(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
+	idx, exact := anchorPosition(eventID, anchors)
+	if m.value == nil || m.idx != idx || m.exact != exact {
+		*m = approximateTimeMemo{idx: idx, exact: exact, value: approximateTimeAt(idx, exact, anchors, fallback)}
+	}
+	return m.value
+}
+
+func approximateTime(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
+	idx, exact := anchorPosition(eventID, anchors)
+	return approximateTimeAt(idx, exact, anchors, fallback)
+}
+
+// anchorPosition binary-searches the anchors for eventID. anchors is sorted
+// ascending by EventID and unique per EventID (see normalizeDateAnchors).
+func anchorPosition(eventID uint64, anchors []dateAnchor) (int, bool) {
+	return slices.BinarySearchFunc(anchors, eventID, func(a dateAnchor, id uint64) int {
 		switch {
 		case a.EventID < id:
 			return -1
@@ -1606,6 +1634,15 @@ func approximateTime(eventID uint64, anchors []dateAnchor, fallback time.Time) m
 			return 0
 		}
 	})
+}
+
+// approximateTimeAt builds the approximate_time object for the anchor
+// position that anchorPosition returns.
+func approximateTimeAt(idx int, exact bool, anchors []dateAnchor, fallback time.Time) map[string]any {
+	lower := dateAnchor{Date: dateOnly(fallback), Method: "current_journal_mtime"}
+	upper := lower
+	lowerFound := false
+	upperFound := false
 	if idx < len(anchors) {
 		upper = anchors[idx]
 		upperFound = true
