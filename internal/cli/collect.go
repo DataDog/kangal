@@ -194,10 +194,10 @@ var collectCmd = &cobra.Command{
 			log.Error().Err(startedWriteErr).Msg("failed to write or flush started manifest")
 		}
 
-		// Writer goroutine for module records. Counts reflect records that
-		// were actually written, not merely emitted — a failed write does not
-		// increment the count, so the manifest's total_records is a
-		// delivered-records figure rather than an attempted-records figure.
+		// Writer goroutine for module records. Counts include only the records
+		// that the writer accepted. A failed write does not increment the
+		// count. Thus the manifest's total_records counts accepted records,
+		// not attempted records.
 		recordsCh := make(chan types.Record, 1024)
 		done := make(chan struct{})
 		var writeErr error

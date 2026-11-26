@@ -170,7 +170,7 @@ to stdout.
 
 ## Output writer
 
-After a TCP write times out, the writer stays failed and the drain stops
+After a TCP write or flush times out, the writer stays failed and the drain stops
 writing. In multi-file mode, the writer archives on Close, after the final
 manifest. The writer controls routing and child-writer closure. The debug log
 uses the same writer. `collect` sends each log line, at every level, to a
