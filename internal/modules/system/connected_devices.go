@@ -35,6 +35,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -622,7 +623,7 @@ outer:
 }
 
 func readDisplayHistoryDirNoFollow(ctx context.Context, path string, maxNames int) ([]string, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open display-history directory without following symlinks", Path: path, Err: err}
 	}
@@ -675,11 +676,11 @@ func openDisplayHistoryPlistNoFollow(path string) (file *os.File, fi os.FileInfo
 		return nil, lstatInfo, collection.FileSourceLstat, []string{"source_not_regular_file"}, fmt.Errorf("display-history plist is not a regular file")
 	}
 	var lstat unix.Stat_t
-	if err := unix.Lstat(path, &lstat); err != nil {
+	if err := sysretry.Lstat(context.Background(), path, &lstat); err != nil {
 		return nil, lstatInfo, collection.FileSourceLstat, nil, fmt.Errorf("lstat %s: %w", path, err)
 	}
 	lstatSnap := displayHistoryFileStatSnapshotFromUnix(lstat)
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, lstatInfo, collection.FileSourceLstat, nil, fmt.Errorf("open %s without following symlinks: %w", path, err)
 	}
@@ -694,7 +695,7 @@ func openDisplayHistoryPlistNoFollow(path string) (file *os.File, fi os.FileInfo
 		return nil, openedInfo, collection.FileSourceFstat, []string{"opened_file_not_regular"}, fmt.Errorf("display-history plist is not a regular file after open")
 	}
 	var openedStat unix.Stat_t
-	if err := unix.Fstat(fd, &openedStat); err != nil {
+	if err := sysretry.Fstat(context.Background(), fd, &openedStat); err != nil {
 		closeDisplayHistoryFile(f, path)
 		return nil, openedInfo, collection.FileSourceFstat, nil, fmt.Errorf("fstat %s: %w", path, err)
 	}

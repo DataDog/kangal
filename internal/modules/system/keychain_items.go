@@ -31,6 +31,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -998,7 +999,7 @@ func createKeychainSnapshot(source *os.File, opened keychainFileIdentity, expect
 		return "", runDir, errors.New("keychain snapshot directory failed owner/mode/type verification")
 	}
 	snapshotPath = filepath.Join(runDir, "store.keychain-db")
-	snapshotFD, err := syscall.Open(snapshotPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	snapshotFD, err := sysretry.Open(context.Background(), snapshotPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return snapshotPath, runDir, fmt.Errorf("create keychain snapshot with O_EXCL|O_NOFOLLOW: %w", err)
 	}
@@ -1037,7 +1038,7 @@ func createKeychainSnapshot(source *os.File, opened keychainFileIdentity, expect
 // prove that the source stayed stable without modifying its inode.
 func openKeychainStore(store keychainStore) (queryPath string, finalize func() error, integrityIssues []string, retErr error) {
 	finalize = func() error { return nil }
-	fd, err := syscall.Open(store.ResolvedPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), store.ResolvedPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return "", finalize, nil, fmt.Errorf("open keychain with O_NOFOLLOW: %w", err)
 	}

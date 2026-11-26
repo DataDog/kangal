@@ -99,6 +99,11 @@ no `EINTR` issue. Never repeat `close`: Darwin releases the descriptor before
 `close` returns `EINTR`. A test hook replaces only the system call, never the
 repeat. This limit is a provider limit, outside BOUNDS.
 
+The SHA-1, code-signing, notarization and bundle providers use the same repeat.
+The mount snapshot (`getfsstat`) uses it too. Module calls on an evidence path
+must use it (ACQ-2). Outside the walker, a call that still returns `EINTR`
+returns it to its caller.
+
 The coordinator retains pending directory jobs and their ancestor identities,
 not completed paths or file contents. The pending list is uncapped and can grow
 on a wide tree; bounded result and consumer queues do not imply a fixed total

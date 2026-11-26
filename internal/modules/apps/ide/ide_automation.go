@@ -23,6 +23,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -240,7 +241,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 		return ideNonRegularOutcome(candidate, hostname, "candidate is not a regular file"), nil
 	}
 
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("ide_automation: open candidate failed")
 		return idePlaceholderOutcome(candidate, hostname, "open_error", err.Error()), nil
@@ -256,7 +257,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	}
 
 	var before unix.Stat_t
-	if err := unix.Fstat(fd, &before); err != nil {
+	if err := sysretry.Fstat(ctx, fd, &before); err != nil {
 		closeErr := f.Close()
 		statErr := error(err)
 		if closeErr != nil {
@@ -315,7 +316,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	}
 
 	var after unix.Stat_t
-	postStatErr := unix.Fstat(fd, &after)
+	postStatErr := sysretry.Fstat(ctx, fd, &after)
 	closeErr := f.Close()
 	if postStatErr != nil {
 		log.Debug().Err(postStatErr).Str("path", path).Msg("ide_automation: post-read candidate stat failed")
