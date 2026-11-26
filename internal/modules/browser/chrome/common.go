@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
@@ -87,7 +88,19 @@ type profileFailure struct {
 	// excludedReason is set for a path that is out of scope by design. Then
 	// err is nil.
 	excludedReason string
+	// protected is the excluded_entry of a path that macOS protects
+	// (protectedRead), with no username. fields are the fields to add to
+	// the failure of another error.
+	protected *collection.Exclusion
+	fields    map[string]any
 }
+
+// Test seams of profile discovery: the listing of a variant directory and
+// the Lstat of a Preferences entry.
+var (
+	profileReadDir = readDirNoFollow
+	profileLstat   = os.Lstat
+)
 
 // symlinkedProfileReason is the excluded_entry reason of a symlinked profile
 // directory.
@@ -100,7 +113,8 @@ const symlinkedProfileReason = "symlinked profile directory; Kangal does not fol
 // whose History file was deleted. Only context errors are returned. A variant
 // directory or a Preferences file that cannot be read becomes a profileFailure;
 // an absent one does not. A symlinked profile directory becomes a
-// profileFailure with an excluded reason.
+// profileFailure with an excluded reason. A path that macOS protects
+// becomes a profileFailure with its excluded_entry.
 func findProfiles(ctx context.Context, home string) ([]profileLocation, []profileFailure, error) {
 	appSupportBase := filepath.Join(home, "Library", "Application Support")
 	var profiles []profileLocation
@@ -117,7 +131,7 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 		if !strings.HasPrefix(chromeDir, appSupportBase+string(filepath.Separator)) {
 			continue
 		}
-		entries, err := readDirNoFollow(ctx, chromeDir)
+		entries, err := profileReadDir(ctx, chromeDir)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return profiles, failures, ctxErr
@@ -126,7 +140,7 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 				continue
 			}
 			log.Debug().Str("path", chromeDir).Err(err).Msg("chrome: failed to read Chrome directory")
-			failures = append(failures, profileFailure{path: chromeDir, err: err})
+			failures = append(failures, newProfileFailure(ctx, home, chromeDir, err))
 			continue
 		}
 
@@ -149,7 +163,7 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 			// Lstat, not Stat: a symbolic link at Preferences, also one
 			// whose target does not exist, marks a profile. The modules
 			// exclude the link by design and still collect the profile.
-			_, err := os.Lstat(prefsPath)
+			_, err := profileLstat(prefsPath)
 			switch {
 			case err == nil:
 				profiles = append(profiles, profileLocation{
@@ -161,11 +175,18 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 				return profiles, failures, ctx.Err()
 			case !errors.Is(err, os.ErrNotExist):
 				log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to stat Preferences")
-				failures = append(failures, profileFailure{path: prefsPath, err: err})
+				failures = append(failures, newProfileFailure(ctx, home, prefsPath, err))
 			}
 		}
 	}
 	return profiles, failures, nil
+}
+
+// newProfileFailure returns the profileFailure of err, the error of the
+// read of path below home, with the macOS protected-path rule applied.
+func newProfileFailure(ctx context.Context, home, path string, err error) profileFailure {
+	protected, fields := protectedRead(ctx, err, path, home, "", "profile_discovery", nil)
+	return profileFailure{path: path, err: err, protected: protected, fields: fields}
 }
 
 func readDirNoFollow(ctx context.Context, path string) ([]os.DirEntry, error) {

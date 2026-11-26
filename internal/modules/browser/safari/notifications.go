@@ -44,7 +44,7 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 	log.Debug().Msg("safari_notifications: starting collection")
 
 	iter := newUserIterator()
-	r := newSafariRun(run, notificationsModuleName, iter.Hostname, fn)
+	r := newSafariRun(ctx, run, notificationsModuleName, iter.Hostname, fn)
 	r.st.Add("push_notifications_emitted", 0)
 	r.st.Add("metadata_emitted", 0)
 	r.st.Add(unparsedPlistCounter, 0)
@@ -74,7 +74,7 @@ func (notificationsModule) Stream(ctx context.Context, run *collection.Run, fn f
 // record keeps them (R16). Only sink errors are returned.
 func streamPushNotificationsPlist(r *safariRun, home, username string) error {
 	plistPath := filepath.Join(home, "Library", "Safari", "PushNotifications.plist")
-	fi, ok, err := r.statArtifact(plistPath, username)
+	fi, ok, err := r.statArtifact(home, plistPath, username)
 	if !ok {
 		return err
 	}
@@ -154,7 +154,7 @@ func streamPlistArray(items []any, path string, hostname, username string, fi os
 // sink errors are returned.
 func streamPerSitePreferencesDb(ctx context.Context, r *safariRun, home, username string) error {
 	dbPath := filepath.Join(home, "Library", "Safari", "PerSitePreferences.db")
-	if _, ok, err := r.statArtifact(dbPath, username); !ok {
+	if _, ok, err := r.statArtifact(home, dbPath, username); !ok {
 		return err
 	}
 

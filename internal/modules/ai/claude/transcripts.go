@@ -47,6 +47,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -155,7 +156,12 @@ func init() { registry.Register(module{}) }
 // run that emits no entries is still self-describing evidence. status sends
 // every record and writes the status record.
 type collectStats struct {
-	status           *collection.Status
+	status *collection.Status
+	// ctx is the context of the run. The system calls repeat after EINTR
+	// with it, and the protected-path rule uses it.
+	ctx context.Context
+	// home is the home that the run collects now, or "" outside a home.
+	home             string
 	homesScanned     int
 	projectDirs      int
 	sessionDirs      int
@@ -183,7 +189,7 @@ func (m module) Stream(ctx context.Context, _ *collection.Run, fn func(types.Rec
 		Category:    category,
 		Hostname:    cachedHostname(),
 		CollectedAt: collectedAt,
-	}, fn)}
+	}, fn), ctx: ctx}
 
 	log.Debug().Msg(moduleName + ": starting collection")
 
@@ -229,7 +235,10 @@ func collectAll(ctx context.Context, collectedAt time.Time, st *collectStats, fn
 		// Counted as the home is entered, not from the candidate list: a run
 		// that stops early must not report a complete scan.
 		st.homesScanned++
-		if err := collectFromHome(ctx, home, collectedAt, st, fn); err != nil {
+		st.home = home
+		err := collectFromHome(ctx, home, collectedAt, st, fn)
+		st.home = ""
+		if err != nil {
 			return err
 		}
 	}
@@ -336,6 +345,9 @@ func rootOwnHome(homes []string) []string {
 // is open, nothing substituted above it can reach the reads below it.
 type dirHandle struct {
 	f *os.File
+	// ctx is the context of the run. The system calls through the handle
+	// repeat after EINTR with it (internal/sysretry).
+	ctx context.Context
 	// path is for reporting only. Every read goes through the descriptor.
 	path string
 }
@@ -349,13 +361,24 @@ const dirOpenFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_DIRECTORY | unix.O
 // component is protected against being a symlink, so callers start as high in
 // the tree as the module is given — the home directory — and descend from there
 // with child.
-func openDirNoFollow(path string) (*dirHandle, error) {
-	fd, err := unix.Open(path, dirOpenFlags, 0)
+func openDirNoFollow(ctx context.Context, path string) (*dirHandle, error) {
+	fd, err := sysretry.Open(ctx, path, dirOpenFlags, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &dirHandle{f: os.NewFile(uintptr(fd), path), path: path}, nil
+	return &dirHandle{f: os.NewFile(uintptr(fd), path), ctx: ctx, path: path}, nil
 }
+
+// Test seams. Production never changes them (ACQ-8). transcriptsOpenat
+// opens a child directory. transcriptsReadDir lists an open directory.
+// transcriptsEntryFlags and transcriptsRootWithFullDiskAccess run only after
+// an EPERM below a home (collection.MacOSProtectionAt).
+var (
+	transcriptsOpenat                 = sysretry.Openat
+	transcriptsReadDir                = func(f *os.File) ([]os.DirEntry, error) { return f.ReadDir(-1) }
+	transcriptsEntryFlags             = collection.EntryFlags
+	transcriptsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
 
 // fd is the descriptor children are opened relative to.
 func (d *dirHandle) fd() int { return int(d.f.Fd()) }
@@ -366,7 +389,7 @@ func (d *dirHandle) fd() int { return int(d.f.Fd()) }
 // inside the window between the two calls is reported rather than read through.
 func (d *dirHandle) child(name string) (*dirHandle, error) {
 	var before unix.Stat_t
-	if err := unix.Fstatat(d.fd(), name, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(d.ctx, d.fd(), name, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(d.path, name)
@@ -377,14 +400,14 @@ func (d *dirHandle) child(name string) (*dirHandle, error) {
 		}
 	}
 
-	fd, err := unix.Openat(d.fd(), name, dirOpenFlags, 0)
+	fd, err := transcriptsOpenat(d.ctx, d.fd(), name, dirOpenFlags, 0)
 	if err != nil {
 		return nil, err
 	}
-	sub := &dirHandle{f: os.NewFile(uintptr(fd), path), path: path}
+	sub := &dirHandle{f: os.NewFile(uintptr(fd), path), ctx: d.ctx, path: path}
 
 	var opened unix.Stat_t
-	if err := unix.Fstat(fd, &opened); err != nil {
+	if err := sysretry.Fstat(d.ctx, fd, &opened); err != nil {
 		sub.close()
 		return nil, err
 	}
@@ -408,7 +431,7 @@ func (d *dirHandle) entries() ([]os.DirEntry, error) {
 			log.Debug().Err(err).Str("path", d.path).Msg(moduleName + ": rewind of directory failed")
 		}
 	}()
-	return d.f.ReadDir(-1)
+	return transcriptsReadDir(d.f)
 }
 
 func (d *dirHandle) close() {
@@ -439,8 +462,8 @@ func dirOpenReason(err error) string {
 // openClaudeDir opens ~/.claude by descending from the home directory, so
 // neither component can be swapped for a symlink mid-walk. The returned path is
 // the one that could not be opened when err is non-nil.
-func openClaudeDir(home string) (*dirHandle, string, error) {
-	homeDir, err := openDirNoFollow(home)
+func openClaudeDir(ctx context.Context, home string) (*dirHandle, string, error) {
+	homeDir, err := openDirNoFollow(ctx, home)
 	if err != nil {
 		return nil, home, err
 	}
@@ -483,12 +506,13 @@ func pathLoc(path string) sourceLoc {
 	return sourceLoc{path: path}
 }
 
-// metadata describes the artifact without reading its content.
-func (l sourceLoc) metadata() (fileMetadata, error) {
+// metadata describes the artifact without reading its content. ctx is the
+// context of the run, for a path with no descriptor.
+func (l sourceLoc) metadata(ctx context.Context) (fileMetadata, error) {
 	switch {
 	case l.dir != nil && l.name == "":
 		var st unix.Stat_t
-		if err := unix.Fstat(l.dir.fd(), &st); err != nil {
+		if err := sysretry.Fstat(l.dir.ctx, l.dir.fd(), &st); err != nil {
 			return fileMetadata{}, err
 		}
 		return buildFileMetadata(l.path, collection.FileSourceFstat, &st), nil
@@ -496,12 +520,12 @@ func (l sourceLoc) metadata() (fileMetadata, error) {
 		_, meta, err := statArtifact(l.dir, l.name)
 		return meta, err
 	default:
-		return statPath(l.path)
+		return statPath(ctx, l.path)
 	}
 }
 
 func collectFromHome(ctx context.Context, home string, collectedAt time.Time, st *collectStats, fn func(types.Record) error) error {
-	claudeDir, claudePath, err := openClaudeDir(home)
+	claudeDir, claudePath, err := openClaudeDir(ctx, home)
 	// Retention is read from the same descriptor, and is still reported when
 	// there is none to read: an analyst needs the window even for a home that
 	// turned out to be empty.
@@ -1151,8 +1175,10 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 
 	eventTime := collectedAt
 	eventDesc := "collection time (source not collected)"
-	if meta, err := loc.metadata(); err == nil {
-		data["file"] = meta.toMap()
+	var file map[string]any
+	if meta, err := loc.metadata(st.ctx); err == nil {
+		file = meta.toMap()
+		data["file"] = file
 		eventTime = meta.ModTime
 		eventDesc = "source file modification time"
 	} else {
@@ -1173,12 +1199,20 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 	}); err != nil {
 		return err
 	}
-	return recordNotCollected(st, path, reason, cause, home)
+	return recordNotCollected(st, path, reason, cause, home, file)
 }
 
 // recordNotCollected writes the standard record for one path that was not
-// collected and counts it in the status. See emitNotCollected.
-func recordNotCollected(st *collectStats, path, reason string, cause error, home bool) error {
+// collected and counts it in the status. See emitNotCollected. file is the
+// file object of the not_collected_entry, or nil when Kangal could not stat
+// the path.
+//
+// A read failure below a home that macOS protects (a data vault, or EPERM
+// for root with Full Disk Access, collection.MacOSProtectionAt) is an
+// excluded_entry in data_vaults_excluded or protected_by_macos_excluded. It
+// does not set partial. A candidate home (home true) and a path that Kangal
+// could not find are never classified.
+func recordNotCollected(st *collectStats, path, reason string, cause error, home bool, file map[string]any) error {
 	switch reason {
 	case reasonMaxDepth:
 		st.subagentDirsSkip++
@@ -1195,6 +1229,19 @@ func recordNotCollected(st *collectStats, path, reason string, cause error, home
 		}
 		return st.status.Excluded(counter, path, reason)
 	default:
+		var protection collection.MacOSProtection
+		if !home && path != "" && st.home != "" && cause != nil {
+			var denied string
+			var ok bool
+			protection, denied, ok = collection.MacOSProtectionAt(st.ctx, cause, path, st.home, transcriptsEntryFlags, transcriptsRootWithFullDiskAccess)
+			if ok {
+				read := collection.ProtectedRead{Path: denied, Stage: reason, Error: cause.Error()}
+				if denied == path {
+					read.File = file
+				}
+				return st.status.Exclude(protection.Exclusion(read))
+			}
+		}
 		st.sourceReadErrors++
 		if reason == reasonDirUnreadable {
 			st.directoryErrors++
@@ -1205,7 +1252,7 @@ func recordNotCollected(st *collectStats, path, reason string, cause error, home
 		if source == "" {
 			source = "home_discovery"
 		}
-		return st.status.SourceFailure(source, path, reason, cause)
+		return st.status.SourceFailureWith(source, path, reason, cause, protection.FailureFields())
 	}
 }
 
@@ -1236,6 +1283,8 @@ func addStatusFields(st *collectStats) {
 		{"source_read_errors", st.sourceReadErrors},
 		{"directory_errors", st.directoryErrors},
 		{"artifacts_excluded", 0},
+		{collection.DataVaultCounter, 0},
+		{collection.ProtectedByMacOSCounter, 0},
 		{"envelope_key_collisions_count", st.keyCollisions},
 	} {
 		s.Add(c.name, c.n)
@@ -1478,7 +1527,7 @@ func statDirReason(st *unix.Stat_t) (string, bool) {
 // content is read.
 func statArtifact(dir *dirHandle, name string) (unix.Stat_t, fileMetadata, error) {
 	var st unix.Stat_t
-	if err := unix.Fstatat(dir.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(dir.ctx, dir.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return st, fileMetadata{}, err
 	}
 	meta := buildFileMetadata(filepath.Join(dir.path, name), collection.FileSourceFstatat, &st)
@@ -1498,7 +1547,11 @@ func readlinkAt(dir *dirHandle, name string) (string, string) {
 	// evidence rather than partial evidence.
 	for size := unix.PathMax; size <= maxSymlinkTargetBytes; size *= 2 {
 		buf := make([]byte, size)
-		n, err := unix.Readlinkat(dir.fd(), name, buf)
+		readlink := func() (int, error) { return unix.Readlinkat(dir.fd(), name, buf) }
+		n, err := readlink()
+		if err == unix.EINTR {
+			n, err = sysretry.AgainValue(dir.ctx, readlink)
+		}
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).
 				Msg(moduleName + ": readlink failed; symlink_target is null in record")
@@ -1516,9 +1569,14 @@ func readlinkAt(dir *dirHandle, name string) (string, string) {
 // statPath is the path-based stat used where no parent descriptor is held: a
 // home directory, or a candidate home that was never opened. It reads metadata
 // only, never content.
-func statPath(path string) (fileMetadata, error) {
+func statPath(ctx context.Context, path string) (fileMetadata, error) {
 	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil {
+	lstat := func() error { return unix.Lstat(path, &st) }
+	err := lstat()
+	if err == unix.EINTR {
+		err = sysretry.Again(ctx, lstat)
+	}
+	if err != nil {
 		return fileMetadata{}, err
 	}
 	meta := buildFileMetadata(path, collection.FileSourceLstat, &st)
@@ -1615,7 +1673,7 @@ var testHookArtifactFD func(fd int)
 func openArtifact(dir *dirHandle, name string, preMeta fileMetadata) (*os.File, fileMetadata, []string, error) {
 	path := filepath.Join(dir.path, name)
 
-	fd, err := unix.Openat(dir.fd(), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(dir.ctx, dir.fd(), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, preMeta, nil, fmt.Errorf("openat %s (O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC): %w", path, err)
 	}
@@ -1631,7 +1689,7 @@ func openArtifact(dir *dirHandle, name string, preMeta fileMetadata) (*os.File, 
 	}
 
 	var fst unix.Stat_t
-	if err := unix.Fstat(fd, &fst); err != nil {
+	if err := sysretry.Fstat(dir.ctx, fd, &fst); err != nil {
 		closeAfterFailure("failed fstat")
 		return nil, preMeta, nil, fmt.Errorf("fstat %s: %w", path, err)
 	}

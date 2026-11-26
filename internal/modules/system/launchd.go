@@ -237,6 +237,11 @@ type launchdOverrides struct {
 	disabled map[string]struct{}
 }
 
+// userHome returns the home of a per-user target, or the zero userHome.
+func (t launchdTarget) userHome() userHome {
+	return userHome{Home: t.Home, Username: t.Username}
+}
+
 func resolveTargets(userHomes []userHome) []launchdTarget {
 	agentDirs := launchdAgentDirs()
 	daemonDirs := launchdDaemonDirs()

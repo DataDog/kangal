@@ -604,7 +604,7 @@ outer:
 			continue
 		}
 		dir := filepath.Join(uh.Home, "Library", "Preferences", "ByHost")
-		entries, err := readDisplayHistoryDirNoFollow(ctx, dir, maxDisplayHistoryDirNames)
+		entries, err := displayHistoryReadDir(ctx, dir, maxDisplayHistoryDirNames)
 		for _, name := range entries {
 			if len(paths) >= maxDisplayHistoryPaths {
 				dirErrs[dir] = fmt.Errorf("display-history target count exceeded %d path cap", maxDisplayHistoryPaths)
@@ -614,13 +614,50 @@ outer:
 		}
 		if err != nil {
 			if !os.IsNotExist(err) {
-				dirErrs[dir] = err // present but unreadable — surface it
+				dirErrs[dir] = displayHistoryDirFailure(ctx, err, dir, uh) // present but unreadable — surface it
 			}
 			continue
 		}
 	}
 	return paths, dirErrs, issues, homesSkipped
 }
+
+// displayHistoryDirError is the error of a ByHost directory that Kangal
+// could not list. excluded is the excluded_entry of a directory that macOS
+// protects; fields are the fields of the failure otherwise.
+type displayHistoryDirError struct {
+	err      error
+	excluded *collection.Exclusion
+	fields   map[string]any
+}
+
+func (e *displayHistoryDirError) Error() string { return e.err.Error() }
+func (e *displayHistoryDirError) Unwrap() error { return e.err }
+
+// displayHistoryDirFailure applies the macOS protected-path rule
+// (macOSProtectionBelow) to err, the listing error of the ByHost directory
+// dir of uh. It runs only on the failure path.
+func displayHistoryDirFailure(ctx context.Context, err error, dir string, uh userHome) error {
+	protection, denied, ok := macOSProtectionBelow(ctx, err, dir, uh.Home, connectedDevicesEntryFlags, connectedDevicesRootWithFullDiskAccess)
+	if ok {
+		exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Username: uh.Username, Stage: "read_dir", Error: err.Error()})
+		return &displayHistoryDirError{err: err, excluded: &exclusion}
+	}
+	if fields := protection.FailureFields(); fields != nil {
+		return &displayHistoryDirError{err: err, fields: fields}
+	}
+	return err
+}
+
+// Test seams of the macOS protected-path rule for the ByHost directories.
+// displayHistoryReadDir lists one directory. connectedDevicesEntryFlags and
+// connectedDevicesRootWithFullDiskAccess run only after an EPERM
+// (collection.MacOSProtectionFor).
+var (
+	displayHistoryReadDir                  = readDisplayHistoryDirNoFollow
+	connectedDevicesEntryFlags             = collection.EntryFlags
+	connectedDevicesRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
 
 func readDisplayHistoryDirNoFollow(ctx context.Context, path string, maxNames int) ([]string, error) {
 	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -811,8 +848,22 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		return e
 	}
 	for _, dir := range slices.Sorted(maps.Keys(dirErrs)) {
-		if e := m.sourceFailure(dir, dir, "read_dir", dirErrs[dir], nil, nil, at, stats, fn); e != nil {
-			return e
+		// A ByHost directory that macOS protects is not partial (R6).
+		var dirErr *displayHistoryDirError
+		switch {
+		case errors.As(dirErrs[dir], &dirErr) && dirErr.excluded != nil:
+			if e := stats.st.Exclude(*dirErr.excluded); e != nil {
+				return e
+			}
+		case dirErr != nil:
+			log.Debug().Err(dirErr.err).Str("source", dir).Msg("connected_devices: source collection failed")
+			if e := stats.st.SourceFailureWith(dir, dir, "read_dir", dirErr.err, dirErr.fields); e != nil {
+				return e
+			}
+		default:
+			if e := m.sourceFailure(dir, dir, "read_dir", dirErrs[dir], nil, nil, at, stats, fn); e != nil {
+				return e
+			}
 		}
 	}
 	for _, path := range paths {

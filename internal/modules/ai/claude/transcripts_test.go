@@ -1049,7 +1049,7 @@ func TestSkippedHomesBecomeSourceErrors(t *testing.T) {
 		recs = append(recs, r)
 		return nil
 	}
-	st := &collectStats{status: collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: category}, fn)}
+	st := &collectStats{status: collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: category}, fn), ctx: t.Context()}
 	skipped := []skippedHome{
 		{path: "/Users/ghost", reason: reasonSymlink},
 		{path: usersDir, reason: reasonDirUnreadable, err: errors.New("operation not permitted")},
@@ -1314,7 +1314,7 @@ func TestDirHandleListsAndDescendsWithoutFollowing(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	d, err := openDirNoFollow(root)
+	d, err := openDirNoFollow(t.Context(), root)
 	if err != nil {
 		t.Fatalf("openDirNoFollow: %v", err)
 	}

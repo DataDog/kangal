@@ -247,8 +247,8 @@ func TestSafariPlistLinkAfterLstatIsMismatch(t *testing.T) {
 	path := writeSafariFile(t, home, "Safari/Downloads.plist", "x")
 	target := writeSafariFile(t, home, "elsewhere.plist", "y")
 	withSafariHomes(t, home)
-	r := newSafariRun(nil, downloadsModuleName, "host", func(types.Record) error { return nil })
-	fi, ok, err := r.statArtifact(path, "user")
+	r := newSafariRun(t.Context(), nil, downloadsModuleName, "host", func(types.Record) error { return nil })
+	fi, ok, err := r.statArtifact("", path, "user")
 	if !ok || err != nil || fi == nil {
 		t.Fatalf("statArtifact = %v, %v, %v, want the regular file", fi, ok, err)
 	}
@@ -260,7 +260,7 @@ func TestSafariPlistLinkAfterLstatIsMismatch(t *testing.T) {
 	}
 	_, _, readErr := decodePlist(path)
 	var recs []types.Record
-	r = newSafariRun(nil, downloadsModuleName, "host", func(rec types.Record) error { recs = append(recs, rec); return nil })
+	r = newSafariRun(t.Context(), nil, downloadsModuleName, "host", func(rec types.Record) error { recs = append(recs, rec); return nil })
 	if err := r.plistFailure(path, readErr, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -87,7 +87,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 	log.Debug().Msg("safari_downloads: starting collection")
 
 	iter := newUserIterator()
-	r := newSafariRun(run, downloadsModuleName, iter.Hostname, fn)
+	r := newSafariRun(ctx, run, downloadsModuleName, iter.Hostname, fn)
 	r.st.Add("downloads_emitted", 0)
 	r.st.Add("metadata_emitted", 0)
 	r.st.Add(unparsedPlistCounter, 0)
@@ -98,7 +98,7 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 
 	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
 		p := filepath.Join(home, "Library", "Safari", "Downloads.plist")
-		return streamPlistFile(r, p, username)
+		return streamPlistFile(r, home, p, username)
 	})
 	return r.st.Finish(ctx, streamErr)
 }
@@ -107,8 +107,8 @@ func (downloadsModule) Stream(ctx context.Context, run *collection.Run, fn func(
 // read failure is a failed source, and the module still emits a metadata
 // record for the file. When the bytes do not decode, the metadata record
 // keeps them (R16). Only sink errors are returned.
-func streamPlistFile(r *safariRun, path, username string) error {
-	fi, ok, err := r.statArtifact(path, username)
+func streamPlistFile(r *safariRun, home, path, username string) error {
+	fi, ok, err := r.statArtifact(home, path, username)
 	if !ok {
 		return err
 	}

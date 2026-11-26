@@ -93,7 +93,7 @@ func TestZDotDirReadKeepsRegularSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	walk, recs := newShellStartupTestWalk()
-	if got, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != want || len(*recs) != 0 {
+	if got, _, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != want || len(*recs) != 0 {
 		t.Fatalf("directory = %q, err = %v, error records = %v", got, err, *recs)
 	}
 }
@@ -126,7 +126,7 @@ func TestZDotDirReadFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			walk, recs := newShellStartupTestWalk()
-			if got, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != home {
+			if got, _, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != home {
 				t.Fatalf("home = %q, err = %v, want %q", got, err, home)
 			}
 			if len(*recs) != 1 {
@@ -189,7 +189,7 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 		var evidence types.Record
 		st := collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(record types.Record) error { evidence = record; return nil })
 		walk := dyldEnvironmentWalk{stats: stats, st: st}
-		if e := walk.reportPlistError(t.Context(), path, err, raw, fileMetadata{}); e != nil {
+		if e := walk.reportPlistError(t.Context(), path, err, raw, fileMetadata{}, userHome{}); e != nil {
 			t.Fatal(e)
 		}
 		if evidence.Data["raw_base64"] != data["raw_base64"] || evidence.Data["record_kind"] != "plist_error" || stats.plistErrorRecords != 1 {
@@ -270,7 +270,7 @@ func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {
 	}
 	walk := newWalk()
 	raw := []byte("not a plist")
-	err := walk.reportPlistError(t.Context(), "fixture.plist", errors.New("bad plist"), raw, fileMetadata{})
+	err := walk.reportPlistError(t.Context(), "fixture.plist", errors.New("bad plist"), raw, fileMetadata{}, userHome{})
 	if !errors.Is(err, sentinel) || calls != 1 || walk.stats.plistErrorRecords != 0 {
 		t.Fatal("callback failure was not returned")
 	}
@@ -278,7 +278,7 @@ func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {
 	cancel(sentinel)
 	calls = 0
 	walk = newWalk()
-	err = walk.reportPlistError(ctx, "fixture.plist", errors.New("bad plist"), raw, fileMetadata{})
+	err = walk.reportPlistError(ctx, "fixture.plist", errors.New("bad plist"), raw, fileMetadata{}, userHome{})
 	if !errors.Is(err, sentinel) || calls != 0 {
 		t.Fatal("cancelled callback was called")
 	}

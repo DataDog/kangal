@@ -212,6 +212,9 @@ type hooksState struct {
 	collectedAt       time.Time
 	itemFailures      int // emitted records that carry an item failure (D7)
 	plistUnparsed     int // file records whose plist does not decode, bytes kept
+	// exclude writes the excluded_entry of a path that macOS protects
+	// (st.Exclude). When it is nil, such a path stays a failure.
+	exclude func(collection.Exclusion) error
 }
 
 // itemFailure returns the first item failure of a record, in key order: an
@@ -311,6 +314,7 @@ func (m hooksModule) Stream(ctx context.Context, _ *collection.Run, fn func(type
 		enableMCXObserved: make(map[string]any),
 		deduper:           newHooksDeduper(),
 		collectedAt:       collectedAt,
+		exclude:           st.Exclude,
 	}
 	err := m.stream(ctx, st, state)
 	state.stats.addTo(st)
@@ -485,19 +489,26 @@ func resolveHookTargets(homes []userHome) hooksTargets {
 
 func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState, fn func(types.Record) error) error {
 	targetDebugEvent(target.Path, target.Scope).Msg("login_hooks: checking preference path")
-	fi, err := os.Lstat(target.Path)
+	fi, err := loginHooksLstat(target.Path)
 	if errors.Is(err, fs.ErrNotExist) {
 		state.stats.pathsExcluded++
 		targetDebugEvent(target.Path, target.Scope).Msg("login_hooks: preference path absent; skipping")
 		return nil
 	}
 	if err != nil {
+		// A path that macOS protects is not partial (R6).
+		protection, excluded, err := excludeProtectedPrefRead(ctx, state, target, "lstat", err, nil)
+		if excluded || err == nil {
+			return err
+		}
 		// Not absence: the location may hold evidence that was not read.
 		state.stats.pathErrors++
 		targetDebugEvent(target.Path, target.Scope).
 			Err(err).
 			Msg("login_hooks: preference path unreadable; emitting placeholder record")
-		return fn(statPlaceholderRecord(target, state.collectedAt, err))
+		rec := statPlaceholderRecord(target, state.collectedAt, err)
+		maps.Copy(rec.Data, protection.FailureFields())
+		return fn(rec)
 	}
 	if !state.deduper.shouldProcess(target.Path, fi) {
 		targetDebugEvent(target.Path, target.Scope).Msg("login_hooks: preference path deduplicated; skipping")
@@ -516,6 +527,14 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 	}
 
 	read := readPreferencePlist(target.Path, fi)
+	var readProtection collection.MacOSProtection
+	if read.err != nil && isPrefOpenError(read.err) {
+		protection, excluded, err := excludeProtectedPrefRead(ctx, state, target, "read", read.err, meta.toMap())
+		if excluded {
+			return err
+		}
+		readProtection = protection
+	}
 	if read.err != nil {
 		if isReadIssue(read.err) {
 			targetDebugEvent(target.Path, target.Scope).
@@ -539,7 +558,7 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 		}
 	}
 
-	if err := emitFileRecord(rctx, fi, read, fn); err != nil {
+	if err := emitFileRecord(rctx, fi, read, readProtection.FailureFields(), fn); err != nil {
 		return err
 	}
 
@@ -568,6 +587,16 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 	state.stats.managedScriptsEmitted += scriptCount
 	return nil
 }
+
+// Test seams of the preference plist reads and of the macOS protected-path
+// rule. loginHooksEntryFlags and loginHooksRootWithFullDiskAccess run only
+// after an EPERM (collection.MacOSProtectionFor).
+var (
+	loginHooksLstat                  = os.Lstat
+	loginHooksReadFile               = readAtJobFileNoFollow
+	loginHooksEntryFlags             = collection.EntryFlags
+	loginHooksRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
 
 var (
 	errPrefPlistSymlink = errors.New("preference plist is a symbolic link")
@@ -610,7 +639,7 @@ func readPreferencePlist(path string, fi os.FileInfo) plistReadResult {
 	// plists live at fixed, root-owned paths where planting a blocking FIFO already requires
 	// root, so the extra guard provides no meaningful defence here.
 	// errFileTooLarge is defined in at_jobs.go and shared across this package.
-	content, openIssues, err := readAtJobFileNoFollow(path, fi, plistDecodeMaxBytes)
+	content, openIssues, err := loginHooksReadFile(path, fi, plistDecodeMaxBytes)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
 			// Drop the at_jobs sentinel and substitute a domain-specific message; callers
@@ -647,7 +676,38 @@ func decodePlistBytes(raw []byte) (map[string]any, error) {
 	return parsed, nil
 }
 
-func emitFileRecord(rctx hookRecord, fi os.FileInfo, read plistReadResult, fn func(types.Record) error) error {
+// excludeProtectedPrefRead applies the macOS protected-path rule
+// (macOSProtectionBelow) to err, the error of stage on the per-user
+// preference plist of target. It runs only on the failure path, and only
+// for a path below the home of target. When macOS protects the path, it
+// writes the excluded_entry (with file when it is not nil) and excluded is
+// true; the returned error is then only a sink error. Otherwise it returns
+// err and the protection, whose FailureFields go on the failure record.
+func excludeProtectedPrefRead(ctx context.Context, state *hooksState, target prefTarget, stage string, err error, file map[string]any) (collection.MacOSProtection, bool, error) {
+	if state.exclude == nil || target.Home == "" || !strings.HasPrefix(target.Path, target.Home+string(filepath.Separator)) {
+		return collection.MacOSProtection{}, false, err
+	}
+	protection, denied, ok := macOSProtectionBelow(ctx, err, target.Path, target.Home, loginHooksEntryFlags, loginHooksRootWithFullDiskAccess)
+	if !ok {
+		return protection, false, err
+	}
+	targetDebugEvent(target.Path, target.Scope).Err(err).Msg("login_hooks: preference path protected by macOS; excluded")
+	read := collection.ProtectedRead{Path: denied, Username: target.ShortName, Stage: stage, Error: err.Error()}
+	if denied == target.Path {
+		read.File = file
+	}
+	return protection, true, state.exclude(protection.Exclusion(read))
+}
+
+// isPrefOpenError tells if err, from readPreferencePlist, is a failed open
+// or fstat of the plist: an I/O failure that is not a read of the opened
+// file. Only such an error can be a path that macOS protects.
+func isPrefOpenError(err error) bool {
+	var pathErr *fs.PathError
+	return errors.Is(err, errPrefPlistRead) && !(errors.As(err, &pathErr) && pathErr.Op == "read")
+}
+
+func emitFileRecord(rctx hookRecord, fi os.FileInfo, read plistReadResult, failureFields map[string]any, fn func(types.Record) error) error {
 	target := rctx.target
 	data := map[string]any{
 		"source_type":           string(target.SourceType),
@@ -663,6 +723,7 @@ func emitFileRecord(rctx hookRecord, fi os.FileInfo, read plistReadResult, fn fu
 	if len(read.integrityIssues) > 0 {
 		data["integrity_issues"] = read.integrityIssues
 	}
+	maps.Copy(data, failureFields)
 	if isReadIssue(read.err) {
 		data["read_error"] = read.err.Error()
 	} else if read.err != nil {

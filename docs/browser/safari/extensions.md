@@ -4,7 +4,7 @@
 **Evidence type**: Plist + filesystem<br>
 **Default paths**: `~/Library/Safari/Extensions/Extensions.plist`, `~/Library/Safari/Extensions/`<br>
 **Source code**: `internal/modules/browser/safari/extensions.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -46,6 +46,18 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/Ext
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The `lstat` of the `~/Library/Safari/Extensions` directory. `data.read_error` is `stat: <error>`.
+- The open of that directory. `data.read_error` is `read_dir: <error>`.
+- The `lstat` of `Extensions.plist` in that directory. `data.read_error` is `stat: <error>`.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -69,6 +81,7 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `metadata_emitted`: the number of file metadata records.
 - `plist_unparsed_count`: the number of `Extensions.plist` files that did not decode. The metadata record keeps their bytes, so this count does not set `partial`.
 - `entry_stat_errors`: the number of directory entries whose metadata Kangal could not read. Each entry also gives a `stat` issue.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 A plist root that is not a dictionary gives an `unsupported_schema` issue.
 
@@ -328,6 +341,7 @@ A status record for a home without `Extensions.plist` and without an Extensions 
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 2,
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 0,
     "directory_entries_emitted": 0,
     "entry_stat_errors": 0,
@@ -336,6 +350,7 @@ A status record for a home without `Extensions.plist` and without an Extensions 
     "metadata_emitted": 0,
     "partial": false,
     "plist_unparsed_count": 0,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 0,
     "source_issue_count": 0,

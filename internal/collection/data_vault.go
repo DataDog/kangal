@@ -4,8 +4,11 @@
 package collection
 
 import (
+	"context"
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -74,6 +77,50 @@ func MacOSProtectionFor(err error, entryFlags func() (uint32, error), rootWithFu
 	}
 	protection.Kind = FilesystemIssueProtectedByMacOS
 	return protection, true
+}
+
+// MacOSProtectionAt applies MacOSProtectionFor to err, the error of a read
+// of path. home is the account home that holds path, or "" for none.
+//
+// The denied path is the path of the *fs.PathError in err when it is
+// absolute, for example an ancestor that a no-follow walk opened, otherwise
+// path. entryFlags reads the flags of the denied entry in the listing of its
+// parent. When Kangal cannot read these flags, for example because the
+// parent is in a data vault, and home has the UF_DATAVAULT flag, the denied
+// path is home: the EPERM comes from the home.
+//
+// The result is false after a cancellation of ctx (the flags lookup then
+// fails with the cause), and for a listing that failed after the open: the
+// module loses entries that it had read, so the error stays a failure, as in
+// the walker. On darwin os.File.ReadDir names this step "readdir"
+// (os/dir_darwin.go). entryFlags and rootWithFullDiskAccess run only for
+// EPERM.
+func MacOSProtectionAt(ctx context.Context, err error, path, home string, entryFlags func(context.Context, string) (uint32, error), rootWithFullDiskAccess func() bool) (MacOSProtection, string, bool) {
+	denied := path
+	if context.Cause(ctx) != nil {
+		return MacOSProtection{}, denied, false
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		if pathErr.Op == "readdir" {
+			return MacOSProtection{}, denied, false
+		}
+		if filepath.IsAbs(pathErr.Path) {
+			denied = pathErr.Path
+		}
+	}
+	protection, ok := MacOSProtectionFor(err, func() (uint32, error) {
+		return entryFlags(ctx, denied)
+	}, rootWithFullDiskAccess)
+	if protection.FlagsError == "" || home == "" || denied == home {
+		return protection, denied, ok
+	}
+	if homeProtection, homeOK := MacOSProtectionFor(err, func() (uint32, error) {
+		return entryFlags(ctx, home)
+	}, func() bool { return false }); homeOK && homeProtection.DataVault() {
+		return homeProtection, home, true
+	}
+	return protection, denied, ok
 }
 
 // RootWithFullDiskAccess tells if the process runs as root (effective UID

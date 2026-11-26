@@ -42,13 +42,16 @@ func init() { registry.Register(extensionsModule{}) }
 // it nil.
 var testAfterDirLstat func(path string)
 
+// safariOpenDirSame opens the Extensions directory. Tests replace it.
+var safariOpenDirSame = safefile.OpenDirSame
+
 // Stream implements the registry.Module streaming contract by calling fn for
 // each record. It ends with one collection_status record.
 func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("safari_extensions: starting collection")
 
 	iter := newUserIterator()
-	r := newSafariRun(run, extensionsModuleName, iter.Hostname, fn)
+	r := newSafariRun(ctx, run, extensionsModuleName, iter.Hostname, fn)
 	r.st.Add("extensions_emitted", 0)
 	r.st.Add("directory_entries_emitted", 0)
 	r.st.Add("metadata_emitted", 0)
@@ -64,7 +67,7 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 		// design (R6, R18). Kangal reads neither the plist below it nor
 		// its listing.
 		dir := filepath.Join(home, "Library", "Safari", "Extensions")
-		fi, err := os.Lstat(dir)
+		fi, err := safariLstat(dir)
 		if testAfterDirLstat != nil {
 			testAfterDirLstat(dir)
 		}
@@ -79,20 +82,20 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 				r.st.Add("artifacts_excluded", 2)
 				return nil
 			}
-			return r.sourceFailed(dir, "stat", err)
+			return r.protectedFailure(home, dir, username, "stat", err)
 		}
 		// Kangal opens the directory once and checks it against the
 		// Lstat. It reads Extensions.plist and the listing through the open
 		// directory, so a later change of the path has no effect (R18). A
 		// directory that changes after the Lstat is an opened_file_mismatch
 		// failure.
-		d, err := safefile.OpenDirSame(dir, fi)
+		d, err := safariOpenDirSame(dir, fi)
 		if err != nil {
-			return r.sourceFailed(dir, "read_dir", err)
+			return r.protectedFailure(home, dir, username, "read_dir", err)
 		}
 		defer func() { _ = d.Close() }()
 		// 1) Structured data from Extensions.plist.
-		if err := streamExtensionsPlist(r, d, username); err != nil {
+		if err := streamExtensionsPlist(r, home, d, username); err != nil {
 			return err
 		}
 		// 2) The directory listing as filesystem context.
@@ -105,10 +108,10 @@ func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func
 // Extensions directory dir. A stat, open or read failure is a failed
 // source. When the bytes do not decode, or the root is not a dictionary, a
 // metadata record keeps them (R16). Only sink errors are returned.
-func streamExtensionsPlist(r *safariRun, dir *os.File, username string) error {
+func streamExtensionsPlist(r *safariRun, home string, dir *os.File, username string) error {
 	const name = "Extensions.plist"
 	plistPath := filepath.Join(dir.Name(), name)
-	fi, ok, err := r.statArtifactAt(dir, name, username)
+	fi, ok, err := r.statArtifactAt(home, dir, name, username)
 	if !ok {
 		return err
 	}

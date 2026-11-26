@@ -4,7 +4,7 @@
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Application Support/Google/Chrome/<profile>/History`, `Google/Chrome Canary/<profile>/History`, `Google/Chrome Beta/<profile>/History`, and `Chromium/<profile>/History` under the same Application Support directory<br>
 **Source code**: `internal/modules/browser/chrome/downloads.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -113,6 +113,16 @@ does not copy a sidecar link, and reads the database without it. The
 acquisition entry of the link has `excluded_reason`. A link that changes while
 Kangal reads its target is not excluded: the acquisition fails.
 
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The open of a browser root, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `browser_discovery: <error>`.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
+
 ### `collection_status`
 
 The module writes the standard [status record](../../output/status-record.md) as its last record.
@@ -147,6 +157,7 @@ This module adds:
   open or integrity, schema, or a companion count prevents full source counts.
   A symlinked profile directory is out of scope and does not change it.
   The counts then describe only the readable sources.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 ## Data formatting
 
@@ -874,6 +885,7 @@ sources. Host, path and collection labels are anonymised.
   "data": {
     "acquisition_is_atomic": false,
     "companion_counts_complete": false,
+    "data_vaults_excluded": 0,
     "download_errors": 0,
     "downloads_emitted": 808,
     "evidence_partial_emitted": 0,
@@ -881,6 +893,7 @@ sources. Host, path and collection labels are anonymised.
     "partial": true,
     "profiles_count": 5,
     "profiles_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 812,
     "recoveries_emitted": 0,

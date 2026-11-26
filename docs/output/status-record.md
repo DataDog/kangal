@@ -143,8 +143,19 @@ After EPERM, Kangal uses these rules:
 These modules use the rules:
 
 - each module that uses the filesystem walker;
-- each module that opens account homes and that has the two counters in its
-  status record. Its page gives the paths that it checks.
+- each module below. These modules open account homes or read paths below
+  them. Each page gives the steps that Kangal checks.
+
+| Area | Modules |
+|---|---|
+| System | [BTM Login Items](../system/btm_login_items.md), [Connected Devices](../system/connected_devices.md), [DYLD Environment](../system/dyld_environment.md), [Keychain Items](../system/keychain_items.md), [Launch Items](../system/launch_items.md), [Login Hooks](../system/login_hooks.md), [Preference Panes](../system/preference_panes.md), [Quick Look Plug-ins](../system/quicklook_plugins.md), [Shell Startup Files](../system/shell_startup_files.md), [Spotlight Importers](../system/spotlight_importers.md), [TAL Apps Relaunch](../system/tal_apps_relaunch.md), [TCC Privacy Grants](../system/tcc_grants.md) |
+| Execution | [Shell History](../execution/shell_history.md) |
+| AI | [Claude Code Transcripts](../ai/claude/transcripts.md), [Codex Transcripts](../ai/codex/transcripts.md) |
+| Apps | [Cursor extensions](../apps/ide/cursor-extensions.md), [VS Code extensions](../apps/ide/vscode-extensions.md) |
+| Browser | [Chrome Cookies](../browser/chrome/cookies.md), [Chrome Downloads](../browser/chrome/downloads.md), [Chrome Extensions](../browser/chrome/extensions.md), [Chrome History](../browser/chrome/history.md), [Chrome Notifications](../browser/chrome/notifications.md), [Safari Downloads](../browser/safari/downloads.md), [Safari Extensions](../browser/safari/extensions.md), [Safari History](../browser/safari/history.md), [Safari Notifications](../browser/safari/notifications.md) |
+
+Kangal never applies these rules to its own staging copies or temporary
+files.
 
 These modules write each protected path as one `excluded_entry` record and
 count it one time. The counters are present also when they are 0. The walker

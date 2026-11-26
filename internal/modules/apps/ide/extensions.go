@@ -28,6 +28,18 @@ import (
 // it.
 var extensionHomes = CandidateHomes
 
+// Test seams of the macOS protected-path rule. extensionStat and
+// extensionReadDir read an extensions root, and extensionLoadIndex reads
+// extensions.json. extensionEntryFlags and extensionRootWithFullDiskAccess
+// run only after an EPERM (collection.MacOSProtectionAt).
+var (
+	extensionStat                   = os.Stat
+	extensionReadDir                = os.ReadDir
+	extensionLoadIndex              = loadExtensionsIndex
+	extensionEntryFlags             = collection.EntryFlags
+	extensionRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
 // extensionEditor describes one editor whose extensions the module reads.
 type extensionEditor struct {
 	module string // module name, e.g. "vscode_extensions"
@@ -67,6 +79,8 @@ func streamEditorExtensions(ctx context.Context, run *collection.Run, editor ext
 	r.st.Add("manifest_unparsed_count", 0)
 	r.st.Add("manifest_not_regular_skipped", 0)
 	r.st.Add("manifest_truncated_skipped", 0)
+	r.st.Add(collection.DataVaultCounter, 0)
+	r.st.Add(collection.ProtectedByMacOSCounter, 0)
 	return r.st.Finish(ctx, r.collect(ctx))
 }
 
@@ -94,7 +108,7 @@ func (r *extensionRun) collect(ctx context.Context) error {
 			continue
 		}
 		seen[root] = true
-		if err := r.collectRoot(root); err != nil {
+		if err := r.collectRoot(ctx, home, root); err != nil {
 			return err
 		}
 	}
@@ -103,15 +117,16 @@ func (r *extensionRun) collect(ctx context.Context) error {
 
 // collectRoot emits the extensions of one root. An absent root, a root that
 // is not a directory and an absent extensions.json add 1 to
-// artifacts_excluded. It returns only sink errors.
-func (r *extensionRun) collectRoot(root string) error {
-	fi, err := os.Stat(root)
+// artifacts_excluded. A root or an extensions.json that macOS protects is
+// an excluded_entry (protectedFailure). It returns only sink errors.
+func (r *extensionRun) collectRoot(ctx context.Context, home, root string) error {
+	fi, err := extensionStat(root)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		r.st.Add("artifacts_excluded", 1)
 		return nil
 	case err != nil:
-		return r.sourceFailed(root, root, "stat", err)
+		return r.protectedFailure(ctx, home, root, "stat", err, nil)
 	case !fi.IsDir():
 		r.st.Add("artifacts_excluded", 1)
 		return nil
@@ -119,19 +134,19 @@ func (r *extensionRun) collectRoot(root string) error {
 
 	// Load the index from extensions.json if present for this root.
 	indexPath := filepath.Join(root, "extensions.json")
-	index, indexRaw, indexInfo, err := loadExtensionsIndex(indexPath)
+	index, indexRaw, indexInfo, err := extensionLoadIndex(indexPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		r.st.Add("artifacts_excluded", 1)
 	case err != nil:
-		if err := r.indexFailed(indexPath, indexRaw, indexInfo, err); err != nil {
+		if err := r.indexFailed(ctx, home, indexPath, indexRaw, indexInfo, err); err != nil {
 			return err
 		}
 	}
 
-	entries, err := os.ReadDir(root)
+	entries, err := extensionReadDir(root)
 	if err != nil {
-		if err := r.sourceFailed(root, root, "read_dir", err); err != nil {
+		if err := r.protectedFailure(ctx, home, root, "read_dir", err, nil); err != nil {
 			return err
 		}
 	}
@@ -175,10 +190,18 @@ func (r *extensionRun) collectRoot(root string) error {
 // content_file_size and content_truncated. It has file, the file object of
 // extensions.json: the fstat of the opened file, or the Lstat of a symbolic
 // link or another entry that is not a regular file (with the link target).
-// The module does not read such an entry. It returns only a sink error.
-func (r *extensionRun) indexFailed(indexPath string, raw []byte, fi os.FileInfo, err error) error {
+// The module does not read such an entry. An open that macOS denies, with
+// no byte read, is an excluded_entry with the same fields
+// (protectedFailure). It returns only a sink error.
+func (r *extensionRun) indexFailed(ctx context.Context, home, indexPath string, raw []byte, fi os.FileInfo, err error) error {
 	stage, cause := "read", err
 	fields := map[string]any{"file": extensionFileObject(indexPath, fi, err)}
+	var pathErr *fs.PathError
+	if len(raw) == 0 && !(errors.As(err, &pathErr) && pathErr.Op == "read") {
+		// An open or a stat failed: a read error after the open stays a
+		// failure, because the module can lose bytes.
+		return r.protectedFailure(ctx, home, indexPath, stage, err, fields)
+	}
 	var truncated *safefile.TruncatedError
 	switch {
 	case isJSONError(err):
@@ -287,6 +310,36 @@ func isJSONError(err error) bool {
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+}
+
+// protectedFailure records err, the error of a read of path below home at
+// stage. A path that macOS protects (collection.MacOSProtectionAt) is an
+// excluded_entry with fields: not partial, no collection_error. Any other
+// error is a failed source with fields and uf_datavault_error, when Kangal
+// could not read the flags. It returns only a sink error.
+func (r *extensionRun) protectedFailure(ctx context.Context, home, path, stage string, err error, fields map[string]any) error {
+	protection, denied, ok := collection.MacOSProtectionAt(ctx, err, path, home, extensionEntryFlags, extensionRootWithFullDiskAccess)
+	if ok {
+		read := collection.ProtectedRead{Path: denied, Stage: stage, Error: err.Error()}
+		if file, isFile := fields["file"].(map[string]any); isFile && denied == path {
+			read.File = file
+		}
+		exclusion := protection.Exclusion(read)
+		for k, v := range fields {
+			if k != "file" {
+				exclusion.Fields[k] = v
+			}
+		}
+		return r.st.Exclude(exclusion)
+	}
+	for k, v := range protection.FailureFields() {
+		if fields == nil {
+			fields = map[string]any{}
+		}
+		fields[k] = v
+	}
+	log.Debug().Err(err).Str("source", path).Str("stage", stage).Msg(r.editor.module + ": source failed")
+	return r.st.SourceFailureWith(path, path, stage, err, fields)
 }
 
 // sourceFailed records a failed source (R1). st.SourceFailure writes

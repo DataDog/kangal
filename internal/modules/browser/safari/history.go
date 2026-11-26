@@ -42,7 +42,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 	log.Debug().Msg("safari_history: starting collection")
 
 	iter := newUserIterator()
-	r := newSafariRun(run, historyModuleName, iter.Hostname, fn)
+	r := newSafariRun(ctx, run, historyModuleName, iter.Hostname, fn)
 	r.st.Add("visits_emitted", 0)
 	r.st.Add("artifacts_excluded", 0)
 	r.st.Add(browser.SymlinksExcludedCounter, 0)
@@ -55,7 +55,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 
 	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
 		srcPath := filepath.Join(home, "Library", "Safari", "History.db")
-		return streamUserSafari(ctx, r, srcPath, username, appleEpoch)
+		return streamUserSafari(ctx, r, home, srcPath, username, appleEpoch)
 	})
 	return r.st.Finish(ctx, streamErr)
 }
@@ -64,9 +64,9 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 // context and sink errors are returned. A stat, staging, open or query
 // failure is a failed source: it goes to source_errors and a
 // collection_error record, and the run continues (forensic fail-open).
-func streamUserSafari(ctx context.Context, r *safariRun, srcPath, username string, appleEpoch time.Time) error {
+func streamUserSafari(ctx context.Context, r *safariRun, home, srcPath, username string, appleEpoch time.Time) error {
 	log.Debug().Str("db", srcPath).Str("user", username).Msg("safari_history: checking history db")
-	_, ok, err := r.statArtifact(srcPath, username)
+	_, ok, err := r.statArtifact(home, srcPath, username)
 	if !ok {
 		return err
 	}

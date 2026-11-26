@@ -4,7 +4,7 @@
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Safari/History.db`<br>
 **Source code**: `internal/modules/browser/safari/history.go`<br>
-**Last updated**: 2026-11-21
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -38,6 +38,16 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/His
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The `lstat` of `~/Library/Safari/History.db`. `data.read_error` is `stat: <error>`.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags.
+
 ### `collection_error`
 
 One record for each failed source. The run continues with the next source. Fields:
@@ -59,6 +69,7 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `visits_emitted`: the number of joined visit records.
 - `row_scan_errors`: the number of rows that Kangal could not scan. Each row also gives a `row_scan` issue.
 - `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 A `History.db` without the `history_items` or `history_visits` table gives an `unsupported_schema` issue and no visit records.
 
@@ -443,9 +454,11 @@ A status record after one joined visit:
   "tool_version": "dev",
   "data": {
     "artifacts_excluded": 0,
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 0,
     "homes_count": 1,
     "partial": false,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 1,
     "row_scan_errors": 0,

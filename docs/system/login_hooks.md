@@ -52,9 +52,15 @@ A failed `profiles` command that printed plist output is not a failed source. Ka
 
 ### `excluded_entry`
 
-A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in these steps:
 
-The record has `data.path` (the home), `data.read_error` (`lstat: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+- The no-follow `lstat` of a home in home discovery. `data.path` is the home, and `data.read_error` is `lstat: <error>`.
+- The `lstat` of the `com.apple.loginwindow.plist` file in the `Library/Preferences` directory of a home. `data.path` is the plist, and `data.read_error` is `lstat: <error>`. Kangal writes no placeholder `file` record for it.
+- The open of that plist. `data.path` is the plist, and `data.read_error` is `read: <error>`. The record also has `data.file`, the file object of the plist `lstat`. Kangal writes no `file` record for it. When Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `data.path` is the home.
+
+A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the failure record then has `data.uf_datavault_error`.
 
 ### `collection_status`
 
@@ -64,7 +70,7 @@ This module adds:
 
 - `targets_count`: preference and managed plist paths scheduled for this run, before deduplication.
 - `paths_excluded`: preference or managed plist paths that do not exist. Kangal emits no record for these paths.
-- `path_errors`: preference or managed plist paths where `lstat` failed for a reason other than absence, for example permission denied. Kangal emits a placeholder `file` record with `stat_error` for each of these paths.
+- `path_errors`: preference or managed plist paths where `lstat` failed for a reason other than absence, for example permission denied. Kangal emits a placeholder `file` record with `stat_error` for each of these paths. A path that macOS protects is not in this count (see [`excluded_entry`](#excluded_entry)).
 - `files_count`: existing, deduplicated plist paths.
 - `files_parsed_count`: plist paths that Kangal decoded.
 - `hooks_emitted`: classic `LoginHook` and `LogoutHook` records.
@@ -74,7 +80,7 @@ This module adds:
 - `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
 - `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
 - `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
-- `data_vaults_excluded` and `protected_by_macos_excluded`: homes that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and per-user preference plists that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
@@ -177,7 +183,7 @@ The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quote
 
 **Source:** Derived
 
-The path `/Users` or `/usr/bin/profiles`. Included on `collection_error` records for `/Users` and `profiles`. On an `excluded_entry` record, the home that macOS protects.
+The path `/Users` or `/usr/bin/profiles`. Included on `collection_error` records for `/Users` and `profiles`. On an `excluded_entry` record, the home or the preference plist that macOS protects.
 
 ### `username`
 

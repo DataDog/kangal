@@ -18,7 +18,7 @@
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
 
 **Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/leveldb_table.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
-**Last updated**: 2026-11-23
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -58,6 +58,16 @@ One record for each whole source that Kangal could not safely open, read or pars
 
 One record for each symlinked profile directory. Kangal does not follow profile symlinks, so the profile is out of scope by design. There is also one record for each artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. When `Preferences` is a link, Kangal still reads the `Platform Notifications` store of the profile. Refer to [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+
+- The open of a Chrome variant directory, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `chrome_variant_directory_open: <error>`. The record keeps `data.file`, `data.status` and `data.chrome_variant`.
+
+`data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
+
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+
+Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
+
 ### `DATA`
 
 One record per DATA notification entry in a LevelDB WAL log or SSTable. Writes include stored notification content when the protobuf value can be parsed.
@@ -89,6 +99,7 @@ This module adds:
 - `preferences_unparsed_count`: `Preferences` files that do not parse as JSON.
   The `parser_diagnostic` record keeps all raw bytes, so the value does not
   set `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 ## Data formatting
 
@@ -2265,11 +2276,13 @@ directory, so `read_errors` is 1 and `partial` is `true`.
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
+    "data_vaults_excluded": 0,
     "evidence_partial_emitted": 0,
     "partial": true,
     "preferences_unparsed_count": 0,
     "profiles_count": 2,
     "profiles_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "read_errors": 1,
     "record_kind": "collection_status",
     "records_emitted": 14,

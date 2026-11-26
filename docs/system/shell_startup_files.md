@@ -43,9 +43,15 @@ Each failure also has an entry in the status `source_errors`.
 
 A startup directory that is a symbolic link to a file or to no file. A shell does not read such a link as a directory, so Kangal leaves it out by design. The record has `path` and `reason`. It does not set `partial`.
 
-A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in these steps:
 
-The record has `path` (the home), `read_error` (`lstat: <error>`) and `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+- The no-follow `lstat` of a home in home discovery. `path` is the home, and `read_error` is `lstat: <error>`.
+- The no-follow `lstat` of a candidate file directly in a home that is not searchable. `path` is the home, and `read_error` is `lstat: <error>`. Kangal reads the file flags of the home. The record also has `unchecked_files` and `home_user`, as the `collection_error` record of such a home has.
+- The `ZDOTDIR` lookup read of the `.zshenv` file of a home. When the home is also not searchable, Kangal writes only the record of the home. That record then has `zdotdir_lookup_error`. Otherwise `path` is the `.zshenv` file, and `read_error` is `zdotdir_lookup: <error>`. When Kangal cannot read the file flags of the file and the home has the `UF_DATAVAULT` flag, `path` is the home.
+
+A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record also has `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the `collection_error` record then has `uf_datavault_error`.
 
 ### `collection_status`
 
@@ -54,7 +60,8 @@ The last record of each run uses the standard fields of the [status record](../o
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
 - Scanned sets: `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`.
-- Home discovery counters: `accounts_excluded`, `homes_excluded`, `data_vaults_excluded` and `protected_by_macos_excluded`.
+- Home discovery counters: `accounts_excluded` and `homes_excluded`.
+- Counters of the paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`. They are always present.
 - Scan counters: `homes_scanned_count`, `system_roots_scanned_count`, `dirs_scanned_count`, `subdirs_recursed_count`, `symlinks_count`, `symlink_dirs_followed_count` and `non_regular_files_count`.
 - Emission counters: `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted` and `error_records_emitted`.
 - Exclusion and skip counters: `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_excluded`, `symlink_dirs_excluded`, `depth_limit_skipped`, `files_excluded` and `truncated_files_skipped`.
@@ -133,7 +140,7 @@ For a path, the text starts with the stage:
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Candidate or referenced path. On a `collection_error` record, the failed path. On an `excluded_entry` record, the directory link or the home that macOS protects.
+Candidate or referenced path. On a `collection_error` record, the failed path. On an `excluded_entry` record, the directory link, or the home or `.zshenv` file that macOS protects.
 
 ### `data.canonical_source_path`
 
@@ -169,7 +176,7 @@ Home path for a user candidate, when applicable.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-The directory-service account name of the home, when applicable. Not included for a home that only the file system gives. The `collection_error` record of a home that is not searchable also has this field.
+The directory-service account name of the home, when applicable. Not included for a home that only the file system gives. The `collection_error` record of a home that is not searchable also has this field. So does the `excluded_entry` record of a home that macOS protects.
 
 One exception is the home of the user that runs Kangal. That home keeps the account name from the
 account database (`user.Current`) in `home_user`, also when `dscl` failed or Kangal cannot list `/Users`. When the
@@ -297,7 +304,13 @@ Why Kangal did not collect a path. For a queued reference, the queue reached the
 
 **Source:** Collection result
 
-Only the `collection_error` record of a home that is not searchable has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
+Only the `collection_error` record of a home that is not searchable, or the `excluded_entry` record of a home that macOS protects, has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
+
+### `data.read_error`, `data.uf_datavault`, `data.uf_datavault_error`, `data.zdotdir_lookup_error` on `excluded_entry`
+
+**Source:** Kangal derivation — macOS protected-path rule
+
+On the `excluded_entry` record of a path that macOS protects. `read_error` is the EPERM error as `<stage>: <error>`. `uf_datavault` is `true` for a data vault, `false` for no flag, and `null` when Kangal could not read the file flags. `uf_datavault_error` tells why Kangal could not read the flags. It is also on a `collection_error` record when EPERM stays a failure and Kangal could not read the flags. `zdotdir_lookup_error` is the EPERM of the `.zshenv` lookup read on the record of a home that is not searchable. See [`excluded_entry`](#excluded_entry).
 
 ### `data.evidence_partial`
 
@@ -375,7 +388,7 @@ Number of homes scanned. Status only.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Number of homes that are not searchable. Each one also has a `collection_error` record and a `source_errors` entry. Status only.
+Number of homes that are not searchable. Each one also has a `collection_error` record and a `source_errors` entry. A home that macOS protects is not in this count: it counts in `data_vaults_excluded` or `protected_by_macos_excluded`. Status only.
 
 ### `data.accounts_excluded`
 
@@ -393,7 +406,7 @@ Status only. Included when this run discovers the homes. Count of `/Users` entri
 
 **Source:** Kangal derivation — home discovery
 
-Status only. Included when this run discovers the homes, also when the counts are 0. Counts of homes that macOS protects. `data_vaults_excluded` counts the homes with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the homes with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
+Status only. Always present, also when the counts are 0. Counts of homes and `.zshenv` files that macOS protects. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
 
 ### `data.system_roots_scanned_count`
 
