@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem + code signing/Gatekeeper<br>
 **Default paths**: `/System/Library/QuickLook`, `/Library/QuickLook`, each discovered local account's `~/Library/QuickLook`<br>
 **Source code**: `internal/modules/system/quicklook_plugins.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -41,7 +41,22 @@ The error text starts with the stage that failed:
 
 An issue with one account or one home is not a failed source. It is in `source_issues` with kind `home_discovery`, and it has no `collection_error` record.
 
+A root `collection_error` record also has `data.uf_datavault_error` when the open gave EPERM and Kangal could not read the file flags. A root or a home that macOS protects has no `collection_error` record. See [`excluded_entry`](#excluded_entry).
+
 The [status record](../output/status-record.md) section describes this record. The matching `source_status` record keeps the observation.
+
+### `excluded_entry`
+
+One record for each path that macOS protects. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+Kangal applies these rules at these steps:
+
+- The no-follow stat of a `/Users` entry in home discovery. `data.path` is the entry, and `data.read_error` is `lstat: lstat <path>: operation not permitted`. The record has no `username`.
+- The open of a root. `data.path` is the root, and `data.read_error` is `open: <error>`. `username` is the account of the root. For a user root, when Kangal cannot read the file flags of the root and the home has the `UF_DATAVAULT` flag, `data.path` is the home. The root also keeps its `source_status` record, with `data.status` `protected_by_macos`.
+
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. The record has no `file`. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry. A protected home has no `home_discovery` issue and no `home_discovery` `source_status` record, and it does not count in `home_discovery_errors`. A protected root does not count in `source_read_errors`.
+
+In all other cases, EPERM stays a failure and sets `partial`.
 
 ### `collection_status`
 
@@ -66,6 +81,8 @@ This module adds:
 | `chunks_emitted` | `evidence_chunk` records written for large records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
+| `data_vaults_excluded` | Homes and roots with the `UF_DATAVAULT` flag that gave EPERM. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). |
+| `protected_by_macos_excluded` | Homes and roots with no `UF_DATAVAULT` flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
 
@@ -164,7 +181,7 @@ Record fields described below.
 
 **Source:** Record role
 
-`bundle`, `source_status`, `collection_error`, `collection_status`, or `evidence_chunk`.
+`bundle`, `source_status`, `collection_error`, `excluded_entry`, `collection_status`, or `evidence_chunk`.
 
 ### `data.scope`
 
@@ -508,13 +525,37 @@ Included when non-empty; also added to data.errors.
 
 **Source:** Acquisition result
 
-The outcome of one source in a `source_status` record: `empty`, `missing`, `unavailable`, or `partial`.
+The outcome of one source in a `source_status` record: `empty`, `missing`, `unavailable`, or `partial`, or `protected_by_macos` (a root that macOS protects; see [`excluded_entry`](#excluded_entry)).
 
 ### `data.error`
 
 **Source:** Acquisition failure
 
 The error text in a `source_status` or `collection_error` record. A `source_status` record without a failure has no `error`.
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage is `lstat` or `open`. Included only on `excluded_entry` records. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on an `excluded_entry` record, and on a root `collection_error` record after EPERM, only when the flags lookup failed.
+
+### `data.reason`
+
+**Source:** Derived
+
+One of the two reasons of a path that macOS protects. See [`excluded_entry`](#excluded_entry). Included only on `excluded_entry` records.
 
 ### `data.source`
 
@@ -854,12 +895,14 @@ This status has the counts of an earlier real run in the current schema. The use
     "bundles_emitted": 19,
     "candidate_entries_count": 19,
     "chunks_emitted": 0,
+    "data_vaults_excluded": 0,
     "entries_count": 19,
     "event_time_fallback_count": 0,
     "evidence_partial_emitted": 19,
     "home_discovery_errors": 0,
     "home_scope": "discovered_local_accounts",
     "partial": true,
+    "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 24,
     "roots_count": 5,

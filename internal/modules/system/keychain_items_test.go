@@ -914,7 +914,7 @@ func TestInspectKeychainEntrySurfacesDirectorySymlink(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("read entries: %v (%d)", err, len(entries))
 	}
-	candidate, issues := inspectKeychainEntry(root, entries[0], keychainUser{Username: "analyst", UID: uint64(os.Getuid())})
+	candidate, issues := inspectKeychainEntry(t.Context(), root, entries[0], keychainUser{Username: "analyst", UID: uint64(os.Getuid())})
 	if candidate != "" || len(issues) != 1 || issues[0].Kind != "unsupported" {
 		t.Fatalf("candidate=%q issues=%#v", candidate, issues)
 	}

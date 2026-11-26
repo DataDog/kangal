@@ -950,7 +950,16 @@ func (m gitHooksModule) Stream(ctx context.Context, run *collection.Run, fn func
 			}
 		}
 		return nil
-	}})
+	},
+		// A path that the walker excluded by design, for example a
+		// directory that macOS protects (collection.FilesystemIssueExclusion).
+		Exclusion: func(exclusion collection.Exclusion) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			return st.Exclude(exclusion)
+		},
+	})
 	stats.recordSystemConfigState(runCfg)
 
 	// A walker prepare or walk failure goes only to

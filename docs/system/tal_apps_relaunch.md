@@ -4,7 +4,7 @@
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -34,11 +34,17 @@ One array member, including a malformed member with its source value.
 
 A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text as `<stage>: <error>`. Records other than `dscl` also have `data.path`.
 
-The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): its `data` has only `record_kind`, `source`, `error` and an optional `path`. A ByHost directory record also has `data.uf_datavault_error` when the listing gave EPERM and Kangal could not read the file flags.
 
 ### `excluded_entry`
 
 One record for each home without a `Library/Preferences/ByHost` directory. No evidence is missing. `data.path` gives the directory, and `data.reason` is `absent`. The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `path` and `reason`.
+
+A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+The record has `data.path` (the home), `data.read_error` (`lstat: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
+
+A ByHost directory that macOS protects also gets an `excluded_entry` record. Kangal uses the same rules when the listing of the directory gives EPERM. `data.path` is the directory, and `data.read_error` is `list: <error>`. When Kangal cannot read the file flags of the directory and the home has the `UF_DATAVAULT` flag, `data.path` is the home. `username` is the account of the home. Such a directory does not set `partial`, and it has no `collection_error` record and no `source_errors` entry. In all other cases, EPERM on the directory stays a `collection_error` record and sets `partial`.
 
 ### `collection_status`
 
@@ -53,6 +59,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
 - `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and ByHost directories that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
 
 In the field reference, "Always" means on every `file` and `entry` record.
 
@@ -94,7 +101,7 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error`, `excluded_entry` and `collection_status` records.
+A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error`, `excluded_entry` and `collection_status` records. One exception: the `excluded_entry` record of a home or a ByHost directory that macOS protects has the account of the home.
 
 ### `data.record_kind`
 
@@ -198,13 +205,31 @@ Source `BundleID`. Only when a nonempty string.
 
 **Source:** Source entry — `Path`
 
-Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source. On an `excluded_entry` record, the ByHost directory that does not exist.
+Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source. On an `excluded_entry` record, the ByHost directory that does not exist, or the home or ByHost directory that macOS protects.
 
 ### `data.reason`
 
 **Source:** Kangal derivation
 
-Why Kangal excluded the path: `absent` (the ByHost directory does not exist). Included only on `excluded_entry` records.
+Why Kangal excluded the path. It is `absent` when the ByHost directory does not exist. Otherwise it is one of the two reasons of a home that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage is `lstat` for a home and `list` for a ByHost directory. Included only on `excluded_entry` records of such a path. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a ByHost directory `collection_error` record after EPERM, only when the flags lookup failed.
 
 ### `data.hide`
 
@@ -431,6 +456,8 @@ path needs investigation. It does not show maliciousness.
     "plist_unparsed_count": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
+    "data_vaults_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "evidence_partial_emitted": 0,
     "source_issue_count": 0
   }

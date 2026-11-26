@@ -1102,40 +1102,6 @@ func TestTranscriptsRecordsASidecarWithoutADatabase(t *testing.T) {
 	wantCounter(t, statusData(t, recs), "entries_excluded", 1)
 }
 
-// A macOS data-vault home (EPERM even for root with Full Disk Access) is an
-// excluded_entry, and the module does not try to open it.
-func TestTranscriptsExcludesDataVaultHomes(t *testing.T) {
-	home := evalTempDir(t)
-	writeLines(t, rolloutPath(home), sessionMeta)
-	useHomes(t,
-		transcriptsHome{path: "/var/db/lockdown", username: "_usbmuxd", uid: 213},
-		transcriptsHome{path: home, username: testAccount, uid: 501},
-	)
-
-	recs := collectAll(t)
-	var found bool
-	for _, rec := range byKind(recs, collection.ExcludedRecordKind) {
-		if rec.Data["path"] == "/var/db/lockdown" {
-			found = true
-			if rec.Data["reason"] != collection.DataVaultReason || rec.Username != "_usbmuxd" {
-				t.Errorf("data-vault excluded_entry reason, username = %v, %q", rec.Data["reason"], rec.Username)
-			}
-		}
-	}
-	if !found {
-		t.Error("no excluded_entry for the data-vault home /var/db/lockdown")
-	}
-	for _, rec := range byKind(recs, collection.ErrorRecordKind) {
-		t.Errorf("collection_error %v, want none", rec.Data)
-	}
-	status := statusData(t, recs)
-	wantCounter(t, status, collection.DataVaultCounter, 1)
-	wantCounter(t, status, "homes_count", 1)
-	if isPartial(status) {
-		t.Errorf("status is partial, want not partial: %v", status)
-	}
-}
-
 // A timestamp with an offset can be in range as written and out of range in
 // UTC. It keeps timestamp_raw, gets timestamp_error, and the record still
 // encodes.
@@ -1291,31 +1257,32 @@ func TestTranscriptsRecordsASidecarOfADatabaseThatIsNotCollected(t *testing.T) {
 	wantCounter(t, statusData(t, recs), "entries_excluded", 1)
 }
 
-// With Full Disk Access, EPERM on the open of a service-account home comes
-// from a macOS data vault: the home is an excluded_entry. Without Full Disk
-// Access, or for a user home, it stays a failed source.
-func TestTranscriptsServiceHomeEPERMIsADataVaultOnlyWithFullDiskAccess(t *testing.T) {
-	usersDir := evalTempDir(t)
-	service := evalTempDir(t) // outside the users directory
-	user := filepath.Join(usersDir, "jdoe")
-	if err := os.MkdirAll(user, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	previousUsers, previousOpen, previousFDA := transcriptsUsersDir, transcriptsOpenHome, transcriptsFullDiskAccess
+// EPERM on the open of a home is an excluded_entry when macOS protects it:
+// a data vault (UF_DATAVAULT flag), or a home with no flag when Kangal runs
+// as root with Full Disk Access. Otherwise it stays a failed source.
+func TestTranscriptsHomeEPERMIsExcludedOnlyWhenMacOSProtectsIt(t *testing.T) {
+	vault := evalTempDir(t)
+	other := evalTempDir(t)
+	previousOpen, previousFlags, previousRootFDA := transcriptsOpenHome, transcriptsEntryFlags, transcriptsRootWithFullDiskAccess
 	t.Cleanup(func() {
-		transcriptsUsersDir, transcriptsOpenHome, transcriptsFullDiskAccess = previousUsers, previousOpen, previousFDA
+		transcriptsOpenHome, transcriptsEntryFlags, transcriptsRootWithFullDiskAccess = previousOpen, previousFlags, previousRootFDA
 	})
-	transcriptsUsersDir = usersDir
 	transcriptsOpenHome = func(string, fs.FileInfo) (*os.File, error) {
 		return nil, &fs.PathError{Op: "open", Path: "home", Err: syscall.EPERM}
 	}
+	transcriptsEntryFlags = func(_ context.Context, path string) (uint32, error) {
+		if path == vault {
+			return collection.UFDataVault, nil
+		}
+		return 0, errors.New("no listing")
+	}
 	useHomes(t,
-		transcriptsHome{path: service, username: "_svc", uid: 250},
-		transcriptsHome{path: user, username: testAccount, uid: 501},
+		transcriptsHome{path: vault, username: "_svc", uid: 250},
+		transcriptsHome{path: other, username: testAccount, uid: 501},
 	)
 
-	for _, fda := range []bool{true, false} {
-		transcriptsFullDiskAccess = func() bool { return fda }
+	for _, rootFDA := range []bool{true, false} {
+		transcriptsRootWithFullDiskAccess = func() bool { return rootFDA }
 		recs := collectAll(t)
 		status := statusData(t, recs)
 		excluded := map[any]types.Record{}
@@ -1326,23 +1293,38 @@ func TestTranscriptsServiceHomeEPERMIsADataVaultOnlyWithFullDiskAccess(t *testin
 		for _, rec := range byKind(recs, collection.ErrorRecordKind) {
 			failed[rec.Data["source"]] = true
 		}
-		if !failed[user] {
-			t.Errorf("fda=%v: EPERM on a user home is not a failed source", fda)
+		rec, ok := excluded[vault]
+		if !ok || rec.Data["reason"] != collection.DataVaultReason || rec.Data["uf_datavault"] != true || rec.Data["read_error"] != "open: open home: operation not permitted" || rec.Username != "_svc" {
+			t.Errorf("rootFDA=%v: data-vault home excluded_entry = %v (found %v)", rootFDA, rec.Data, ok)
 		}
-		if fda {
-			rec, ok := excluded[service]
-			if !ok || rec.Data["reason"] != collection.DataVaultReason || rec.Data["read_error"] == nil || rec.Username != "_svc" {
-				t.Errorf("fda=true: service home excluded_entry = %v (found %v)", rec.Data, ok)
+		// The excluded_entry keeps the Lstat of the home.
+		codexFileObject(t, rec.Data, vault, collection.FileSourceLstat)
+		wantCounter(t, status, collection.DataVaultCounter, 1)
+		// A home that Kangal did not open is not counted as scanned.
+		wantCounter(t, status, "homes_count", 0)
+		if rootFDA {
+			rec, ok := excluded[other]
+			if value, present := rec.Data["uf_datavault"]; !ok || rec.Data["reason"] != collection.ProtectedByMacOSReason || !present || value != nil ||
+				rec.Data["uf_datavault_error"] != "no listing" || rec.Username != testAccount {
+				t.Errorf("rootFDA=true: protected home excluded_entry = %v (found %v)", rec.Data, ok)
 			}
-			wantCounter(t, status, collection.DataVaultCounter, 1)
+			wantCounter(t, status, collection.ProtectedByMacOSCounter, 1)
+			if isPartial(status) || len(failed) != 0 {
+				t.Errorf("rootFDA=true: status partial = %v, failed = %v; want neither", isPartial(status), failed)
+			}
 		} else {
-			if !failed[service] {
-				t.Error("fda=false: EPERM on a service home is not a failed source")
+			if !failed[other] {
+				t.Error("rootFDA=false: EPERM on a home with no flag is not a failed source")
 			}
-			wantCounter(t, status, collection.DataVaultCounter, 0)
-		}
-		if !isPartial(status) {
-			t.Errorf("fda=%v: status is not partial with a failed user home", fda)
+			for _, rec := range byKind(recs, collection.ErrorRecordKind) {
+				if rec.Data["source"] == other && rec.Data["uf_datavault_error"] != "no listing" {
+					t.Errorf("rootFDA=false: collection_error = %v, want uf_datavault_error", rec.Data)
+				}
+			}
+			wantCounter(t, status, collection.ProtectedByMacOSCounter, 0)
+			if !isPartial(status) {
+				t.Error("rootFDA=false: status is not partial with a failed home")
+			}
 		}
 	}
 }

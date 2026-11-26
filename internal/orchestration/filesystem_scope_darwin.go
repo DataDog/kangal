@@ -8,7 +8,9 @@ package orchestration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -211,15 +213,28 @@ func discoverFilesystemTimelineScope(
 		logicalMetadata, logicalMode, logicalErr := operations.lstat(firmlink.logicalPath)
 		dataMetadata, dataMode, dataErr := operations.lstat(firmlink.dataPath)
 		if logicalErr != nil || dataErr != nil || !logicalMode.IsDir() || !dataMode.IsDir() {
+			kind := collection.FilesystemIssueStat
+			errorText := filesystemFirmlinkValidationError(
+				logicalErr,
+				dataErr,
+				logicalMode.IsDir(),
+				dataMode.IsDir(),
+			)
+			// /usr/share/firmlinks lists entries that only some Macs have,
+			// for example /AppleInternal, where both sides are missing. A
+			// missing side loses no evidence when the other side is also
+			// missing or is a directory: the walk still reaches the side
+			// that exists. Only the duplicate check is not set for this
+			// firmlink. Any other error stays a coverage error.
+			if filesystemFirmlinkSideAbsent(logicalErr, dataErr, dataMode.IsDir()) ||
+				filesystemFirmlinkSideAbsent(dataErr, logicalErr, logicalMode.IsDir()) {
+				kind = collection.FilesystemIssueFirmlinkNotPresent
+				errorText = "firmlink not present on this Mac: " + errorText
+			}
 			issues = append(issues, collection.FilesystemIssue{
-				Kind: collection.FilesystemIssueStat,
-				Path: firmlink.dataPath,
-				Error: filesystemFirmlinkValidationError(
-					logicalErr,
-					dataErr,
-					logicalMode.IsDir(),
-					dataMode.IsDir(),
-				),
+				Kind:  kind,
+				Path:  firmlink.dataPath,
+				Error: errorText,
 			})
 			continue
 		}
@@ -345,6 +360,13 @@ func parseFilesystemFirmlinks(data []byte) ([]filesystemFirmlink, []collection.F
 		return strings.Compare(a.logicalPath, b.logicalPath)
 	})
 	return slices.Compact(firmlinks), issues
+}
+
+// filesystemFirmlinkSideAbsent tells if one firmlink side does not exist
+// (sideErr) and the other side (otherErr, otherDir) is missing too or is a
+// directory.
+func filesystemFirmlinkSideAbsent(sideErr, otherErr error, otherDir bool) bool {
+	return errors.Is(sideErr, fs.ErrNotExist) && (errors.Is(otherErr, fs.ErrNotExist) || (otherErr == nil && otherDir))
 }
 
 func filesystemFirmlinkValidationError(
