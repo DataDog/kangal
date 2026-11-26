@@ -16,22 +16,31 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
+// approximateTime builds the approximate_time object of eventID with no memo.
+func approximateTime(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
+	idx, exact := anchorPosition(eventID, anchors)
+	return approximateTimeAt(idx, exact, anchors, fallback)
+}
+
 // TestFSEventCachedBuild checks that the fsevent records with the shared
 // event_flags cache and approximate_time memo are the same as records built
 // with no cache.
 func TestFSEventCachedBuild(t *testing.T) {
-	journals := map[string][]parsedEvent{"out of order IDs": buildTestEvents([]uint64{20, 15, 10, 5, 25, 20, 30, 30, 1})}
+	journals := map[string][]parsedEvent{"out of order IDs": buildTestEvents([]uint64{20, 15, 10, 5, 25, 20, 30, 30, 1, 0, 2, 40})}
 	for _, name := range []string{"dls1_single.gz", "dls2_multi_page.gz", "dls3_single.gz", "multi_member.gz", "truncated.gz"} {
 		content, err := os.ReadFile(filepath.Join("testdata", "fsevents", name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		var events []parsedEvent
-		// truncated.gz stops with a parse error after its complete events.
-		_, _ = parseGZIPDLS(t.Context(), bytes.NewReader(content), parserCallbacks{OnEvent: func(event *parsedEvent) error {
+		_, err = parseGZIPDLS(t.Context(), bytes.NewReader(content), parserCallbacks{OnEvent: func(event *parsedEvent) error {
 			events = append(events, *event)
 			return nil
 		}})
+		// truncated.gz stops with a parse error after its complete events.
+		if err != nil && name != "truncated.gz" {
+			t.Fatalf("%s: %v", name, err)
+		}
 		if len(events) == 0 {
 			t.Fatalf("%s has no events", name)
 		}
@@ -45,6 +54,9 @@ func TestFSEventCachedBuild(t *testing.T) {
 			}
 			for _, anchors := range [][]dateAnchor{nil, buildTestAnchors(ids)} {
 				cached, uncached := buildTestRecords(t, events, anchors, true), buildTestRecords(t, events, anchors, false)
+				if len(cached) != len(events) || len(uncached) != len(events) {
+					t.Fatalf("records = %d cached, %d uncached, want %d", len(cached), len(uncached), len(events))
+				}
 				for i := range cached {
 					if !bytes.Equal(cached[i], uncached[i]) {
 						t.Fatalf("event %d record =\n%s\nwant\n%s", i, cached[i], uncached[i])

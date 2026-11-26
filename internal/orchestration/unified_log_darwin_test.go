@@ -10,6 +10,7 @@ import (
 	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"os/exec"
@@ -2055,6 +2056,7 @@ var unifiedLogDecodeCases = []string{
 	``,
 	` `,
 	`{}`,
+	`{"a":[],"b":{}}`,
 	`{"a":"\x"}`,
 	"\ufeff{\"a\":1}",
 }
@@ -2084,10 +2086,24 @@ func assertUnifiedLogDecodeMatchesV1(t *testing.T, raw []byte) {
 		t.Fatalf("%q: error = %v, want %v", raw, err, wantErr)
 	}
 	if item.Kind() != wantItem.Kind() || item.ParseError() != wantItem.ParseError() || !bytes.Equal(item.Raw(), wantItem.Raw()) {
-		t.Fatalf("%q: item = %v %q, want %v %q", raw, item.Kind(), item.ParseError(), wantItem.Kind(), wantItem.ParseError())
+		t.Fatalf("%q: item = %v %q raw %q, want %v %q raw %q", raw, item.Kind(), item.ParseError(), item.Raw(), wantItem.Kind(), wantItem.ParseError(), wantItem.Raw())
 	}
-	if !reflect.DeepEqual(fields, wantFields) || !reflect.DeepEqual(item.Fields(), wantItem.Fields()) {
-		t.Fatalf("%q: fields = %#v, want %#v", raw, fields, wantFields)
+	if !reflect.DeepEqual(fields, wantFields) {
+		t.Fatalf("%q: returned fields = %#v, want %#v", raw, fields, wantFields)
+	}
+	if !reflect.DeepEqual(item.Fields(), wantItem.Fields()) {
+		t.Fatalf("%q: item fields = %#v, want %#v", raw, item.Fields(), wantItem.Fields())
+	}
+}
+
+// TestUnifiedLogDecodeFastPath checks that a valid line uses the fast path.
+func TestUnifiedLogDecodeFastPath(t *testing.T) {
+	var fields map[string]any
+	if err := jsonv2.Unmarshal([]byte(`{"a":1,"b":[]}`), &fields, unifiedLogJSONOptions); err != nil {
+		t.Fatalf("fast path error = %v", err)
+	}
+	if want := map[string]any{"a": json.Number("1"), "b": []any{}}; !reflect.DeepEqual(fields, want) {
+		t.Fatalf("fast path fields = %#v, want %#v", fields, want)
 	}
 }
 

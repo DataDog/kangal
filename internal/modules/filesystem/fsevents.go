@@ -1606,19 +1606,14 @@ type approximateTimeMemo struct {
 	value map[string]any
 }
 
-// get returns approximateTime(eventID, anchors, fallback). Every call of one
-// memo must use the same anchors and fallback.
+// get returns the approximate_time object of eventID. Every call of one memo
+// must use the same anchors and fallback.
 func (m *approximateTimeMemo) get(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
 	idx, exact := anchorPosition(eventID, anchors)
 	if m.value == nil || m.idx != idx || m.exact != exact {
 		*m = approximateTimeMemo{idx: idx, exact: exact, value: approximateTimeAt(idx, exact, anchors, fallback)}
 	}
 	return m.value
-}
-
-func approximateTime(eventID uint64, anchors []dateAnchor, fallback time.Time) map[string]any {
-	idx, exact := anchorPosition(eventID, anchors)
-	return approximateTimeAt(idx, exact, anchors, fallback)
 }
 
 // anchorPosition binary-searches the anchors for eventID. anchors is sorted
