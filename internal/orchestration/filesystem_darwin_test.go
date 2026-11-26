@@ -20,11 +20,13 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/npmlayouttest"
 )
 
 type filesystemConsumeResult struct {
 	candidates     []collection.FilesystemCandidate
 	coverageErrors []collection.FilesystemCoverageError
+	exclusions     []collection.Exclusion
 	summary        collection.FilesystemSummary
 	err            error
 }
@@ -166,7 +168,10 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "plain", "lib", "ignored.js"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "plain", "node_modules", "nested", "package.json"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "@scope", "scoped", "package.json"))
-	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "hidden", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "lock.yaml"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg", "lib", "ignored.js"))
+	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", ".pnpm", ".hidden", "node_modules", "ignored", "package.json"))
 	writeFilesystemTestFile(t, filepath.Join(root, "project", "node_modules", "bad-slot"))
 	if err := os.Symlink("plain", filepath.Join(root, "project", "node_modules", "linked-slot")); err != nil {
 		t.Fatalf("Symlink(linked-slot) error = %v", err)
@@ -224,6 +229,7 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 
 	wantNPM := []string{
 		filepath.Join(root, "project", "node_modules"),
+		filepath.Join(root, "project", "node_modules", ".pnpm", "store-pkg@1.0.0", "node_modules", "store-pkg"),
 		filepath.Join(root, "project", "node_modules", "@scope", "scoped"),
 		filepath.Join(root, "project", "node_modules", "bad-slot"),
 		filepath.Join(root, "project", "node_modules", "linked-slot"),
@@ -1041,7 +1047,22 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "nested package", path: filepath.Join(root, "project", "node_modules", "plain", "node_modules", "child"), entryType: fs.ModeDir, match: true, descend: true},
 		{name: "package content pruned", path: filepath.Join(root, "project", "node_modules", "plain", "lib"), entryType: fs.ModeDir},
 		{name: "bin store pruned", path: filepath.Join(root, "project", "node_modules", ".bin"), entryType: fs.ModeDir},
-		{name: "pnpm store pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm"), entryType: fs.ModeDir},
+		{name: "pnpm store is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store entry is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm scoped store entry is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "@scope+tool@2.0.0"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store entry node_modules is not routed", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm store package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "left-pad"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm store dependency link", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "dep"), entryType: fs.ModeSymlink, match: true, descend: true},
+		{name: "pnpm store scoped package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "@scope+tool@2.0.0", "node_modules", "@scope", "tool"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm hoisted link", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules", "dep"), entryType: fs.ModeSymlink, match: true, descend: true},
+		{name: "pnpm store package content pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", "left-pad", "lib"), entryType: fs.ModeDir},
+		{name: "pnpm store entry content pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "other"), entryType: fs.ModeDir},
+		{name: "pnpm store hidden entry pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", ".cache"), entryType: fs.ModeDir},
+		{name: "pnpm store lock file is not routed", path: filepath.Join(root, "project", "node_modules", ".pnpm", "lock.yaml"), entryType: 0, descend: true},
+		{name: "pnpm store outside node_modules pruned", path: filepath.Join(root, ".pnpm"), entryType: fs.ModeDir},
+		{name: "pnpm hoisted node_modules is traversal only", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules"), entryType: fs.ModeDir, descend: true},
+		{name: "pnpm hoisted scoped package", path: filepath.Join(root, "project", "node_modules", ".pnpm", "node_modules", "@scope", "tool"), entryType: fs.ModeDir, match: true, descend: true},
+		{name: "pnpm store entry bin pruned", path: filepath.Join(root, "project", "node_modules", ".pnpm", "left-pad@1.3.0", "node_modules", ".bin"), entryType: fs.ModeDir},
 		{name: "hidden local directory pruned", path: filepath.Join(root, ".cache"), entryType: fs.ModeDir},
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
@@ -1070,6 +1091,80 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	rootEntry := filesystemTestDirEntry{name: "node_modules", typeMode: fs.ModeDir}
 	if filesystemNPMMatchesEntry(globalRoot, globalRoot, rootEntry) {
 		t.Fatal("explicit global node_modules root was routed as a local-project anchor")
+	}
+	storePackage := filepath.Join(globalRoot, collection.PNPMStoreDirName, "left-pad@1.3.0", "node_modules", "left-pad")
+	storeEntry := filesystemTestDirEntry{name: "left-pad", typeMode: fs.ModeDir}
+	if !filesystemNPMMatchesEntry(globalRoot, storePackage, storeEntry) || !filesystemNPMPathReachable(globalRoot, storePackage, true) {
+		t.Fatal("pnpm store directly below an explicit global node_modules root did not expose its package slot")
+	}
+}
+
+// TestFilesystemSourceRoutesCaseVariantNPMLayout walks a tree whose
+// node_modules and .pnpm directories have a different letter case. The
+// default macOS volume ignores letter case, so npm and Node use them as the
+// usual layout. The candidates keep the names on the disk.
+func TestFilesystemSourceRoutesCaseVariantNPMLayout(t *testing.T) {
+	root := t.TempDir()
+	anchor := filepath.Join(root, "variant", "Node_Modules")
+	writeFilesystemTestFile(t, filepath.Join(anchor, "pkg", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(anchor, ".PNPM", "a@1.0.0", "NODE_MODULES", "a", "package.json"))
+	writeFilesystemTestFile(t, filepath.Join(anchor, ".PNPM", "lock.yaml"))
+	request := filesystemRequest{
+		interests: []collection.FilesystemInterest{collection.FilesystemInterestNPMManifests},
+		consumers: []sourceConsumer{{
+			moduleName:          "npm_packages",
+			filesystemInterests: []collection.FilesystemInterest{collection.FilesystemInterestNPMManifests},
+		}},
+	}
+	source, handles, err := newFilesystemSource(
+		t.Context(),
+		request,
+		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
+		func(_ context.Context, path string, fn fs.WalkDirFunc) error { return filepath.WalkDir(path, fn) },
+		16,
+		filesystemIssueLimit,
+	)
+	if err != nil {
+		t.Fatalf("newFilesystemSource() error = %v", err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	if err := source.Prepare(t.Context()); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	npmResult := consumeFilesystem(t, handles["npm_packages"])
+	if err := source.Run(t.Context()); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	npm := receiveFilesystemResult(t, npmResult)
+	if npm.err != nil {
+		t.Fatalf("Consume() error = %v", npm.err)
+	}
+	want := []string{
+		anchor,
+		filepath.Join(anchor, ".PNPM", "a@1.0.0", "NODE_MODULES", "a"),
+		filepath.Join(anchor, "pkg"),
+	}
+	got := filesystemCandidatePaths(npm.candidates)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("npm candidate paths = %v, want %v", got, want)
+	}
+}
+
+// TestFilesystemNPMSharedLayoutCases runs the table that the npm_packages
+// tests also run, so the walker routes each path that the module puts in a
+// pnpm store.
+func TestFilesystemNPMSharedLayoutCases(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
+	for _, test := range npmlayouttest.Cases {
+		t.Run(test.Name, func(t *testing.T) {
+			path := filepath.Join(append([]string{root}, test.Path...)...)
+			entry := filesystemTestDirEntry{name: filepath.Base(path), typeMode: fs.ModeDir}
+			routed := filesystemNPMMatchesEntry(root, path, entry) && filesystemNPMPathReachable(root, filepath.Dir(path), true)
+			if routed != test.Routed {
+				t.Errorf("routed(%q) = %t, want %t", path, routed, test.Routed)
+			}
+		})
 	}
 }
 
@@ -2987,11 +3082,19 @@ func writeFilesystemTestFile(t *testing.T, path string) {
 
 func consumeFilesystem(t *testing.T, handle collection.FilesystemHandle) <-chan filesystemConsumeResult {
 	t.Helper()
+	return consumeFilesystemWithExclusions(t, handle, false)
+}
+
+// consumeFilesystemWithExclusions consumes handle. With takeExclusions, it
+// sets the Exclusion callback; without it, the summary counts them.
+func consumeFilesystemWithExclusions(t *testing.T, handle collection.FilesystemHandle, takeExclusions bool) <-chan filesystemConsumeResult {
+	t.Helper()
 	result := make(chan filesystemConsumeResult, 1)
 	go func() {
 		var candidates []collection.FilesystemCandidate
 		var coverageErrors []collection.FilesystemCoverageError
-		summary, err := handle.Consume(t.Context(), collection.FilesystemCallbacks{
+		var exclusions []collection.Exclusion
+		callbacks := collection.FilesystemCallbacks{
 			Candidate: func(candidate collection.FilesystemCandidate) error {
 				candidates = append(candidates, candidate)
 				return nil
@@ -3000,10 +3103,18 @@ func consumeFilesystem(t *testing.T, handle collection.FilesystemHandle) <-chan 
 				coverageErrors = append(coverageErrors, coverageError)
 				return nil
 			},
-		})
+		}
+		if takeExclusions {
+			callbacks.Exclusion = func(exclusion collection.Exclusion) error {
+				exclusions = append(exclusions, exclusion)
+				return nil
+			}
+		}
+		summary, err := handle.Consume(t.Context(), callbacks)
 		result <- filesystemConsumeResult{
 			candidates:     candidates,
 			coverageErrors: coverageErrors,
+			exclusions:     exclusions,
 			summary:        summary,
 			err:            err,
 		}

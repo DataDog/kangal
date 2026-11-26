@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 )
 
@@ -204,7 +205,7 @@ func TestParallelFilesystemAncestorCycle(t *testing.T) {
 }
 
 func parallelTestWalk(ctx context.Context, root string, workers, cacheSize int, fn fs.WalkDirFunc) (filesystemMetrics, error) {
-	return filesystemWalkWithCache(ctx, root, workers, cacheSize, fn, darwinGetattrlistbulk)
+	return filesystemWalkWithCache(ctx, root, workers, cacheSize, fn, bulkattr.Getattrlistbulk)
 }
 
 func parallelTestFixture(t *testing.T, shape string) string {
@@ -301,7 +302,7 @@ func parallelTestSnapshotWithCache(t *testing.T, root string, workers, cacheSize
 		err = getattrlistbulkWalkDir(root, fn)
 	} else {
 		var metrics filesystemMetrics
-		metrics, err = filesystemWalkWithCache(t.Context(), root, workers, cacheSize, fn, darwinGetattrlistbulk)
+		metrics, err = filesystemWalkWithCache(t.Context(), root, workers, cacheSize, fn, bulkattr.Getattrlistbulk)
 		if metrics.OpenPeak > int64(1+workers*2+cacheSize) {
 			t.Fatalf("descriptor bound exceeded: %d", metrics.OpenPeak)
 		}
@@ -382,7 +383,7 @@ func TestParallelFilesystemStatsOnlyOpenedDirectories(t *testing.T) {
 	for _, missingIdentity := range []bool{false, true} {
 		t.Run(fmt.Sprint(missingIdentity), func(t *testing.T) {
 			read := func(fd int, common, directory, file uint32, buffer []byte, options uint64) (int, error) {
-				n, err := darwinGetattrlistbulk(fd, common, directory, file, buffer, options)
+				n, err := bulkattr.Getattrlistbulk(fd, common, directory, file, buffer, options)
 				if missingIdentity && err == nil {
 					for offset, index := 0, 0; index < n; index++ {
 						length := int(binary.LittleEndian.Uint32(buffer[offset:]))

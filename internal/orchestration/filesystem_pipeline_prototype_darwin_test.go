@@ -25,6 +25,7 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
 	_ "github.com/DataDog/kangal/internal/modules/execution"
@@ -188,7 +189,7 @@ func runFilesystemPipeline(ctx context.Context, root, outputPath, variant string
 					capacity = 8
 				}
 				var err error
-				stats, err = filesystemWalkWithCache(ctx, path, workers, capacity, fn, darwinGetattrlistbulk)
+				stats, err = filesystemWalkWithCache(ctx, path, workers, capacity, fn, bulkattr.Getattrlistbulk)
 				return err
 			default:
 				return parallelFilesystemWalkDir(ctx, path, fn)

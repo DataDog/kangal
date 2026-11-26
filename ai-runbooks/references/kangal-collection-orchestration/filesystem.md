@@ -74,7 +74,11 @@ directory have the same available device and inode. Route the validated
 Data-side directory as a boundary candidate and do not descend through it for
 the timeline interest. Keep unique paths under `/System/Volumes/Data`
 reachable. If a firmlink cannot be read, parsed, or validated, emit a coverage
-issue and do not suppress its Data-side subtree. If the mount snapshot fails,
+issue and do not suppress its Data-side subtree. One exception applies: one
+side does not exist (`ENOENT`), and the other side is a directory or also does
+not exist (`/AppleInternal`). Then emit a `firmlink_not_present` issue. It
+keeps evidence and is not a coverage issue. Any other error on either side
+stays a coverage issue. If the mount snapshot fails,
 make `/` a no-descent timeline boundary and emit a coverage issue. Do not allow
 an uncontrolled external walk after scope discovery fails.
 
@@ -84,6 +88,21 @@ Only the coordinator invokes discovery callbacks, applies interest-union
 pruning, updates source counters, and routes candidates. A reader only opens a
 directory after the coordinator admits it. Reader results use a capacity-eight
 queue of at most 128 observations per batch. Module callbacks remain serial.
+
+Repeat each directory `openat`, `fstat`, `fstatat` and `getattrlistbulk`
+call that returns `EINTR` (Go sends `SIGURG` to preempt goroutines) through
+`internal/sysretry`. The first call is inline. The helper repeats the call
+only after `EINTR`, at most `sysretry.Limit` (100) times, with a context
+check before each repeat. A call that still returns `EINTR` is an issue for that
+directory. A cancellation during the repeats ends the walk with its cause and
+no `EINTR` issue. Never repeat `close`: Darwin releases the descriptor before
+`close` returns `EINTR`. A test hook replaces only the system call, never the
+repeat. This limit is a provider limit, outside BOUNDS.
+
+The SHA-1, code-signing, notarization and bundle providers use the same repeat.
+The mount snapshot (`getfsstat`) uses it too. Module calls on an evidence path
+must use it (ACQ-2). Outside the walker, a call that still returns `EINTR`
+returns it to its caller.
 
 The coordinator retains pending directory jobs and their ancestor identities,
 not completed paths or file contents. The pending list is uncapped and can grow
@@ -180,7 +199,13 @@ other than `.config`, and for `Library`, `Applications`, `Movies`, `Music`,
 `Pictures`, `Public`, `Downloads`, and `__pycache__`. It also excludes the Go
 package cache `go/pkg` in each home. The `GOPATH` environment variable does not
 change these exclusions (pitfall C1). Inside `node_modules`,
-prune hidden `.bin` and `.pnpm` stores and unrelated package content. An
+prune hidden `.bin` and unrelated package content. Enter the pnpm store
+`.pnpm` only at `.pnpm/<entry>/node_modules` and the hoisted
+`.pnpm/node_modules`, and route their package slots; prune other store
+content. Match `node_modules` and `.pnpm` in any letter case (the shared
+`collection` predicates, which compare the length first): the default macOS
+volume ignores letter case, and on a case-sensitive volume a variant only adds
+records. An
 explicit npm global root remains reachable even when its parent home path would
 be pruned. Within
 an installed package, descend only where the npm layout can lead to another
@@ -256,12 +281,42 @@ resolve a routed `.git` entry and the Git paths that it names. The npm parser ca
 explicitly resolve and open a package-slot symlink target. npm must use a bounded
 safe validation and open flow, attempt only the target package manifest, and
 retain the original candidate observation and link text. It must not enumerate
-the target subtree. Every routed package-slot link
+the target subtree. A routed package-slot link
 sets `target_packages_unexpanded=true` and `evidence_partial=true`, even when
 target validation or the manifest read fails. Count it in
-`unexpanded_package_links_emitted`. Other consumers do not gain implicit
-permission to read a symlink target. This exception does not apply to a
-non-directory direct `@scope` entry. The npm parser must not resolve or
+`unexpanded_package_links_emitted`. The exception is a link whose resolved
+target is a package directory in a pnpm store that the walker routes (the
+store of the link's project or of an ancestor project in the same root): it
+sets `target_pnpm_store_path`, is not partial, and counts in
+`pnpm_store_package_links_emitted`. Each directory from the `node_modules`
+directory that holds that store down to the parent of the target must open
+for reading with no-follow, and the target must be a real directory.
+
+A link in a pnpm store gets a compact, non-partial store link record
+(`discovery_role="pnpm_store_link"`, counted in `pnpm_store_links_emitted`)
+when all of these conditions are true:
+
+- the walker observation has no error;
+- a fresh `lstat` and `readlink` of the link agree with the walker
+  observation;
+- the fresh link text, followed one component at a time from the directory of
+  the link, goes through real directories only;
+- the text reaches a package slot of a store entry in the same store, and the
+  walker routes that slot: each directory from the `node_modules` directory
+  that holds the store down to the parent of the slot opens for reading with
+  no-follow.
+
+The kernel resolves `..` after it follows a symlink, so a lexical clean is not
+sufficient. A slot or entry named `node_modules` in any letter case is a
+nested `node_modules` directory, not a store package slot.
+
+The record keeps the link text, the resolved target, `target_pnpm_store_path`,
+the store entry that holds the link and the `lstat` file object of the link. It
+reads no manifest. Any other link in a store gets a normal package-slot link
+record with `pnpm_store_link_retained=true`.
+
+Other consumers do not gain implicit permission to read a symlink target.
+This exception does not apply to a non-directory direct `@scope` entry. The npm parser must not resolve or
 enumerate that scope container. Count reachable symlinks that were not followed
 in `symlinks_excluded`; they are not issues.
 Surface
@@ -270,7 +325,8 @@ issues through the consumer summary. Keep exact issue and
 pruning totals, but retain no more than 1,024 detailed issues per consumer and set
 the truncation flag when needed.
 A consumer that declares the timeline interest also receives every
-issue as one ordered `FilesystemCoverageError`. Attach the immutable candidate
+issue that loses evidence as one ordered `FilesystemCoverageError`. An issue
+that keeps evidence (`collection.IssueKeepsEvidence`) is not a coverage error. Attach the immutable candidate
 when the affected entry was observed. Do not limit this durable failure stream
 to the summary's 1,024 retained details. Preparation and fatal walk failures stay
 in the terminal summary; the existing timeline module converts each non-empty
@@ -279,7 +335,8 @@ terminal field to one `coverage_error` before its status (a known deviation in
 is not followed does not make collection status partial
 because target non-traversal is the provider contract.
 The npm parser can still try a routed package-slot target manifest as described
-above, but that record is partial because target packages remain unexpanded.
+above, but that record is partial because target packages remain unexpanded,
+unless the target is in a routed pnpm store.
 Other coverage issues are status evidence, not a fatal source failure. A
 provider-wide prepare or walk failure returns one typed `FilesystemSourceError`
 to the scheduler. `Consume` returns the terminal summary, counters intact and
@@ -345,7 +402,7 @@ parent. A package-slot symlink uses the explicit safe target flow above. It
 attempts the target manifest only. It remains partial with
 `target_packages_unexpanded=true`, and it contributes to
 `unexpanded_package_links_emitted` whether or not target or manifest access
-succeeds. Nested packages that are available only through that target are not
+succeeds, unless its target is in a routed pnpm store (see above). Nested packages that are available only through that target are not
 collected. A blocked scope container produces one durable partial record
 without an open, target resolution, or child enumeration. That record has the complete walker
 observation, `discovery_role="scope_container"`, `target_followed=false`,
@@ -361,9 +418,12 @@ reads with a 64 KiB buffer and retains at most 8 MiB (a known capped reader,
 the complete decoded JSON object. Mirror non-conflicting source keys at the
 `data` top level for compatibility, but collector-owned top-level keys always
 win. Thus, a source key collision remains in `data.manifest` and cannot replace
-filesystem or integrity evidence. A present but unreadable, malformed,
-truncated, missing-identity, non-regular, or unsafe manifest produces partial
-evidence instead of being silently dropped.
+filesystem or integrity evidence. A present but unreadable, truncated,
+non-regular, or unsafe manifest produces partial evidence instead of being
+silently dropped. A malformed manifest keeps its raw bytes, a manifest without
+a non-empty string `name` or `version` sets `missing_identity_fields`, and an absent
+`package.json` (`ENOENT` on open) sets `manifest_absent`; none of these is
+partial, because no evidence is lost.
 
 npm package classification is derived from the candidate root and structural
 path. It must not depend on candidate arrival order. `installed_by` uses bounded
@@ -375,7 +435,9 @@ must not reread the parent until replacement or eviction. Any attribution
 diagnostic is a failed enrichment; it does not make the child partial
 (OUT-7). When no acceptable decoded name
 is available, use the path-derived fallback and emit
-`installed_by_lookup_error`. An oversized name must stay complete in the parent
+`installed_by_lookup_error`. A project parent (not a package slot) can have no
+non-empty string `name` or no `package.json`. That is not a failed lookup. Use
+the project directory name with no `installed_by_lookup_error`. An oversized name must stay complete in the parent
 record's `data.manifest`. The module must not retain a full package graph or wait
 for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
@@ -389,7 +451,16 @@ Emit one `filesystem_entry` with the complete `filesystem_observation` for each
 candidate. Use its available modification time as `event_time`; otherwise use
 collection time and count the fallback. Emit one `coverage_error` for each
 non-symlink `FilesystemCoverageError`; attach the complete observation when the
-delivery has a candidate. Its event time is diagnostic collection time. A
+delivery has a candidate. Its event time is diagnostic collection time. An
+issue that keeps evidence (`collection.IssueKeepsEvidence`) is never a
+`FilesystemCoverageError`; it stays in `source_issues`. A directory that macOS
+protects (`data_vault`, `protected_by_macos`) also comes as one ready-made
+`collection.Exclusion` through the `Exclusion` callback, which the timeline
+gives to `st.Exclude`. Every current consumer (Git hooks, IDE automation,
+npm and the timeline) sets the callback. So each protected path has its
+`excluded_entry` in every walker module whose route needs that subtree. A consumer without that callback
+gets the count in `FilesystemSummary.Excluded`, so each path still counts one
+time under `data_vaults_excluded` or `protected_by_macos_excluded`. A
 symlink candidate remains an entry record and expected no-follow behavior does
 not produce a coverage record or make status partial by itself.
 
@@ -399,7 +470,8 @@ ACL or xattr lookup, allocation lookup, or per-entry metadata repair. It keeps
 no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
-mount and firmlink no-descent counters, exact source issue total, bounded issue
+mount and firmlink no-descent counters, `data_vaults_excluded` and
+`protected_by_macos_excluded` (with one `excluded_entry` for each path), exact source issue total, bounded issue
 sample and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
 one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of

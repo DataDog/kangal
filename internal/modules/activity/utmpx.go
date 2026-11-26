@@ -27,6 +27,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -167,7 +168,7 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	path := filepath.Join(m.root(), utmpxSourcePath)
 	// /private/var/run is root-owned, so a no-follow open of the final
 	// component is the ACQ-2 check for this known path.
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			stats.st.Add("artifacts_excluded", 1)
@@ -187,7 +188,7 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	defer file.Close()
 
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := sysretry.Fstat(ctx, fd, &st); err != nil {
 		return emitUtmpxSourceError(stats, path, "fstat", err)
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {

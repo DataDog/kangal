@@ -33,6 +33,7 @@ import (
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/safefile"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -907,7 +908,7 @@ func openRegularFile(path string) notificationOpenedFile {
 		return notificationOpenedFile{status: "stat_failed", err: err}
 	}
 	var lstat unix.Stat_t
-	if err := unix.Lstat(path, &lstat); err != nil {
+	if err := sysretry.Lstat(context.Background(), path, &lstat); err != nil {
 		return notificationOpenedFile{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsRegular() {
@@ -924,7 +925,7 @@ func openRegularFile(path string) notificationOpenedFile {
 		}
 	}
 
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return notificationOpenedFile{status: "open_failed", err: err}
 	}
@@ -946,7 +947,7 @@ func openRegularFile(path string) notificationOpenedFile {
 		return notificationOpenedFile{status: "stat_failed", err: err}
 	}
 	var fstat unix.Stat_t
-	if err := unix.Fstat(fd, &fstat); err != nil {
+	if err := sysretry.Fstat(context.Background(), fd, &fstat); err != nil {
 		return notificationOpenedFile{info: fi, infoSource: collection.FileSourceFstat, status: "stat_failed", err: err}
 	}
 	if !fi.Mode().IsRegular() {
@@ -979,7 +980,7 @@ func openRegularDir(path string) notificationOpenedDir {
 		return notificationOpenedDir{status: "stat_failed", err: err}
 	}
 	var lstat unix.Stat_t
-	if err := unix.Lstat(path, &lstat); err != nil {
+	if err := sysretry.Lstat(context.Background(), path, &lstat); err != nil {
 		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	if !lfi.Mode().IsDir() {
@@ -996,7 +997,7 @@ func openRegularDir(path string) notificationOpenedDir {
 		}
 	}
 
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "open_failed", err: err}
 	}
@@ -1018,7 +1019,7 @@ func openRegularDir(path string) notificationOpenedDir {
 		return notificationOpenedDir{info: lfi, infoSource: collection.FileSourceLstat, status: "stat_failed", err: err}
 	}
 	var fstat unix.Stat_t
-	if err := unix.Fstat(fd, &fstat); err != nil {
+	if err := sysretry.Fstat(context.Background(), fd, &fstat); err != nil {
 		return notificationOpenedDir{info: fi, infoSource: collection.FileSourceFstat, status: "stat_failed", err: err}
 	}
 	if !fi.Mode().IsDir() {
@@ -1049,7 +1050,7 @@ func openRegularDirAt(parent *os.File, name, displayPath string) notificationOpe
 	if strings.ContainsRune(name, os.PathSeparator) {
 		return notificationOpenedDir{status: "open_failed", err: fmt.Errorf("invalid path component %q", name)}
 	}
-	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(context.Background(), int(parent.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		status := "open_failed"
 		switch {
@@ -1097,7 +1098,7 @@ func openRegularFileAt(dir *os.File, name, displayPath string) notificationOpene
 	if strings.ContainsRune(name, os.PathSeparator) {
 		return notificationOpenedFile{status: "open_failed", err: fmt.Errorf("invalid path component %q", name)}
 	}
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(context.Background(), int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			link, changed := observeLinkAt(dir, name, displayPath)

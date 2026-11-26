@@ -164,7 +164,7 @@ func filesystemOpenCached(ctx context.Context, root string, anchor int, job file
 	// The parent descriptor pins the original directory, as in recursive walking.
 	// It does not prove that the original absolute path still names that parent.
 	// Open only the direct child and verify its discovery identity before reading.
-	fd, openErr := unix.Openat(parent.fd, filepath.Base(job.path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, openErr := m.openDirectoryAt(ctx, parent.fd, filepath.Base(job.path))
 	if openErr == nil {
 		m.opened()
 	}
@@ -172,5 +172,5 @@ func filesystemOpenCached(ctx context.Context, root string, anchor int, job file
 	if openErr != nil {
 		return filesystemOpenedDirectory{}, openErr
 	}
-	return filesystemCheckOpened(fd, job, m)
+	return filesystemCheckOpened(ctx, fd, job, m)
 }

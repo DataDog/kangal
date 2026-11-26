@@ -8,7 +8,9 @@ package orchestration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 const (
@@ -121,7 +124,7 @@ type filesystemTimelineScopeOperations struct {
 
 func defaultFilesystemTimelineScope(ctx context.Context) (filesystemTimelineScope, []collection.FilesystemIssue) {
 	return discoverFilesystemTimelineScope(ctx, filesystemTimelineScopeOperations{
-		mounts:   currentFilesystemMounts,
+		mounts:   func() ([]filesystemMountInfo, error) { return currentFilesystemMounts(ctx) },
 		readFile: os.ReadFile,
 		lstat:    lstatFilesystemCandidate,
 	})
@@ -211,15 +214,28 @@ func discoverFilesystemTimelineScope(
 		logicalMetadata, logicalMode, logicalErr := operations.lstat(firmlink.logicalPath)
 		dataMetadata, dataMode, dataErr := operations.lstat(firmlink.dataPath)
 		if logicalErr != nil || dataErr != nil || !logicalMode.IsDir() || !dataMode.IsDir() {
+			kind := collection.FilesystemIssueStat
+			errorText := filesystemFirmlinkValidationError(
+				logicalErr,
+				dataErr,
+				logicalMode.IsDir(),
+				dataMode.IsDir(),
+			)
+			// /usr/share/firmlinks lists entries that only some Macs have,
+			// for example /AppleInternal, where both sides are missing. A
+			// missing side loses no evidence when the other side is also
+			// missing or is a directory: the walk still reaches the side
+			// that exists. Only the duplicate check is not set for this
+			// firmlink. Any other error stays a coverage error.
+			if filesystemFirmlinkSideAbsent(logicalErr, dataErr, dataMode.IsDir()) ||
+				filesystemFirmlinkSideAbsent(dataErr, logicalErr, logicalMode.IsDir()) {
+				kind = collection.FilesystemIssueFirmlinkNotPresent
+				errorText = "firmlink not present on this Mac: " + errorText
+			}
 			issues = append(issues, collection.FilesystemIssue{
-				Kind: collection.FilesystemIssueStat,
-				Path: firmlink.dataPath,
-				Error: filesystemFirmlinkValidationError(
-					logicalErr,
-					dataErr,
-					logicalMode.IsDir(),
-					dataMode.IsDir(),
-				),
+				Kind:  kind,
+				Path:  firmlink.dataPath,
+				Error: errorText,
 			})
 			continue
 		}
@@ -260,14 +276,16 @@ func discoverFilesystemTimelineScope(
 	return scope, issues
 }
 
-func currentFilesystemMounts() ([]filesystemMountInfo, error) {
-	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+// currentFilesystemMounts lists the mounted filesystems. Each getfsstat
+// repeats after EINTR (sysretry).
+func currentFilesystemMounts(ctx context.Context) ([]filesystemMountInfo, error) {
+	count, err := sysretry.Getfsstat(ctx, nil, unix.MNT_NOWAIT)
 	if err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < 8; attempt++ {
 		buffer := make([]unix.Statfs_t, count+8)
-		observed, err := unix.Getfsstat(buffer, unix.MNT_NOWAIT)
+		observed, err := sysretry.Getfsstat(ctx, buffer, unix.MNT_NOWAIT)
 		if err != nil {
 			return nil, err
 		}
@@ -345,6 +363,13 @@ func parseFilesystemFirmlinks(data []byte) ([]filesystemFirmlink, []collection.F
 		return strings.Compare(a.logicalPath, b.logicalPath)
 	})
 	return slices.Compact(firmlinks), issues
+}
+
+// filesystemFirmlinkSideAbsent tells if one firmlink side does not exist
+// (sideErr) and the other side (otherErr, otherDir) is missing too or is a
+// directory.
+func filesystemFirmlinkSideAbsent(sideErr, otherErr error, otherDir bool) bool {
+	return errors.Is(sideErr, fs.ErrNotExist) && (errors.Is(otherErr, fs.ErrNotExist) || (otherErr == nil && otherDir))
 }
 
 func filesystemFirmlinkValidationError(

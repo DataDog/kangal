@@ -239,6 +239,8 @@ The helper cannot make these decisions:
   - a scope boundary of the shared filesystem provider
     (`pruned_directories`, `symlinks_excluded`,
     `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`;
+    a directory that macOS protects, counted in `data_vaults_excluded` or
+    `protected_by_macos_excluded`;
     [orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming)).
     A symlink that the walker does not follow is not an issue.
 - Write a count mismatch as an issue, which sets `partial`, not as the
@@ -495,6 +497,12 @@ Rules:
 
 - Open with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, walking path
   components with `Openat` when any ancestor is user-writable.
+- Make each `x/sys/unix` or `syscall` open, stat, readlink or `getfsstat` call through
+  `internal/sysretry`. Go sends `SIGURG` to preempt goroutines, and Darwin can
+  then end the call with `EINTR`; `x/sys/unix` does not repeat it. The `os`
+  package repeats its own calls. If the calling function has a context, pass
+  it. If not, pass `context.Background()`. `sysretry.Limit` stops the repeat.
+  Never repeat `close`.
 - After opening, confirm `Fstat` reports the expected type (a regular file,
   or a directory for a directory open) and compare it with the baseline
   source, recording a mismatch as an integrity issue:
@@ -621,6 +629,15 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
   `/Users` entry, a directory-service home that is a symlink or not a
   directory, or an `Lstat` failure other than `ENOENT`) is a `source_issues`
   entry and sets `partial`: that home's evidence is not collected.
+  Exception: `collection.MacOSProtectionFor` can classify an `EPERM` on a
+  home, or on a path below it, as a protected path. That path is one
+  `excluded_entry` from `MacOSProtection.Exclusion(collection.ProtectedRead{…})`.
+  Count it in `data_vaults_excluded` or `protected_by_macos_excluded` (both
+  added at 0). It is not `partial` and has no `collection_error`
+  ([Paths that macOS protects](../../docs/output/status-record.md#paths-that-macos-protects)).
+  Call the classifier only on the failure path. When it returns false, the
+  `EPERM` stays a failure, with `FailureFields()` added to its fields. Never
+  classify an error of Kangal's own staging or temporary files.
 - A home found only under `/Users`, with no account record, has `Username: ""`
   and a `home_without_account` issue in the status record. That home is still
   collected (not `partial`, OUT-4). The status record's `Username` is `""`.

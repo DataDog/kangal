@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -30,6 +31,7 @@ type preferencePaneRoot struct {
 	Path     string
 	Scope    string
 	Username string
+	Home     string // the account home of a user root, otherwise ""
 }
 
 // Private fixture seams leave production account discovery and descriptor reads unchanged.
@@ -58,7 +60,7 @@ func preferencePaneRoots(ctx context.Context) ([]preferencePaneRoot, []pluginDis
 	roots := []preferencePaneRoot{{Path: "/System/Library/PreferencePanes", Scope: "builtin", Username: "root"}, {Path: "/Library/PreferencePanes", Scope: "system", Username: "root"}}
 	homes, issues := discoverPluginHomes(ctx)
 	for _, home := range homes {
-		roots = append(roots, preferencePaneRoot{Path: filepath.Join(home.Path, "Library", "PreferencePanes"), Scope: "user", Username: home.Username})
+		roots = append(roots, preferencePaneRoot{Path: filepath.Join(home.Path, "Library", "PreferencePanes"), Scope: "user", Username: home.Username, Home: home.Path})
 	}
 	return roots, issues
 }
@@ -70,7 +72,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		snapshot = run.Snapshot()
 	}
 	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID()}, emit)
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "enrichment_failed_count", "symlinks_excluded"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -103,6 +105,13 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 	// A whole-source failure (dscl, /Users) is a failed source. An issue
 	// with one account or home is a status issue only.
 	for _, issue := range discoveryIssues {
+		if issue.Excluded != nil {
+			// A home that macOS protects is not partial.
+			if err := st.Exclude(*issue.Excluded); err != nil {
+				return err
+			}
+			continue
+		}
 		st.Add("home_discovery_errors", 1)
 		if issue.Stage == "" {
 			st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
@@ -153,10 +162,10 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		}
 		return scan.record(root, root.Path, "source_status", data, time.Now().UTC(), "collection time")
 	}
-	// failed records one failed root: the status counter, a source_status
-	// record, and st.SourceFailure (the source error and a collection_error
-	// record).
-	failed := func(status, stage string, err error) error {
+	// failedWith records one failed root: the status counter, a
+	// source_status record, and st.SourceFailureWith (the source error and a
+	// collection_error record with fields). failed has no fields.
+	failedWith := func(status, stage string, err error, fields map[string]any) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // A cancellation is not a source failure.
 		}
@@ -164,8 +173,9 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		if emitErr := statusRecord(status, err); emitErr != nil {
 			return emitErr
 		}
-		return scan.st.SourceFailure(root.Path, root.Path, stage, err)
+		return scan.st.SourceFailureWith(root.Path, root.Path, stage, err, fields)
 	}
+	failed := func(status, stage string, err error) error { return failedWith(status, stage, err, nil) }
 	if scan.openPath == nil {
 		scan.openPath = openPluginPath
 	}
@@ -176,7 +186,16 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 			scan.st.Add("roots_excluded", 1)
 			return statusRecord("absent", nil)
 		}
-		return failed("unavailable", "open", err)
+		// A root that macOS protects is not partial: its source_status
+		// record and an excluded_entry.
+		excluded, fields := pluginProtectedRead(ctx, root.Path, root.Home, root.Username, "open", err)
+		if excluded != nil {
+			if emitErr := statusRecord(pluginProtectedStatus, err); emitErr != nil {
+				return emitErr
+			}
+			return scan.st.Exclude(*excluded)
+		}
+		return failedWith("unavailable", "open", err, fields)
 	}
 	defer func() {
 		if closeErr := dir.Close(); closeErr != nil {
@@ -250,7 +269,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 // own symlink and returns the bundle record payload with its event time.
 func observePreferencePaneEntry(ctx context.Context, scan preferencePaneScan, path, name string, dirFd int) (map[string]any, time.Time, string) {
 	var stat unix.Stat_t
-	observeErr := unix.Fstatat(dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	observeErr := sysretry.Fstatat(ctx, dirFd, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
 	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}, "notarization": nil}
 	observation := pluginEntryObservation(path, name)
 	data["source_entry"] = observation

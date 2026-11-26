@@ -108,7 +108,7 @@ func (s *bundleService) Metadata(ctx context.Context, path string) (collection.B
 		err = fmt.Errorf("observe bundle Info.plist: %w", err)
 		return collection.BundleMetadata{Error: err.Error()}, err
 	}
-	if err := opened.validateAndClose("bundle-info-observation"); err != nil {
+	if err := opened.validateAndClose(ctx, "bundle-info-observation"); err != nil {
 		return collection.BundleMetadata{Error: err.Error()}, err
 	}
 	if err := revalidateFullPath(ctx, reference.Path, reference.Identity, "bundle-info-observation-full-path"); err != nil {
@@ -183,7 +183,7 @@ func (s *bundleService) readExecutableName(ctx context.Context, bundlePath strin
 		return "", err
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(contextReader{ctx: ctx, reader: opened.file}, maxBundleInfoPlistBytes+1))
-	validationErr := opened.validateAndClose("bundle-info-post-read")
+	validationErr := opened.validateAndClose(ctx, "bundle-info-post-read")
 	if validationErr == nil {
 		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "bundle-info-post-read-full-path")
 	}
@@ -248,7 +248,7 @@ func (s *bundleService) resolveExecutable(ctx context.Context, executable string
 		err = fmt.Errorf("observe bundle executable: %w", err)
 		return collection.BundleMetadata{Error: err.Error()}, err
 	}
-	if err := opened.validateAndClose("bundle-executable-observation"); err != nil {
+	if err := opened.validateAndClose(ctx, "bundle-executable-observation"); err != nil {
 		return collection.BundleMetadata{Error: err.Error()}, err
 	}
 	if err := revalidateFullPath(ctx, reference.Path, reference.Identity, "bundle-executable-observation-full-path"); err != nil {

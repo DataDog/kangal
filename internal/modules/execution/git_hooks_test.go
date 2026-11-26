@@ -599,7 +599,7 @@ func TestParseGitDirPointer_crlf(t *testing.T) {
 	if err := os.WriteFile(gitf, []byte("gitdir: "+rel+"\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseGitDirPointer(gitf)
+	got, err := parseGitDirPointer(t.Context(), gitf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestParseGitDirPointer_absolute(t *testing.T) {
 	if err := os.WriteFile(gitf, []byte("gitdir: "+absTarget+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := parseGitDirPointer(gitf)
+	got, err := parseGitDirPointer(t.Context(), gitf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +644,7 @@ func TestParseGitDirPointerReportsScannerError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := parseGitDirPointer(gitf)
+	_, err := parseGitDirPointer(t.Context(), gitf)
 	if !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("parseGitDirPointer error = %v, want bufio.ErrTooLong", err)
 	}
@@ -993,7 +993,7 @@ func TestResolveHooksBaseDir_configOnlyCommon(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoGit, "commondir"), []byte(rel+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hb := resolveHooksBaseDir(filepath.Clean(repoGit))
+	hb := resolveHooksBaseDir(t.Context(), filepath.Clean(repoGit))
 	want := filepath.Clean(common)
 	if hb.base != want {
 		t.Fatalf("resolveHooksBaseDir base = %q, want %q", hb.base, want)
@@ -1018,7 +1018,7 @@ func TestResolveHooksBaseDir_oversizedCommondir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "commondir"), big, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hb := resolveHooksBaseDir(gitDir)
+	hb := resolveHooksBaseDir(t.Context(), gitDir)
 	if hb.commondirErr == nil {
 		t.Fatalf("commondirErr = nil, want non-nil for an oversized commondir file")
 	}
@@ -2945,7 +2945,7 @@ func TestProbeGitEntry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := tc.setup(t, t.TempDir())
-			got, err := probeGitEntry(p, tc.isDir)
+			got, err := probeGitEntry(t.Context(), p, tc.isDir)
 			if got != tc.want {
 				t.Errorf("probeGitEntry(%q, %v) probe = %d, want %d", p, tc.isDir, got, tc.want)
 			}
@@ -2970,7 +2970,7 @@ func TestProbeGitEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
-		got, err := probeGitEntry(p, false)
+		got, err := probeGitEntry(t.Context(), p, false)
 		if got != gitEntryUnreadable {
 			t.Errorf("probeGitEntry(%q, false) probe = %d, want gitEntryUnreadable", p, got)
 		}
@@ -3252,6 +3252,7 @@ func TestBirthTimeFromInfo_epochSentinel(t *testing.T) {
 
 type fakeGitHooksFilesystemHandle struct {
 	candidates []collection.FilesystemCandidate
+	exclusions []collection.Exclusion
 	summary    collection.FilesystemSummary
 	err        error
 }
@@ -3300,6 +3301,14 @@ func (h *fakeGitHooksFilesystemHandle) Consume(
 			return h.summary, err
 		}
 		if err := callbacks.Candidate(candidate); err != nil {
+			return h.summary, err
+		}
+	}
+	for _, exclusion := range h.exclusions {
+		if callbacks.Exclusion == nil {
+			return h.summary, errors.New("exclusion callback is nil")
+		}
+		if err := callbacks.Exclusion(exclusion); err != nil {
 			return h.summary, err
 		}
 	}
@@ -5164,5 +5173,42 @@ func TestBuildHookFileMapLogicalMaxTime(t *testing.T) {
 		if value, ok := m[key]; ok {
 			t.Fatalf("%s = %v, want absent when the birth time is not later", key, value)
 		}
+	}
+}
+
+// A directory that macOS protects, which the walker delivers through the
+// Exclusion callback, gets an excluded_entry and counts one time. It does
+// not set partial.
+func TestGitHooksRecordsWalkerExclusions(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	issue := collection.FilesystemIssue{Kind: collection.FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"}
+	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
+	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
+		exclusions: []collection.Exclusion{exclusion},
+		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+	})
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	walkerExclusionsCheck(t, records, issue.Path)
+}
+
+// walkerExclusionsCheck checks one excluded_entry for path, counted in
+// data_vaults_excluded, and a status that is not partial.
+func walkerExclusionsCheck(t *testing.T, records []types.Record, path string) {
+	t.Helper()
+	excluded := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ExcludedRecordKind && record.Data["path"] == path {
+			excluded++
+		}
+	}
+	status := records[len(records)-1].Data
+	if excluded != 1 || status[collection.DataVaultCounter] != 1 || status["partial"] != false {
+		t.Fatalf("excluded_entry records = %d, status = %v; want one record, data_vaults_excluded 1 and not partial", excluded, status)
 	}
 }

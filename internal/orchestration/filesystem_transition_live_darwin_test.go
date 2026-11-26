@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/DataDog/kangal/internal/bulkattr"
 )
 
 // Local read-only review probe. Enumerate immediate children only.
@@ -49,7 +51,7 @@ func TestFilesystemLiveDirectoryTransitions(t *testing.T) {
 			for _, capacity := range []int{16, 0} {
 				t.Run(fmt.Sprintf("cache%d", capacity), func(t *testing.T) {
 					parallel, issues := scan(func(ctx context.Context, root string, fn fs.WalkDirFunc) error {
-						_, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, capacity, fn, darwinGetattrlistbulk, filesystemWalkOptions{
+						_, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, capacity, fn, bulkattr.Getattrlistbulk, filesystemWalkOptions{
 							admitTransition: func(path string) bool {
 								return path == target || strings.HasPrefix(target, path+"/")
 							},

@@ -771,6 +771,7 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		BackpressureEvents:             7,
 		BackpressureDuration:           1500 * time.Millisecond,
 		IssueCount:                     2,
+		Excluded:                       map[string]int{collection.DataVaultCounter: 2},
 		Issues: []collection.FilesystemIssue{
 			{Kind: collection.FilesystemIssueWalk, Path: "/w", Error: "operation not permitted"},
 		},
@@ -795,6 +796,8 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		"symlinks_excluded":                 1,
 		"mount_boundaries_not_descended":    5,
 		"firmlink_duplicates_not_descended": 6,
+		"data_vaults_excluded":              2,
+		"protected_by_macos_excluded":       0,
 		"queue_capacity":                    64,
 		"backpressure_events":               7,
 		"backpressure_duration_ms":          int64(1500),

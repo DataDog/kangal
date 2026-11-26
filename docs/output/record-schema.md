@@ -1,6 +1,6 @@
 # Record schema
 
-Module records use this schema. Kangal does not include `source_path` when a record has no source path. Kangal always includes all other schema fields.
+Module records use this schema. Kangal does not include `source_path` when a record has no source path. Kangal includes `level` and `message` only in `kangal_debug` records. Kangal always includes all other schema fields.
 
 | Field | Description |
 |---|---|
@@ -15,6 +15,8 @@ Module records use this schema. Kangal does not include `source_path` when a rec
 | `source_path` | Path of the source artifact. Kangal does not include this field when a record has no source path. |
 | `tool` | Always `kangal`. Distinguishes Kangal records from other tools in the same pipeline. |
 | `tool_version` | Git hash derived version of the binary used |
+| `level` | Only in `kangal_debug` records: the level of the log line, for example `debug`. Not included when the line is not valid JSON or when the value is empty or not a string. See [Debug log](../guide/output.md#debug-log). |
+| `message` | Only in `kangal_debug` records: the message of the log line. Not included when the line is not valid JSON or when the value is empty or not a string. See [Debug log](../guide/output.md#debug-log). |
 | `data` | All parsed artifact fields in a verbose, lossless representation |
 
 The `event_time_desc` field is a first-class part of the schema — analysts should never have to guess what a timestamp means or trace it back to source code.

@@ -75,7 +75,7 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 // collect emits the launch item records through st and writes the counters
 // to st.
 func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
-	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", "plist_truncated_skipped"} {
+	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", "plist_truncated_skipped", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	if err := ctx.Err(); err != nil {
@@ -118,7 +118,7 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(target.Dir)
+		entries, err := launchItemsReadDir(target.Dir)
 		if err != nil {
 			log.Debug().Err(err).Str("dir", target.Dir).Msg("launch_items: skip directory")
 			if errors.Is(err, fs.ErrNotExist) {
@@ -128,7 +128,16 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 				}
 				continue
 			}
-			if err := st.SourceFailure(target.Dir, target.Dir, "list", err); err != nil {
+			// A directory that macOS protects is not partial (R6).
+			protection, denied, protected := macOSProtectionBelow(ctx, err, target.Dir, target.Home, launchItemsEntryFlags, launchItemsRootWithFullDiskAccess)
+			if protected {
+				read := collection.ProtectedRead{Path: denied, Username: target.Username, Stage: "list", Error: err.Error()}
+				if err := st.Exclude(protection.Exclusion(read)); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := st.SourceFailureWith(target.Dir, target.Dir, "list", err, protection.FailureFields()); err != nil {
 				return err
 			}
 			continue
@@ -587,6 +596,12 @@ func (s statusInfo) toMap() map[string]any {
 var (
 	launchdUserHomes = userHomes
 	activeGUIUserUID = consoleUserUID
+	// launchItemsReadDir lists one launch item directory.
+	// launchItemsEntryFlags and launchItemsRootWithFullDiskAccess run only
+	// after an EPERM on a directory (collection.MacOSProtectionFor).
+	launchItemsReadDir                = os.ReadDir
+	launchItemsEntryFlags             = collection.EntryFlags
+	launchItemsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 	// launchdOverridesDir holds the launchd override databases.
 	launchdOverridesDir = "/private/var/db/launchd.db"
 	launchdAgentDirs    = func() []string {
@@ -978,7 +993,25 @@ func userHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 		}
 	}
 	sort.Slice(homes, func(i, j int) bool { return homes[i].Home < homes[j].Home })
+	protectHomes(ctx, issues)
 	return homes, issues
+}
+
+// protectHomes sets Excluded on each home_unreadable home that macOS
+// protects (macOSProtection): the lstat of the home got EPERM, and the home
+// has the UF_DATAVAULT flag in the listing of its parent, or Kangal runs as
+// root with Full Disk Access.
+func protectHomes(ctx context.Context, issues []dsclDiscoveryIssue) {
+	for i := range issues {
+		issue := &issues[i]
+		if issue.Reason != "home_unreadable" || issue.cause == nil {
+			continue
+		}
+		if protection, denied, ok := macOSProtection(ctx, issue.cause, issue.Home, homeDiscoveryEntryFlags, homeDiscoveryRootWithFullDiskAccess); ok {
+			exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Username: issue.Account, Stage: "lstat", Error: issue.ParseError})
+			issue.Excluded = &exclusion
+		}
+	}
 }
 
 // homeKey is the dedup key for a home path: the cleaned path with the fixed,
@@ -1004,6 +1037,10 @@ var (
 	homeDiscoveryTimeout  = dsclTimeout
 	homeDiscoveryReadDir  = os.ReadDir
 	homeDiscoveryLstat    = os.Lstat
+	// homeDiscoveryEntryFlags and homeDiscoveryRootWithFullDiskAccess run
+	// only after an EPERM on a home (collection.MacOSProtectionFor).
+	homeDiscoveryEntryFlags             = collection.EntryFlags
+	homeDiscoveryRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
 
 // plausiblyLocalHome reports whether a home path is on the local disk by
@@ -1039,7 +1076,13 @@ type dsclDiscoveryIssue struct {
 	UIDRaw     string
 	Reason     string // "dscl_exec_failed" | "dscl_deadline_exceeded" | "dscl_decode_failed" | "missing_home" | "var_empty_home" | "relative_home" | "home_absent" | "users_shared" | "users_entry_not_directory" | "shared_home" | "home_without_account" | "unusable_uid" | "home_symlink" | "home_not_directory" | "home_unreadable" | "unlisted_home_symlink" | "users_dir_unreadable" | "current_user_unavailable"
 	ParseError string // the error text
-	Account    string // the other account's RecordName, shared_home only
+	// Account is the other account's RecordName of a shared_home issue,
+	// and the account of a home_unreadable directory-service home.
+	Account string
+	// Excluded is set on a home_unreadable home that macOS protects
+	// (protectHomes): the home is then this excluded_entry, not an issue.
+	Excluded *collection.Exclusion
+	cause    error // the lstat error of a home_unreadable home
 }
 
 // usersDirHomes classifies the users directory listing (/Users in
@@ -1101,6 +1144,9 @@ func newHomeIssue(home, uidRaw, reason string, err error) dsclDiscoveryIssue {
 	issue := dsclDiscoveryIssue{Home: home, UIDRaw: uidRaw, Reason: reason}
 	if err != nil {
 		issue.ParseError = err.Error()
+	}
+	if reason == "home_unreadable" {
+		issue.cause = err
 	}
 	return issue
 }
@@ -1207,7 +1253,11 @@ func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 			// the consumer's own reads surface its absence.
 			if plausiblyLocalHome(home) {
 				if _, reason, err := lstatHome(home); reason != "" {
-					issues = append(issues, newHomeIssue(home, uidStr, reason, err))
+					issue := newHomeIssue(home, uidStr, reason, err)
+					if reason == "home_unreadable" {
+						issue.Account = name
+					}
+					issues = append(issues, issue)
 					continue
 				}
 			}
@@ -1292,7 +1342,11 @@ func filesystemHomesFallbackFrom(current func() (*user.User, error), rootHome st
 			homes = append(homes, userHome{Home: cur.HomeDir, UID: uid, Username: cur.Username})
 		case "home_absent":
 		default:
-			issues = append(issues, newHomeIssue(cur.HomeDir, cur.Uid, reason, err))
+			issue := newHomeIssue(cur.HomeDir, cur.Uid, reason, err)
+			if reason == "home_unreadable" {
+				issue.Account = cur.Username
+			}
+			issues = append(issues, issue)
 		}
 	}
 	if uid, reason, err := lstatHome(rootHome); reason == "" {
