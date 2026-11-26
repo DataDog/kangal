@@ -58,8 +58,11 @@ func NewRecord(module string, data map[string]any) Record {
 	}
 }
 
-// JSONLine returns a compact JSON-encoded single line.
-func (r Record) JSONLine() ([]byte, error) {
+// StdJSONLine returns r as one compact JSON line from encoding/json, without
+// HTML escaping. It is the reference for Record.JSONLine, which gives the
+// same bytes faster, and the fallback that JSONLine uses for values it does
+// not encode itself.
+func StdJSONLine(r Record) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

@@ -6,6 +6,7 @@
 package statustest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -94,6 +95,11 @@ func Validate(recs []types.Record) error {
 	data := st.Data
 
 	for i, rec := range recs {
+		got, gotErr := rec.JSONLine()
+		want, wantErr := types.StdJSONLine(rec)
+		if (gotErr == nil) != (wantErr == nil) || !bytes.Equal(got, want) {
+			fail("record %d JSONLine = %s (error %v), want the StdJSONLine bytes %s (error %v)", i+1, got, gotErr, want, wantErr)
+		}
 		if rec.Module != st.Module {
 			fail("record %d module %q differs from status module %q", i+1, rec.Module, st.Module)
 		}
