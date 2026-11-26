@@ -193,4 +193,29 @@ func TestSystemCallHelpers(t *testing.T) {
 	if err := Fstat(t.Context(), -1, &byFD); err != unix.EBADF {
 		t.Fatalf("Fstat(-1) error = %v, want EBADF", err)
 	}
+	if err := os.Symlink("file", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	var link unix.Stat_t
+	if err := Lstat(t.Context(), filepath.Join(dir, "link"), &link); err != nil || uint32(link.Mode)&unix.S_IFMT != unix.S_IFLNK {
+		t.Fatalf("Lstat(link) mode, error = %#o, %v; want a symbolic link", link.Mode, err)
+	}
+	if err := Lstat(t.Context(), filepath.Join(dir, "missing"), &link); err != unix.ENOENT {
+		t.Fatalf("Lstat(missing) error = %v, want ENOENT", err)
+	}
+	buffer := make([]byte, 16)
+	if count, err := Readlinkat(t.Context(), dirFD, "link", buffer); err != nil || string(buffer[:count]) != "file" {
+		t.Fatalf("Readlinkat(link) = %q, %d, %v; want the target file", buffer[:max(count, 0)], count, err)
+	}
+	if _, err := Readlinkat(t.Context(), dirFD, "file", buffer); err != unix.EINVAL {
+		t.Fatalf("Readlinkat(file) error = %v, want EINVAL", err)
+	}
+	count, err := Getfsstat(t.Context(), nil, unix.MNT_NOWAIT)
+	if err != nil || count == 0 {
+		t.Fatalf("Getfsstat(nil) = %d, %v; want at least one mount", count, err)
+	}
+	mounts := make([]unix.Statfs_t, count)
+	if observed, err := Getfsstat(t.Context(), mounts, unix.MNT_NOWAIT); err != nil || observed == 0 {
+		t.Fatalf("Getfsstat(buffer) = %d, %v; want at least one mount", observed, err)
+	}
 }

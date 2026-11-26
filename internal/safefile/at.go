@@ -62,7 +62,7 @@ func (e entry) readlink() (string, error) {
 	}
 	for size := 256; ; size *= 2 {
 		buf := make([]byte, size)
-		n, err := unix.Readlinkat(e.dirfd, e.name, buf)
+		n, err := sysretry.Readlinkat(context.Background(), e.dirfd, e.name, buf)
 		if err != nil {
 			return "", &os.PathError{Op: "readlink", Path: e.display, Err: err}
 		}

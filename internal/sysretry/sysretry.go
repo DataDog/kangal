@@ -5,7 +5,7 @@
 
 // Package sysretry repeats a system call that a signal interrupted (EINTR).
 // Go sends SIGURG to preempt goroutines, and Darwin can then end an open, a
-// stat or a getattrlistbulk call with EINTR.
+// stat, a readlink, a getfsstat or a getattrlistbulk call with EINTR.
 //
 // Each helper makes the first call inline. Only after EINTR does it loop:
 // before each repeat it checks the context and the limit. The success path
@@ -101,4 +101,31 @@ func Fstatat(ctx context.Context, dirfd int, path string, stat *unix.Stat_t, fla
 		return Again(ctx, func() error { return unix.Fstatat(dirfd, path, stat, flags) })
 	}
 	return err
+}
+
+// Lstat is unix.Lstat with the EINTR repeat. ctx can be nil.
+func Lstat(ctx context.Context, path string, stat *unix.Stat_t) error {
+	err := unix.Lstat(path, stat)
+	if err == unix.EINTR {
+		return Again(ctx, func() error { return unix.Lstat(path, stat) })
+	}
+	return err
+}
+
+// Readlinkat is unix.Readlinkat with the EINTR repeat. ctx can be nil.
+func Readlinkat(ctx context.Context, dirfd int, path string, buffer []byte) (int, error) {
+	count, err := unix.Readlinkat(dirfd, path, buffer)
+	if err == unix.EINTR {
+		return AgainValue(ctx, func() (int, error) { return unix.Readlinkat(dirfd, path, buffer) })
+	}
+	return count, err
+}
+
+// Getfsstat is unix.Getfsstat with the EINTR repeat. ctx can be nil.
+func Getfsstat(ctx context.Context, buffer []unix.Statfs_t, flags int) (int, error) {
+	count, err := unix.Getfsstat(buffer, flags)
+	if err == unix.EINTR {
+		return AgainValue(ctx, func() (int, error) { return unix.Getfsstat(buffer, flags) })
+	}
+	return count, err
 }

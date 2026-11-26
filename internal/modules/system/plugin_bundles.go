@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
@@ -57,7 +58,7 @@ func openPathWalk(ctx context.Context, path string, directory, searchOnlyFinal b
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("plugin path must be absolute and clean: %q", path)
 	}
-	fd, err := unix.Open("/", unix.O_SEARCH|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(ctx, "/", unix.O_SEARCH|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -77,10 +78,10 @@ func openPathWalk(ctx context.Context, path string, directory, searchOnlyFinal b
 		case directory:
 			flags |= unix.O_DIRECTORY
 		}
-		next, openErr := unix.Openat(fd, component, flags, 0)
+		next, openErr := sysretry.Openat(ctx, fd, component, flags, 0)
 		if openErr != nil {
 			var stat unix.Stat_t
-			if unix.Fstatat(fd, component, &stat, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(stat.Mode)&unix.S_IFMT == unix.S_IFLNK {
+			if sysretry.Fstatat(ctx, fd, component, &stat, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(stat.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := readlink(fd, component)
 				_ = unix.Close(fd)
 				observedLink := &collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: pluginIdentity(stat), ReadlinkError: linkErr}
@@ -113,7 +114,7 @@ func openPathWalk(ctx context.Context, path string, directory, searchOnlyFinal b
 }
 func pluginDescriptorIdentity(file *os.File) (collection.FileIdentity, error) {
 	var s unix.Stat_t
-	if err := unix.Fstat(int(file.Fd()), &s); err != nil {
+	if err := sysretry.Fstat(context.Background(), int(file.Fd()), &s); err != nil {
 		return collection.FileIdentity{}, err
 	}
 	return pluginIdentity(s), nil
@@ -195,7 +196,7 @@ func pluginEntryType(mode uint32) string {
 func pluginReadlinkAt(fd int, name string) (string, error) {
 	for size := 256; size <= 1<<20; size *= 2 {
 		buffer := make([]byte, size)
-		n, err := unix.Readlinkat(fd, name, buffer)
+		n, err := sysretry.Readlinkat(context.Background(), fd, name, buffer)
 		if err != nil {
 			return "", err
 		}
@@ -561,7 +562,7 @@ func pluginSourceObservation(ctx context.Context, path string, causes ...error) 
 	}
 	defer func() { _ = parent.Close() }()
 	var stat unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(ctx, int(parent.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		out["observation_error"] = err.Error()
 		return out
 	}

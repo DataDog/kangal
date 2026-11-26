@@ -18,6 +18,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -215,7 +216,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			path := filepath.Join(root.path, entry.Name())
 			log.Debug().Str("module", m.Name()).Str("source_path", path).Msg(m.Name() + ": processing document plugin entry")
 			var stat unix.Stat_t
-			statErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
+			statErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
 			data := map[string]any{"scope": root.scope, "bundle_path": path, "evidence_partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
 			observation := pluginEntryObservation(path, entry.Name())
 			data["source_entry"] = observation

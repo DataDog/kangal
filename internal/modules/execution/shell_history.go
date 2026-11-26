@@ -639,11 +639,7 @@ func shellHistoryFileType(mode uint16) string {
 func (metadata *shellHistoryFileMetadata) readSymlinkTarget(ctx context.Context, parent *os.File, name string) {
 	buffer := make([]byte, 256)
 	for len(buffer) <= 64<<10 {
-		readlink := func() (int, error) { return unix.Readlinkat(int(parent.Fd()), name, buffer) }
-		count, err := readlink()
-		if err == unix.EINTR {
-			count, err = sysretry.AgainValue(ctx, readlink)
-		}
+		count, err := sysretry.Readlinkat(ctx, int(parent.Fd()), name, buffer)
 		if err != nil {
 			metadata.symlinkTargetError = err.Error()
 			return

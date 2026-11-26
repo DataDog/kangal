@@ -130,11 +130,11 @@ func TestChromeProfileDiscoveryExcludesProtectedPath(t *testing.T) {
 					path = chromeDir
 					denied := fmt.Errorf("open directory %s: %w", chromeDir, unix.EPERM)
 					readError = "profile_discovery: " + denied.Error()
-					profileReadDir = func(p string) ([]os.DirEntry, error) {
+					profileReadDir = func(ctx context.Context, p string) ([]os.DirEntry, error) {
 						if p == chromeDir {
 							return nil, denied
 						}
-						return readDirNoFollow(p)
+						return readDirNoFollow(ctx, p)
 					}
 				} else {
 					path = prefs

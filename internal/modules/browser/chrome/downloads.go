@@ -25,6 +25,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -399,7 +400,7 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, errors.New("directory path must be absolute and clean")
 	}
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -408,10 +409,10 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 		if part == "" {
 			continue
 		}
-		next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		next, e := sysretry.Openat(context.Background(), fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if e != nil {
 			var st unix.Stat_t
-			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
+			if sysretry.Fstatat(context.Background(), fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := downloadsReadlink(fd, part)
 				_ = unix.Close(fd)
 				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: statFileIdentity(st)}, linkErr)
@@ -447,7 +448,7 @@ func downloadIdentity(st unix.Stat_t) downloadFileIdentity {
 // following a symbolic link.
 func downloadStat(dir *os.File, name string) (unix.Stat_t, error) {
 	var st unix.Stat_t
-	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err := sysretry.Fstatat(context.Background(), int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	return st, err
 }
 
@@ -559,13 +560,13 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		if !present {
 			continue
 		}
-		fd, e := unix.Openat(int(dir.Fd()), name+suffix, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		fd, e := sysretry.Openat(ctx, int(dir.Fd()), name+suffix, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if e != nil {
 			return fail(e)
 		}
 		in := os.NewFile(uintptr(fd), name+suffix)
 		var st unix.Stat_t
-		e = unix.Fstat(fd, &st)
+		e = sysretry.Fstat(ctx, fd, &st)
 		if e != nil || downloadIdentity(st) != id {
 			_ = in.Close()
 			return fail(errors.New("source identity changed before copy"))
@@ -580,7 +581,7 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		hash := sha1.New()
 		n, e := downloadsCopy(ctx, io.MultiWriter(out, hash), in)
 		closeErr := out.Close()
-		postErr := unix.Fstat(fd, &st)
+		postErr := sysretry.Fstat(ctx, fd, &st)
 		_ = in.Close()
 		digest := fmt.Sprintf("%x", hash.Sum(nil))
 		fileObject := downloadStatObject(source+suffix, beforeStat[suffix], collection.FileObjectOptions{})
@@ -1024,7 +1025,7 @@ func downloadsStateName(value any) any {
 func downloadsReadlink(fd int, name string) (string, error) {
 	for size := 256; size <= 1<<20; size *= 2 {
 		buffer := make([]byte, size)
-		n, err := unix.Readlinkat(fd, name, buffer)
+		n, err := sysretry.Readlinkat(context.Background(), fd, name, buffer)
 		if err != nil {
 			return "", err
 		}

@@ -29,6 +29,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -871,7 +872,7 @@ func readTargetCapped(path string, fi os.FileInfo, maxBytes int) (content []byte
 	// O_NOFOLLOW rejects the open at the kernel level if path is a symlink between lstat and open.
 	// O_NONBLOCK guards against blocking on a FIFO substituted between lstat and open; it has no
 	// effect on regular file reads, so the flag is harmless after fstat confirms a regular file below.
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, 0, false, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
 	}

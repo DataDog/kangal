@@ -93,7 +93,13 @@ When changing this contract, test at least:
   and does not parse manifests in the provider;
 - npm parsing is bounded and order-independent, emits the full walker
   observation and lowercase SHA-1, uses explicit safe package-link target
-  manifest handling, marks the unexpanded target subtree as partial, leaves
+  manifest handling, marks the unexpanded target subtree as partial unless
+  the target is in a routed pnpm store, emits a compact non-partial record
+  for each pnpm store link whose fresh link text resolves through real
+  directories to a routed store package, keeps a normal link record for a
+  link through a hidden symlink and `..`, reads the store location with the
+  layout predicates of the walker, which match `node_modules` and `.pnpm` in
+  any letter case (a shared table that both sides run), leaves
   blocked scope containers unresolved, retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with
@@ -101,7 +107,9 @@ When changing this contract, test at least:
 - npm parent attribution retains at most 1,024 cache entries and 4 KiB per
   decoded name; an oversized source name remains complete in `data.manifest`,
   while child records use the path fallback and report the lookup diagnostic,
-  which is not partial (a failed enrichment);
+  which is not partial (a failed enrichment); a project parent without a
+  non-empty string `name` or without `package.json` gives the path fallback
+  with no diagnostic;
   cache hits reuse success or diagnostic results without a new parent read, and
   `installed_by_lookup_failed_count` counts affected children rather than
   parents or reads;
@@ -114,7 +122,7 @@ When changing this contract, test at least:
 - a symlink that is not followed counts in `symlinks_excluded`, is not an
   issue and does not make collection status partial; the npm parser can still try a routed package-slot target manifest
   explicitly, but the record remains partial because target packages are
-  unexpanded;
+  unexpanded, unless the target is in a routed pnpm store;
 - the timeline route receives every coverage failure even after the
   1,024-detail summary sample is full, preserves a related candidate when one is
   available, and applies the same bounded queue pressure as candidate delivery;

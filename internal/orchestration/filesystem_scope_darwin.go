@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 const (
@@ -123,7 +124,7 @@ type filesystemTimelineScopeOperations struct {
 
 func defaultFilesystemTimelineScope(ctx context.Context) (filesystemTimelineScope, []collection.FilesystemIssue) {
 	return discoverFilesystemTimelineScope(ctx, filesystemTimelineScopeOperations{
-		mounts:   currentFilesystemMounts,
+		mounts:   func() ([]filesystemMountInfo, error) { return currentFilesystemMounts(ctx) },
 		readFile: os.ReadFile,
 		lstat:    lstatFilesystemCandidate,
 	})
@@ -275,14 +276,16 @@ func discoverFilesystemTimelineScope(
 	return scope, issues
 }
 
-func currentFilesystemMounts() ([]filesystemMountInfo, error) {
-	count, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+// currentFilesystemMounts lists the mounted filesystems. Each getfsstat
+// repeats after EINTR (sysretry).
+func currentFilesystemMounts(ctx context.Context) ([]filesystemMountInfo, error) {
+	count, err := sysretry.Getfsstat(ctx, nil, unix.MNT_NOWAIT)
 	if err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < 8; attempt++ {
 		buffer := make([]unix.Statfs_t, count+8)
-		observed, err := unix.Getfsstat(buffer, unix.MNT_NOWAIT)
+		observed, err := sysretry.Getfsstat(ctx, buffer, unix.MNT_NOWAIT)
 		if err != nil {
 			return nil, err
 		}
