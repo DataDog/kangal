@@ -68,7 +68,7 @@ func TestGitHooksResolveHooksBaseDirFIFOCommondir(t *testing.T) {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 	var hb hooksBaseResolution
-	runGitHooksWithTimeout(t, "resolveHooksBaseDir", func() { hb = resolveHooksBaseDir(gitDir) }, filepath.Join(gitDir, "commondir"))
+	runGitHooksWithTimeout(t, "resolveHooksBaseDir", func() { hb = resolveHooksBaseDir(t.Context(), gitDir) }, filepath.Join(gitDir, "commondir"))
 	if hb.commondirErr == nil {
 		t.Fatalf("FIFO commondir: commondirErr = nil, want an error; hb=%+v", hb)
 	}

@@ -151,10 +151,11 @@ func newTranscriptsStatus(env transcriptsEnvelope, fn func(types.Record) error) 
 	for _, counter := range []string{
 		"accounts_excluded", "homes_excluded", // ACQ-6; not partial
 		"homes_count", "codex_homes_count", // neutral counts
-		"artifacts_excluded",        // absent artifacts; not partial
-		"entries_excluded",          // out-of-scope paths; not partial
-		"symlinks_excluded",         // links that Kangal does not follow; not partial
-		collection.DataVaultCounter, // macOS data-vault homes; not partial
+		"artifacts_excluded",               // absent artifacts; not partial
+		"entries_excluded",                 // out-of-scope paths; not partial
+		"symlinks_excluded",                // links that Kangal does not follow; not partial
+		collection.DataVaultCounter,        // macOS data-vault homes; not partial
+		collection.ProtectedByMacOSCounter, // other homes that macOS protects; not partial
 		"transcript_entries_emitted", "history_entries_emitted", "session_index_entries_emitted",
 		"threads_emitted", "state_databases_emitted", "jsonl_files_emitted",
 		"state_databases_count", "lines_read_count", "blank_lines_count",
@@ -193,14 +194,7 @@ func (m transcriptsModule) collect(ctx context.Context, env transcriptsEnvelope,
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		if collection.IsDataVaultHome(home.path) {
-			if err := st.Exclude(collection.Exclusion{Counter: collection.DataVaultCounter, Path: home.path, Reason: collection.DataVaultReason, Username: home.username}); err != nil {
-				return err
-			}
-			continue
-		}
-		st.Add("homes_count", 1)
-		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username, uid: home.uid}
+		s := &transcriptsScan{ctx: ctx, env: env, st: st, username: home.username}
 		if err := s.collectHome(home.path); err != nil {
 			return err
 		}
@@ -214,19 +208,20 @@ type transcriptsScan struct {
 	env      transcriptsEnvelope
 	st       *collection.Status
 	username string
-	uid      uint64
 }
 
 func (s *transcriptsScan) collectHome(home string) error {
 	fi, err := os.Lstat(home)
 	if err != nil {
-		return s.failHome(home, "lstat", err)
+		return s.failHome(home, "lstat", nil, err)
 	}
 	homeDir, err := transcriptsOpenHome(home, fi)
 	if err != nil {
-		return s.failHome(home, "open", err)
+		return s.failHome(home, "open", fi, err)
 	}
 	defer homeDir.Close()
+	// homes_count counts only the homes that Kangal opened.
+	s.st.Add("homes_count", 1)
 
 	codexPath := filepath.Join(home, codexDirName)
 	codexInfo, err := safefile.LstatAt(homeDir, codexDirName)
@@ -250,25 +245,29 @@ func (s *transcriptsScan) collectHome(home string) error {
 	return s.collectCodexDir(codexDir, codexPath)
 }
 
-// failHome records a home that Kangal could not inspect or open. With Full
-// Disk Access, EPERM on a service-account home comes from a macOS data vault:
-// the home is excluded and does not set partial.
-func (s *transcriptsScan) failHome(home, stage string, err error) error {
-	if collection.IsDataVaultDenial(err, func() bool { return s.serviceHome(home) }, transcriptsFullDiskAccess) {
-		return s.st.Exclude(collection.Exclusion{
-			Counter: collection.DataVaultCounter, Path: home, Reason: collection.DataVaultReason,
-			Username: s.username, Fields: map[string]any{"read_error": err.Error()},
-		})
+// failHome records a home that Kangal could not inspect or open. EPERM on a
+// home that macOS protects (a data vault, or a path that root with Full Disk
+// Access cannot read) is an excluded_entry and does not set partial.
+// Without root or Full Disk Access, EPERM is a privacy denial and stays a
+// failure. info is the Lstat of the home, or nil when the Lstat failed.
+func (s *transcriptsScan) failHome(home, stage string, info fs.FileInfo, err error) error {
+	var protection collection.MacOSProtection
+	ok := false
+	// After a cancellation the flags lookup fails with the cause: do not
+	// classify the home.
+	if context.Cause(s.ctx) == nil {
+		protection, ok = collection.MacOSProtectionFor(err, func() (uint32, error) {
+			return transcriptsEntryFlags(s.ctx, home)
+		}, transcriptsRootWithFullDiskAccess)
 	}
-	return s.fail(home, stage, err)
-}
-
-// serviceHome tells if a home belongs to a service account: the home is
-// outside the users directory, or its owner UID is below 500, the first UID
-// of a macOS user account.
-func (s *transcriptsScan) serviceHome(home string) bool {
-	return !strings.HasPrefix(filepath.Clean(home)+string(filepath.Separator), filepath.Clean(transcriptsUsersDir)+string(filepath.Separator)) ||
-		s.uid < 500
+	if ok {
+		read := collection.ProtectedRead{Path: home, Username: s.username, Stage: stage, Error: err.Error()}
+		if info != nil {
+			read.File = collection.FileObjectFromInfo(home, collection.FileSourceLstat, info, collection.FileObjectOptions{})
+		}
+		return s.st.Exclude(protection.Exclusion(read))
+	}
+	return s.st.Fail(collection.Failure{Source: home, Path: home, Stage: stage, Err: err, Username: s.username, Fields: protection.FailureFields()})
 }
 
 // fail records a failed source: a directory or a file that Kangal cannot

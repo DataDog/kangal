@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -45,8 +47,6 @@ const (
 
 	errSecItemNotFound       = -25300
 	keychainDiscoveryTimeout = 5 * time.Second
-	searchListArg            = "__kangal_internal_keychain_search_list_v1"
-	maxListUsers             = 256
 	keychainSnapshotParent   = "/private/tmp"
 )
 
@@ -125,13 +125,50 @@ type keychainDiscoveryIssue struct {
 	// OutputKept is true when the failed command printed output that the
 	// module parsed. The source then has no collection_error record.
 	OutputKept bool
+	// Excluded is the excluded_entry of a path that macOS protects
+	// (keychainReadIssue). The issue is then not a failure.
+	Excluded *collection.Exclusion
+	// FailureFields are more keys of the collection_error of a failed
+	// source: uf_datavault_error after an EPERM.
+	FailureFields map[string]any
+}
+
+// Test seams of the macOS protected-path rule: the lstat and the listing of
+// a discovery path. keychainItemsEntryFlags and
+// keychainItemsRootWithFullDiskAccess run only after an EPERM
+// (collection.MacOSProtectionFor).
+var (
+	keychainItemsLstat                  = os.Lstat
+	keychainItemsReadDir                = os.ReadDir
+	keychainItemsEntryFlags             = collection.EntryFlags
+	keychainItemsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
+// keychainReadIssue returns issue, the discovery issue of a read of
+// issue.Path that failed at stage with err, below home ("" for none). For a
+// path that macOS protects (macOSProtectionBelow), it sets Excluded. For
+// another EPERM whose file flags Kangal could not read, it sets
+// FailureFields.
+func keychainReadIssue(ctx context.Context, issue keychainDiscoveryIssue, stage, home string, err error) keychainDiscoveryIssue {
+	protection, denied, ok := macOSProtectionBelow(ctx, err, issue.Path, home, keychainItemsEntryFlags, keychainItemsRootWithFullDiskAccess)
+	if !ok {
+		issue.FailureFields = protection.FailureFields()
+		return issue
+	}
+	exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Username: issue.Username, Stage: stage, Error: err.Error()})
+	issue.Excluded = &exclusion
+	return issue
 }
 
 type keychainDiscoveryCoverage struct {
 	UserDiscoveryComplete bool
-	SearchListsAttempted  int
-	SearchListsSucceeded  int
-	SearchListsFailed     int
+	// SearchLists has one search list per user, for its search_list record.
+	// A list with an Error is a failed list.
+	SearchLists []keychainSearchList
+	// SearchListInterrupted is true when cancellation stopped a search-list
+	// read. That read is attempted, but it is not in SearchLists and is not
+	// a search-list error; Finish records the cancellation.
+	SearchListInterrupted bool
 }
 
 type keychainItemsModule struct {
@@ -247,14 +284,32 @@ func (m keychainItemsModule) collectRecords(ctx context.Context, st *collection.
 	log.Debug().Msg("keychain_items: starting collection")
 	stores, issues, coverage := discover(ctx)
 	stats.UserDiscoveryComplete = coverage.UserDiscoveryComplete
-	stats.SearchListsAttempted = coverage.SearchListsAttempted
-	stats.SearchListsSucceeded = coverage.SearchListsSucceeded
-	stats.SearchListsFailed = coverage.SearchListsFailed
+	if coverage.SearchListInterrupted {
+		stats.SearchListsAttempted++
+	}
 	stats.StoresDiscovered = len(stores)
 	log.Debug().Int("stores", len(stores)).Int("issues", len(issues)).Msg("keychain_items: discovery complete")
 
 	if err := stopIfCancelled(); err != nil {
 		return err
+	}
+
+	for _, list := range coverage.SearchLists {
+		if err := stopIfCancelled(); err != nil {
+			return err
+		}
+		// Count each list with its issue and record, as emitDiscoveryIssue
+		// does, so a cancellation leaves counters that match the issues.
+		stats.SearchListsAttempted++
+		if list.Error != "" {
+			stats.SearchListsFailed++
+			st.Issue(collection.Issue{Kind: "configured_search_list", Path: list.Path, Error: list.Error, Account: list.Owner.Username})
+		} else {
+			stats.SearchListsSucceeded++
+		}
+		if err := emitRecord(m.searchListRecord(list, collectedAt)); err != nil {
+			return err
+		}
 	}
 
 	for _, issue := range issues {
@@ -557,7 +612,7 @@ func addKeychainCandidate(stores *[]keychainStore, seen map[string]int, candidat
 	return nil
 }
 
-func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (string, []keychainDiscoveryIssue) {
+func inspectKeychainEntry(ctx context.Context, root string, entry os.DirEntry, owner keychainUser) (string, []keychainDiscoveryIssue) {
 	path := filepath.Join(root, entry.Name())
 	issue := func(kind, message string, file map[string]any) []keychainDiscoveryIssue {
 		return []keychainDiscoveryIssue{{Kind: kind, Stage: "filesystem_discovery", Path: path, Username: owner.Username, UID: owner.UID, Message: message, File: file}}
@@ -573,7 +628,7 @@ func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (s
 		// UUID-named data-protection stores use keychain-2.db and are not
 		// addressable through the proven file-based SecKeychainOpen path.
 		dataPath := filepath.Join(path, "keychain-2.db")
-		info, err := os.Lstat(dataPath)
+		info, err := keychainItemsLstat(dataPath)
 		if err == nil {
 			return "", []keychainDiscoveryIssue{{
 				Kind: "unsupported", Stage: "filesystem_discovery", Path: dataPath, Username: owner.Username, UID: owner.UID,
@@ -582,10 +637,10 @@ func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (s
 			}}
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return "", []keychainDiscoveryIssue{{
+			return "", []keychainDiscoveryIssue{keychainReadIssue(ctx, keychainDiscoveryIssue{
 				Kind: "error", Stage: "filesystem_discovery", Path: dataPath, Username: owner.Username, UID: owner.UID,
 				Message: "inspect possible data-protection keychain store: " + err.Error(),
-			}}
+			}, "lstat", owner.Home, err)}
 		}
 		return "", nil
 	}
@@ -596,48 +651,50 @@ func inspectKeychainEntry(root string, entry os.DirEntry, owner keychainUser) (s
 }
 
 func discoverFileKeychains(ctx context.Context) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
-	var stores []keychainStore
 	users, issues, userDiscoveryComplete := discoverKeychainUsers(ctx)
+	return collectKeychainCandidates(ctx, users, issues, userDiscoveryComplete)
+}
+
+// collectKeychainCandidates finds the keychain stores of users: the entries
+// of each user's configured search list, then the files in the user's
+// Library/Keychains folder.
+func collectKeychainCandidates(ctx context.Context, users []keychainUser, issues []keychainDiscoveryIssue, userDiscoveryComplete bool) ([]keychainStore, []keychainDiscoveryIssue, keychainDiscoveryCoverage) {
+	var stores []keychainStore
 	coverage := keychainDiscoveryCoverage{UserDiscoveryComplete: userDiscoveryComplete}
 	seen := map[string]int{}
 
-	for userIndex, owner := range users {
+	for _, owner := range users {
 		if ctx.Err() != nil {
 			break
 		}
-		if userIndex >= maxListUsers {
-			coverage.SearchListsFailed++
-			issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: owner.Home, Username: owner.Username, UID: owner.UID, Message: fmt.Sprintf("configured search list not queried because the bounded helper limit of %d users was reached", maxListUsers)})
-		} else {
-			coverage.SearchListsAttempted++
-			configured, err := configuredSearchList(ctx, owner)
-			if err != nil {
-				coverage.SearchListsFailed++
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: "Security.framework"})
-			} else {
-				coverage.SearchListsSucceeded++
-				for _, helperIssue := range configured.Issues {
-					issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "configured_search_list", Path: "Security.framework", Username: owner.Username, UID: owner.UID, Message: helperIssue})
-				}
-				for _, path := range configured.Paths {
-					if issue := addKeychainCandidate(&stores, seen, path, "configured_search_list", owner); issue != nil {
-						issues = append(issues, *issue)
-					}
-				}
+		list := keychainSearchListReader(ctx, owner)
+		if ctx.Err() != nil {
+			coverage.SearchListInterrupted = true
+			break
+		}
+		coverage.SearchLists = append(coverage.SearchLists, list)
+		listed := map[string]bool{}
+		for _, path := range list.Paths {
+			if listed[path] {
+				continue
+			}
+			listed[path] = true
+			if issue := addKeychainCandidate(&stores, seen, path, "configured_search_list", owner); issue != nil {
+				issues = append(issues, *issue)
 			}
 		}
 
 		root := filepath.Join(owner.Home, "Library", "Keychains")
-		entries, err := os.ReadDir(root)
+		entries, err := keychainItemsReadDir(root)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "filesystem_discovery", Path: root, Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: root})
+				issues = append(issues, keychainReadIssue(ctx, keychainDiscoveryIssue{Kind: "error", Stage: "filesystem_discovery", Path: root, Username: owner.Username, UID: owner.UID, Message: err.Error(), Source: root}, "list", owner.Home, err))
 			}
 			continue
 		}
 
 		for _, entry := range entries {
-			candidate, entryIssues := inspectKeychainEntry(root, entry, owner)
+			candidate, entryIssues := inspectKeychainEntry(ctx, root, entry, owner)
 			issues = append(issues, entryIssues...)
 			if candidate == "" {
 				continue
@@ -715,10 +772,11 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 				continue
 			}
 			home := filepath.Join("/Users", entry.Name())
-			info, statErr := os.Lstat(home)
+			info, statErr := keychainItemsLstat(home)
 			if statErr != nil {
-				complete = false
-				issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: home, Message: statErr.Error()})
+				issue := keychainReadIssue(ctx, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: home, Message: statErr.Error()}, "lstat", "", statErr)
+				complete = complete && issue.Excluded != nil
+				issues = append(issues, issue)
 				continue
 			}
 			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
@@ -741,7 +799,7 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 			}
 		}
 	}
-	if info, statErr := os.Lstat("/var/root"); statErr == nil {
+	if info, statErr := keychainItemsLstat("/var/root"); statErr == nil {
 		if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
 			users["/var/root"] = keychainUser{Home: "/var/root", UID: 0, Username: "root"}
 		} else {
@@ -749,8 +807,9 @@ func discoverKeychainUsers(ctx context.Context) ([]keychainUser, []keychainDisco
 			issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/var/root", Message: "root home is not a non-symlink directory", File: buildFileMetadata("/var/root", info).toMap()})
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		complete = false
-		issues = append(issues, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/var/root", Message: statErr.Error()})
+		issue := keychainReadIssue(ctx, keychainDiscoveryIssue{Kind: "error", Stage: "user_discovery", Path: "/var/root", Message: statErr.Error()}, "lstat", "", statErr)
+		complete = complete && issue.Excluded != nil
+		issues = append(issues, issue)
 	}
 
 	result := make([]keychainUser, 0, len(users))
@@ -815,108 +874,6 @@ func parseDSCLKeychainUsers(data []byte) ([]keychainUser, []keychainDiscoveryIss
 		users = append(users, keychainUser{Home: home, UID: uid, Username: names[0]})
 	}
 	return users, issues, complete
-}
-
-type configuredSearchListResult struct {
-	Paths  []string
-	Issues []string
-}
-
-// RunKeychainHelper handles the structured, noninteractive child mode
-// used to read the current effective user's Security.framework search list.
-// It is called by cmd/kangal before normal CLI dispatch.
-func RunKeychainHelper(args []string, output io.Writer) (bool, error) {
-	if len(args) != 1 || args[0] != searchListArg {
-		return false, nil
-	}
-	return true, writeSearchList(output)
-}
-
-// searchListCommand builds the search-list helper command for owner. For
-// another user it uses sudo -H, which sets HOME to that user's home. For
-// the user Kangal runs as, it sets HOME to owner's home: macOS sudo keeps
-// the caller's HOME, and Security.framework reads the search list from
-// HOME, so root would otherwise report the caller's keychains.
-func searchListCommand(ctx context.Context, executable string, euid uint64, owner keychainUser) *exec.Cmd {
-	if euid != owner.UID {
-		return exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-H", "-u", fmt.Sprintf("#%d", owner.UID), "--", executable, searchListArg)
-	}
-	cmd := exec.CommandContext(ctx, executable, searchListArg)
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "HOME=") {
-			env = append(env, kv)
-		}
-	}
-	cmd.Env = append(env, "HOME="+owner.Home)
-	return cmd
-}
-
-func configuredSearchList(ctx context.Context, owner keychainUser) (configuredSearchListResult, error) {
-	callCtx, cancel := context.WithTimeout(ctx, keychainDiscoveryTimeout)
-	defer cancel()
-	executable, err := os.Executable()
-	if err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("resolve kangal executable: %w", err)
-	}
-	cmd := searchListCommand(callCtx, executable, uint64(os.Geteuid()), owner)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	if err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("structured Security.framework search-list helper for uid %d: %w; stderr: %s", owner.UID, err, strings.TrimSpace(stderr.String()))
-	}
-	return decodeSearchList(stdout.Bytes(), owner.UID)
-}
-
-func decodeSearchList(data []byte, expectedUID uint64) (configuredSearchListResult, error) {
-	var root map[string]any
-	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&root); err != nil {
-		return configuredSearchListResult{}, fmt.Errorf("decode configured search-list plist: %w", err)
-	}
-	effectiveUID, ok := keychainUint64(root["effective_uid"])
-	if !ok || effectiveUID != expectedUID {
-		return configuredSearchListResult{}, fmt.Errorf("search-list helper effective uid = %v, want %d", root["effective_uid"], expectedUID)
-	}
-	rawEntries, ok := root["entries"].([]any)
-	if !ok {
-		return configuredSearchListResult{}, fmt.Errorf("configured search-list entries have type %T, want array", root["entries"])
-	}
-	result := configuredSearchListResult{}
-	for index, rawEntry := range rawEntries {
-		entry, ok := rawEntry.(map[string]any)
-		if !ok {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d has type %T, want dictionary", index, rawEntry))
-			continue
-		}
-		status, statusOK := keychainInt64(entry["status"])
-		if !statusOK || status != 0 {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d path conversion status = %v", index, entry["status"]))
-			continue
-		}
-		path, pathOK := entry["path"].(string)
-		if !pathOK || path == "" {
-			result.Issues = append(result.Issues, fmt.Sprintf("search-list entry %d has no path", index))
-			continue
-		}
-		result.Paths = append(result.Paths, path)
-	}
-	return result, nil
-}
-
-func keychainUint64(value any) (uint64, bool) {
-	switch typed := value.(type) {
-	case uint64:
-		return typed, true
-	case int64:
-		return uint64(typed), typed >= 0
-	case int:
-		return uint64(typed), typed >= 0
-	}
-	return 0, false
-
 }
 
 func keychainInt64(value any) (int64, bool) {
@@ -1042,7 +999,7 @@ func createKeychainSnapshot(source *os.File, opened keychainFileIdentity, expect
 		return "", runDir, errors.New("keychain snapshot directory failed owner/mode/type verification")
 	}
 	snapshotPath = filepath.Join(runDir, "store.keychain-db")
-	snapshotFD, err := syscall.Open(snapshotPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	snapshotFD, err := sysretry.Open(context.Background(), snapshotPath, syscall.O_RDWR|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return snapshotPath, runDir, fmt.Errorf("create keychain snapshot with O_EXCL|O_NOFOLLOW: %w", err)
 	}
@@ -1081,7 +1038,7 @@ func createKeychainSnapshot(source *os.File, opened keychainFileIdentity, expect
 // prove that the source stayed stable without modifying its inode.
 func openKeychainStore(store keychainStore) (queryPath string, finalize func() error, integrityIssues []string, retErr error) {
 	finalize = func() error { return nil }
-	fd, err := syscall.Open(store.ResolvedPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), store.ResolvedPath, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return "", finalize, nil, fmt.Errorf("open keychain with O_NOFOLLOW: %w", err)
 	}
@@ -1421,6 +1378,9 @@ func (m keychainItemsModule) conversionIssueRecord(store keychainStore, class ke
 // discovery_issue record with evidence_partial: true and a status issue
 // (R2).
 func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue keychainDiscoveryIssue, collectedAt time.Time, stats *keychainCollectionStats) error {
+	if issue.Excluded != nil {
+		return st.Exclude(*issue.Excluded)
+	}
 	stage := issue.Stage
 	if stage == "" {
 		stage = "store_discovery"
@@ -1458,6 +1418,12 @@ func (m keychainItemsModule) emitDiscoveryIssue(st *collection.Status, issue key
 				fields = map[string]any{}
 			}
 			fields["file"] = issue.File
+		}
+		if issue.FailureFields != nil {
+			if fields == nil {
+				fields = map[string]any{}
+			}
+			maps.Copy(fields, issue.FailureFields)
 		}
 		return st.Fail(collection.Failure{Source: issue.Source, Path: path, Stage: stage, Err: errors.New(issue.Message), Username: issue.Username, Fields: fields})
 	}
@@ -1509,20 +1475,22 @@ func addKeychainStatus(st *collection.Status, stats *keychainCollectionStats) {
 		st.Set(key, value)
 	}
 	for counter, n := range map[string]int{
-		"search_lists_attempted_count":  stats.SearchListsAttempted,
-		"search_lists_succeeded_count":  stats.SearchListsSucceeded,
-		"search_list_errors":            stats.SearchListsFailed,
-		"discovery_errors":              stats.DiscoveryErrors,
-		"stores_discovered_count":       stats.StoresDiscovered,
-		"stores_queried_count":          stats.StoresQueried,
-		"store_errors":                  stats.StoresFailed,
-		"symlinks_discovered_count":     stats.SymlinksDiscovered,
-		"class_queries_attempted_count": stats.ClassQueriesAttempted,
-		"class_queries_succeeded_count": stats.ClassQueriesSucceeded,
-		"class_queries_empty_count":     stats.ClassQueriesEmpty,
-		"class_query_errors":            stats.ClassQueriesFailed,
-		"items_emitted":                 stats.ItemsEmitted,
-		"conversion_errors":             stats.ConversionIssues,
+		"search_lists_attempted_count":     stats.SearchListsAttempted,
+		"search_lists_succeeded_count":     stats.SearchListsSucceeded,
+		"search_list_errors":               stats.SearchListsFailed,
+		"discovery_errors":                 stats.DiscoveryErrors,
+		"stores_discovered_count":          stats.StoresDiscovered,
+		"stores_queried_count":             stats.StoresQueried,
+		"store_errors":                     stats.StoresFailed,
+		"symlinks_discovered_count":        stats.SymlinksDiscovered,
+		"class_queries_attempted_count":    stats.ClassQueriesAttempted,
+		"class_queries_succeeded_count":    stats.ClassQueriesSucceeded,
+		"class_queries_empty_count":        stats.ClassQueriesEmpty,
+		"class_query_errors":               stats.ClassQueriesFailed,
+		"items_emitted":                    stats.ItemsEmitted,
+		"conversion_errors":                stats.ConversionIssues,
+		collection.DataVaultCounter:        0, // Exclude counts each one
+		collection.ProtectedByMacOSCounter: 0,
 	} {
 		st.Add(counter, n)
 	}

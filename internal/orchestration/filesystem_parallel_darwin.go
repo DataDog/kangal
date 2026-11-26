@@ -22,7 +22,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 type filesystemDirectory struct {
@@ -65,21 +67,75 @@ type filesystemDescriptors struct {
 	open      atomic.Int64
 	peak      atomic.Int64
 	statCalls atomic.Int64
+	hooks     filesystemDescriptorHooks
 }
 
-func (m *filesystemDescriptors) stat(fd int, stat *unix.Stat_t) error {
-	m.statCalls.Add(1)
+// filesystemDescriptorHooks replace the directory system calls in tests. A
+// nil hook uses the system call. A hook replaces only the system call: the
+// EINTR repeat (sysretry) is the same with and without a hook.
+type filesystemDescriptorHooks struct {
+	// openat opens a directory with filesystemDirectoryOpenFlags.
+	openat  func(dirfd int, name string) (int, error)
+	fstat   func(fd int, stat *unix.Stat_t) error
+	closeFD func(fd int) error
+}
+
+const filesystemDirectoryOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+
+// fstat is one fstat system call, or the test hook.
+func (m *filesystemDescriptors) fstat(fd int, stat *unix.Stat_t) error {
+	if m.hooks.fstat != nil {
+		return m.hooks.fstat(fd, stat)
+	}
 	return unix.Fstat(fd, stat)
 }
+
+// stat is an fstat that repeats after EINTR (sysretry).
+func (m *filesystemDescriptors) stat(ctx context.Context, fd int, stat *unix.Stat_t) error {
+	m.statCalls.Add(1)
+	err := m.fstat(fd, stat)
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, func() error { return m.fstat(fd, stat) })
+	}
+	return err
+}
+
+// openat is one openat system call of a directory, or the test hook.
+func (m *filesystemDescriptors) openat(dirfd int, name string) (int, error) {
+	if m.hooks.openat != nil {
+		return m.hooks.openat(dirfd, name)
+	}
+	return unix.Openat(dirfd, name, filesystemDirectoryOpenFlags, 0)
+}
+
+// openDirectoryAt opens the directory name below dirfd without following a
+// symbolic link. dirfd can be unix.AT_FDCWD for an absolute name. The open
+// repeats after EINTR (sysretry).
+func (m *filesystemDescriptors) openDirectoryAt(ctx context.Context, dirfd int, name string) (int, error) {
+	fd, err := m.openat(dirfd, name)
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, func() (int, error) { return m.openat(dirfd, name) })
+	}
+	return fd, err
+}
+
+// filesystemDirectoryOpenError marks a failed open or fstat of a directory
+// before its listing starts. Only such an error can mean that macOS protects
+// the directory; an error in the middle of a listing loses entries. It is
+// made only on the failure path.
+type filesystemDirectoryOpenError struct{ err error }
+
+func (e *filesystemDirectoryOpenError) Error() string { return e.err.Error() }
+func (e *filesystemDirectoryOpenError) Unwrap() error { return e.err }
 
 type filesystemOpenedDirectory struct {
 	fd  int
 	key filesystemCacheKey
 }
 
-func filesystemCheckOpened(fd int, job filesystemDirectory, m *filesystemDescriptors) (filesystemOpenedDirectory, error) {
+func filesystemCheckOpened(ctx context.Context, fd int, job filesystemDirectory, m *filesystemDescriptors) (filesystemOpenedDirectory, error) {
 	var stat unix.Stat_t
-	err := m.stat(fd, &stat)
+	err := m.stat(ctx, fd, &stat)
 	// Directory type is already known from bulk metadata. Compare an inode
 	// when available; otherwise keep the opened identity for cache/cycle checks
 	// without inventing a bulk value or dropping the subtree. Classification
@@ -103,8 +159,19 @@ func (m *filesystemDescriptors) opened() {
 }
 
 func (m *filesystemDescriptors) close(fd int) error {
-	err := unix.Close(fd)
+	var err error
+	if m.hooks.closeFD != nil {
+		err = m.hooks.closeFD(fd)
+	} else {
+		err = unix.Close(fd)
+	}
 	m.open.Add(-1)
+	// Never retry close. Darwin releases the descriptor before close returns
+	// EINTR, and another worker can get the same number at once. A second
+	// close could close that worker's directory.
+	if err == unix.EINTR {
+		return nil
+	}
 	return err
 }
 
@@ -137,7 +204,7 @@ func filesystemOpen(ctx context.Context, root string, anchor int, job filesystem
 			}
 			return filesystemOpenedDirectory{}, cause
 		}
-		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		next, openErr := m.openDirectoryAt(ctx, fd, part)
 		if openErr == nil {
 			m.opened()
 		}
@@ -154,14 +221,16 @@ func filesystemOpen(ctx context.Context, root string, anchor int, job filesystem
 		}
 		fd = next
 	}
-	return filesystemCheckOpened(fd, job, m)
+	return filesystemCheckOpened(ctx, fd, job, m)
 }
 
 type filesystemWalkOptions struct {
 	// Admission is a read-only scope check, not a module callback. Nil admits
 	// all paths. Source routing and counters remain on the coordinator.
 	admitTransition   func(string) bool
-	observeTransition func(int, filesystemBulkDirEntry) (filesystemBulkDirEntry, error)
+	observeTransition func(context.Context, int, filesystemBulkDirEntry) (filesystemBulkDirEntry, error)
+	// descriptors are test hooks for the directory system calls.
+	descriptors filesystemDescriptorHooks
 }
 
 func filesystemScan(ctx context.Context, root string, anchor int, job filesystemDirectory, buffer []byte, publish func(*filesystemBatch) bool, pool *sync.Pool, m *filesystemDescriptors, cache *filesystemDirectoryCache, read filesystemBulkReader, options filesystemWalkOptions) {
@@ -190,6 +259,7 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 	}
 	opened, err := filesystemOpenCached(ctx, root, anchor, job, m, cache)
 	if err != nil {
+		err = &filesystemDirectoryOpenError{err: err}
 		batch.events = append(batch.events, filesystemEvent{path: job.path, entry: job.entry, err: err})
 		flush(true)
 		return
@@ -205,8 +275,14 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 	cacheAttempted := false
 	for context.Cause(ctx) == nil {
 		n, readErr := read(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
-		if errors.Is(readErr, unix.EINTR) {
-			continue
+		if readErr != nil && errors.Is(readErr, unix.EINTR) {
+			n, readErr = sysretry.AgainValue(ctx, func() (int, error) {
+				return read(fd, filesystemBulkCommonAttributes, filesystemBulkDirectoryAttributes, filesystemBulkFileAttributes, buffer, filesystemBulkOptions)
+			})
+			if errors.Is(readErr, unix.EINTR) && context.Cause(ctx) != nil {
+				// The walk stops; the cancellation is its result.
+				break
+			}
 		}
 		if readErr != nil {
 			_ = emit(filesystemEvent{path: job.path, entry: job.entry, err: readErr})
@@ -217,10 +293,10 @@ func filesystemScan(ctx context.Context, root string, anchor int, job filesystem
 		}
 		parseErr := visitFilesystemBulkEntries(buffer, n, func(e filesystemBulkDirEntry) error {
 			path := filepath.Join(job.path, e.Name())
-			classified, classifyErr := classifyFilesystemBulkEntry(fd, e)
+			classified, classifyErr := classifyFilesystemBulkEntry(ctx, fd, e)
 			if classifyErr == nil && classified.transition &&
 				(options.admitTransition == nil || options.admitTransition(path)) {
-				classified, classifyErr = options.observeTransition(fd, classified)
+				classified, classifyErr = options.observeTransition(ctx, fd, classified)
 				if classifyErr != nil {
 					classified, classifyErr = filesystemBulkEntryClassificationError(classified, classifyErr)
 				}
@@ -278,9 +354,9 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 		return metrics, err
 	}
 	// Do not return atomics after use; the returned value contains scalar metrics only.
-	m := &filesystemDescriptors{}
+	m := &filesystemDescriptors{hooks: options.descriptors}
 	var cache *filesystemDirectoryCache
-	anchor, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	anchor, err := m.openDirectoryAt(ctx, unix.AT_FDCWD, root)
 	if err != nil {
 		return metrics, normalizeFilesystemWalkCallbackError(root, true, fn(root, nil, err))
 	}
@@ -298,7 +374,7 @@ func filesystemWalkWithOptions(ctx context.Context, root string, workers, cacheS
 		}
 	}()
 	var stat unix.Stat_t
-	if err := m.stat(anchor, &stat); err != nil {
+	if err := m.stat(ctx, anchor, &stat); err != nil {
 		return metrics, normalizeFilesystemWalkCallbackError(root, true, fn(root, nil, err))
 	}
 	metadata, err := filesystemMetadataFromStat(stat, "fstat")
@@ -443,7 +519,7 @@ func parallelFilesystemWalkDir(ctx context.Context, root string, fn fs.WalkDirFu
 
 func parallelFilesystemWalkDirWithOptions(ctx context.Context, root string, fn fs.WalkDirFunc, options filesystemWalkOptions) error {
 	started := time.Now()
-	stats, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, filesystemDirectoryCacheCapacity, fn, darwinGetattrlistbulk, options)
+	stats, err := filesystemWalkWithOptions(ctx, root, filesystemDirectoryWorkers, filesystemDirectoryCacheCapacity, fn, bulkattr.Getattrlistbulk, options)
 	log.Debug().Str("source", "filesystem").Str("root", root).
 		Int("directory_readers", filesystemDirectoryWorkers).
 		Int("directory_cache_capacity", filesystemDirectoryCacheCapacity).

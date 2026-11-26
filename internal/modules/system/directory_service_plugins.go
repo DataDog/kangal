@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -220,7 +221,7 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			st.Add("entries_count", 1)
 			path := filepath.Join(root, entry.Name())
 			var stat unix.Stat_t
-			observationErr := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
+			observationErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
 			data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}}
 			observation := pluginEntryObservation(path, entry.Name())
 			data["source_entry"] = observation

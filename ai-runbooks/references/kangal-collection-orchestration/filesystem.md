@@ -74,7 +74,11 @@ directory have the same available device and inode. Route the validated
 Data-side directory as a boundary candidate and do not descend through it for
 the timeline interest. Keep unique paths under `/System/Volumes/Data`
 reachable. If a firmlink cannot be read, parsed, or validated, emit a coverage
-issue and do not suppress its Data-side subtree. If the mount snapshot fails,
+issue and do not suppress its Data-side subtree. One exception applies: one
+side does not exist (`ENOENT`), and the other side is a directory or also does
+not exist (`/AppleInternal`). Then emit a `firmlink_not_present` issue. It
+keeps evidence and is not a coverage issue. Any other error on either side
+stays a coverage issue. If the mount snapshot fails,
 make `/` a no-descent timeline boundary and emit a coverage issue. Do not allow
 an uncontrolled external walk after scope discovery fails.
 
@@ -84,6 +88,21 @@ Only the coordinator invokes discovery callbacks, applies interest-union
 pruning, updates source counters, and routes candidates. A reader only opens a
 directory after the coordinator admits it. Reader results use a capacity-eight
 queue of at most 128 observations per batch. Module callbacks remain serial.
+
+Repeat each directory `openat`, `fstat`, `fstatat` and `getattrlistbulk`
+call that returns `EINTR` (Go sends `SIGURG` to preempt goroutines) through
+`internal/sysretry`. The first call is inline. The helper repeats the call
+only after `EINTR`, at most `sysretry.Limit` (100) times, with a context
+check before each repeat. A call that still returns `EINTR` is an issue for that
+directory. A cancellation during the repeats ends the walk with its cause and
+no `EINTR` issue. Never repeat `close`: Darwin releases the descriptor before
+`close` returns `EINTR`. A test hook replaces only the system call, never the
+repeat. This limit is a provider limit, outside BOUNDS.
+
+The SHA-1, code-signing, notarization and bundle providers use the same repeat.
+The mount snapshot (`getfsstat`) uses it too. Module calls on an evidence path
+must use it (ACQ-2). Outside the walker, a call that still returns `EINTR`
+returns it to its caller.
 
 The coordinator retains pending directory jobs and their ancestor identities,
 not completed paths or file contents. The pending list is uncapped and can grow
@@ -306,7 +325,8 @@ issues through the consumer summary. Keep exact issue and
 pruning totals, but retain no more than 1,024 detailed issues per consumer and set
 the truncation flag when needed.
 A consumer that declares the timeline interest also receives every
-issue as one ordered `FilesystemCoverageError`. Attach the immutable candidate
+issue that loses evidence as one ordered `FilesystemCoverageError`. An issue
+that keeps evidence (`collection.IssueKeepsEvidence`) is not a coverage error. Attach the immutable candidate
 when the affected entry was observed. Do not limit this durable failure stream
 to the summary's 1,024 retained details. Preparation and fatal walk failures stay
 in the terminal summary; the existing timeline module converts each non-empty
@@ -441,7 +461,16 @@ Emit one `filesystem_entry` with the complete `filesystem_observation` for each
 candidate. Use its available modification time as `event_time`; otherwise use
 collection time and count the fallback. Emit one `coverage_error` for each
 non-symlink `FilesystemCoverageError`; attach the complete observation when the
-delivery has a candidate. Its event time is diagnostic collection time. A
+delivery has a candidate. Its event time is diagnostic collection time. An
+issue that keeps evidence (`collection.IssueKeepsEvidence`) is never a
+`FilesystemCoverageError`; it stays in `source_issues`. A directory that macOS
+protects (`data_vault`, `protected_by_macos`) also comes as one ready-made
+`collection.Exclusion` through the `Exclusion` callback, which the timeline
+gives to `st.Exclude`. Every current consumer (Git hooks, IDE automation,
+npm and the timeline) sets the callback. So each protected path has its
+`excluded_entry` in every walker module whose route needs that subtree. A consumer without that callback
+gets the count in `FilesystemSummary.Excluded`, so each path still counts one
+time under `data_vaults_excluded` or `protected_by_macos_excluded`. A
 symlink candidate remains an entry record and expected no-follow behavior does
 not produce a coverage record or make status partial by itself.
 
@@ -451,7 +480,8 @@ ACL or xattr lookup, allocation lookup, or per-entry metadata repair. It keeps
 no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
-mount and firmlink no-descent counters, exact source issue total, bounded issue
+mount and firmlink no-descent counters, `data_vaults_excluded` and
+`protected_by_macos_excluded` (with one `excluded_entry` for each path), exact source issue total, bounded issue
 sample and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
 one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of

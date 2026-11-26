@@ -1,10 +1,10 @@
 # Keychain Items
 
 **Category**: System<br>
-**Evidence type**: Security.framework item attributes + filesystem metadata<br>
-**Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
-**Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-11-24
+**Evidence type**: Security.framework item attributes + filesystem metadata + per-user `com.apple.security.plist` preferences<br>
+**Default paths**: Per-user configured search list in `~/Library/Preferences/com.apple.security.plist`, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
+**Source code**: `internal/modules/system/keychain_items.go`, `internal/modules/system/keychain_items_search_list.go`<br>
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -16,7 +16,13 @@ Keychain metadata can identify accounts, services, certificates and key capabili
 
 Kangal requests attributes for five item classes through Security.framework.[^2][^3] It does not request secret data or references, and it rejects results with secret-data or reference keys. Binary attributes have length and digest metadata, without raw bytes.
 
+For each user, Kangal also reads the configured keychain search list from `~/Library/Preferences/com.apple.security.plist` and writes one `search_list` record. Each keychain in the list is a store candidate. Kangal reads the file directly as root. No process runs as the user. See [Configured search list](#configured-search-list).
+
 ## Record kinds
+
+### `search_list`
+
+Kangal writes one `search_list` record for each user, with the keychain search list from `com.apple.security.plist` (see [Configured search list](#configured-search-list)). A failure to open or read the file gives `read_error`, and a decode failure gives `parse_error`.
 
 ### `keychain_item`
 
@@ -42,7 +48,19 @@ One unsupported store that Kangal does not query by design: a data-protection or
 - `source_user_uid`: the UID of that account.
 - `file`: the [file metadata object](../output/record-schema.md#file-metadata-object) of the store path, or null.
 
-This record It does not set `partial`.
+This record does not set `partial`.
+
+A discovery path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+Kangal applies these rules at these steps:
+
+- The `lstat` of a `/Users` home or of `/var/root`. `data.read_error` is `lstat: <error>`.
+- The listing of a `~/Library/Keychains` directory. `data.read_error` is `list: <error>`.
+- The `lstat` of a data-protection `keychain-2.db` store. `data.read_error` is `lstat: <error>`.
+
+`path` is the path that got EPERM. Sometimes Kangal cannot read the file flags of a path in a home. If the home has the `UF_DATAVAULT` flag, `path` is then the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
+
+Such a path does not set `partial`. It has no `discovery_issue` record, no `collection_error` record, no `source_issues` entry, and it does not count in `discovery_errors`. A protected home does not set `user_discovery_complete` to `false`. In all other cases, EPERM stays a discovery failure and sets `partial`.
 
 ### `collection_error`
 
@@ -51,13 +69,14 @@ One whole source that failed. The record has the standard shape: `source`, `erro
 - the store path, when Kangal cannot open the store (`source_open`) or cannot complete the integrity check after the queries (`source_integrity_finalize`)
 - `dscl`, when the user discovery command fails or its output does not decode
 - `/Users` or a `~/Library/Keychains` directory, when Kangal cannot read the directory
-- `Security.framework`, when the configured search list of a user is not available
 
 A store record (`source_open` or `source_integrity_finalize`) has the store account as `username`. It also has `source_user_uid`, `file`, `link_target_file` (only for a symbolic link), `source_store_aliases` and `source_discovery_provenance`. These fields have the same values as on the item records of that store. A `source_open` record also has `integrity_issues`: the integrity checks that failed, or null when there are none. A `source_integrity_finalize` record also has `source_integrity_verified: false`.
 
-A failed discovery source of one user is a `~/Library/Keychains` directory or a `Security.framework` search list. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `file`.
+A failed discovery source of one user is a `~/Library/Keychains` directory. Its record has that user as `username` and the user UID as `source_user_uid`. When the discovery step recorded file metadata, the record also has `file`.
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
+
+The record of a `~/Library/Keychains` directory also has `data.uf_datavault_error` when the error is EPERM and Kangal could not read the file flags.
 
 ### `collection_status`
 
@@ -68,10 +87,11 @@ This module adds:
 - the fixed query settings: `strategy`, `classes_requested`, `secret_values_requested`, `references_requested`, `persistent_references_requested`, `authentication_ui`, `match_limit` and `search_list`
 - the scope limits: `data_protection_keychains_supported`, `data_protection_keychains_reason`, `acl_metadata_supported` and `acl_metadata_reason`
 - the discovery result: `user_discovery_complete`, `search_lists_attempted_count`, `search_lists_succeeded_count`, `search_list_errors`, `discovery_errors`, `stores_discovered_count`, `symlinks_discovered_count` and `unsupported_stores_excluded`
+- the paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`. They are present also when they are 0.
 - the query result: `stores_queried_count`, `store_errors`, `class_queries_attempted_count`, `class_queries_succeeded_count`, `class_queries_empty_count`, `class_query_errors`, `conversion_errors` and `class_outcomes`
 - the record count: `items_emitted`
 
-Each failed class query, failed discovery item, attribute-conversion issue and store integrity issue is also a `source_issues` entry. The kinds are `class_query`, the discovery stage (for example `store_validation`), `attribute_conversion` and `source_integrity`.
+Each failed class query, failed discovery item, attribute-conversion issue and store integrity issue is also a `source_issues` entry. The kinds are `class_query`, the discovery stage (for example `store_validation`), `attribute_conversion` and `source_integrity`. A search list that Kangal cannot open, read or decode is a `configured_search_list` entry with the preferences file as its path.
 
 The Field reference below describes each field.
 
@@ -83,6 +103,35 @@ The Field reference below describes each field.
 - **Binary attributes:** emitted as `{"type":"data","length":N,"sha1":"…","raw_value_emitted":false}`. Password data, key material, certificate DER, and arbitrary binary bytes are never emitted.
 - **Unknown values:** arrays and dictionaries are traversed recursively. Unsupported Core Foundation values and non-string dictionary keys are represented structurally and accompanied by a `collection_partial` record. The item record then has `evidence_partial: true`.
 - **Four-character values:** legacy file-based keychains can return short strings such as `htps`, `genp`, and `priv`. Kangal preserves them exactly. `endpoint.url` expands only a small known protocol set.
+
+### Configured search list
+
+Security.framework reads the user-domain search list from `$HOME/Library/Preferences/com.apple.security.plist` itself. It does not use `cfprefsd` or managed preferences for this file. Kangal reads the same file of each user and applies the same rules.
+
+The source of these rules is a test on macOS 26 by the Kangal developers. The test recorded the file calls of `SecKeychainCopyDomainSearchList`. It also compared the Kangal list with `security list-keychains -d user` for many temporary homes.
+
+- **Entries:** each dictionary in `DLDBSearchList` with a string `DbName`, a GUID string and, when present, a numeric `SubserviceType` is one entry. The GUID string must start with a canonical GUID in braces, in the form `{8-4-4-4-12}` hexadecimal digits. Text after the closing brace is permitted. Security.framework ignores other entries. Kangal lists them in `invalid_entries`.
+- **Empty list:** an empty `DLDBSearchList` array gives an empty list, and `search_list_source` is `preferences`.
+- **Default list:** Security.framework uses its default list in these conditions, and `search_list_source` is then `default`:
+    - the file is absent;
+    - `DLDBSearchList` is absent or is not an array;
+    - `DLDBSearchList` has no valid entry.
+- **Default list entries:** the default list is the first `DefaultKeychain` entry. When `DefaultKeychain` is absent, is not an array, or has a first entry that is not valid, the list is `~/Library/Keychains/login.keychain`. This entry is in the list only when that file or `login.keychain-db` exists. An empty `DefaultKeychain` array gives an empty list.
+- **Path names:** `~/` at the start of `DbName` is the user home. A path that contains `/Library/Keychains` gets the `-db` name, but not a path that starts with `/Library/Keychains` or `/System/Library/Keychains`. The exception is a path whose old name exists and whose `-db` name does not exist. Security.framework writes `DbName` without `-db`, so `login.keychain` in the file is usually `login.keychain-db` on disk. The result is in `search_list_entries[].resolved_path`.
+- **Duplicates:** two entries for the same file, for example `login.keychain` and `login.keychain-db`, are two list entries. Security.framework also shows both.
+
+Kangal does not follow symbolic links in any path component of the file path. A symbolic link is a `read_error`, with `symlink_component_path` and `symlink_target`. A file that is absent is not an error.
+
+Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A very large record is written as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
+
+Kangal and Security.framework can give different lists in these conditions:
+
+- **Symbolic link:** Security.framework follows a symbolic link to the file or to a folder in its path. Kangal uses no configured entry from that file.
+- **File that does not decode, or a file at a folder position in the path:** Security.framework uses its default list. Kangal uses no configured entry for that user.
+- **GUID text:** Security.framework also accepts some GUID text that is not canonical. Examples are a `+` sign, a `0x` prefix, and no hyphen between the last two groups. Kangal lists these entries in `invalid_entries` and does not use them.
+- **Symbolic links in entry paths:** Security.framework shows the path after it resolves symbolic links, for example `/private/tmp/a.keychain` for `/tmp/a.keychain`. Kangal keeps the configured path in `resolved_path`. The item records of the store give the resolved file.
+
+The record shows the search list on disk. When a process changes its search list only in memory, the record does not show that change.
 
 ### Source snapshots and authentication
 
@@ -102,25 +151,133 @@ Apple specifies that the fail mode returns `errSecInteractionNotAllowed` when au
 
 ### `event_time`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
-Non-zero `mdat` date, then non-zero `cdat`, then collection time. Other kinds use collection time. UTC RFC3339.
+Non-zero `mdat` date, then non-zero `cdat`, then collection time. A `search_list` record uses the modification time of `com.apple.security.plist`, or collection time when Kangal has no stat of the file. Other kinds use collection time. UTC RFC3339.
 
 ### `event_time_desc`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
-`keychain item modification date`, `keychain item creation date`, `collection time (keychain item dates unavailable)`, or `collection time`.
+`keychain item modification date`, `keychain item creation date`, `collection time (keychain item dates unavailable)`, or `collection time`. On `search_list` records: `com.apple.security.plist modification time; last write of the keychain preferences, not proven to be a search-list change`, or `collection_time (keychain preferences file modification time unavailable)`.
 
 ### `source_path`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
-Original store path, not the snapshot. Empty source paths can be missing from JSON, including status records.
+Original store path, not the snapshot. On `search_list` records: the path of `com.apple.security.plist`. Empty source paths can be missing from JSON, including status records.
+
+### `data.preferences_present`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: true when the preferences file exists, also as a symbolic link. It is false when the file, or a folder in its path, does not exist. Then `missing_component_path` gives the first path that does not exist. The record does not have this field when Kangal cannot tell. Examples are a folder in the path that is a symbolic link, and a file at a folder position, such as a file at `~/Library/Preferences`.
+
+### `data.missing_component_path`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records with `preferences_present: false`: the first path, from the root, that does not exist. It is the file path when only the file is absent.
+
+### `data.preferences`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the decoded root dictionary with all source keys, for example `DLDBSearchList` and `DefaultKeychain`, and unknown keys. A value that JSON cannot hold is a stand-in: a data value is base64 text, and a NaN or infinite real is text. A date is text in the RFC 3339 form, in UTC. `preferences_values` describes each stand-in, and each date outside years 0–9999. The record does not have this field when the file is absent, or when Kangal cannot open, read or decode the file.
+
+### `data.preferences_values`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: a map from the JSON Pointer of each stand-in value in `preferences` to its details (`value_type`, and `sha1` and `original_length` for bytes, or `error`). The record has this field only when `preferences` has a stand-in value.
+
+### `data.preferences_sha1`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the SHA-1 of the whole file. The record does not have this field after a failure to open or read the file. After a failure while Kangal reads the open file, it has `preferences_prefix_sha1` instead.
+
+### `data.preferences_prefix_sha1`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records after a failure while Kangal reads the open file: the SHA-1 of the bytes that Kangal read before the failure. It is not the SHA-1 of the whole file.
+
+### `data.preferences_original_length`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the length of the whole file in bytes, as Kangal read it. The record does not have this field after a failure to open or read the file. After a failure while Kangal reads the open file, `file.logical_size` gives the size from `fstat`.
+
+### `data.preferences_base64`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the bytes that Kangal read, base64-encoded. The record has this field when the file does not decode, after a failure while Kangal reads the open file, or when `plist_normalized` is true.
+
+### `data.parse_error`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the decode error, or a root that is not a dictionary.
+
+### `data.plist_normalized`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: true when the file decoded only after Kangal repaired a relaxed Apple XML header.
+
+### `data.preferences_truncated`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: true after a failure while Kangal reads the open file, so the record keeps only part of the file. `preferences_base64` has the bytes that Kangal read before the failure, and `preferences_prefix_sha1` is their SHA-1. The record also has `read_error` and `evidence_partial: true`.
+
+### `data.symlink_component_path`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the path component that is a symbolic link. Kangal did not follow it.
+
+### `data.symlink_target`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the target of that symbolic link.
+
+### `data.search_list_source`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: `preferences` when the entries come from `DLDBSearchList`, or `default` when Security.framework uses its default list. `search_list_default_reason` gives the reason for `default`. The record does not have this field when Kangal cannot open, read or decode the file. Then Kangal does not know the list, and the record also does not have `search_list_entries`.
+
+### `data.search_list_default_reason`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records with `search_list_source: default`: `preferences file absent`, `DLDBSearchList absent`, `DLDBSearchList is <type>, not an array`, or `no valid DLDBSearchList entry`.
+
+### `data.search_list_entries`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the effective search list, in order, with duplicates. Each entry has `entry_source` (`DLDBSearchList`, `DefaultKeychain` or `login_keychain`), `entry_index` (the position in the source array, not for `login_keychain`), `db_name` (the configured value) and `resolved_path`. `resolved_path` is the path after the `~/` and `-db` rules of [Configured search list](#configured-search-list). Kangal does not resolve symbolic links in it. `resolved_path` is present only for an absolute path. A relative `db_name` is also a `discovery_issue` record.
+
+### `data.invalid_entries`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the entries that Security.framework ignores, with `entry_source`, `entry_index` and `reason`.
+
+### `data.read_error`
+
+**Source:** `com.apple.security.plist`
+
+On `search_list` records: the error when Kangal cannot open or read the preferences file, for example a symbolic link. The record then has `evidence_partial: true`.
 
 ### `data.record_kind`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
 Derived kind. See Record kinds.
 
@@ -321,15 +478,15 @@ Non-string-key wrapper: converted key. Reserved-source-key wrapper: original key
 
 ### `data.source_user_uid`
 
-**Source:** Security.framework attributes or source-store observation
+**Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
-Directory-service UID associated with the store. Kangal includes this field on items, diagnostics and `excluded_entry` records. It is also on the `collection_error` record of a failed store or of a failed discovery source of one user.
+Directory-service UID associated with the store, or with the user on a `search_list` record. A `search_list` record has that user as `username`. Kangal includes this field on items, diagnostics, `excluded_entry` and `search_list` records. It is also on the `collection_error` record of a failed store or of a failed discovery source of one user.
 
 ### `data.file`
 
 **Source:** Source-store observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. On a `discovery_issue` record and a discovery `collection_error` record, the object is of the path that failed (for example a home directory). `null` when discovery has no metadata.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the configured store path, from its `lstat`. On items, diagnostics, `excluded_entry` records and the `collection_error` record of a failed store. On a `discovery_issue` record and a discovery `collection_error` record, the object is of the path that failed (for example a home directory). `null` when discovery has no metadata. On a `search_list` record, the object is of `com.apple.security.plist`, from the `fstat` of the descriptor that Kangal read, with `sha1` when the read was complete. A `search_list` record has no `file` when the file is absent or Kangal could not open it.
 
 ### `data.link_target_file`
 
@@ -401,7 +558,7 @@ Result of finalisation before buffered record release. False can mean integrity 
 
 **Source:** Security.framework attributes or source-store observation
 
-Diagnostic phase on `discovery_issue` and `collection_partial` records: `user_discovery`, `configured_search_list`, `filesystem_discovery`, `store_validation`, `store_discovery`, or `attribute_conversion`.
+Diagnostic phase on `discovery_issue` and `collection_partial` records: `user_discovery`, `filesystem_discovery`, `store_validation`, `store_discovery`, or `attribute_conversion`.
 
 ### `data.discovery_error`
 
@@ -419,7 +576,7 @@ Error text on `class_query` records.
 
 **Source:** Derived
 
-`true` on a record that keeps only part of its evidence: a `keychain_item` record with an attribute-conversion issue, a `class_query` record and a `discovery_issue` record. Each such record sets `partial` on the status.
+`true` on a record that keeps only part of its evidence: a `keychain_item` record with an attribute-conversion issue, a `class_query` record and a `discovery_issue` record. Each such record sets `partial` on the status. On a `search_list` record: Kangal could not open or read the preferences file. A `search_list` record with a `parse_error` keeps the whole file, so it does not have `evidence_partial`. `search_list_errors` sets `partial` for these records.
 
 ### `data.message`
 
@@ -509,25 +666,25 @@ Structured directory discovery and fallback coverage result.
 
 **Source:** Security.framework attributes or source-store observation
 
-Per-user search-list requests attempted.
+Users whose search-list preferences Kangal tried to read. When the run is cancelled, this count can be lower than the number of files that Kangal read. It can also include users with no `search_list` record.
 
 ### `data.search_lists_succeeded_count`
 
 **Source:** Security.framework attributes or source-store observation
 
-Successful search-list requests.
+Users whose search list Kangal read, or whose preferences file is absent.
 
 ### `data.search_list_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Failed search-list requests. A value above 0 sets `partial`.
+Users whose `com.apple.security.plist` Kangal could not open, read or decode. A value above 0 sets `partial`.
 
 ### `data.discovery_errors`
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovery issues that are not unsupported stores: `discovery_issue` records and failed discovery sources. A value above 0 sets `partial`.
+Discovery issues that are not unsupported stores: `discovery_issue` records and failed discovery sources. A path that macOS protects does not count here. A value above 0 sets `partial`.
 
 ### `data.stores_discovered_count`
 
@@ -558,6 +715,30 @@ Queried stores with at least one symlink alias.
 **Source:** Security.framework attributes or source-store observation
 
 Unsupported stores that Kangal found and did not query by design. Each one has an `excluded_entry` record. It does not set `partial`.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Derived — keychain discovery paths
+
+Counts of discovery paths that macOS protects: homes, `~/Library/Keychains` directories and data-protection stores. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage is `lstat` or `list`. Included only on `excluded_entry` records of such a path. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a `~/Library/Keychains` directory `collection_error` record after EPERM, only when the flags lookup failed.
 
 ### `data.class_queries_attempted_count`
 

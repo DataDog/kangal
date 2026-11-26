@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 const (
@@ -112,7 +113,7 @@ func (s *fileSHA1Service) Observe(ctx context.Context, path string) (collection.
 	if err != nil {
 		return reference, err
 	}
-	if err := opened.validateAndClose("observation"); err != nil {
+	if err := opened.validateAndClose(ctx, "observation"); err != nil {
 		return reference, err
 	}
 	return reference.Clone(), nil
@@ -148,7 +149,7 @@ func (s *fileSHA1Service) Digest(ctx context.Context, reference collection.FileR
 			return collection.SHA1Result{}, errors.Join(err, opened.close())
 		}
 		if digest != "" {
-			if err := opened.validateAndClose("cache-hit"); err != nil {
+			if err := opened.validateAndClose(ctx, "cache-hit"); err != nil {
 				return collection.SHA1Result{}, err
 			}
 			return collection.SHA1Result{Digest: digest, Reference: reference.Clone()}, nil
@@ -177,7 +178,7 @@ func (s *fileSHA1Service) Digest(ctx context.Context, reference collection.FileR
 			if err != nil {
 				return collection.SHA1Result{}, err
 			}
-			if err := verified.validateAndClose("in-flight-result"); err != nil {
+			if err := verified.validateAndClose(ctx, "in-flight-result"); err != nil {
 				return collection.SHA1Result{}, err
 			}
 			return collection.SHA1Result{Digest: call.digest, Reference: reference.Clone()}, nil
@@ -196,7 +197,7 @@ func (s *fileSHA1Service) Digest(ctx context.Context, reference collection.FileR
 				Issues:   []string{fmt.Sprintf("size_read_mismatch: expected %d bytes, read %d", reference.Identity.Size, bytesRead)},
 			}
 		}
-		if validateErr := opened.validateAndClose("post-read"); validateErr != nil {
+		if validateErr := opened.validateAndClose(ctx, "post-read"); validateErr != nil {
 			hashErr = errors.Join(hashErr, validateErr)
 		}
 		if hashErr == nil {
@@ -304,7 +305,7 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 	reference := collection.FileReference{Path: cleaned, OriginalPath: originalPath}
 
 	var before unix.Stat_t
-	if err := unix.Fstatat(int(parent.Fd()), base, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifiedFstatat(ctx, int(parent.Fd()), base, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		closeErr := parent.Close()
 		return nil, reference, errors.Join(fileStatIntegrityError(cleaned, "pre-open", expected, err), closeErr)
 	}
@@ -313,7 +314,7 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 
 	switch uint32(before.Mode) & uint32(unix.S_IFMT) {
 	case uint32(unix.S_IFLNK):
-		target, readlinkErr := readlinkAt(parent, base)
+		target, readlinkErr := readlinkAt(ctx, parent, base)
 		reference.SymlinkTarget = target
 		closeErr := parent.Close()
 		return nil, reference, errors.Join(&collection.FileSymlinkError{
@@ -348,7 +349,7 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 		}
 	}
 
-	fd, err := unix.Openat(int(parent.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := verifiedOpenat(ctx, int(parent.Fd()), base, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		closeErr := parent.Close()
 		if errors.Is(err, unix.ELOOP) {
@@ -368,7 +369,7 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 	}
 
 	var openedStat unix.Stat_t
-	if err := unix.Fstat(fd, &openedStat); err != nil {
+	if err := verifiedFstat(ctx, fd, &openedStat); err != nil {
 		return nil, reference, errors.Join(fileStatIntegrityError(cleaned, "open", beforeIdentity, err), file.Close(), parent.Close())
 	}
 	openedIdentity := fileIdentityFromStat(openedStat)
@@ -392,13 +393,13 @@ func openVerifiedFile(ctx context.Context, path string, expected collection.File
 	}, reference, nil
 }
 
-func (f *verifiedFile) validateAndClose(stage string) error {
+func (f *verifiedFile) validateAndClose(ctx context.Context, stage string) error {
 	if f == nil {
 		return nil
 	}
 	var validationErr error
 	var descriptorStat unix.Stat_t
-	if err := unix.Fstat(int(f.file.Fd()), &descriptorStat); err != nil {
+	if err := verifiedFstat(ctx, int(f.file.Fd()), &descriptorStat); err != nil {
 		validationErr = fileStatIntegrityError(f.path, stage, f.expected, err)
 	} else if observed := fileIdentityFromStat(descriptorStat); len(fileIdentityIssues(f.expected, observed)) > 0 {
 		validationErr = &collection.FileIntegrityError{
@@ -411,7 +412,7 @@ func (f *verifiedFile) validateAndClose(stage string) error {
 	}
 
 	var pathStat unix.Stat_t
-	if err := unix.Fstatat(int(f.parent.Fd()), f.base, &pathStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := verifiedFstatat(ctx, int(f.parent.Fd()), f.base, &pathStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		validationErr = errors.Join(validationErr, fileStatIntegrityError(f.path, stage+"-path", f.expected, err))
 	} else if observed := fileIdentityFromStat(pathStat); len(fileIdentityIssues(f.expected, observed)) > 0 {
 		validationErr = errors.Join(validationErr, &collection.FileIntegrityError{
@@ -478,7 +479,7 @@ func revalidateFullPath(ctx context.Context, path string, expected collection.Fi
 			Err:      err,
 		}
 	}
-	return opened.validateAndClose(stage)
+	return opened.validateAndClose(ctx, stage)
 }
 
 func openVerifiedParent(ctx context.Context, path string, expected collection.FileIdentity) (*os.File, string, string, error) {
@@ -501,7 +502,7 @@ func openVerifiedParent(ctx context.Context, path string, expected collection.Fi
 	components := strings.Split(strings.TrimPrefix(cleaned, string(filepath.Separator)), string(filepath.Separator))
 	base := components[len(components)-1]
 
-	rootFD, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	rootFD, err := verifiedOpen(ctx, string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("open filesystem root: %w", err)
 	}
@@ -518,13 +519,13 @@ func openVerifiedParent(ctx context.Context, path string, expected collection.Fi
 		}
 		componentPath := filepath.Join(currentPath, component)
 		var before unix.Stat_t
-		if err := unix.Fstatat(int(current.Fd()), component, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := verifiedFstatat(ctx, int(current.Fd()), component, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return nil, "", "", errors.Join(pathTraversalError(cleaned, componentPath, "stat", expected, err), current.Close())
 		}
 		identity := fileIdentityFromStat(before)
 		modeType := uint32(before.Mode) & uint32(unix.S_IFMT)
 		if modeType == uint32(unix.S_IFLNK) {
-			target, readlinkErr := readlinkAt(current, component)
+			target, readlinkErr := readlinkAt(ctx, current, component)
 			return nil, "", "", errors.Join(&collection.FileSymlinkError{
 				Path:          cleaned,
 				Component:     componentPath,
@@ -542,7 +543,7 @@ func openVerifiedParent(ctx context.Context, path string, expected collection.Fi
 			}, current.Close())
 		}
 
-		nextFD, err := unix.Openat(int(current.Fd()), component, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		nextFD, err := verifiedOpenat(ctx, int(current.Fd()), component, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
 		if err != nil {
 			return nil, "", "", errors.Join(pathTraversalError(cleaned, componentPath, "open", expected, err), current.Close())
 		}
@@ -552,7 +553,7 @@ func openVerifiedParent(ctx context.Context, path string, expected collection.Fi
 			return nil, "", "", errors.Join(fmt.Errorf("create descriptor for path component %q", componentPath), current.Close())
 		}
 		var after unix.Stat_t
-		if err := unix.Fstat(nextFD, &after); err != nil {
+		if err := verifiedFstat(ctx, nextFD, &after); err != nil {
 			return nil, "", "", errors.Join(fmt.Errorf("stat opened path component %q: %w", componentPath, err), next.Close(), current.Close())
 		}
 		if issues := directoryIdentityIssues(identity, fileIdentityFromStat(after)); len(issues) > 0 {
@@ -594,10 +595,10 @@ func pathTraversalError(path, componentPath, operation string, expected collecti
 	}
 }
 
-func readlinkAt(parent *os.File, name string) (string, error) {
+func readlinkAt(ctx context.Context, parent *os.File, name string) (string, error) {
 	buffer := make([]byte, 256)
 	for len(buffer) <= 64<<10 {
-		count, err := unix.Readlinkat(int(parent.Fd()), name, buffer)
+		count, err := verifiedReadlinkat(ctx, int(parent.Fd()), name, buffer)
 		if err != nil {
 			return "", fmt.Errorf("read symlink %q: %w", name, err)
 		}
@@ -607,6 +608,96 @@ func readlinkAt(parent *os.File, name string) (string, error) {
 		buffer = make([]byte, len(buffer)*2)
 	}
 	return "", fmt.Errorf("symlink target for %q exceeds 64 KiB", name)
+}
+
+// verifiedInterrupt is a test seam for the system calls of the verified file
+// and directory opens of the shared SHA-1, bundle, code-signing and
+// notarization providers. Go sends SIGURG to preempt goroutines, and Darwin
+// can then end one of their system calls with EINTR. Each call repeats after EINTR (sysretry). A test
+// can set verifiedInterrupt. If it returns true for a call name and its name
+// argument, that call returns EINTR and the system call does not run. The call
+// names are "open", "openat", "fstat", "fstatat" and "readlinkat". For fstat,
+// the name argument is "". The seam is nil in production, and it never changes
+// the repeat.
+var verifiedInterrupt func(call, name string) bool
+
+func verifiedInterrupted(call, name string) bool {
+	return verifiedInterrupt != nil && verifiedInterrupt(call, name)
+}
+
+// verifiedOpen opens path with flags and repeats after EINTR.
+func verifiedOpen(ctx context.Context, path string, flags int) (int, error) {
+	open := func() (int, error) {
+		if verifiedInterrupted("open", path) {
+			return -1, unix.EINTR
+		}
+		return unix.Open(path, flags, 0)
+	}
+	fd, err := open()
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, open)
+	}
+	return fd, err
+}
+
+// verifiedOpenat opens name below dirfd with flags and repeats after EINTR.
+func verifiedOpenat(ctx context.Context, dirfd int, name string, flags int) (int, error) {
+	openat := func() (int, error) {
+		if verifiedInterrupted("openat", name) {
+			return -1, unix.EINTR
+		}
+		return unix.Openat(dirfd, name, flags, 0)
+	}
+	fd, err := openat()
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, openat)
+	}
+	return fd, err
+}
+
+// verifiedFstat is fstat that repeats after EINTR.
+func verifiedFstat(ctx context.Context, fd int, stat *unix.Stat_t) error {
+	fstat := func() error {
+		if verifiedInterrupted("fstat", "") {
+			return unix.EINTR
+		}
+		return unix.Fstat(fd, stat)
+	}
+	err := fstat()
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, fstat)
+	}
+	return err
+}
+
+// verifiedFstatat is fstatat that repeats after EINTR.
+func verifiedFstatat(ctx context.Context, dirfd int, name string, stat *unix.Stat_t, flags int) error {
+	fstatat := func() error {
+		if verifiedInterrupted("fstatat", name) {
+			return unix.EINTR
+		}
+		return unix.Fstatat(dirfd, name, stat, flags)
+	}
+	err := fstatat()
+	if err == unix.EINTR {
+		return sysretry.Again(ctx, fstatat)
+	}
+	return err
+}
+
+// verifiedReadlinkat is readlinkat that repeats after EINTR.
+func verifiedReadlinkat(ctx context.Context, dirfd int, name string, buffer []byte) (int, error) {
+	readlinkat := func() (int, error) {
+		if verifiedInterrupted("readlinkat", name) {
+			return -1, unix.EINTR
+		}
+		return unix.Readlinkat(dirfd, name, buffer)
+	}
+	count, err := readlinkat()
+	if err == unix.EINTR {
+		return sysretry.AgainValue(ctx, readlinkat)
+	}
+	return count, err
 }
 
 func fileIdentityFromStat(stat unix.Stat_t) collection.FileIdentity {

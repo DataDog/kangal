@@ -24,6 +24,7 @@ import (
 	"howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 type pluginHome struct {
@@ -39,17 +40,48 @@ type pluginDiscoveryIssue struct {
 	Path  string
 	Error string
 	Stage string
+	// Excluded is the excluded_entry of a home that macOS protects
+	// (pluginProtectedRead). The issue is then not an error.
+	Excluded *collection.Exclusion
+}
+
+// Test seams of the macOS protected-path rule for the plugin modules. They
+// run only after an EPERM (collection.MacOSProtectionFor).
+var (
+	pluginEntryFlags             = collection.EntryFlags
+	pluginRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
+
+// pluginProtectedStatus is the source_status status of a root that macOS
+// protects.
+const pluginProtectedStatus = "protected_by_macos"
+
+// pluginProtectedRead tells if err, from the read of path at stage, is a
+// read that macOS protects (macOSProtectionBelow, home "" for none). It
+// returns the excluded_entry then. Otherwise it returns nil and the fields
+// to add to the failure: uf_datavault_error, or nil.
+func pluginProtectedRead(ctx context.Context, path, home, username, stage string, err error) (*collection.Exclusion, map[string]any) {
+	protection, denied, ok := macOSProtectionBelow(ctx, err, path, home, pluginEntryFlags, pluginRootWithFullDiskAccess)
+	if !ok {
+		return nil, protection.FailureFields()
+	}
+	exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Username: username, Stage: stage, Error: err.Error()})
+	return &exclusion, nil
 }
 
 // pluginUsersDirSteps holds the descriptor steps that discoverPluginHomes
 // applies to /Users. Tests replace them.
 type pluginUsersDirSteps struct {
+	lstat    func(context.Context, *os.File, string, *unix.Stat_t) error
 	identity func(*os.File) (collection.FileIdentity, error)
 	verify   func(context.Context, string, collection.FileIdentity, bool) error
 	close    func(*os.File) error
 }
 
 var pluginUsersDir = pluginUsersDirSteps{
+	lstat: func(ctx context.Context, dir *os.File, name string, stat *unix.Stat_t) error {
+		return sysretry.Fstatat(ctx, int(dir.Fd()), name, stat, unix.AT_SYMLINK_NOFOLLOW)
+	},
 	identity: pluginDescriptorIdentity,
 	verify:   verifyPluginPath,
 	close:    func(f *os.File) error { return f.Close() },
@@ -113,8 +145,9 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 				}
 				path := filepath.Join("/Users", entry.Name())
 				var stat unix.Stat_t
-				if err := unix.Fstatat(int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-					issues = append(issues, pluginDiscoveryIssue{Path: path, Error: err.Error()})
+				if err := pluginUsersDir.lstat(ctx, dir, entry.Name(), &stat); err != nil {
+					excluded, _ := pluginProtectedRead(ctx, path, "", "", "lstat", &os.PathError{Op: "lstat", Path: path, Err: err})
+					issues = append(issues, pluginDiscoveryIssue{Path: path, Error: err.Error(), Excluded: excluded})
 					continue
 				}
 				switch uint32(stat.Mode) & unix.S_IFMT {

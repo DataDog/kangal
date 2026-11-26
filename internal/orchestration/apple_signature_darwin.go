@@ -37,7 +37,7 @@ func (s *codeSignService) VerifyAppleBundle(ctx context.Context, path string) (c
 		return result, err
 	}
 	result, commandErr := s.verifyAppleCommands(ctx, path, result)
-	validationErr := opened.validateAndClose("apple-signature-post-command")
+	validationErr := opened.validateAndClose(ctx, "apple-signature-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullDirectory(ctx, path, identity, "apple-signature-post-command-full-path")
 	}
@@ -74,7 +74,7 @@ func (s *codeSignService) VerifyAppleFile(ctx context.Context, reference collect
 		return result, err
 	}
 	result, commandErr := s.verifyAppleCommands(ctx, reference.Path, result)
-	validationErr := opened.validateAndClose("apple-signature-file-post-command")
+	validationErr := opened.validateAndClose(ctx, "apple-signature-file-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "apple-signature-file-post-command-full-path")
 	}

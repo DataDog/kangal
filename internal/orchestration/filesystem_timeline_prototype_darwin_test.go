@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/types"
@@ -154,7 +155,7 @@ func prototypeTimelineFeed(ctx context.Context, root, outputPath, mode string, w
 	} else if workers == -1 {
 		_, err = prototypeQueuedWalk(ctx, root, 4, fn)
 	} else {
-		_, err = filesystemWalkWithCache(ctx, root, workers, 16, fn, darwinGetattrlistbulk)
+		_, err = filesystemWalkWithCache(ctx, root, workers, 16, fn, bulkattr.Getattrlistbulk)
 	}
 	close(candidates)
 	got := <-done

@@ -28,6 +28,11 @@ module with broader rules.
 The timeline uses startup-disk scope. Mounts outside that scope and validated
 duplicate firmlinks are boundary entries. The timeline does not receive their descendants,
 even when another selected module needs those directories.
+A firmlink entry can be missing on this Mac. One side does not exist, and
+the other side is a directory or also does not exist. An example is
+`/AppleInternal`. Then the timeline gets an issue of kind
+`firmlink_not_present`. The walker still walks a side that exists, so no
+evidence is lost.
 
 The walker does not read file content or follow directory symlinks. Matching
 links keep their metadata and available link text. Target reads must agree
@@ -45,8 +50,33 @@ walker observation.
 Each consumer summary counts all issues and gives a bounded sample of issue
 descriptions. The timeline also receives every non-symlink coverage failure.
 Its module emits coverage records for those failures and terminal source failures.
+A path that macOS protects gets an `excluded_entry` record, not a coverage
+record. A `firmlink_not_present` issue gets no record.
 Symlink non-traversal alone does not make status partial.
 Do not use missing coverage as proof that an artifact does not exist.
+
+**Paths that macOS protects**
+
+macOS does not let root with Full Disk Access read data vaults and some other
+paths. The walker does not enter such a directory. The timeline keeps its
+entry record. Each module that uses the walker, and whose route needs that
+subtree, writes one `excluded_entry` record for the path. Its status record counts the path one time, in
+`data_vaults_excluded` or `protected_by_macos_excluded`. These paths do not
+set `partial`. The rules are in
+[Paths that macOS protects](status-record.md#paths-that-macos-protects).
+
+Some of these paths contain forensic evidence that a live collection cannot
+read, for example:
+
+- the LaunchServices data vault (file names that end in `LaunchServices.dv`);
+- the QuickLook thumbnail cache (`thumbnailcache`);
+- the `routined` data vault (`routined/dv`);
+- the configuration profile store (`ConfigurationProfiles/Store`);
+- `/private/var/db/lockdown`, which has no `UF_DATAVAULT` flag.
+
+To examine these paths, make a full-volume acquisition (a disk image).
+Then examine the image offline. A logical copy on the live Mac does not
+contain these paths.
 
 **Live collection limits**
 
@@ -113,7 +143,7 @@ The modules with discovery status use these common issue kinds:
 | `home_without_account` | Only the file system gives this home. No issue of this kind is reported when `dscl` fails. |
 | `home_symlink` | The home path is a symlink. Discovery does not follow it. |
 | `home_not_directory` | The home path is not a directory. |
-| `home_unreadable` | Discovery cannot `lstat` the home path. |
+| `home_unreadable` | Discovery cannot `lstat` the home path. In the shared home discovery of the system modules, a home that macOS protects gets an `excluded_entry` record instead of this issue. See [Paths that macOS protects](status-record.md#paths-that-macos-protects). |
 | `unusable_uid` | A directory-service account has a home but no valid UID. |
 | `unlisted_home_symlink` | A `/Users` entry is a symlink. Discovery does not follow it. |
 | `current_user_unavailable` | The account database cannot identify the current user. The issue has an empty `path`. |

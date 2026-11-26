@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 	_ "github.com/DataDog/kangal/internal/modules/apps/ide"
 	_ "github.com/DataDog/kangal/internal/modules/filesystem"
@@ -50,7 +51,7 @@ func TestParallelFilesystemActualTimelineParity(t *testing.T) {
 			var reference map[string]map[string]any
 			for _, parallel := range []bool{false, true} {
 				var reads atomic.Int32
-				read := darwinGetattrlistbulk
+				read := bulkattr.Getattrlistbulk
 				if classificationFailure {
 					record := filesystemBulkTestRecord(t, "missing", 99)
 					read = func(_ int, _, _, _ uint32, buffer []byte, _ uint64) (int, error) {

@@ -300,12 +300,10 @@ identifies a pnpm store link to a package directory of the same store.
 
 ### `excluded_entry`
 
-Each record describes one file or other non-directory entry in a package
-slot. It has the `data.path` and `data.reason` keys that the
-[status record](../output/status-record.md) page defines for `excluded_entry`.
-It also has the complete walker observation in `data.filesystem_observation`. The reason is
-`entry in a package slot is not a directory; it is not a package`.
-`non_directory_slot_entries_excluded` counts these records.
+An `excluded_entry` record describes an entry that the module did not collect by design. It has the `data.path` and `data.reason` keys that the [status record](../output/status-record.md) page defines for `excluded_entry`. It uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial. The record has one of two types:
+
+- A directory that macOS protects. The shared walker did not enter it. `source_path` is its path. The record also has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+- A file or other non-directory entry in a package slot. It is not a package. The record has the complete walker observation in `data.filesystem_observation`. The reason is `entry in a package slot is not a directory; it is not a package`. `non_directory_slot_entries_excluded` counts these records.
 
 ### `collection_error`
 
@@ -320,6 +318,7 @@ The module writes the standard [status record](../output/status-record.md) as it
 This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path has one `excluded_entry` record, counts one time in its counter and in `source_issue_count`, and can be in the `source_issues` sample. They do not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 - `candidates_count`: candidates that the module inspected. Each candidate gives one `package` record or one `excluded_entry` record. When collection completes, this value is equal to `evidence_emitted` plus `non_directory_slot_entries_excluded`.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: records with a parsed manifest. Local project manifests and manifests with missing identity fields are included.
@@ -519,7 +518,7 @@ read did not reach end-of-file.
 
 `package` for each candidate evidence record.
 
-`excluded_entry` identifies a non-directory entry in a package slot.
+`excluded_entry` identifies a protected directory or a non-directory entry in a package slot.
 `collection_error` and `collection_status` identify the diagnostic records.
 
 Every package record has `record_kind`, `discovery_role`, `path_installed`,

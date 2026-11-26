@@ -6,6 +6,7 @@
 package safefile
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,11 +17,14 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 // entry is one directory entry: name in the directory of the descriptor
 // dirfd. For a path, dirfd is AT_FDCWD and name is the path. display is the
-// path in errors and in the name of an open file.
+// path in errors and in the name of an open file. Its open and stat calls
+// repeat after EINTR (sysretry).
 type entry struct {
 	dirfd   int
 	name    string
@@ -46,7 +50,7 @@ func (e entry) lstat() (fs.FileInfo, error) {
 		return os.Lstat(e.name)
 	}
 	var st unix.Stat_t
-	if err := unix.Fstatat(e.dirfd, e.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(context.Background(), e.dirfd, e.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, &os.PathError{Op: "lstat", Path: e.display, Err: err}
 	}
 	return newStatInfo(e.name, &st), nil
@@ -58,7 +62,7 @@ func (e entry) readlink() (string, error) {
 	}
 	for size := 256; ; size *= 2 {
 		buf := make([]byte, size)
-		n, err := unix.Readlinkat(e.dirfd, e.name, buf)
+		n, err := sysretry.Readlinkat(context.Background(), e.dirfd, e.name, buf)
 		if err != nil {
 			return "", &os.PathError{Op: "readlink", Path: e.display, Err: err}
 		}
@@ -134,7 +138,7 @@ func (e entry) openRegular(baseline fs.FileInfo) (*os.File, os.FileInfo, error) 
 	if !before.Mode().IsRegular() {
 		return nil, before, &os.PathError{Op: "open", Path: e.display, Err: &NotRegularError{Mode: before.Mode()}}
 	}
-	fd, err := unix.Openat(e.dirfd, e.name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(context.Background(), e.dirfd, e.name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if baseline != nil && errors.Is(err, unix.ENOENT) {
 			// The caller's Lstat saw the file: it was removed after it.
@@ -166,7 +170,7 @@ func (e entry) openDir(baseline fs.FileInfo) (*os.File, error) {
 	if testBeforeOpenDir != nil {
 		testBeforeOpenDir(e.display)
 	}
-	fd, err := unix.Openat(e.dirfd, e.name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(context.Background(), e.dirfd, e.name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if baseline != nil && baseline.IsDir() && (errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR)) {
 			// The Lstat saw a directory: the path changed after it.

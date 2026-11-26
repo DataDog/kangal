@@ -6,11 +6,14 @@
 package system
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 // partialFileReadError keeps bytes from a read that did not finish.
@@ -35,7 +38,7 @@ func readRegularFile(path string, maxBytes int) ([]byte, error) {
 // readRegularFileInfo is readRegularFile that also returns the fstat of the
 // opened descriptor, so that a caller can compare it with an earlier lstat.
 func readRegularFileInfo(path string, maxBytes int) ([]byte, os.FileInfo, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}

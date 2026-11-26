@@ -4,7 +4,7 @@
 **Evidence type**: JSONL + SQLite<br>
 **Default paths**: `~/.codex/sessions/`, `~/.codex/archived_sessions/`, `~/.codex/history.jsonl`, `~/.codex/session_index.jsonl`, `~/.codex/state_<version>.sqlite`<br>
 **Source code**: `internal/modules/ai/codex/transcripts.go`, `internal/modules/ai/codex/threads.go`, `internal/modules/ai/codex/homes.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -84,7 +84,8 @@ One path that Kangal does not collect by design. See the [status record](../../o
 - `state database sidecar without a state database`: a `-wal`, `-shm` or `-journal` file with no state database.
 - `state database sidecar; Kangal did not collect its state database`: a sidecar file of a state database that Kangal did not copy, for example because the database is a symbolic link.
 - `symbolic link; Kangal does not follow it`: the path is a symbolic link. The record has `symlink_target`.
-- `protected by macOS (data vault); only its Apple service can read it`: the home is a macOS data vault. See [`data.data_vault_homes_excluded`](#datadata_vault_homes_excluded).
+- `protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it`: the home is a macOS data vault. See [`data.data_vaults_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded).
+- `protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it`: macOS protects the home. See [`data.protected_by_macos_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded).
 
 ### `collection_error`
 
@@ -105,7 +106,7 @@ The last record of the module. It uses the standard fields of the [status record
 This module adds these counters:
 
 - Home discovery: [`data.accounts_excluded`](#dataaccounts_excluded), [`data.homes_excluded`](#datahomes_excluded), [`data.homes_count`](#datahomes_count) and [`data.codex_homes_count`](#datacodex_homes_count).
-- Scope: [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.entries_excluded`](#dataentries_excluded), [`data.symlinks_excluded`](#datasymlinks_excluded) and [`data.data_vault_homes_excluded`](#datadata_vault_homes_excluded).
+- Scope: [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.entries_excluded`](#dataentries_excluded), [`data.symlinks_excluded`](#datasymlinks_excluded), [`data.data_vaults_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded) and [`data.protected_by_macos_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded).
 - Records written: [`data.transcript_entries_emitted`](#datatranscript_entries_emitted), [`data.history_entries_emitted`](#datahistory_entries_emitted), [`data.session_index_entries_emitted`](#datasession_index_entries_emitted), [`data.threads_emitted`](#datathreads_emitted), [`data.state_databases_emitted`](#datastate_databases_emitted) and [`data.jsonl_files_emitted`](#datajsonl_files_emitted).
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
 - Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
@@ -294,7 +295,7 @@ On a `jsonl_file` record when Kangal could not open the file, or the file change
 
 **Source:** Kangal
 
-On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a data-vault home that gave EPERM also has `read_error`, the error of the stat or of the open.
+On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a home that macOS protects also has `read_error` and `uf_datavault`. `read_error` is `<stage>: <error>`, where the stage is `lstat` or `open`. After a failed open, the record also has `file`, the [file metadata object](../../output/record-schema.md#file-metadata-object) of the `lstat` of the home. When Kangal could not read the file flags, the record has `uf_datavault_error`, and `uf_datavault` is `null`. When EPERM on a home stays a failure, its `collection_error` record has `uf_datavault_error` if Kangal could not read the file flags.
 
 ### `data.accounts_excluded`
 
@@ -312,7 +313,7 @@ Entries of `/Users` that are not homes, such as `Shared`. They do not set `parti
 
 **Source:** Derived
 
-The homes that Kangal scanned.
+The homes that Kangal opened and scanned. A home that Kangal could not open, or that macOS protects, is not in this count.
 
 ### `data.codex_homes_count`
 
@@ -332,11 +333,13 @@ The artifacts that do not exist: `.codex`, `sessions/`, `archived_sessions/`, `h
 
 The `excluded_entry` records for paths that are outside the scope. It does not set `partial`.
 
-### `data.data_vault_homes_excluded`
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
 
 **Source:** Derived — discovered account homes
 
-Count of account homes that are macOS data vaults. Only the owning Apple service can read a data vault: root with Full Disk Access also gets EPERM. Kangal does not try to open the known data-vault homes `/var/db/appinstalld`, `/var/db/installcoordinationd` and `/var/db/lockdown`. Kangal also excludes a different service-account home when its stat or open gives EPERM and Kangal has Full Disk Access. A service-account home is a home outside `/Users`, or a home with a UID below 500. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time. Without Full Disk Access, an EPERM home is a `collection_error` and sets `partial`. Each data-vault home has an `excluded_entry` record. It does not set `partial`.
+Counts of account homes that macOS protects. When the stat or open of a home gives EPERM, Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects). `data_vaults_excluded` counts the homes with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the homes with no flag, for example `/var/db/lockdown`, that gave EPERM while Kangal ran as root with Full Disk Access. Each protected home has an `excluded_entry` record with `read_error` and `uf_datavault`. It does not set `partial`.
+
+To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time. In all other cases, an EPERM home is a `collection_error` and sets `partial`.
 
 ### `data.symlinks_excluded`
 

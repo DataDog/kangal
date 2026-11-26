@@ -145,7 +145,7 @@ func (s *codeSignService) inspectFileLeader(ctx context.Context, reference colle
 		return collection.CodeSignResult{}, err
 	}
 	result, commandErr := s.runCodeSign(ctx, reference.Path)
-	validationErr := opened.validateAndClose("codesign-post-command")
+	validationErr := opened.validateAndClose(ctx, "codesign-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "codesign-post-command-full-path")
 	}
@@ -185,7 +185,7 @@ func (s *codeSignService) inspectBundleLeader(ctx context.Context, path string, 
 		return collection.CodeSignResult{}, err
 	}
 	result, commandErr := s.runCodeSign(ctx, path)
-	validationErr := opened.validateAndClose("codesign-bundle-post-command")
+	validationErr := opened.validateAndClose(ctx, "codesign-bundle-post-command")
 	if validationErr == nil {
 		validationErr = revalidateFullDirectory(ctx, path, identity, "codesign-bundle-post-command-full-path")
 	}

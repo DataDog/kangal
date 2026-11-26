@@ -30,6 +30,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/safefile"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -268,7 +269,16 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 		}
 		stats.evidenceRecords++
 		return nil
-	}})
+	},
+		// A path that the walker excluded by design, for example a
+		// directory that macOS protects (collection.FilesystemIssueExclusion).
+		Exclusion: func(exclusion collection.Exclusion) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			return st.Exclude(exclusion)
+		},
+	})
 	// A walker prepare or walk failure goes only to
 	// source_errors["filesystem"]. The provider owns it, so this module
 	// writes no collection_error record for it.
@@ -962,7 +972,7 @@ func openNPMPackageCandidate(candidate collection.FilesystemCandidate, anchor bo
 	if !anchor {
 		return access, "", nil
 	}
-	parentFD, err := unix.Openat(int(candidateFile.Fd()), "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	parentFD, err := sysretry.Openat(context.Background(), int(candidateFile.Fd()), "..", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		openErr := fmt.Errorf("open package directory from node_modules anchor: %w", err)
 		return nil, "open_error", errors.Join(openErr, access.close())
@@ -1130,7 +1140,7 @@ func openNPMSymlinkPackage(candidate collection.FilesystemCandidate) (*npmPackag
 }
 
 func openNPMDirectory(path string) (*os.File, collection.FileIdentity, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, collection.FileIdentity{}, fmt.Errorf("open directory with no-follow: %w", err)
 	}
@@ -1166,7 +1176,7 @@ type npmManifestReadResult struct {
 
 func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadResult, collection.FileIdentity, collection.FileIdentity, error) {
 	var result npmManifestReadResult
-	fd, err := unix.Openat(int(directory.Fd()), npmManifestName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(ctx, int(directory.Fd()), npmManifestName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		result.absent = errors.Is(err, unix.ENOENT)
 		return result, collection.FileIdentity{}, collection.FileIdentity{}, fmt.Errorf("open package.json relative to package directory: %w", err)

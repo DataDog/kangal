@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -116,7 +117,7 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 		if !strings.HasPrefix(chromeDir, appSupportBase+string(filepath.Separator)) {
 			continue
 		}
-		entries, err := readDirNoFollow(chromeDir)
+		entries, err := readDirNoFollow(ctx, chromeDir)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return profiles, failures, ctxErr
@@ -167,8 +168,8 @@ func findProfiles(ctx context.Context, home string) ([]profileLocation, []profil
 	return profiles, failures, nil
 }
 
-func readDirNoFollow(path string) ([]os.DirEntry, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+func readDirNoFollow(ctx context.Context, path string) ([]os.DirEntry, error) {
+	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open directory %s: %w", path, err)
 	}

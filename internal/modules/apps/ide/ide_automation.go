@@ -23,6 +23,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -111,7 +112,16 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		}
 		stats.evidenceRecords++
 		return nil
-	}})
+	},
+		// A path that the walker excluded by design, for example a
+		// directory that macOS protects (collection.FilesystemIssueExclusion).
+		Exclusion: func(exclusion collection.Exclusion) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			return st.Exclude(exclusion)
+		},
+	})
 	// A walker prepare or walk failure goes only to
 	// source_errors["filesystem"]. The provider owns it, so this module
 	// writes no collection_error record for it.
@@ -231,7 +241,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 		return ideNonRegularOutcome(candidate, hostname, "candidate is not a regular file"), nil
 	}
 
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		log.Debug().Err(err).Str("path", path).Msg("ide_automation: open candidate failed")
 		return idePlaceholderOutcome(candidate, hostname, "open_error", err.Error()), nil
@@ -247,7 +257,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	}
 
 	var before unix.Stat_t
-	if err := unix.Fstat(fd, &before); err != nil {
+	if err := sysretry.Fstat(ctx, fd, &before); err != nil {
 		closeErr := f.Close()
 		statErr := error(err)
 		if closeErr != nil {
@@ -306,7 +316,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	}
 
 	var after unix.Stat_t
-	postStatErr := unix.Fstat(fd, &after)
+	postStatErr := sysretry.Fstat(ctx, fd, &after)
 	closeErr := f.Close()
 	if postStatErr != nil {
 		log.Debug().Err(postStatErr).Str("path", path).Msg("ide_automation: post-read candidate stat failed")

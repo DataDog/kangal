@@ -30,6 +30,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 
 	sqlite "modernc.org/sqlite"
@@ -104,7 +105,9 @@ var tccGrantsStagingParent = "/private/tmp"
 // mid-read otherwise is partial: recovered rows are emitted with the table
 // error. Observed symlinks and non-regular components are refused without
 // reading them; a component that changes during staging is integrity
-// refused. A scope cancelled mid-read is interrupted.
+// refused. A scope cancelled mid-read is interrupted. A database that macOS
+// protects (an EPERM that macOSProtection classifies) is protected_by_macos:
+// an excluded_entry, not a failed source.
 const (
 	tccScopeRead         = "read"
 	tccScopePartial      = "partial"
@@ -115,6 +118,7 @@ const (
 	tccNonregularRefused = "non_regular_refused"
 	tccIntegrityRefused  = "integrity_refused"
 	tccScopeInterrupted  = "interrupted"
+	tccScopeProtected    = "protected_by_macos"
 )
 
 // tccPreviewBytes bounds the preview of a value that repeats across records
@@ -138,6 +142,16 @@ func tccPreview(s string) (string, bool) {
 // discovery in launchd.go. Production always uses the shared detailed
 // discovery, which retains directory-service issues as durable evidence.
 var tccUserHomes = userHomes
+
+// Test seams of the macOS protected-path rule. tccGrantsLstat is the
+// no-follow stat of a home and of a database path. tccGrantsEntryFlags and
+// tccGrantsRootWithFullDiskAccess run only after an EPERM
+// (collection.MacOSProtectionFor).
+var (
+	tccGrantsLstat                  = tccLstat
+	tccGrantsEntryFlags             = collection.EntryFlags
+	tccGrantsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
+)
 
 // tccSystemPath is the production system TCC database path; tests override
 // it through this seam so unit runs never touch the host's real database.
@@ -389,7 +403,7 @@ func tccLstat(ctx context.Context, path string) (os.FileInfo, error) {
 	}
 	defer func() { _ = dir.Close() }()
 	var stat unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(ctx, int(dir.Fd()), filepath.Base(path), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, &os.PathError{Op: "lstat", Path: path, Err: err}
 	}
 	return newTCCStatInfo(filepath.Base(path), stat), nil
@@ -417,7 +431,7 @@ func tccOpenLeaf(ctx context.Context, path string) (*os.File, error) {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	fd, err := unix.Openat(int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := sysretry.Openat(ctx, int(dir.Fd()), filepath.Base(path), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -501,6 +515,11 @@ type tccScopeOutcome struct {
 	acquisition *tccGrantsAcquisition
 	errors      []string
 	sourceErr   string
+	// sourceFields are more keys of the collection_error of a failed
+	// source: uf_datavault_error after an EPERM (FailureFields).
+	sourceFields map[string]any
+	// excluded is the excluded_entry of a database that macOS protects.
+	excluded    *collection.Exclusion
 	grantRows   int
 	tableRows   int
 	rowsSkipped int
@@ -609,6 +628,11 @@ func (m tccGrantsModule) Stream(ctx context.Context, run *collection.Run, sink f
 			return finalize(err)
 		}
 	}
+	for _, exclusion := range discovery.exclusions {
+		if err := st.Exclude(exclusion); err != nil {
+			return finalize(&tccCallbackError{err: err})
+		}
+	}
 
 	for _, scope := range scopes {
 		if ctx.Err() != nil {
@@ -683,6 +707,7 @@ type tccSourceFailure struct {
 	err      string
 	path     string
 	username string // the user database's account; empty for the other sources
+	fields   map[string]any
 }
 
 // emitCollectionError records one failed source with st.Fail (R1, R10).
@@ -690,7 +715,7 @@ type tccSourceFailure struct {
 // rejection is typed like the rejections of fn.
 func (tccGrantsModule) emitCollectionError(failure tccSourceFailure, stats *tccGrantsStats) error {
 	log.Debug().Msg("tcc_grants: a source failed, so the module emits a collection_error record")
-	if err := stats.st.Fail(collection.Failure{Source: failure.key, Path: failure.path, Err: errors.New(failure.err), Username: failure.username}); err != nil {
+	if err := stats.st.Fail(collection.Failure{Source: failure.key, Path: failure.path, Err: errors.New(failure.err), Username: failure.username, Fields: failure.fields}); err != nil {
 		return &tccCallbackError{err: err}
 	}
 	return nil
@@ -769,8 +794,11 @@ func (tccGrantsModule) buildScopes(ctx context.Context) ([]tccGrantsScope, []dsc
 			}
 			continue
 		}
-		if reason, detail, _ := tccHomeRefusal(ctx, uh.Home); reason != "" {
-			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: uh.Home, UIDRaw: strconv.FormatUint(uh.UID, 10), Reason: reason, ParseError: detail, Account: uh.Username})
+		if reason, detail, _, excluded := tccHomeRefusal(ctx, uh.Home); reason != "" {
+			if excluded != nil {
+				excluded.Username = uh.Username
+			}
+			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: uh.Home, UIDRaw: strconv.FormatUint(uh.UID, 10), Reason: reason, ParseError: detail, Account: uh.Username, Excluded: excluded})
 			continue
 		}
 		add(resolveTCCAccount(tccGrantsScope{kind: "user", path: filepath.Join(uh.Home, userTCCPath), origin: "directory_services", uid: uh.UID, uidKnown: true}, uh.Username))
@@ -785,9 +813,9 @@ func (tccGrantsModule) buildScopes(ctx context.Context) ([]tccGrantsScope, []dsc
 			continue
 		}
 		scope := tccGrantsScope{kind: "user", path: filepath.Join(issue.Home, userTCCPath), origin: issue.Reason, usernameKind: "unresolved"}
-		reason, detail, fi := tccHomeRefusal(ctx, issue.Home)
+		reason, detail, fi, excluded := tccHomeRefusal(ctx, issue.Home)
 		if reason != "" {
-			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: issue.Home, UIDRaw: issue.UIDRaw, Reason: reason, ParseError: detail, Account: issue.Account})
+			discoveryIssues = append(discoveryIssues, dsclDiscoveryIssue{Home: issue.Home, UIDRaw: issue.UIDRaw, Reason: reason, ParseError: detail, Account: issue.Account, Excluded: excluded})
 			continue
 		}
 		// The account's UID is unknown, so the database's user stays
@@ -823,7 +851,7 @@ func (tccGrantsModule) buildScopes(ctx context.Context) ([]tccGrantsScope, []dsc
 // issue) before any database beneath it is opened.
 func tccHomeWithoutAccountScope(ctx context.Context, home string) (tccGrantsScope, *dsclDiscoveryIssue) {
 	scope := tccGrantsScope{kind: "user", path: filepath.Join(home, userTCCPath), origin: "unlisted_home", usernameKind: "unresolved"}
-	fi, err := tccLstat(ctx, home)
+	fi, err := tccGrantsLstat(ctx, home)
 	switch {
 	case err != nil:
 		scope.usernameError = "the account is unknown: " + err.Error()
@@ -851,20 +879,26 @@ func tccHomeWithoutAccountScope(ctx context.Context, home string) (tccGrantsScop
 // is not a scope, with the walk error's text: "nonexistent_home" (its
 // account is skipped), "home_unreadable" (any other walk failure, a
 // symlinked ancestor included), "home_symlink" or "home_not_directory".
-// Otherwise the reason is "" and fi is the home, for the owner lookup.
-func tccHomeRefusal(ctx context.Context, home string) (reason, detail string, fi os.FileInfo) {
-	fi, err := tccLstat(ctx, filepath.Clean(home))
+// Otherwise the reason is "" and fi is the home, for the owner lookup. For a
+// home_unreadable home that macOS protects (macOSProtection), excluded is
+// its excluded_entry, without a username.
+func tccHomeRefusal(ctx context.Context, home string) (reason, detail string, fi os.FileInfo, excluded *collection.Exclusion) {
+	fi, err := tccGrantsLstat(ctx, filepath.Clean(home))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return "nonexistent_home", err.Error(), nil
+		return "nonexistent_home", err.Error(), nil, nil
 	case err != nil:
-		return "home_unreadable", err.Error(), nil
+		if protection, denied, ok := macOSProtection(ctx, err, home, tccGrantsEntryFlags, tccGrantsRootWithFullDiskAccess); ok {
+			exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Stage: "lstat", Error: err.Error()})
+			excluded = &exclusion
+		}
+		return "home_unreadable", err.Error(), nil, excluded
 	case fi.Mode()&os.ModeSymlink != 0:
-		return "home_symlink", "", nil
+		return "home_symlink", "", nil, nil
 	case !fi.IsDir():
-		return "home_not_directory", "", nil
+		return "home_not_directory", "", nil, nil
 	}
-	return "", "", fi
+	return "", "", fi, nil
 }
 
 // resolveTCCAccount names a scope's account with its directory-service
@@ -926,6 +960,7 @@ type tccSourceIssue struct {
 type tccDiscovery struct {
 	issues           []tccSourceIssue
 	failures         []tccSourceFailure
+	exclusions       []collection.Exclusion // homes that macOS protects
 	accountsExcluded int
 	homesExcluded    int
 }
@@ -961,6 +996,9 @@ func classifyTCCDiscovery(scopes []tccGrantsScope, raw []dsclDiscoveryIssue) tcc
 	}
 	refused := map[string]bool{} // homes buildScopes reported as not scopes
 	for _, issue := range raw {
+		if issue.Excluded != nil {
+			refused[homeKey(issue.Home)] = true
+		}
 		switch issue.Reason {
 		case "unlisted_home_symlink", "home_symlink", "home_not_directory", "home_unreadable", "nonexistent_home":
 			refused[homeKey(issue.Home)] = true
@@ -968,6 +1006,11 @@ func classifyTCCDiscovery(scopes []tccGrantsScope, raw []dsclDiscoveryIssue) tcc
 	}
 	var dsclErr string
 	for _, issue := range raw {
+		if issue.Excluded != nil {
+			// A home that macOS protects is not partial (macOSProtection).
+			d.exclusions = append(d.exclusions, *issue.Excluded)
+			continue
+		}
 		switch issue.Reason {
 		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed":
 			if dsclErr == "" {
@@ -1067,7 +1110,7 @@ func (m tccGrantsModule) collectScope(
 
 	outcome := tccScopeOutcome{scope: scope}
 
-	fi, statErr := tccLstat(ctx, scope.path)
+	fi, statErr := tccGrantsLstat(ctx, scope.path)
 	if statErr != nil {
 		var link *collection.FileSymlinkError
 		if errors.As(statErr, &link) {
@@ -1102,8 +1145,7 @@ func (m tccGrantsModule) collectScope(
 			outcome.state = tccScopeAbsent
 			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_grants: the TCC database is not present, so the scope is absent")
 		} else {
-			outcome.state = tccScopeBlocked
-			outcome.failSource("lstat: " + statErr.Error())
+			outcome.failOrExclude(ctx, tccScopeBlocked, "lstat", statErr, nil)
 			log.Debug().Err(tccStripPath(statErr)).Str("scope", scope.label()).Msg("tcc_grants: the module cannot access the TCC database, so the scope is blocked")
 		}
 		return m.finishScope(collectedAt, snapshot, outcome, stats, fn)
@@ -1204,12 +1246,12 @@ func (m tccGrantsModule) collectScope(
 		// Access denial is blocked; every other read failure (format,
 		// schema, staging) is malformed. Both retain the failure phase
 		// and error text.
+		state := tccScopeMalformed
 		if errors.Is(readErr, os.ErrPermission) {
-			outcome.state = tccScopeBlocked
-		} else {
-			outcome.state = tccScopeMalformed
+			state = tccScopeBlocked
 		}
-		outcome.failSource(tccReadFailure(acq.FailurePhase, readErr))
+		outcome.failOrExclude(ctx, state, acq.FailurePhase, readErr,
+			collection.FileObjectFromInfo(scope.path, collection.FileSourceFstatat, fi, collection.FileObjectOptions{}))
 		// Flattened copy errors and SQLite schema errors can embed
 		// private paths or untrusted identifiers; the full error stays
 		// in the durable outcome record only.
@@ -1333,13 +1375,62 @@ func (m tccGrantsModule) finishScope(
 		Int("scope_grant_rows", outcome.grantRows).
 		Int("scope_tables_read", outcome.tablesRead).
 		Msg("tcc_grants: the TCC database scope check finished")
+	if outcome.excluded != nil {
+		if err := stats.st.Exclude(*outcome.excluded); err != nil {
+			return &tccCallbackError{err: err}
+		}
+	}
 	if outcome.sourceErr != "" {
 		// A database that could not be read is a failed source (OUT-7).
 		return m.emitCollectionError(tccSourceFailure{
 			key: outcome.scope.path, err: outcome.sourceErr, path: outcome.scope.path, username: outcome.scope.username,
+			fields: outcome.sourceFields,
 		}, stats)
 	}
 	return nil
+}
+
+// failOrExclude ends a scope whose read failed with err at stage. A
+// database that macOS protects (macOSProtectionBelow, with the home of a
+// user database) gets the scope state protected_by_macos and an
+// excluded_entry; file is its file metadata object, or nil. Any other
+// failure gets the scope state state and is a failed source. An error of Kangal's own
+// staging (a path in the staging parent) is never a protected path.
+func (o *tccScopeOutcome) failOrExclude(ctx context.Context, state, stage string, err error, file map[string]any) {
+	text := tccReadFailure(stage, err)
+	home := ""
+	if o.scope.kind == "user" {
+		home = tccHomeOf(o.scope.path)
+	}
+	var protection collection.MacOSProtection
+	denied, ok := "", false
+	if !tccOwnStagingError(err) {
+		protection, denied, ok = macOSProtectionBelow(ctx, err, o.scope.path, home, tccGrantsEntryFlags, tccGrantsRootWithFullDiskAccess)
+	}
+	if !ok {
+		o.state = state
+		o.failSource(text)
+		o.sourceFields = protection.FailureFields()
+		return
+	}
+	o.state = tccScopeProtected
+	o.errors = append(o.errors, text)
+	if denied != o.scope.path {
+		file = nil // the file metadata object is of the database
+	}
+	exclusion := protection.Exclusion(collection.ProtectedRead{Path: denied, Username: o.scope.username, Stage: stage, Error: err.Error(), File: file})
+	o.excluded = &exclusion
+}
+
+// tccOwnStagingError tells if err names a path in the staging parent: the
+// staging directory or a staged copy that Kangal writes, not the source.
+func tccOwnStagingError(err error) bool {
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		return false
+	}
+	parent := filepath.Clean(tccGrantsStagingParent) + string(filepath.Separator)
+	return strings.HasPrefix(filepath.Clean(pathErr.Path)+string(filepath.Separator), parent)
 }
 
 // tccGrantsParentTrusted reports whether a staging parent with this mode and
@@ -1931,6 +2022,8 @@ func addTCCStatus(st *collection.Status, stats *tccGrantsStats) {
 		"rows_skipped":                       stats.outcomeTotal(func(o tccScopeOutcome) int { return o.rowsSkipped }),
 		"accounts_excluded":                  stats.accountsExcluded,
 		"homes_excluded":                     stats.homesExcluded,
+		collection.DataVaultCounter:          0, // Exclude counts each one
+		collection.ProtectedByMacOSCounter:   0,
 	} {
 		st.Add(counter, n)
 	}
