@@ -12,9 +12,7 @@ package system
 #include <Security/Security.h>
 #include <copyfile.h>
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 enum {
 	KANGAL_ERR_UNSAFE_QUERY = -67600,
@@ -390,89 +388,6 @@ static kangal_query_result kangal_query_keychain(
 	CFRelease(plist);
 	return output;
 }
-
-static kangal_query_result kangal_copy_user_search_list(void) {
-	kangal_query_result output = {NULL, 0, 0};
-	CFArrayRef search_list = NULL;
-	// Required to enumerate configured file-keychain entries.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-	OSStatus status = SecKeychainCopyDomainSearchList(kSecPreferencesDomainUser, &search_list);
-#pragma clang diagnostic pop
-	output.status = (int)status;
-	if (status != errSecSuccess) {
-		return output;
-	}
-	CFIndex count = CFArrayGetCount(search_list);
-	CFMutableArrayRef entries = CFArrayCreateMutable(kCFAllocatorDefault, count, &kCFTypeArrayCallBacks);
-	for (CFIndex i = 0; i < count; i++) {
-		SecKeychainRef keychain = (SecKeychainRef)CFArrayGetValueAtIndex(search_list, i);
-		char path[PATH_MAX + 1];
-		UInt32 path_length = PATH_MAX;
-		// Required to recover each configured entry path.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		OSStatus path_status = SecKeychainGetPath(keychain, &path_length, path);
-#pragma clang diagnostic pop
-		CFMutableDictionaryRef entry = CFDictionaryCreateMutable(
-			kCFAllocatorDefault, 0,
-			&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		long long numeric_index = (long long)i;
-		long long numeric_status = (long long)path_status;
-		CFNumberRef index_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &numeric_index);
-		CFNumberRef status_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &numeric_status);
-		CFDictionarySetValue(entry, CFSTR("index"), index_number);
-		CFDictionarySetValue(entry, CFSTR("status"), status_number);
-		if (path_status == errSecSuccess) {
-			path[path_length] = '\0';
-			CFStringRef path_string = CFStringCreateWithBytes(kCFAllocatorDefault, (const UInt8 *)path, path_length, kCFStringEncodingUTF8, false);
-			if (path_string != NULL) {
-				CFDictionarySetValue(entry, CFSTR("path"), path_string);
-				CFRelease(path_string);
-			}
-		}
-		CFArrayAppendValue(entries, entry);
-		CFRelease(status_number);
-		CFRelease(index_number);
-		CFRelease(entry);
-	}
-	CFRelease(search_list);
-
-	CFMutableDictionaryRef root = CFDictionaryCreateMutable(
-		kCFAllocatorDefault, 0,
-		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	long long effective_uid = (long long)geteuid();
-	CFNumberRef uid_number = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &effective_uid);
-	CFDictionarySetValue(root, CFSTR("effective_uid"), uid_number);
-	CFDictionarySetValue(root, CFSTR("entries"), entries);
-	CFRelease(uid_number);
-
-	CFErrorRef serialization_error = NULL;
-	CFDataRef plist = CFPropertyListCreateData(
-		kCFAllocatorDefault, root, kCFPropertyListBinaryFormat_v1_0, 0, &serialization_error);
-	CFRelease(root);
-	CFRelease(entries);
-	if (plist == NULL) {
-		if (serialization_error != NULL) {
-			CFRelease(serialization_error);
-		}
-		output.status = KANGAL_ERR_SERIALIZATION;
-		return output;
-	}
-	output.length = (long)CFDataGetLength(plist);
-	output.bytes = malloc((size_t)output.length);
-	if (output.bytes == NULL && output.length > 0) {
-		CFRelease(plist);
-		output.status = KANGAL_ERR_SERIALIZATION;
-		output.length = 0;
-		return output;
-	}
-	if (output.length > 0) {
-		CFDataGetBytes(plist, CFRangeMake(0, output.length), output.bytes);
-	}
-	CFRelease(plist);
-	return output;
-}
 */
 import "C"
 
@@ -480,7 +395,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"syscall"
 	"unsafe"
 
@@ -573,24 +487,6 @@ func testNativeGuard() bool {
 func copyKeychainSnapshot(sourceFD, destinationFD uintptr) error {
 	if errno := C.kangal_fcopyfile_all(C.int(sourceFD), C.int(destinationFD)); errno != 0 {
 		return fmt.Errorf("fcopyfile keychain data and metadata: %w", syscall.Errno(errno))
-	}
-	return nil
-}
-
-func writeSearchList(output io.Writer) error {
-	result := C.kangal_copy_user_search_list()
-	if result.bytes != nil {
-		defer C.free(unsafe.Pointer(result.bytes))
-	}
-	if result.status != 0 {
-		return fmt.Errorf("SecKeychainCopyDomainSearchList: OSStatus %d", int32(result.status))
-	}
-	if result.length < 0 || uint64(result.length) > uint64(^uint(0)>>1) {
-		return fmt.Errorf("configured search-list plist length %d is not representable", int64(result.length))
-	}
-	data := bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(result.bytes)), int(result.length)))
-	if _, err := output.Write(data); err != nil {
-		return fmt.Errorf("write configured search-list plist: %w", err)
 	}
 	return nil
 }
