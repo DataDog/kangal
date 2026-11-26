@@ -107,17 +107,26 @@ a terminal. It does not change the records, stdout or the exit code.
 `collect` writes its log lines to its output, with or without `-v`. Lines
 that Kangal logs while or after it closes the output are not in the debug
 log. Each line becomes one record with module `kangal_debug` and category
-`collection_meta`. The record `data` holds every field of the line. When
-the message starts with `<name>: `, `data.log_source` holds that name: the
-module, or the package of a helper that several modules share. To get the
-lines of one module, filter on `data.log_source`, for example `cron_jobs`.
+`collection_meta`. When the message starts with `<name>: `,
+`data.log_source` holds that name: the module, or the package of a helper
+that several modules share. To get the lines of one module, filter on
+`data.log_source`, for example `cron_jobs`.
+
+The `level` and `message` of the line are top-level fields of the record,
+and are not in `data`. The record `data` holds all other fields of the line.
+A level or message that is empty or not a string stays in `data`. Log tools
+such as Datadog read the top-level `level` and `message` as the status and
+message of the event. To get all lines of the debug log, filter on
+`module:kangal_debug`. To get the lines of one level, filter on the status,
+for example `status:debug` or `status:error`.
 
 `event_time` is the time of the line, and `event_time_desc` is `log_time`.
 A line without a time that Kangal can read gets the record's `collected`
 time instead.
 Its `event_time_desc` is `collection_time (log line has no parseable time field)`.
 A line that is not valid JSON keeps its text in `data.raw` and the parser
-error in `data.parse_error`.
+error in `data.parse_error`. This record has no top-level `level` or
+`message`.
 
 - Default mode: the file `collection_meta/kangal-debug.json.gz` in the
   timestamped directory (`kangal-debug.json` with `--no-compression`). It is
@@ -220,7 +229,7 @@ These fields appear in `data`:
 | `record_chunk_count` | Number of chunks needed to build the record. |
 | `record_chunk_index` | Zero-based index, present on chunks only. |
 | `record_base64` | Base64 bytes for this chunk, present on chunks only. |
-| `header_truncated` | `true` when Kangal decreased a repeated header string to a preview of at most 4 KiB. The chunks keep the full header. |
+| `header_truncated` | `true` when Kangal decreased a repeated header string, for example a long debug log `message`, to a preview of at most 4 KiB. The chunks keep the full header. |
 
 To build a record from its chunks:
 

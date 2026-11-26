@@ -6,8 +6,13 @@
 package collection
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -48,5 +53,30 @@ func TestEntryFlagsFromBulkFraming(t *testing.T) {
 	binary.LittleEndian.PutUint32(overlap[entryFlagsNameOffset:], 4)
 	if _, found, err := entryFlagsFromBulk(overlap, 1, "vault"); err != nil || found {
 		t.Fatalf("name in the fixed data = %v, %v; want not found", found, err)
+	}
+}
+
+func TestEntryFlagsReadsTheParentListing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "entry")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// UF_NODUMP (0x1) is a flag that a user can set.
+	if err := syscall.Chflags(path, 0x1); err != nil {
+		t.Fatal(err)
+	}
+	flags, err := EntryFlags(t.Context(), path)
+	if err != nil || flags != 0x1 {
+		t.Fatalf("EntryFlags = %#x, %v; want 0x1", flags, err)
+	}
+	if _, err := EntryFlags(t.Context(), filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("EntryFlags(missing) error = nil, want not listed")
+	}
+	stopErr := errors.New("stop")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(stopErr)
+	if _, err := EntryFlags(ctx, path); !errors.Is(err, stopErr) {
+		t.Fatalf("EntryFlags(cancelled) error = %v, want the cause", err)
 	}
 }

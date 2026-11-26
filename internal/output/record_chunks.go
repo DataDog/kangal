@@ -41,7 +41,7 @@ func writeRecordLines(ctx context.Context, record types.Record, write func([]byt
 	header := record
 	header.Data = nil
 	shortened := false
-	for _, field := range []*string{&header.Module, &header.Category, &header.CollectionID, &header.Hostname, &header.Username, &header.EventTimeDesc, &header.SourcePath, &header.Tool, &header.ToolVersion} {
+	for _, field := range []*string{&header.Module, &header.Category, &header.CollectionID, &header.Hostname, &header.Username, &header.EventTimeDesc, &header.SourcePath, &header.Tool, &header.ToolVersion, &header.LogLevel, &header.LogMessage} {
 		if len(*field) > maxHeaderBytes {
 			end := maxHeaderBytes
 			for !utf8.ValidString((*field)[:end]) && end > 0 {
