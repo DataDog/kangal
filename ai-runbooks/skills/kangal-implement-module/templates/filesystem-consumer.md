@@ -76,6 +76,12 @@ and [pitfall A6](../../../references/kangal-common-pitfalls.md#a-kangal-collecti
    ([ACQ-2](../../../references/kangal-module-conventions.md#acq-2-reading-user-writable-paths)).
 3. A broad inventory consumer sets `FilesystemCallbacks.CoverageError` and
    emits every coverage failure as a record.
-4. Git-hooks, npm and timeline consumers follow their sections of the
+4. Every consumer sets `FilesystemCallbacks.Exclusion` to a function that
+   returns `context.Cause(ctx)` when the run stopped and otherwise calls
+   `st.Exclude(exclusion)`. The walker sends one ready-made
+   `collection.Exclusion` for each directory that macOS protects
+   ([Paths that macOS protects](../../../../docs/output/status-record.md#paths-that-macos-protects)).
+   Without the callback, the path is only a count in the summary.
+5. Git-hooks, npm and timeline consumers follow their sections of the
    orchestration contract. npm's top-level manifest mirror is a known
    deviation; do not copy it.

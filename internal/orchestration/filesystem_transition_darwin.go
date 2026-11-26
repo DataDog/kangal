@@ -6,18 +6,21 @@
 package orchestration
 
 import (
+	"context"
 	"fmt"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 // getattrlistbulk(2) documents that SF_FIRMLINK and ATTR_DIR_MOUNTSTATUS
 // identify entries whose bulk inode belongs to the underlying entry, not the
 // target reached by open. Observe that target through the same parent before
 // publishing discovery. Never replace the original metadata with target data.
-func filesystemCaptureTransition(parent int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
+func filesystemCaptureTransition(ctx context.Context, parent int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 	var stat unix.Stat_t
-	if err := unix.Fstatat(parent, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(ctx, parent, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return entry, fmt.Errorf("observe directory transition target %q: %w", entry.Name(), err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {

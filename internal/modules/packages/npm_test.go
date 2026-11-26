@@ -31,6 +31,7 @@ import (
 
 type fakeNPMFilesystemHandle struct {
 	candidates []collection.FilesystemCandidate
+	exclusions []collection.Exclusion
 	summary    collection.FilesystemSummary
 	err        error
 	before     func(int)
@@ -48,6 +49,14 @@ func (h *fakeNPMFilesystemHandle) Consume(ctx context.Context, callbacks collect
 			h.before(index)
 		}
 		if err := callbacks.Candidate(candidate); err != nil {
+			return collection.FilesystemSummary{}, err
+		}
+	}
+	for _, exclusion := range h.exclusions {
+		if callbacks.Exclusion == nil {
+			return collection.FilesystemSummary{}, errors.New("exclusion callback is nil")
+		}
+		if err := callbacks.Exclusion(exclusion); err != nil {
 			return collection.FilesystemSummary{}, err
 		}
 	}
@@ -1535,5 +1544,30 @@ func forbidNPMStatKeys(t *testing.T, data map[string]any) {
 		if _, present := data[key]; present {
 			t.Errorf("data has stat key %q outside the file object: %#v", key, data[key])
 		}
+	}
+}
+
+// A directory that macOS protects, which the walker delivers through the
+// Exclusion callback, gets an excluded_entry and counts one time. It does
+// not set partial.
+func TestNPMRecordsWalkerExclusions(t *testing.T) {
+	issue := collection.FilesystemIssue{Kind: collection.FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"}
+	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
+	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
+		exclusions: []collection.Exclusion{exclusion},
+		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+	}))
+	if err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	excluded := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ExcludedRecordKind && record.Data["path"] == issue.Path {
+			excluded++
+		}
+	}
+	status := records[len(records)-1].Data
+	if excluded != 1 || status[collection.DataVaultCounter] != 1 || status["partial"] != false {
+		t.Fatalf("excluded_entry records = %d, status = %v; want one record, data_vaults_excluded 1 and not partial", excluded, status)
 	}
 }

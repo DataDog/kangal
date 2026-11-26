@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
 )
 
@@ -211,7 +212,7 @@ func TestGetattrlistbulkWalkDirClassifiesUnclassifiedDirectoryAndVisitsSubtree(t
 		buffer []byte,
 		options uint64,
 	) (int, error) {
-		count, err := darwinGetattrlistbulk(
+		count, err := bulkattr.Getattrlistbulk(
 			directoryFD,
 			commonAttributes,
 			directoryAttributes,
@@ -297,7 +298,7 @@ func TestGetattrlistbulkWalkDirClassifiesReturnedVnodeNoneAndVisitsSubtree(t *te
 		buffer []byte,
 		options uint64,
 	) (int, error) {
-		count, err := darwinGetattrlistbulk(
+		count, err := bulkattr.Getattrlistbulk(
 			directoryFD,
 			commonAttributes,
 			directoryAttributes,
@@ -408,7 +409,7 @@ func TestClassifyFilesystemBulkEntryUsesNoFollowParentRelativeFallback(t *testin
 			if err != nil {
 				t.Fatalf("NewFilesystemMetadata() error = %v", err)
 			}
-			entry, err := classifyFilesystemBulkEntry(fd, filesystemBulkDirEntry{
+			entry, err := classifyFilesystemBulkEntry(t.Context(), fd, filesystemBulkDirEntry{
 				name:      tt.name,
 				entryType: fs.ModeIrregular,
 				metadata:  metadata,
@@ -428,7 +429,7 @@ func TestClassifyFilesystemBulkEntryUsesNoFollowParentRelativeFallback(t *testin
 		})
 	}
 
-	missing, err := classifyFilesystemBulkEntry(fd, filesystemBulkDirEntry{name: "missing", entryType: fs.ModeIrregular})
+	missing, err := classifyFilesystemBulkEntry(t.Context(), fd, filesystemBulkDirEntry{name: "missing", entryType: fs.ModeIrregular})
 	if err == nil {
 		t.Fatal("classifyFilesystemBulkEntry(missing) error = nil, want visible fallback failure")
 	}
@@ -449,7 +450,7 @@ func TestClassifyFilesystemBulkEntryUsesNoFollowParentRelativeFallback(t *testin
 	if err != nil {
 		t.Fatalf("NewFilesystemMetadata() error = %v", err)
 	}
-	known, err := classifyFilesystemBulkEntry(fd, filesystemBulkDirEntry{
+	known, err := classifyFilesystemBulkEntry(t.Context(), fd, filesystemBulkDirEntry{
 		name:      "not-on-disk",
 		entryType: 0,
 		metadata:  knownMetadata,
@@ -474,7 +475,7 @@ func TestClassifyFilesystemBulkEntryUsesNoFollowParentRelativeFallback(t *testin
 		t.Fatalf("parseFilesystemBulkEntry(unknown type) error = %v", err)
 	}
 	bulkMetadata := unknown.metadata
-	unknown, err = classifyFilesystemBulkEntry(fd, unknown)
+	unknown, err = classifyFilesystemBulkEntry(t.Context(), fd, unknown)
 	if err != nil {
 		t.Fatalf("classifyFilesystemBulkEntry(unknown type) error = %v", err)
 	}
@@ -529,7 +530,7 @@ func TestClassifyFilesystemBulkEntryUsesComparableIdentity(t *testing.T) {
 			observationError: "getattrlistbulk entry metadata: object type unavailable",
 		}
 
-		classified, err := classifyFilesystemBulkEntry(fd, entry)
+		classified, err := classifyFilesystemBulkEntry(t.Context(), fd, entry)
 		if err != nil {
 			t.Fatalf("classifyFilesystemBulkEntry() error = %v", err)
 		}
@@ -578,7 +579,7 @@ func TestClassifyFilesystemBulkEntryUsesComparableIdentity(t *testing.T) {
 				observationError: "getattrlistbulk entry metadata: object type unavailable",
 			}
 
-			classified, err := classifyFilesystemBulkEntry(fd, entry)
+			classified, err := classifyFilesystemBulkEntry(t.Context(), fd, entry)
 			if err == nil {
 				t.Fatal("classifyFilesystemBulkEntry() error = nil, want identity validation failure")
 			}
@@ -708,7 +709,7 @@ func TestGetattrlistbulkWalkDirectoryReportsMalformedBatchAndContinues(t *testin
 		options uint64,
 	) (int, error) {
 		if directoryFD != fd {
-			return darwinGetattrlistbulk(
+			return bulkattr.Getattrlistbulk(
 				directoryFD,
 				commonAttributes,
 				directoryAttributes,

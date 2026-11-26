@@ -9,13 +9,25 @@ package orchestration
 // performance baseline. Production acquisition uses parallelFilesystemWalkDir.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/DataDog/kangal/internal/bulkattr"
 )
+
+// closeFilesystemDirectory closes a directory of the test walker. It never
+// retries close: Darwin releases the descriptor before close returns EINTR.
+func closeFilesystemDirectory(fd int, path string) error {
+	if err := unix.Close(fd); err != nil && err != unix.EINTR {
+		return fmt.Errorf("close filesystem directory %q: %w", path, err)
+	}
+	return nil
+}
 
 type filesystemBulkChild struct {
 	path  string
@@ -26,7 +38,7 @@ type filesystemBulkChild struct {
 // It keeps one fixed raw buffer and a bounded list of child directories from
 // the current batch. It does not follow symlinks or retain a full directory.
 func getattrlistbulkWalkDir(root string, fn fs.WalkDirFunc) error {
-	return getattrlistbulkWalkDirWithReader(root, fn, darwinGetattrlistbulk)
+	return getattrlistbulkWalkDirWithReader(root, fn, bulkattr.Getattrlistbulk)
 }
 
 func getattrlistbulkWalkDirWithReader(
@@ -103,7 +115,7 @@ func getattrlistbulkWalkDirectory(
 		err = visitFilesystemBulkEntries(buffer, entryCount, func(entry filesystemBulkDirEntry) error {
 			path := filepath.Join(directoryPath, entry.Name())
 			var classificationErr error
-			entry, classificationErr = classifyFilesystemBulkEntry(directoryFD, entry)
+			entry, classificationErr = classifyFilesystemBulkEntry(context.Background(), directoryFD, entry)
 			// Match the timeline base: one partial observation and typed error.
 			callbackErr := fn(path, entry, classificationErr)
 			if callbackErr != nil {

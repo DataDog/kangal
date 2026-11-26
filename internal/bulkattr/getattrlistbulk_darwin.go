@@ -3,7 +3,9 @@
 
 //go:build darwin
 
-package orchestration
+// Package bulkattr calls getattrlistbulk(2) and frames its records. The
+// filesystem walker and the data-vault flag lookup share it.
+package bulkattr
 
 /*
 #include <errno.h>
@@ -45,13 +47,17 @@ static int kangal_getattrlistbulk(
 import "C"
 
 import (
-	"fmt"
+	"errors"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-func darwinGetattrlistbulk(
+// Getattrlistbulk reads the next records of the open directory directoryFD
+// into buffer with the requested attribute groups and options. It returns
+// the record count, 0 at the end of the directory. It makes one call: an
+// EINTR goes to the caller (see sysretry).
+func Getattrlistbulk(
 	directoryFD int,
 	commonAttributes uint32,
 	directoryAttributes uint32,
@@ -60,7 +66,7 @@ func darwinGetattrlistbulk(
 	options uint64,
 ) (int, error) {
 	if len(buffer) == 0 {
-		return 0, fmt.Errorf("getattrlistbulk buffer must not be empty")
+		return 0, errors.New("getattrlistbulk buffer must not be empty")
 	}
 
 	var errorCode C.int

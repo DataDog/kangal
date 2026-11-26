@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/bits"
 	"path/filepath"
 	"reflect"
@@ -491,6 +492,22 @@ const (
 	FilesystemIssueStat FilesystemIssueKind = "stat"
 	// FilesystemIssueReadlink means symlink text could not be read.
 	FilesystemIssueReadlink FilesystemIssueKind = "readlink"
+	// FilesystemIssueDataVault means macOS denied the open of a directory
+	// that has the UF_DATAVAULT flag. Only its Apple service can read it.
+	// The entry keeps its record; only its content is not walked. It loses
+	// no evidence that a live collection can get (IssueKeepsEvidence).
+	FilesystemIssueDataVault FilesystemIssueKind = "data_vault"
+	// FilesystemIssueProtectedByMacOS means macOS denied the open of a
+	// directory with no UF_DATAVAULT flag to root with Full Disk Access.
+	// It loses no evidence that a live collection can get
+	// (IssueKeepsEvidence).
+	FilesystemIssueProtectedByMacOS FilesystemIssueKind = "protected_by_macos"
+	// FilesystemIssueFirmlinkNotPresent means one side of a
+	// /usr/share/firmlinks entry does not exist on this Mac, and the other
+	// side is a directory or does not exist either (/AppleInternal). The
+	// walker still walks a side that exists; only the duplicate check is not
+	// set. It loses no evidence (IssueKeepsEvidence).
+	FilesystemIssueFirmlinkNotPresent FilesystemIssueKind = "firmlink_not_present"
 )
 
 // FilesystemIssue describes one retained source issue. A summary keeps only a
@@ -552,16 +569,27 @@ type FilesystemSummary struct {
 	BackpressureEvents             int
 	BackpressureDuration           time.Duration
 	IssueCount                     int
-	Issues                         []FilesystemIssue
-	IssuesTruncated                bool
-	PrepareError                   string
-	WalkError                      string
+	// KeptEvidenceIssueCount counts the issues in IssueCount whose kind
+	// loses no evidence (IssueKeepsEvidence). They do not set partial.
+	KeptEvidenceIssueCount int
+	// Excluded counts, by _excluded counter, the walker exclusions
+	// (FilesystemIssueExclusion) that the module did not take with the
+	// Exclusion callback. AddFilesystemSummary adds them to the counters. An
+	// exclusion that the module took counts through Status.Exclude, so each
+	// path counts one time.
+	Excluded        map[string]int
+	Issues          []FilesystemIssue
+	IssuesTruncated bool
+	PrepareError    string
+	WalkError       string
 }
 
-// Clone returns an independent copy of the summary's retained slices.
+// Clone returns an independent copy of the summary's retained slices and
+// maps.
 func (s FilesystemSummary) Clone() FilesystemSummary {
 	s.Roots = slices.Clone(s.Roots)
 	s.Issues = slices.Clone(s.Issues)
+	s.Excluded = maps.Clone(s.Excluded)
 	return s
 }
 
@@ -605,10 +633,16 @@ func (e *FilesystemSourceError) Unwrap() error {
 // FilesystemCallbacks receives one module's serial bounded filesystem stream.
 // Candidate is required. CoverageError is optional because narrow artifact
 // modules retain source failures in their terminal summary, while broad
-// inventory modules can also emit each failure as it occurs.
+// inventory modules can also emit each failure as it occurs. Exclusion is
+// optional: it gets each path that the walker excluded by design, for
+// example a directory that macOS protects (FilesystemIssueExclusion). A
+// module that emits it calls Status.Exclude. Without the callback, the
+// summary counts the path in Excluded. An issue that keeps evidence
+// (IssueKeepsEvidence) never goes to CoverageError.
 type FilesystemCallbacks struct {
 	Candidate     func(FilesystemCandidate) error
 	CoverageError func(FilesystemCoverageError) error
+	Exclusion     func(Exclusion) error
 }
 
 // FilesystemHandle consumes one module's pre-registered bounded stream.

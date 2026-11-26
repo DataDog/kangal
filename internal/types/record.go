@@ -19,18 +19,24 @@ var (
 
 // Record represents one collected artifact row.
 type Record struct {
-	Module        string         `json:"module"`
-	Category      string         `json:"category"`
-	CollectionID  string         `json:"collection_id"`
-	Hostname      string         `json:"hostname"`
-	Username      string         `json:"username"`
-	Collected     time.Time      `json:"collected"`
-	EventTime     time.Time      `json:"event_time"`
-	EventTimeDesc string         `json:"event_time_desc"`
-	SourcePath    string         `json:"source_path,omitempty"`
-	Tool          string         `json:"tool"`
-	ToolVersion   string         `json:"tool_version"`
-	Data          map[string]any `json:"data"`
+	Module        string    `json:"module"`
+	Category      string    `json:"category"`
+	CollectionID  string    `json:"collection_id"`
+	Hostname      string    `json:"hostname"`
+	Username      string    `json:"username"`
+	Collected     time.Time `json:"collected"`
+	EventTime     time.Time `json:"event_time"`
+	EventTimeDesc string    `json:"event_time_desc"`
+	SourcePath    string    `json:"source_path,omitempty"`
+	Tool          string    `json:"tool"`
+	ToolVersion   string    `json:"tool_version"`
+	// LogLevel and LogMessage are the level and message of a log line. Only
+	// the collect debug log sets them, on kangal_debug records, so that log
+	// tools find the level and message at the top level. Every other record
+	// leaves them empty, and JSON omits them.
+	LogLevel   string         `json:"level,omitempty"`
+	LogMessage string         `json:"message,omitempty"`
+	Data       map[string]any `json:"data"`
 }
 
 // NewRecord initializes a Record with module and fields enriched with host/user and collected time.
