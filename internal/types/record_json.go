@@ -14,9 +14,9 @@ import (
 // JSONLine returns r as one compact JSON line. The bytes are the same as
 // StdJSONLine(r), for every record: JSONLine appends the common value types
 // itself, without reflection, and gives every other value to encoding/json.
-// When a value does not encode, or a time is outside the range that
-// encoding/json accepts, JSONLine returns StdJSONLine(r), so the error is
-// the same too.
+// When a value does not encode, a time is outside the range that
+// encoding/json accepts, or data nests deeper than maxFastDepth, JSONLine
+// returns StdJSONLine(r), so the error is the same too.
 func (r Record) JSONLine() ([]byte, error) {
 	e := recordEncoder{buf: make([]byte, 0, 1024), keys: make([]string, 0, 32)}
 	if !e.record(r) {
@@ -29,6 +29,8 @@ func (r Record) JSONLine() ([]byte, error) {
 // value does not encode.
 type recordEncoder struct {
 	buf []byte
+	// depth is the number of maps and slices that are being appended.
+	depth int
 	// keys is a stack of the sorted keys of the maps that are being
 	// appended, so that nested maps share one slice.
 	keys []string
@@ -40,6 +42,8 @@ type recordEncoder struct {
 
 // record appends the fields of Record in struct order, with the names and
 // omitempty rules of their json tags.
+//
+// Keep it in step with the Record struct: a new field must be added here.
 func (e *recordEncoder) record(r Record) bool {
 	e.field(`{"module":`, r.Module)
 	e.field(`,"category":`, r.Category)
@@ -163,12 +167,20 @@ func (e *recordEncoder) value(v any) bool {
 	return true
 }
 
+// maxFastDepth is the nesting depth above which a record goes to
+// StdJSONLine. encoding/json fails above 10000 levels and detects a map that
+// contains itself after 1000, so the fallback gives its error for both.
+const maxFastDepth = 1000
+
 // object appends a map with its keys in sorted order, as encoding/json
 // does, and elem for each value. A nil map is null.
 func object[V any](e *recordEncoder, m map[string]V, elem func(V) bool) bool {
 	if m == nil {
 		e.buf = append(e.buf, "null"...)
 		return true
+	}
+	if e.depth++; e.depth > maxFastDepth {
+		return false
 	}
 	start := len(e.keys)
 	for k := range m {
@@ -190,6 +202,7 @@ func object[V any](e *recordEncoder, m map[string]V, elem func(V) bool) bool {
 	}
 	e.buf = append(e.buf, '}')
 	e.keys = e.keys[:start]
+	e.depth--
 	return true
 }
 
@@ -198,6 +211,9 @@ func array[T any](e *recordEncoder, list []T, elem func(T) bool) bool {
 	if list == nil {
 		e.buf = append(e.buf, "null"...)
 		return true
+	}
+	if e.depth++; e.depth > maxFastDepth {
+		return false
 	}
 	e.buf = append(e.buf, '[')
 	for i, v := range list {
@@ -209,6 +225,7 @@ func array[T any](e *recordEncoder, list []T, elem func(T) bool) bool {
 		}
 	}
 	e.buf = append(e.buf, ']')
+	e.depth--
 	return true
 }
 

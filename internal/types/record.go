@@ -17,7 +17,8 @@ var (
 	Version = "dev"
 )
 
-// Record represents one collected artifact row.
+// Record represents one collected artifact row. Record.JSONLine copies the
+// field list, order and json tags in recordEncoder.record; change both.
 type Record struct {
 	Module        string    `json:"module"`
 	Category      string    `json:"category"`

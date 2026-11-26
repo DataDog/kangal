@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -32,6 +33,38 @@ type taggedStruct struct {
 }
 
 type namedString string
+
+type jsonMarshaler struct{}
+
+func (jsonMarshaler) MarshalJSON() ([]byte, error) { return []byte(`{ "m" : "<&>" }`), nil }
+
+type textMarshaler struct{}
+
+func (textMarshaler) MarshalText() ([]byte, error) { return []byte("t\u2028<"), nil }
+
+// manyKeys has more keys than the first key stack of JSONLine, with nested
+// maps that grow the stack while their parent map is being appended.
+func manyKeys() map[string]any {
+	m := map[string]any{}
+	for i := range 40 {
+		k := strconv.Itoa(i)
+		m["k"+k] = map[string]any{"a" + k: map[string]string{"x": k, "y": k}, "b": []any{map[string]any{"z": i}}}
+	}
+	return m
+}
+
+// deep returns data with levels nested maps and slices.
+func deep(levels int) map[string]any {
+	var v any = "leaf"
+	for i := range levels - 1 {
+		if i%2 == 0 {
+			v = []any{v}
+		} else {
+			v = map[string]any{"k": v}
+		}
+	}
+	return map[string]any{"k": v}
+}
 
 func TestJSONLineMatchesStdJSONLine(t *testing.T) {
 	at := time.Date(2026, 3, 4, 5, 6, 7, 890, time.UTC)
@@ -63,8 +96,15 @@ func TestJSONLineMatchesStdJSONLine(t *testing.T) {
 			"empty": json.Number(""), "int": json.Number("-12"), "zero": json.Number("0"),
 			"frac": json.Number("1.5e-10"), "exp": json.Number("2E+3"),
 		}}},
-		{name: "invalid number", record: Record{Data: map[string]any{"n": json.Number("01")}}, err: true},
-		{name: "invalid number text", record: Record{Data: map[string]any{"n": json.Number("1.")}}, err: true},
+		{name: "more numbers", record: Record{Data: map[string]any{"neg zero": json.Number("-0"), "zero exp": json.Number("0.0e0")}}},
+		{name: "invalid number 01", record: Record{Data: map[string]any{"n": json.Number("01")}}, err: true},
+		{name: "invalid number 1.", record: Record{Data: map[string]any{"n": json.Number("1.")}}, err: true},
+		{name: "invalid number -", record: Record{Data: map[string]any{"n": json.Number("-")}}, err: true},
+		{name: "invalid number .5", record: Record{Data: map[string]any{"n": json.Number(".5")}}, err: true},
+		{name: "invalid number +1", record: Record{Data: map[string]any{"n": json.Number("+1")}}, err: true},
+		{name: "invalid number 1e+", record: Record{Data: map[string]any{"n": json.Number("1e+")}}, err: true},
+		{name: "invalid number 1.5.", record: Record{Data: map[string]any{"n": json.Number("1.5.")}}, err: true},
+		{name: "invalid number -01", record: Record{Data: map[string]any{"n": json.Number("-01")}}, err: true},
 		{name: "floats", record: Record{Data: map[string]any{"f": 1.5, "big": 1e21, "small": 1e-7, "f32": float32(0.1)}}},
 		{name: "NaN", record: Record{Data: map[string]any{"f": math.NaN()}}, err: true},
 		{name: "Inf", record: Record{Data: map[string]any{"f": math.Inf(1)}}, err: true},
@@ -76,8 +116,10 @@ func TestJSONLineMatchesStdJSONLine(t *testing.T) {
 		{name: "zone 23:59", record: Record{Collected: at.In(time.FixedZone("x", 24*3600-60))}},
 		{name: "zone with seconds", record: Record{Collected: at.In(time.FixedZone("x", -3600-30))}},
 		{name: "zone 24h", record: Record{Collected: at.In(time.FixedZone("x", 24*3600))}, err: true},
+		{name: "zone -23:59", record: Record{EventTime: at.In(time.FixedZone("x", -24*3600+60))}},
 		{name: "zone -24h", record: Record{EventTime: at.In(time.FixedZone("x", -24*3600))}, err: true},
-		{name: "time in data", record: Record{Data: map[string]any{"t": at, "far": []any{far}}}, err: true},
+		{name: "time in data", record: Record{Data: map[string]any{"t": at, "zoned": []any{at.In(time.FixedZone("x", 3600))}}}},
+		{name: "far time in data", record: Record{Data: map[string]any{"far": []any{far}}}, err: true},
 		{name: "typed nils", record: Record{Data: map[string]any{
 			"map": map[string]any(nil), "list": []any(nil), "strings": []string(nil),
 			"maps": []map[string]any(nil), "string map": map[string]string(nil),
@@ -98,6 +140,13 @@ func TestJSONLineMatchesStdJSONLine(t *testing.T) {
 			"named": namedString("<n>"), "ints": []int{1, 2}, "int map": map[string]int{"b": 2, "a": 1},
 			"pointer": &taggedStruct{Name: "p"}, "raw": json.RawMessage(`{"a": [1, 2]}`),
 		}}},
+		{name: "marshalers", record: Record{Data: map[string]any{
+			"json": jsonMarshaler{}, "json pointer": &jsonMarshaler{}, "text": textMarshaler{}, "text pointer": &textMarshaler{},
+			"text key": map[textMarshaler]int{{}: 1},
+		}}},
+		{name: "many keys", record: Record{Data: manyKeys()}},
+		{name: "deep data", record: Record{Data: deep(maxFastDepth + 1)}},
+		{name: "too deep data", record: Record{Data: deep(10001)}, err: true},
 		{name: "invalid raw message", record: Record{Data: map[string]any{"raw": json.RawMessage(`{`)}}, err: true},
 	}
 	for _, tt := range tests {
