@@ -70,7 +70,7 @@ A linked part of a large record. The parent summary keeps the original record ty
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
 - Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
-- A plist read retains at most 8 MiB. Larger files keep a prefix in `info_plist_raw`, a complete-stream SHA-1 when the read succeeds, and an explicit truncation error. Kangal does not parse the incomplete prefix.
+- Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. A very large record is written as [linked chunk records](../guide/output.md#large-output-records).
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
 - Unavailable values are `null`. An available zero is still zero. Output order is unspecified.
 
@@ -242,12 +242,6 @@ Digest of the captured bytes.
 **Source:** Captured plist bytes
 
 Base64 of the captured bytes.
-
-### `data.info_plist_truncated`
-
-**Source:** Derived
-
-True when the source is more than the 8 MiB capture limit, including when a later read or integrity check fails. Kangal does not include this field when decoding finishes without an error.
 
 ### `data.info_plist_observation`
 

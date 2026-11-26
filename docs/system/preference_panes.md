@@ -95,10 +95,15 @@ The bit string keeps the decoded IEEE-754 representation. Finite reals are JSON 
 Plist dates outside years 0000–9999 use an object with string fields `type: "plist_date"` and `value`.
 `value` contains the formatted RFC3339Nano date. Other dates use JSON timestamp strings.
 
-`info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes, which can be an 8 MiB prefix.
+Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. A very large record is written as [linked chunk records](../guide/output.md#large-output-records).
+
+`info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes: the whole file, or after a read failure the bytes read before the failure.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.
+SHA-1 supports content comparison; it does not prove authenticity.
+
 File times are in the file metadata objects, as `<name>_time` (UTC, RFC3339Nano) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). Zero is a value that is not missing.
-SHA-1 supports content comparison; it does not prove authenticity. Output order is unspecified.
+
+Output order is unspecified.
 
 ## Field reference
 
@@ -300,7 +305,7 @@ Optional `incomplete_primary_evidence`. Full stable plist and executable evidenc
 
 **Source:** Captured plist bytes
 
-Raw evidence after read, integrity, decode, or size failure. Its bytes can be an 8 MiB prefix.
+Raw evidence after a read, integrity, or decode failure. After a read failure, its bytes are the bytes read before the failure.
 
 ### `data.info_plist_raw.length`
 
@@ -319,12 +324,6 @@ Digest of these bytes; can differ from the full-stream digest.
 **Source:** Kept bytes
 
 Base64 text that you can decode.
-
-### `data.info_plist_truncated`
-
-**Source:** Retention limit
-
-Optional true when more than 8 MiB is read; parsing is not attempted.
 
 ### `data.source_entry.name`
 

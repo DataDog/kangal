@@ -64,8 +64,11 @@ status-record fields OUT-7 sets, with OUT-4), OUT-8, ACQ-2's
 read-only open (`O_RDONLY`, no write to the source), ACQ-3 column capture and
 read-only use of the private copy (no statement that changes its data), ACQ-4, and the four BOUNDS "Artifact
 retention" bullets (a fully decoded artifact, a failed or incomplete decode,
-an artifact over the parse limit, a decoded structure over the encoded record
-size: its keys and chunks, while a missing size check is pitfall A9).
+a known capped reader's over-limit artifact, a decoded structure over the
+encoded record size: its keys and chunks, while a missing size check is pitfall
+A9), and the BOUNDS no-read-limit rule (a new read cap on an artifact file is
+pitfall B7; a cap in the BOUNDS list of known capped readers is a follow-up,
+not a finding).
 
 If there are no Go targets, state that this pass is not applicable.
 

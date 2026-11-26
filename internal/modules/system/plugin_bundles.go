@@ -6,12 +6,8 @@
 package system
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/base64"
-	"encoding/hex"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -28,10 +24,7 @@ import (
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
-	"howett.net/plist"
 )
-
-const pluginPlistLimit = 8 << 20
 
 // openPluginPath rejects symlinks in every component and pins the final object.
 // It performs narrow source acquisition, not recursive filesystem discovery.
@@ -345,10 +338,7 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 			pluginEvidenceError(module, data, err)
 		} else {
 			data["info_plist_file"] = pluginFileObject(plistPath, collection.FileSourceFstat, plistIdentity, "", nil)
-			raw, digest, oversized, readErr := readPluginPlist(ctx, file)
-			if oversized {
-				data["info_plist_truncated"] = true
-			}
+			raw, digest, readErr := readPluginPlist(ctx, file)
 			finalIdentity, statErr := pluginDescriptorIdentity(file)
 			validationErr := verifyPluginPath(ctx, plistPath, plistIdentity, false)
 			if !samePluginIdentity(plistIdentity, finalIdentity) {
@@ -359,30 +349,22 @@ func inspectPluginBundle(ctx context.Context, module, path string, identity coll
 				data["info_plist_raw"] = pluginRawData(raw)
 			} else {
 				data["info_plist_sha1"] = digest
-				// readPluginPlist hashes the whole stream, also past the
-				// retention limit.
 				setFileObjectSHA1(data, "info_plist_file", digest)
-				if oversized {
-					pluginEvidenceError(module, data, fmt.Errorf("Info.plist exceeds %d-byte retention limit; full stream hashed but parsing incomplete", pluginPlistLimit))
+				object, decodeMode, decodeErr := decodeRawPlist(raw)
+				if decodeErr != nil {
+					pluginEvidenceError(module, data, decodeErr)
 					data["info_plist_raw"] = pluginRawData(raw)
-					data["info_plist_truncated"] = true
 				} else {
-					object, decodeMode, decodeErr := decodePluginPlist(raw)
-					if decodeErr != nil {
-						pluginEvidenceError(module, data, decodeErr)
-						data["info_plist_raw"] = pluginRawData(raw)
+					if decodeMode != "" {
+						data["info_plist_decode_mode"] = decodeMode
+					}
+					object = normalizePluginPlist(object)
+					data["info_plist"] = object
+					if values, ok := object.(map[string]any); ok {
+						plistVerified = true
+						executableReference, executableVerified, enrichmentFailed = inspectPluginExecutable(ctx, module, path, values, sha, data)
 					} else {
-						if decodeMode != "" {
-							data["info_plist_decode_mode"] = decodeMode
-						}
-						object = normalizePluginPlist(object)
-						data["info_plist"] = object
-						if values, ok := object.(map[string]any); ok {
-							plistVerified = true
-							executableReference, executableVerified, enrichmentFailed = inspectPluginExecutable(ctx, module, path, values, sha, data)
-						} else {
-							pluginEvidenceError(module, data, errors.New("Info.plist root is not a dictionary"))
-						}
+						pluginEvidenceError(module, data, errors.New("Info.plist root is not a dictionary"))
 					}
 				}
 			}
@@ -593,24 +575,16 @@ func pluginOwnerName(uid uint32) string {
 	return name
 }
 
-// readPluginPlist retains a bounded prefix and hashes the whole readable stream.
-// The prefix flag remains valid even if the tail read or later validation fails.
-func readPluginPlist(ctx context.Context, source io.Reader) ([]byte, string, bool, error) {
-	// SHA-1 identifies acquired bytes for forensic correlation, not authentication.
-	// no-dd-sa:datadog/go-weakhash
-	hash := sha1.New() // #nosec G401 -- Required forensic correlation SHA-1 over owned bytes.
-	reader := pluginContextReader{ctx: ctx, reader: source}
-	raw, err := io.ReadAll(io.LimitReader(io.TeeReader(reader, hash), pluginPlistLimit+1))
-	oversized := len(raw) > pluginPlistLimit
-	if oversized {
-		_, tailErr := io.Copy(hash, reader)
-		err = errors.Join(err, tailErr)
-		raw = raw[:pluginPlistLimit]
-	}
+// readPluginPlist reads the whole Info.plist, with no size limit: a planted
+// large file must not hide its keys, and the output writer splits a large
+// record into linked chunks. It returns the SHA-1 of the bytes only when the
+// read is complete; after a read failure, raw is the bytes read before it.
+func readPluginPlist(ctx context.Context, source io.Reader) ([]byte, string, error) {
+	raw, err := io.ReadAll(pluginContextReader{ctx: ctx, reader: source})
 	if err != nil {
-		return raw, "", oversized, err
+		return raw, "", err
 	}
-	return raw, hex.EncodeToString(hash.Sum(nil)), oversized, nil
+	return raw, sha1Sum(raw), nil
 }
 
 // normalizePluginPlist preserves non-finite reals in a JSON-safe tagged value.
@@ -645,69 +619,4 @@ func normalizePluginPlist(value any) any {
 		}
 	}
 	return value
-}
-
-// decodePluginPlist retries supported relaxed headers on owned bytes only.
-// The caller retains the original stream digest and original bytes on failure.
-// The pinned plist decoder re-panics with a runtime slice error on some
-// malformed binary plists (for example a data object declaring an overflowing
-// extended length); a panic would terminate the whole collector, so panics
-// are contained as errors and flow into the retained raw-evidence path.
-func decodePluginPlist(raw []byte) (object any, decodeMode string, decodeErr error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			object, decodeMode = nil, ""
-			decodeErr = fmt.Errorf("plist decoder panic: %v", recovered)
-		}
-	}()
-	_, err := plist.Unmarshal(raw, &object)
-	if err == nil {
-		return object, "", nil
-	}
-	normalized, changed := normalizeXMLHeader(raw)
-	if !changed {
-		return nil, "", err
-	}
-	object = nil
-	if _, fallbackErr := plist.Unmarshal(normalized, &object); fallbackErr != nil {
-		return nil, "", fmt.Errorf("original plist decoder: %w; relaxed Apple XML decoder: %w", err, fallbackErr)
-	}
-	return object, "relaxed_apple_xml", nil
-}
-
-// Header recovery must not rewrite matching literal text in the plist body.
-func normalizeXMLHeader(raw []byte) ([]byte, bool) {
-	probe, changed := normalizeRelaxedAppleXMLPlist(raw)
-	if !changed {
-		return raw, false
-	}
-	decoder := xml.NewDecoder(bytes.NewReader(probe))
-	for {
-		token, err := decoder.Token()
-		if err != nil {
-			return raw, false
-		}
-		start, ok := token.(xml.StartElement)
-		if !ok {
-			continue
-		}
-		if start.Name.Local != "plist" {
-			return raw, false
-		}
-		// The supported repairs insert quotes only. Map the probe header back
-		// to its original byte boundary; never use the repaired body as evidence.
-		end := 0
-		for _, value := range probe[:int(decoder.InputOffset())] {
-			if end < len(raw) && value == raw[end] {
-				end++
-			} else if value != '"' {
-				return raw, false
-			}
-		}
-		header, changed := normalizeRelaxedAppleXMLPlist(raw[:end])
-		if !changed {
-			return raw, false
-		}
-		return append(header, raw[end:]...), true
-	}
 }

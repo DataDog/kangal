@@ -14,8 +14,8 @@ comparison back through this path service. Compute SHA-1 over those owned bytes
 locally without reopening the file. That is not a fallback for path-based
 enrichment: the module already owns the read semantics, and another service read
 would add I/O while losing the intended before/after distinction.
-The one exception, an over-limit artifact the module stops reading at the
-parse limit, is owned by BOUNDS artifact retention in
+The one exception, the over-limit artifact of a known capped reader that stops
+reading at its limit, is owned by BOUNDS artifact retention in
 `kangal-module-conventions.md`.
 
 The service contract has two explicit operations:

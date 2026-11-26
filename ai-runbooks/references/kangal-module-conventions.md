@@ -373,6 +373,52 @@ a value other than its row's is a user decision: a specification exception, or
 a row in the fix ledger's "Decisions" table when there is no specification.
 Never add one silently.
 
+**No read limit on an artifact file (user rule).** An artifact file is the
+evidence itself: a plist, a manifest, a history file, a database, or any
+other file that the module parses or keeps as evidence. Read and decode an
+artifact file whole, with no read limit and no parse limit:
+
+- Record size is never a reason to cap a read. The output writer splits an
+  oversized record into linked chunk records (OUT-6,
+  `internal/output/record_chunks.go`).
+- A large or planted file is not a reason to cap a read. Keep the evidence
+  whole. A large file that decodes is not partial.
+- Limits stay only for data that is not evidence: diagnostic excerpts,
+  previews, retained command output and stderr, and scans of external or
+  attached volumes (for example the approved FSEvents gzip diagnostic case).
+- A new read cap or parse cap on an artifact file is a B7 finding.
+
+**Known capped readers (follow-ups).** These readers still cap an artifact
+file. Each one is a known follow-up, not a finding to raise again. Until a fix
+moves a reader to the rule, the reader keeps its documented over-limit
+handling (the legacy over-limit bullet below):
+
+- `system`: `decodePlist` and `readRegularFileInfo` (`maxPlistFileBytes`,
+  8 MiB) and its callers, `btm_login_items` (same limit), `tcc_grants`
+  (`tccMaxComponentBytes`), `login_hooks` (`plistDecodeMaxBytes` and the
+  256 KiB plist, target and filedata limits), `at_jobs` (job file and output
+  spool), `emond`, `tal_apps_relaunch`, `shell_startup_files` (startup file
+  and ZDOTDIR resolution), `connected_devices` (`maxDisplayHistoryBytes`);
+- `browser`: Safari plists (`maxPlistFileBytes`), Chrome extension manifests
+  (`maxManifestFileBytes`), Chrome notification preferences
+  (`maxPrefsFileSize`, also used by the Chrome extensions and common
+  Preferences readers), Chrome LevelDB fragments and fields;
+- `apps`: the `vscode_extensions` and `cursor_extensions` JSON readers
+  (`maxExtensionJSONBytes`);
+- `activity`: `utmpx`; `filesystem`: the FSEvents page limit and the
+  `fseventsd-uuid` limit (`fseventsUUIDLimit`); `execution`: the `git_hooks`
+  config-line, config-scan (`maxConfigScanBytes`) and `commondir`
+  (`maxCommondirBytes`) limits;
+- the `ide_automation` and npm manifest readers
+  ([filesystem orchestration](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
+- shared providers: the bundle provider's `Info.plist` limit and the Unified
+  Log line limit ([Unified Log](kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
+
+These readers follow the rule: the plugin-bundle `Info.plist` reader
+(`readPluginPlist`: `directory_service_plugins`, `preference_panes`,
+`spotlight_importers`, `quicklook_plugins`), `install_history` and the
+`keychain_items` search-list reader.
+
 | Limit | Value |
 |---|---|
 | Encoded record size, measured on the JSON line | 920 KiB (`920 << 10`) |
@@ -380,13 +426,13 @@ Never add one silently.
 | Retained command output not parsed as an artifact | 256 KiB |
 | Raw diagnostic excerpt | 64 KiB |
 | Preview of a value repeated across records (joins, identifiers) | 4 KiB |
-| Bytes read to parse one artifact file | 8 MiB |
-| One unit of a streamed store (page, fragment) | 64 MiB |
+| Bytes read from one artifact file | No limit: read the whole file (a known capped reader keeps its own limit until a fix moves it) |
+| One unit of a streamed store (page, fragment) | Known capped readers only: 64 MiB; a new reader keeps the whole unit |
 | Directory walk depth / reference-following depth | 16 / 8 |
 | Items per artifact / issues listed / enrichments per record | 4096 / 1,024 / 32 |
 | Runs of one tool that no shared handle covers, per run (pitfall B6) | 4096 |
 | Subprocess timeout: lookup tools (`dscl`, `id`) / inventory tools | 5 s / 30 s |
-| Subprocess stdout the module parses (artifact or discovery output) | 8 MiB (the parse limit) |
+| Subprocess stdout the module parses (artifact or discovery output) | 8 MiB |
 | Subprocess stderr retained | 64 KiB |
 | Subprocess `cmd.WaitDelay` | 5 s |
 
@@ -394,27 +440,29 @@ Rules:
 
 - **Limit hit.** Never drop data silently; count every omission in the
   status record. The handling depends on the limit type:
-  - a byte limit: OUT-5 for a capped value, OUT-6 for chunked content;
+  - a byte limit (data that is not evidence, or a known capped reader):
+    OUT-5 for a capped value, OUT-6 for chunked content;
   - a count or depth limit (walk or reference depth, items, enrichments):
     stop, and count the rest in a `_skipped` counter (the issue list sets
     `source_issues_truncated` instead, OUT-4);
   - a subprocess timeout, or truncated discovery output (ACQ-6): a failed
     source (OUT-7).
-- **Artifact retention.** These four rules cover files a module reads into
+- **Artifact retention.** These rules cover files a module reads into
   memory to parse (plist, JSON, text); staged SQLite stores follow ACQ-3.
+  The module reads the whole file (no read limit, above).
   - A fully decoded artifact keeps the decoded structure plus the file's
     `<field>_sha1` and `<field>_original_length` (a relaxed-plist retry also
     keeps the bytes, ACQ-4).
-  - When decoding fails or is incomplete, its bytes, up to the parse limit,
-    are kept in full per OUT-6 with the `parse_error`: inline as
+  - When decoding fails or is incomplete, all its bytes are kept per OUT-6 with the `parse_error`: inline as
     `<field>_base64`, chunked only when the record would exceed the encoded
     record size. The raw diagnostic excerpt applies only to diagnostics such
     as stderr (OUT-5). This is not partial (OUT-7).
-  - An artifact over the parse limit is not decoded: keep its first
-    parse-limit bytes chunked (OUT-6), set `<field>_truncated: true`,
+  - This bullet applies only to a known capped reader, never to a new reader.
+    The reader does not decode an artifact over its limit. Keep the bytes up
+    to the reader's limit, chunked (OUT-6), set `<field>_truncated: true`,
     `<field>_original_length` from `Fstat`, and `<field>_sha1` over the whole
     file: either computed locally while the module's own read streams to the
-    end of the file (retaining only the parse limit), or through `run.SHA1`
+    end of the file (keeping only the bytes up to the limit), or through `run.SHA1`
     (ACQ-7; declare the SHA-1 service in `Plan()`) after checking that the
     identity the service reports matches the module's own `Fstat` (ACQ-2),
     when the module stops reading at the limit; count it in the status record.
@@ -423,8 +471,8 @@ Rules:
     `<container>_truncated: true` with `<container>_encoded_length`. The
     chunks keep the complete evidence, so this sets neither
     `evidence_partial` nor `partial` (OUT-4 exceptions).
-- Do not write custom depth or nesting pre-parsers for JSON or plist. The byte
-  cap and the real decoder's errors are the only gate.
+- Do not write custom depth or nesting pre-parsers for JSON or plist. The real
+  decoder's errors are the only gate.
 - 920 KiB keeps records under the streamed-record limit (quoted as both 1 MiB
   and 1,000,000 bytes).
 - The status helper owns the issues-listed limit and the status size guard;
@@ -443,7 +491,7 @@ Rules:
 - `var _ registry.Module = xModule{}`.
 - `Plan()` is a pure literal declaring every shared resource `Stream` may use,
   including one used only on some paths (for example `run.SHA1` for an
-  over-limit artifact, BOUNDS).
+  enrichment that runs only for some items).
 
 ### ACQ-2 Reading user-writable paths
 
@@ -465,10 +513,15 @@ Rules:
     read ([orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
   - a known path opened by name has no earlier observation: the type check
     is the whole check.
-- Cap the retained bytes at the parse limit (BOUNDS); an over-limit read
-  follows the BOUNDS `_sha1` rule.
-- To read one user-writable file as root, use `internal/safefile`
-  (`OpenRegularNoFollow`, or `ReadRegularNoFollow` with a size limit).
+- Read an artifact file whole, with no read limit (BOUNDS). A known capped
+  reader keeps its BOUNDS legacy over-limit handling until a fix moves it.
+- To read one user-writable file as root, use `internal/safefile`:
+  `OpenRegularNoFollow` and a whole read, or `ReadRegularSame` (by path) or
+  `ReadRegularAt` (by directory descriptor) with the size that the module
+  observed as the limit. These helpers return a `*safefile.TruncatedError`
+  when the file grew after the observation. Map that error to
+  `safefile.ErrFileChanged`, as `readReceipt` in `install_history.go` does.
+  Do not keep the cut bytes as truncated evidence.
 - Record a symlink in `symlink_target`; never follow it implicitly. Only when
   artifact semantics require resolution, keep the original link evidence and
   acquire the resolved non-symlink target, within the artifact's boundary, as a
@@ -503,12 +556,16 @@ Rules:
   `parse_error` while emission continues. A successful retry sets
   `plist_normalized: true` and keeps the raw bytes per OUT-6. The retry step is
   `normalizeXMLHeader` in
-  [plugin_bundles.go](../../internal/modules/system/plugin_bundles.go): it
+  [plist_evidence.go](../../internal/modules/system/plist_evidence.go): it
   repairs only the header and wraps `normalizeRelaxedAppleXMLPlist`
   (`system/plist.go`), which alone also rewrites matching text in the body.
   Outside the `system` package, copy both unchanged, names included, until a shared helper
-  exists (a tracked follow-up). Reference for the retry: `decodePluginPlist`
-  in the same file (decoder panics contained as errors); its
+  exists (a tracked follow-up). Reference for the retry: `decodeRawPlist`
+  in the same file (decoder panics contained as errors). Inside the `system`
+  package, `decodePlistEvidence` in the same file decodes the whole bytes of
+  one plist file and writes the BOUNDS artifact-retention keys, and
+  `addPlistValues` writes the decoded value with its FIELD stand-ins. The
+  plugin-bundle reader (`plugin_bundles.go`) uses `decodeRawPlist` only; its
   `info_plist_decode_mode` key predates `plist_normalized`.
 - **JSON.** Decode into `any` (a top-level array or scalar is valid) with
   `json.NewDecoder` and `UseNumber()`, then a second `Decode` that
@@ -594,9 +651,9 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
 - Hash files the module does not own through `run.SHA1`, passing a canonical
   path as the
   [orchestration contract](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment)
-  defines it. The one owned file that goes through it is an over-limit
-  artifact the module stops reading at the parse limit (BOUNDS artifact
-  retention).
+  defines it. A module hashes the artifact files it reads itself locally,
+  over the whole file. Only a known capped reader that stops reading at its
+  limit hashes its own file through it (BOUNDS legacy over-limit bullet).
 - Code signing, notarization and bundle metadata go through their handles.
 - Hash with local `crypto/sha1` only for bytes the module itself reads.
 - Broad filesystem discovery and Unified Log data come only from the shared

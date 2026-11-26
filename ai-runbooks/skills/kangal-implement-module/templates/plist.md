@@ -8,8 +8,8 @@ Acquire the bytes with
 (reference: `openPathUsing` in
 [plugin_bundles.go](../../../../internal/modules/system/plugin_bundles.go)), then decode per
 [ACQ-4](../../../references/kangal-module-conventions.md#acq-4-plist-and-json);
-`decodePluginPlist` in
-[plugin_bundles.go](../../../../internal/modules/system/plugin_bundles.go) is the
+`decodeRawPlist` in
+[plist_evidence.go](../../../../internal/modules/system/plist_evidence.go) is the
 reference for the retry, and its `normalizeXMLHeader` is the retry step: it
 repairs only the header, through `normalizeRelaxedAppleXMLPlist` in
 [system/plist.go](../../../../internal/modules/system/plist.go). Outside the

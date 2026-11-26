@@ -55,7 +55,7 @@ func TestPluginRecordChunksPreserveCompleteData(t *testing.T) {
 			data := map[string]any{"record_kind": "bundle", "scope": "builtin", "evidence_partial": true}
 			switch kind {
 			case "raw":
-				data["info_plist_raw"] = binaryDataMap(bytes.Repeat([]byte("malformed"), pluginPlistLimit/9))
+				data["info_plist_raw"] = binaryDataMap(bytes.Repeat([]byte("malformed"), (8<<20)/9))
 			case "decoded":
 				data["info_plist"] = map[string]any{"record_type": "source-native value", "record_kind": "source-native kind", "unknown": []any{strings.Repeat("<value>", pluginRecordLimit/4), map[string]any{"nested": "kept"}}}
 			case "command":

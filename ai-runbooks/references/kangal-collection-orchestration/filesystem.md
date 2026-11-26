@@ -372,7 +372,8 @@ per entry only to fill a field that the bulk result did not return.
 
 `ide_automation` consumes its prepared handle inline. It safely opens a regular
 candidate with `O_NOFOLLOW`, performs those checks, reads with a 64 KiB buffer,
-and validates the open descriptor again after the read. It retains at most 8 MiB
+and validates the open descriptor again after the read. It is a known capped
+reader ([BOUNDS](../kangal-module-conventions.md#bounds-limits)): it retains at most 8 MiB
 for raw output and JSON/JSONC parsing, but computes SHA-1 over the complete
 stream. For an over-limit file, retain the prefix, exact original length,
 whole-stream SHA-1, and truncation fields, and do not parse incomplete JSON.
@@ -423,7 +424,8 @@ observation and counts it in `non_directory_slot_entries_excluded`.
 
 The module, not the provider, owns manifest opening, device/inode checks,
 bounded content retention, JSON parsing, and lowercase whole-stream SHA-1. It
-reads with a 64 KiB buffer and retains at most 8 MiB. On success,
+reads with a 64 KiB buffer and retains at most 8 MiB (a known capped reader,
+[BOUNDS](../kangal-module-conventions.md#bounds-limits)). On success,
 `data.manifest` contains
 the complete decoded JSON object. Mirror non-conflicting source keys at the
 `data` top level for compatibility, but collector-owned top-level keys always

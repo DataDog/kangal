@@ -284,7 +284,8 @@ FIELD vocabulary in `kangal-module-conventions.md`.
 - Timestamps (OUT-8): <each source timestamp with its epoch and unit>
 - Enums and bitfields (OUT-8): <each raw code with its `_label` source, or none>
 - Oversize content: <each value or artifact that can exceed a BOUNDS limit and
-  its handling (OUT-5, OUT-6, the BOUNDS over-limit rule), with the keys it
+  its handling (OUT-5, OUT-6; an artifact file is read whole, BOUNDS no read
+  limit), with the keys it
   emits (for a Unified Log consumer the template's `raw_line*`, `entry_*`,
   `evidence_chunked`, `evidence_id` and chunk keys), or none>
 - Subprocess tools (ACQ-5, pitfalls B5/B6): <each absolute tool path, BOUNDS
