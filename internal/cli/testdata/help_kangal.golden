@@ -1,0 +1,17 @@
+Kangal collects forensic artifacts from macOS hosts as JSON records
+
+Usage:
+  kangal [command]
+
+Available Commands:
+  collect     Run modules and write their records to files, TCP or S3
+  show        Run one module and print its records in readable form
+  list        List the modules and groups
+  version     Print the Kangal version
+  help        Help about any command
+
+Flags:
+  -h, --help      show help for kangal
+  -v, --verbose   also print debug logs on stderr
+
+Use "kangal [command] --help" for more information about a command.

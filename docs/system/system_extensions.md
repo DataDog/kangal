@@ -4,7 +4,7 @@
 **Evidence type**: System extensions database (`db.plist`) + staged bundles + codesign/notarization<br>
 **Default paths**: `/Library/SystemExtensions/db.plist` and staged bundles under `/Library/SystemExtensions/<uniqueID>/<identifier>.systemextension`<br>
 **Source code**: `internal/modules/system/system_extensions.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -30,14 +30,35 @@ One disk bundle with no matching collected database entry. Database collection f
 
 ### `database_file`
 
-A database access, parse, or scan error, or the final summary. Source and output failures can prevent final status.
+A database that Kangal read but cannot decode. The record keeps all the database bytes in `raw_db`, so it does not set `partial`.
+
+### `collection_error`
+
+One failed source, in the standard [`collection_error` shape](../output/status-record.md): the database or a staged directory that Kangal cannot read. `data.source` and `data.path` are the failed path. `data.error` starts with the stage:
+
+- `stat`: Kangal cannot stat the database, or the database is not a regular file.
+- `read`: Kangal cannot read the database.
+- `read directory`: Kangal cannot list a directory under the root.
+
+### `collection_status`
+
+The last record of each run is the standard [status record](../output/status-record.md).
+
+This module adds:
+
+- `extensions_in_db_count`: database entries parsed across roots, malformed members included.
+- `extensions_emitted`: database extension records.
+- `orphans_emitted`: orphan records, stat-failure orphans included.
+- `build_errors`: database stat and read errors, and directory scan errors. Each one is also in `source_errors` under its path and gives a `collection_error` record.
+- `databases_unparsed_count`: databases that do not decode. Each one gives a `database_file` record with the raw bytes. This count does not set `partial`.
+- `stat_errors`: orphan bundles that Kangal cannot stat. Each one also gives an issue of kind `stat`, and its orphan record has `evidence_partial: true`.
 
 ## Data formatting
 
 - **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. Maps and slices are walked in full.
 - **Signing:** `binary.signing` exposes `signed`, `authorities`, `identifier`, `team_id`, and `source`. `binary.notarization` exposes `assessment_status`, `assessment_target`, `source`, `error`, and `notarized` only for a determinate assessment.
 - **Categories:** the raw Apple category strings are kept in `categories`; `extension_types` holds the friendly suffixes (e.g. `network_extension`) with the `com.apple.system_extension.` prefix stripped.
-- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Following kangal's sparse-record convention, a derived field is emitted only when the state determines it — `enabled` is omitted (not set to `false`) for a state with no enabled/disabled disposition (e.g. a terminated extension), and `pending` appears only when true.
+- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Kangal writes a derived field only when the state determines it (the sparse-record convention). For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`. Kangal writes `pending` only when it is true.
 
 ## Field reference
 
@@ -49,12 +70,12 @@ UTC RFC3339Nano time. No rule proves extension installation or execution.
 
 | Record shape | Time rule |
 |---|---|
-| Database entries and parse errors | Database birth time, else modification time. `file creation time` or `file modification time`. |
+| Database entries and `database_file` | Database birth time, else modification time. `file creation time` or `file modification time`. |
 | Orphan with successful `Lstat` | Bundle's own birth time, else modification time. The same two file-time descriptions. |
-| Orphan stat failure and directory scan error | Database birth time, else modification time. The same two file-time descriptions. |
+| Orphan stat failure | Database birth time, else modification time. The same two file-time descriptions. |
 | No database metadata for that fallback | Collection-time placeholder in `noDBMeta.ModTime`. The value of `event_time_desc` is `file modification time`. This is not an observed file time. |
-| Database access error | Collection time. `collection time (db.plist could not be stat'd)`. This label also applies to the non-regular-file gate. |
-| Final status | Collection time. `collection time (status record)`. |
+| `collection_error` | Collection time. `collection_time (source error)`. |
+| Final status | Collection time. `collection_time (status record)`. |
 
 ### `event_time_desc`
 
@@ -66,7 +87,7 @@ Time-source label from the `event_time` table.
 
 **Source:** Database entry or staged bundle observation
 
-`system_extension`, `staged_bundle_orphan`, or `database_file`. Always.
+`system_extension`, `staged_bundle_orphan`, `database_file`, `collection_error`, or `collection_status`. Always.
 
 ### `data.bundle_identifier`
 
@@ -174,7 +195,7 @@ Resolved or attempted disk bundle path. Only when a path is available.
 
 **Source:** Database entry or staged bundle observation
 
-Bundle `Lstat` metadata. Only after successful stat.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the bundle, from its `lstat`. Only after a successful `lstat`.
 
 ### `data.staged_bundle_missing`
 
@@ -198,13 +219,19 @@ Executable could not be resolved. Only on that error.
 
 **Source:** Database entry or staged bundle observation
 
-Executable observation, hash, signing, and bundle assessment. Only when an executable reference exists.
+Executable path, signing, bundle assessment and errors. Only when an executable reference exists.
+
+### `data.binary_file`
+
+**Source:** `fstat` of the descriptor that the shared SHA-1 service opened
+
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. Present when `data.binary` is present.
 
 ### `data.anomalous`
 
 **Source:** Database entry or staged bundle observation
 
-Heuristic result on extension/orphan records and `true` on scan errors.
+Heuristic result on extension and orphan records.
 
 ### `data.anomaly_reasons`
 
@@ -218,7 +245,6 @@ Heuristic reasons, included when non-empty. They do not prove maliciousness, exe
 | `unsigned` | Resolved bundle path, no signing error, and no reported certificate authority. |
 | `signature_check_failed` | Resolved bundle path and a signing-display or executable-resolution error. |
 | `staged_bundle_not_in_database` | Disk bundle has no matching collected database entry. Always on an orphan. |
-| `staged_bundle_dir_unreadable` | Directory scan error. Emitted on a `database_file` record. |
 
 Apple suppression compares every reported signing authority with
 `Apple Mac OS Application Signing` and `Software Signing`. An exact match
@@ -264,13 +290,19 @@ Orphan path contains a `.staging` component. Only orphans.
 
 **Source:** Database entry or staged bundle observation
 
-Orphan bundle stat failure. Only on that branch.
+Orphan bundle stat failure. Only on that branch. The record then also has `evidence_partial: true`.
+
+### `data.evidence_partial`
+
+**Source:** Staged bundle observation
+
+`true` on an orphan record whose bundle Kangal cannot stat. Kangal omits it on other records.
 
 ### `data.file`
 
 **Source:** Database entry or staged bundle observation
 
-Orphan bundle metadata, or database metadata on parse errors. An orphan stat placeholder has default metadata values.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the orphan bundle, or of the database on a `database_file` record. When the `lstat` fails, the object has source `not_observed`.
 
 ### `data.owning_application.bundle_path`
 
@@ -354,13 +386,7 @@ Length of parsed `extensionPolicies`. Always.
 
 **Source:** System-extension database
 
-Database file metadata. Always.
-
-### `data.database.file_sha1`
-
-**Source:** System-extension database
-
-SHA-1 of source database bytes. Always.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the database file, from its `lstat`. `sha1` in the object is the SHA-1 of the database bytes that Kangal read. Always.
 
 ### `data.database.file_length`
 
@@ -380,221 +406,11 @@ Source `bootUUID`. Only when nonempty.
 
 Full normalised policies. Only when nonempty. Unknown source keys are kept. Dates and byte values use the same normalisation as `data.extension`.
 
-### `data.file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
-
-### `data.database.file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.database.file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.database.file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
-
-### `data.staged_bundle_file.path`
-
-**Source:** Filesystem metadata and owner lookup
-
-Path of the observed file. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.mode`
-
-**Source:** Filesystem metadata and owner lookup
-
-File mode bits. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.hostname`
-
-**Source:** Filesystem metadata and owner lookup
-
-Host name for the metadata observation. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.size`
-
-**Source:** Filesystem metadata and owner lookup
-
-File size in bytes. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.uid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner user ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.gid`
-
-**Source:** Filesystem metadata and owner lookup
-
-Numeric file-owner group ID. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.owner_user`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.owner_group`
-
-**Source:** Filesystem metadata and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.mod_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC RFC3339Nano modification time. Stat placeholders can have empty strings, zero values, and zero modification time.
-
-### `data.staged_bundle_file.birth_time`
-
-**Source:** Filesystem metadata and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.staged_bundle_file.symlink_target`
-
-**Source:** Filesystem metadata and owner lookup
-
-Only after a successful, nonempty `Readlink` result.
-
 ### `data.binary.path`
 
 **Source:** Shared executable and bundle-assessment services
 
 Executable path. Always.
-
-### `data.binary.size`
-
-**Source:** Shared executable and bundle-assessment services
-
-Executable bytes. Only when greater than zero.
-
-### `data.binary.sha1`
-
-**Source:** Shared executable and bundle-assessment services
-
-SHA-1 hex digest. Only when available.
 
 ### `data.binary.stat_error`
 
@@ -690,67 +506,25 @@ Kangal includes this field for `notarized`, `not_notarized`, or an empty legacy 
 
 **Source:** Database or directory collection result
 
-Scan root on access, parse, or scan errors.
+Scan root. Only `database_file` records.
 
 ### `data.path`
 
 **Source:** Database or directory collection result
 
-Affected path on access, parse, or scan errors.
-
-### `data.access_error`
-
-**Source:** Database or directory collection result
-
-Database stat/access or non-regular-file diagnostic. Only access-error records.
+Database path. Only `database_file` records. On `collection_error`, it is the failed path.
 
 ### `data.parse_error`
 
 **Source:** Database or directory collection result
 
-Database read/decode diagnostic. Only parse-error records.
+Database decode diagnostic. Only `database_file` records.
 
 ### `data.raw_db`
 
 **Source:** Database or directory collection result
 
-Nonempty database bytes on decode error. Kangal does not include this field on read failure. See Binary values.
-
-### `data.scan_error`
-
-**Source:** Database or directory collection result
-
-Directory traversal diagnostic. Only scan errors.
-
-### `data.source_type`
-
-**Source:** Database or directory collection result
-
-`collection_status`. Only final status.
-
-### `data.extensions_in_db`
-
-**Source:** Database or directory collection result
-
-Database entries parsed across roots. Includes malformed members. Only status.
-
-### `data.records_emitted`
-
-**Source:** Database or directory collection result
-
-Database extension records emitted. Excludes orphans, errors, and status itself. Only status.
-
-### `data.orphans_found`
-
-**Source:** Database or directory collection result
-
-Orphan records, with stat-failure orphans. Only status.
-
-### `data.errors`
-
-**Source:** Database or directory collection result
-
-Database access/parse and directory scan errors. Excludes signing and orphan-stat failures. Only status.
+All database bytes on a decode error. Only `database_file` records; a read failure gives a `collection_error` record. See Binary values.
 
 ### `data.raw_db.sha1`
 
@@ -779,7 +553,7 @@ Number of bytes. Always.
 ## Example output
 
 This synthetic selected-field excerpt uses anonymous identifiers. It does not
-describe a real user or device. Some source and metadata fields are omitted. The binary and database size and SHA-1 fields describe the UTF-8 strings
+describe a real user or device. Some source and metadata fields are omitted. The `logical_size` and `sha1` values of `binary_file` and `database.file` describe the UTF-8 strings
 `synthetic executable sample` and `synthetic database sample`. They do not describe an
 executable or a database. The launchd data is a valid synthetic plist. Signing and
 notarization fields show sample states only. This is not captured output.
@@ -809,8 +583,12 @@ No status record from the same run is available.
     "terminated": false,
     "bundle_short_version": "1.2.3",
     "bundle_version": "1234",
-    "categories": ["com.apple.system_extension.network_extension"],
-    "extension_types": ["network_extension"],
+    "categories": [
+      "com.apple.system_extension.network_extension"
+    ],
+    "extension_types": [
+      "network_extension"
+    ],
     "origin_path": "/Applications/ExampleSecurity/Example Extensions.app/Contents/Library/SystemExtensions/com.example.network-monitoring.systemextension",
     "owning_application": {
       "bundle_path": "/Applications/ExampleSecurity/Example Extensions.app",
@@ -832,8 +610,6 @@ No status record from the same run is available.
     "staged_bundle_path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension",
     "binary": {
       "path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension/Contents/MacOS/com.example.network-monitoring",
-      "size": 27,
-      "sha1": "c2f87e3a3922ae90ab9b803f3b893d36f73e3a93",
       "signing": {
         "signed": true,
         "authorities": [
@@ -852,6 +628,33 @@ No status record from the same run is available.
         "source": "Notarized Developer ID"
       }
     },
+    "binary_file": {
+      "access_mask": 493,
+      "accessed_time": "2026-05-27T17:27:59.112233445Z",
+      "accessed_time_raw": "1779902879.112233445",
+      "birth_time": "2026-05-27T17:27:59.112233445Z",
+      "birth_time_raw": "1779902879.112233445",
+      "changed_time": "2026-05-27T17:27:59.112233445Z",
+      "changed_time_raw": "1779902879.112233445",
+      "device": 16777234,
+      "flags": 0,
+      "gid": 0,
+      "inode": 5229669,
+      "link_count": 1,
+      "logical_size": 27,
+      "mode": 33261,
+      "modified_time": "2026-05-27T17:27:59.112233445Z",
+      "modified_time_raw": "1779902879.112233445",
+      "object_type": "regular",
+      "owner_group": "wheel",
+      "owner_user": "root",
+      "path": "/Library/SystemExtensions/44444444-4444-4444-8444-444444444444/com.example.network-monitoring.systemextension/Contents/MacOS/com.example.network-monitoring",
+      "sha1": "c2f87e3a3922ae90ab9b803f3b893d36f73e3a93",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "anomalous": false,
     "canonical_source_path": "/Library/SystemExtensions/db.plist",
     "database": {
@@ -860,18 +663,33 @@ No status record from the same run is available.
       "developer_mode": false,
       "version": 1,
       "policy_count": 4,
-      "file_sha1": "d898aaa7a2d4ee3f94a124aea98314d67edbf5c0",
       "file_length": 25,
       "file": {
-        "path": "/Library/SystemExtensions/db.plist",
-        "mode": "0644",
-        "size": 25,
-        "uid": 0,
+        "access_mask": 420,
+        "accessed_time": "2026-05-27T17:28:23.845666066Z",
+        "accessed_time_raw": "1779902903.845666066",
+        "birth_time": "2026-05-27T17:28:23.845666066Z",
+        "birth_time_raw": "1779902903.845666066",
+        "changed_time": "2026-05-27T17:28:23.845666066Z",
+        "changed_time_raw": "1779902903.845666066",
+        "device": 16777234,
+        "flags": 0,
         "gid": 0,
-        "owner_user": "root",
+        "inode": 13313250,
+        "link_count": 1,
+        "logical_size": 25,
+        "mode": 33188,
+        "modified_time": "2026-05-27T17:28:23.845666066Z",
+        "modified_time_raw": "1779902903.845666066",
+        "object_type": "regular",
         "owner_group": "wheel",
-        "hostname": "john-mac",
-        "mod_time": "2026-05-27T17:28:23.845666066Z"
+        "owner_user": "root",
+        "path": "/Library/SystemExtensions/db.plist",
+        "sha1": "d898aaa7a2d4ee3f94a124aea98314d67edbf5c0",
+        "source": "lstat",
+        "stat_generation": 0,
+        "uid": 0,
+        "write_generation": null
       }
     },
     "extension": {

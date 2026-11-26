@@ -15,8 +15,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/user"
-	"strconv"
 	"strings"
 	"time"
 
@@ -31,11 +29,10 @@ import (
 type ideAutomation struct{}
 
 const (
-	ideAutomationModuleName       = "ide_automation"
-	ideAutomationCategory         = "apps"
-	ideArtifactRetainedBytes      = 8 << 20
-	ideArtifactReadBufferBytes    = 64 << 10
-	ideAutomationStatusSourceType = "collection_status"
+	ideAutomationModuleName    = "ide_automation"
+	ideAutomationCategory      = "apps"
+	ideArtifactRetainedBytes   = 8 << 20
+	ideArtifactReadBufferBytes = 64 << 10
 
 	idePartialObservationRequiredMetadata = collection.FilesystemMetadataDevice |
 		collection.FilesystemMetadataInode
@@ -66,33 +63,36 @@ type ideAutomationStats struct {
 	symlinks            int
 	nonRegular          int
 	readErrors          int
-	parseErrors         int
+	contentUnparsed     int
 	truncatedFiles      int
 	integrityIssueCount int
 }
 
-type ideAutomationCallbackError struct{ err error }
-
-func (e ideAutomationCallbackError) Error() string { return e.err.Error() }
-func (e ideAutomationCallbackError) Unwrap() error { return e.err }
-
 // Stream consumes the module's pre-registered IDE candidate route. Discovery
 // belongs to the shared Darwin filesystem provider; this module only reads,
-// parses, and emits the candidates it receives.
+// parses, and emits the candidates it receives. The last record is always the
+// collection_status record, except after a sink failure.
 func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().Msg("ide_automation: starting collection")
 
 	stats := &ideAutomationStats{}
-	hostname := ""
+	snapshot := collection.Snapshot{}
 	if run != nil {
-		hostname = run.Snapshot().Hostname()
+		snapshot = run.Snapshot()
+	}
+	hostname := snapshot.Hostname()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       ideAutomationModuleName,
+		Category:     ideAutomationCategory,
+		Hostname:     hostname,
+		CollectionID: snapshot.CollectionID(),
+	}, fn)
+	if ctx.Err() != nil {
+		return finishIDEAutomation(ctx, st, stats, nil)
 	}
 	handle, err := run.Filesystem(ia.Name())
 	if err != nil {
-		if statusErr := emitIDEAutomationStatus(fn, hostname, collection.FilesystemSummary{}, stats, err.Error()); statusErr != nil {
-			return errors.Join(err, fmt.Errorf("emit collection status after filesystem handle acquisition failed: %w", statusErr))
-		}
-		return err
+		return ideAutomationSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	summary, consumeErr := handle.Consume(ctx, collection.FilesystemCallbacks{Candidate: func(candidate collection.FilesystemCandidate) error {
@@ -106,41 +106,70 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 			return err
 		}
 		stats.apply(outcome)
-		if err := fn(outcome.record); err != nil {
-			return ideAutomationCallbackError{err: err}
+		if err := st.Emit(outcome.record); err != nil {
+			return err
 		}
 		stats.evidenceRecords++
 		return nil
 	}})
-	var callbackErr ideAutomationCallbackError
-	if errors.As(consumeErr, &callbackErr) || errors.Is(consumeErr, context.Canceled) || errors.Is(consumeErr, context.DeadlineExceeded) {
-		return consumeErr
+	// A walker prepare or walk failure goes only to
+	// source_errors["filesystem"]. The provider owns it, so this module
+	// writes no collection_error record for it.
+	st.AddFilesystemSummary(summary)
+	var sinkErr *collection.SinkError
+	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		return finishIDEAutomation(ctx, st, stats, consumeErr)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
 	if consumeErr != nil {
-		return consumeErr
-	}
-	if err := emitIDEAutomationStatus(fn, hostname, summary, stats, ""); err != nil {
-		return fmt.Errorf("emit collection status: %w", err)
+		return ideAutomationSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
 
 	log.Debug().
-		Int("candidates", stats.candidates).
-		Int("evidence_records", stats.evidenceRecords).
+		Int("candidates_count", stats.candidates).
+		Int("evidence_emitted", stats.evidenceRecords).
 		Int("observation_errors", stats.observationErrors).
-		Int("symlink_records", stats.symlinks).
-		Int("non_regular_records", stats.nonRegular).
+		Int("symlinks_emitted", stats.symlinks).
+		Int("non_regular_emitted", stats.nonRegular).
 		Int("read_errors", stats.readErrors).
-		Int("parse_errors", stats.parseErrors).
-		Int("truncated_files", stats.truncatedFiles).
-		Int("integrity_issue_count", stats.integrityIssueCount).
+		Int("content_unparsed_count", stats.contentUnparsed).
+		Int("truncated_files_skipped", stats.truncatedFiles).
+		Int("integrity_errors", stats.integrityIssueCount).
 		Int("source_issue_count", summary.IssueCount).
 		Int("backpressure_events", summary.BackpressureEvents).
 		Msg("ide_automation: collection complete")
-	return nil
+	return finishIDEAutomation(ctx, st, stats, nil)
+}
+
+// ideAutomationSourceFailure records a failed stage of the shared filesystem
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is sourceErr.
+func ideAutomationSourceFailure(
+	ctx context.Context,
+	st *collection.Status,
+	stats *ideAutomationStats,
+	stage string,
+	sourceErr error,
+) error {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("ide_automation: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
+		return finishIDEAutomation(ctx, st, stats, err)
+	}
+	return finishIDEAutomation(ctx, st, stats, sourceErr)
+}
+
+// finishIDEAutomation adds the module counters and writes the status record.
+func finishIDEAutomation(ctx context.Context, st *collection.Status, stats *ideAutomationStats, err error) error {
+	st.Add("candidates_count", stats.candidates)
+	st.Add("evidence_emitted", stats.evidenceRecords)
+	st.Add("observation_errors", stats.observationErrors)
+	st.Add("symlinks_emitted", stats.symlinks)
+	st.Add("non_regular_emitted", stats.nonRegular)
+	st.Add("read_errors", stats.readErrors)
+	st.Add("content_unparsed_count", stats.contentUnparsed)
+	st.Add("truncated_files_skipped", stats.truncatedFiles)
+	st.Add("integrity_errors", stats.integrityIssueCount)
+	return st.Finish(ctx, err)
 }
 
 type ideCandidateOutcome struct {
@@ -168,7 +197,7 @@ func (s *ideAutomationStats) apply(outcome ideCandidateOutcome) {
 		s.readErrors++
 	}
 	if outcome.parseError {
-		s.parseErrors++
+		s.contentUnparsed++
 	}
 	if outcome.truncated {
 		s.truncatedFiles++
@@ -231,7 +260,9 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	if uint32(before.Mode)&uint32(unix.S_IFMT) != uint32(unix.S_IFREG) {
 		closeErr := f.Close()
 		outcome := ideNonRegularOutcome(candidate, hostname, "opened path is not a regular file")
-		outcome.record.Data["opened_identity"] = ideIdentityMap(beforeIdentity)
+		// The file object is the fstat of the opened descriptor; the discovery
+		// values stay in filesystem_observation.metadata.
+		outcome.record.Data["file"] = ideOpenedFileObject(path, beforeIdentity, "")
 		if closeErr != nil {
 			outcome.record.Data["close_error"] = closeErr.Error()
 			outcome.readError = true
@@ -252,8 +283,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 			outcome.readError = closeErr != nil
 			outcome.integrityIssueCount = len(issues)
 			outcome.record.Data["integrity_issues"] = issues
-			outcome.record.Data["discovery_identity"] = candidate.Metadata().Evidence()
-			outcome.record.Data["opened_identity"] = ideIdentityMap(beforeIdentity)
+			outcome.record.Data["file"] = ideOpenedFileObject(path, beforeIdentity, "")
 			if closeErr != nil {
 				outcome.record.Data["close_error"] = closeErr.Error()
 				log.Debug().Err(closeErr).Str("path", path).Msg("ide_automation: close changed candidate failed")
@@ -301,7 +331,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 		issues = append(issues, "read_length_mismatch")
 	}
 
-	data, owner := ideRegularFileData(candidate, beforeIdentity, readResult)
+	data, username := ideRegularFileData(candidate, beforeIdentity, readResult, readErr == nil)
 	outcome := ideCandidateOutcome{
 		observationError:    observationError != "",
 		readError:           readErr != nil || closeErr != nil,
@@ -324,10 +354,8 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	if len(issues) > 0 {
 		log.Debug().Str("path", path).Strs("integrity_issues", issues).Msg("ide_automation: candidate integrity checks failed")
 		data["integrity_issues"] = issues
-		data["discovery_identity"] = candidate.Metadata().Evidence()
-		data["opened_identity"] = ideIdentityMap(beforeIdentity)
 		if !afterIdentity.IsZero() {
-			data["post_read_identity"] = ideIdentityMap(afterIdentity)
+			data["post_read_file"] = ideOpenedFileObject(path, afterIdentity, "")
 		}
 	}
 	if readErr != nil || closeErr != nil || readResult.truncated || len(issues) > 0 {
@@ -335,7 +363,6 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	}
 
 	if readErr == nil {
-		data["sha1"] = readResult.sha1
 		if readResult.truncated {
 			data["content_original_length"] = readResult.bytesRead
 			data["content_parse_skipped"] = fmt.Sprintf("content exceeds retained prefix limit of %d bytes", ideArtifactRetainedBytes)
@@ -344,7 +371,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 		}
 	}
 
-	outcome.record = ideCandidateRecord(candidate, hostname, owner.OwnerUser, beforeIdentity, data)
+	outcome.record = ideCandidateRecord(candidate, hostname, username, beforeIdentity, data)
 	return outcome, nil
 }
 
@@ -392,7 +419,7 @@ func readIDEArtifact(ctx context.Context, f *os.File) (ideArtifactReadResult, er
 
 func idePlaceholderOutcome(candidate collection.FilesystemCandidate, hostname, field, message string) ideCandidateOutcome {
 	identity := candidate.Identity()
-	data, owner := ideDiscoveryCandidateMetadata(candidate)
+	data, username := ideDiscoveryCandidateMetadata(candidate)
 	data[field] = message
 	data["evidence_partial"] = true
 	if observationError := candidate.ObservationError(); observationError != "" {
@@ -403,13 +430,13 @@ func idePlaceholderOutcome(candidate collection.FilesystemCandidate, hostname, f
 		observationError: field == "observation_error" || candidate.ObservationError() != "",
 		readError:        field != "observation_error",
 	}
-	outcome.record = ideCandidateRecord(candidate, hostname, owner.OwnerUser, identity, data)
+	outcome.record = ideCandidateRecord(candidate, hostname, username, identity, data)
 	return outcome
 }
 
 func ideSymlinkOutcome(candidate collection.FilesystemCandidate, hostname string) ideCandidateOutcome {
 	identity := candidate.Identity()
-	data, owner := ideDiscoveryCandidateMetadata(candidate)
+	data, username := ideDiscoveryCandidateMetadata(candidate)
 	data["symlink"] = true
 	data["symlink_target"] = candidate.SymlinkTarget()
 	data["symlink_not_followed"] = true
@@ -419,7 +446,7 @@ func ideSymlinkOutcome(candidate collection.FilesystemCandidate, hostname string
 		data["observation_error"] = candidate.ObservationError()
 	}
 	return ideCandidateOutcome{
-		record:           ideCandidateRecord(candidate, hostname, owner.OwnerUser, identity, data),
+		record:           ideCandidateRecord(candidate, hostname, username, identity, data),
 		observationError: candidate.ObservationError() != "",
 		symlink:          true,
 	}
@@ -427,7 +454,7 @@ func ideSymlinkOutcome(candidate collection.FilesystemCandidate, hostname string
 
 func ideNonRegularOutcome(candidate collection.FilesystemCandidate, hostname, reason string) ideCandidateOutcome {
 	identity := candidate.Identity()
-	data, owner := ideDiscoveryCandidateMetadata(candidate)
+	data, username := ideDiscoveryCandidateMetadata(candidate)
 	data["non_regular"] = true
 	data["non_regular_reason"] = reason
 	data["evidence_partial"] = true
@@ -435,7 +462,7 @@ func ideNonRegularOutcome(candidate collection.FilesystemCandidate, hostname, re
 		data["observation_error"] = observationError
 	}
 	return ideCandidateOutcome{
-		record:           ideCandidateRecord(candidate, hostname, owner.OwnerUser, identity, data),
+		record:           ideCandidateRecord(candidate, hostname, username, identity, data),
 		observationError: candidate.ObservationError() != "",
 		nonRegular:       true,
 	}
@@ -460,85 +487,96 @@ func ideMissingIdentityError(metadata collection.FilesystemMetadata) string {
 	return "filesystem observation is missing required identity metadata: " + strings.Join(missing, ", ")
 }
 
-func ideRegularFileData(candidate collection.FilesystemCandidate, identity collection.FileIdentity, readResult ideArtifactReadResult) (map[string]any, FileOwnership) {
-	data, owner := ideOpenedCandidateMetadata(candidate, identity)
+func ideRegularFileData(candidate collection.FilesystemCandidate, identity collection.FileIdentity, readResult ideArtifactReadResult, hashed bool) (map[string]any, string) {
+	digest := ""
+	if hashed {
+		digest = readResult.sha1
+	}
+	data, username := ideOpenedCandidateMetadata(candidate, identity, digest)
 	data["content_raw"] = string(readResult.retained)
 	data["bytes_read"] = readResult.bytesRead
 	if readResult.truncated {
 		data["content_truncated"] = true
 		data["content_retained_length"] = len(readResult.retained)
 	}
-	return data, owner
+	return data, username
 }
 
-func ideDiscoveryCandidateMetadata(candidate collection.FilesystemCandidate) (map[string]any, FileOwnership) {
+// ideDiscoveryCandidateMetadata returns the record data of a candidate that
+// the module did not read. The file object is the walker object, the same
+// as filesystem_observation.metadata. It also returns the owner user name.
+func ideDiscoveryCandidateMetadata(candidate collection.FilesystemCandidate) (map[string]any, string) {
 	metadata := candidate.Metadata()
-	return ideCandidateMetadata(candidate, metadata.Identity(), &metadata)
+	data := ideCandidateBaseData(candidate)
+	data["file"] = candidate.ObservationData()["metadata"]
+	if !metadata.HasFields() {
+		data["identity_unavailable"] = true
+		return data, ""
+	}
+	if !metadata.Has(collection.FilesystemMetadataUID) {
+		return data, ""
+	}
+	return data, ideOwnerUserName(metadata.Identity().UID)
 }
 
-func ideOpenedCandidateMetadata(candidate collection.FilesystemCandidate, identity collection.FileIdentity) (map[string]any, FileOwnership) {
-	return ideCandidateMetadata(candidate, identity, nil)
+// ideOpenedCandidateMetadata returns the record data of a candidate that the
+// module opened. The file object is the fstat of the opened descriptor,
+// with sha1 when the module read the whole file. It also returns the owner
+// user name.
+func ideOpenedCandidateMetadata(candidate collection.FilesystemCandidate, identity collection.FileIdentity, digest string) (map[string]any, string) {
+	data := ideCandidateBaseData(candidate)
+	if identity.IsZero() {
+		data["file"] = collection.FileObjectNotObserved(candidate.Path())
+		data["identity_unavailable"] = true
+		return data, ""
+	}
+	data["file"] = ideOpenedFileObject(candidate.Path(), identity, digest)
+	return data, ideOwnerUserName(identity.UID)
 }
 
-func ideCandidateMetadata(
-	candidate collection.FilesystemCandidate,
-	identity collection.FileIdentity,
-	discoveryMetadata *collection.FilesystemMetadata,
-) (map[string]any, FileOwnership) {
-	data := make(map[string]any, 20)
+func ideCandidateBaseData(candidate collection.FilesystemCandidate) map[string]any {
+	data := make(map[string]any, 12)
 	data["file_type"] = candidate.Name()
 	data["file_path"] = candidate.Path()
 	data["filesystem_observation"] = candidate.ObservationData()
-
-	fieldAvailable := func(field collection.FilesystemMetadataField) bool {
-		if discoveryMetadata != nil {
-			return discoveryMetadata.Has(field)
-		}
-		return !identity.IsZero()
-	}
-	if (discoveryMetadata != nil && !discoveryMetadata.HasFields()) ||
-		(discoveryMetadata == nil && identity.IsZero()) {
-		data["identity_unavailable"] = true
-		return data, FileOwnership{}
-	}
-
-	owner := FileOwnership{}
-	if fieldAvailable(collection.FilesystemMetadataLogicalSize) {
-		data["file_size"] = identity.Size
-	}
-	if fieldAvailable(collection.FilesystemMetadataMode) {
-		data["file_mode"] = ideFileMode(identity.Mode).String()
-	}
-	if fieldAvailable(collection.FilesystemMetadataUID) {
-		owner.UID = uint64(identity.UID)
-		data["uid"] = owner.UID
-		if userEntry, err := user.LookupId(strconv.FormatUint(owner.UID, 10)); err == nil {
-			owner.OwnerUser = userEntry.Username
-			data["owner_user"] = owner.OwnerUser
-		}
-	}
-	if fieldAvailable(collection.FilesystemMetadataGID) {
-		owner.GID = uint64(identity.GID)
-		data["gid"] = owner.GID
-		if groupEntry, err := user.LookupGroupId(strconv.FormatUint(owner.GID, 10)); err == nil {
-			owner.OwnerGroup = groupEntry.Name
-			data["owner_group"] = owner.OwnerGroup
-		}
-	}
-	if fieldAvailable(collection.FilesystemMetadataBirthTime) {
-		data["created"] = ideTime(identity.BTimeSec, identity.BTimeNsec).UTC().Format(time.RFC3339Nano)
-	}
-	if fieldAvailable(collection.FilesystemMetadataModificationTime) {
-		data["modified"] = ideTime(identity.MTimeSec, identity.MTimeNsec).UTC().Format(time.RFC3339Nano)
-	}
-	return data, owner
+	return data
 }
 
+func ideOwnerUserName(uid uint32) string {
+	name, _ := collection.OwnerUserName(uid)
+	return name
+}
+
+// ideStatFields are the metadata fields of an fstat: every field except the
+// Darwin write generation and the vnode type (the mode has the type bits).
+const ideStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+	collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+	collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+	collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+	collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+	collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+	collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// ideOpenedFileObject returns the file object of an fstat of the opened
+// candidate descriptor. digest is the SHA-1 of the whole file, or empty when
+// the module did not read the whole file.
+func ideOpenedFileObject(path string, identity collection.FileIdentity, digest string) map[string]any {
+	metadata, err := collection.NewFilesystemMetadata(collection.FileSourceFstat, identity, 0, 0, ideStatFields)
+	if err != nil {
+		// The source is set and the fields are valid, so this does not occur.
+		return collection.FileObjectNotObserved(path)
+	}
+	return collection.FileObject(path, collection.FileSourceFstat, metadata, collection.FileObjectOptions{SHA1: digest})
+}
+
+// ideCandidateRecord builds the record. The event time is the modification
+// time of the file object when it has one (data.file.modified_time_raw is
+// set), else the collection time. identity gives that modification time.
 func ideCandidateRecord(candidate collection.FilesystemCandidate, hostname, username string, identity collection.FileIdentity, data map[string]any) types.Record {
 	collected := time.Now().UTC()
 	eventTime := collected
 	eventDesc := "collection time (file modification time unavailable)"
-	if _, ok := data["modified"]; ok {
+	if file, ok := data["file"].(map[string]any); ok && file["modified_time_raw"] != nil {
 		eventTime = ideTime(identity.MTimeSec, identity.MTimeNsec)
 		eventDesc = "file modification time"
 	}
@@ -580,34 +618,6 @@ func addIDEParsedContent(path string, data map[string]any, content []byte) bool 
 
 func ideTime(sec, nsec int64) time.Time {
 	return time.Unix(sec, nsec).UTC()
-}
-
-func ideFileMode(mode uint32) os.FileMode {
-	result := os.FileMode(mode & 0o777)
-	switch mode & uint32(unix.S_IFMT) {
-	case uint32(unix.S_IFDIR):
-		result |= os.ModeDir
-	case uint32(unix.S_IFLNK):
-		result |= os.ModeSymlink
-	case uint32(unix.S_IFIFO):
-		result |= os.ModeNamedPipe
-	case uint32(unix.S_IFSOCK):
-		result |= os.ModeSocket
-	case uint32(unix.S_IFBLK):
-		result |= os.ModeDevice
-	case uint32(unix.S_IFCHR):
-		result |= os.ModeDevice | os.ModeCharDevice
-	}
-	if mode&uint32(unix.S_ISUID) != 0 {
-		result |= os.ModeSetuid
-	}
-	if mode&uint32(unix.S_ISGID) != 0 {
-		result |= os.ModeSetgid
-	}
-	if mode&uint32(unix.S_ISVTX) != 0 {
-		result |= os.ModeSticky
-	}
-	return result
 }
 
 func ideFileIdentityFromStat(stat unix.Stat_t) collection.FileIdentity {
@@ -688,88 +698,6 @@ func ideFilesystemMetadataIssues(expected collection.FilesystemMetadata, observe
 		}
 	}
 	return issues
-}
-
-func ideIdentityMap(identity collection.FileIdentity) map[string]any {
-	return map[string]any{
-		"device": identity.Device, "inode": identity.Inode, "generation": identity.Generation,
-		"mode": identity.Mode, "link_count": identity.LinkCount, "uid": identity.UID, "gid": identity.GID,
-		"size": identity.Size, "flags": identity.Flags,
-		"atime_sec": identity.ATimeSec, "atime_nsec": identity.ATimeNsec,
-		"mtime_sec": identity.MTimeSec, "mtime_nsec": identity.MTimeNsec,
-		"ctime_sec": identity.CTimeSec, "ctime_nsec": identity.CTimeNsec,
-		"btime_sec": identity.BTimeSec, "btime_nsec": identity.BTimeNsec,
-	}
-}
-
-func filesystemSummaryHasSourceFailure(summary collection.FilesystemSummary) bool {
-	return summary.PrepareError != "" || summary.WalkError != ""
-}
-
-func filesystemSummaryIsPartial(summary collection.FilesystemSummary) bool {
-	if filesystemSummaryHasSourceFailure(summary) || summary.IssueCount > summary.SymlinksNotFollowed {
-		return true
-	}
-	for _, issue := range summary.Issues {
-		if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed {
-			return true
-		}
-	}
-	return false
-}
-
-func emitIDEAutomationStatus(fn func(types.Record) error, hostname string, summary collection.FilesystemSummary, stats *ideAutomationStats, acquisitionError string) error {
-	now := time.Now().UTC()
-	issues := make([]map[string]any, 0, len(summary.Issues))
-	for _, issue := range summary.Issues {
-		issues = append(issues, map[string]any{
-			"kind":  issue.Kind,
-			"path":  issue.Path,
-			"error": issue.Error,
-		})
-	}
-	data := map[string]any{
-		"record_kind":              ideAutomationStatusSourceType,
-		"source_type":              ideAutomationStatusSourceType,
-		"source_roots":             summary.Roots,
-		"source_entries":           summary.SourceEntries,
-		"source_directories":       summary.SourceDirectories,
-		"routed_candidates":        summary.RoutedCandidates,
-		"pruned_directories":       summary.PrunedDirectories,
-		"symlinks_not_followed":    summary.SymlinksNotFollowed,
-		"source_issue_count":       summary.IssueCount,
-		"source_issues":            issues,
-		"source_issues_truncated":  summary.IssuesTruncated,
-		"queue_capacity":           summary.QueueCapacity,
-		"backpressure_events":      summary.BackpressureEvents,
-		"backpressure_duration_ms": summary.BackpressureDuration.Milliseconds(),
-		"prepare_error":            summary.PrepareError,
-		"walk_error":               summary.WalkError,
-		"acquisition_error":        acquisitionError,
-		"candidates_processed":     stats.candidates,
-		"evidence_records":         stats.evidenceRecords,
-		"observation_errors":       stats.observationErrors,
-		"symlink_records":          stats.symlinks,
-		"non_regular_records":      stats.nonRegular,
-		"read_errors":              stats.readErrors,
-		"parse_errors":             stats.parseErrors,
-		"truncated_files":          stats.truncatedFiles,
-		"integrity_issue_count":    stats.integrityIssueCount,
-		"partial": acquisitionError != "" || summary.PrepareError != "" || summary.WalkError != "" ||
-			filesystemSummaryIsPartial(summary) || stats.observationErrors > 0 || stats.nonRegular > 0 || stats.readErrors > 0 ||
-			stats.parseErrors > 0 || stats.truncatedFiles > 0 || stats.integrityIssueCount > 0,
-	}
-	return fn(types.Record{
-		Module:        ideAutomationModuleName,
-		Category:      ideAutomationCategory,
-		Hostname:      hostname,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection time (status record)",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
 }
 
 // stripJSONCComments returns a copy of b with JavaScript-style comments

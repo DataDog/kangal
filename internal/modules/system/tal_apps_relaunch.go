@@ -8,11 +8,14 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -65,6 +69,21 @@ func init() { registry.Register(talModule{}) }
 
 func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      talModuleName,
+		Category:    talCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
+	return st.Finish(ctx, talCollect(ctx, st, collectedAt))
+}
+
+// talCollect emits the records of every home through st and writes the
+// counters to st.
+func talCollect(ctx context.Context, st *collection.Status, collectedAt time.Time) error {
+	for _, counter := range []string{"homes_count", "byhost_directories_excluded", "files_emitted", "entries_emitted", "malformed_entries_emitted", "plist_errors", "plist_unparsed_count", "symlinks_excluded"} {
+		st.Add(counter, 0)
+	}
 	log.Debug().
 		Msg("tal_apps_relaunch: starting collection")
 
@@ -72,17 +91,18 @@ func (m talModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.
 		return err
 	}
 	homes, homeIssues := resolveTALHomes(ctx)
-	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailures(ctx, fn, talModuleName, talCategory, collectedAt, homeIssues); err != nil {
+	addHomeDiscovery(st, homeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
+	st.Add("homes_count", len(homes))
 	log.Debug().Int("candidate_homes", len(homes)).Msg("tal_apps_relaunch: built home list")
 
 	for _, uh := range homes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := collectTALFromHome(ctx, uh, collectedAt, fn); err != nil {
+		if err := collectTALFromHome(ctx, st, uh, collectedAt); err != nil {
 			return err
 		}
 	}
@@ -112,12 +132,25 @@ func resolveTALHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	return userHomes(ctx)
 }
 
-func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time, fn func(types.Record) error) error {
-	globPattern := filepath.Join(uh.Home, talByHostDir, talGlobPattern)
-	matches, err := filepath.Glob(globPattern)
+func collectTALFromHome(ctx context.Context, st *collection.Status, uh userHome, collectedAt time.Time) error {
+	byHostDir := filepath.Join(uh.Home, talByHostDir)
+	entries, err := os.ReadDir(byHostDir)
 	if err != nil {
-		log.Debug().Err(err).Str("home", uh.Home).Str("glob", globPattern).Msg("tal_apps_relaunch: glob failed; skipping home")
-		return nil
+		if errors.Is(err, fs.ErrNotExist) {
+			log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost directory; skipping")
+			return st.Excluded("byhost_directories_excluded", byHostDir, "absent")
+		}
+		// A failed source (R2, OUT-7): source_errors and a collection_error
+		// record.
+		log.Debug().Err(err).Str("home", uh.Home).Str("dir", byHostDir).Msg("tal_apps_relaunch: cannot list ByHost directory; skipping home")
+		return st.SourceFailure(byHostDir, byHostDir, "list", err)
+	}
+	var matches []string
+	for _, entry := range entries {
+		// talGlobPattern is a valid pattern, so Match returns no error.
+		if ok, _ := filepath.Match(talGlobPattern, entry.Name()); ok {
+			matches = append(matches, filepath.Join(byHostDir, entry.Name()))
+		}
 	}
 	if len(matches) == 0 {
 		log.Debug().Str("home", uh.Home).Msg("tal_apps_relaunch: no ByHost loginwindow plist; skipping")
@@ -128,17 +161,17 @@ func collectTALFromHome(ctx context.Context, uh userHome, collectedAt time.Time,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := processTALPlist(ctx, p, uh.Username, collectedAt, fn); err != nil {
+		if err := processTALPlist(ctx, st, p, uh.Username, collectedAt); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// processTALPlist emits the records of one ByHost plist in a home. username
-// is the home's directory-service account, "" for a home with no account
-// (ACQ-6): never an account from the file owner's UID.
-func processTALPlist(ctx context.Context, plistPath, username string, collectedAt time.Time, fn func(types.Record) error) error {
+// processTALPlist emits the records of one ByHost plist in a home through
+// st. username is the home's directory-service account, "" for a home with
+// no account (ACQ-6): never an account from the file owner's UID.
+func processTALPlist(ctx context.Context, st *collection.Status, plistPath, username string, collectedAt time.Time) error {
 	log.Debug().Str("path", plistPath).Msg("tal_apps_relaunch: checking plist")
 
 	fi, err := os.Lstat(plistPath)
@@ -149,24 +182,25 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 		// a routine permission miss. Surface it as a file-record anomaly in the same
 		// family as the symlink/non-regular/oversize/decode read-failure paths below,
 		// rather than silently skipping. No stat is available, so event_time is zero
-		// and the file map carries only path + hostname.
+		// and the file object is not_observed.
 		log.Debug().Err(err).Str("path", plistPath).Msg("tal_apps_relaunch: cannot stat plist; emitting placeholder record")
 		uuid := talUUIDFromPath(plistPath)
 		fileData := map[string]any{
-			"source_type": talSourceType,
-			"record_kind": talKindFile,
-			"uuid":        uuid,
-			"file": map[string]any{
-				"path":     plistPath,
-				"hostname": cachedHostname(),
-			},
-			"entry_count": 0,
-			"plist_error": fmt.Sprintf("lstat %s: %v", plistPath, err),
+			"source_type":      talSourceType,
+			"record_kind":      talKindFile,
+			"uuid":             uuid,
+			"file":             collection.FileObjectNotObserved(plistPath),
+			"entry_count":      0,
+			"plist_error":      fmt.Sprintf("lstat %s: %v", plistPath, err),
+			"evidence_partial": true,
 		}
-		return fn(newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData))
+		return talEmitFile(st, newTALRecord(collectedAt, time.Time{}, "unknown (lstat failed)", plistPath, cachedHostname(), username, fileData), nil)
 	}
 
-	meta := buildFileMetadata(plistPath, fi)
+	// For a symbolic link, the metadata keeps the link target or the
+	// Readlink error. A link that is not the same link after the Readlink
+	// is opened_file_mismatch below.
+	meta, linkChanged := buildFileMetadataSame(plistPath, fi)
 	// This artifact is rewritten by loginwindow at every logout, so mtime marks
 	// the last time the relaunch list was captured — the forensically meaningful
 	// event here. Birth time (when the domain file was first created) is
@@ -176,44 +210,37 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 
 	uuid := talUUIDFromPath(plistPath)
 
-	// Integrity gate: reject symlinks and non-regular files (FIFOs, devices,
-	// sockets) before reading. A malicious or corrupted ByHost path could be a
-	// symlink or FIFO/device, which would cause unintended reads or a hang. This
-	// mirrors readPreferencePlist in login_hooks.go: surface the issue via
-	// integrity_issues + plist_error on the file record and skip content read
-	// (no entry records). readTALPlist's O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC open is
-	// defense-in-depth against a swap in the lstat→open window (ByHost paths are
-	// user-writable).
+	// Integrity gate (R18): TAL plists live under the user-writable
+	// ~/Library/Preferences/ByHost, and Kangal reads them as root. The read
+	// goes through safefile, as btm_login_items does: it does not follow a
+	// symbolic link, it does not open a FIFO, a device or a socket, and it
+	// reads at most one byte more than the limit. safefile checks that the
+	// entry is the entry of the Lstat above before it reads a byte, so the
+	// metadata and the content come from one file. A symbolic link or another file type gives integrity_issues
+	// and plist_error on the file record, and no entry records.
+	read := talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s changed after lstat; content not read: %w", plistPath, linkChanged)}
+	if linkChanged == nil {
+		read = classifyTALRead(plistPath, fi, safefile.ReadRegularSame)
+	}
+	raw, truncated, integrityIssues, parseErr := read.raw, read.truncated, read.integrityIssues, read.err
+	if parseErr != nil {
+		log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: plist content not read in full")
+	}
 	var parsed map[string]any
-	var raw []byte
-	var parseErr error
-	var integrityIssues []string
-	switch {
-	case fi.Mode()&os.ModeSymlink != 0:
-		integrityIssues = []string{"symbolic_link"}
-		parseErr = fmt.Errorf("plist %s is a symbolic link; content not read", plistPath)
-		log.Debug().Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: plist is a symbolic link; content not read")
-	case !fi.Mode().IsRegular():
-		integrityIssues = []string{"non_regular_file"}
-		parseErr = fmt.Errorf("plist %s is not a regular file; content not read", plistPath)
-		log.Debug().Str("path", plistPath).Str("username", username).Str("mode", fi.Mode().String()).Msg("tal_apps_relaunch: plist is not a regular file; content not read")
-	case fi.Size() > talMaxPlistBytes:
-		// Pre-check size using the already-available fi to avoid a wasted
-		// allocation when the file exceeds the cap; readTALPlist re-checks after
-		// reading as a safety net in case the file grew between stat and open.
-		parseErr = fmt.Errorf("plist %s exceeds %d bytes", plistPath, talMaxPlistBytes)
-		log.Debug().Str("path", plistPath).Str("username", username).Int64("size", fi.Size()).Int("limit", talMaxPlistBytes).Msg("tal_apps_relaunch: plist exceeds size cap; content not read")
-	default:
-		parsed, raw, parseErr = readTALPlist(plistPath, fi)
-		if parseErr != nil {
-			log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: failed to read/decode plist; entries dropped")
+	if parseErr == nil {
+		if err := plist.NewDecoder(bytes.NewReader(raw)).Decode(&parsed); err != nil {
+			parsed = nil
+			parseErr = fmt.Errorf("decode %s: %w", plistPath, err)
+			log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: failed to decode plist")
 		}
 	}
 
-	// Hash the source plist when its bytes were actually read. The integrity-gated
-	// (symlink/non-regular) and oversize paths never read bytes, so sha1 is
-	// correctly absent there; toMap emits sha1 only when meta.SHA1 is set.
-	if raw != nil {
+	// Hash the source plist when Kangal read all of its bytes. The
+	// integrity-gated (symlink/non-regular) paths never read bytes, and an
+	// oversize plist or a failed read keeps only a prefix, so sha1 is absent there; toMap
+	// emits sha1 only when meta.SHA1 is set. A plist that does not decode
+	// also returns its bytes.
+	if raw != nil && truncated == nil && !read.readFailed {
 		meta.SHA1 = sha1Sum(raw)
 	}
 
@@ -277,8 +304,23 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 	}
 	if parseErr != nil {
 		fileData["plist_error"] = parseErr.Error()
+		switch {
+		case truncated != nil:
+			safefile.AddTruncatedBytes(fileData, "plist_raw", truncated)
+		case read.readFailed:
+			addTALReadFailurePrefix(fileData, raw)
+		case parsed == nil && raw != nil:
+			// The plist does not decode, but the record keeps all of its
+			// bytes: no evidence is lost (R4).
+			fileData["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
+		case slices.Contains(integrityIssues, "symbolic_link"):
+			// A symbolic link is not followed by design. Its metadata is the
+			// evidence, so the record is complete.
+		default:
+			fileData["evidence_partial"] = true
+		}
 	}
-	if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData)); err != nil {
+	if err := talEmitFile(st, newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, fileData), integrityIssues); err != nil {
 		return err
 	}
 
@@ -310,15 +352,18 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 				"entry_parse_error": fmt.Sprintf("entry at index %d is %T, want map[string]any", i, rawEntry),
 				"entry_raw":         rawEntry,
 			}
-			if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+			if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 				return err
 			}
+			st.Add("entries_emitted", 1)
+			st.Add("malformed_entries_emitted", 1)
 			continue
 		}
 		data := buildTALEntry(entryMap, uuid, plistPath, keyName, i, fileMeta)
-		if err := fn(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
+		if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 			return err
 		}
+		st.Add("entries_emitted", 1)
 	}
 
 	log.Debug().
@@ -327,6 +372,32 @@ func processTALPlist(ctx context.Context, plistPath, username string, collectedA
 		Int("entries", len(entries)).
 		Msg("tal_apps_relaunch: collected records")
 
+	return nil
+}
+
+// talEmitFile emits one file record through st and counts it. A file record
+// with plist_error and plist_raw_base64 keeps all bytes of a plist that does
+// not decode: it counts in plist_unparsed_count (R4). Any other file record
+// with plist_error lost the entries of that plist (evidence_partial): it
+// counts in plist_errors and adds an issue. Kangal does not follow a
+// symbolic link, by design. The link counts in symlinks_excluded. It is not
+// an issue and does not set partial.
+func talEmitFile(st *collection.Status, rec types.Record, integrityIssues []string) error {
+	if err := st.Emit(rec); err != nil {
+		return err
+	}
+	st.Add("files_emitted", 1)
+	plistErr, _ := rec.Data["plist_error"].(string)
+	switch {
+	case plistErr == "":
+	case slices.Contains(integrityIssues, "symbolic_link"):
+		st.Add("symlinks_excluded", 1)
+	case rec.Data["plist_raw_base64"] != nil && rec.Data["plist_raw_truncated"] != true:
+		st.Add("plist_unparsed_count", 1)
+	default:
+		st.Add("plist_errors", 1)
+		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: plistErr, Account: rec.Username})
+	}
 	return nil
 }
 
@@ -393,75 +464,6 @@ func talInt64(v any) (int64, bool) {
 	}
 }
 
-// testHookReadTALPlistFD is set only by tests; nil in production. When non-nil
-// it is invoked with the raw fd that readTALPlist just opened, before os.NewFile
-// wraps it, so a test can inspect the fd's flags (e.g. assert FD_CLOEXEC is set
-// on the descriptor production code actually opened).
-var testHookReadTALPlistFD func(fd int)
-
-// readTALPlist decodes the plist at path into a map and returns the raw bytes
-// alongside it (so the caller can hash the source artifact). It returns
-// (map, raw, nil) on success or (nil, nil, err) on any failure; the map and err
-// are never both non-nil.
-//
-// fi is the caller's lstat result. The caller's switch already gates symlinks,
-// non-regular files, and oversize files using fi; the O_NOFOLLOW open below is
-// defense-in-depth against a TOCTOU swap in the window between that lstat and
-// this open. TAL plists live under user-writable ~/Library/Preferences/ByHost/
-// (unlike login_hooks' root-owned paths), so a same-user attacker could swap the
-// file for a symlink (read arbitrary file) or FIFO (hang) after the lstat:
-//   - O_NOFOLLOW: the kernel rejects the open if path became a symlink.
-//   - O_NONBLOCK: guards against blocking on a FIFO substituted in; it has no
-//     effect on regular file reads once fstat confirms a regular file below.
-//   - O_CLOEXEC: close-on-exec. os.OpenFile/os.Open automatically add this (Go
-//     sets FD_CLOEXEC right after the open); raw syscall.Open just passes the
-//     flags through, so when we bypass os.OpenFile we must request O_CLOEXEC
-//     ourselves or the fd is left inheritable. Without it the fd could be
-//     inherited by a child process spawned by another module running
-//     concurrently (modules run in parallel goroutines, see
-//     internal/cli/collect.go) in the window before the deferred close.
-//     O_CLOEXEC closes that fd-inheritance leak.
-//
-// The len(raw) check is a safety net for the file growing past the cap between
-// the caller's stat-based pre-check and this read.
-func readTALPlist(path string, fi os.FileInfo) (map[string]any, []byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open %s (O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC): %w", path, err)
-	}
-	if h := testHookReadTALPlistFD; h != nil {
-		h(fd)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			log.Debug().Err(cerr).Str("path", path).Msg("tal_apps_relaunch: close of plist failed")
-		}
-	}()
-
-	fst, err := f.Stat()
-	if err != nil {
-		return nil, nil, fmt.Errorf("fstat %s: %w", path, err)
-	}
-	if !fst.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("plist %s is not a regular file; content not read", path)
-	}
-
-	// Read one byte past the cap so an over-cap file is detectable.
-	raw, err := io.ReadAll(io.LimitReader(f, talMaxPlistBytes+1))
-	if err != nil {
-		return nil, nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	if len(raw) > talMaxPlistBytes {
-		return nil, nil, fmt.Errorf("plist %s exceeds %d bytes", path, talMaxPlistBytes)
-	}
-	var parsed map[string]any
-	if err := plist.NewDecoder(bytes.NewReader(raw)).Decode(&parsed); err != nil {
-		return nil, nil, fmt.Errorf("decode %s: %w", path, err)
-	}
-	return parsed, raw, nil
-}
-
 // talUUIDFromPath extracts the UUID suffix from a ByHost plist filename.
 // e.g. "com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist" -> "AABBCCDD-1234-5678-ABCD-AABBCCDDEE00"
 func talUUIDFromPath(path string) string {
@@ -474,4 +476,66 @@ func talUUIDFromPath(path string) string {
 
 func newTALRecord(collectedAt, eventTime time.Time, eventDesc, sourcePath, hostname, username string, data map[string]any) types.Record {
 	return newRecord(talModuleName, talCategory, talTool, collectedAt, eventTime, eventDesc, sourcePath, hostname, username, data)
+}
+
+// talPlistRead is the result of classifyTALRead. err is the plist_error of
+// a plist that Kangal did not read in full, or nil. readFailed reports a
+// read that failed after the open; raw then keeps the bytes read before the
+// error (R16).
+type talPlistRead struct {
+	raw             []byte
+	truncated       *safefile.TruncatedError
+	integrityIssues []string
+	err             error
+	readFailed      bool
+}
+
+// talReadFunc reads at most limit bytes of the plist at path. baseline is
+// the Lstat of the caller. Production uses safefile.ReadRegularSame.
+type talReadFunc = func(path string, baseline os.FileInfo, limit int64) ([]byte, os.FileInfo, error)
+
+// classifyTALRead reads the plist at path with read and applies the
+// integrity gate (R18). fi is the Lstat baseline of the caller. read checks
+// that the entry is the entry of fi before it reads a byte. A symbolic link
+// is excluded by design only when fi is that symbolic link. A replacement
+// is opened_file_mismatch: a symbolic link after a baseline that is not a
+// link, another symbolic link, a link that changed during the Readlink
+// (safefile.ErrLinkChanged), or a file that is not the file of fi, also
+// after a failed read. Then no byte is kept.
+func classifyTALRead(path string, fi os.FileInfo, read talReadFunc) talPlistRead {
+	raw, opened, readErr := read(path, fi, talMaxPlistBytes)
+	var notRegular *safefile.NotRegularError
+	var truncated *safefile.TruncatedError
+	errors.As(readErr, &truncated)
+	isLink := errors.As(readErr, &notRegular) && notRegular.IsSymlink() || errors.Is(readErr, syscall.ELOOP)
+	replaced := errors.Is(readErr, safefile.ErrFileChanged) || errors.Is(readErr, safefile.ErrLinkChanged) ||
+		opened != nil && !safefile.SameFile(fi, opened) || readErr == nil && opened == nil
+	switch {
+	case replaced:
+		return talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s changed between lstat and open; content not read", path)}
+	case isLink && fi.Mode()&os.ModeSymlink != 0:
+		return talPlistRead{integrityIssues: []string{"symbolic_link"}, err: fmt.Errorf("plist %s is a symbolic link; content not read", path)}
+	case isLink:
+		return talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s became a symbolic link after lstat; content not read", path)}
+	case errors.As(readErr, &notRegular):
+		return talPlistRead{integrityIssues: []string{"non_regular_file"}, err: fmt.Errorf("plist %s is not a regular file; content not read", path)}
+	case truncated != nil:
+		// The record keeps the bytes read up to the limit (never drop
+		// data), and marks the missing tail (R11).
+		return talPlistRead{raw: raw, truncated: truncated, err: truncated}
+	case readErr != nil:
+		return talPlistRead{raw: raw, err: fmt.Errorf("read %s: %w", path, readErr), readFailed: true}
+	}
+	return talPlistRead{raw: raw}
+}
+
+// addTALReadFailurePrefix keeps on fileData the bytes that Kangal read
+// before a read error (R16). The content is not complete, so
+// evidence_partial is true.
+func addTALReadFailurePrefix(fileData map[string]any, raw []byte) {
+	if len(raw) > 0 {
+		safefile.AddUnparsedBytes(fileData, "plist_raw", raw, nil)
+		fileData["plist_raw_truncated"] = true
+	}
+	fileData["evidence_partial"] = true
 }

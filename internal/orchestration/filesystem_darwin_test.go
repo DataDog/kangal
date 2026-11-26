@@ -128,11 +128,12 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEConsumers(t *testing.T) {
 		if result.summary.PrunedDirectories != 3 {
 			t.Errorf("%s pruned directories = %d, want 3", name, result.summary.PrunedDirectories)
 		}
-		if result.summary.SymlinksNotFollowed != 2 {
-			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksNotFollowed)
+		if result.summary.SymlinksExcluded != 2 {
+			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksExcluded)
 		}
-		if result.summary.IssueCount != 2 || result.summary.IssuesTruncated {
-			t.Errorf("%s issue summary = %+v, want two retained issues", name, result.summary)
+		// An excluded symlink is a counter, not an issue.
+		if result.summary.IssueCount != 0 || len(result.summary.Issues) != 0 || result.summary.IssuesTruncated {
+			t.Errorf("%s issue summary = %+v, want no issues", name, result.summary)
 		}
 		if !slices.Equal(result.summary.Roots, []string{root}) {
 			t.Errorf("%s roots = %v, want %v", name, result.summary.Roots, []string{root})
@@ -253,11 +254,11 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 			t.Errorf("IDE candidate %q interests = %v", candidate.Path(), got)
 		}
 	}
-	if npm.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("npm symlinks not followed = %d, want 1", npm.summary.SymlinksNotFollowed)
+	if npm.summary.SymlinksExcluded != 1 {
+		t.Errorf("npm symlinks not followed = %d, want 1", npm.summary.SymlinksExcluded)
 	}
-	if ide.summary.SymlinksNotFollowed != 0 {
-		t.Errorf("IDE symlinks not followed = %d, want 0 below its pruned node_modules", ide.summary.SymlinksNotFollowed)
+	if ide.summary.SymlinksExcluded != 0 {
+		t.Errorf("IDE symlinks not followed = %d, want 0 below its pruned node_modules", ide.summary.SymlinksExcluded)
 	}
 }
 
@@ -892,8 +893,8 @@ func TestFilesystemSourceRoutesNonDirectoryNPMScopeWithoutFollowingTarget(t *tes
 	if brokenCandidate.Path() == "" || brokenCandidate.Type().IsDir() || brokenCandidate.Type()&fs.ModeSymlink != 0 {
 		t.Errorf("non-directory scope candidate = %+v", brokenCandidate)
 	}
-	if got.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("symlinks not followed = %d, want one", got.summary.SymlinksNotFollowed)
+	if got.summary.SymlinksExcluded != 1 {
+		t.Errorf("symlinks not followed = %d, want one", got.summary.SymlinksExcluded)
 	}
 	for _, path := range visited {
 		if path == targetScope || strings.HasPrefix(path, targetScope+string(filepath.Separator)) ||
@@ -992,6 +993,31 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 	}
 }
 
+const filesystemNPMGOPATHChildEnv = "KANGAL_TEST_NPM_GOPATH_CHILD"
+
+// The analyst's GOPATH (passed by sudo -E) must not prune the npm walk (pitfall C1).
+// The test runs in a child process so that package initialization sees GOPATH.
+func TestFilesystemNPMIgnoresGOPATH(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "Users", "alice")
+	gopath := filepath.Join(root, "src", "monorepo")
+	if os.Getenv(filesystemNPMGOPATHChildEnv) == "1" {
+		path := filepath.Join(os.Getenv("GOPATH"), "pkg", "web", "node_modules")
+		if !filesystemNPMPathReachable(root, path, true) {
+			t.Errorf("GOPATH=%s: %s is pruned; the environment must not change the npm walk", os.Getenv("GOPATH"), path)
+		}
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestFilesystemNPMIgnoresGOPATH$", "-test.v")
+	cmd.Env = append(os.Environ(), "GOPATH="+gopath, filesystemNPMGOPATHChildEnv+"=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child process with GOPATH=%s: %v\n%s", gopath, err, output)
+	}
+}
+
 func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 	root := filepath.Join(string(filepath.Separator), "Users", "analyst")
 	tests := []struct {
@@ -1020,6 +1046,8 @@ func TestFilesystemNPMMatchingAndPruning(t *testing.T) {
 		{name: "config local directory retained", path: filepath.Join(root, ".config"), entryType: fs.ModeDir, descend: true},
 		{name: "library pruned", path: filepath.Join(root, "Library"), entryType: fs.ModeDir},
 		{name: "Go package cache pruned", path: filepath.Join(root, "go", "pkg"), entryType: fs.ModeDir},
+		{name: "project pkg directory descends", path: filepath.Join(root, "src", "monorepo", "pkg"), entryType: fs.ModeDir, descend: true},
+		{name: "node_modules below a project pkg directory", path: filepath.Join(root, "src", "monorepo", "pkg", "web", "node_modules"), entryType: fs.ModeDir, match: true, descend: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1087,8 +1115,51 @@ func TestFilesystemPrepareDoesNotDiscoverOrWalk(t *testing.T) {
 	}
 }
 
-func TestFilesystemPrepareFailureReturnsTypedErrorAndSummary(t *testing.T) {
-	source, handles, err := newFilesystemSource(
+// TestFilesystemPrepareCancellationIsNotSourceFailure covers R12: a Prepare
+// that fails only because the caller or collection context is cancelled
+// returns the cancellation. It is not a prepare-phase source error and it
+// sends no terminal summary with a PrepareError.
+func TestFilesystemPrepareCancellationIsNotSourceFailure(t *testing.T) {
+	newSource := func(t *testing.T, ctx context.Context) *filesystemSource {
+		t.Helper()
+		source, _, err := newFilesystemSource(
+			ctx,
+			filesystemTestRequest("ide_automation"),
+			func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
+			filesystemTestWalkDir,
+			2,
+			2,
+		)
+		if err != nil {
+			t.Fatalf("newFilesystemSource() error = %v", err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		return source
+	}
+	prepareCause := errors.New("prepare canceled")
+
+	t.Run("caller context cancelled", func(t *testing.T) {
+		source := newSource(t, t.Context())
+		prepareCtx, cancel := context.WithCancelCause(t.Context())
+		cancel(prepareCause)
+		err := source.Prepare(prepareCtx)
+		assertFilesystemPrepareCancelled(t, source, err, prepareCause)
+	})
+
+	t.Run("collection context cancelled", func(t *testing.T) {
+		collectionCtx, cancel := context.WithCancelCause(t.Context())
+		source := newSource(t, collectionCtx)
+		cancel(prepareCause)
+		err := source.Prepare(t.Context())
+		assertFilesystemPrepareCancelled(t, source, err, prepareCause)
+	})
+}
+
+// TestFilesystemPrepareOnReleasedSourceIsSourceFailure is the regression guard
+// for a real prepare failure: the collection is live, but every consumer was
+// released before Prepare.
+func TestFilesystemPrepareOnReleasedSourceIsSourceFailure(t *testing.T) {
+	source, _, err := newFilesystemSource(
 		t.Context(),
 		filesystemTestRequest("ide_automation"),
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
@@ -1100,23 +1171,32 @@ func TestFilesystemPrepareFailureReturnsTypedErrorAndSummary(t *testing.T) {
 		t.Fatalf("newFilesystemSource() error = %v", err)
 	}
 	t.Cleanup(func() { _ = source.Close() })
-
-	prepareCtx, cancel := context.WithCancelCause(t.Context())
-	prepareCause := errors.New("prepare canceled")
-	cancel(prepareCause)
-	err = source.Prepare(prepareCtx)
+	source.Release("ide_automation")
+	err = source.Prepare(t.Context())
 	var sourceErr *collection.FilesystemSourceError
-	if !errors.As(err, &sourceErr) || sourceErr.Phase != collection.FilesystemErrorPrepare || !errors.Is(err, prepareCause) {
-		t.Fatalf("Prepare() error = %T %v, want typed prepare error wrapping cause", err, err)
+	if !errors.As(err, &sourceErr) || sourceErr.Phase != collection.FilesystemErrorPrepare || !errors.Is(err, errFilesystemLastRelease) {
+		t.Fatalf("Prepare() error = %T %v, want typed prepare error wrapping the last-release cause", err, err)
 	}
+}
 
-	result := consumeFilesystem(t, handles["ide_automation"])
-	got := receiveFilesystemResult(t, result)
-	if got.err != nil {
-		t.Fatalf("Consume() error = %v", got.err)
+func assertFilesystemPrepareCancelled(t *testing.T, source *filesystemSource, err, cause error) {
+	t.Helper()
+	var sourceErr *collection.FilesystemSourceError
+	if errors.As(err, &sourceErr) {
+		t.Fatalf("Prepare() error = %v, want the cancellation, not a source error", err)
 	}
-	if got.summary.PrepareError == "" || got.summary.QueueCapacity != 2 {
-		t.Errorf("prepare summary = %+v", got.summary)
+	if !errors.Is(err, cause) {
+		t.Fatalf("Prepare() error = %v, want cause %v", err, cause)
+	}
+	for _, consumer := range source.consumers {
+		select {
+		case delivery := <-consumer.queue:
+			if delivery.terminal && delivery.summary.PrepareError != "" {
+				t.Fatalf("consumer %s terminal summary PrepareError = %q after cancellation, want none",
+					consumer.moduleName, delivery.summary.PrepareError)
+			}
+		default:
+		}
 	}
 }
 
@@ -1308,34 +1388,19 @@ func TestFilesystemWalkIssuesRespectConsumerPruning(t *testing.T) {
 	}
 }
 
-func TestFilesystemIssueRetentionPrioritizesNonSymlinkFailures(t *testing.T) {
+func TestFilesystemIssueRetentionKeepsHead(t *testing.T) {
 	consumer := &filesystemConsumer{}
 	source := &filesystemSource{issueLimit: 2}
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/first-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/second-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind:  collection.FilesystemIssueWalk,
-		Path:  "/unreadable",
-		Error: fs.ErrPermission.Error(),
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind: collection.FilesystemIssueSymlinkNotFollowed,
-		Path: "/later-link",
-	}, nil, false)
-	source.addIssue(consumer, collection.FilesystemIssue{
-		Kind:  collection.FilesystemIssueStat,
-		Path:  "/missing",
-		Error: fs.ErrNotExist.Error(),
-	}, nil, false)
+	for _, issue := range []collection.FilesystemIssue{
+		{Kind: collection.FilesystemIssueWalk, Path: "/unreadable", Error: fs.ErrPermission.Error()},
+		{Kind: collection.FilesystemIssueStat, Path: "/missing", Error: fs.ErrNotExist.Error()},
+		{Kind: collection.FilesystemIssueReadlink, Path: "/later", Error: fs.ErrNotExist.Error()},
+	} {
+		source.addIssue(consumer, issue, nil, false)
+	}
 
-	if consumer.stats.issueCount != 5 {
-		t.Errorf("issue count = %d, want 5", consumer.stats.issueCount)
+	if consumer.stats.issueCount != 3 {
+		t.Errorf("issue count = %d, want 3", consumer.stats.issueCount)
 	}
 	if len(consumer.stats.issues) != 2 {
 		t.Fatalf("retained issue count = %d, want 2", len(consumer.stats.issues))
@@ -1389,7 +1454,7 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 			return fn(missing, filesystemTestDirEntry{name: "tasks.json", typeMode: fs.ModeSymlink}, nil)
 		},
 		2,
-		2,
+		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1413,11 +1478,16 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 	if candidate.ObservationError() == "" || candidate.Type()&fs.ModeSymlink == 0 {
 		t.Errorf("candidate = type %v observation error %q", candidate.Type(), candidate.ObservationError())
 	}
-	if got.summary.IssueCount != 3 || len(got.summary.Issues) != 2 || !got.summary.IssuesTruncated {
-		t.Errorf("issue summary = %+v, want 3 exact and 2 retained", got.summary)
+	for _, issue := range got.summary.Issues {
+		if issue.Kind == "symlink_not_followed" {
+			t.Errorf("issue = %+v, want no issue for an excluded symlink", issue)
+		}
 	}
-	if got.summary.SymlinksNotFollowed != 1 {
-		t.Errorf("symlinks not followed = %d, want 1", got.summary.SymlinksNotFollowed)
+	if got.summary.IssueCount != 2 || len(got.summary.Issues) != 1 || !got.summary.IssuesTruncated {
+		t.Errorf("issue summary = %+v, want 2 exact and 1 retained", got.summary)
+	}
+	if got.summary.SymlinksExcluded != 1 {
+		t.Errorf("symlinks not followed = %d, want 1", got.summary.SymlinksExcluded)
 	}
 }
 

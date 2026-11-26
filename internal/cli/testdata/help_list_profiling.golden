@@ -1,0 +1,34 @@
+List the groups, the categories and the modules.
+Give a group, category or module name to see its details.
+
+Usage:
+  kangal list [name] [flags]
+
+Examples:
+  # Show all groups, categories and modules
+  kangal list
+
+  # Show the modules of the triage group
+  kangal list triage
+
+  # Show the modules of browser/chrome; chrome is its short name
+  kangal list chrome
+
+  # Show the full description of a module
+  kangal list fsevents
+
+Flags:
+  -h, --help   show help for list
+
+Global Flags:
+      --blockprofile string   write a goroutine blocking profile to this
+                              file (profiling build only)
+      --cpuprofile string     write a CPU profile to this file (profiling
+                              build only)
+      --memprofile string     write a cumulative allocation profile to
+                              this file (profiling build only)
+      --mutexprofile string   write a mutex contention profile to this
+                              file (profiling build only)
+      --trace string          write a Go runtime execution trace to this
+                              file (profiling build only)
+  -v, --verbose               also print debug logs on stderr

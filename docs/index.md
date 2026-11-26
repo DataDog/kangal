@@ -62,27 +62,6 @@ Errors in individual modules are logged verbosely with structured fields at ever
 - Gzip-compressed JSONL records to a timestamped directory or single file, with optional plain JSONL file output and plain JSONL TCP streaming
 - Designed for macOS; modules can be guarded with `//go:build darwin`
 
-## Record schema
-
-Module records use this schema. Kangal does not include `source_path` when a record has no source path. Kangal always includes all other schema fields.
-
-| Field | Description |
-|---|---|
-| `module` | Name of the module that produced the record (e.g. `safari_history`) |
-| `category` | Module category — top-level package under `internal/modules/`. Currently one of: `activity`, `ai`, `apps`, `browser`, `cloud`, `communication`, `edr`, `execution`, `filesystem`, `identity`, `logs`, `network`, `packages`, `system`. Sub-categories (`apps/ide`, `browser/chrome`, `browser/safari`) also resolve as groups via `kangal collect -m`. |
-| `collection_id` | ID for the collection run, shared across all records in a single execution. Kangal generates a UUID v4 by default, or uses the exact value supplied with `--collection-id`. |
-| `hostname` | Hostname of the machine where collection ran |
-| `username` | User account the artifact belongs to |
-| `collected` | UTC timestamp of when the record was collected |
-| `event_time` | The most forensically accurate timestamp for the artifact event |
-| `event_time_desc` | Documents exactly which source field `event_time` was derived from (e.g. `"download finished time"`, `"artifact file mtime"`) |
-| `source_path` | Path of the source artifact. Kangal does not include this field when a record has no source path. |
-| `tool` | Always `kangal`. Distinguishes Kangal records from other tools in the same pipeline. |
-| `tool_version` | Git hash derived version of the binary used |
-| `data` | All parsed artifact fields in a verbose, lossless representation |
-
-The `event_time_desc` field is a first-class part of the schema — analysts should never have to guess what a timestamp means or trace it back to source code.
-
 ## Out of scope
 
 Kangal is scoped to artifact collection and parsing. The following are explicitly out of scope:
@@ -92,128 +71,16 @@ Kangal is scoped to artifact collection and parsing. The following are explicitl
 - SIEM integration, we use Datadog Agent for this.
 - Event interpretation — Kangal does not assign event names or make analytical conclusions
 
-## Quick start
+## Start here
 
-- Collect browser artifacts (creates organized directory structure):
-
-```bash
-kangal collect -m browser
-# Creates: 20251113-143022-kangal/browser/*.json.gz
-```
-
-- Collect specific modules to organized output:
-
-```bash
-kangal collect -m safari_history,safari_downloads
-# Creates: 20251113-143022-kangal/browser/safari-history.json.gz
-#          20251113-143022-kangal/browser/safari-downloads.json.gz
-```
-
-- Collect to one gzip-compressed file:
-
-```bash
-kangal collect -m safari_history --out output.json.gz
-```
-
-File output is gzip-compressed by default. Use a `.json.gz` extension so other
-tools can identify the content. Use `--no-compression` for plain JSONL:
-
-```bash
-kangal collect -m safari_history --no-compression --out output.json
-```
-
-- Stream results as JSONL over TCP (for ingestion/testing):
-
-```bash
-kangal collect -m npm_packages --tcp 9000
-```
-
-- Show results as pretty JSON in terminal:
-
-```bash
-kangal show npm_packages
-```
-
-- Collect all modules in a group:
-
-```bash
-kangal collect -m system
-```
-
-- Correlate a collection with an external case or orchestration run:
-
-```bash
-kangal collect -m browser --collection-id incident-2026-08-06
-```
-
-`--collection-id` accepts any non-empty string and preserves it verbatim in
-records and logs. If the flag is omitted or empty, Kangal generates a UUID v4.
-Callers that set the value are responsible for its uniqueness.
-
-`collect` runs up to 8 module `Stream` calls concurrently by default. Use
-`--concurrency N` to choose another positive limit, or `--concurrency 0` for an
-unlimited module count. Consumers of a shared live filesystem or Unified Log
-provider are admitted as a complete cohort. Each module uses one ordinary slot,
-while pending modules use none. If a positive limit is smaller than the selected
-cohort, planning fails before collection starts. Each selected live source has
-one named orchestrator-owned coordinator, and those coordinators do not consume
-module slots. The filesystem coordinator owns four directory readers; it joins
-them before returning. Each reader has a 64 KiB bulk buffer, and a shared cache
-retains up to 16 parent directory descriptors. One module can declare the filesystem or Unified Log as its blocking live
-source, but not both. Different modules in one collection can use the two
-sources, which remain separate cohorts. Lazy SHA-1, code-signing, notarization,
-and bundle services can coexist with the module's live source and do not create
-another cohort.
-
-See [planning and validation](ARCHITECTURE.md#planning-and-validation), then
-use the separate execution views for
-[module scheduling](ARCHITECTURE.md#runtime-scheduling-and-concurrency),
-[shared-resource data flow](ARCHITECTURE.md#shared-resource-data-flow),
-the concrete
-[shared Darwin filesystem flow](ARCHITECTURE.md#shared-darwin-filesystem-walker),
-the concrete
-[shared Unified Log flow](ARCHITECTURE.md#shared-unified-log-provider),
-the focused
-[file identity and SHA-1 enrichment flow](ARCHITECTURE.md#file-identity-and-sha-1-enrichment),
-the separate
-[lazy artifact enrichment flows](ARCHITECTURE.md#code-signing-notarization-and-bundle-enrichment),
-and
-[`collect` record output](ARCHITECTURE.md#record-output-during-execution).
-
-```bash
-kangal collect -m all --concurrency 4
-```
-
-!!! warning "The `all` group includes the filesystem timeline"
-    `filesystem_timeline` scans the live startup-disk namespace and emits one
-    metadata record per observed path. A host can produce millions of records
-    and multiple gigabytes of output. Use an output target with enough free
-    space, and use root plus Full Disk Access when complete coverage matters.
-
-## Output destinations
-
-Records are always line-delimited JSON (JSONL) before transport encoding. File
-output is gzip-compressed by default. The destination is chosen by these flags:
-
-- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category (default)
-- `--out <path>`: one gzip-compressed JSONL file
-- `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
-- `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
-
-`--tcp` takes precedence over `--out`. Compression options do not affect TCP.
-
-Kangal keeps each collected JSON event at or below 920 KiB, including its newline.
-See [large output records](ARCHITECTURE.md#large-output-records) for chunk fields and reassembly steps.
-
-## Permissions
-
-Some modules (e.g., Safari databases, TCC‑protected locations) may require Full Disk Access. 
-
-## Learn more
-
-- [Contributing](CONTRIBUTING.md) — build, test, and add new modules
-- [Architecture](ARCHITECTURE.md) — planning, bounded runtime streaming,
-  verified file enrichment, concurrency, and output strategies
+- [Quick start](guide/quick-start.md): collect evidence with Kangal.
+- [Modules and groups](guide/modules-and-groups.md): select the modules to run.
+- [Output](guide/output.md): choose where Kangal writes records.
+- [Record schema](output/record-schema.md): read the records.
+- [Status record](output/status-record.md): find if a module collected all evidence.
+- [Contributing](CONTRIBUTING.md): build, test, and add new modules.
+- [Architecture](ARCHITECTURE.md): planning, bounded runtime streaming,
+  verified file enrichment and concurrency.
 
 Browse available modules from the left sidebar.
 

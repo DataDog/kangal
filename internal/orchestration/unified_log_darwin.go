@@ -207,6 +207,7 @@ func (h *unifiedLogHandle) consume(ctx context.Context, fn func(collection.Unifi
 }
 
 type unifiedLogSource struct {
+	progress       atomic.Int64 // lines read so far, for the progress display
 	ctx            context.Context
 	cancel         context.CancelCauseFunc
 	query          collection.UnifiedLogQuery
@@ -436,7 +437,16 @@ func (s *unifiedLogSource) Prepare(ctx context.Context) error {
 	s.prepared = true
 	s.mu.Unlock()
 
-	if err := errors.Join(ctx.Err(), s.ctx.Err()); err != nil {
+	// A Prepare that fails only because the caller or the collection context
+	// is cancelled is not a source failure (R12). Return the cancellation,
+	// not a PrepareError.
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, errUnifiedLogLastRelease) {
+		return cause
+	}
+	if err := s.ctx.Err(); err != nil {
 		summary := collection.UnifiedLogSummary{
 			QueueCapacity: cap(s.consumers[0].queue),
 			PrepareError:  err.Error(),
@@ -479,6 +489,11 @@ func (s *unifiedLogSource) Run(ctx context.Context) (returnErr error) {
 		if cause := context.Cause(ctx); cause != nil {
 			return cause
 		}
+		// A start that fails only because the collection was cancelled is not
+		// a source failure (R12). Return the cancellation, not a StartError.
+		if s.cancelledByCollection(err) {
+			return context.Cause(s.ctx)
+		}
 		// Release can cancel the source after the initial consumer check but
 		// before the process starts. This is a successful last-detach stop, not
 		// an infrastructure start failure.
@@ -520,9 +535,14 @@ func (s *unifiedLogSource) Run(ctx context.Context) (returnErr error) {
 	lastRelease := s.noConsumers() && errors.Is(processCause, errUnifiedLogLastRelease)
 	releaseOwnedRead := lastRelease && (readErr == nil || errors.Is(readErr, errUnifiedLogLastRelease) || errors.Is(readErr, context.Canceled))
 	releaseOwnedWait := lastRelease && (waitErr == nil || errors.Is(waitErr, errUnifiedLogLastRelease))
+	// A read or wait that fails only because the collection was cancelled (for
+	// example the stopped process reports "signal: killed") is not a source
+	// failure (R12). An independent failure stays a source error.
+	cancelOwnedRead := s.cancelledByCollection(readErr)
+	cancelOwnedWait := s.cancelledByCollection(waitErr)
 
 	var sourceErrs []error
-	if readErr != nil && !releaseOwnedRead {
+	if readErr != nil && !releaseOwnedRead && !cancelOwnedRead {
 		wrapped := fmt.Errorf("reading %s output: %w", unifiedLogBinary, readErr)
 		summary.ReadError = wrapped.Error()
 		sourceErrs = append(sourceErrs, &collection.UnifiedLogSourceError{
@@ -530,7 +550,7 @@ func (s *unifiedLogSource) Run(ctx context.Context) (returnErr error) {
 			Err:   wrapped,
 		})
 	}
-	if waitErr != nil && !releaseOwnedWait {
+	if waitErr != nil && !releaseOwnedWait && !cancelOwnedWait {
 		wrapped := fmt.Errorf("waiting for %s: %w", unifiedLogBinary, waitErr)
 		summary.WaitError = wrapped.Error()
 		sourceErrs = append(sourceErrs, &collection.UnifiedLogSourceError{
@@ -558,6 +578,17 @@ func (s *unifiedLogSource) Run(ctx context.Context) (returnErr error) {
 	return joinUnifiedLogSourceErrors(sourceErrs)
 }
 
+// cancelledByCollection reports whether err is caused only by the
+// cancellation of the source context by the collection or the Run caller. A
+// last release also cancels the source context; the release checks in Run own
+// that case, so it is not a collection cancellation here.
+func (s *unifiedLogSource) cancelledByCollection(err error) bool {
+	if errors.Is(context.Cause(s.ctx), errUnifiedLogLastRelease) {
+		return false
+	}
+	return collection.CancelledFailure(s.ctx, err)
+}
+
 func joinUnifiedLogSourceErrors(errs []error) error {
 	switch len(errs) {
 	case 0:
@@ -569,6 +600,9 @@ func joinUnifiedLogSourceErrors(errs []error) error {
 	}
 }
 
+// Progress returns the number of log lines read so far.
+func (s *unifiedLogSource) Progress() int64 { return s.progress.Load() }
+
 func (s *unifiedLogSource) readAndRoute(ctx context.Context, stdout io.Reader) (collection.UnifiedLogSummary, error) {
 	summary := collection.UnifiedLogSummary{}
 	reader := bufio.NewReaderSize(stdout, 64<<10)
@@ -579,6 +613,7 @@ func (s *unifiedLogSource) readAndRoute(ctx context.Context, stdout io.Reader) (
 		}
 		if line.present {
 			summary.SourceLines++
+			s.progress.Add(1)
 			item, fields, itemErr := newUnifiedLogItem(line)
 			if itemErr != nil {
 				return summary, itemErr

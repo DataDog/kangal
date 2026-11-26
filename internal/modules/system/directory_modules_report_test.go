@@ -41,8 +41,16 @@ func TestDirectoryReportRawSnapshotAndErrors(t *testing.T) {
 			if err != nil || string(bytes) != raw || out["stream_sha1"] != sha1Sum([]byte(raw)) || out["stream_length"] != int64(len(raw)) || out["truncated"] != false || out["capture_completed"] != true {
 				t.Fatalf("raw evidence=%v", out)
 			}
-			if data["partial"] != fail || data["command_metadata"] == nil || data["finished_at"] == nil {
+			if data["evidence_partial"] != fail || data["command_file"] == nil || data["finished_at"] == nil {
 				t.Fatalf("report=%v", data)
+			}
+			if _, old := data["command_metadata"]; old {
+				t.Fatal("report has the old key command_metadata")
+			}
+			command := data["command_file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "command_file", command)
+			if command["path"] != "/usr/bin/odutil" || command["source"] != "fstat" || command["object_type"] != "regular" {
+				t.Fatalf("command_file=%v", command)
 			}
 			if fail && (data["exit_code"] != -1 || len(data["errors"].([]string)) == 0) {
 				t.Fatal("failed command hidden")
@@ -64,7 +72,7 @@ func TestDirectoryReportCombinedBoundAndWholeHashes(t *testing.T) {
 		return err
 	})
 	out, diagnostic := data["stdout"].(map[string]any), data["stderr"].(map[string]any)
-	if out["retained_length"].(int)+diagnostic["retained_length"].(int) != directoryReportLimit || diagnostic["retained_length"] != 4 || diagnostic["stream_length"] != int64(1024) || diagnostic["stream_sha1"] != sha1Sum([]byte(last)) || diagnostic["truncated"] != true || data["partial"] != true {
+	if out["retained_length"].(int)+diagnostic["retained_length"].(int) != directoryReportLimit || diagnostic["retained_length"] != 4 || diagnostic["stream_length"] != int64(1024) || diagnostic["stream_sha1"] != sha1Sum([]byte(last)) || diagnostic["truncated"] != true || data["evidence_partial"] != true {
 		t.Fatal("combined prefix/hash limit failed")
 	}
 }
@@ -73,7 +81,7 @@ func TestDirectoryReportCancellation(t *testing.T) {
 	cancel()
 	called := false
 	data := collectDirectoryReport(ctx, func(context.Context, io.Writer, io.Writer) error { called = true; return nil })
-	if called || data["partial"] != true || data["stdout"] != nil {
+	if called || data["evidence_partial"] != true || data["stdout"] != nil {
 		t.Fatal("pre-cancelled command ran")
 	}
 	ctx, cancel = context.WithCancel(t.Context())
@@ -83,7 +91,7 @@ func TestDirectoryReportCancellation(t *testing.T) {
 		cancel()
 		return err
 	})
-	if data["partial"] != true || data["stdout"].(map[string]any)["capture_completed"] != false || len(data["errors"].([]string)) == 0 {
+	if data["evidence_partial"] != true || data["stdout"].(map[string]any)["capture_completed"] != false || len(data["errors"].([]string)) == 0 {
 		t.Fatal("interrupted stream appears complete")
 	}
 }

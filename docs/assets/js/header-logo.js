@@ -82,8 +82,8 @@ document.addEventListener("DOMContentLoaded", function () {
   var iconUrl = fav && fav.href ? fav.href : "kangal.png";
   img.src = iconUrl;
   img.alt = "Kangal";
-  img.width = 24;
-  img.height = 24;
+  // No width/height attributes: header-logo.css sets the height and the
+  // image keeps its own (non-square) ratio.
   img.style.marginRight = "6px";
   img.style.verticalAlign = "middle";
   img.setAttribute("data-kangal-logo", "");

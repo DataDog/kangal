@@ -1,6 +1,3 @@
----
-alpha: true
----
 # Chrome Cookies
 
 **Category**: Browser<br>
@@ -14,7 +11,7 @@ alpha: true
 
 Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
 **Source code**: `internal/modules/browser/chrome/cookies.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -42,14 +39,32 @@ Chrome enforces uniqueness on the following combination of columns:[^1][^5]
 (host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port)
 ```
 
-This means two cookies with identical `name` and `host_key` can coexist if they differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
+Thus two cookies with identical `name` and `host_key` can coexist. They can differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
 
 ## Record kinds
 
 ### Cookie rows
 
-One record contains one readable cookie row and `data.chrome_profile`. The module
-does not add `record_kind`, status records, or error records.
+One record contains one readable cookie row and `data.chrome_profile`. A cookie
+row has no `record_kind` field.
+
+### `collection_error`
+
+One record for each source that failed. A failed source is a Chrome directory
+or a `Preferences` file that discovery could not read. It can also be a cookie
+database that Kangal could not stat, copy, open or query.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. Kangal does not follow
+profile symlinks, so the profile is out of scope by design. There is also one
+record for each artifact path that is a symbolic link: a cookie database or one of its `-wal`, `-shm` and `-journal` sidecars. Refer to
+[`excluded_entry` records](#excluded_entry-records) in the field reference.
+
+### `collection_status`
+
+The last record of the module. Refer to
+[`collection_status`](#collection_status_1) in the field reference.
 
 ## Data formatting
 
@@ -73,19 +88,24 @@ The collector applies special formatting to certain data types:
 
 **Cookie rows collection conditions**
 
-One record contains one readable cookie row and `data.chrome_profile`. The module
-does not add `record_kind`, status records, or error records. Collection is best
-effort. Source discovery, file copy, database open, schema, and query failures can
-skip a source. A row scan failure skips that row. A return without an error or empty
-output does not prove full coverage or an empty cookie database. Inspect the
-logs for available diagnostics; some source checks have no log message.
+One record contains one readable cookie row and `data.chrome_profile`.
+Collection is best effort. A failed source becomes a `collection_error` record,
+and collection continues with the next source. An absent database counts in
+`artifacts_excluded`. A database without a usable `cookies` table becomes a
+source issue of kind `unsupported_schema`. A row that cannot be scanned counts
+in `row_scan_errors`. When evidence is missing, the status record has
+`partial: true`. Empty output with `partial: false` does not prove an empty
+cookie database: a profile outside the search paths is not read.
 
-Profile discovery requires a `Preferences` file in a standard browser directory.
-Unreadable browser roots and linked profile directories can be skipped. Custom
-profile paths are outside this search. Database and sidecar copies are sequential,
-not an atomic snapshot. A sidecar copy can fail while the main database stays
-readable. These records alone do not show a person visited a host or that a
-cookie gives access to a session.
+Profile discovery requires a `Preferences` entry in a standard browser directory.
+A symbolic link at `Preferences` also marks a profile, also when its target
+does not exist.
+An unreadable browser root becomes a `collection_error` record. A linked
+profile directory becomes an `excluded_entry` record. Custom
+profile paths are outside this search. These records alone do not show a person
+visited a host or that a cookie gives access to a session.
+
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available for this page. The field
 reference below uses the module source. No current live provenance record is available for these examples.
@@ -165,7 +185,7 @@ A NULL BLOB has null `hex` and `base64` members and length zero. The cookie
 BLOB object has no `value` member. Empty strings stay empty; a nonempty string
 of five or fewer code points receives the `*****` suffix.
 
-The query requires `creation_utc` and valid unquoted SQL column identifiers. Schema changes can cause a query to fail.
+The query requires `creation_utc`. Kangal quotes each column name, so it keeps a column with an unusual name. Schema changes can cause a query to fail.
 
 ### `data.cookie_db`
 
@@ -240,7 +260,7 @@ The domain to which the cookie is scoped. May be prefixed with a dot (e.g., `.ex
 
 **Source:** Cookies - `cookies.top_frame_site_key`
 
-The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie and will only be sent when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
+The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie. Chrome sends it only when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
 
 ### `data.name`
 
@@ -265,9 +285,9 @@ Plaintext cookie value. Empty for cookies whose value has been encrypted by Chro
 
 **Source:** Cookies - `cookies.encrypted_value`
 
-AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: `hex` and `base64` are truncated to the first 5 characters followed by `*****`; `length` reflects the full original size.
+AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: Kangal cuts `hex` and `base64` to the first 5 characters, followed by `*****`. `length` shows the full original size.
 
-> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob format is: a 3-byte ASCII version prefix (`v10` or `v11`), followed by a 12-byte random nonce, the ciphertext, and a 16-byte GCM authentication tag. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
+> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob starts with a 3-byte ASCII version prefix (`v10` or `v11`). A 12-byte random nonce, the ciphertext and a 16-byte GCM authentication tag follow it. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
 
 ### `data.path`
 
@@ -337,7 +357,7 @@ Integer encoding the `SameSite` attribute. Exported as a structured enum object.
 
 | Value | `decoded` | Description |
 |-------|-----------|-------------|
-| -1 | `unspecified` | No `SameSite` attribute set. Treated as `Lax` by Chrome 80+, with one exception: for the first 2 minutes after creation the cookie is also sent on unsafe top-level cross-site requests (the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`).[^2] |
+| -1 | `unspecified` | No `SameSite` attribute set. Chrome 80+ treats it as `Lax`, with one exception. For the first 2 minutes after creation, Chrome also sends the cookie on unsafe top-level cross-site requests.[^2] This is the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`. |
 | 0 | `none` | Sent on all requests including cross-site. Requires `Secure` attribute (enforced by `NONLEGACY` access semantics).[^2] |
 | 1 | `lax` | Sent on same-site requests and safe top-level cross-site navigations (GET). Not sent on cross-site subrequests. |
 | 2 | `strict` | Only sent on same-site requests. Never sent cross-site, even on top-level navigations. |
@@ -386,7 +406,7 @@ Integer encoding how the cookie was last set or updated. Exported as a structure
 
 **Source:** Cookies - `cookies.has_cross_site_ancestor`
 
-Integer boolean (1/0). Indicates whether the cookie was set in a context where there was a cross-site ancestor frame in the frame tree at the time the cookie was created.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
+Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor frame when the cookie was set.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
 
 ### `event_time`
 
@@ -516,6 +536,68 @@ Known label or `unknown(N)`
 
 Known label or `unknown(N)`
 
+### `collection_error` records
+
+One record for each source that failed. The record has the shape of the
+shared [`collection_error` record](../../output/status-record.md).
+`source_path`, `data.source` and `data.path` are the path of the failed
+source. The status record has a `source_errors` entry under the same path.
+The record has no `username` and no `chrome_profile`: the path identifies the
+profile.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | Path of the failed source |
+| `data.path` | Path of the failed source |
+| `data.error` | `<stage>: <error text>`. The stage is the step that failed: `profile_discovery` (a Chrome directory or a `Preferences` file), `stat`, `stage` (temporary copy), `open` or `query` |
+
+### `excluded_entry` records
+
+One record for each symlinked profile directory. The record does not set
+`partial`, and it counts in `profiles_excluded`.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symlinked profile directory |
+| `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
+
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
+
+### `collection_status`
+
+The module writes the standard [status record](../../output/status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profiles that the module processed.
+- `profiles_excluded`: symlinked profile directories that the module does
+  not follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
+- `cookies_emitted`: written cookie records.
+- `artifacts_excluded`: cookie databases that are absent from a profile.
+- `row_scan_errors`: cookie rows that SQLite could not scan. A value above 0
+  sets `partial`.
+- `sidecar_copy_errors`: database sidecar files that exist but did not copy.
+  Each file also gives a `sidecar_copy` issue. A value above 0 sets `partial`.
+- `source_issues` of kind `unsupported_schema`: a database without a usable
+  `cookies` table.
 ## Example output
 
 This is an illustrative example with anonymised account and collection values.
@@ -594,6 +676,41 @@ not actual encrypted cookie data.
     },
     "top_frame_site_key": "",
     "value": ""
+  }
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+values. One source failed, so `partial` is `true`.
+
+```json
+{
+  "module": "chrome_cookies",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-04T16:11:26.723815Z",
+  "event_time": "2026-03-04T16:11:26.723815Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "artifacts_excluded": 4,
+    "cookies_emitted": 1842,
+    "evidence_partial_emitted": 0,
+    "profiles_count": 3,
+    "profiles_excluded": 0,
+    "row_scan_errors": 0,
+    "sidecar_copy_errors": 0,
+    "partial": true,
+    "record_kind": "collection_status",
+    "records_emitted": 1843,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies": "stage: open /Users/john.doe/Library/Application Support/Google/Chrome/Profile 2/Cookies: operation not permitted"
+    },
+    "source_issue_count": 0,
+    "symlinks_excluded": 0,
+    "termination": "completed"
   }
 }
 ```

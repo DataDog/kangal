@@ -1,13 +1,10 @@
----
-alpha: true
----
 # IDE Hooks Collection
 
 **Category**: Apps<br>
 **Evidence type**: Shared filesystem candidates + JSON/JSONC files<br>
 **Default paths**: User home directories, with bounded IDE-interest pruning<br>
 **Source code**: `internal/modules/apps/ide/ide_automation.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -25,9 +22,30 @@ Kangal collects `hooks.json` and `tasks.json` candidates from user homes within 
 
 Each candidate record describes one discovered `hooks.json` or `tasks.json` entry. Readable files include the content that Kangal keeps.
 
+### `collection_error`
+
+One failed stage of the filesystem stream of this module. `data.source` is `filesystem`. `data.error` starts with the stage. `acquire:` shows that the module cannot get its filesystem stream. `consume:` shows that the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+
+A prepare or walk failure of the shared walker has no `collection_error` record. The shared walker owns that failure. The status record has it in `source_errors["filesystem"]`, with the `prepare:` or `walk:` prefix, and `partial` is `true`.
+
 ### `collection_status`
 
-After collection completes, the module emits one record with `record_kind` and `source_type` set to `collection_status`. If it cannot acquire the filesystem handle, it tries to emit status before it returns the error.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
+
+This module adds:
+
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- `candidates_count`: candidates that the module started to process.
+- `evidence_emitted`: candidate records written.
+- `observation_errors`: candidates with an observation error.
+- `symlinks_emitted`: symlink records. The module does not follow the link.
+- `non_regular_emitted`: records for entries that are not regular files.
+- `read_errors`: candidates with an open, initial stat, pre-read identity, read or close failure.
+- `content_unparsed_count`: candidates that are not valid JSON or JSONC. The raw content is in `content_raw`, so this count does not make the status partial.
+- `truncated_files_skipped`: files larger than the 8 MiB retained prefix. The content after the prefix is not in the output.
+- `integrity_errors`: identity and read-length issues of all candidates.
+
+A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although the walker `symlinks_excluded` counter alone does not.
 
 ## Data formatting
 
@@ -44,11 +62,12 @@ Steps 2 and 5 are integrity checks. They detect a file that changed or was
 replaced between discovery, open, and read. The shared walker does not perform
 these checks because the module owns the content read and its meaning.
 
-An observation error does not always prevent content collection. If the walker
-returned the device and inode for a regular candidate, the module keeps the
-error, marks the record as partial, and continues with its safe open and checks.
-It uses the open descriptor for standard fields such as UID, GID, mode, and
-size. It does not replace values in `filesystem_observation`. If device or inode
+An observation error does not always prevent content collection. The walker
+can return the device and inode for a regular candidate. Then the module keeps
+the error and marks the record as partial. It continues with its safe open and
+checks.
+It uses the open descriptor for `data.file`. It does not replace values in
+`filesystem_observation`. If device or inode
 is not available, it emits a metadata-only placeholder.
 
 For a file of 8 MiB or less, the module first parses standard JSON. If that
@@ -86,15 +105,15 @@ Root discovery does not follow a final symlink. Directory symlinks are not follo
 
 **Source:** File modification time or collection time
 
-If `data.modified` exists, the record uses that modification time, including a valid zero source value.
-Otherwise it uses collection time. Status records use collection time at emission.
+When a file modification time is available, the record uses it, including a valid zero source value. For a file that the module read, it is the `fstat` value, `data.file.modified_time`. For every other candidate record it is the walker value, `data.filesystem_observation.metadata.modified_time`. This includes an `integrity_error` placeholder and an opened entry that is not a regular file, where `data.file` is the `fstat` of the opened descriptor.
+Otherwise it uses collection time. Diagnostic records use collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived from timestamp selection
 
 Candidate descriptions are `file modification time` or `collection time (file modification time unavailable)`.
-Status uses `collection time (status record)`.
+`collection_error` uses `collection_time (source error)`.
 
 ### `data.file_type`
 
@@ -117,69 +136,24 @@ Full walker observation. See the nested fields below.
 Every candidate record has `data.filesystem_observation`. The module does not
 remove fields from this map.
 
-Every supported metadata key is present. Its value is `null` when the field is
-unavailable. A numeric zero is a valid returned value and is not the same as
-`null`.
+`metadata` is the [file metadata object](../../output/record-schema.md#file-metadata-object).
 
-The `metadata` key is an object. Its field names below use that prefix.
+### `data.file`
 
-### `data.file_size`
+**Source:** Opened descriptor or shared filesystem walker
 
-**Source:** Discovery metadata or opened descriptor
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate.
 
-Size from the observed or opened Darwin identity, when identity observation succeeds.
+- After the module opens the candidate and its `fstat` succeeds, the object is that `fstat` of the descriptor, before the read (source `fstat`). This includes an `integrity_error` placeholder and an opened entry that is not a regular file. `sha1` is in the object only when the module read the whole file: the lowercase SHA-1 over the full file stream. It is correlation evidence, not proof of authenticity.
+- For a candidate that the module does not open (symlink, entry that is not a regular file, observation error, open or initial stat failure), the object is the walker object, the same as `data.filesystem_observation.metadata` (source `walker`).
 
-### `data.file_mode`
-
-**Source:** Discovery metadata or opened descriptor
-
-Go file-mode string, when identity observation succeeds.
-
-### `data.uid`
-
-**Source:** Discovery metadata or opened descriptor
-
-Numeric file owner and group, when identity observation succeeds.
-
-Owner ID.
-
-### `data.gid`
-
-**Source:** Discovery metadata or opened descriptor
-
-Numeric file owner and group, when identity observation succeeds.
-
-Group ID.
-
-### `data.owner_user`
-
-**Source:** Discovery metadata or opened descriptor
-
-File-owner account name, when file identity and name resolution are available.
-
-### `data.owner_group`
-
-**Source:** Discovery metadata or opened descriptor
-
-File-owner group name, when file identity and name resolution are available.
-
-### `data.created`
-
-**Source:** Discovery metadata or opened descriptor
-
-macOS birth time in UTC RFC3339Nano form, when identity observation succeeds.
-
-### `data.modified`
-
-**Source:** Discovery metadata or opened descriptor
-
-Modification time in UTC RFC3339Nano form, when identity observation succeeds. This is the usual `event_time`.
+`username` is the owner name of the file, from the same stat as the `event_time` (an empty string when the name lookup fails).
 
 ### `data.identity_unavailable`
 
 **Source:** Derived from file processing
 
-Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. Missing device/inode alone does not set it.
+Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. Missing device/inode alone does not set it. All stat values of `data.file` are then `null`.
 
 ### `data.evidence_partial`
 
@@ -235,167 +209,17 @@ Link text for a matching symlink, or `null`. The target is not read.
 
 Entry observation problem, or `null`.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata, for example `getattrlistbulk`, `getattrlistbulk+fstatat` or `fstat`. `null` when the walker has no metadata. See the [timeline field reference](../../filesystem/filesystem_timeline.md#datafilesystem_observationmetadata_source).
+
 ### `data.filesystem_observation.metadata`
 
 **Source:** Shared filesystem walker
 
-Metadata object on every candidate observation. All supported keys are included; unavailable values are `null`. An available zero is not the same as `null`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Shared filesystem walker
-
-Observation method. This is normally `getattrlistbulk`, or `getattrlistbulk+fstatat` when the provider recovers an unusable object type.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** Shared filesystem walker
-
-`stat.st_gen`, when available. Bulk entries normally report this as unavailable.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** Shared filesystem walker
-
-Nonzero Darwin write-generation count, when available. Zero is invalid and is reported as unavailable. This is not `stat.st_gen`.
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** Shared filesystem walker
-
-Darwin vnode type returned by `getattrlistbulk`, or recovered by `fstatat` when the bulk type is unavailable or unusable.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** Shared filesystem walker
-
-POSIX permission bits returned by Darwin. They can be available when the object type is not.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Shared filesystem walker
-
-Combined POSIX type and access bits. After type recovery, the provider constructs it only when the bulk access mask is available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** Shared filesystem walker
-
-Source-native link count. For an APFS directory, this excludes the `.` and `..` entries and can differ from `stat.st_nlink`.
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** Shared filesystem walker
-
-Logical byte size.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** Shared filesystem walker
-
-Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.sha1`
-
-**Source:** Derived from file processing
-
-Lowercase SHA-1 over the full file stream. It is correlation evidence, not proof of authenticity.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism.
 
 ### `data.bytes_read`
 
@@ -554,14 +378,11 @@ Exact difference names described above.
 Depending on the failure, a candidate record can contain
 `observation_error`, `open_error`, `stat_error`, `read_error`,
 `post_read_stat_error`, `close_error`, or `integrity_error`. Identity changes
-use `integrity_issues` and can also include `discovery_identity`,
-`opened_identity`, and `post_read_identity`.
+use `integrity_issues` and can also include `post_read_file`.
 
-`discovery_identity` repeats the walker metadata map when an integrity problem
-occurs. `opened_identity` is the descriptor state before the read, and
-`post_read_identity` is the descriptor state after the read. The descriptor
-maps contain `device`, `inode`, `generation`, `mode`, `link_count`, `uid`,
-`gid`, `size`, `flags`, and the four timestamp second/nanosecond pairs.
+The discovery state is `filesystem_observation.metadata`. The descriptor state
+before the read is `data.file`, and the descriptor state after the read is
+`post_read_file`. Both are file metadata objects with source `fstat`.
 
 `integrity_issues` uses `discovery_<field>_changed` when an available field in
 the stable comparison set differs from the opened descriptor. It uses
@@ -570,7 +391,7 @@ The field can be device, inode, generation, access mask, mode, link count, UID,
 GID, size, flags, modification time, change time, or birth time. `post_read_stat_failed`
 means that final descriptor metadata was not available. `read_length_mismatch`
 means that a complete read returned a byte count that differs from the
-pre-read size. The identity maps include access time, but the module does not
+pre-read size. The file objects include access time, but the module does not
 compare it because the read can change it.
 
 A matching symlink record contains `symlink`, `symlink_target`,
@@ -578,35 +399,20 @@ A matching symlink record contains `symlink`, `symlink_target`,
 contains `non_regular` and `non_regular_reason`.
 
 
-
-`discovery_identity` uses the walker `metadata` shape above.
-
 These fields are directly under `data` in a status record.
 Kangal includes all these fields. Error strings are empty when no error was recorded.
 
-### `data.discovery_identity`
+### `data.post_read_file`
 
-**Source:** Identity observation
+**Source:** Descriptor stat after the read
 
-Observation at the stage named above.
-
-### `data.opened_identity`
-
-**Source:** Identity observation
-
-Observation at the stage named above.
-
-### `data.post_read_identity`
-
-**Source:** Identity observation
-
-Observation at the stage named above.
+Present only with `integrity_issues`, when the `fstat` after the read succeeds. The [file metadata object](../../output/record-schema.md#file-metadata-object) of that `fstat` (source `fstat`).
 
 ### `data.record_kind`
 
 **Source:** Derived
 
-Always `collection_status`.
+`collection_error` or `collection_status`.
 
 **Candidate evidence conditions**
 
@@ -614,515 +420,11 @@ Links, non-regular files, and failed reads keep metadata and diagnostics. Candid
 
 **Collection status conditions**
 
-Cancellation, a deadline, a callback error, or another `Consume` error can stop output without status. A provider diagnostic returned in the summary can be in status. Without terminal status, collection completeness is unconfirmed. The source counters describe the shared walk. Route and parser counters describe this module. A `partial: false` status with zero evidence records means no matching evidence within the stated scope. `partial: true` means discovery or processing has a gap. An expected `symlink_not_followed` policy event alone does not make status partial. The matching link record still has `evidence_partial: true`.
-
-### `data.source_type`
-
-**Source:** Derived
-
-Always `collection_status`.
-
-### `data.source_roots`
-
-**Source:** Provider summary
-
-Selected roots; null if no summary roots exist.
-
-### `data.source_entries`
-
-**Source:** Provider summary
-
-Entries observed in the shared walk.
-
-### `data.source_directories`
-
-**Source:** Provider summary
-
-Directories processed in the shared walk.
-
-### `data.routed_candidates`
-
-**Source:** Provider summary
-
-Candidates routed to this module.
-
-### `data.pruned_directories`
-
-**Source:** Provider summary
-
-Directories excluded by the route policy.
-
-### `data.symlinks_not_followed`
-
-**Source:** Provider summary
-
-Links that the walker did not follow.
-
-### `data.source_issue_count`
-
-**Source:** Provider summary
-
-Total source issues, including those beyond the detail limit.
-
-### `data.source_issues`
-
-**Source:** Provider summary
-
-Issue details that Kangal keeps; each has string keys `kind`, `path`, and `error`.
-
-### `data.source_issues_truncated`
-
-**Source:** Provider summary
-
-Some issue details exceed the retention limit.
-
-### `data.queue_capacity`
-
-**Source:** Provider summary
-
-Maximum route queue entries.
-
-### `data.backpressure_events`
-
-**Source:** Provider summary
-
-Events when queue pressure delayed the provider.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Provider summary
-
-Total queue-pressure delay in milliseconds.
-
-### `data.prepare_error`
-
-**Source:** Provider summary
-
-Source preparation error.
-
-### `data.walk_error`
-
-**Source:** Provider summary
-
-Source walk error.
-
-### `data.acquisition_error`
-
-**Source:** Handle acquisition
-
-Filesystem handle error.
-
-### `data.candidates_processed`
-
-**Source:** Module processing
-
-Candidate callbacks started.
-
-### `data.evidence_records`
-
-**Source:** Module processing
-
-Candidate records accepted by the output callback.
-
-### `data.observation_errors`
-
-**Source:** Module processing
-
-Candidates with an observation error.
-
-### `data.symlink_records`
-
-**Source:** Module processing
-
-Link outcomes.
-
-### `data.non_regular_records`
-
-**Source:** Module processing
-
-Non-regular outcomes.
-
-### `data.read_errors`
-
-**Source:** Module processing
-
-Candidate read-path failures, including open, initial stat, pre-read identity, read, and close failures.
-
-### `data.parse_errors`
-
-**Source:** Module processing
-
-Candidates that failed JSON and JSONC parsing.
-
-### `data.truncated_files`
-
-**Source:** Module processing
-
-Files beyond the limit for the prefix that Kangal keeps.
-
-### `data.integrity_issue_count`
-
-**Source:** Module processing
-
-Total identity and read-length issues.
-
-### `data.partial`
-
-**Source:** Derived
-
-Source or processing gaps described under Record kinds.
-
-### `data.opened_identity.device`
-
-**Source:** Descriptor stat
-
-Filesystem device.
-
-### `data.post_read_identity.device`
-
-**Source:** Descriptor stat
-
-Filesystem device.
-
-### `data.opened_identity.inode`
-
-**Source:** Descriptor stat
-
-Object identity.
-
-### `data.post_read_identity.inode`
-
-**Source:** Descriptor stat
-
-Object identity.
-
-### `data.opened_identity.generation`
-
-**Source:** Descriptor stat
-
-Stat generation.
-
-### `data.post_read_identity.generation`
-
-**Source:** Descriptor stat
-
-Stat generation.
-
-### `data.opened_identity.mode`
-
-**Source:** Descriptor stat
-
-Unix type and permission bits.
-
-### `data.post_read_identity.mode`
-
-**Source:** Descriptor stat
-
-Unix type and permission bits.
-
-### `data.opened_identity.link_count`
-
-**Source:** Descriptor stat
-
-Stat link count.
-
-### `data.post_read_identity.link_count`
-
-**Source:** Descriptor stat
-
-Stat link count.
-
-### `data.opened_identity.size`
-
-**Source:** Descriptor stat
-
-Byte size.
-
-### `data.post_read_identity.size`
-
-**Source:** Descriptor stat
-
-Byte size.
-
-### `data.opened_identity.flags`
-
-**Source:** Descriptor stat
-
-File flags.
-
-### `data.post_read_identity.flags`
-
-**Source:** Descriptor stat
-
-File flags.
-
-### `data.opened_identity.atime_sec`
-
-**Source:** Descriptor stat
-
-Access time, Unix seconds.
-
-### `data.post_read_identity.atime_sec`
-
-**Source:** Descriptor stat
-
-Access time, Unix seconds.
-
-### `data.opened_identity.atime_nsec`
-
-**Source:** Descriptor stat
-
-Access time, nanoseconds.
-
-### `data.post_read_identity.atime_nsec`
-
-**Source:** Descriptor stat
-
-Access time, nanoseconds.
-
-### `data.opened_identity.mtime_sec`
-
-**Source:** Descriptor stat
-
-Modification time, Unix seconds.
-
-### `data.post_read_identity.mtime_sec`
-
-**Source:** Descriptor stat
-
-Modification time, Unix seconds.
-
-### `data.opened_identity.mtime_nsec`
-
-**Source:** Descriptor stat
-
-Modification time, nanoseconds.
-
-### `data.post_read_identity.mtime_nsec`
-
-**Source:** Descriptor stat
-
-Modification time, nanoseconds.
-
-### `data.opened_identity.ctime_sec`
-
-**Source:** Descriptor stat
-
-Metadata change time, Unix seconds.
-
-### `data.post_read_identity.ctime_sec`
-
-**Source:** Descriptor stat
-
-Metadata change time, Unix seconds.
-
-### `data.opened_identity.ctime_nsec`
-
-**Source:** Descriptor stat
-
-Metadata change time, nanoseconds.
-
-### `data.post_read_identity.ctime_nsec`
-
-**Source:** Descriptor stat
-
-Metadata change time, nanoseconds.
-
-### `data.opened_identity.btime_sec`
-
-**Source:** Descriptor stat
-
-Birth time, Unix seconds.
-
-### `data.post_read_identity.btime_sec`
-
-**Source:** Descriptor stat
-
-Birth time, Unix seconds.
-
-### `data.opened_identity.btime_nsec`
-
-**Source:** Descriptor stat
-
-Birth time, nanoseconds.
-
-### `data.post_read_identity.btime_nsec`
-
-**Source:** Descriptor stat
-
-Birth time, nanoseconds.
-
-### `data.discovery_identity.source`
-
-**Source:** Shared filesystem walker
-
-Observation method. This is normally `getattrlistbulk`, or `getattrlistbulk+fstatat` when the provider recovers an unusable object type.
-
-### `data.discovery_identity.device`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.discovery_identity.inode`
-
-**Source:** Shared filesystem walker
-
-Filesystem device and object identity, when available.
-
-### `data.discovery_identity.stat_generation`
-
-**Source:** Shared filesystem walker
-
-`stat.st_gen`, when available. Bulk entries normally report this as unavailable.
-
-### `data.discovery_identity.write_generation`
-
-**Source:** Shared filesystem walker
-
-Nonzero Darwin write-generation count, when available. Zero is invalid and is reported as unavailable. This is not `stat.st_gen`.
-
-### `data.discovery_identity.object_type`
-
-**Source:** Shared filesystem walker
-
-Darwin vnode type returned by `getattrlistbulk`, or recovered by `fstatat` when the bulk type is unavailable or unusable.
-
-### `data.discovery_identity.access_mask`
-
-**Source:** Shared filesystem walker
-
-POSIX permission bits returned by Darwin. They can be available when the object type is not.
-
-### `data.discovery_identity.mode`
-
-**Source:** Shared filesystem walker
-
-Combined POSIX type and access bits. After type recovery, the provider constructs it only when the bulk access mask is available.
-
-### `data.discovery_identity.link_count`
-
-**Source:** Shared filesystem walker
-
-Source-native link count. For an APFS directory, this excludes the `.` and `..` entries and can differ from `stat.st_nlink`.
-
-### `data.discovery_identity.uid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.discovery_identity.gid`
-
-**Source:** Shared filesystem walker
-
-Numeric owner and group.
-
-### `data.discovery_identity.logical_size`
-
-**Source:** Shared filesystem walker
-
-Logical byte size.
-
-### `data.discovery_identity.flags`
-
-**Source:** Shared filesystem walker
-
-Darwin file flags.
-
-### `data.discovery_identity.atime_sec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.atime_nsec`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.atime_formatted`
-
-**Source:** Shared filesystem walker
-
-Access time as Unix seconds, nanoseconds, and RFC3339Nano UTC text.
-
-### `data.discovery_identity.mtime_sec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.mtime_nsec`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.mtime_formatted`
-
-**Source:** Shared filesystem walker
-
-Modification time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_sec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_nsec`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.ctime_formatted`
-
-**Source:** Shared filesystem walker
-
-Metadata-change time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_sec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_nsec`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.discovery_identity.btime_formatted`
-
-**Source:** Shared filesystem walker
-
-Birth time in the same raw and formatted forms.
-
-### `data.source_issues[].kind`
-
-**Source:** Shared walker
-
-Failure class for one sampled source issue.
-
-### `data.source_issues[].path`
-
-**Source:** Shared walker
-
-Affected path for one sampled source issue.
-
-### `data.source_issues[].error`
-
-**Source:** Shared walker
-
-Error text for one sampled source issue.
+Cancellation and a failed source stage still write the status record. Only an output failure stops output without status. Without that record, collection completeness is unconfirmed. A `partial: false` status with zero evidence records means no matching evidence within the stated scope.
 
 ## Example output
 
-This illustrative record has unverified live provenance. No matching live status record is available.
+This illustrative record has unverified live provenance. No matching live status record is available. Its key set matches a live run on 2026-11-24.
 
 ```json
 {
@@ -1139,8 +441,6 @@ This illustrative record has unverified live provenance. No matching live status
   "data": {
     "file_type": "hooks.json",
     "file_path": "/Users/alice/.cursor/hooks.json",
-    "file_size": 24,
-    "file_mode": "-rw-r--r--",
     "filesystem_observation": {
       "root": "/Users/alice",
       "path": "/Users/alice/.cursor/hooks.json",
@@ -1152,42 +452,62 @@ This illustrative record has unverified live provenance. No matching live status
       ],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777234,
-        "inode": 48151623,
-        "stat_generation": null,
-        "write_generation": 7,
-        "object_type": 1,
-        "access_mask": 420,
+        "path": "/Users/alice/.cursor/hooks.json",
+        "source": "walker",
+        "object_type": "regular",
         "mode": 33188,
-        "link_count": 1,
+        "access_mask": 420,
         "uid": 501,
         "gid": 20,
+        "owner_user": "alice",
+        "owner_group": "staff",
+        "device": 16777234,
+        "inode": 48151623,
+        "link_count": 1,
         "logical_size": 24,
         "flags": 0,
-        "atime_sec": 1787235751,
-        "atime_nsec": 0,
-        "atime_formatted": "2026-08-20T14:22:31Z",
-        "mtime_sec": 1787235751,
-        "mtime_nsec": 0,
-        "mtime_formatted": "2026-08-20T14:22:31Z",
-        "ctime_sec": 1787235751,
-        "ctime_nsec": 0,
-        "ctime_formatted": "2026-08-20T14:22:31Z",
-        "btime_sec": 1787235751,
-        "btime_nsec": 0,
-        "btime_formatted": "2026-08-20T14:22:31Z"
+        "stat_generation": null,
+        "write_generation": 7,
+        "modified_time": "2026-08-20T14:22:31Z",
+        "modified_time_raw": "1787235751.000000000",
+        "changed_time": "2026-08-20T14:22:31Z",
+        "changed_time_raw": "1787235751.000000000",
+        "accessed_time": "2026-08-20T14:22:31Z",
+        "accessed_time_raw": "1787235751.000000000",
+        "birth_time": "2026-08-20T14:22:31Z",
+        "birth_time_raw": "1787235751.000000000"
       }
     },
-    "sha1": "4466b2a4c1b5da1db8e6fbecd5b3e28a3ab58579",
+    "file": {
+      "path": "/Users/alice/.cursor/hooks.json",
+      "source": "fstat",
+      "object_type": "regular",
+      "mode": 33188,
+      "access_mask": 420,
+      "uid": 501,
+      "gid": 20,
+      "owner_user": "alice",
+      "owner_group": "staff",
+      "device": 16777234,
+      "inode": 48151623,
+      "link_count": 1,
+      "logical_size": 24,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-08-20T14:22:31Z",
+      "modified_time_raw": "1787235751.000000000",
+      "changed_time": "2026-08-20T14:22:31Z",
+      "changed_time_raw": "1787235751.000000000",
+      "accessed_time": "2026-08-20T14:22:31Z",
+      "accessed_time_raw": "1787235751.000000000",
+      "birth_time": "2026-08-20T14:22:31Z",
+      "birth_time_raw": "1787235751.000000000",
+      "sha1": "4466b2a4c1b5da1db8e6fbecd5b3e28a3ab58579"
+    },
     "bytes_read": 24,
-    "uid": 501,
-    "gid": 20,
-    "owner_user": "alice",
-    "owner_group": "staff",
-    "created": "2026-08-20T14:22:31Z",
-    "modified": "2026-08-20T14:22:31Z",
     "content_raw": "{\"on_save\":\"echo hello\"}",
     "content": {
       "on_save": "echo hello"

@@ -1,0 +1,11 @@
+Help provides help for any command in the application.
+Simply type kangal help [path to command] for full details.
+
+Usage:
+  kangal help [command] [flags]
+
+Flags:
+  -h, --help   show help for help
+
+Global Flags:
+  -v, --verbose   also print debug logs on stderr

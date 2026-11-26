@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/orchestration"
+	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 
@@ -126,12 +128,12 @@ func TestCollectReturnsStreamErrorAfterDrainingRecords(t *testing.T) {
 func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 	var logs bytes.Buffer
 	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
+	log.Logger = zerolog.New(&logs)
 	t.Cleanup(func() {
 		log.Logger = originalLogger
 	})
 
-	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, zerolog.New(&logs))
+	err := closeOutputWriter(context.Canceled, closeErrorWriter{}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("closeOutputWriter() error = %v, want context.Canceled", err)
 	}
@@ -142,6 +144,94 @@ func TestCloseOutputWriterSurfacesFailureAfterCancellation(t *testing.T) {
 		t.Fatalf("close failure was not logged after cancellation: %s", logs.String())
 	}
 }
+
+// TestCloseOutputWriterLogsOutcomes checks that a run prints no result line,
+// and that -v (Debug) still shows each outcome, also when Close fails and
+// Kangal keeps the output.
+func TestCloseOutputWriterLogsOutcomes(t *testing.T) {
+	originalLogger, originalLevel := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	var logs bytes.Buffer
+	log.Logger = zerolog.New(&logs)
+	w := outcomeWriter{
+		closeErr: errTestCloseFailed,
+		outcomes: []output.Outcome{
+			{Path: "run.tar.001"},
+			{Path: "run.tar.002"},
+		},
+	}
+	err := closeOutputWriter(nil, w, nil)
+	if !errors.Is(err, errTestCloseFailed) {
+		t.Errorf("closeOutputWriter() error = %v, want %v", err, errTestCloseFailed)
+	}
+	for _, want := range []string{
+		`{"level":"debug","message":"output: run.tar.001"}`,
+		`{"level":"debug","message":"output: run.tar.002"}`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs = %s, want %s", logs.String(), want)
+		}
+	}
+}
+
+func TestFormatOutcome(t *testing.T) {
+	tests := []struct {
+		name    string
+		outcome output.Outcome
+		want    string
+	}{
+		{
+			name:    "local output",
+			outcome: output.Outcome{Path: "run.tar"},
+			want:    "output: run.tar",
+		},
+		{
+			name:    "verified upload, local file deleted",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, Deleted: true},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file deleted)",
+		},
+		{
+			name:    "verified upload, local file kept",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file kept)",
+		},
+		{
+			name:    "verified upload, local file not deleted",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", Verified: true}, DeleteError: "run.tar is not the file that Kangal created"},
+			want:    "uploaded: run.tar (sha1 abc, verified; local file not deleted: run.tar is not the file that Kangal created)",
+		},
+		{
+			name:    "unverified upload, no remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned no CRC-64/NVME checksum)",
+		},
+		{
+			name:    "unverified upload, different remote checksum",
+			outcome: output.Outcome{Path: "run.tar", Upload: &output.UploadResult{SHA1: "abc", LocalChecksum: "local==", RemoteChecksum: "remote=="}},
+			want:    "upload not verified; local file kept: run.tar (sha1 abc; S3 returned CRC-64/NVME \"remote==\", Kangal computed local==)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := formatOutcome(test.outcome); got != test.want {
+				t.Errorf("formatOutcome(%+v) = %q, want %q", test.outcome, got, test.want)
+			}
+		})
+	}
+}
+
+type outcomeWriter struct {
+	closeErr error
+	outcomes []output.Outcome
+}
+
+func (outcomeWriter) Write(context.Context, types.Record) error { return nil }
+func (w outcomeWriter) Close() error                            { return w.closeErr }
+func (w outcomeWriter) Outcomes() []output.Outcome              { return w.outcomes }
 
 type closeErrorWriter struct{}
 
@@ -294,17 +384,53 @@ func TestCollectOptionsIncludeCollectionID(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)
 	}
 	if got := FromContext(cmd.Context()).CollectionID; got != "case/ABC 123" {
 		t.Errorf("CollectionID = %q, want %q", got, "case/ABC 123")
+	}
+}
+
+// An explicitly empty -m value ("-m ”", "--modules=") keeps one empty item,
+// so validateModuleNames rejects it before any output exists. A collect run
+// without -m keeps no items.
+func TestCollectOptionsKeepExplicitlyEmptyModules(t *testing.T) {
+	tests := []struct {
+		name  string
+		set   bool
+		want  []string
+		empty bool // validateModuleNames returns the empty-name error
+	}{
+		{name: "explicitly empty", set: true, want: []string{""}, empty: true},
+		{name: "not given", set: false, want: nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := &cobra.Command{Use: "collect"}
+			cmd.Flags().String("modules", "", "")
+			if test.set {
+				if err := cmd.Flags().Set("modules", ""); err != nil {
+					t.Fatalf("set --modules: %v", err)
+				}
+			}
+			cmd.SetContext(t.Context())
+			isolateLogging(t)
+
+			if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
+				t.Fatalf("PersistentPreRunE() error = %v", err)
+			}
+			got := FromContext(cmd.Context()).Modules
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("Modules = %q, want %q", got, test.want)
+			}
+			err := validateModuleNames(got)
+			if gotEmpty := err != nil && strings.Contains(err.Error(), "empty name in -m"); gotEmpty != test.empty {
+				t.Errorf("validateModuleNames(%q) error = %v, want empty-name error %v", got, err, test.empty)
+			}
+		})
 	}
 }
 
@@ -316,11 +442,7 @@ func TestCollectOptionsIncludeNoCompression(t *testing.T) {
 	}
 	cmd.SetContext(t.Context())
 
-	originalLogger := log.Logger
-	log.Logger = zerolog.Nop()
-	t.Cleanup(func() {
-		log.Logger = originalLogger
-	})
+	isolateLogging(t)
 
 	if err := rootCmd.PersistentPreRunE(cmd, nil); err != nil {
 		t.Fatalf("PersistentPreRunE() error = %v", err)
@@ -432,112 +554,203 @@ func TestCollectUsesCustomCollectionIDForRecordsAndLogs(t *testing.T) {
 	}
 }
 
-func TestCollectMixedValidAndUnknownModuleIsCompletedPartially(t *testing.T) {
-	const validModule = "test_mixed_valid"
+// A name in -m that is neither a module nor a group stops collect before
+// any module runs or any output exists. The error names each unknown name.
+func TestCollectRejectsUnknownModuleBeforeCollection(t *testing.T) {
+	const validModule = "test_unknown_check_valid"
+	ran := false
 	registry.Register(collectTestModule{
 		name: validModule,
-		stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
-			return emit(types.Record{
-				Module:   validModule,
-				Category: "test",
-				Tool:     "kangal",
-				Data:     map[string]any{"record_kind": "test_record"},
-			})
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error {
+			ran = true
+			return nil
 		},
 	})
+	dir := t.TempDir()
+	t.Chdir(dir)
 
-	outPath := filepath.Join(t.TempDir(), "out.json")
 	cmd := *collectCmd
 	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
-		OutPath:       outPath,
-		Modules:       []string{validModule, "definitely_not_a_module"},
-		NoCompression: true,
+		Modules: []string{validModule, "definitely_not_a_module", "also_not_one"},
 	}))
-
-	if err := cmd.RunE(&cmd, nil); err != nil {
-		t.Fatalf("collect RunE error = %v", err)
+	err := cmd.RunE(&cmd, nil)
+	if err == nil {
+		t.Fatal("collect RunE error = nil, want an unknown-module error")
 	}
-	out, err := os.ReadFile(outPath)
+	for _, want := range []string{`"definitely_not_a_module"`, `"also_not_one"`, "kangal list"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("collect RunE error = %v, want %s", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), validModule) {
+		t.Errorf("collect RunE error = %v, names the valid module", err)
+	}
+	if ran {
+		t.Error("the valid module ran; want no collection")
+	}
+	assertEmptyDir(t, dir)
+}
+
+// KANGAL_S3_PUT_URL without --s3-upload stops collect before any output.
+func TestCollectRejectsUnusedS3URLBeforeCollection(t *testing.T) {
+	const validModule = "test_unused_url_valid"
+	registry.Register(collectTestModule{
+		name:   validModule,
+		stream: func(context.Context, *collection.Run, func(types.Record) error) error { return nil },
+	})
+	dir := t.TempDir()
+	t.Chdir(dir)
+	cmd := *collectCmd
+	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
+		Modules:  []string{validModule},
+		S3PutURL: "https://bucket.s3.us-east-1.amazonaws.com/a.tar?X-Amz-Signature=s",
+	}))
+	if err := cmd.RunE(&cmd, nil); err == nil || !strings.Contains(err.Error(), "--s3-upload is not given") {
+		t.Fatalf("collect RunE error = %v, want the unused URL error", err)
+	}
+	assertEmptyDir(t, dir)
+}
+
+func TestValidateModuleNames(t *testing.T) {
+	const module = "test_validate_names_module"
+	registry.Register(collectTestModule{name: module})
+	tests := []struct {
+		name    string
+		names   []string
+		wantErr string // empty: no error
+	}{
+		{name: "module", names: []string{module}},
+		{name: "group", names: []string{"triage"}},
+		{name: "short name", names: []string{"chrome", "persistence"}},
+		{name: "short name and full name", names: []string{"chrome", "browser/chrome"}},
+		{name: "no names", names: nil},
+		{name: "unknown with a group", names: []string{"triage", "nope"}, wantErr: `unknown module or group: "nope";`},
+		{name: "duplicate unknown", names: []string{"nope", "nope", "other"}, wantErr: `unknown module or group: "nope", "other";`},
+		{name: "empty item", names: []string{module, ""}, wantErr: "empty name in -m; give a module or group name, or remove the extra comma"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateModuleNames(test.names)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateModuleNames(%q) error = %v, want nil", test.names, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("validateModuleNames(%q) error = %v, want %q", test.names, err, test.wantErr)
+			}
+		})
+	}
+}
+
+// A short name of two or more groups stops the run, and the error names
+// each full name.
+func TestValidateModuleNamesAmbiguous(t *testing.T) {
+	orig := resolveName
+	t.Cleanup(func() { resolveName = orig })
+	resolveName = func(name string) (string, error) {
+		if name == "chrome" {
+			return "", &registry.AmbiguousNameError{Name: name, Matches: []string{"browser/chrome", "x/chrome"}}
+		}
+		return orig(name)
+	}
+	err := validateModuleNames([]string{"triage", "chrome"})
+	var ambiguous *registry.AmbiguousNameError
+	if !errors.As(err, &ambiguous) {
+		t.Fatalf("validateModuleNames([triage chrome]) error = %v, want an AmbiguousNameError", err)
+	}
+	if want := []string{"browser/chrome", "x/chrome"}; !slices.Equal(ambiguous.Matches, want) {
+		t.Errorf("validateModuleNames([triage chrome]) matches = %v, want %v", ambiguous.Matches, want)
+	}
+
+	// An unknown name and an ambiguous name show in one error.
+	err = validateModuleNames([]string{"nope", "chrome"})
+	if !errors.As(err, &ambiguous) {
+		t.Fatalf("validateModuleNames([nope chrome]) error = %v, want an AmbiguousNameError", err)
+	}
+	if want := `unknown module or group: "nope";`; !strings.Contains(err.Error(), want) {
+		t.Errorf("validateModuleNames([nope chrome]) error = %v, want it to contain %q", err, want)
+	}
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("read output: %v", err)
+		t.Fatalf("read %s: %v", dir, err)
 	}
-	records := decodeJSONL(t, out)
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records (started + module + final), got %d", len(records))
-	}
-
-	// The final manifest must classify a mixed valid/unknown run as
-	// completed_partially, not completed, and surface the unknown name as an
-	// unresolved module rather than a failed one.
-	finalRec := records[2]
-	if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompletedPartially {
-		t.Errorf("final status = %q, want %q", status, collection.StatusCompletedPartially)
-	}
-	if got, _ := finalRec.Data["unresolved_modules"].([]any); len(got) != 1 || got[0] != "definitely_not_a_module" {
-		t.Errorf("unresolved_modules = %v, want [definitely_not_a_module]", finalRec.Data["unresolved_modules"])
-	}
-	if got, _ := finalRec.Data["completed_modules"].([]any); len(got) != 1 || got[0] != validModule {
-		t.Errorf("completed_modules = %v, want [%s]", finalRec.Data["completed_modules"], validModule)
-	}
-	// The valid module's record is still delivered despite the unknown one.
-	if got, _ := finalRec.Data["total_records"].(float64); got != 1 {
-		t.Errorf("total_records = %v, want 1", finalRec.Data["total_records"])
+	if len(entries) != 0 {
+		t.Errorf("output entries = %v, want none", entries)
 	}
 }
 
 func TestCollectExpandsGroupInRequestedModules(t *testing.T) {
-	const (
-		groupMember = "connected_devices"
-		groupName   = "forensic/peripherals"
-	)
-	if original, ok := registry.Get(groupMember); ok {
-		t.Cleanup(func() { registry.Register(original) })
+	const groupName = "forensic/peripherals"
+	members, ok := registry.GetGroup(groupName)
+	if !ok || len(members) == 0 {
+		t.Fatalf("group %s has no members", groupName)
 	}
-	registry.Register(collectTestModule{
-		name: groupMember,
-		stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
-			return emit(types.Record{Module: groupMember, Category: "test", Tool: "kangal", Data: map[string]any{"k": 1}})
-		},
-	})
-
-	outPath := filepath.Join(t.TempDir(), "out.json")
-	cmd := *collectCmd
-	cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
-		OutPath:       outPath,
-		Modules:       []string{groupName},
-		NoCompression: true,
-	}))
-
-	if err := cmd.RunE(&cmd, nil); err != nil {
-		t.Fatalf("collect RunE error = %v", err)
-	}
-	out, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("read output: %v", err)
-	}
-	records := decodeJSONL(t, out)
-	if len(records) != 3 {
-		t.Fatalf("expected 3 records (started + 1 module + final), got %d", len(records))
+	for _, member := range members {
+		if original, ok := registry.Get(member); ok {
+			t.Cleanup(func() { registry.Register(original) })
+		}
+		registry.Register(collectTestModule{
+			name: member,
+			stream: func(_ context.Context, _ *collection.Run, emit func(types.Record) error) error {
+				return emit(types.Record{Module: member, Category: "test", Tool: "kangal", Data: map[string]any{"k": 1}})
+			},
+		})
 	}
 
-	startedRec := records[0]
-	// requested_modules must reflect the expanded group, not the raw --modules flag value.
-	requested, _ := startedRec.Data["requested_modules"].([]any)
-	if len(requested) != 1 || requested[0] != groupMember {
-		t.Errorf("started requested_modules = %v, want [%s]", requested, groupMember)
-	}
-	resolved, _ := startedRec.Data["resolved_modules"].([]any)
-	if len(resolved) != 1 || resolved[0] != groupMember {
-		t.Errorf("started resolved_modules = %v, want [%s]", resolved, groupMember)
-	}
+	// The short name of the group gives the same modules.
+	for _, tc := range []struct{ label, name string }{{"full name", groupName}, {"short name", "peripherals"}} {
+		name := tc.name
+		t.Run(tc.label, func(t *testing.T) {
+			outPath := filepath.Join(t.TempDir(), "out.json")
+			cmd := *collectCmd
+			cmd.SetContext(context.WithValue(t.Context(), keyOpts, Opts{
+				OutPath:       outPath,
+				Modules:       []string{name},
+				NoCompression: true,
+			}))
 
-	finalRec := records[2]
-	if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompleted {
-		t.Errorf("final status = %q, want %q", status, collection.StatusCompleted)
-	}
-	finalRequested, _ := finalRec.Data["requested_modules"].([]any)
-	if len(finalRequested) != 1 || finalRequested[0] != groupMember {
-		t.Errorf("final requested_modules = %v, want [%s]", finalRequested, groupMember)
+			if err := cmd.RunE(&cmd, nil); err != nil {
+				t.Fatalf("collect RunE error = %v", err)
+			}
+			out, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read output: %v", err)
+			}
+			records := decodeJSONL(t, out)
+			if want := len(members) + 2; len(records) != want {
+				t.Fatalf("expected %d records (started + one for each module + final), got %d", want, len(records))
+			}
+
+			want := make([]any, len(members))
+			for i, member := range members {
+				want[i] = member
+			}
+			startedRec := records[0]
+			// requested_modules must reflect the expanded group, not the raw --modules flag value.
+			requested, _ := startedRec.Data["requested_modules"].([]any)
+			if !slices.Equal(requested, want) {
+				t.Errorf("started requested_modules = %v, want %v", requested, want)
+			}
+			resolved, _ := startedRec.Data["resolved_modules"].([]any)
+			if !slices.Equal(resolved, want) {
+				t.Errorf("started resolved_modules = %v, want %v", resolved, want)
+			}
+
+			finalRec := records[len(records)-1]
+			if status, _ := finalRec.Data["status"].(string); status != collection.StatusCompleted {
+				t.Errorf("final status = %q, want %q", status, collection.StatusCompleted)
+			}
+			finalRequested, _ := finalRec.Data["requested_modules"].([]any)
+			if !slices.Equal(finalRequested, want) {
+				t.Errorf("final requested_modules = %v, want %v", finalRequested, want)
+			}
+		})
 	}
 }
 
@@ -830,7 +1043,13 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	close(recordsCh)
 
 	fw := &fakeWriter{failOnMod: "bad"}
-	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123")
+	var delivered []string
+	total, counts, writeErr := drainRecords(t.Context(), recordsCh, fw, "cid-123", func(r types.Record) {
+		delivered = append(delivered, r.Module+"/"+r.CollectionID)
+	})
+	if want := []string{"good/cid-123", "good/cid-123"}; !slices.Equal(delivered, want) {
+		t.Errorf("onWritten got %v, want %v (written records only, with the collection ID)", delivered, want)
+	}
 
 	if total != 2 {
 		t.Errorf("totalRecords = %d, want 2 (delivered records only)", total)
@@ -844,8 +1063,9 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 	if writeErr == nil {
 		t.Fatal("writeErr = nil, want error from failed writes")
 	}
-	if got := len(collection.FlattenErrors(writeErr)); got != 2 {
-		t.Errorf("flattened writeErr count = %d, want 2 (no silently dropped errors)", got)
+	flat := collection.FlattenErrors(writeErr)
+	if want := []string{"write failed for bad (and 1 more records of bad)"}; !slices.Equal(flat, want) {
+		t.Errorf("flattened writeErr = %q, want %q (each failure kept as text or count)", flat, want)
 	}
 	for i, r := range fw.written {
 		if r.CollectionID != "cid-123" {
@@ -853,6 +1073,48 @@ func TestDrainRecordsCountsOnlyDeliveredRecords(t *testing.T) {
 		}
 	}
 }
+
+// After the receiver stops reading, the drain stops writing and reports one
+// error with the number of records it did not write, not one per record.
+func TestDrainRecordsStopsAfterReceiverStalls(t *testing.T) {
+	recordsCh := make(chan types.Record, 5)
+	for i := range 5 {
+		recordsCh <- types.Record{Module: "m", Data: map[string]any{"k": i}}
+	}
+	close(recordsCh)
+	w := &stallingWriter{stallAfter: 1}
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, w, "", nil)
+
+	if total != 1 {
+		t.Errorf("totalRecords = %d, want 1", total)
+	}
+	if w.attempts != 2 {
+		t.Errorf("write attempts = %d, want 2 (no write after the stall)", w.attempts)
+	}
+	if !errors.Is(writeErr, output.ErrReceiverStalled) || !strings.Contains(writeErr.Error(), "4 records not written") {
+		t.Errorf("writeErr = %v, want one stall error for 4 records", writeErr)
+	}
+	if got := len(collection.FlattenErrors(writeErr)); got != 1 {
+		t.Errorf("flattened writeErr count = %d, want 1", got)
+	}
+}
+
+// stallingWriter accepts stallAfter records, then fails like a TCP receiver
+// that stopped reading.
+type stallingWriter struct {
+	stallAfter int
+	attempts   int
+}
+
+func (w *stallingWriter) Write(context.Context, types.Record) error {
+	w.attempts++
+	if w.attempts > w.stallAfter {
+		return fmt.Errorf("%w: test receiver", output.ErrReceiverStalled)
+	}
+	return nil
+}
+
+func (w *stallingWriter) Close() error { return nil }
 
 type fakeWriter struct {
 	failOnMod string
@@ -1066,3 +1328,107 @@ func executeTestModules(ctx context.Context, mods []registry.Module, concurrency
 	snapshot := collection.NewSnapshot("test-collection", time.Unix(0, 0), "test-host")
 	return executeCollectionPlan(ctx, plan, snapshot, make(chan types.Record))
 }
+
+// A full disk fails every record. The drain logs the first failure of each
+// module and error in full at error level, and one line with the count of
+// the later failures. With -v, each failure also shows at debug level.
+func TestDrainRecordsLogsRepeatedWriteFailuresOnce(t *testing.T) {
+	originalLogger, originalLevel := log.Logger, zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		log.Logger = originalLogger
+		zerolog.SetGlobalLevel(originalLevel)
+	})
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	var logs bytes.Buffer
+	held := &heldLines{}
+	log.Logger = zerolog.New(zerolog.MultiLevelWriter(&logs, held.writer()))
+
+	const failures = 1000
+	recordsCh := make(chan types.Record, failures+1)
+	for i := range failures {
+		recordsCh <- types.Record{Module: "bad", Data: map[string]any{"k": i}}
+	}
+	recordsCh <- types.Record{Module: "good", Data: map[string]any{"k": 0}}
+	close(recordsCh)
+
+	total, _, writeErr := drainRecords(t.Context(), recordsCh, &fakeWriter{failOnMod: "bad"}, "", nil)
+	if total != 1 {
+		t.Errorf("totalRecords = %d, want 1", total)
+	}
+	// writeErr has one entry for each module and error text, with the count
+	// of the later failures, so the error text stays small and the count is
+	// kept.
+	flat := collection.FlattenErrors(writeErr)
+	if len(flat) != 1 {
+		t.Fatalf("flattened writeErr count = %d, want 1 (one entry for each module and error)", len(flat))
+	}
+	wantErr := fmt.Sprintf("write failed for bad (and %d more records of bad)", failures-1)
+	if flat[0] != wantErr {
+		t.Errorf("flattened writeErr[0] = %q, want %q", flat[0], wantErr)
+	}
+	if got := len(writeErr.Error()); got > 1024 {
+		t.Errorf("writeErr text = %d bytes, want a small text", got)
+	}
+
+	var errorLines, debugLines []string
+	for line := range strings.Lines(logs.String()) {
+		switch {
+		case strings.Contains(line, `"level":"error"`):
+			errorLines = append(errorLines, line)
+		case strings.Contains(line, `"level":"debug"`):
+			debugLines = append(debugLines, line)
+		}
+	}
+	if len(errorLines) != 2 {
+		t.Fatalf("error lines = %d, want 2 (first failure and one count line):\n%s", len(errorLines), strings.Join(errorLines, ""))
+	}
+	if !strings.Contains(errorLines[0], `"module":"bad"`) || !strings.Contains(errorLines[0], "write failed for bad") {
+		t.Errorf("first error line = %s, want the first failure in full", errorLines[0])
+	}
+	want := fmt.Sprintf("write failed for %d more records of bad: write failed for bad", failures-1)
+	if !strings.Contains(errorLines[1], want) {
+		t.Errorf("count line = %s, want it to contain %q", errorLines[1], want)
+	}
+	if len(debugLines) != failures-1 {
+		t.Errorf("debug lines = %d, want %d (each later failure at debug level)", len(debugLines), failures-1)
+	}
+	if got := len(held.take()); got > 1024 {
+		t.Errorf("held error text = %d bytes, want a small buffer", got)
+	}
+}
+
+// Failures with different modules or error text each keep their own entry
+// in writeErr, in the order of the first failure, and a single failure has
+// no count.
+func TestDrainRecordsGroupsWriteErrorsByModuleAndText(t *testing.T) {
+	recordsCh := make(chan types.Record, 8)
+	for _, m := range []string{"a", "b", "a", "a", "c", "b"} {
+		recordsCh <- types.Record{Module: m, Data: map[string]any{"k": m}}
+	}
+	close(recordsCh)
+	w := &perModuleErrWriter{}
+	_, _, writeErr := drainRecords(t.Context(), recordsCh, w, "", nil)
+
+	want := []string{
+		"write failed for a (and 2 more records of a)",
+		"write failed for b (and 1 more records of b)",
+		"write failed for c",
+	}
+	if got := collection.FlattenErrors(writeErr); !slices.Equal(got, want) {
+		t.Errorf("flattened writeErr = %q, want %q", got, want)
+	}
+	if !errors.Is(writeErr, errPerModuleWrite) {
+		t.Errorf("writeErr = %v, want it to wrap the writer error", writeErr)
+	}
+}
+
+var errPerModuleWrite = errors.New("write failed")
+
+// perModuleErrWriter fails every record with an error that names its module.
+type perModuleErrWriter struct{}
+
+func (perModuleErrWriter) Write(_ context.Context, r types.Record) error {
+	return fmt.Errorf("%w for %s", errPerModuleWrite, r.Module)
+}
+
+func (perModuleErrWriter) Close() error { return nil }

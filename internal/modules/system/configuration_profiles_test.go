@@ -8,18 +8,20 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
-	"howett.net/plist"
-
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 // =============================================================================
@@ -142,8 +144,8 @@ func buildProfilesOutput(t *testing.T, deviceProfiles ...profileFixture) []byte 
 func stubProfilesRunner(t *testing.T, out []byte, err error) {
 	t.Helper()
 	orig := profilesRunner
-	profilesRunner = func(_ context.Context, _ time.Duration) ([]byte, error) {
-		return out, err
+	profilesRunner = func(_ context.Context, _ time.Duration) ([]byte, []byte, error) {
+		return out, nil, err
 	}
 	t.Cleanup(func() { profilesRunner = orig })
 }
@@ -282,10 +284,13 @@ func TestConfigProfilesCollect_StatusRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect command error should be emitted as records, got %v", err)
 	}
-	requireOneRecordOfKind(t, recs, recordKindConfigProfilesError)
+	requireOneRecordOfKind(t, recs, collection.ErrorRecordKind)
 	status = requireStatusRecord(t, recs)
-	if status.Data["command_error"] == nil {
-		t.Fatal("command_error missing from status record")
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["profiles"] == "" {
+		t.Fatalf("source_errors[profiles] missing from status record: %#v", status.Data["source_errors"])
+	}
+	if status.Data["partial"] != true || status.Data["termination"] != collection.TerminationCompleted {
+		t.Errorf("command error status partial/termination = %v/%v, want true/completed", status.Data["partial"], status.Data["termination"])
 	}
 	if got, want := status.Data["profiles_emitted"], any(0); got != want {
 		t.Errorf("profiles_emitted on command error = %v, want %v", got, want)
@@ -481,8 +486,8 @@ func TestConfigProfilesCollect_OversizedPayloadGuarded(t *testing.T) {
 	if len(line) >= 1<<20 {
 		t.Fatalf("record JSON line len = %d, want below 1 MiB", len(line))
 	}
-	if got, want := status.Data["payload_items_omitted"], any(1); got != want {
-		t.Errorf("status payload_items_omitted = %v, want %v", got, want)
+	if got, want := status.Data["payload_items_skipped"], any(1); got != want {
+		t.Errorf("status payload_items_skipped = %v, want %v", got, want)
 	}
 }
 
@@ -700,8 +705,15 @@ func TestConfigProfilesCollect_CorruptProfileEntry(t *testing.T) {
 	if got, want := profile.Data["profile_identifier"], any("com.example.good"); got != want {
 		t.Errorf("profile_identifier = %q, want %q", got, want)
 	}
-	if got, want := status.Data["entries_skipped"], any(1); got != want {
-		t.Errorf("status entries_skipped = %v, want %v", got, want)
+	if got, want := status.Data["malformed_entries_emitted"], any(1); got != want {
+		t.Errorf("status malformed_entries_emitted = %v, want %v", got, want)
+	}
+	entry := requireOneRecordOfKind(t, recs, recordKindMalformedProfileEntry)
+	if _, ok := entry.Data["raw_value"]; !ok {
+		t.Errorf("malformed_profile_entry has no raw_value: %v", entry.Data)
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("status partial = %v, want false when the raw value is kept", status.Data["partial"])
 	}
 }
 
@@ -725,8 +737,11 @@ func TestConfigProfilesCollect_NonArrayScope(t *testing.T) {
 	if got, want := malformed.Data["scope"], any("_computerlevel"); got != want {
 		t.Errorf("malformed scope = %v, want %v", got, want)
 	}
-	if got, want := status.Data["scopes_skipped"], any(1); got != want {
-		t.Errorf("status scopes_skipped = %v, want %v", got, want)
+	if got, want := status.Data["malformed_scopes_emitted"], any(1); got != want {
+		t.Errorf("status malformed_scopes_emitted = %v, want %v", got, want)
+	}
+	if got, want := malformed.Data["raw_value"], any("not-an-array"); got != want {
+		t.Errorf("malformed scope raw_value = %v, want %v", got, want)
 	}
 }
 
@@ -763,6 +778,9 @@ func TestConfigProfilesCollect_ProfileItemsNotArray(t *testing.T) {
 	}
 	if got, want := status.Data["payload_entries_skipped"], any(1); got != want {
 		t.Errorf("status payload_entries_skipped = %v, want %v", got, want)
+	}
+	if rec.Data["evidence_partial"] != true || status.Data["evidence_partial_emitted"] != 1 {
+		t.Errorf("evidence_partial/evidence_partial_emitted = %v/%v, want true/1", rec.Data["evidence_partial"], status.Data["evidence_partial_emitted"])
 	}
 }
 
@@ -837,8 +855,15 @@ func TestConfigProfilesCollect_ProfileItemMissingPayloadType(t *testing.T) {
 	if len(items) != 1 {
 		t.Fatalf("payload_items len = %d, want 1", len(items))
 	}
-	if got, want := status.Data["payload_entries_skipped"], any(1); got != want {
+	// The entry is kept in payload_items, so it is a neutral count.
+	if got, want := status.Data["payload_types_unparsed_count"], any(1); got != want {
+		t.Errorf("status payload_types_unparsed_count = %v, want %v", got, want)
+	}
+	if got, want := status.Data["payload_entries_skipped"], any(0); got != want {
 		t.Errorf("status payload_entries_skipped = %v, want %v", got, want)
+	}
+	if _, ok := rec.Data["evidence_partial"]; ok || status.Data["partial"] != false {
+		t.Errorf("evidence_partial/partial = %v/%v, want absent/false", rec.Data["evidence_partial"], status.Data["partial"])
 	}
 }
 
@@ -853,7 +878,7 @@ func TestConfigProfilesCollect_CommandError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect should not return error; got %v", err)
 	}
-	rec := requireOneRecordOfKind(t, recs, recordKindConfigProfilesError)
+	rec := requireOneRecordOfKind(t, recs, collection.ErrorRecordKind)
 	status := requireStatusRecord(t, recs)
 	if got, want := rec.Data["record_kind"], any("collection_error"); got != want {
 		t.Errorf("record_kind = %q, want %q", got, want)
@@ -867,8 +892,11 @@ func TestConfigProfilesCollect_CommandError(t *testing.T) {
 	if rec.EventTimeDesc == "" {
 		t.Error("collection_error event_time_desc should describe collection time")
 	}
-	if status.Data["command_error"] == nil {
-		t.Error("status command_error missing")
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["profiles"] == "" {
+		t.Errorf("status source_errors[profiles] missing: %#v", status.Data["source_errors"])
+	}
+	if got, want := rec.Data["source"], any("profiles"); got != want {
+		t.Errorf("collection_error source = %v, want %v", got, want)
 	}
 }
 
@@ -879,20 +907,69 @@ func TestConfigProfilesCollect_BadPlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect should not return error on bad plist; got %v", err)
 	}
-	rec := requireOneRecordOfKind(t, recs, recordKindConfigProfilesError)
+	raw := []byte("not a plist at all \xf0\x9f")
+	requireRecordsOfKind(t, recs, collection.ErrorRecordKind, 0)
+	rec := requireOneRecordOfKind(t, recs, recordKindUnparsedOutput)
 	status := requireStatusRecord(t, recs)
-	if got, want := rec.Data["record_kind"], any("collection_error"); got != want {
-		t.Errorf("record_kind = %q, want %q", got, want)
-	}
-	preview, ok := rec.Data["raw_output_preview"].(string)
+	encoded, ok := rec.Data["raw_output_base64"].(string)
 	if !ok {
-		t.Fatalf("raw_output_preview type = %T, want string", rec.Data["raw_output_preview"])
+		t.Fatalf("raw_output_base64 type = %T, want string for output that is not UTF-8", rec.Data["raw_output_base64"])
 	}
-	if !utf8.ValidString(preview) {
-		t.Errorf("raw_output_preview is not valid UTF-8: %q", preview)
+	if got, err := base64.StdEncoding.DecodeString(encoded); err != nil || !bytes.Equal(got, raw) {
+		t.Errorf("raw_output_base64 = %q, want all the output bytes", encoded)
 	}
-	if status.Data["decode_error"] == nil {
-		t.Error("status decode_error missing")
+	if rec.Data["raw_output_bytes"] != len(raw) || rec.Data["decode_error"] == nil {
+		t.Errorf("raw_output_bytes/decode_error = %v/%v, want %d and an error", rec.Data["raw_output_bytes"], rec.Data["decode_error"], len(raw))
+	}
+	// The raw output is kept in full, so the status is not partial.
+	if status.Data["outputs_unparsed_count"] != 1 || status.Data["partial"] != false {
+		t.Errorf("outputs_unparsed_count/partial = %v/%v, want 1/false", status.Data["outputs_unparsed_count"], status.Data["partial"])
+	}
+}
+
+// TestConfigProfilesCollect_CommandErrorWithPlist checks that a command that
+// fails but prints a plist is a source error only and that its profiles are
+// parsed.
+func TestConfigProfilesCollect_CommandErrorWithPlist(t *testing.T) {
+	out := buildProfilesOutput(t, profileFixture{Identifier: "com.example.after-error", UUID: "UUID-AFTER-ERROR"})
+	stubProfilesRunner(t, out, errors.New("exit status 1"))
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	requireRecordsOfKind(t, recs, collection.ErrorRecordKind, 0)
+	requireConfigProfileRecords(t, recs, 1)
+	status := requireStatusRecord(t, recs)
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["profiles"] != "run: exit status 1" {
+		t.Errorf("source_errors = %#v, want profiles: run: exit status 1", status.Data["source_errors"])
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
+	}
+}
+
+// TestConfigProfilesCollect_CommandErrorWithText checks that a command that
+// fails and prints text that does not decode is a failed source, and that
+// the text is kept in full.
+func TestConfigProfilesCollect_CommandErrorWithText(t *testing.T) {
+	stubProfilesRunner(t, []byte("profiles: you must be root"), errors.New("exit status 1"))
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	errRec := requireOneRecordOfKind(t, recs, collection.ErrorRecordKind)
+	if errRec.Data["source"] != "profiles" || errRec.Data["error"] != "run: exit status 1" {
+		t.Errorf("collection_error = %v, want source profiles and error run: exit status 1", errRec.Data)
+	}
+	rec := requireOneRecordOfKind(t, recs, recordKindUnparsedOutput)
+	if rec.Data["raw_output"] != "profiles: you must be root" {
+		t.Errorf("raw_output = %v, want the full text", rec.Data["raw_output"])
+	}
+	status := requireStatusRecord(t, recs)
+	if status.Data["outputs_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("outputs_unparsed_count/partial = %v/%v, want 0/true", status.Data["outputs_unparsed_count"], status.Data["partial"])
 	}
 }
 
@@ -907,17 +984,17 @@ func TestConfigProfilesCollect_GoldenRealOutputWithTrailer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
-	requireRecordsOfKind(t, recs, recordKindConfigProfilesError, 0)
+	requireRecordsOfKind(t, recs, collection.ErrorRecordKind, 0)
 	rec := requireConfigProfileRecords(t, recs, 1)[0]
 	status := requireStatusRecord(t, recs)
 	if got, want := rec.Data["profile_identifier"], any("com.example.scrubbed.profile"); got != want {
 		t.Errorf("profile_identifier = %v, want %v", got, want)
 	}
-	if got, want := status.Data["profiles_reported"], any(1); got != want {
-		t.Errorf("profiles_reported = %v, want %v", got, want)
+	if got, want := status.Data["profiles_reported_count"], any(1); got != want {
+		t.Errorf("profiles_reported_count = %v, want %v", got, want)
 	}
-	if status.Data["count_mismatch"] != nil {
-		t.Errorf("count_mismatch = %v, want absent", status.Data["count_mismatch"])
+	if got := status.Data["source_issue_count"]; got != 0 {
+		t.Errorf("source_issue_count = %v, want 0 (no count_mismatch issue)", got)
 	}
 	items, ok := rec.Data["payload_items"].([]any)
 	if !ok || len(items) != 1 {
@@ -1129,13 +1206,14 @@ func TestConfigProfilesCollect_ContextCancelled(t *testing.T) {
 		recs = append(recs, r)
 		return nil
 	})
-	if err != nil && !errors.Is(err, context.Canceled) {
-		t.Errorf("unexpected error: %v", err)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Stream = %v, want context.Canceled", err)
 	}
 	status := requireStatusRecord(t, recs)
-	if status.Data["context_error"] == nil {
-		t.Error("status context_error missing")
+	if got, want := status.Data["termination"], any(collection.TerminationCancelled); got != want {
+		t.Errorf("termination = %v, want %v", got, want)
 	}
+	requireRecordsOfKind(t, recs, collection.ErrorRecordKind, 0)
 }
 
 // =============================================================================
@@ -1195,5 +1273,125 @@ func verifyConfigProfileRecordStructure(t *testing.T, rec types.Record) {
 	}
 	if rec.Data == nil {
 		t.Error("Data should not be nil")
+	}
+}
+
+// stubProfilesRunnerStderr is stubProfilesRunner with stderr output.
+func stubProfilesRunnerStderr(t *testing.T, out, stderr []byte, err error) {
+	t.Helper()
+	orig := profilesRunner
+	profilesRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
+		return out, stderr, err
+	}
+	t.Cleanup(func() { profilesRunner = orig })
+}
+
+// TestConfigProfilesCollect_StderrOnSuccessIsKept checks that the stderr of
+// a profiles run that succeeded is kept in full in profiles_stderr and gives
+// a stderr issue, which does not set partial.
+func TestConfigProfilesCollect_StderrOnSuccessIsKept(t *testing.T) {
+	out := buildProfilesOutput(t, profileFixture{Identifier: "com.example.stderr", UUID: "UUID-STDERR"})
+	stderr := "  profiles: note one\nprofiles: note two\n"
+	stubProfilesRunnerStderr(t, out, []byte(stderr), nil)
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	if err := statustest.Validate(recs); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	requireConfigProfileRecords(t, recs, 1)
+	status := requireStatusRecord(t, recs)
+	if status.Data["profiles_stderr"] != stderr {
+		t.Errorf("profiles_stderr = %#v, want the full stderr %q", status.Data["profiles_stderr"], stderr)
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 2 || issues[0]["kind"] != "stderr" || issues[0]["path"] != configProfilesPath || issues[0]["error"] != "  profiles: note one" {
+		t.Errorf("source_issues = %#v, want two stderr issues", status.Data["source_issues"])
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false: stderr of a run that succeeded loses no evidence", status.Data["partial"])
+	}
+}
+
+// TestConfigProfilesCollect_StderrOnFailureIsKept checks that the stderr of
+// a failed profiles run is kept in full, as base64 when it is not UTF-8.
+func TestConfigProfilesCollect_StderrOnFailureIsKept(t *testing.T) {
+	stubProfilesRunnerStderr(t, nil, []byte{0xff, 0xfe, 'x'}, errors.New("exit status 1"))
+
+	recs, err := collectSystemTestModule(t.Context(), configProfilesModule{}, nil)
+	if err != nil {
+		t.Fatalf("collect = %v, want nil", err)
+	}
+	status := requireStatusRecord(t, recs)
+	if status.Data["profiles_stderr_base64"] != "//54" {
+		t.Errorf("profiles_stderr_base64 = %#v, want //54", status.Data["profiles_stderr_base64"])
+	}
+}
+
+// emptyProfilesOutput is a profiles plist with no scope.
+func emptyProfilesOutput(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := plist.NewEncoder(&buf).Encode(map[string]any{}); err != nil {
+		t.Fatalf("encode empty profiles plist: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestStatusContract_ConfigurationProfiles(t *testing.T) {
+	m := configProfilesModule{}
+	t.Run("completed", func(t *testing.T) {
+		stubProfilesRunner(t, emptyProfilesOutput(t), nil)
+		st := statustest.Completed(t, "configuration_profiles", m, newTestCollectionRun(m))
+		if st.Data["partial"] != false {
+			t.Errorf("partial = %v, want false on an empty run", st.Data["partial"])
+		}
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		stubProfilesRunner(t, emptyProfilesOutput(t), nil)
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		stubProfilesRunner(t, emptyProfilesOutput(t), nil)
+		statustest.Cancelled(t, m, newTestCollectionRun(m))
+		statustest.RejectAfterCancel(t, m, newTestCollectionRun(m))
+	})
+}
+
+// TestConfigProfilesCancelDuringCommand checks that a cancellation that stops
+// the profiles command is not a failed source: no collection_error record,
+// and Stream returns the cancel cause.
+func TestConfigProfilesCancelDuringCommand(t *testing.T) {
+	cause := errors.New("stop collection")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	orig := profilesRunner
+	profilesRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
+		cancel(cause)
+		return nil, nil, errors.New("signal: killed")
+	}
+	t.Cleanup(func() { profilesRunner = orig })
+
+	m := configProfilesModule{}
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
+		return nil
+	})
+	if !errors.Is(err, cause) {
+		t.Fatalf("Stream = %v, want the cancel cause", err)
+	}
+	if verr := statustest.Validate(recs); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	requireRecordsOfKind(t, recs, collection.ErrorRecordKind, 0)
+	st := recs[len(recs)-1]
+	if st.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("termination = %v, want cancelled", st.Data["termination"])
+	}
+	// R12: no source failure; Finish keeps the custom cause.
+	if got := st.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": cause.Error()}) {
+		t.Errorf("source_errors = %#v, want only the cancel cause", got)
 	}
 }

@@ -4,7 +4,7 @@
 **Evidence type**: Live system state — `system_profiler` (displays/audio/Thunderbolt) + `ioreg` (USB); plus the windowserver display-history plist and retained unified-log physical-device lifecycle events<br>
 **Default paths**: CLIs `system_profiler` / `ioreg`; shared `/usr/bin/log show`; `/Library/Preferences/com.apple.windowserver.displays.plist` and every resolved user's `~/Library/Preferences/ByHost/com.apple.windowserver.displays.*.plist`<br>
 **Source code**: `internal/modules/system/connected_devices.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -90,19 +90,50 @@ One focused-query summary.
 
 ### `malformed_entry`
 
-A source value has an unexpected shape. Full or bounded source data can be available.
+A source value has an unexpected shape. The record keeps the complete value when it fits. Then it does not have `evidence_partial` and does not set `partial`. A record that keeps only a preview of the value has `evidence_partial: true`.
 
 ### `evidence_chunk`
 
 One base64 slice of a malformed retained-log line that does not fit one record. It links to its `malformed_entry` parent through `evidence_id`.
 
+### `item_error`
+
+One item that the module could not write. For example, a display-history or USB record that is too large for the record cap. The module first replaced its large fields with previews. The record has `encode_error`, the bounded fields that describe the item (for example `dropped_record_kind` and a preview) and `evidence_partial: true`. Each one adds 1 to `encode_errors` and adds an `encode` issue to `source_issues`.
+
+### `source_evidence`
+
+The evidence that the module holds for a failed source: the raw command output, or the metadata and a raw prefix of a display-history plist. The record has `source`, `stage` when known, and the raw or file fields. It comes right before the `collection_error` record of the same source. It has `evidence_partial: true` when it keeps only a prefix of the raw bytes.
+
 ### `collection_error`
 
-A source or record failed. This does not mean the source contained no devices. For a failed home-discovery source, `source` is `dscl` or `/Users`. A `dscl` record also has `kind`, and a `/Users` record also has `path`.
+One whole source that failed. This does not mean the source contained no devices. The record has the standard shape: `source`, `error` and an optional `path`. The `error` text starts with the stage. The source is one of these:
+
+- `system_profiler`, with the data type in the stage, for example `SPDisplaysDataType decode: …`
+- `ioreg`
+- a display-history plist path or a `ByHost` directory path
+- `dscl` or `/Users`, for a failed home-discovery source. The `dscl` stage is `exec`, `deadline` or `decode`.
+- `unified_log`, with the stage `consume`, for a shared-handle `Consume` error
+
+A command that fails but prints output that Kangal can decode adds only a `source_errors` entry, and the module parses the output.
 
 ### `collection_status`
 
-Source counts and errors. Cancellation or an output callback failure can prevent delivery.
+The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields, [Unified Log status keys](../output/status-record.md#unified-log-status-keys) for the shared Unified Log fields and [Home discovery](../output/coverage.md#home-discovery) for the home discovery fields.
+
+This module adds:
+
+- the live and history counts: `displays_emitted`, `display_adapters_emitted`, `display_history_emitted`, `audio_emitted`, `audio_excluded`, `audio_excluded_by_scope`, `thunderbolt_emitted`, `usb_emitted` and `display_history_homes_excluded`
+- the retained-log counts: `device_log_events_emitted`, `lines_read_count`, `events_returned_count`, `events_excluded` and `trailers_emitted`
+- the malformed and item counts: `malformed_emitted`, `malformed_truncated_skipped` and `encode_errors`
+- `device_log_filter_version`, `device_log_source_combined` and `note`
+- `system_profiler_stderr`: a map from each `system_profiler` data type to the full stderr of its run. Kangal keeps the stderr on success and on failure. When the stderr is not valid UTF-8, the bytes are in `system_profiler_stderr_base64`.
+- `ioreg_stderr`: the full stderr of the `ioreg` run, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `ioreg_stderr_base64`.
+- issue kind `stderr`: one line of stderr from a `system_profiler` or `ioreg` run that succeeded. This issue does not set `partial`.
+- the classification fields `evidence_scope`, `connection_scope`, `physical_external` and `plugged_external`, with diagnostic values
+
+Each failed source has an entry in `source_errors`, keyed by its path or by the command name (`system_profiler`, `ioreg`). A failed shared `log show` uses `unified_log` and the text `<phase>: <error>`. A shared-handle `Consume` error uses `unified_log` and the text `consume: <error>`. An unavailable shared handle uses `unified_log` and the text `acquire: <error>`, and the module then stops with termination `failed`. A failed home-discovery source uses `dscl` or `/Users`.
+
+The Field reference below describes the fields that this module adds.
 
 ## Data formatting
 
@@ -115,12 +146,12 @@ Source counts and errors. Cancellation or an output callback failure can prevent
   `event_fields` when it fits. A focused-only query can emit its summary as
   `device_log_stream_trailer`. A broad shared trailer is source-global and is
   not emitted as a focused device trailer.
-- **Size guard:** normal module output is shaped into semantic records intended to stay below the **920 KiB** per-record cap used for the largest display-history, USB subtree, and retained-log records.
-- Display-history plist reads are capped before parsing; an oversized source emits `collection_error` with source size, read cap, mtime, and integrity metadata. If a display-history semantic record exceeds the cap, the module first replaces large fields with bounded previews. It keeps the original record kind and source mtime. Encoding failure or an oversized result produces `collection_error`. A preview cannot restore omitted values.
-- USB child/plugin subtrees are emitted as linked semantic records (`usb_device_children` / `usb_device_plugins`). If a linked USB subtree still exceeds the cap, the linked record is explicitly truncated with original byte length, SHA-1, and bounded preview metadata. If the USB parent itself remains oversized after known subtrees are split, the parent device still emits as `usb_device` with identity/classification intact and a bounded `device_fields_*` preview.
+- **Size guard:** the module divides its output into semantic records that stay below the **920 KiB** per-record cap. The cap applies to the largest display-history, USB subtree and retained-log records.
+- Display-history plist reads are capped before parsing. An oversized source emits a `source_evidence` record with source size, read cap, mtime and integrity metadata. Then it emits a `collection_error` record. If a display-history semantic record exceeds the cap, the module first replaces large fields with bounded previews. It keeps the original record kind and source mtime. Encoding failure or an oversized result produces an `item_error` record. A preview cannot restore omitted values.
+- USB child/plugin subtrees are emitted as linked semantic records (`usb_device_children` / `usb_device_plugins`). If a linked USB subtree still exceeds the cap, the linked record is explicitly truncated with original byte length, SHA-1, and bounded preview metadata. The USB parent can stay too large after the module splits the known subtrees. Then the parent device still emits as `usb_device`. It keeps its identity and classification, and has a bounded `device_fields_*` preview.
 - Oversized retained-log records keep classification and match metadata, then replace the full log payload with length, SHA-1, and bounded base64 preview fields.
 - A malformed log line keeps its retained bytes in `raw_base64`, with its original length and SHA-1. If the line does not fit one record, its bytes go into linked 192 KiB `evidence_chunk` records. Join the chunk `raw_base64` values in `raw_chunk_index` order to rebuild the retained bytes.
-- Small raw error payloads are preserved as `raw_b64`; larger raw payloads carry `raw_length`, `raw_sha1`, and a bounded `raw_preview_b64`.
+- On a `source_evidence` record, small raw outputs are preserved as `raw_b64`; larger raw outputs carry `raw_length`, `raw_sha1`, and a bounded `raw_preview_b64`.
 
 **Collection scope**
 
@@ -134,9 +165,9 @@ retained-log candidates from the collection-scoped Unified Log provider.
 The module uses source-specific evidence rather than treating every source as the same kind of "connected device" signal:
 
 1. **Live inventory answers what is attached now.** `system_profiler` and `ioreg` records are current-state observations. These are the only records that can set `plugged_external: true`, because they describe devices present at collection time.
-2. **WindowServer display history answers what display configurations and UUIDs macOS has saved before.** The display-history plists are historical/persisted state. They are good for display UUIDs, saved layout/resolution context, and identity tuples, but they do not by themselves prove that a display is currently attached or provide precise attach/detach timestamps.
+2. **WindowServer display history answers what display configurations and UUIDs macOS has saved before.** The display-history plists are historical/persisted state. They are good for display UUIDs, saved layout and resolution context, and identity tuples. They do not prove alone that a display is attached now. They do not give precise attach or detach timestamps.
 3. **Retained Unified Log entries answer when lifecycle events happened.** Unified Log rows provide timestamped hotplug/configuration/identity evidence when macOS still retains the relevant log entries. They are timeline evidence, not a complete inventory.
-4. **Correlation is explicit and conservative.** A retained-log display event may provide the human name or EDID-like tuple (`vendor_id`, `product_id`, `serial_number`), while the WindowServer plist may provide only a UUID and layout. The module preserves both and promotes fields where possible, but does not invent a UUID-to-log-event mapping unless the source gives enough information.
+4. **Correlation is explicit and conservative.** A retained-log display event can give the human name or EDID-like tuple (`vendor_id`, `product_id`, `serial_number`). The WindowServer plist can give only a UUID and layout. The module keeps both and promotes fields where possible. It does not invent a UUID-to-log-event mapping unless the source gives enough information.
 
 For example, an external display connected over USB-C may appear as:
 
@@ -147,17 +178,17 @@ For example, an external display connected over USB-C may appear as:
 **Live state:**
 
 - **Displays** — `system_profiler SPDisplaysDataType`:[^1] EDID identity (serial number, product/vendor id), connection type, resolution. A capture/adapter dongle presents a distinctive or spoofed EDID here.
-- **Audio devices** — `SPAudioDataType`: transport and manufacturer for cabled or docked external audio endpoints. The module emits display/USB/HDMI audio as plugged endpoints; built-in, Bluetooth, virtual, and otherwise non-plugged audio rows are emitted as filtered rows so analysts can see what was excluded from the plugged-device view.
+- **Audio devices** — `SPAudioDataType`: transport and manufacturer for cabled or docked external audio endpoints. The module emits display, USB and HDMI audio as plugged endpoints. Built-in, Bluetooth, virtual and other non-plugged audio rows are emitted as filtered rows. Analysts can see what the plugged-device view excludes.
 - **Thunderbolt / USB4** — `SPThunderboltDataType`: bus topology and attached-device identity.
 - **USB devices** — `ioreg -a -r -c IOUSBHostDevice -l`:[^2] vendor/product ids, serial, speed. Read from the IORegistry because `system_profiler SPUSBDataType` is empty on Apple Silicon.
 
 **Historical and retained evidence:**
 
-- **Display history** — `com.apple.windowserver.displays.plist` (the system plist plus every **resolved** user's per-host `ByHost` variant, discovered via the shared home enumeration). The module parses observed Apple windowserver keys such as `DisplayUUIDMappings_v3.UsedUUIDs`, UUID→identity mappings, and saved configuration sets; these keys are private implementation details, not stable public API.
+- **Display history** — `com.apple.windowserver.displays.plist` (the system plist plus every **resolved** user's per-host `ByHost` variant, discovered via the shared home enumeration). The module parses observed Apple windowserver keys such as `DisplayUUIDMappings_v3.UsedUUIDs`, UUID→identity mappings and saved configuration sets. These keys are private implementation details, not stable public API.
 
-    User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Failed sources have `collection_error` records and `source_errors` entries. The status fields describe other discovery results.
+    User homes come from [shared home discovery](../output/coverage.md#home-discovery). Failed sources have `collection_error` records and `source_errors` entries. The status fields describe other discovery results.
 
-    Kangal reads only an allowlist of homes that it treats as local: homes under `/Users/`, plus the root homes `/var/root` and `/private/var/root`. The same paths under `/System/Volumes/Data` are also local. The comparison is case-sensitive. Kangal does not verify the locality of other homes, so it does not read them. The status record counts these homes in `display_history_homes_skipped`, but it does not name them. A skipped home does not set `partial`.
+    Kangal reads only an allowlist of homes that it treats as local: homes under `/Users/`, plus the root homes `/var/root` and `/private/var/root`. The same paths under `/System/Volumes/Data` are also local. The comparison is case-sensitive. Kangal does not verify the locality of other homes, so it does not read them. The status record counts these homes in `display_history_homes_excluded`, but it does not name them. An excluded home does not set `partial`.
 
     Treat a display UUID as a strong correlation key across hosts and time, not standalone proof of one physical monitor. Corroborate it with serial, vendor/product, identity tuple, saved resolution/layout, and retained-log lifecycle context. Emitted as concise semantic records: source summary, display rows, identity mapping rows, display-set metadata, and one row per saved display configuration. Identity-backed historical rows are marked as `historical_external_candidate: true` and `physical_external: true`, but remain `plugged_external: false`.
 
@@ -191,7 +222,7 @@ For example, an external display connected over USB-C may appear as:
   result set. **Access:** requires the privileges needed to read the unified log
   (root in practice). **Retention:** limited to the on-device store.
 
-Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle error emits a `collection_error`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`; display-history semantic records use the source plist's mtime; display-history integrity/decode errors use collection time and preserve the plist mtime in `data.source_mtime` when available; `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarizes per-source counts while the output callback remains usable. On cancellation, the wrapped `context` error is the authoritative interruption signal; the status record may not reach output once the callback rejects further records.
+Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle Consume error emits a `collection_error` with the source `unified_log`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`. Display-history semantic records use the source plist's mtime. Display-history integrity and decode errors use the collection time. They keep the plist metadata, with its mtime, in `data.file` when it is available. `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarises per-source counts on every exit. On cancellation, the module returns the context cause. The status record does not reach output when the callback rejects records.
 
 ## Field reference
 
@@ -201,7 +232,9 @@ Each source runs and fails independently: a hard source failure emits a `collect
 
 Kangal record kind and classification. Included on each record.
 
-`"display"`, `"display_adapter"` (GPU parent, always emitted per GPU), `"display_history"` (one summary per display-history plist), `"display_history_mappings"`, `"display_history_display"`, `"display_history_identity"`, `"display_history_set"`, `"display_history_config"`, `"audio_device"`, `"audio_device_filtered"` (non-plugged audio rows kept with `filter_reason`), `"thunderbolt_bus"`, `"usb_device"`, `"usb_device_children"` / `"usb_device_plugins"` (linked semantic subtrees with `parent` identity), `"usb_device_field"`, `"device_log_event"`, `"device_log_stream_trailer"`, `"malformed_entry"`, `"evidence_chunk"`, `"collection_error"`, or `"collection_status"`. See the source-specific fields for diagnostic record contents.
+The value is one of the record kinds below. `"display_adapter"` is the GPU parent, always emitted per GPU. `"display_history"` is one summary per display-history plist. `"audio_device_filtered"` keeps non-plugged audio rows with `filter_reason`. `"usb_device_children"` and `"usb_device_plugins"` are linked semantic subtrees with `parent` identity.
+
+`"display"`, `"display_adapter"`, `"display_history"`, `"display_history_mappings"`, `"display_history_display"`, `"display_history_identity"`, `"display_history_set"`, `"display_history_config"`, `"audio_device"`, `"audio_device_filtered"`, `"thunderbolt_bus"`, `"usb_device"`, `"usb_device_children"`, `"usb_device_plugins"`, `"usb_device_field"`, `"device_log_event"`, `"device_log_stream_trailer"`, `"malformed_entry"`, `"evidence_chunk"`, `"item_error"`, `"source_evidence"`, `"collection_error"`, or `"collection_status"`. See the source-specific fields for diagnostic record contents.
 
 ### `data.evidence_scope`
 
@@ -214,7 +247,7 @@ Every record carries classification fields so analysts can separate current plug
 - **data.evidence_scope** — `current_live_state`, `historical`, `retained_log`, or `diagnostic`.
 - **data.connection_scope** — `plugged_external`, `wireless_external`, `built_in`, `virtual`, `host_adapter`, `bus_controller`, `historical`, `retained_log_event`, `diagnostic`, or `unknown`.
 - **data.physical_external** — `true` when the record is for a physical device outside the Mac. Bluetooth audio rows from live audio inventory are kept as `audio_device_filtered` but are not plugged-device evidence; wireless colocation belongs to the wireless investigation lane.
-- **data.plugged_external** — `true` only when live state supports a cabled or docked external endpoint, such as a USB device, an external display, or display/USB/HDMI audio. USB linked subtree records (`usb_device_children` / `usb_device_plugins`) inherit this from their parent device because they are context for that plugged endpoint. It is `false` for Bluetooth, virtual devices, built-in hardware, Thunderbolt bus controller rows, display-history rows, retained-log rows, and diagnostics.
+- **data.plugged_external** — `true` only when live state supports a cabled or docked external endpoint. Examples are a USB device, an external display, or display/USB/HDMI audio. USB linked subtree records (`usb_device_children` / `usb_device_plugins`) inherit this from their parent device. They are context for that plugged endpoint. It is `false` for Bluetooth, virtual devices, built-in hardware, Thunderbolt bus controller rows, display-history rows, retained-log rows, and diagnostics.
 - **data.historical_external_candidate** — included on display-history rows when a WindowServer identity tuple maps a historical display UUID. This is persisted historical evidence for an external display candidate, not proof of current attachment.
 
 For the current plugged endpoint list, use `data.evidence_scope == "current_live_state" AND data.plugged_external == true` and restrict `data.record_kind` to `display`, `audio_device`, or `usb_device`. For previous display evidence, use `data.evidence_scope == "historical"` with `data.historical_external_candidate == true` or `data.contains_external_candidate == true`. Keep linked USB rows, historical rows, retained-log rows, and diagnostic rows when reconstructing device context, timeline, or collection fullness.
@@ -414,11 +447,11 @@ Number of configurations: across all sets on `display_history`, for one display 
 
 Number of decoded mapping identities. Included on `display_history`.
 
-### `data.source_file_bytes`
+### `data.file`
 
-**Source:** Device source observation or Kangal derivation
+**Source:** `fstat` of the opened display-history plist, or its `lstat` when the open failed
 
-Source plist size in bytes. Included on the history summary and on source errors when file size is available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the display-history plist. `source` is `fstat` after the module opened the plist, or `lstat` when it refused or failed before the open completed (for example a symbolic link or a directory). Included on the `display_history` summary, on display-history `source_evidence` records when the module has a stat, and on the error record that replaces a display-history record that is too large.
 
 ### `data.config_index`
 
@@ -522,13 +555,13 @@ History UUID membership or identity-backed candidate flag. Candidate flags are n
 
 History summary/display configuration rows. Known row keys are documented below.
 
-- **`display_history`** — source-level summary: `top_level_keys`, `display_count`, `displays`, `set_count`, `config_count`, `identity_count`, `metadata_fields`, and `source_file_bytes`. The nested `displays` summary includes `historical_external_candidate: true` when a UUID has a mapped identity.
+- **`display_history`** — source-level summary: `top_level_keys`, `display_count`, `displays`, `set_count`, `config_count`, `identity_count`, `metadata_fields`, and `file`. The nested `displays` summary includes `historical_external_candidate: true` when a UUID has a mapped identity.
 - **`display_history_display`** — one row per UUID seen in `UsedUUIDs` or display configs: `display_uuid`, `identity` when mapped, `historical_external_candidate` when identity-backed, `seen_in_used_uuids`, `config_count`, and `sets`.
 - **`display_history_identity`** — one row per `UUIDEntryMap` tuple: `entry_key`, `identity`, `display_uuid`, `historical_external_candidate` when identity-backed, `tuple_index`, and `identity_tuple`.
 - **`display_history_set`** — non-`Configs` fields from `DisplayAnyUserSets` or `DisplaySets`, such as `Underscan`, `Version`, and future keys.
-- **`display_history_config`** — one row per saved config with promoted `config_version`, `display_count`, `display_uuids`, `contains_external_candidate`, `external_candidate_display_uuids`, concise per-display `identity` / `historical_external_candidate` / `current_info` / `unmirror_info`, and full `config_fields`.
+- **`display_history_config`** — one row per saved config, with full `config_fields`. The promoted fields are `config_version`, `display_count`, `display_uuids`, `contains_external_candidate` and `external_candidate_display_uuids`. Each display has a concise `identity`, `historical_external_candidate`, `current_info` and `unmirror_info`.
 - Display-history rows use the source plist's mtime as `event_time`, so they indicate when the persisted display configuration file last changed. They do not provide precise connect/disconnect times.
-- Display-history `collection_error` records may include **data.source_mtime** and **data.integrity_issues** when the plist exists but cannot be trusted or decoded.
+- Display-history `source_evidence` records may include **data.file** and **data.integrity_issues** when the plist exists but cannot be trusted or decoded.
 
 ### `data.displays[].display_uuid`
 
@@ -664,9 +697,9 @@ Complete audio or USB object, except USB fields moved to linked records or repla
 - Built-in, Bluetooth, virtual, and otherwise non-plugged rows are emitted as `audio_device_filtered` with `plugged_external: false` and `filter_reason: non_plugged_audio_device`. They are kept for collection transparency but should not be included in the current plugged endpoint list.
 
 - **Compatibility/promoted fields:** **data.vendor_name / product_name / serial_number / id_vendor / id_product**, **data.device_name**.
-- **Normalized osquery-style fields:** **data.vendor / model / serial**, **data.vendor_id / model_id** (zero-padded hex from `idVendor` / `idProduct`), **data.usb_address / usb_port**, **data.version** (decoded BCD `bcdDevice`), **data.class / subclass / protocol**, and **data.removable** (`0` for `non-removable=yes`, otherwise `1`).
+- **Normalised osquery-style fields:** **data.vendor / model / serial**, **data.vendor_id / model_id**, **data.usb_address / usb_port**, **data.version**, **data.class / subclass / protocol** and **data.removable**. `vendor_id` and `model_id` are zero-padded hex from `idVendor` and `idProduct`. `version` is the decoded BCD `bcdDevice`. `removable` is `0` for `non-removable=yes`, otherwise `1`.
 - **data.interface_count / interface_classes** — Kangal-derived count of immediate `IORegistryEntryChildren` objects whose `IOObjectClass` is exactly `IOUSBHostInterface`, plus one descriptor summary for each counted interface. Each summary contains the available `class`, `subclass`, and `protocol` values from `bInterfaceClass`, `bInterfaceSubClass`, and `bInterfaceProtocol`. The values use the same decimal-string format as the device-level class fields. Both fields are not included when the child array is not included or has no matching interface. A counted interface can have an empty or partial summary when its descriptor values are not included or cannot be normalized.
-- If `IORegistryEntryChildren` is included with an unexpected non-array shape, Kangal emits a `malformed_entry` diagnostic with the original value and still emits the `usb_device` with its full `device_fields`.
+- `IORegistryEntryChildren` can have an unexpected shape that is not an array. Then Kangal emits a `malformed_entry` diagnostic with the original value. It still emits the `usb_device` with its full `device_fields`.
 - **data.device_fields** — full verbatim IORegistry entry. When oversized, `device_fields_split: true` + `device_fields_original_bytes`, and the shed subtrees are emitted as **`usb_device_children`** / **`usb_device_plugins`** records carrying a `parent` identity map to correlate. If a linked subtree is still too large, the linked record carries `evidence_partial: true`, `subtree_truncated: true`, `subtree_original_bytes`, `subtree_sha1`, `subtree_preview_b64`, and `subtree_preview_length`. If the parent is still too large after Kangal moves known subtrees, `usb_device` keeps the promoted identity and classification fields and sets `evidence_partial: true`. It replaces `device_fields` with `device_fields_length`, `device_fields_sha1`, `device_fields_preview_b64`, and `device_fields_preview_length`.
 - Interface promotion does not change or remove `IORegistryEntryChildren`. When an oversized child tree moves to a linked `usb_device_children` record, the interface summary remains on its parent `usb_device` record.
 
@@ -1028,17 +1061,23 @@ Diagnostic source, error, malformed context/type, dropped kind, or source mtime.
 
 Diagnostic source, error, malformed context/type, dropped kind, or source mtime. Included only on the applicable error path.
 
-### `data.kind`
-
-**Source:** Kangal derivation — display-history home discovery
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on a `collection_error` record for `dscl`.
-
 ### `data.path`
 
-**Source:** Kangal derivation — display-history home discovery
+**Source:** Kangal derivation
 
-The path `/Users`. Included only on a `collection_error` record for `/Users`.
+The failed path on a `collection_error` record: a display-history plist, a `ByHost` directory or `/Users`. Not included for a command or the Unified Log.
+
+### `data.stage`
+
+**Source:** Kangal derivation
+
+`source_evidence` only. The step that failed, for example `SPDisplaysDataType run`, `SPDisplaysDataType decode`, `open`, `read` or `decode`.
+
+### `data.encode_error`
+
+**Source:** Kangal derivation
+
+`item_error` only. Why the module could not write the item.
 
 ### `data.context`
 
@@ -1065,12 +1104,6 @@ Diagnostic source, error, malformed context/type, dropped kind, or source mtime.
 Diagnostic source, error, malformed context/type, dropped kind, or source mtime. Included only on the applicable error path.
 
 ### `data.dropped_record_kind`
-
-**Source:** Device source observation or Kangal derivation
-
-Diagnostic source, error, malformed context/type, dropped kind, or source mtime. Included only on the applicable error path.
-
-### `data.source_mtime`
 
 **Source:** Device source observation or Kangal derivation
 
@@ -1116,7 +1149,7 @@ Source read cap, log-line cap/original bytes, or raw error payload/preview bytes
 
 **Source:** Device source observation or Kangal derivation
 
-Complete small error or plist bytes in base64. Conditional on the error path.
+`source_evidence` only. Complete small command output or plist bytes in base64.
 
 ### `data.raw_sha1`
 
@@ -1140,7 +1173,7 @@ Malformed log line or `evidence_chunk` only. The retained line bytes, or one chu
 
 **Source:** Derived — set when the record does not keep all of its evidence
 
-Included only when true. The record does not keep all of its evidence. A malformed log line has it because Kangal could not decode the line (`parse_error`). This is true even when the record keeps the raw bytes in full. A bounded record has it when it keeps only a preview of a value, or an error in place of a value: `event_fields_truncated`, `raw_truncated`, `device_fields_truncated`, `subtree_truncated`, `field_value_truncated`, a display-history `<bounded_field>_truncated`, or a display-history `<bounded_field>_encode_error`. Each such record sets the status `partial` to `true`.
+Included only when true. The record does not keep all of its evidence. A malformed entry or log line that keeps its raw bytes in full does not have it. A bounded record has it when it keeps only a preview of a value, or an error in place of a value. These fields show it: `event_fields_truncated`, `raw_truncated`, `raw_inline_truncated`, `device_fields_truncated`, `subtree_truncated`, `field_value_truncated`, a display-history `<bounded_field>_truncated`, or a display-history `<bounded_field>_encode_error`. Every `item_error` record has it. Each such record sets the status `partial` to `true`.
 
 ### `data.evidence_chunked`
 
@@ -1170,13 +1203,13 @@ Chunked log line only. Number of `evidence_chunk` records for the line.
 
 **Source:** Device source observation or Kangal derivation
 
-Included only when true: bounded malformed value, raw error prefix, or capped log line.
+Included only when true: bounded malformed value or capped log line.
 
 ### `data.raw_inline_truncated`
 
 **Source:** Device source observation or Kangal derivation
 
-Included only when true: bounded malformed value, raw error prefix, or capped log line.
+`source_evidence` only. Included only when true: the record keeps only a prefix of the raw bytes.
 
 ### `data.displays_emitted`
 
@@ -1202,11 +1235,11 @@ Status only. Always included. Display-history records from windowserver plists.
 
 Status only. Always included. Live plugged audio records.
 
-### `data.audio_filtered`
+### `data.audio_excluded`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only. Always included. Non-plugged audio rows filtered out.
+Status only. Always included. Non-plugged audio rows that the plugged-device view leaves out. Kangal emits them as `audio_device_filtered` records.
 
 ### `data.thunderbolt_emitted`
 
@@ -1226,119 +1259,47 @@ Status only. Always included. USB records.
 
 Status only. Always included. Matched `device_log_event` records.
 
-### `data.device_log_lines_read`
+### `data.lines_read_count`
 
 **Source:** Device source observation or Kangal derivation
 
 Status only. Always included. Log items consumed by this module.
 
-### `data.device_log_events_returned`
+### `data.events_returned_count`
 
 **Source:** Device source observation or Kangal derivation
 
 Status only. Always included. Log entries received before the relevance filter.
 
-### `data.device_log_events_filtered`
+### `data.events_excluded`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only. Always included. Log entries rejected by the relevance filter.
+Status only. Always included. Log entries rejected by the relevance filter. They are out of scope and do not set `partial`.
 
-### `data.device_log_trailers`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Always included. Summary trailers received.
-
-### `data.entries_skipped`
+### `data.trailers_emitted`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only. Always included. Malformed entries emitted as `malformed_entry`.
+Status only. Always included. Focused summary trailers emitted as `device_log_stream_trailer`.
 
-### `data.device_log_queue_capacity`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Shared-queue capacity/wait measurements. Included when the provider delivers its terminal summary.
-
-### `data.device_log_backpressure_events`
+### `data.malformed_emitted`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only. Shared-queue capacity/wait measurements. Included when the provider delivers its terminal summary.
+Status only. Always included. `malformed_entry` records that keep the complete raw value or line. It does not set `partial`.
 
-### `data.device_log_backpressure_duration_ms`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Shared-queue capacity/wait measurements. Included when the provider delivers its terminal summary.
-
-### `data.device_log_source_lines_read`
+### `data.malformed_truncated_skipped`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
+Status only. Always included. `malformed_entry` records that keep only a preview or a prefix of the raw value or line. A value above 0 sets `partial`.
 
-### `data.device_log_source_entries`
+### `data.encode_errors`
 
-**Source:** Device source observation or Kangal derivation
+**Source:** Kangal derivation
 
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_source_malformed`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_source_trailers`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_routed_lines`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_routed_entries`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_routed_malformed`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_routed_trailers`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, broad or combined query, when the provider delivers its terminal summary: shared-source and per-consumer counts.
-
-### `data.device_log_unroutable_malformed`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, for a broad or combined query, when the provider delivers its terminal summary. Malformed lines not sent to this consumer because their device relevance is unknown. A combined query counts no line as unroutable.
-
-### `data.device_log_reported_count`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, when supplied. Count from a focused device-log summary trailer. A broad trailer does not set this field.
-
-### `data.device_log_source_reported_count`
-
-**Source:** Device source observation or Kangal derivation
-
-Count from the shared source trailer, when supplied. Included on status for a broad or combined query. It is not a device-finding count.
+Status only. Always included. `item_error` records. A value above 0 sets `partial`.
 
 ### `data.device_log_filter_version`
 
@@ -1346,47 +1307,11 @@ Count from the shared source trailer, when supplied. Included on status for a br
 
 Status only. Always included. Physical-device lifecycle log filter version for this run.
 
-### `data.device_log_query_scope`
+### `data.note`
 
 **Source:** Device source observation or Kangal derivation
 
-Status only. `connected_devices` for a focused-only query, or `all` when this module shares the broad source. Not included for a combined query.
-
-### `data.device_log_invocation`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, when available. Flattened invocation of the shared command. Arguments with spaces are not shell quoted. Do not use this text as a replayable command.
-
-### `data.device_log_acquisition_error`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Included when the module-bound shared handle is unavailable. The module emits status before it returns the access error. It does not start live host sources as a fallback.
-
-### `data.device_log_stderr`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only, when available. Bounded diagnostic output from the shared `log` command.
-
-### `data.device_log_warning`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Included when the command reports a diagnostic and returns no Unified Log entries.
-
-### `data.device_log_source_count_raw`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only: original broad or combined source count value when available.
-
-### `data.device_log_stderr_truncated`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Included only when the stderr is more than its limit. A true value sets `partial` to `true`.
+Status only. Included when the shared `log` command reports a diagnostic and returns no Unified Log entries. It tells you that the local log store can be inaccessible.
 
 ### `data.device_log_source_combined`
 
@@ -1394,80 +1319,29 @@ Status only. Included only when the stderr is more than its limit. A true value 
 
 Status or malformed log line. Included only when true: the query combines more than one focused interest. Source counts describe the shared command. The provider sends each malformed line to every focused consumer that is reading. Its interest and device relevance are unknown.
 
-### `data.termination`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Always included. `completed` when every source ran, `cancelled` when the context ended the run, or `failed` when the shared handle is unavailable without cancellation.
-
-### `data.partial`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Always included. `true` when `source_errors` is not empty, the shared `log show` failed, or the shared handle is unavailable. It is also `true` when `partial_records_emitted` or `entries_skipped` is above zero, `device_log_stderr_truncated` is true, or `termination` is not `completed`. Some [`data.source_issues`](#datasource_issues) kinds also set it. A malformed log line that this module did not receive does not set it.
-
-### `data.records_emitted`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Always included. Number of records that output accepted before the status record, including `evidence_chunk`.
-
-### `data.partial_records_emitted`
-
-**Source:** Derived — count of emitted records that have `evidence_partial: true`
-
-Status only. Always included. Number of the records counted by `records_emitted` that have `evidence_partial: true`. A value above zero sets `partial` to `true`.
-
-### `data.audio_filtered_by_scope`
+### `data.audio_excluded_by_scope`
 
 **Source:** Device source observation or Kangal derivation
 
 Status only. Counts of filtered audio rows by `connection_scope`. Not included when empty.
 
-### `data.source_errors`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Map of source path or command to failure message. Not included when empty. Sibling sources still ran. A failed shared `log show` uses `unified_log` and the text `<phase>: <error>`. The phase is `prepare`, `start`, `read`, or `wait`. A failed home-discovery source uses `dscl` or `/Users`.
-
-### `data.accounts_skipped`
+### `data.accounts_excluded`
 
 **Source:** Kangal derivation — display-history home discovery
 
 Status only. Included when home discovery ran. Count of directory-service accounts and home values that give no home. The causes are no home value, `/var/empty`, a relative path, or a path that does not exist. The home of the user that runs Kangal also counts when the account database gives an empty or relative home.
 
-### `data.homes_skipped`
+### `data.homes_excluded`
 
 **Source:** Kangal derivation — display-history home discovery
 
 Status only. Included when home discovery ran. Count of `/Users` entries that are not homes: `/Users/Shared` and entries that are neither directories nor symlinks.
 
-### `data.display_history_homes_skipped`
+### `data.display_history_homes_excluded`
 
 **Source:** Kangal derivation — display-history home discovery
 
 Status only. Included when home discovery ran. Count of discovered homes outside the local-home allowlist: `/Users/`, `/var/root` and `/private/var/root`, also under `/System/Volumes/Data`. Kangal does not read display history in these homes. The count does not set `partial`.
-
-### `data.source_issues`
-
-**Source:** Kangal derivation — display-history home discovery
-
-Status only. Not included when empty. List of home-discovery issues. Each issue has `kind`, `path` and `error`. `error` gives only failure text. A `shared_home` issue also has `account`.
-
-`shared_home` and `home_without_account` do not set `partial`. The other kinds set `partial`, because Kangal did not read one or more homes.
-
-See [Home discovery](../ARCHITECTURE.md#home-discovery) for the common issue kinds.
-
-A failure to list `/Users` is not a `source_issues` entry. It is a failed source in `source_errors`.
-
-The list keeps at most 256 issues. Kangal uses all issues for the counters and `partial`, including issues after the first 256.
-
-### `data.source_issues_truncated`
-
-**Source:** Kangal derivation — home discovery
-
-Status only. Kangal sets this flag to `true` when the limit prevents it from adding an issue to `source_issues`.
-This flag alone does not set `partial`.
 
 ### `data.raw_preview_error`
 
@@ -1550,7 +1424,7 @@ Original field replaced by a preview; included only on paths that set this marke
 
 Live records use collection time. Display-history semantic records use the source plist modification time. Device-log records use the log timestamp, or collection time when that timestamp cannot be parsed.
 
-Display-history integrity and decode errors use collection time; available source modification time stays in `data.source_mtime`.
+Display-history integrity and decode errors use collection time; the available source modification time stays in `data.file.modified_time`.
 
 ### `event_time_desc`
 

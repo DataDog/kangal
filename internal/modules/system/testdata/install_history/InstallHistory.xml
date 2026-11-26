@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>date</key>
+		<date>2024-07-01T21:17:33Z</date>
+		<key>displayName</key>
+		<string>Example OS 1.0</string>
+		<key>displayVersion</key>
+		<string>1.0</string>
+		<key>processName</key>
+		<string>exampleupdated</string>
+	</dict>
+	<dict>
+		<key>contentType</key>
+		<string>config-data</string>
+		<key>date</key>
+		<date>2025-01-02T03:04:05Z</date>
+		<key>displayName</key>
+		<string>Example Security Data</string>
+		<key>displayVersion</key>
+		<string>12</string>
+		<key>packageIdentifiers</key>
+		<array>
+			<string>com.example.first</string>
+			<string>com.example.second</string>
+		</array>
+		<key>processName</key>
+		<string>exampleupdated</string>
+	</dict>
+	<dict>
+		<key>date</key>
+		<date>2025-03-04T05:06:07Z</date>
+		<key>displayName</key>
+		<string>Example Tool</string>
+		<key>displayVersion</key>
+		<string>3.4</string>
+		<key>exampleUnknownKey</key>
+		<string>kept as it is</string>
+		<key>packageIdentifiers</key>
+		<array>
+			<string>com.example.tool</string>
+		</array>
+		<key>processName</key>
+		<string>Example Installer</string>
+		<key>unknownCount</key>
+		<integer>7</integer>
+	</dict>
+</array>
+</plist>

@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -54,6 +55,44 @@ func TestJSONWriterLargeRecord(t *testing.T) {
 			t.Fatal("invalid JSON event")
 		}
 	}
+}
+
+// A record over 920 KiB, as tcc_grants and sudo_history emit it whole, goes
+// through the JSON writer as one evidence_manifest and evidence_chunk
+// records; the chunks rejoin to the original JSON with a matching SHA-1.
+func TestJSONWriterLargeRecordChunks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "records.json")
+	w, err := newJSONWriter(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := map[string]any{}
+	for i := range 300 {
+		cells[fmt.Sprintf("c%03d", i)] = strings.Repeat("A", 4000)
+	}
+	record := types.Record{Module: "tcc_grants", Data: map[string]any{"evidence_kind": "tcc_grant", "columns": cells}}
+	if err := w.Write(t.Context(), record); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines [][]byte
+	for line := range bytes.Lines(data) {
+		lines = append(lines, line)
+	}
+	if len(lines) < 3 {
+		t.Fatalf("written lines = %d, want a manifest and at least two chunks", len(lines))
+	}
+	var manifest types.Record
+	if err := json.Unmarshal(lines[0], &manifest); err != nil || manifest.Data["record_kind"] != "evidence_manifest" {
+		t.Fatalf("first line = %q (err %v), want an evidence_manifest", manifest.Data["record_kind"], err)
+	}
+	assertRecordRoundTrip(t, record, lines)
 }
 
 func assertRecordRoundTrip(t *testing.T, original types.Record, lines [][]byte) {
@@ -214,7 +253,7 @@ func TestRecordChunksAllDestinations(t *testing.T) {
 				var err error
 				if destination == "multi" {
 					t.Chdir(dir)
-					mw, e := newMultiWriter(false)
+					mw, e := newMultiWriter("test-host", time.Time{}, false, false, 0)
 					if e != nil {
 						t.Fatal(e)
 					}

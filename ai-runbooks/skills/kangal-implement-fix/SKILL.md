@@ -297,6 +297,9 @@ in fix-review mode, and pass it `fix_base`, the patch file, the
 `kangal_fix_diff "$fix_base" --name-only` file list, the ledger with its
 declared surfaces, and `.kangal/module-spec.approved.md` and
 `.kangal/live-test-notes.md` when they exist. Reviewers do not compute diffs, so they work from these.
+The Go lane runs `go-code-reviewer`, plus `go-concurrency-reviewer` and
+`go-testing-reviewer` when the fix triggers them
+([review team](../../agents/go-code-reviewer.md#review-team)).
 
 Set each entry of this round `fixed` when the review raises no objection
 against it (see the closure rules); a new or reopened entry whose

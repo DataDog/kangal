@@ -325,3 +325,11 @@ func (h *systemTestCodeSignHandle) VerifyAppleBundle(ctx context.Context, path s
 	h.AppleCalls = append(h.AppleCalls, path)
 	return h.AppleResult, h.AppleErr
 }
+
+func (h *systemTestCodeSignHandle) VerifyAppleFile(ctx context.Context, reference collection.FileReference) (collection.AppleSignatureResult, error) {
+	if err := ctx.Err(); err != nil {
+		return collection.AppleSignatureResult{}, err
+	}
+	h.AppleCalls = append(h.AppleCalls, reference.Path)
+	return h.AppleResult, h.AppleErr
+}

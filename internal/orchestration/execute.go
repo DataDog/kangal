@@ -146,8 +146,20 @@ func (p *Plan) Execute(
 	handlePrepareResult := func(result prepareResult) {
 		preparingSources--
 		state := resources.source(result.mask)
+		if collection.CancelledFailure(ctx, result.err) {
+			// A Prepare that fails only because the collection is cancelled
+			// is not a source failure (R12): do not report the source or its
+			// consumers as failed. The cancellation branch of the loop below
+			// records the run's cancellation.
+			state.status = resourceCancelled
+			log.Debug().Err(result.err).Str("resource", state.name).Msg("shared resource preparation cancelled")
+			return
+		}
 		if result.err != nil {
 			state.status = resourceFailed
+			if p.observer != nil {
+				p.observer.SourceFailed(state.name)
+			}
 			p.recordSourceConsumerFailures(result.mask)
 			err := fmt.Errorf("prepare %s source: %w", state.name, result.err)
 			log.Error().Err(result.err).Str("resource", state.name).Msg("shared resource preparation failed")
@@ -164,20 +176,41 @@ func (p *Plan) Execute(
 			if p.stats != nil {
 				p.stats.RecordCompleted(module.name)
 			}
+			if p.observer != nil {
+				p.observer.ModuleDone(module.name)
+			}
 			return
 		}
 		if p.stats != nil {
 			p.stats.RecordFailure(module.name)
+		}
+		if p.observer != nil {
+			p.observer.ModuleFailed(module.name)
 		}
 		log.Error().Err(result.err).Str("module", module.name).Msg("stream failed")
 		errs.add(moduleErrorOrder(result.index), fmt.Errorf("%s stream: %w", module.name, result.err))
 	}
 	handleSourceResult := func(result sourceResult) {
 		runningSources--
+		state := resources.source(result.mask)
 		if result.err == nil {
+			if p.observer != nil {
+				p.observer.SourceDone(state.name)
+			}
 			return
 		}
-		state := resources.source(result.mask)
+		if collection.CancelledFailure(ctx, result.err) {
+			// A worker that stops only because the collection is cancelled is
+			// not a source failure (R12): do not report the source or its
+			// consumers as failed. The cancellation branch of the loop records
+			// the run's cancellation.
+			state.status = resourceCancelled
+			log.Debug().Err(result.err).Str("resource", state.name).Msg("shared resource worker cancelled")
+			return
+		}
+		if p.observer != nil {
+			p.observer.SourceFailed(state.name)
+		}
 		p.recordSourceConsumerFailures(result.mask)
 		log.Error().Err(result.err).Str("resource", state.name).Msg("shared resource worker failed")
 		errs.add(resourceRuntimeErrorOrder(result.mask), fmt.Errorf("run %s source: %w", state.name, result.err))
@@ -266,12 +299,15 @@ func (p *Plan) Execute(
 }
 
 func (p *Plan) recordSourceConsumerFailures(mask sourceMask) {
-	if p.stats == nil {
-		return
-	}
 	for _, module := range p.modules {
-		if module.sources&mask != 0 {
+		if module.sources&mask == 0 {
+			continue
+		}
+		if p.stats != nil {
 			p.stats.RecordFailure(module.name)
+		}
+		if p.observer != nil {
+			p.observer.ModuleFailed(module.name)
 		}
 	}
 }
@@ -312,6 +348,9 @@ func (p *Plan) admitEligibleCohorts(
 		for _, moduleIndex := range cohort.modules {
 			planned := p.modules[moduleIndex]
 			go func(planned plannedModule) {
+				if p.observer != nil {
+					p.observer.ModuleStarted(planned.name)
+				}
 				var streamCalled atomic.Bool
 				err := runner(ctx, planned.module, func(streamCtx context.Context) error {
 					if !streamCalled.CompareAndSwap(false, true) {
@@ -353,6 +392,13 @@ func (p *Plan) admitEligibleCohorts(
 			state.started = true
 			(*runningSources)++
 			log.Debug().Str("resource", state.name).Msg("starting shared resource worker")
+			if p.observer != nil {
+				var count func() int64
+				if counted, ok := state.source.(interface{ Progress() int64 }); ok {
+					count = counted.Progress
+				}
+				p.observer.SourceStarted(state.name, count)
+			}
 			go func(mask sourceMask, state *sourceState) {
 				sourceResults <- sourceResult{mask: mask, err: state.source.Run(ctx)}
 			}(mask, state)

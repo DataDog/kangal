@@ -1,13 +1,34 @@
----
-new: true
----
 # Filesystem Timeline
 
 **Category**: Filesystem<br>
 **Evidence type**: Live Darwin filesystem metadata enumeration<br>
 **Default paths**: Startup-disk namespace rooted at `/`<br>
 **Source code**: `internal/modules/filesystem/filesystem_timeline.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
+
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
+
+    `filesystem_timeline` is in the `filesystem` and `all` groups. A startup
+    disk can contain millions of paths, so this module can create multiple
+    gigabytes of JSONL and can take a long time. Use an output target with
+    enough free space. A slow output target applies back-pressure and slows the
+    shared walk.
+
+    One root run with the original recursive walker on 2026-09-22 took
+    3 minutes 52 seconds. It wrote
+    16,777,918,172 bytes (about 15.6 GiB) for 11,479,150 entry records, 76
+    coverage-error records, and one status record. Sampled resident memory was
+    about 33 MiB. This measurement is one host result, not a size, time, or
+    memory limit. It does not measure the current parallel walker, which still
+    needs a privileged full-disk performance run.
+
+    The final status was partial and kept all 76 coverage gaps: 74 walk
+    failures and two stat failures. Its capacity-64 queue recorded 32,839
+    back-pressure events with 959 ms of total wait time. It also counted five
+    mount boundaries and 17 duplicate firmlink boundaries.
 
 ## Description
 
@@ -58,26 +79,6 @@ symlink.[^getattrlist] The query runs only for selected roots, not for every ent
 mount. If it fails, the provider emits a timeline coverage error and omits that
 partition from the timeline route; other modules retain their existing scope.
 
-!!! warning "Large output and the `all` group"
-    `filesystem_timeline` is in the `filesystem` and `all` groups. A startup
-    disk can contain millions of paths, so this module can create multiple
-    gigabytes of JSONL and can take a long time. Use an output target with
-    enough free space. A slow output target applies back-pressure and slows the
-    shared walk.
-
-    One root run with the original recursive walker on 2026-09-22 took
-    3 minutes 52 seconds. It wrote
-    16,777,918,172 bytes (about 15.6 GiB) for 11,479,150 entry records, 76
-    coverage-error records, and one status record. Sampled resident memory was
-    about 33 MiB. This measurement is one host result, not a size, time, or
-    memory limit. It does not measure the current parallel walker, which still
-    needs a privileged full-disk performance run.
-
-    The final status was partial and kept all 76 coverage gaps: 74 walk
-    failures and two stat failures. Its capacity-64 queue recorded 32,839
-    back-pressure events with 959 ms of total wait time. It also counted five
-    mount boundaries and 17 duplicate firmlink boundaries.
-
 ## Collection and record flow
 
 The provider uses four directory readers, each with a reused 64 KiB buffer.
@@ -123,22 +124,39 @@ One observed namespace path with its full shared-walker observation.
 
 One source failure that reduced coverage or made an observation partial. It can include the affected entry observation.
 
+### `collection_error`
+
+One failed stage of the shared filesystem source that has no `coverage_error` record. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, or `consume:` when the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+
 ### `collection_status`
 
-One terminal summary after collection or a reported provider failure. It contains source, route, pressure, error, fallback, and completeness counters.
+The module writes the standard [status record](../output/status-record.md) as its last record.
+
+This module adds:
+
+- The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
+- `entries_emitted`: `filesystem_entry` records written.
+- `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal is not in this count.
+- `observation_errors`: entry records whose observation contains an error.
+- `symlinks_emitted`: entry records whose observed type is a symlink.
+- `getattrlistbulk_fstatat_emitted`: entry records that needed the object-type fallback.
+- `object_type_unavailable_emitted`: entry records that still have no object type.
+- `event_time_fallback_emitted`: entry records that use collection time because the modification time is not available.
+
+`source_errors["filesystem"]` holds the failed stages of the shared source: `acquire`, `consume`, `prepare` or `walk`. A prepare or walk failure also has a `coverage_error` record. Expected no-follow symlinks alone do not make the status partial.
 
 ## Data formatting
 
 - Every supported metadata key is present on a `filesystem_entry` record.
   `null` means that the source did not return that value. Numeric zero remains
   a valid returned value.
-- Each available timestamp has raw Unix seconds, raw nanoseconds, and a UTC
-  RFC3339Nano string.
+- Each available timestamp is a pair: `<name>_time` (UTC RFC 3339 with
+  nanoseconds) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). See the
+  [file metadata object](../output/record-schema.md#file-metadata-object).
 - `event_time` uses the filesystem modification time when that field is
   available. It uses collection time only when modification time is
   unavailable.
-- `event_time` on `coverage_error` is diagnostic collection time.
-- `event_time` on `collection_status` is collection completion time.
+- `event_time` on `coverage_error` and `collection_error` is diagnostic collection time.
 - Entry order is unspecified. `getattrlistbulk(2)` does not define a stable
   directory-entry order.[^getattrlistbulk]
 
@@ -200,10 +218,6 @@ Tool version.
 
 Record fields for the indicated kind.
 
-These fields use the `data` prefix and occur only on status records.
-Each `source_issues` object has string keys `kind`, `path`, and `error`.
-Their sources and meanings match the coverage-issue table above.
-
 All record kinds have the envelope fields, except where stated.
 
 ### `data.filesystem_observation`
@@ -225,21 +239,21 @@ Issue details. Only coverage records have this object.
 The table uses the `data.coverage_issue` prefix. Only `coverage_error` records
 have this object.
 
-`symlink_not_followed` can appear in the bounded status issue sample, but it
-does not create a `coverage_error`. It records the expected no-follow policy
-and does not make the status partial by itself.
+A symbolic link that Kangal does not follow is not an issue. It counts in
+`symlinks_excluded`. It does not create a `coverage_error` and does not make
+the status partial.
 
 ### `event_time`
 
 **Source:** Derived
 
-Modification time for `filesystem_entry`. Collection time when modification time is unavailable. Observation or completion time for diagnostic records.
+Modification time for `filesystem_entry`. Collection time when modification time is unavailable. Collection time for diagnostic records.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-Exact source used for `event_time`: `filesystem modification time`, `collection time (filesystem modification time unavailable)`, `collection time (coverage error)`, or `collection completion time`.
+Exact source used for `event_time`: `filesystem modification time`, `collection time (filesystem modification time unavailable)`, `collection time (coverage error)`, `collection_time (source error)`, or the standard status value.
 
 ### `source_path`
 
@@ -251,7 +265,7 @@ The observed or affected absolute path. A terminal provider failure can have no 
 
 **Source:** Derived
 
-`filesystem_entry`, `coverage_error`, or `collection_status`.
+`filesystem_entry`, `coverage_error`, `collection_error`, or `collection_status`.
 
 **coverage_error conditions**
 
@@ -259,7 +273,7 @@ Expected symlink non-traversal does not create this record.
 
 **collection_status conditions**
 
-Cancellation or output failure can stop collection without a terminal status. Without that status, full coverage is not known. Previously emitted records
+A cancelled run still writes the status record. An output failure stops collection without a status record. Without that record, an analyst cannot know if coverage is full. Previously emitted records
 contain evidence. An entry metadata problem can produce two records. The `filesystem_entry`
 preserves the partial metadata that was available. The related
 `coverage_error` preserves the failure. These records describe different facts
@@ -313,360 +327,27 @@ Link text for a symlink, or `null`. The provider does not follow the target. An 
 
 Combined entry-observation problem, or `null`. The related failure also appears as a `coverage_error`.
 
+### `data.filesystem_observation.metadata_source`
+
+**Source:** Shared walker
+
+The walker mechanism that observed the metadata: normally `fstat` for the root record and `getattrlistbulk` for child records. A rare object-type fallback gives `getattrlistbulk+fstatat`. `null` when the walker has no metadata.
+
 ### `data.filesystem_observation.metadata`
 
-**Source:** Darwin metadata source
-
-Complete normalized metadata map described below.
-
-The table uses the `data.filesystem_observation.metadata` prefix.
-The object has all keys. Values that are not available are `null`. Numeric zero stays valid.
-
-The root record normally has source `fstat`. Child records normally have
-source `getattrlistbulk`. A rare object-type fallback has source
-`getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.source`
-
-**Source:** Derived
-
-Metadata acquisition method: normally `fstat`, `getattrlistbulk`, or `getattrlistbulk+fstatat`.
-
-### `data.filesystem_observation.metadata.device`
-
-**Source:** `ATTR_CMN_DEVID` or `stat.st_dev`
-
-Device identity. Use it with `inode`. An inode is not globally unique. Bulk child records request `FSOPT_RETURN_REALDEV`, so this value identifies the physical backing volume. A root `fstat` record or a later `stat` command can instead show the logical APFS volume-group device. Check `source` before you treat this difference as an identity change.[^getattrlist]
-
-### `data.filesystem_observation.metadata.inode`
-
-**Source:** `ATTR_CMN_FILEID` or `stat.st_ino`
-
-Object identifier on the device. Two paths with the same device and inode can be hard links or namespace aliases to one object.
-
-### `data.filesystem_observation.metadata.stat_generation`
-
-**Source:** `stat.st_gen`
-
-Stat generation when available. It is normally `null` for a bulk child entry.
-
-### `data.filesystem_observation.metadata.write_generation`
-
-**Source:** `ATTR_CMN_GEN_COUNT`
-
-Darwin write generation when available. Zero is invalid and becomes `null`. This value is not `stat_generation`.[^getattrlist]
-
-### `data.filesystem_observation.metadata.object_type`
-
-**Source:** `ATTR_CMN_OBJTYPE` or fallback stat type
-
-Raw Darwin vnode type. A no-follow `fstatat` can recover an unavailable type. Separate transition-target checks do not replace this bulk field.
-
-### `data.filesystem_observation.metadata.access_mask`
-
-**Source:** `ATTR_CMN_ACCESSMASK` or stat mode
-
-Permission bits without the object-type bits.
-
-### `data.filesystem_observation.metadata.mode`
-
-**Source:** Derived from returned type and access bits, or stat mode
-
-Combined POSIX object type and permission bits when both parts are available.
-
-### `data.filesystem_observation.metadata.link_count`
-
-**Source:** `ATTR_FILE_LINKCOUNT`, `ATTR_DIR_LINKCOUNT`, or `stat.st_nlink`
-
-Source-native link count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
-
-### `data.filesystem_observation.metadata.uid`
-
-**Source:** `ATTR_CMN_OWNERID` or `stat.st_uid`
-
-Numeric owner ID. The module does not resolve an account name.
-
-### `data.filesystem_observation.metadata.gid`
-
-**Source:** `ATTR_CMN_GRPID` or `stat.st_gid`
-
-Numeric group ID. The module does not resolve a group name.
-
-### `data.filesystem_observation.metadata.logical_size`
-
-**Source:** `ATTR_FILE_DATALENGTH`, `ATTR_DIR_DATALENGTH`, or `stat.st_size`
-
-Logical byte size. This is not physical allocation.
-
-### `data.filesystem_observation.metadata.flags`
-
-**Source:** `ATTR_CMN_FLAGS` or `stat.st_flags`
-
-Numeric Darwin file flags.
-
-### `data.filesystem_observation.metadata.atime_sec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as Unix seconds.
-
-### `data.filesystem_observation.metadata.atime_nsec`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as nanoseconds.
-
-### `data.filesystem_observation.metadata.atime_formatted`
-
-**Source:** `ATTR_CMN_ACCTIME` or `stat.st_atimespec`
-
-Access time as UTC RFC3339Nano text.
-
-### `data.filesystem_observation.metadata.mtime_sec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as Unix seconds. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.mtime_nsec`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as nanoseconds. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.mtime_formatted`
-
-**Source:** `ATTR_CMN_MODTIME` or `stat.st_mtimespec`
-
-Content-modification time as UTC RFC3339Nano text. The module uses this time for entry `event_time` when available.
-
-### `data.filesystem_observation.metadata.ctime_sec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as Unix seconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_nsec`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as nanoseconds. This is not creation time.
-
-### `data.filesystem_observation.metadata.ctime_formatted`
-
-**Source:** `ATTR_CMN_CHGTIME` or `stat.st_ctimespec`
-
-Metadata-change time as UTC RFC3339Nano text. This is not creation time.
-
-### `data.filesystem_observation.metadata.btime_sec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as Unix seconds.
-
-### `data.filesystem_observation.metadata.btime_nsec`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as nanoseconds.
-
-### `data.filesystem_observation.metadata.btime_formatted`
-
-**Source:** `ATTR_CMN_CRTIME` or `stat.st_birthtimespec`
-
-Filesystem birth time as UTC RFC3339Nano text.
-
-### `data.coverage_issue.kind`
-
 **Source:** Shared walker
 
-Failure class: `root_discovery`, `walk`, `stat`, or `readlink`.
-
-### `data.coverage_issue.path`
-
-**Source:** Shared walker
-
-Affected path. It can be empty for a provider-wide terminal failure.
-
-### `data.coverage_issue.error`
-
-**Source:** Shared walker
-
-Source error text. Use it to distinguish permission, I/O, decode, and validation failures.
-
-### `data.source_roots`
-
-**Source:** Shared provider
-
-Sorted top-level partitions used by the one shared walk. A failure with no summary can produce `null`.
-
-### `data.source_entries`
-
-**Source:** Shared provider
-
-Entries observed across the shared source.
-
-### `data.source_directories`
-
-**Source:** Shared provider
-
-Observed directories across the shared source.
-
-### `data.routed_candidates`
-
-**Source:** Timeline route
-
-Entry observations sent to this module.
-
-### `data.pruned_directories`
-
-**Source:** Timeline route
-
-Directory boundaries that this route recorded but did not enter.
-
-### `data.symlinks_not_followed`
-
-**Source:** Timeline route
-
-Reachable symlinks whose targets were not traversed.
-
-### `data.mount_boundaries_not_descended`
-
-**Source:** Timeline route
-
-Unrelated mount-point entries recorded without descending into the mounted filesystem.
-
-### `data.firmlink_duplicates_not_descended`
-
-**Source:** Timeline route
-
-Validated Data-side firmlink boundary entries recorded without repeating the logical subtree.
-
-### `data.source_issue_count`
-
-**Source:** Timeline route
-
-Exact issue total, including expected symlink non-traversal.
-
-### `data.source_issues`
-
-**Source:** Timeline route
-
-Bounded sample of at most 256 issue maps. Each map has `kind`, `path`, and `error`. Non-symlink failures take priority when the sample is full.
-
-### `data.source_issues_truncated`
-
-**Source:** Derived
-
-`true` when `source_issue_count` is larger than the retained sample. Streamed non-symlink `coverage_error` records are not limited by this sample.
-
-### `data.queue_capacity`
-
-**Source:** Shared provider
-
-Maximum pending timeline deliveries. Production capacity is 64.
-
-### `data.backpressure_events`
-
-**Source:** Timeline route
-
-Number of times this route's full queue had to wait.
-
-### `data.backpressure_duration_ms`
-
-**Source:** Timeline route
-
-Total measured wait time caused by this route, in milliseconds.
-
-### `data.prepare_error`
-
-**Source:** Shared provider
-
-Provider preparation failure, or an empty string.
-
-### `data.walk_error`
-
-**Source:** Shared provider
-
-Fatal walk failure, or an empty string.
-
-### `data.acquisition_error`
-
-**Source:** Module
-
-Shared-handle acquisition failure, or an empty string.
-
-### `data.consume_error`
-
-**Source:** Module
-
-Unexpected stream-consumption failure, or an empty string. Provider-owned preparation and walk failures stay in their dedicated fields.
-
-### `data.filesystem_entry_records`
-
-**Source:** Module
-
-Successfully emitted `filesystem_entry` records.
-
-### `data.coverage_error_records`
-
-**Source:** Module
-
-Successfully emitted `coverage_error` records. This excludes expected symlink non-traversal.
-
-### `data.observation_error_records`
-
-**Source:** Module
-
-Entry records whose complete observation contains an error.
-
-### `data.symlink_records`
-
-**Source:** Module
-
-Entry records whose observed type is a symlink.
-
-### `data.getattrlistbulk_fstatat_records`
-
-**Source:** Module
-
-Entry records that needed the child object-type classification fallback.
-
-### `data.object_type_unavailable_records`
-
-**Source:** Module
-
-Entry records whose metadata still has no object type.
-
-### `data.event_time_fallback_records`
-
-**Source:** Module
-
-Entry records that used collection time because modification time was unavailable.
-
-### `data.partial`
-
-**Source:** Derived
-
-`true` when acquisition, stream consumption, preparation, walking, streamed coverage, or entry observation errors reduced completeness. Expected no-follow symlinks alone do not set it.
-
-### `data.source_issues[].kind`
-
-**Source:** Shared walker
-
-Failure class.
-
-### `data.source_issues[].path`
-
-**Source:** Shared walker
-
-Affected path; empty when no path is available.
-
-### `data.source_issues[].error`
-
-**Source:** Shared walker
-
-Source error text.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, with source `walker`. `data.filesystem_observation.metadata_source` names the walker mechanism. The module uses `modified_time` for entry `event_time` when it is available.
+
+Notes for walker values:
+
+- Bulk child records request `FSOPT_RETURN_REALDEV`, so `device` identifies the physical backing volume. A root `fstat` record or a later `stat` command can show the logical APFS volume-group device. Check `metadata_source` before you treat this difference as an identity change.[^getattrlist]
+- `stat_generation` is normally `null` for a bulk child entry.
+- `write_generation` is the Darwin write generation. Zero is not valid and becomes `null`.[^getattrlist]
+- `object_type` comes from the Darwin vnode type. A no-follow `fstatat` can recover an unavailable type.
+- `mode` is `null` when the walker lacks the object type or the permission bits. `access_mask` can still have a value then. Every key of the object is always present (see the [shared rule](../output/record-schema.md#file-metadata-object)).
+- `link_count` is the source-native count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
+- `changed_time` is the metadata-change time, not a creation time.
 
 ## Forensic interpretation
 
@@ -715,32 +396,32 @@ The status example is missing.
       ],
       "symlink_target": null,
       "observation_error": null,
+      "metadata_source": "getattrlistbulk",
       "metadata": {
-        "source": "getattrlistbulk",
-        "device": 16777235,
-        "inode": 1152921500312103454,
-        "stat_generation": null,
-        "write_generation": 1,
-        "object_type": 1,
-        "access_mask": 292,
+        "path": "/System/Library/CoreServices/SystemVersion.plist",
+        "source": "walker",
+        "object_type": "regular",
         "mode": 33060,
-        "link_count": 1,
+        "access_mask": 292,
         "uid": 0,
         "gid": 0,
+        "owner_user": "root",
+        "owner_group": "wheel",
+        "device": 16777235,
+        "inode": 1152921500312103454,
+        "link_count": 1,
         "logical_size": 600,
         "flags": 524288,
-        "atime_sec": 1788416982,
-        "atime_nsec": 0,
-        "atime_formatted": "2026-09-03T06:29:42Z",
-        "mtime_sec": 1788416982,
-        "mtime_nsec": 0,
-        "mtime_formatted": "2026-09-03T06:29:42Z",
-        "ctime_sec": 1788416982,
-        "ctime_nsec": 0,
-        "ctime_formatted": "2026-09-03T06:29:42Z",
-        "btime_sec": 1788416982,
-        "btime_nsec": 0,
-        "btime_formatted": "2026-09-03T06:29:42Z"
+        "stat_generation": null,
+        "write_generation": 1,
+        "modified_time": "2026-09-03T06:29:42Z",
+        "modified_time_raw": "1788416982.000000000",
+        "changed_time": "2026-09-03T06:29:42Z",
+        "changed_time_raw": "1788416982.000000000",
+        "accessed_time": "2026-09-03T06:29:42Z",
+        "accessed_time_raw": "1788416982.000000000",
+        "birth_time": "2026-09-03T06:29:42Z",
+        "birth_time_raw": "1788416982.000000000"
       }
     }
   }

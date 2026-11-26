@@ -16,11 +16,11 @@ import (
 	"strings"
 	"testing"
 
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 // =============================================================================
@@ -339,6 +339,20 @@ func TestSystemExtensionsHappyPath(t *testing.T) {
 	if dbm["boot_uuid"] != "22222222-2222-4222-8222-222222222222" {
 		t.Errorf("database.boot_uuid = %#v", dbm["boot_uuid"])
 	}
+	dbFile, _ := dbm["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "database.file", dbFile, "sha1")
+	if dbFile["source"] != "lstat" || dbFile["object_type"] != "regular" {
+		t.Errorf("database.file = %#v, want the lstat object of db.plist", dbFile)
+	}
+	if sum, _ := dbFile["sha1"].(string); len(sum) != 40 {
+		t.Errorf("database.file.sha1 = %#v, want the SHA-1 of the db.plist bytes", dbFile["sha1"])
+	}
+	if value, ok := dbm["file_sha1"]; ok {
+		t.Errorf("database.file_sha1 = %#v, want the SHA-1 only in database.file", value)
+	}
+	if dbm["file_length"] == nil {
+		t.Error("database.file_length missing, want the length of the bytes read")
+	}
 }
 
 func TestSystemExtensionsActivationStates(t *testing.T) {
@@ -498,8 +512,20 @@ func TestSystemExtensionsSigningEnrichmentAndAppleSuppression(t *testing.T) {
 	if rec.Data["anomalous"] != false {
 		t.Errorf("anomalous = %#v, want false (Apple-signed)", rec.Data["anomalous"])
 	}
-	if sf, ok := rec.Data["staged_bundle_file"].(map[string]any); !ok || sf["path"] == nil {
-		t.Errorf("staged_bundle_file metadata missing: %#v", rec.Data["staged_bundle_file"])
+	sf, _ := rec.Data["staged_bundle_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "staged_bundle_file", sf)
+	if sf["path"] == nil || sf["object_type"] != "directory" {
+		t.Errorf("staged_bundle_file = %#v, want the object of the bundle directory", sf)
+	}
+	for _, key := range []string{"size", "sha1"} {
+		if value, ok := bin[key]; ok {
+			t.Errorf("binary[%q] = %v, want the key only in binary_file", key, value)
+		}
+	}
+	binaryFile, _ := rec.Data["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", binaryFile, "sha1")
+	if binaryFile["source"] != "fstat" || binaryFile["path"] != bin["path"] {
+		t.Errorf("binary_file = %#v, want the fstat object of %v", binaryFile, bin["path"])
 	}
 }
 
@@ -591,6 +617,11 @@ func TestSystemExtensionsOrphanStagedBundle(t *testing.T) {
 	if rec.Data["unique_id"] != "ORPHAN-UUID" {
 		t.Errorf("unique_id = %#v", rec.Data["unique_id"])
 	}
+	file, _ := rec.Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "orphan file", file)
+	if file["source"] != "lstat" || file["object_type"] != "directory" {
+		t.Errorf("orphan file = %#v, want the lstat object of the bundle directory", file)
+	}
 }
 
 // TestSystemExtensionsStagingNestedOrphan verifies the collector descends into
@@ -660,8 +691,8 @@ func TestSystemExtensionsMissingDatabase(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record (status) for missing db.plist, got %d", len(recs))
 	}
-	if recs[0].Data["source_type"] != "collection_status" {
-		t.Errorf("expected collection_status record, got record_kind=%#v source_type=%#v", recs[0].Data["record_kind"], recs[0].Data["source_type"])
+	if recs[0].Data["record_kind"] != collection.StatusRecordKind {
+		t.Errorf("expected collection_status record, got record_kind=%#v", recs[0].Data["record_kind"])
 	}
 }
 
@@ -672,15 +703,25 @@ func TestSystemExtensionsMalformedDatabase(t *testing.T) {
 	}
 
 	recs := collectExtensions(t, root)
-	// Expect a parse-error record plus the collection-status record.
+	// Expect a database_file record with the raw bytes and the
+	// collection-status record. The raw bytes are kept, so the database is
+	// not a failed source and the status is not partial.
 	if len(recs) != 2 {
-		t.Fatalf("expected 2 records (parse_error + status), got %d", len(recs))
+		t.Fatalf("expected 2 records (database_file + status), got %d", len(recs))
 	}
-	// Find the parse-error record (not the status record).
+	status := recs[1]
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want none when the raw bytes are kept", status.Data["source_errors"])
+	}
+	if status.Data["databases_unparsed_count"] != 1 || status.Data["build_errors"] != 0 || status.Data["partial"] != false {
+		t.Errorf("databases_unparsed_count/build_errors/partial = %v/%v/%v, want 1/0/false",
+			status.Data["databases_unparsed_count"], status.Data["build_errors"], status.Data["partial"])
+	}
+	// Find the parse-error record.
 	var rec types.Record
 	var found bool
 	for _, r := range recs {
-		if r.Data["source_type"] != "collection_status" {
+		if r.Data["record_kind"] == systemExtensionKindFile {
 			rec = r
 			found = true
 		}
@@ -715,7 +756,7 @@ func TestSystemExtensionsNonDictEntrySurfaced(t *testing.T) {
 	// Find the extension record (not the status record).
 	var extRec types.Record
 	for _, r := range recs {
-		if r.Data["source_type"] != "collection_status" {
+		if r.Data["record_kind"] != collection.StatusRecordKind {
 			extRec = r
 		}
 	}
@@ -744,7 +785,7 @@ func TestSystemExtensionsEmitsDatabaseRecords(t *testing.T) {
 	}
 	var status types.Record
 	for _, rec := range recs {
-		if rec.Data["source_type"] == "collection_status" {
+		if rec.Data["record_kind"] == collection.StatusRecordKind {
 			status = rec
 			break
 		}
@@ -752,11 +793,11 @@ func TestSystemExtensionsEmitsDatabaseRecords(t *testing.T) {
 	if status.Data == nil {
 		t.Fatal("expected collection_status record")
 	}
-	if status.Data["extensions_in_db"] != 1 {
-		t.Errorf("status.extensions_in_db = %#v, want 1", status.Data["extensions_in_db"])
+	if status.Data["extensions_in_db_count"] != 1 {
+		t.Errorf("status.extensions_in_db_count = %#v, want 1", status.Data["extensions_in_db_count"])
 	}
-	if status.Data["records_emitted"] != 1 {
-		t.Errorf("status.records_emitted = %#v, want 1", status.Data["records_emitted"])
+	if status.Data["extensions_emitted"] != 1 {
+		t.Errorf("status.extensions_emitted = %#v, want 1", status.Data["extensions_emitted"])
 	}
 }
 
@@ -778,7 +819,7 @@ func TestSystemExtensionsStatusRecord(t *testing.T) {
 	var statusRec types.Record
 	var found bool
 	for _, r := range recs {
-		if r.Data["source_type"] == "collection_status" {
+		if r.Data["record_kind"] == collection.StatusRecordKind {
 			statusRec = r
 			found = true
 		}
@@ -788,10 +829,11 @@ func TestSystemExtensionsStatusRecord(t *testing.T) {
 	}
 
 	checks := map[string]int{
-		"extensions_in_db": 2,
-		"records_emitted":  2,
-		"orphans_found":    1,
-		"errors":           0,
+		"extensions_in_db_count": 2,
+		"extensions_emitted":     2,
+		"orphans_emitted":        1,
+		"build_errors":           0,
+		"records_emitted":        3,
 	}
 	for k, want := range checks {
 		// counters are emitted as int, but Go maps use int for literal values; the
@@ -884,8 +926,8 @@ func TestSystemExtensionsOrphanEmitsRecord(t *testing.T) {
 }
 
 // TestSystemExtensionsUnreadableDir verifies that a staging subdirectory that
-// cannot be enumerated is surfaced as a database_file record (not silently
-// skipped) with a non-zero event_time for timeline correlation.
+// cannot be enumerated is a failed source with a collection_error record (not
+// silently skipped).
 func TestSystemExtensionsUnreadableDir(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: chmod 0000 does not block directory reads")
@@ -903,20 +945,19 @@ func TestSystemExtensionsUnreadableDir(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
 
 	recs := collectExtensions(t, root)
-	var found bool
-	for _, r := range recs {
-		if r.Data["record_kind"] == systemExtensionKindFile && r.Data["scan_error"] != nil {
-			found = true
-			if !containsReason(r.Data["anomaly_reasons"], "staged_bundle_dir_unreadable") {
-				t.Errorf("anomaly_reasons = %#v, want staged_bundle_dir_unreadable", r.Data["anomaly_reasons"])
-			}
-			if r.EventTime.IsZero() {
-				t.Errorf("scan-error record EventTime is zero; want non-zero for timeline correlation")
-			}
-		}
+	errRecs := recordsOfKind(recs, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["source"] != blocked || errRecs[0].Data["path"] != blocked {
+		t.Fatalf("collection_error records = %v, want one for %s", errRecs, blocked)
 	}
-	if !found {
-		t.Errorf("expected a database_file scan_error record for the unreadable dir; got %d records", len(recs))
+	if msg, _ := errRecs[0].Data["error"].(string); !strings.HasPrefix(msg, "read directory: ") {
+		t.Errorf("error = %q, want the read directory stage", msg)
+	}
+	status := recs[len(recs)-1]
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs[blocked] == "" {
+		t.Errorf("source_errors = %#v, want an entry for %s", status.Data["source_errors"], blocked)
+	}
+	if status.Data["build_errors"] != 1 || status.Data["partial"] != true {
+		t.Errorf("build_errors/partial = %v/%v, want 1/true", status.Data["build_errors"], status.Data["partial"])
 	}
 }
 
@@ -949,8 +990,8 @@ func TestSystemExtensionsContextCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Stream() with cancelled context: err = %v, want context.Canceled", err)
 	}
-	if len(recs) > 0 {
-		t.Errorf("Stream() with cancelled context: got %d records, want 0", len(recs))
+	if len(recs) != 1 || recs[0].Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("Stream() with cancelled context: got %d records, want only a cancelled status record", len(recs))
 	}
 }
 
@@ -1156,23 +1197,19 @@ func TestSystemExtensionsDBNotRegularFile(t *testing.T) {
 
 	recs := collectExtensions(t, root)
 
-	// Must produce at least an access-error record plus the status record.
+	// Must produce a collection_error record plus the status record.
 	// No extension record should be produced; the symlink must not be followed.
-	var hasAccessError bool
 	for _, r := range recs {
-		if r.Data["record_kind"] == systemExtensionKindFile && r.Data["access_error"] != nil {
-			hasAccessError = true
-			errMsg, _ := r.Data["access_error"].(string)
-			if errMsg == "" {
-				t.Errorf("access_error message is empty")
-			}
-		}
 		if r.Data["record_kind"] == systemExtensionKindExtension {
 			t.Errorf("no extension records expected when db.plist is a symlink, got: %#v", r.Data)
 		}
 	}
-	if !hasAccessError {
-		t.Errorf("expected an access-error record when db.plist is a symlink; got %d records: %#v", len(recs), recs)
+	errRecs := recordsOfKind(recs, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["path"] != dbPath {
+		t.Fatalf("collection_error records = %v, want one for %s", errRecs, dbPath)
+	}
+	if msg, _ := errRecs[0].Data["error"].(string); !strings.Contains(msg, "not a regular file") {
+		t.Errorf("error = %q, want the not-a-regular-file text", msg)
 	}
 }
 
@@ -1209,5 +1246,57 @@ func verifyRecordStructure(t *testing.T, rec types.Record, moduleName, category 
 	}
 	if rec.Data == nil {
 		t.Error("data should not be nil")
+	}
+}
+
+func TestStatusContract_SystemExtensions(t *testing.T) {
+	m := systemExtensionsModule{}
+	t.Run("completed", func(t *testing.T) {
+		setRoots(t, t.TempDir())
+		st := statustest.Completed(t, "system_extensions", m, newSystemTestRun(m, systemExtensionsTestHandles))
+		if st.Data["partial"] != false {
+			t.Errorf("partial = %v, want false on an empty run", st.Data["partial"])
+		}
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		setRoots(t, t.TempDir())
+		statustest.SinkFailure(t, m, newSystemTestRun(m, systemExtensionsTestHandles), 1)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		setRoots(t, t.TempDir())
+		statustest.Cancelled(t, m, newSystemTestRun(m, systemExtensionsTestHandles))
+		statustest.RejectAfterCancel(t, m, newSystemTestRun(m, systemExtensionsTestHandles))
+	})
+}
+
+// TestSystemExtensionsUnreadableDatabaseIsFailedSource checks that a db.plist
+// that cannot be read (no bytes kept) is a failed source with one
+// collection_error record, and that no database_file record is written.
+func TestSystemExtensionsUnreadableDatabaseIsFailedSource(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: chmod 0000 does not block file reads")
+	}
+	root := t.TempDir()
+	dbPath := filepath.Join(root, systemExtensionsDBFile)
+	if err := os.WriteFile(dbPath, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	recs := collectExtensions(t, root)
+	if verr := statustest.Validate(recs); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if got := recordsOfKind(recs, systemExtensionKindFile); len(got) != 0 {
+		t.Errorf("database_file records = %v, want none when no bytes are read", got)
+	}
+	errRecs := recordsOfKind(recs, collection.ErrorRecordKind)
+	if len(errRecs) != 1 || errRecs[0].Data["path"] != dbPath {
+		t.Fatalf("collection_error records = %v, want one for %s", errRecs, dbPath)
+	}
+	if msg, _ := errRecs[0].Data["error"].(string); !strings.HasPrefix(msg, "read: ") {
+		t.Errorf("error = %q, want the read stage", msg)
+	}
+	st := recs[len(recs)-1]
+	if st.Data["build_errors"] != 1 || st.Data["partial"] != true {
+		t.Errorf("build_errors/partial = %v/%v, want 1/true", st.Data["build_errors"], st.Data["partial"])
 	}
 }

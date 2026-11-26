@@ -28,7 +28,8 @@ func TestEmitRawLineKeepsErrorEvidenceAndLogsByteCount(t *testing.T) {
 	detail := "invalid value: private-artifact-value"
 	var record types.Record
 	stats := &streamStats{}
-	err := emitRawLine(raw, time.Now(), stats, func(r types.Record) error { record = r; return nil }, detail, collection.UnifiedLogRawEvidence{})
+	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: category}, func(r types.Record) error { record = r; return nil })
+	err := emitRawLine(raw, time.Now(), stats, st, detail, collection.UnifiedLogRawEvidence{})
 	if err != nil {
 		t.Fatal(err)
 	}

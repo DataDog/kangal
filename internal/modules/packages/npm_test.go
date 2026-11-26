@@ -23,10 +23,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 type fakeNPMFilesystemHandle struct {
@@ -120,6 +120,18 @@ func TestNPMStreamProcessesMixedPackageCandidatesWithoutOrderDependency(t *testi
 	if got := byName["nested-name"].Data["filesystem_observation"]; !reflect.DeepEqual(got, childCandidate.ObservationData()) {
 		t.Errorf("filesystem_observation = %#v, want complete candidate observation", got)
 	}
+	for name, path := range map[string]string{"nested-name": nested, "global-name": globalPackage, "project-name": project} {
+		data := byName[name].Data
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := requireNPMFileObject(t, data, path)
+		if file["object_type"] != "directory" || file["modified_time"] != fi.ModTime().UTC().Format(time.RFC3339Nano) || file["birth_time"] == nil {
+			t.Errorf("%s file = %#v, want the fstat object of the package directory", name, file)
+		}
+		forbidNPMStatKeys(t, data)
+	}
 	if byName["global-name"].Hostname != "test-host" {
 		t.Errorf("hostname = %q, want snapshot hostname", byName["global-name"].Hostname)
 	}
@@ -127,7 +139,7 @@ func TestNPMStreamProcessesMixedPackageCandidatesWithoutOrderDependency(t *testi
 		t.Errorf("record attribution is incomplete: %+v", byName["global-name"])
 	}
 	statusData := status[0].Data
-	if statusData["source_entries"] != 42 || statusData["package_records"] != 5 || statusData["backpressure_events"] != 2 {
+	if statusData["source_entries"] != 42 || statusData["packages_emitted"] != 5 || statusData["backpressure_events"] != 2 {
 		t.Errorf("status = %#v", statusData)
 	}
 	if statusData["partial"] != false {
@@ -292,9 +304,7 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"symlink_target",
 		"resolved_package_path",
 		"target_followed",
-		"dir_created",
-		"dir_modified",
-		"directory_identity",
+		"file",
 		"is_dependency",
 		"installed_by",
 		"installed_by_lookup_error",
@@ -381,6 +391,11 @@ func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *tes
 	if data["filesystem_observation"] == nil || packages[0].SourcePath != alias || data["path_installed"] != alias {
 		t.Errorf("symlink provenance = %#v", packages[0])
 	}
+	// The file object is the fstat of the opened target directory.
+	if file := requireNPMFileObject(t, data, resolved); file["object_type"] != "directory" {
+		t.Errorf("symlink file = %#v, want the target directory object", file)
+	}
+	forbidNPMStatKeys(t, data)
 	if data["evidence_partial"] != true || data["target_packages_unexpanded"] != true {
 		t.Errorf("linked-package coverage evidence = %#v", data)
 	}
@@ -388,9 +403,14 @@ func TestNPMStreamReadsPackageSymlinkManifestAndReportsUnexpandedChildren(t *tes
 		t.Fatalf("status records = %d, want 1", len(statuses))
 	}
 	status := statuses[0].Data
-	if status["package_records"] != 1 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
-		status["unexpanded_package_link_records"] != 1 || status["partial"] != true {
-		t.Errorf("status = %#v, want one partial package symlink with unexpanded children", status)
+	// The packages under an unexpanded package link are not in the output.
+	// The record has evidence_partial: true, so the status is partial (R5).
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
+	if status["packages_emitted"] != 1 || status["evidence_partial_emitted"] != 1 || status["symlinks_emitted"] != 1 ||
+		status["unexpanded_package_links_emitted"] != 1 || status["partial"] != true {
+		t.Errorf("status = %#v, want one package symlink with unexpanded children", status)
 	}
 }
 
@@ -427,8 +447,8 @@ func TestNPMStreamReportsUnexpandedPackageLinkWhenManifestIsMissing(t *testing.T
 		t.Errorf("read_error = %#v, want missing package.json error", data["read_error"])
 	}
 	status := statuses[0].Data
-	if status["package_records"] != 0 || status["partial_records"] != 1 || status["symlink_records"] != 1 ||
-		status["unexpanded_package_link_records"] != 1 || status["read_errors"] != 1 || status["partial"] != true {
+	if status["packages_emitted"] != 0 || status["evidence_partial_emitted"] != 1 || status["symlinks_emitted"] != 1 ||
+		status["unexpanded_package_links_emitted"] != 1 || status["read_errors"] != 1 || status["partial"] != true {
 		t.Errorf("status = %#v, want one partial package symlink with a missing manifest", status)
 	}
 }
@@ -479,7 +499,7 @@ func TestNPMStreamEmitsSymlinkScopeContainerWithoutExpansion(t *testing.T) {
 		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
 	}
 	status := statuses[0].Data
-	if status["scope_container_records"] != 1 || status["partial_records"] != 1 || status["non_regular_records"] != 1 {
+	if status["scope_containers_emitted"] != 1 || status["evidence_partial_emitted"] != 1 || status["non_regular_emitted"] != 1 {
 		t.Errorf("status = %#v, want one partial scope container", status)
 	}
 }
@@ -512,7 +532,7 @@ func TestNPMStreamEmitsNonDirectoryScopeContainer(t *testing.T) {
 	if got := data["filesystem_observation"]; !reflect.DeepEqual(got, candidate.ObservationData()) {
 		t.Errorf("filesystem_observation = %#v, want complete scope observation", got)
 	}
-	if statuses[0].Data["scope_container_records"] != 1 {
+	if statuses[0].Data["scope_containers_emitted"] != 1 {
 		t.Errorf("status = %#v, want one scope container", statuses[0].Data)
 	}
 }
@@ -557,8 +577,16 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 	}
 	fields := map[string]bool{}
 	for _, record := range ordinary {
-		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != true {
-			t.Errorf("partial record lacks complete provenance: %#v", record.Data)
+		// A manifest that does not parse keeps its raw bytes, so the parse
+		// failure does not make its record partial (R4). Its failed
+		// installed_by lookup is enrichment and does not either (R20).
+		isMalformed := record.SourcePath == malformed || strings.HasPrefix(record.SourcePath, malformed+string(filepath.Separator))
+		if isMalformed && record.Data["parse_error"] == nil {
+			t.Errorf("malformed manifest record has no parse_error: %#v", record.Data)
+		}
+		wantPartial := !isMalformed
+		if record.Data["filesystem_observation"] == nil || record.Data["evidence_partial"] != wantPartial {
+			t.Errorf("record lacks complete provenance or has evidence_partial != %t: %#v", wantPartial, record.Data)
 		}
 		for _, field := range []string{"observation_error", "read_error", "parse_error", "validation_errors", "non_regular_reason"} {
 			if _, ok := record.Data[field]; ok {
@@ -572,7 +600,7 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 		}
 	}
 	status := statuses[0].Data
-	if status["partial"] != true || status["partial_records"] != 5 || status["parse_errors"] != 1 || status["validation_errors"] != 1 {
+	if status["partial"] != true || status["evidence_partial_emitted"] != 4 || status["manifest_unparsed_count"] != 1 || status["validation_errors"] != 1 {
 		t.Errorf("status = %#v", status)
 	}
 	observationError, ok := ordinary[0].Data["observation_error"].(string)
@@ -734,8 +762,11 @@ func TestNPMStreamRejectsAndPreservesInvalidUTF8Manifest(t *testing.T) {
 		t.Errorf("manifest = %#v, want no silently repaired parsed manifest", ordinary[0].Data["manifest"])
 	}
 	assertNPMSerializedManifestRaw(t, ordinary[0], content, "base64")
-	if statuses[0].Data["parse_errors"] != 1 || statuses[0].Data["partial"] != true {
-		t.Errorf("status = %#v, want one partial parse error", statuses[0].Data)
+	if ordinary[0].Data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false: the raw manifest is kept", ordinary[0].Data["evidence_partial"])
+	}
+	if statuses[0].Data["manifest_unparsed_count"] != 1 || statuses[0].Data["partial"] != false {
+		t.Errorf("status = %#v, want one unparsed manifest and no partial status", statuses[0].Data)
 	}
 }
 
@@ -760,9 +791,17 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 		if err == nil {
 			t.Fatal("Stream() error = nil, want missing handle error")
 		}
-		_, statuses := splitNPMRecords(records)
-		if len(statuses) != 1 || statuses[0].Data["acquisition_error"] == "" {
-			t.Errorf("records = %#v", records)
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || ordinary[0].Data["record_kind"] != collection.ErrorRecordKind ||
+			!strings.HasPrefix(ordinary[0].Data["error"].(string), "acquire: ") {
+			t.Errorf("records = %#v, want one acquire collection_error", records)
+		}
+		sourceErrors, _ := statuses[0].Data["source_errors"].(map[string]string)
+		if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") || statuses[0].Data["termination"] != collection.TerminationFailed {
+			t.Errorf("status = %#v", statuses[0].Data)
 		}
 	})
 
@@ -782,10 +821,15 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 	t.Run("pre-canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		calls := 0
-		err := module{}.Stream(ctx, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), func(types.Record) error { calls++; return nil })
-		if !errors.Is(err, context.Canceled) || calls != 0 {
-			t.Fatalf("error = %v calls = %d", err, calls)
+		records, err := streamNPMTest(ctx, newNPMTestRun(t, &fakeNPMFilesystemHandle{}))
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+			t.Fatalf("records = %#v, want one cancelled status", records)
 		}
 	})
 
@@ -796,9 +840,36 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 		if err != nil {
 			t.Fatalf("Stream() error = %v", err)
 		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
 		ordinary, statuses := splitNPMRecords(records)
-		if len(ordinary) != 0 || len(statuses) != 1 || statuses[0].Data["partial"] != true || statuses[0].Data["walk_error"] != "walk failed" {
-			t.Errorf("records = %#v", records)
+		// R15: the provider owns its failure. The consumer writes no
+		// collection_error record for it.
+		if len(ordinary) != 0 || len(statuses) != 1 {
+			t.Fatalf("records = %#v, want only the status", records)
+		}
+		sourceErrors, _ := statuses[0].Data["source_errors"].(map[string]string)
+		if statuses[0].Data["partial"] != true || sourceErrors["filesystem"] != "prepare: prepare failed; walk: walk failed" {
+			t.Errorf("status = %#v", statuses[0].Data)
+		}
+	})
+
+	t.Run("consume failure is status", func(t *testing.T) {
+		wantErr := errors.New("filesystem stream stopped")
+		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{err: wantErr}))
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Stream() error = %v, want %v", err, wantErr)
+		}
+		if verr := statustest.Validate(records); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		ordinary, statuses := splitNPMRecords(records)
+		if len(ordinary) != 1 || ordinary[0].Data["error"] != "consume: "+wantErr.Error() {
+			t.Errorf("records = %#v, want one consume collection_error", records)
+		}
+		if statuses[0].Data["termination"] != collection.TerminationFailed {
+			t.Errorf("status = %#v", statuses[0].Data)
 		}
 	})
 }
@@ -1015,13 +1086,18 @@ func TestNPMStreamPreservesCachedInstalledByLookupFailures(t *testing.T) {
 		if got := record.Data["installed_by_lookup_error"]; got != firstError {
 			t.Errorf("installed_by_lookup_error = %#v, want cached %q", got, firstError)
 		}
-		if got := record.Data["evidence_partial"]; got != true {
-			t.Errorf("evidence_partial = %#v, want true", got)
+		// installed_by is enrichment (R20): its failure loses no package
+		// evidence.
+		if got := record.Data["evidence_partial"]; got != false {
+			t.Errorf("evidence_partial = %#v, want false", got)
 		}
 	}
 	status := statuses[0].Data
-	if status["installed_by_lookup_errors"] != 2 || status["partial_records"] != 2 || status["partial"] != true {
-		t.Errorf("status = %#v, want two cached lookup failures", status)
+	if status["installed_by_lookup_failed_count"] != 2 || status["evidence_partial_emitted"] != 0 || status["partial"] != false {
+		t.Errorf("status = %#v, want two cached lookup failures and no partial", status)
+	}
+	if _, ok := status["installed_by_lookup_errors"]; ok {
+		t.Errorf("status = %#v, want no installed_by_lookup_errors", status)
 	}
 }
 
@@ -1076,7 +1152,7 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 				t.Fatal("child package record is absent")
 			}
 			lookupError, ok := childRecord.Data["installed_by_lookup_error"].(string)
-			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != true ||
+			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != false ||
 				!ok || !strings.Contains(lookupError, "installed-by cache limit") {
 				t.Errorf("child attribution evidence = %#v, want bounded path fallback", childRecord.Data)
 			}
@@ -1085,9 +1161,9 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 			}
 
 			status := statuses[0].Data
-			if status["package_records"] != 2 || status["partial_records"] != 1 ||
-				status["installed_by_lookup_errors"] != 1 || status["partial"] != true {
-				t.Errorf("status = %#v, want one partial child attribution", status)
+			if status["packages_emitted"] != 2 || status["evidence_partial_emitted"] != 0 ||
+				status["installed_by_lookup_failed_count"] != 1 || status["partial"] != false {
+				t.Errorf("status = %#v, want one failed child attribution and no partial", status)
 			}
 		})
 	}
@@ -1326,7 +1402,7 @@ func streamNPMTest(ctx context.Context, run *collection.Run) ([]types.Record, er
 func splitNPMRecords(records []types.Record) ([]types.Record, []types.Record) {
 	var ordinary, status []types.Record
 	for _, record := range records {
-		if record.Data["record_kind"] == npmStatusRecordKind {
+		if record.Data["record_kind"] == collection.StatusRecordKind {
 			status = append(status, record)
 		} else {
 			ordinary = append(ordinary, record)
@@ -1411,5 +1487,53 @@ func assertNPMContext(t *testing.T, record types.Record, dependency bool, instal
 	}
 	if !strings.HasSuffix(record.Data["manifest_path"].(string), npmManifestName) || record.Data["manifest_sha1"] == "" {
 		t.Errorf("manifest evidence = %#v", record.Data)
+	}
+}
+
+func TestNPMPackagesStatusContract(t *testing.T) {
+	statustest.Completed(t, "npm_packages", module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}))
+	statustest.SinkFailure(t, module{}, newNPMTestRun(t, &fakeNPMFilesystemHandle{}), 1)
+}
+
+// npmFileObjectKeys are the keys that every file metadata object has (record
+// schema, "File metadata object").
+var npmFileObjectKeys = []string{
+	"path", "source", "object_type", "mode", "access_mask", "uid", "gid",
+	"owner_user", "owner_group", "device", "inode", "link_count", "logical_size",
+	"flags", "stat_generation", "write_generation",
+	"modified_time", "modified_time_raw", "changed_time", "changed_time_raw",
+	"accessed_time", "accessed_time_raw", "birth_time", "birth_time_raw",
+}
+
+// requireNPMFileObject returns data["file"]. It fails the test when it is not
+// an fstat file object of path with exactly the file object keys.
+func requireNPMFileObject(t *testing.T, data map[string]any, path string) map[string]any {
+	t.Helper()
+	object, ok := data["file"].(map[string]any)
+	if !ok {
+		t.Fatalf("data[file] = %#v (%T), want a file object", data["file"], data["file"])
+	}
+	if len(object) != len(npmFileObjectKeys) {
+		t.Errorf("data[file] has %d keys, want %d: %#v", len(object), len(npmFileObjectKeys), object)
+	}
+	for _, key := range npmFileObjectKeys {
+		if _, present := object[key]; !present {
+			t.Errorf("data[file] has no %q key: %#v", key, object)
+		}
+	}
+	if object["path"] != path || object["source"] != collection.FileSourceFstat {
+		t.Errorf("data[file] path, source = %v, %v, want %q, fstat", object["path"], object["source"], path)
+	}
+	return object
+}
+
+// forbidNPMStatKeys fails the test when data has a directory stat key
+// outside the file object.
+func forbidNPMStatKeys(t *testing.T, data map[string]any) {
+	t.Helper()
+	for _, key := range []string{"dir_created", "dir_modified", "directory_identity"} {
+		if _, present := data[key]; present {
+			t.Errorf("data has stat key %q outside the file object: %#v", key, data[key])
+		}
 	}
 }

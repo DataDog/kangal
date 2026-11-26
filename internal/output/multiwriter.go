@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,11 +21,19 @@ import (
 
 // multiWriter routes records to separate JSONL files based on module names.
 // It creates a timestamped directory and organizes files by module hierarchy.
+// When archive is set, Close packs that directory into one tar archive (split
+// into parts of splitSize bytes when splitSize is above 0) and removes it.
+// When uploader is set, Close then uploads the archive.
 type multiWriter struct {
-	mu       sync.Mutex
-	baseDir  string
-	compress bool
-	writers  map[string]moduleOutput // keyed by module name
+	mu        sync.Mutex
+	baseDir   string
+	compress  bool
+	archive   bool
+	splitSize int64
+	uploader  Uploader                // sends the archive after Close makes it; nil means no upload
+	keepLocal bool                    // keep the archive after a successful upload
+	outcomes  []Outcome               // output files or directory, set by Close
+	writers   map[string]moduleOutput // keyed by module name
 }
 
 type moduleOutput struct {
@@ -33,22 +43,63 @@ type moduleOutput struct {
 
 var _ Writer = (*multiWriter)(nil)
 
-// newMultiWriter creates a new multi-file writer with a timestamped base directory.
-func newMultiWriter(compress bool) (*multiWriter, error) {
-	// Create timestamped directory in UTC
-	timestamp := time.Now().UTC().Format("20060102-150405")
-	baseDir := fmt.Sprintf("%s-kangal", timestamp)
-
-	// Create the base directory
-	if err := os.MkdirAll(baseDir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create base directory: %w", err)
+// newMultiWriter creates a new multi-file writer with a base directory named
+// by baseDirName. A zero startedAt means the current time. archive and
+// splitSize control the final archive; see multiWriter.
+func newMultiWriter(host string, startedAt time.Time, compress, archive bool, splitSize int64) (*multiWriter, error) {
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+	baseDir, err := reserveBaseDir(baseDirName(startedAt, host))
+	if err != nil {
+		return nil, err
 	}
 
 	return &multiWriter{
-		baseDir:  baseDir,
-		compress: compress,
-		writers:  make(map[string]moduleOutput),
+		baseDir:   baseDir,
+		compress:  compress,
+		archive:   archive,
+		splitSize: splitSize,
+		writers:   make(map[string]moduleOutput),
 	}, nil
+}
+
+// maxBaseDirAttempts bounds the numeric suffixes tried for a base directory.
+const maxBaseDirAttempts = 100
+
+// reserveBaseDir creates a new, empty base directory for one run. Two runs
+// started in the same second in the same working directory must not share a
+// directory: archiving deletes the directory, which would lose the records
+// that the other run still writes. The first free name of name, name-2,
+// name-3, ... is used. A name is not free when its directory or its archive
+// (<name>.tar or <name>.tar.001) already exists.
+func reserveBaseDir(name string) (string, error) {
+	for attempt := 1; attempt <= maxBaseDirAttempts; attempt++ {
+		candidate := name
+		if attempt > 1 {
+			candidate = fmt.Sprintf("%s-%d", name, attempt)
+		}
+		if archiveExists(candidate) {
+			continue
+		}
+		err := os.Mkdir(candidate, 0700)
+		if err == nil {
+			return candidate, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("failed to create base directory: %w", err)
+		}
+	}
+	return "", fmt.Errorf("failed to create base directory: %s and %d numbered alternatives already exist", name, maxBaseDirAttempts-1)
+}
+
+func archiveExists(dir string) bool {
+	for _, path := range []string{dir + ".tar", dir + ".tar.001"} {
+		if _, err := os.Lstat(path); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // getWriterForModule returns or creates a writer for the given module and category.
@@ -139,5 +190,68 @@ func (mw *multiWriter) Close() error {
 			closeErr = errors.Join(closeErr, fmt.Errorf("closing output for module %s at %s: %w", moduleName, output.path, err))
 		}
 	}
-	return closeErr
+	if closeErr != nil || !mw.archive {
+		// Keep the directory when a module file did not close cleanly: an
+		// incomplete file must stay on disk for review, not be archived and
+		// deleted.
+		mw.outcomes = []Outcome{{Path: mw.baseDir}}
+		if closeErr != nil && mw.uploader != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+		}
+		return closeErr
+	}
+
+	parts, archiveErr := archiveDir(mw.baseDir, mw.splitSize, mw.uploader != nil)
+	defer closeArchiveParts(parts)
+	if archiveErr != nil {
+		archiveErr = fmt.Errorf("archiving output directory: %w", archiveErr)
+	}
+	if len(parts) == 0 {
+		mw.outcomes = []Outcome{{Path: mw.baseDir}}
+		if mw.uploader == nil {
+			return archiveErr
+		}
+		return errors.Join(archiveErr, fmt.Errorf("upload skipped; output kept at %s", mw.baseDir))
+	}
+	if mw.uploader == nil {
+		mw.outcomes = partOutcomes(parts)
+		return archiveErr
+	}
+	// archiveDir returns parts only for a complete archive, also when only
+	// the removal of the source directory failed. Upload it in both cases.
+	return errors.Join(archiveErr, mw.uploadArchive(parts))
+}
+
+// Path returns the timestamped output directory.
+func (mw *multiWriter) Path() string { return mw.baseDir }
+
+// Outcomes reports the output directory, or each archive file with its
+// upload result, after Close.
+func (mw *multiWriter) Outcomes() []Outcome {
+	mw.mu.Lock()
+	defer mw.mu.Unlock()
+	return slices.Clone(mw.outcomes)
+}
+
+var _ OutcomeReporter = (*multiWriter)(nil)
+
+// partOutcomes names each archive part, without an upload.
+func partOutcomes(parts []archivePart) []Outcome {
+	outcomes := make([]Outcome, 0, len(parts))
+	for _, part := range parts {
+		outcomes = append(outcomes, Outcome{Path: part.path})
+	}
+	return outcomes
+}
+
+// uploadArchive sends the one archive file, which archiveDir kept open, to
+// the uploader.
+func (mw *multiWriter) uploadArchive(parts []archivePart) error {
+	if len(parts) != 1 || parts[0].file == nil {
+		mw.outcomes = partOutcomes(parts)
+		return fmt.Errorf("upload skipped: an upload takes one open archive file, and there are %d parts; output kept at %s.tar*", len(parts), mw.baseDir)
+	}
+	outcome, err := uploadPart(mw.uploader, parts[0], mw.keepLocal)
+	mw.outcomes = []Outcome{outcome}
+	return err
 }

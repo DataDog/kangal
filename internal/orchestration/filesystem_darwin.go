@@ -26,16 +26,15 @@ import (
 
 const (
 	filesystemQueueCapacity = 64
-	filesystemIssueLimit    = 256
+	filesystemIssueLimit    = collection.MaxStatusIssues
 )
 
 var (
-	errFilesystemNotPrepared    = errors.New("shared filesystem source is not prepared")
-	errFilesystemRunRepeated    = errors.New("shared filesystem source Run called more than once")
-	errFilesystemConsumeRepeat  = errors.New("shared filesystem handle Consume called more than once")
-	errFilesystemReleased       = errors.New("shared filesystem consumer was released")
-	errFilesystemLastRelease    = errors.New("all shared filesystem consumers were released")
-	filesystemNPMGOPackageRoots = configuredFilesystemNPMGOPackageRoots()
+	errFilesystemNotPrepared   = errors.New("shared filesystem source is not prepared")
+	errFilesystemRunRepeated   = errors.New("shared filesystem source Run called more than once")
+	errFilesystemConsumeRepeat = errors.New("shared filesystem handle Consume called more than once")
+	errFilesystemReleased      = errors.New("shared filesystem consumer was released")
+	errFilesystemLastRelease   = errors.New("all shared filesystem consumers were released")
 )
 
 // These fixed boundaries remove Darwin system, pseudo-filesystem, and cache
@@ -81,7 +80,7 @@ type filesystemDelivery struct {
 type filesystemConsumerStats struct {
 	routedCandidates     int
 	prunedDirectories    int
-	symlinksNotFollowed  int
+	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
 	backpressureEvents   int
@@ -196,6 +195,7 @@ type filesystemSource struct {
 	partitionIDsByInode map[uint64][]filesystemDirectoryID
 	timelineScope       filesystemTimelineScope
 	sourceEntries       int
+	progress            atomic.Int64 // live copy of sourceEntries for the progress display
 	sourceDirectories   int
 }
 
@@ -337,7 +337,16 @@ func (s *filesystemSource) Prepare(ctx context.Context) error {
 	s.prepared = true
 	s.mu.Unlock()
 
-	if err := errors.Join(context.Cause(ctx), context.Cause(s.ctx)); err != nil {
+	// A Prepare that fails only because the caller or the collection context
+	// is cancelled is not a source failure (R12). Return the cancellation,
+	// not a PrepareError.
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, errFilesystemLastRelease) {
+		return cause
+	}
+	if err := context.Cause(s.ctx); err != nil {
 		summary := collection.FilesystemSummary{
 			QueueCapacity: cap(s.consumers[0].queue),
 			PrepareError:  err.Error(),
@@ -582,6 +591,9 @@ func validateFilesystemRoot(root string) error {
 	return nil
 }
 
+// Progress returns the number of filesystem entries walked so far.
+func (s *filesystemSource) Progress() int64 { return s.progress.Load() }
+
 func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 	rootInterestMask := s.rootInterestMasks[root]
 	return s.walkDir(s.ctx, root, func(path string, entry fs.DirEntry, walkErr error) error {
@@ -608,6 +620,7 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 		}
 
 		s.sourceEntries++
+		s.progress.Add(1)
 		anyInterestDescends := false
 		if entry.IsDir() {
 			s.sourceDirectories++
@@ -727,6 +740,9 @@ func (s *filesystemSource) walkRoot(ctx context.Context, root string) error {
 			if err != nil {
 				return fmt.Errorf("create filesystem candidate for %q: %w", path, err)
 			}
+			if readlinkErr != nil {
+				candidate = candidate.WithSymlinkTargetError(readlinkErr.Error())
+			}
 			if err := s.sendCandidate(ctx, consumer, candidate); err != nil {
 				if errors.Is(err, errFilesystemReleased) {
 					continue
@@ -828,12 +844,10 @@ func (s *filesystemSource) captureSymlinkNotFollowed(root, path string, rootInte
 			!s.filesystemAnyInterestObservesEntry(root, path, false, consumer.interests, rootInterestMask) {
 			continue
 		}
-		consumer.stats.symlinksNotFollowed++
-		s.addIssue(consumer, collection.FilesystemIssue{
-			Kind:  collection.FilesystemIssueSymlinkNotFollowed,
-			Path:  path,
-			Error: "symlink target was not followed",
-		}, nil, false)
+		// Kangal does not follow a symlink, by design. The link stays a
+		// candidate or timeline event. The walker only counts it. It is not
+		// an issue.
+		consumer.stats.symlinksExcluded++
 	}
 }
 
@@ -1127,18 +1141,14 @@ func filesystemNPMPathReachable(root, path string, pathIsDirectory bool) bool {
 	if !ok {
 		return false
 	}
-	directoryPath := path
 	if !pathIsDirectory && len(parts) > 0 {
 		parts = parts[:len(parts)-1]
-		directoryPath = filepath.Dir(path)
 	}
-	if filepath.Base(root) != "node_modules" {
-		if len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
-			return false
-		}
-		if filesystemNPMPrunesConfiguredGoPackageTree(directoryPath) {
-			return false
-		}
+	// The home-relative Go package cache is a fixed, documented boundary. The GOPATH
+	// environment variable is not read: under sudo -E it is the analyst's value, and it
+	// must not change what Kangal collects (pitfall C1).
+	if filepath.Base(root) != "node_modules" && len(parts) >= 2 && parts[0] == "go" && parts[1] == "pkg" {
+		return false
 	}
 
 	lastNodeModules := -1
@@ -1216,26 +1226,6 @@ func filesystemNPMPrunesLocalDirectory(name string) bool {
 	default:
 		return false
 	}
-}
-
-func configuredFilesystemNPMGOPackageRoots() []string {
-	var roots []string
-	for _, goPath := range filepath.SplitList(os.Getenv("GOPATH")) {
-		if goPath == "" {
-			continue
-		}
-		roots = append(roots, filepath.Join(filepath.Clean(goPath), "pkg"))
-	}
-	return dedupeFilesystemRoots(roots)
-}
-
-func filesystemNPMPrunesConfiguredGoPackageTree(path string) bool {
-	for _, packageRoot := range filesystemNPMGOPackageRoots {
-		if path == packageRoot || strings.HasPrefix(path, packageRoot+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *filesystemSource) filesystemPruneBoundary(
@@ -1520,8 +1510,7 @@ func (s *filesystemSource) addIssue(
 	streamCoverage bool,
 ) {
 	consumer.stats.issueCount++
-	if issue.Kind != collection.FilesystemIssueSymlinkNotFollowed &&
-		streamCoverage &&
+	if streamCoverage &&
 		slices.Contains(consumer.interests, collection.FilesystemInterestTimeline) {
 		coverageError := collection.NewFilesystemCoverageError(issue, candidate)
 		// A detached consumer or canceled collection cannot accept more durable
@@ -1530,19 +1519,6 @@ func (s *filesystemSource) addIssue(
 	}
 	if len(consumer.stats.issues) < s.issueLimit {
 		consumer.stats.issues = append(consumer.stats.issues, issue)
-		return
-	}
-	if issue.Kind == collection.FilesystemIssueSymlinkNotFollowed {
-		return
-	}
-	// Expected no-follow signals can be numerous during a broad walk. Let a
-	// later coverage or observation failure displace one of those details while
-	// the exact total and symlink counts remain unchanged.
-	for index, retained := range consumer.stats.issues {
-		if retained.Kind == collection.FilesystemIssueSymlinkNotFollowed {
-			consumer.stats.issues[index] = issue
-			return
-		}
 	}
 }
 
@@ -1563,7 +1539,7 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary := base.Clone()
 		summary.RoutedCandidates = stats.routedCandidates
 		summary.PrunedDirectories = stats.prunedDirectories
-		summary.SymlinksNotFollowed = stats.symlinksNotFollowed
+		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
 		summary.QueueCapacity = cap(consumer.queue)

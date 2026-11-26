@@ -43,7 +43,7 @@
   <text x="450" y="527" text-anchor="middle" font-size="12" fill="#155e75">broad or OR-combined query: each focused consumer gets only its own candidate entries</text>
   <text x="450" y="547" text-anchor="middle" font-size="12" fill="#155e75">OR-combined query: every focused consumer still reading gets each malformed line, unclassified</text>
   <text x="450" y="567" text-anchor="middle" font-size="12" fill="#155e75">each counts it as routed · no gap control · no unroutable count</text>
-  <text x="450" y="592" text-anchor="middle" font-size="12" font-weight="700" fill="#9d174d">broad query, sudo_commands consumer (tcc_sudo): a gap control for each withheld malformed line</text>
+  <text x="450" y="592" text-anchor="middle" font-size="12" font-weight="700" fill="#9d174d">broad query, sudo_commands consumer (sudo_history): a gap control for each withheld malformed line</text>
   <text x="450" y="614" text-anchor="middle" font-size="11" fill="#9d174d">same bounded queue, before any later entry · not a routed line · all and device-only consumers get none</text>
 
   <line x1="450" y1="632" x2="450" y2="650" stroke="#64748b" stroke-width="1.6"/>

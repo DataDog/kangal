@@ -275,15 +275,12 @@ FIELD vocabulary in `kangal-module-conventions.md`.
 |-------------------------|----------------|------------|-----------------|--------|
 
 - Record kinds (OUT-3): <every `record_kind`, including `collection_status`,
-  `collection_error` (OUT-7) and `evidence_chunk` (OUT-6) when used>
-- Status-record fields and counters (OUT-4): <`records_emitted` (always,
-  OUT-4); the `kangal-implement-module` template's other counters
-  (`artifacts_skipped`, `parse_errors`, `chunks_emitted`) unless the module
-  removes them; `source_errors` (OUT-7) and `source_issues` with
-  `source_issues_truncated` when the module can emit them; for a per-user
-  module the ACQ-6 counters (`accounts_skipped`, `homes_skipped`); for a
-  shared-source consumer, OUT-4's walker or Unified Log key set; plus its
-  own>
+  `collection_error` (OUT-7, with each source), `excluded_entry` (OUT-4, with
+  each reason) and `evidence_chunk` (OUT-6) when used>
+- Status-record counters (OUT-4): <the `kangal-implement-module` template's
+  counters unless the module removes them; for a per-user module the ACQ-6
+  counters; for a shared-source consumer, OUT-4's walker or Unified Log key
+  set; plus its own, each with a FIELD counter suffix>
 - Timestamps (OUT-8): <each source timestamp with its epoch and unit>
 - Enums and bitfields (OUT-8): <each raw code with its `_label` source, or none>
 - Oversize content: <each value or artifact that can exceed a BOUNDS limit and

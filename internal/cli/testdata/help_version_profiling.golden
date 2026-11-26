@@ -1,0 +1,20 @@
+Print the Kangal version
+
+Usage:
+  kangal version [flags]
+
+Flags:
+  -h, --help   show help for version
+
+Global Flags:
+      --blockprofile string   write a goroutine blocking profile to this
+                              file (profiling build only)
+      --cpuprofile string     write a CPU profile to this file (profiling
+                              build only)
+      --memprofile string     write a cumulative allocation profile to
+                              this file (profiling build only)
+      --mutexprofile string   write a mutex contention profile to this
+                              file (profiling build only)
+      --trace string          write a Go runtime execution trace to this
+                              file (profiling build only)
+  -v, --verbose               also print debug logs on stderr

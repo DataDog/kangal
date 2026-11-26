@@ -44,17 +44,12 @@ func (downloadsModule) Category() string            { return "browser" }
 func (downloadsModule) Plan() collection.ModulePlan { return collection.ModulePlan{} }
 func init()                                         { registry.Register(downloadsModule{}) }
 
-type downloadsSinkError struct{ err error }
-
-func (e downloadsSinkError) Error() string { return e.err.Error() }
-func (e downloadsSinkError) Unwrap() error { return e.err }
-
 type downloadsState struct {
-	ctx                                                                          context.Context
-	snapshot                                                                     collection.Snapshot
-	emit                                                                         func(types.Record) error
-	profiles, downloads, chains, slices, orphans, recovery, unassociated, issues int
-	incompleteCounts                                                             bool
+	ctx                                                                  context.Context
+	snapshot                                                             collection.Snapshot
+	st                                                                   *collection.Status
+	profiles, downloads, chains, slices, orphans, recovery, unassociated int
+	incompleteCounts                                                     bool
 }
 
 func (s *downloadsState) record(info profileInfo, path, kind string, data map[string]any, event time.Time, desc string) error {
@@ -63,37 +58,184 @@ func (s *downloadsState) record(info profileInfo, path, kind string, data map[st
 	}
 	data["record_kind"] = kind
 	data["chrome_profile"] = map[string]any{"directory": info.profileName, "browser": info.browserName}
-	err := s.emit(types.Record{Module: downloadsModuleName, Category: "browser", CollectionID: s.snapshot.CollectionID(), Hostname: s.snapshot.Hostname(), Username: info.username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data})
-	if err != nil {
-		return downloadsSinkError{err}
-	}
-	return nil
+	// Emit returns a *collection.SinkError when the sink fails.
+	return s.st.Emit(types.Record{Module: downloadsModuleName, Category: "browser", CollectionID: s.snapshot.CollectionID(), Hostname: s.snapshot.Hostname(), Username: info.username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data})
 }
-func (s *downloadsState) issue(info profileInfo, path, stage string, err error, evidence map[string]any) error {
-	s.issues++
-	switch stage {
-	case "browser_discovery", "profile_discovery", "profile_symlink", "acquisition", "sqlite_open", "sqlite_integrity":
+
+// incompleteCountStages are the failed stages after which the companion
+// row counts can be incomplete.
+var incompleteCountStages = map[string]bool{
+	"browser_discovery": true, "profile_discovery": true,
+	"acquisition": true, "sqlite_open": true, "sqlite_integrity": true,
+}
+
+func (s *downloadsState) logFailure(path, stage string, err error) {
+	if incompleteCountStages[stage] {
 		s.incompleteCounts = true
 	}
 	log.Debug().Str("module", downloadsModuleName).Str("path", path).Str("stage", stage).Err(err).Msg("chrome_downloads: source evidence is partial")
-	if evidence == nil {
-		evidence = map[string]any{}
-	}
-	var link *collection.FileSymlinkError
-	if errors.As(err, &link) {
-		evidence["refused_component"] = map[string]any{"path": link.Component, "target": link.Target, "identity": link.Identity, "target_followed": false}
-	}
-	evidence["stage"] = stage
-	evidence["error"] = err.Error()
-	evidence["evidence_partial"] = true
-	return s.record(info, path, "collection_error", evidence, s.snapshot.StartedAt(), "collection start time; source event time unavailable")
 }
 
+// sourceFailure records one whole source that failed (R1, R10): a browser
+// root, a profile directory or a History database that Kangal could not
+// acquire or open. The collection_error record has the account, the
+// chrome_profile and, for a refused symlink path component of any stage,
+// refused_component_file. A source_evidence record keeps the evidence after the
+// collection_error record. It returns only a sink error.
+func (s *downloadsState) sourceFailure(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	s.logFailure(path, stage, err)
+	fields := map[string]any{"chrome_profile": map[string]any{"directory": info.profileName, "browser": info.browserName}}
+	if refused := refusedComponentFile(err); refused != nil {
+		fields["refused_component_file"] = refused
+	}
+	if e := s.st.Fail(collection.Failure{Source: path, Path: path, Stage: stage, Err: err, Username: info.username, Fields: fields}); e != nil {
+		return e
+	}
+	return s.evidenceRecord(info, path, stage, err, evidence)
+}
+
+// sourceError records a failure of one part of a source whose other parts
+// Kangal read: the source keeps its records, and source_errors gets the
+// text. No collection_error record is written (R2). A source_evidence record
+// keeps the evidence. It returns only a sink error.
+func (s *downloadsState) sourceError(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	s.logFailure(path, stage, err)
+	s.st.SourceError(path, stage+": "+err.Error())
+	return s.evidenceRecord(info, path, stage, err, evidence)
+}
+
+// schemaIssue records a table or a column that the History schema does not
+// have. It becomes an issue of kind unsupported_schema, and a
+// source_evidence record keeps the evidence. It returns only a sink error.
+func (s *downloadsState) schemaIssue(info profileInfo, path string, err error, evidence map[string]any) error {
+	s.logFailure(path, "schema", err)
+	s.st.Issue(collection.Issue{Kind: "unsupported_schema", Path: path, Error: err.Error()})
+	return s.evidenceRecord(info, path, "schema", err, evidence)
+}
+
+// evidenceRecord emits a source_evidence record for a failed stage. The
+// record keeps the evidence that the failure has, for example the
+// acquisition data or the table. It does nothing when evidence is nil. It
+// returns only a sink error.
+func (s *downloadsState) evidenceRecord(info profileInfo, path, stage string, err error, evidence map[string]any) error {
+	if refused := refusedComponentFile(err); refused != nil {
+		if evidence == nil {
+			evidence = map[string]any{}
+		}
+		evidence["refused_component_file"] = refused
+	}
+	if evidence == nil {
+		return nil
+	}
+	evidence["failed_stage"] = stage
+	evidence["error"] = err.Error()
+	return s.record(info, path, "source_evidence", evidence, s.snapshot.StartedAt(), "collection start time; source event time unavailable")
+}
+
+// itemError counts one download item that failed (R2). The download record
+// keeps the error text and evidence_partial true.
+func (s *downloadsState) itemError(path, kind string, err error) {
+	s.logFailure(path, kind, err)
+	s.st.Add("download_errors", 1)
+	s.st.Issue(collection.Issue{Kind: kind, Path: path, Error: err.Error()})
+}
+
+// acquisitionEvidence returns the evidence of a source_evidence record for
+// the acquisition data, or nil when there is none.
+func acquisitionEvidence(acquired map[string]any) map[string]any {
+	if acquired == nil {
+		return nil
+	}
+	return map[string]any{"acquisition": acquired}
+}
+
+// refusedComponentFile returns the file object of a path component that is
+// a symlink, which Kangal did not follow, or nil for another error. It is
+// the fstatat of the link, with the link target.
+func refusedComponentFile(err error) map[string]any {
+	var link *collection.FileSymlinkError
+	if !errors.As(err, &link) {
+		return nil
+	}
+	options := collection.FileObjectOptions{SymlinkTarget: link.Target}
+	if link.Target == "" {
+		options.SymlinkTargetError = collection.SymlinkTargetNotRead
+	}
+	return downloadFileObject(link.Component, link.Identity, options)
+}
+
+// excludedProfileSymlink records one symlinked profile directory, which
+// Kangal does not follow by design (R6). A symlink_not_followed record keeps
+// the link evidence, and an excluded_entry record counts the path in
+// profiles_excluded. The link record has evidence_partial true when Kangal
+// could not observe the link. It returns only a sink error.
+func (s *downloadsState) excludedProfileSymlink(info profileInfo, path string, err error, evidence map[string]any) error {
+	s.logFailure(path, "profile_symlink", err)
+	if _, failed := evidence["symlink_observation_error"]; failed {
+		evidence["evidence_partial"] = true
+	}
+	evidence["path"] = path
+	if e := s.record(info, path, "symlink_not_followed", evidence, s.snapshot.StartedAt(), "collection start time; source event time unavailable"); e != nil {
+		return e
+	}
+	return s.st.Excluded(profilesExcludedCounter, path, symlinkedProfileReason)
+}
+
+// excludedLinks records each History path or sidecar of source that is a
+// stable symbolic link (excluded_reason in its acquisition entry). Kangal
+// does not follow it, by design (R6, R18). Each link becomes an
+// excluded_entry record with the link evidence and counts in
+// symlinks_excluded, which does not set partial. It returns only a sink
+// error.
+func (s *downloadsState) excludedLinks(info profileInfo, source string, acquired map[string]any) error {
+	files, _ := acquired["files"].(map[string]any)
+	for _, suffix := range downloadSidecars {
+		evidence, _ := files["History"+suffix].(map[string]any)
+		if evidence["excluded_reason"] == nil {
+			continue
+		}
+		fields := chromeProfileFields(info)
+		for _, key := range []string{"post_read_file", "target_followed"} {
+			fields[key] = evidence[key]
+		}
+		file, _ := evidence["file"].(map[string]any)
+		if err := browser.ExcludeSymlink(s.st, browser.SymlinkExclusion{Path: source + suffix, Username: info.username, File: file, Fields: fields}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Stream calls emit for each download, companion row, collection_error,
+// source_evidence, symlink_not_followed and excluded_entry record. The last
+// record is the collection_status record.
 func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit func(types.Record) error) error {
-	if err := ctx.Err(); err != nil {
+	snapshot := run.Snapshot()
+	st := collection.NewStatus(collection.StatusEnvelope{Module: downloadsModuleName, Category: "browser", Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID()}, emit)
+	s := &downloadsState{ctx: ctx, snapshot: snapshot, st: st}
+	st.Add("download_errors", 0)
+	st.Add(profilesExcludedCounter, 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
+	err := s.collect(m)
+	st.Add("profiles_count", s.profiles)
+	st.Add("downloads_emitted", s.downloads)
+	st.Add("url_chain_rows_count", s.chains)
+	st.Add("slice_rows_count", s.slices)
+	st.Add("orphans_emitted", s.orphans)
+	st.Add("recoveries_emitted", s.recovery)
+	st.Add("unassociated_emitted", s.unassociated)
+	st.Set("acquisition_is_atomic", false)
+	st.Set("companion_counts_complete", !s.incompleteCounts)
+	log.Debug().Str("module", downloadsModuleName).Int("profiles", s.profiles).Int("downloads", s.downloads).Msg("chrome_downloads: collection finished")
+	return st.Finish(ctx, err)
+}
+
+// collect visits every browser root of every home. It returns only a
+// context error or a sink error.
+func (s *downloadsState) collect(m downloadsModule) error {
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	s := &downloadsState{ctx: ctx, snapshot: run.Snapshot(), emit: emit}
 	log.Debug().Str("module", downloadsModuleName).Msg("chrome_downloads: starting collection")
 	homes := m.homes
 	if homes == nil {
@@ -108,7 +250,7 @@ func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit f
 				continue
 			}
 			if err != nil {
-				if err = s.issue(info, root, "browser_discovery", err, nil); err != nil {
+				if err = s.sourceFailure(info, root, "browser_discovery", err, nil); err != nil {
 					return err
 				}
 				continue
@@ -118,8 +260,7 @@ func (m downloadsModule) Stream(ctx context.Context, run *collection.Run, emit f
 			}
 		}
 	}
-	log.Debug().Str("module", downloadsModuleName).Int("profiles", s.profiles).Int("downloads", s.downloads).Int("errors", s.issues).Msg("chrome_downloads: collection finished")
-	return s.record(profileInfo{}, "", "collection_status", map[string]any{"profiles": s.profiles, "download_records": s.downloads, "url_chain_rows": s.chains, "slice_rows": s.slices, "orphan_records": s.orphans, "recovery_records": s.recovery, "unassociated_records": s.unassociated, "errors": s.issues, "evidence_partial": s.issues > 0, "acquisition_is_atomic": false, "companion_counts_complete": !s.incompleteCounts}, s.snapshot.StartedAt(), "collection start time")
+	return nil
 }
 
 // Each root descriptor stays open through enumeration and relative link reads,
@@ -131,7 +272,7 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 			if retErr != nil {
 				retErr = errors.Join(retErr, err)
 			} else {
-				retErr = s.issue(rootInfo, root, "profile_discovery", err, nil)
+				retErr = s.sourceFailure(rootInfo, root, "profile_discovery", err, nil)
 			}
 		}
 	}()
@@ -143,7 +284,12 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 	}
 	entries, readErr := readProfiles(dir)
 	if readErr != nil {
-		if err := s.issue(info, root, "profile_discovery", readErr, nil); err != nil {
+		record := s.sourceFailure
+		if len(entries) > 0 {
+			// The read gave a prefix of the entries: they are collected (R2).
+			record = s.sourceError
+		}
+		if err := record(info, root, "profile_discovery", readErr, nil); err != nil {
 			return err
 		}
 	}
@@ -155,7 +301,7 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 		info.profilePath = filepath.Join(root, entry.Name())
 		if entry.Type()&os.ModeSymlink != 0 {
 			evidence, err := downloadsProfileLink(dir, entry.Name(), readlink)
-			if err := s.issue(info, info.profilePath, "profile_symlink", errors.Join(errors.New("profile symlink not traversed"), err), evidence); err != nil {
+			if err := s.excludedProfileSymlink(info, info.profilePath, errors.Join(errors.New("profile symlink not traversed"), err), evidence); err != nil {
 				return err
 			}
 			continue
@@ -177,12 +323,17 @@ func (s *downloadsState) profileRoot(info profileInfo, root string, dir *os.File
 	return nil
 }
 
+// downloadsProfileLink returns the evidence of the profile entry name of dir
+// that the listing showed as a symbolic link. file is the file object of
+// the fstatat of the entry (a not_observed object when it failed), and
+// post_read_file is the fstatat after the Readlink, or nil.
 func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) (string, error)) (map[string]any, error) {
-	evidence := map[string]any{"target_followed": false, "identity": nil, "identity_after": nil, "symlink_target": nil, "target_association_unknown": true}
-	id, err := downloadStat(dir, name)
+	path := filepath.Join(dir.Name(), name)
+	evidence := map[string]any{"target_followed": false, "file": collection.FileObjectNotObserved(path), "post_read_file": nil, "target_association_unknown": true}
+	st, err := downloadStat(dir, name)
 	if err == nil {
-		evidence["identity"] = id
-		if id.Mode&unix.S_IFMT != unix.S_IFLNK {
+		if downloadIdentity(st).Mode&unix.S_IFMT != unix.S_IFLNK {
+			evidence["file"] = downloadStatObject(path, st, collection.FileObjectOptions{})
 			err = errors.New("enumerated profile is no longer a symlink")
 		}
 	}
@@ -190,17 +341,28 @@ func downloadsProfileLink(dir *os.File, name string, readlink func(int, string) 
 		evidence["symlink_observation_error"] = err.Error()
 		return evidence, err
 	}
-	return downloadsLinkObservation(dir, name, id, readlink)
+	return downloadsLinkObservation(dir, name, st, readlink)
 }
 
-func downloadsLinkObservation(dir *os.File, name string, id downloadFileIdentity, readlink func(int, string) (string, error)) (map[string]any, error) {
+// downloadsLinkObservation returns the evidence of the symbolic link name
+// of dir, whose fstatat is st: file is its file object with the link
+// target, and post_read_file is the fstatat after the Readlink, or nil
+// when it failed.
+func downloadsLinkObservation(dir *os.File, name string, st unix.Stat_t, readlink func(int, string) (string, error)) (map[string]any, error) {
+	path := filepath.Join(dir.Name(), name)
 	target, readErr := readlink(int(dir.Fd()), name)
-	evidence := map[string]any{"target_followed": false, "identity": id, "identity_after": nil, "symlink_target": target}
-	after, statErr := downloadStat(dir, name)
+	options := collection.FileObjectOptions{SymlinkTarget: target}
+	if readErr != nil {
+		options.SymlinkTargetError = readErr.Error()
+	}
+	evidence := map[string]any{"target_followed": false, "file": downloadStatObject(path, st, options), "post_read_file": nil}
+	afterStat, statErr := downloadStat(dir, name)
 	if statErr == nil {
-		evidence["identity_after"] = after
+		// The link text is in file; this stat does not read it again.
+		evidence["post_read_file"] = downloadStatObject(path, afterStat, collection.FileObjectOptions{SymlinkTargetError: collection.SymlinkTargetNotRead})
 	}
 	err := errors.Join(readErr, statErr)
+	id, after := downloadIdentity(st), downloadIdentity(afterStat)
 	if statErr == nil && id != after {
 		err = errors.Join(err, errors.New("source link identity changed during target observation"))
 	}
@@ -231,8 +393,7 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 			if unix.Fstatat(fd, part, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFLNK {
 				target, linkErr := downloadsReadlink(fd, part)
 				_ = unix.Close(fd)
-				identity := collection.FileIdentity{Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode), LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags, ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec, MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec, CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec, BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec}
-				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: identity}, linkErr)
+				return nil, errors.Join(&collection.FileSymlinkError{Path: path, Component: filepath.Join("/", filepath.Join(components[:index+1]...)), Target: target, Identity: statFileIdentity(st)}, linkErr)
 			}
 			_ = unix.Close(fd)
 			return nil, fmt.Errorf("open directory component %q: %w", part, e)
@@ -243,29 +404,75 @@ func downloadsOpenDirectory(path string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+// downloadFileIdentity is the part of a stat that the acquisition compares
+// to detect a change. The records do not have it: they have the file object
+// of the whole stat (downloadStatObject).
 type downloadFileIdentity struct {
-	Device uint64        `json:"device"`
-	Inode  uint64        `json:"inode"`
-	Size   int64         `json:"size"`
-	Mode   uint32        `json:"mode"`
-	UID    uint32        `json:"uid"`
-	GID    uint32        `json:"gid"`
-	Mtime  unix.Timespec `json:"mtime"`
-	Ctime  unix.Timespec `json:"ctime"`
+	Device uint64
+	Inode  uint64
+	Size   int64
+	Mode   uint32
+	UID    uint32
+	GID    uint32
+	Mtime  unix.Timespec
+	Ctime  unix.Timespec
 }
 
 func downloadIdentity(st unix.Stat_t) downloadFileIdentity {
 	return downloadFileIdentity{uint64(st.Dev), st.Ino, st.Size, uint32(st.Mode), st.Uid, st.Gid, st.Mtim, st.Ctim}
 }
-func downloadStat(dir *os.File, name string) (downloadFileIdentity, error) {
+
+// downloadStat returns the fstatat of the entry name of dir, without
+// following a symbolic link.
+func downloadStat(dir *os.File, name string) (unix.Stat_t, error) {
 	var st unix.Stat_t
 	err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	return downloadIdentity(st), err
+	return st, err
+}
+
+// statFileIdentity returns every field of st as a collection.FileIdentity.
+func statFileIdentity(st unix.Stat_t) collection.FileIdentity {
+	return collection.FileIdentity{Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode), LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags, ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec, MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec, CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec, BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec}
+}
+
+// downloadStatFields are the fields of a stat: all fields except the
+// walker-only object type and write generation.
+const downloadStatFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+	collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+	collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+	collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+	collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+	collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+	collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+
+// downloadFileObject returns the file object of path for identity, the
+// fstatat of path (source fstatat).
+func downloadFileObject(path string, identity collection.FileIdentity, options collection.FileObjectOptions) map[string]any {
+	metadata, err := collection.NewFilesystemMetadata(collection.FileSourceFstatat, identity, 0, 0, downloadStatFields)
+	if err != nil {
+		// The source and the fields are constants, so this does not
+		// happen. Keep the path with no stat values.
+		return collection.FileObjectNotObserved(path)
+	}
+	return collection.FileObject(path, collection.FileSourceFstatat, metadata, options)
+}
+
+// downloadStatObject is downloadFileObject for the stat st.
+func downloadStatObject(path string, st unix.Stat_t, options collection.FileObjectOptions) map[string]any {
+	return downloadFileObject(path, statFileIdentity(st), options)
 }
 
 var downloadSidecars = []string{"", "-wal", "-shm", "-journal"}
 
+// errDownloadsHistoryLink reports a History path that is a stable symbolic
+// link. Kangal does not follow it, by design. The acquisition data has the
+// link evidence.
+var errDownloadsHistoryLink = errors.New("History is a symbolic link; not followed")
+
 // stageDownloads owns all source bytes. SQLite receives only the private copy.
+// A History path or a sidecar that is a stable symbolic link has
+// excluded_reason in its acquisition entry. A History link returns
+// errDownloadsHistoryLink. A sidecar link is not copied.
 func stageDownloads(ctx context.Context, source string, afterCopy func()) (string, map[string]any, func(), error) {
 	return stageDownloadsWithReadlink(ctx, source, afterCopy, downloadsReadlink)
 }
@@ -285,9 +492,13 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 	acquired := map[string]any{"acquisition_is_atomic": false, "method": "no_follow_byte_copy", "files": map[string]any{}}
 	fail := func(e error) (string, map[string]any, func(), error) { cleanup(); return "", acquired, func() {}, e }
 	before := map[string]downloadFileIdentity{}
+	// beforeStat holds the fstatat of each regular file, for its file object.
+	beforeStat := map[string]unix.Stat_t{}
+	// links holds the identity of each sidecar that is a symbolic link.
+	links := map[string]downloadFileIdentity{}
 	name := filepath.Base(source)
 	for _, suffix := range downloadSidecars {
-		id, e := downloadStat(dir, name+suffix)
+		st, e := downloadStat(dir, name+suffix)
 		if errors.Is(e, os.ErrNotExist) && suffix != "" {
 			acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": false}
 			continue
@@ -295,17 +506,32 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		if e != nil {
 			return fail(e)
 		}
+		id := downloadIdentity(st)
 		if id.Mode&unix.S_IFMT != unix.S_IFREG {
-			evidence := map[string]any{"present": true, "identity": id, "target_followed": false}
+			evidence := map[string]any{"present": true, "file": downloadStatObject(source+suffix, st, collection.FileObjectOptions{}), "target_followed": false}
 			var linkErr error
 			if id.Mode&unix.S_IFMT == unix.S_IFLNK {
-				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, id, readlink)
+				evidence, linkErr = downloadsLinkObservation(dir, name+suffix, st, readlink)
 				evidence["present"] = true
+				if linkErr == nil {
+					// A stable symbolic link is excluded by design (R6,
+					// R18): Kangal does not read its target. A sidecar
+					// link is not copied, and the database is staged
+					// without it.
+					evidence["excluded_reason"] = browser.SymlinkExcludedReason
+					acquired["files"].(map[string]any)["History"+suffix] = evidence
+					if suffix == "" {
+						return fail(errDownloadsHistoryLink)
+					}
+					links[suffix] = id
+					continue
+				}
 			}
 			acquired["files"].(map[string]any)["History"+suffix] = evidence
 			return fail(errors.Join(fmt.Errorf("History%s is not a regular file; target not read", suffix), linkErr))
 		}
 		before[suffix] = id
+		beforeStat[suffix] = st
 	}
 	for _, suffix := range downloadSidecars {
 		id, present := before[suffix]
@@ -335,7 +561,9 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		closeErr := out.Close()
 		postErr := unix.Fstat(fd, &st)
 		_ = in.Close()
-		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "identity": id, "copied_bytes": n, "sha1": fmt.Sprintf("%x", hash.Sum(nil))}
+		digest := fmt.Sprintf("%x", hash.Sum(nil))
+		fileObject := downloadStatObject(source+suffix, beforeStat[suffix], collection.FileObjectOptions{})
+		acquired["files"].(map[string]any)["History"+suffix] = map[string]any{"present": true, "file": fileObject, "copied_bytes": n, "sha1": digest}
 		if e != nil {
 			return fail(e)
 		}
@@ -345,12 +573,26 @@ func stageDownloadsWithReadlink(ctx context.Context, source string, afterCopy fu
 		if postErr != nil || downloadIdentity(st) != id || n != id.Size {
 			return fail(errors.New("source changed during copy"))
 		}
+		// The copy is whole and of the file that the object describes.
+		fileObject["sha1"] = digest
 	}
 	if afterCopy != nil {
 		afterCopy()
 	}
 	for _, suffix := range downloadSidecars {
-		after, e := downloadStat(dir, name+suffix)
+		afterStat, e := downloadStat(dir, name+suffix)
+		after := downloadIdentity(afterStat)
+		if link, excluded := links[suffix]; excluded {
+			if e != nil || link != after {
+				// The link changed, so it is not excluded by design: the
+				// acquisition fails and the entry keeps no excluded_reason.
+				if entry, ok := acquired["files"].(map[string]any)["History"+suffix].(map[string]any); ok {
+					delete(entry, "excluded_reason")
+				}
+				return fail(errors.Join(fmt.Errorf("History%s: the symbolic link changed during acquisition", suffix), e))
+			}
+			continue
+		}
 		id, present := before[suffix]
 		if !present && errors.Is(e, os.ErrNotExist) {
 			continue
@@ -402,25 +644,36 @@ func downloadsCopy(ctx context.Context, out io.Writer, in io.Reader) (int64, err
 func (s *downloadsState) profile(info profileInfo, source string) error {
 	staged, acquired, cleanup, err := stageDownloads(s.ctx, source, nil)
 	defer cleanup()
+	if e := s.excludedLinks(info, source, acquired); e != nil {
+		return e
+	}
+	if errors.Is(err, errDownloadsHistoryLink) {
+		return nil
+	}
 	if err != nil {
 		if s.ctx.Err() != nil {
 			return s.ctx.Err()
 		}
-		return s.issue(info, source, "acquisition", err, map[string]any{"acquisition": acquired})
+		return s.sourceFailure(info, source, "acquisition", err, acquisitionEvidence(acquired))
 	}
 	uri := url.URL{Scheme: "file", Path: staged}
 	db, err := sql.Open("sqlite", uri.String()+"?mode=rw")
 	if err != nil {
-		return s.issue(info, source, "sqlite_open", err, map[string]any{"acquisition": acquired})
+		return s.sourceFailure(info, source, "sqlite_open", err, acquisitionEvidence(acquired))
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	var integrity string
-	if err = db.QueryRowContext(s.ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
-		if err == nil {
-			err = fmt.Errorf("SQLite integrity check: %s", integrity)
+	if err = db.QueryRowContext(s.ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
+		if s.ctx.Err() != nil {
+			return s.ctx.Err()
 		}
-		if err = s.issue(info, source, "sqlite_integrity", err, map[string]any{"acquisition": acquired}); err != nil {
+		// SQLite cannot read the copy at all: the whole source failed.
+		return s.sourceFailure(info, source, "sqlite_integrity", err, acquisitionEvidence(acquired))
+	}
+	if integrity != "ok" {
+		// The check found damage; the readable rows are still collected.
+		if err = s.sourceError(info, source, "sqlite_integrity", fmt.Errorf("SQLite integrity check: %s", integrity), acquisitionEvidence(acquired)); err != nil {
 			return err
 		}
 	}
@@ -435,7 +688,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			if e == nil {
 				e = fmt.Errorf("missing or unsupported table %s", table)
 			}
-			if err = s.issue(info, source, "schema", e, map[string]any{"table": table, "acquisition": acquired}); err != nil {
+			if err = s.schemaIssue(info, source, e, map[string]any{"table": table, "acquisition": acquired}); err != nil {
 				return err
 			}
 			continue
@@ -446,7 +699,8 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			key = "download_id"
 		}
 		if !downloadsHasColumn(cols, key) {
-			if err = s.issue(info, source, "schema", fmt.Errorf("table %s lacks association column %s; rows remain unassociated", table, key), map[string]any{"table": table, "association_column": key, "acquisition": acquired}); err != nil {
+			e := fmt.Errorf("table %s lacks association column %s; rows remain unassociated", table, key)
+			if err = s.schemaIssue(info, source, e, map[string]any{"table": table, "association_column": key, "acquisition": acquired}); err != nil {
 				return err
 			}
 		}
@@ -457,7 +711,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 				if s.ctx.Err() != nil {
 					return s.ctx.Err()
 				}
-				if err = s.issue(info, source, "companion_count", err, map[string]any{"table": table, "acquisition": acquired}); err != nil {
+				if err = s.sourceError(info, source, "companion_count", fmt.Errorf("table %s: %w", table, err), map[string]any{"table": table, "acquisition": acquired}); err != nil {
 					return err
 				}
 				continue
@@ -471,7 +725,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 	}
 	secondary, openErr := sql.Open("sqlite", uri.String()+"?mode=ro")
 	if openErr != nil {
-		return s.issue(info, source, "sqlite_open", openErr, map[string]any{"acquisition": acquired})
+		return s.sourceFailure(info, source, "sqlite_open", openErr, acquisitionEvidence(acquired))
 	}
 	defer secondary.Close()
 	secondary.SetMaxOpenConns(1)
@@ -483,7 +737,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			if !validID {
 				data["association_error"] = "download id is not an integer"
 				data["evidence_partial"] = true
-				s.issues++
+				s.itemError(source, "association", errors.New("download id is not an integer"))
 			}
 			if validID {
 				var matchingDownloads int
@@ -493,9 +747,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 					}
 					data["evidence_partial"] = true
 					data["association_summary_error"] = e.Error()
-					if issueErr := s.issue(info, source, "association_summary", e, map[string]any{"table": "downloads", "download_id": id, "acquisition": acquired}); issueErr != nil {
-						return issueErr
-					}
+					s.itemError(source, "association_summary", fmt.Errorf("download %d: %w", id, e))
 				} else if matchingDownloads > 1 {
 					data["association_ambiguous"] = true
 					data["matching_download_rows"] = matchingDownloads
@@ -532,9 +784,7 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 						data["companion_errors"] = diagnostics
 					}
 					diagnostics[comp.table] = e.Error()
-					if issueErr := s.issue(info, source, "companion_query", e, map[string]any{"table": comp.table, "acquisition": acquired}); issueErr != nil {
-						return issueErr
-					}
+					s.itemError(source, "companion_query", fmt.Errorf("download %d table %s: %w", id, comp.table, e))
 				}
 				if attached != nil {
 					data[comp.field] = attached
@@ -573,15 +823,15 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			return s.record(info, source, "download", data, event, desc)
 		})
 		if err != nil {
-			var cb downloadsSinkError
+			var cb *collection.SinkError
 			if errors.As(err, &cb) {
-				return cb.err
+				return err
 			}
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()
 			}
 			primaryScanError = err
-			if err = s.issue(info, source, "downloads_query", err, map[string]any{"table": "downloads", "acquisition": acquired}); err != nil {
+			if err = s.sourceError(info, source, "downloads_query", err, map[string]any{"table": "downloads", "acquisition": acquired}); err != nil {
 				return err
 			}
 		}
@@ -631,14 +881,14 @@ func (s *downloadsState) profile(info profileInfo, source string) error {
 			return s.record(info, source, kind, data, s.snapshot.StartedAt(), desc)
 		})
 		if err != nil {
-			var cb downloadsSinkError
+			var cb *collection.SinkError
 			if errors.As(err, &cb) {
-				return cb.err
+				return err
 			}
 			if s.ctx.Err() != nil {
 				return s.ctx.Err()
 			}
-			if err = s.issue(info, source, "companion_query", err, map[string]any{"table": comp.table, "acquisition": acquired}); err != nil {
+			if err = s.sourceError(info, source, "companion_query", fmt.Errorf("table %s: %w", comp.table, err), map[string]any{"table": comp.table, "acquisition": acquired}); err != nil {
 				return err
 			}
 		}
@@ -654,7 +904,7 @@ func downloadsHasColumn(cols []browser.ColumnInfo, name string) bool {
 	}
 	return false
 }
-func downloadsQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
+func downloadsQuote(name string) string { return browser.QuoteIdentifier(name) }
 func (s *downloadsState) eachRow(db *sql.DB, table string, cols []browser.ColumnInfo, clause string, args []any, fn func(map[string]any) error) error {
 	names := make([]string, len(cols))
 	for i, c := range cols {

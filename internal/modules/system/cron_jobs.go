@@ -7,16 +7,23 @@ package system
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -26,12 +33,13 @@ import (
 )
 
 const (
-	cronModuleName       = "cron_jobs"
-	cronCategory         = "system"
-	cronCommandTimeout   = 5 * time.Second
-	cronCommandStderrCap = 4 * 1024
-	maxCronLineBytes     = 4 * 1024 * 1024
+	cronModuleName     = "cron_jobs"
+	cronCategory       = "system"
+	cronCommandTimeout = 5 * time.Second
 )
+
+// cronCrontabTimeout bounds one crontab -l run. Tests shorten it (ACQ-8 seam).
+var cronCrontabTimeout = cronCommandTimeout
 
 type cronJobsModule struct {
 	// crontabDisabled lets tests skip `crontab -l`. Production always runs it.
@@ -57,30 +65,162 @@ func (m cronJobsModule) Stream(ctx context.Context, _ *collection.Run, fn func(t
 	log.Debug().Msg("cron_jobs: starting collection")
 
 	targets := cronTargetsResolver()
+	// ACQ-9 allows counts, not the path lists.
 	log.Debug().
-		Strs("user_tab_dirs", targets.UserTabDirs).
-		Strs("cron_jobs_dirs", targets.CronJobsDirs).
-		Strs("system_paths", targets.SystemPaths).
-		Strs("access_control_files", targets.AccessControlFiles).
-		Bool("command_disabled", m.crontabDisabled).
+		Int("user_tab_dir_count", len(targets.UserTabDirs)).
+		Int("system_path_count", len(targets.SystemPaths)).
+		Int("access_control_file_count", len(targets.AccessControlFiles)).
 		Msg("cron_jobs: resolved sources")
 
-	if err := emitAccessControlFiles(ctx, targets.AccessControlFiles, fn); err != nil {
+	stats := &cronStats{collectedAt: time.Now().UTC(), unavailable: map[string]struct{}{}}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      cronModuleName,
+		Category:    cronCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: stats.collectedAt,
+	}, fn)
+	stats.st = st
+	err := collectCron(ctx, targets, m.crontabDisabled, stats, stats.counting(st.Emit))
+	stats.addTo(st)
+	return st.Finish(ctx, err)
+}
+
+func collectCron(ctx context.Context, targets cronTargets, crontabDisabled bool, stats *cronStats, fn func(types.Record) error) error {
+	if err := emitAccessControlFiles(ctx, targets.AccessControlFiles, stats, fn); err != nil {
 		return err
 	}
-
-	bundleCount, err := emitCronTabsAndReconcile(ctx, targets, m.crontabDisabled, fn)
+	bundleCount, err := emitCronTabsAndReconcile(ctx, targets, crontabDisabled, stats, fn)
 	if err != nil {
 		return err
 	}
-
-	log.Debug().Int("bundles_processed", bundleCount).Msg("cron_jobs: finished collection")
+	log.Debug().Int("bundles_processed", bundleCount).Int("records_emitted", stats.recordsEmitted).
+		Int("error_records_emitted", stats.errorRecordsEmitted).Msg("cron_jobs: finished collection")
 	return nil
+}
+
+// =============================================================================
+// Collection status and source errors (OUT-4, OUT-7)
+// =============================================================================
+
+// cronStats holds the counters of one run for the collection_status record.
+// The Status helper owns the record and the exit-path rule (OUT-4).
+type cronStats struct {
+	st                      *collection.Status
+	collectedAt             time.Time
+	recordsEmitted          int                 // records the sink accepted before the status record
+	filesEmitted            int                 // file records: cron files and access control files
+	jobsEmitted             int                 // job records: active, commented-out and command-only
+	errorRecordsEmitted     int                 // collection_error records
+	artifactsExcluded       int                 // configured or listed paths that do not exist
+	readErrors              int                 // file records with read_error
+	scanUnparsed            int                 // records with scan_error; the record keeps the full raw text (R4)
+	commandsAttempted       int                 // crontab -l runs
+	commandsSucceeded       int                 // crontab -l runs with exit status 0, each with a crontab_output record
+	commandsEmpty           int                 // crontab -l reported "no crontab for <user>"
+	commandErrors           int                 // other crontab -l failures for a user whose crontab file Kangal did not read, each in source_errors["crontab"]
+	commandEnrichmentFailed int                 // other crontab -l failures for a user whose crontab file Kangal read, each an enrichment issue (R20)
+	outputsEmitted          int                 // crontab_output records
+	unavailable             map[string]struct{} // canonical paths already counted or reported
+}
+
+// counting wraps the sink. It counts each record the sink accepts (file, job
+// and crontab_output records). sourceFailure counts the collection_error
+// records.
+func (s *cronStats) counting(fn func(types.Record) error) func(types.Record) error {
+	return func(rec types.Record) error {
+		if err := fn(rec); err != nil {
+			return err
+		}
+		s.recordsEmitted++
+		kind, _ := rec.Data["record_kind"].(string)
+		switch kind {
+		case cronKindJob:
+			s.jobsEmitted++
+		case cronKindOutput:
+			s.outputsEmitted++
+		}
+		// File records and access-control records (which have no
+		// record_kind) are file evidence; only they count read and scan errors.
+		isFile := kind == cronKindFile || (kind == "" && rec.Data["source_type"] == string(cronSourceAccessControl))
+		if !isFile {
+			return nil
+		}
+		s.filesEmitted++
+		if text, ok := rec.Data["read_error"].(string); ok {
+			// The record keeps read_error and evidence_partial (R2).
+			s.readErrors++
+			path, _ := rec.Data["path"].(string)
+			s.st.Issue(collection.Issue{Kind: "read", Path: path, Error: text})
+		}
+		if _, ok := rec.Data["scan_error"]; ok {
+			s.scanUnparsed++
+		}
+		return nil
+	}
+}
+
+// sourceUnavailable records a configured or listed path that cannot be read.
+// A path that does not exist is absent and only counted. Any other error is a
+// failed source: st.SourceFailure writes source_errors[path] and a
+// collection_error record (R1, R3). Paths with the same canonical path (macOS
+// links /var/at/tabs and /usr/lib/cron/tabs to /private/var/at/tabs) count
+// once, under the first path seen.
+func (s *cronStats) sourceUnavailable(sourceType cronSourceType, path, stage string, err error) error {
+	canon := canonicalPath(path)
+	if _, seen := s.unavailable[canon]; seen {
+		log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source already reported through another path; skipping")
+		return nil
+	}
+	s.unavailable[canon] = struct{}{}
+	if errors.Is(err, fs.ErrNotExist) {
+		s.artifactsExcluded++
+		log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source not present; skipping")
+		return nil
+	}
+	log.Debug().Err(err).Str("path", path).Msg("cron_jobs: source unreadable; emitting collection_error")
+	return s.sourceFailure(collection.Failure{Source: path, Path: path, Stage: stage, Err: err}, sourceType)
+}
+
+// sourceFailure records one failed source through st.Fail and counts its
+// collection_error record. The record keeps the source_type of the source
+// (R10).
+func (s *cronStats) sourceFailure(f collection.Failure, sourceType cronSourceType) error {
+	fields := maps.Clone(f.Fields)
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	fields["source_type"] = string(sourceType)
+	f.Fields = fields
+	if err := s.st.Fail(f); err != nil {
+		return err
+	}
+	s.recordsEmitted++
+	s.errorRecordsEmitted++
+	return nil
+}
+
+// addTo writes the counters of the run to the status. A read error, and a
+// crontab -l error for a user whose crontab file Kangal did not read, set
+// partial (U6). A crontab -l error for a user whose crontab file Kangal read
+// is enrichment (R20), and a scan error keeps the raw text: both are neutral
+// counts (R4).
+func (s *cronStats) addTo(st *collection.Status) {
+	st.Add("files_emitted", s.filesEmitted)
+	st.Add("jobs_emitted", s.jobsEmitted)
+	st.Add("error_records_emitted", s.errorRecordsEmitted)
+	st.Add("artifacts_excluded", s.artifactsExcluded)
+	st.Add("read_errors", s.readErrors)
+	st.Add("scan_unparsed_count", s.scanUnparsed)
+	st.Add("crontab_commands_attempted_count", s.commandsAttempted)
+	st.Add("crontab_commands_succeeded_count", s.commandsSucceeded)
+	st.Add("crontab_commands_empty_count", s.commandsEmpty)
+	st.Add("crontab_command_errors", s.commandErrors)
+	st.Add("crontab_enrichment_failed_count", s.commandEnrichmentFailed)
+	st.Add("crontab_outputs_emitted", s.outputsEmitted)
 }
 
 type cronTargets struct {
 	UserTabDirs        []string
-	CronJobsDirs       []string
 	SystemPaths        []string // mix of files and directories
 	AccessControlFiles []string
 }
@@ -94,9 +234,6 @@ var cronTargetsResolver = func() cronTargets {
 			"/private/var/at/tabs",
 			"/var/at/tabs",
 			"/usr/lib/cron/tabs",
-		},
-		CronJobsDirs: []string{
-			"/usr/lib/cron/jobs",
 		},
 		SystemPaths: []string{
 			"/etc/crontab",
@@ -117,16 +254,21 @@ type cronSourceType string
 
 const (
 	cronSourceUserTab       cronSourceType = "user_tab"
-	cronSourceCronJobFile   cronSourceType = "cron_job_file"
 	cronSourceSystemCrontab cronSourceType = "system_crontab"
 	cronSourceAccessControl cronSourceType = "access_control"
 	cronSourceCommandOnly   cronSourceType = "command_only"
+	// cronSourceCrontabCommand labels a crontab_output record.
+	cronSourceCrontabCommand cronSourceType = "crontab_command"
+	// cronSourceAccountLookup labels the collection_error of a failed
+	// lookup of the account that runs Kangal.
+	cronSourceAccountLookup cronSourceType = "account_lookup"
 )
 
 // Values written to the data.record_kind field.
 const (
-	cronKindFile = "file"
-	cronKindJob  = "job"
+	cronKindFile   = "file"
+	cronKindJob    = "job"
+	cronKindOutput = "crontab_output"
 )
 
 type cronLineType string
@@ -176,15 +318,14 @@ type parsedCronLine struct {
 // parseCronContent walks raw crontab content and returns one parsedCronLine
 // per non-blank line. Blank lines are dropped from the output but counted
 // for line-number accuracy. When isSystemCrontab is true, the parser expects
-// a six-field grammar with a user token. The returned error is set when the
-// scanner aborts early (e.g. a single line exceeds maxCronLineBytes); callers
-// surface it on the file record so analysts can tell parsing was incomplete.
+// a six-field grammar with a user token. Lines have no length limit. The
+// returned error is set only on a read error; callers surface it on the file
+// record so analysts can tell parsing was incomplete.
 func parseCronContent(content string, isSystemCrontab bool) ([]parsedCronLine, error) {
 	var out []parsedCronLine
 	var leading []string
 
-	scanner := bufio.NewScanner(strings.NewReader(content))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxCronLineBytes)
+	scanner := newCronLineReader(content)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -298,12 +439,12 @@ func parseCronJobLine(line *parsedCronLine, trimmed string, isSystemCrontab bool
 		}
 		remainder := strings.TrimSpace(strings.TrimPrefix(trimmed, special))
 		if isSystemCrontab {
-			user, after := splitUserToken(remainder)
-			if user == "" {
+			userToken, after := splitUserToken(remainder)
+			if userToken == "" {
 				line.ParseError = "missing user field in system crontab special line"
 				return
 			}
-			line.UserField = user
+			line.UserField = userToken
 			parseUserToken(line)
 			remainder = after
 		}
@@ -334,12 +475,12 @@ func parseCronJobLine(line *parsedCronLine, trimmed string, isSystemCrontab bool
 	scheduleEnd := indexAfterSchedule(trimmed)
 	remainder := strings.TrimSpace(trimmed[scheduleEnd:])
 	if isSystemCrontab {
-		user, after := splitUserToken(remainder)
-		if user == "" {
+		userToken, after := splitUserToken(remainder)
+		if userToken == "" {
 			line.ParseError = "missing user field in system crontab line"
 			return
 		}
-		line.UserField = user
+		line.UserField = userToken
 		parseUserToken(line)
 		remainder = after
 	}
@@ -380,7 +521,7 @@ func indexAfterSchedule(trimmed string) int {
 }
 
 // splitUserToken extracts the leading user[:group][/login_class] token from
-// remainder and returns the rest. Empty string for user means no token found.
+// remainder and returns the rest. Empty string for userToken means no token found.
 func splitUserToken(remainder string) (string, string) {
 	if remainder == "" {
 		return "", ""
@@ -389,9 +530,9 @@ func splitUserToken(remainder string) (string, string) {
 	if idx == -1 {
 		return remainder, ""
 	}
-	user := remainder[:idx]
+	userToken := remainder[:idx]
 	rest := strings.TrimLeft(remainder[idx:], " \t")
-	return user, rest
+	return userToken, rest
 }
 
 func parseUserToken(line *parsedCronLine) {
@@ -484,14 +625,16 @@ func isAllDigits(s string) bool {
 // cron.allow / cron.deny
 // =============================================================================
 
-func emitAccessControlFiles(ctx context.Context, files []string, fn func(types.Record) error) error {
+func emitAccessControlFiles(ctx context.Context, files []string, stats *cronStats, fn func(types.Record) error) error {
 	for _, path := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		fi, err := os.Lstat(path)
 		if err != nil {
-			log.Debug().Err(err).Str("path", path).Msg("cron_jobs: access control file unreadable; skipping")
+			if err := stats.sourceUnavailable(cronSourceAccessControl, path, "lstat", err); err != nil {
+				return err
+			}
 			continue
 		}
 		meta := buildFileMetadata(path, fi)
@@ -510,9 +653,15 @@ func emitAccessControlFiles(ctx context.Context, files []string, fn func(types.R
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).Msg("cron_jobs: access control file content unreadable; emitting partial record")
 			data["read_error"] = err.Error()
+			data["evidence_partial"] = true
 		} else {
 			data["content_raw"] = string(content)
 			data["sha1"] = sha1Sum(content)
+			if fi.Mode().IsRegular() {
+				// The read follows a link, so only a regular file has
+				// the hash of the file that the object describes.
+				setFileObjectSHA1(data, "file", data["sha1"].(string))
+			}
 			users, scanErr := parseAccessControlUsers(string(content))
 			data["users"] = users
 			if scanErr != nil {
@@ -526,7 +675,7 @@ func emitAccessControlFiles(ctx context.Context, files []string, fn func(types.R
 			Category:      cronCategory,
 			Hostname:      meta.Hostname,
 			Username:      meta.OwnerUser,
-			Collected:     time.Now().UTC(),
+			Collected:     stats.collectedAt,
 			EventTime:     eventTime,
 			EventTimeDesc: eventDesc,
 			SourcePath:    path,
@@ -547,7 +696,7 @@ var usernameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
 
 func parseAccessControlUsers(content string) ([]string, error) {
 	var users []string
-	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner := newCronLineReader(content)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -578,18 +727,21 @@ type fileEntry struct {
 // then runs `crontab -l` for each known user (including `-u` mode when
 // running as root) and emits records, merging matched entries and emitting
 // command-only records when no matching file entry exists.
-func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisabled bool, fn func(types.Record) error) (int, error) {
-	bundles := map[string]*fileBundle{} // keyed by canonical path
+func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisabled bool, stats *cronStats, fn func(types.Record) error) (int, error) {
+	// Bundles are keyed by the canonical directory, the file name and the
+	// source type. A linked directory (/var/at/tabs) gives one record per
+	// file, a link inside a source (tabs/bob -> alice) keeps its own name,
+	// and a file linked from two sources keeps a record for each source.
+	bundles := map[string]*fileBundle{}
 
-	addFile := func(path string, source cronSourceType, username string, isSystemCrontab bool) {
-		canon := canonicalPath(path)
+	addFile := func(path string, source cronSourceType, username string, isSystemCrontab bool) error {
+		canon := filepath.Join(canonicalPath(filepath.Dir(path)), filepath.Base(path)) + "\x00" + string(source)
 		if _, ok := bundles[canon]; ok {
-			return
+			return nil
 		}
 		fi, err := os.Lstat(path)
 		if err != nil {
-			log.Debug().Err(err).Str("path", path).Msg("cron_jobs: cron file unreadable; skipping")
-			return
+			return stats.sourceUnavailable(source, path, "lstat", err)
 		}
 		meta := buildFileMetadata(path, fi)
 		bundle := &fileBundle{
@@ -604,7 +756,7 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 			log.Debug().Err(err).Str("path", path).Msg("cron_jobs: cron file content unreadable; emitting partial record")
 			bundle.readError = err.Error()
 			bundles[canon] = bundle
-			return
+			return nil
 		}
 		bundle.content = content
 
@@ -614,9 +766,9 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 			bundle.scanError = scanErr.Error()
 		}
 		for _, ln := range lines {
-			user := username
+			lineUser := username
 			if isSystemCrontab && ln.Type == cronLineJob && ln.UserField != "" {
-				user = ln.UserField
+				lineUser = ln.UserField
 			}
 			var daemonStatus *statusInfo
 			if source == cronSourceSystemCrontab {
@@ -626,12 +778,13 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				Line:         ln,
 				Source:       source,
 				SourcePath:   path,
-				Username:     user,
+				Username:     lineUser,
 				Meta:         meta,
 				DaemonStatus: daemonStatus,
 			})
 		}
 		bundles[canon] = bundle
+		return nil
 	}
 
 	// User tab directories: filename is the username.
@@ -641,32 +794,18 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			log.Debug().Err(err).Str("dir", dir).Msg("cron_jobs: user tabs dir unreadable; skipping")
+			if err := stats.sourceUnavailable(cronSourceUserTab, dir, "read_dir", err); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		for _, ent := range entries {
 			if ent.IsDir() {
 				continue
 			}
-			addFile(filepath.Join(dir, ent.Name()), cronSourceUserTab, ent.Name(), false)
-		}
-	}
-
-	// Cron jobs directories: filename is the username (Apple historical layout).
-	for _, dir := range t.CronJobsDirs {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			log.Debug().Err(err).Str("dir", dir).Msg("cron_jobs: cron jobs dir unreadable; skipping")
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
+			if err := addFile(filepath.Join(dir, ent.Name()), cronSourceUserTab, ent.Name(), false); err != nil {
+				return 0, err
 			}
-			addFile(filepath.Join(dir, ent.Name()), cronSourceCronJobFile, ent.Name(), false)
 		}
 	}
 
@@ -677,23 +816,31 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 		fi, err := os.Lstat(p)
 		if err != nil {
-			log.Debug().Err(err).Str("path", p).Msg("cron_jobs: system crontab path unreadable; skipping")
+			if err := stats.sourceUnavailable(cronSourceSystemCrontab, p, "lstat", err); err != nil {
+				return 0, err
+			}
 			continue
 		}
-		if fi.IsDir() {
-			ents, err := os.ReadDir(p)
-			if err != nil {
-				log.Debug().Err(err).Str("dir", p).Msg("cron_jobs: system crontab dir unreadable; skipping")
+		if !fi.IsDir() {
+			if err := addFile(p, cronSourceSystemCrontab, "", true); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		ents, err := os.ReadDir(p)
+		if err != nil {
+			if err := stats.sourceUnavailable(cronSourceSystemCrontab, p, "read_dir", err); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() {
 				continue
 			}
-			for _, e := range ents {
-				if e.IsDir() {
-					continue
-				}
-				addFile(filepath.Join(p, e.Name()), cronSourceSystemCrontab, "", true)
+			if err := addFile(filepath.Join(p, e.Name()), cronSourceSystemCrontab, "", true); err != nil {
+				return 0, err
 			}
-		} else {
-			addFile(p, cronSourceSystemCrontab, "", true)
 		}
 	}
 
@@ -708,29 +855,101 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 		}
 	}
 
-	// Build user list for command reconciliation.
-	users := collectReconcileUsers(bundles)
-
 	// Run `crontab -l` per user when not disabled. Parse the complete command
 	// output so matched file-backed jobs can be enriched with runtime context,
 	// while command-only jobs retain the full command output as their only
 	// available evidence. Failed invocations are tracked separately so file
-	// records can carry crontab_command_error instead of the misleading
+	// job records can carry crontab_command_error instead of the misleading
 	// source_mismatch_reason.
 	cmdContextsByUser := map[string]cronCommandContext{}
 	cmdErrorsByUser := map[string]cronCommandError{}
 	if !crontabDisabled {
-		for _, user := range users {
+		// Build user list for command reconciliation.
+		users, lookupErr := collectReconcileUsers(bundles)
+		if lookupErr != nil {
+			if err := emitCronAccountLookupError(stats, users, lookupErr); err != nil {
+				return 0, err
+			}
+		}
+		for _, username := range users {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			out, invocation, runErr := runCrontabCommand(ctx, user)
+			stats.commandsAttempted++
+			run, runErr := runCrontabCommand(ctx, username)
+			out, invocation := run.Stdout, run.Invocation
 			if runErr != nil {
-				log.Debug().Err(runErr).Str("user", user).Str("invocation", invocation).Msg("cron_jobs: crontab -l failed; recording error and skipping reconciliation for this user")
-				cmdErrorsByUser[user] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
-				continue
+				// A run that the cancellation stopped is not a source
+				// failure (R12): Finish records the cancel cause.
+				if collection.CancelledFailure(ctx, runErr) {
+					return 0, context.Cause(ctx)
+				}
+				// Log only the exec error: the full text quotes stderr, which
+				// belongs in the records (ACQ-9).
+				log.Debug().Err(cronExecError(runErr)).Str("user", username).Bool("has_output", out != "").Msg("cron_jobs: crontab -l failed; recording the error")
+				if isCronNoCrontab(runErr) {
+					// The user has no crontab: an absent source, not a failure.
+					cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
+					stats.commandsEmpty++
+					continue
+				}
+				if userCrontabRead(bundles, username) {
+					// Kangal read the user's crontab file, so crontab -l only
+					// adds context to records already collected: the failure
+					// is an enrichment issue and does not set partial (R20).
+					stats.commandEnrichmentFailed++
+					stats.st.Issue(collection.Issue{Kind: cronEnrichmentIssueKind, Path: invocation, Error: runErr.Error(), Account: username})
+					if out == "" {
+						cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
+						if run.Stderr != "" {
+							if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, run, runErr, nil)); err != nil {
+								return 0, err
+							}
+						}
+						continue
+					}
+				} else {
+					stats.commandErrors++
+				}
+				if out == "" {
+					// No usable output: the source failed (R2). An output
+					// record keeps a non-empty stderr (OUT-6).
+					cmdErrorsByUser[username] = cronCommandError{Invocation: invocation, Err: runErr.Error()}
+					if run.Stderr != "" {
+						if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, run, runErr, nil)); err != nil {
+							return 0, err
+						}
+					}
+					// The record names the account whose crontab failed (R10).
+					failure := collection.Failure{Source: "crontab", Stage: invocation, Err: runErr, Username: username, Fields: map[string]any{"username": username}}
+					if err := stats.sourceFailure(failure, cronSourceCrontabCommand); err != nil {
+						return 0, err
+					}
+					continue
+				}
+				// The command failed but printed output: Kangal keeps and
+				// parses it, and the failure goes to source_errors only (R2),
+				// unless it is an enrichment failure.
+				if !userCrontabRead(bundles, username) {
+					stats.st.SourceError("crontab", invocation+": "+runErr.Error())
+				}
+			} else {
+				stats.commandsSucceeded++
 			}
-			cmdContextsByUser[user] = parseCronCommandOutput(out, invocation)
+			cmdCtx, scanErr := parseCronCommandOutput(out, invocation)
+			if runErr != nil {
+				cmdCtx.RunError = runErr.Error()
+			}
+			if scanErr != nil {
+				// The command ran, but Kangal could not read all of its output.
+				// The crontab_output record keeps the full output (R4).
+				cmdCtx.ScanError = scanErr.Error()
+				stats.scanUnparsed++
+			}
+			if err := fn(buildCrontabOutputRecord(stats.collectedAt, username, run, runErr, scanErr)); err != nil {
+				return 0, err
+			}
+			cmdContextsByUser[username] = cmdCtx
 		}
 	}
 
@@ -757,23 +976,33 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				seenInCmd := false
 				fp := ""
 				invocation := ""
+				outputIncomplete := false
 				var cmdJob *cronCommandJob
 				var cmdErr *cronCommandError
 				if entry.Source != cronSourceSystemCrontab {
 					fp = jobFingerprint(entry.Line)
 					if cmdCtx, ok := cmdContextsByUser[entry.Username]; ok {
 						invocation = cmdCtx.Invocation
-						if foundJob, found := cmdCtx.Jobs[fp]; found {
+						outputIncomplete = cmdCtx.ScanError != ""
+						if cmdCtx.RunError != "" {
+							// The output of a failed run can be incomplete.
+							cmdErr = &cronCommandError{Invocation: cmdCtx.Invocation, Err: cmdCtx.RunError}
+						}
+						// Each file job consumes one output line with its fingerprint.
+						if found := cmdCtx.Jobs[fp]; len(found) > 0 {
 							seenInCmd = true
-							cmdJob = &foundJob
-							delete(cmdCtx.Jobs, fp)
-							cmdContextsByUser[entry.Username] = cmdCtx
+							cmdJob = &found[0]
+							if len(found) == 1 {
+								delete(cmdCtx.Jobs, fp)
+							} else {
+								cmdCtx.Jobs[fp] = found[1:]
+							}
 						}
 					} else if e, ok := cmdErrorsByUser[entry.Username]; ok {
 						cmdErr = &e
 					}
 				}
-				if rec := buildJobRecord(entry, seenInCmd, fp, invocation, cmdJob, cmdErr); rec != nil {
+				if rec := buildJobRecord(stats.collectedAt, entry, seenInCmd, outputIncomplete, fp, invocation, cmdJob, cmdErr); rec != nil {
 					jobRecords = append(jobRecords, *rec)
 				}
 			case cronLineComment:
@@ -785,13 +1014,13 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 				parsed.LineNumber = entry.Line.LineNumber
 				parsed.RawLine = entry.Line.RawLine
 				parsed.LeadingComments = entry.Line.LeadingComments
-				if rec := buildCommentedJobRecord(entry, parsed); rec != nil {
+				if rec := buildCommentedJobRecord(stats.collectedAt, entry, parsed); rec != nil {
 					jobRecords = append(jobRecords, *rec)
 				}
 			}
 		}
 
-		if rec := buildFileRecord(bundle, activeJobs, commentedJobs); rec != nil {
+		if rec := buildFileRecord(stats.collectedAt, bundle, activeJobs, commentedJobs); rec != nil {
 			if err := fn(*rec); err != nil {
 				return 0, err
 			}
@@ -804,19 +1033,20 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	}
 
 	// Emit command-only entries (no file match remaining).
-	for _, user := range sortedKeys(cmdContextsByUser) {
-		cmdCtx := cmdContextsByUser[user]
+	for _, username := range sortedKeys(cmdContextsByUser) {
+		cmdCtx := cmdContextsByUser[username]
 		if len(cmdCtx.Jobs) == 0 {
 			continue
 		}
 		for _, fp := range sortedKeys(cmdCtx.Jobs) {
-			cmdJob := cmdCtx.Jobs[fp]
-			rec := buildCommandOnlyRecord(user, cmdCtx, cmdJob, fp)
-			if rec == nil {
-				continue
-			}
-			if err := fn(*rec); err != nil {
-				return 0, err
+			for _, cmdJob := range cmdCtx.Jobs[fp] {
+				rec := buildCommandOnlyRecord(stats.collectedAt, username, cmdCtx, cmdJob, fp)
+				if rec == nil {
+					continue
+				}
+				if err := fn(*rec); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
@@ -824,17 +1054,35 @@ func emitCronTabsAndReconcile(ctx context.Context, t cronTargets, crontabDisable
 	return len(bundles), nil
 }
 
-func collectReconcileUsers(bundles map[string]*fileBundle) []string {
+// cronEnrichmentIssueKind is the issue kind of a failed crontab -l run for a
+// user whose crontab file Kangal read. The file record keeps the evidence, so
+// the issue loses no evidence (R20).
+const cronEnrichmentIssueKind = "enrichment"
+
+// userCrontabRead reports whether Kangal read the crontab file of username
+// in a user tab directory. Then crontab -l is enrichment, not the only
+// evidence of the user's jobs.
+func userCrontabRead(bundles map[string]*fileBundle, username string) bool {
+	for _, b := range bundles {
+		if b.source == cronSourceUserTab && b.username == username && b.readError == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// collectReconcileUsers returns the users for crontab -l. As a normal user,
+// it also returns the account lookup error, with the uid fallback name as the
+// one user.
+func collectReconcileUsers(bundles map[string]*fileBundle) ([]string, error) {
 	// crontab(1) on macOS only honors `-u <user>` for root callers. Running
 	// `crontab -l` as a non-root user always returns that user's own crontab
 	// regardless of the requested user, so attempting per-user iteration would
 	// produce duplicated, mis-attributed runtime evidence. Restrict the
 	// reconciliation set to the current user when we are not root.
 	if os.Geteuid() != 0 {
-		if u := currentUsername(); u != "" {
-			return []string{u}
-		}
-		return nil
+		username, err := currentUsername()
+		return []string{username}, err
 	}
 
 	seen := map[string]struct{}{}
@@ -859,18 +1107,48 @@ func collectReconcileUsers(bundles map[string]*fileBundle) []string {
 		out = append(out, u)
 	}
 	slices.Sort(out)
-	return out
+	return out, nil
 }
 
-func currentUsername() string {
-	if u := os.Getenv("USER"); u != "" {
-		return u
+// emitCronAccountLookupError emits the collection_error for a failed lookup of
+// the account that runs Kangal. crontab -l still runs, without -u, and the
+// fallback name labels its records. The error text holds the uid and the
+// fallback name (R1).
+func emitCronAccountLookupError(stats *cronStats, users []string, lookupErr error) error {
+	fallback := ""
+	if len(users) > 0 {
+		fallback = users[0]
 	}
-	if u := os.Getenv("LOGNAME"); u != "" {
-		return u
-	}
-	return ""
+	err := fmt.Errorf("uid %d, fallback name %q: %w", os.Getuid(), fallback, lookupErr)
+	return stats.sourceFailure(collection.Failure{Source: "user.Current", Stage: "lookup", Err: err, Fields: map[string]any{"uid": os.Getuid(), "fallback_name": fallback}}, cronSourceAccountLookup)
 }
+
+// cronCurrentUser returns the account that runs Kangal. Tests replace it
+// (ACQ-8 seam).
+var cronCurrentUser = user.Current
+
+// currentUsername returns the name of the account that runs Kangal. Kangal gets
+// the account name from the account database. This is the account that
+// `crontab -l` reads without -u. It never reads USER or LOGNAME, which the
+// caller's shell controls (pitfall C1). If the lookup fails or returns no
+// name, it returns "uid:<n>" with the real uid and the error. Then
+// `crontab -l` still runs, its records keep a label, and the caller reports
+// the error (OUT-7).
+func currentUsername() (string, error) {
+	u, err := cronCurrentUser()
+	if err == nil && u.Username != "" {
+		return u.Username, nil
+	}
+	if err == nil {
+		err = errCronEmptyUsername
+	}
+	fallback := fmt.Sprintf("uid:%d", os.Getuid())
+	log.Debug().Err(err).Str("user", fallback).Msg("cron_jobs: cannot get the name of the account that runs Kangal; using the uid as the name")
+	return fallback, err
+}
+
+// errCronEmptyUsername reports an account lookup that returned no name.
+var errCronEmptyUsername = errors.New("account database returned an empty user name")
 
 type fileBundle struct {
 	entries         []fileEntry
@@ -888,7 +1166,13 @@ type fileBundle struct {
 type cronCommandContext struct {
 	Raw        string
 	Invocation string
-	Jobs       map[string]cronCommandJob
+	ScanError  string // set when Kangal could not parse the output to the end
+	// RunError is the error of a crontab -l run that failed but printed
+	// output. Kangal parses that output, but it can be incomplete.
+	RunError string
+	// Jobs maps a fingerprint to every output line with it, in output order.
+	// Identical lines are separate jobs for cron.
+	Jobs map[string][]cronCommandJob
 }
 
 type cronCommandError struct {
@@ -902,16 +1186,17 @@ type cronCommandJob struct {
 	LeadingComments []string
 }
 
-func parseCronCommandOutput(out, invocation string) cronCommandContext {
+// parseCronCommandOutput parses crontab -l output. Lines have no length
+// limit. On a read error, it returns the jobs read before it and the error.
+func parseCronCommandOutput(out, invocation string) (cronCommandContext, error) {
 	ctx := cronCommandContext{
 		Raw:        out,
 		Invocation: invocation,
-		Jobs:       make(map[string]cronCommandJob),
+		Jobs:       make(map[string][]cronCommandJob),
 	}
 	effectiveEnv := map[string]string{}
 	var leading []string
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxCronLineBytes)
+	scanner := newCronLineReader(out)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -937,21 +1222,65 @@ func parseCronCommandOutput(out, invocation string) cronCommandContext {
 				continue
 			}
 			ln.LeadingComments = append([]string(nil), leading...)
-			ctx.Jobs[jobFingerprint(ln)] = cronCommandJob{
+			fp := jobFingerprint(ln)
+			ctx.Jobs[fp] = append(ctx.Jobs[fp], cronCommandJob{
 				Line:            ln,
 				EffectiveEnv:    cloneStringMap(effectiveEnv),
 				LeadingComments: append([]string(nil), ln.LeadingComments...),
-			}
+			})
 			leading = nil
 			continue
 		}
 		leading = nil
 	}
 	if err := scanner.Err(); err != nil {
-		log.Debug().Err(err).Str("invocation", invocation).Msg("cron_jobs: scanner aborted on crontab -l output")
+		log.Debug().Err(err).Msg("cron_jobs: read error in crontab -l output")
+		return ctx, err
 	}
-	return ctx
+	return ctx, nil
 }
+
+// cronContentReader returns the reader for cron text that is already in
+// memory. Tests replace it to inject a read error (ACQ-8 seam).
+var cronContentReader = func(content string) io.Reader { return strings.NewReader(content) }
+
+// cronLineReader reads lines with no length limit, so a long line never stops
+// parsing. Like bufio.ScanLines, it drops the line end ("\n" or "\r\n") and
+// gives no empty line after a final newline. Err returns a read error other
+// than io.EOF.
+type cronLineReader struct {
+	r    *bufio.Reader
+	line string
+	err  error
+	done bool
+}
+
+func newCronLineReader(content string) *cronLineReader {
+	return &cronLineReader{r: bufio.NewReader(cronContentReader(content))}
+}
+
+func (l *cronLineReader) Scan() bool {
+	if l.done {
+		return false
+	}
+	line, err := l.r.ReadString('\n')
+	if err != nil {
+		l.done = true
+		if !errors.Is(err, io.EOF) {
+			l.err = err
+		}
+		if line == "" {
+			return false
+		}
+	}
+	line = strings.TrimSuffix(line, "\n")
+	l.line = strings.TrimSuffix(line, "\r")
+	return true
+}
+
+func (l *cronLineReader) Text() string { return l.line }
+
+func (l *cronLineReader) Err() error { return l.err }
 
 func cloneStringMap(in map[string]string) map[string]string {
 	if len(in) == 0 {
@@ -1008,7 +1337,7 @@ func jobFingerprint(ln parsedCronLine) string {
 	return strings.Join(parts, "|")
 }
 
-func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.Record {
+func buildFileRecord(collectedAt time.Time, bundle *fileBundle, activeJobs, commentedJobs int) *types.Record {
 	eventTime, eventDesc := bundle.meta.eventTime()
 
 	data := map[string]any{
@@ -1022,9 +1351,15 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 	}
 	if bundle.readError != "" {
 		data["read_error"] = bundle.readError
+		data["evidence_partial"] = true
 	} else {
 		data["content_raw"] = string(bundle.content)
 		data["sha1"] = sha1Sum(bundle.content)
+		if bundle.meta.info != nil && bundle.meta.info.Mode().IsRegular() {
+			// The read follows a link, so only a regular file has the
+			// hash of the file that the object describes.
+			setFileObjectSHA1(data, "file", data["sha1"].(string))
+		}
 	}
 	if bundle.scanError != "" {
 		data["scan_error"] = bundle.scanError
@@ -1043,7 +1378,7 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 		Category:      cronCategory,
 		Hostname:      bundle.meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    bundle.sourcePath,
@@ -1053,7 +1388,9 @@ func buildFileRecord(bundle *fileBundle, activeJobs, commentedJobs int) *types.R
 	}
 }
 
-func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
+// buildJobRecord builds the record for one active file job. outputIncomplete
+// is true when Kangal could not parse the user's crontab -l output to the end.
+func buildJobRecord(collectedAt time.Time, entry *fileEntry, seenInCmd, outputIncomplete bool, matchFp, invocation string, cmdJob *cronCommandJob, cmdErr *cronCommandError) *types.Record {
 	eventTime, eventDesc := entry.Meta.eventTime()
 
 	data := jobLineData(entry.Line)
@@ -1087,7 +1424,12 @@ func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string
 			data["crontab_command_error"] = cmdErr.Err
 		case invocation != "":
 			data["crontab_command_invocation"] = invocation
-			if !seenInCmd {
+			switch {
+			case seenInCmd:
+			case outputIncomplete:
+				// The job can be in the part of the output after the stop point.
+				data["source_mismatch_reason"] = "crontab -l output incomplete; no matching entry in the parsed part"
+			default:
 				data["source_mismatch_reason"] = "no matching entry in crontab -l output"
 			}
 		}
@@ -1111,7 +1453,7 @@ func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string
 		Category:      cronCategory,
 		Hostname:      entry.Meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    entry.SourcePath,
@@ -1125,7 +1467,7 @@ func buildJobRecord(entry *fileEntry, seenInCmd bool, matchFp, invocation string
 // commented out. The parsed line carries the structured schedule/command
 // fields recovered from the comment text. Reconciliation does not apply —
 // commented entries are by definition not in `crontab -l`.
-func buildCommentedJobRecord(entry *fileEntry, parsed parsedCronLine) *types.Record {
+func buildCommentedJobRecord(collectedAt time.Time, entry *fileEntry, parsed parsedCronLine) *types.Record {
 	eventTime, eventDesc := entry.Meta.eventTime()
 
 	data := jobLineData(parsed)
@@ -1159,7 +1501,7 @@ func buildCommentedJobRecord(entry *fileEntry, parsed parsedCronLine) *types.Rec
 		Category:      cronCategory,
 		Hostname:      entry.Meta.Hostname,
 		Username:      username,
-		Collected:     time.Now().UTC(),
+		Collected:     collectedAt,
 		EventTime:     eventTime,
 		EventTimeDesc: eventDesc,
 		SourcePath:    entry.SourcePath,
@@ -1240,15 +1582,17 @@ func detectCommentedJob(commentText string, isSystemCrontab bool) (parsedCronLin
 	return ln, true
 }
 
-func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
-	now := time.Now().UTC()
+// buildCommandOnlyRecord builds the record for a crontab -l job with no file
+// match. The output has no source timestamp, so the record uses the run's
+// collection time (OUT-2).
+func buildCommandOnlyRecord(collectedAt time.Time, username string, cmdCtx cronCommandContext, cmdJob cronCommandJob, matchFp string) *types.Record {
 	data := jobLineData(cmdJob.Line)
 	data["source_type"] = string(cronSourceCommandOnly)
 	data["record_kind"] = cronKindJob
 	data["autorun"] = true
 	data["line_number"] = cmdJob.Line.LineNumber
 	data["raw_line"] = cmdJob.Line.RawLine
-	data["username"] = user
+	data["username"] = username
 	data["match_fingerprint"] = matchFp
 	data["seen_in_file"] = false
 	data["seen_in_crontab_cmd"] = true
@@ -1263,50 +1607,175 @@ func buildCommandOnlyRecord(user string, cmdCtx cronCommandContext, cmdJob cronC
 	if len(cmdJob.LeadingComments) > 0 {
 		data["command_leading_comments"] = cmdJob.LeadingComments
 	}
+	if cmdCtx.ScanError != "" {
+		// The job comes from the part of the output before the stop point.
+		data["scan_error"] = cmdCtx.ScanError
+		data["evidence_partial"] = true
+	}
+	if cmdCtx.RunError != "" {
+		// The job comes from the output of a run that failed.
+		data["crontab_command_error"] = cmdCtx.RunError
+		data["evidence_partial"] = true
+	}
 	return &types.Record{
 		Module:        cronModuleName,
 		Category:      cronCategory,
 		Hostname:      cachedHostname(),
-		Username:      user,
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "crontab -l invocation time (no on-disk file source)",
+		Username:      username,
+		Collected:     collectedAt,
+		EventTime:     collectedAt,
+		EventTimeDesc: cronOutputTimeDesc,
 		Tool:          "kangal",
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
 }
 
+// cronOutputFields keeps the full crontab -l output in the OUT-6 form:
+// base64, SHA-1 and length always, and the printable text when it is valid
+// UTF-8. The writer chunks a large record; Kangal does not cap the output.
+func cronOutputFields(out string) map[string]any { return cronBytesFields("command_output", out) }
+
+// cronBytesFields keeps one full command stream in the OUT-6 form under the
+// field name: <name>_base64, <name>_sha1 and <name>_original_length, and
+// <name>_raw (the module's printable form) when the bytes are valid UTF-8.
+func cronBytesFields(name, value string) map[string]any {
+	fields := map[string]any{
+		name + "_base64":          base64.StdEncoding.EncodeToString([]byte(value)),
+		name + "_sha1":            sha1Sum([]byte(value)),
+		name + "_original_length": len(value),
+	}
+	if utf8.ValidString(value) {
+		fields[name+"_raw"] = value
+	}
+	return fields
+}
+
+// cronOutputTimeDesc labels the time of records from crontab -l output.
+const cronOutputTimeDesc = "collection_time (crontab -l output has no source timestamp)"
+
+// buildCrontabOutputRecord builds the crontab_output record for one crontab -l
+// run. A non-empty stderr is kept too. runErr is the error of a run that
+// failed (crontab_command_error). scanErr is the error that stopped the parse
+// of the output (scan_error); the record keeps the full output.
+func buildCrontabOutputRecord(collectedAt time.Time, username string, run cronCommandRun, runErr, scanErr error) types.Record {
+	invocation := run.Invocation
+	data := cronOutputFields(run.Stdout)
+	if run.Stderr != "" {
+		maps.Copy(data, cronBytesFields("command_stderr", run.Stderr))
+	}
+	if runErr != nil {
+		data["crontab_command_error"] = runErr.Error()
+	}
+	if scanErr != nil {
+		data["scan_error"] = scanErr.Error()
+	}
+	data["record_kind"] = cronKindOutput
+	data["source_type"] = string(cronSourceCrontabCommand)
+	data["username"] = username
+	data["crontab_command_invocation"] = invocation
+	return types.Record{
+		Module:        cronModuleName,
+		Category:      cronCategory,
+		Hostname:      cachedHostname(),
+		Username:      username,
+		Collected:     collectedAt,
+		EventTime:     collectedAt,
+		EventTimeDesc: cronOutputTimeDesc,
+		Tool:          "kangal",
+		ToolVersion:   types.Version,
+		Data:          data,
+	}
+}
+
+// errCronNoCrontab marks a crontab -l run that found no crontab for the user.
+var errCronNoCrontab = errors.New("no crontab for user")
+
+// cronNoCrontabError keeps the text of the crontab -l failure and matches
+// errCronNoCrontab with errors.Is.
+type cronNoCrontabError struct{ err error }
+
+func (e cronNoCrontabError) Error() string   { return e.err.Error() }
+func (e cronNoCrontabError) Unwrap() []error { return []error{errCronNoCrontab, e.err} }
+
+// isCronNoCrontab reports whether crontab -l found no crontab for the user.
+func isCronNoCrontab(err error) bool { return errors.Is(err, errCronNoCrontab) }
+
+// cronCommandRun is the result of one crontab -l run. Stdout and Stderr are
+// kept in full, also when the run fails.
+type cronCommandRun struct {
+	Stdout     string
+	Stderr     string
+	Invocation string
+}
+
 // crontabRunner is overridden by tests to inject deterministic crontab output.
 var crontabRunner = defaultCrontabRunner
 
-func runCrontabCommand(ctx context.Context, user string) (string, string, error) {
-	return crontabRunner(ctx, user)
+func runCrontabCommand(ctx context.Context, username string) (cronCommandRun, error) {
+	return crontabRunner(ctx, username)
 }
 
-func defaultCrontabRunner(ctx context.Context, user string) (string, string, error) {
+// cronExecError returns the exec error without the stderr text, for logs.
+func cronExecError(err error) error {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee
+	}
+	return err
+}
+
+// cronCommandWaitDelay bounds the wait for the crontab command's pipes after
+// it is killed (BOUNDS).
+const cronCommandWaitDelay = 5 * time.Second
+
+// newCrontabCommand builds the crontab command from its fixed system path, so
+// it is found when PATH is empty or lacks /usr/bin (env -i, minimal wrappers).
+func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
+	return exec.CommandContext(ctx, "/usr/bin/crontab", args...)
+}
+
+// crontabCommand builds the crontab command for defaultCrontabRunner. Tests
+// replace it to check that the runner uses newCrontabCommand (ACQ-8 seam).
+var crontabCommand = newCrontabCommand
+
+func defaultCrontabRunner(ctx context.Context, username string) (cronCommandRun, error) {
 	args := []string{"-l"}
 	invocation := "crontab -l"
-	if user != "" && os.Geteuid() == 0 {
-		args = []string{"-u", user, "-l"}
-		invocation = fmt.Sprintf("crontab -u %s -l", user)
+	if username != "" && os.Geteuid() == 0 {
+		args = []string{"-u", username, "-l"}
+		invocation = fmt.Sprintf("crontab -u %s -l", username)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, cronCommandTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, cronCrontabTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(callCtx, "crontab", args...)
+	cmd := crontabCommand(callCtx, args)
+	cmd.WaitDelay = cronCommandWaitDelay
+	// Capture stderr in full: Output keeps only part of a large stderr.
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.Output()
+	run := cronCommandRun{Stdout: string(stdout), Stderr: stderrBuf.String(), Invocation: invocation}
+	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("%w (timed out after %s: %w)", err, cronCrontabTimeout, context.DeadlineExceeded)
+	}
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			stderr := string(ee.Stderr)
-			if len(stderr) > cronCommandStderrCap {
-				stderr = stderr[:cronCommandStderrCap]
+			stderr := strings.TrimSpace(run.Stderr)
+			runErr := err
+			if stderr != "" {
+				runErr = fmt.Errorf("%w: %s", err, stderr)
 			}
-			return string(stdout), invocation, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
+			// crontab(1) prints "crontab: no crontab for <user>" and exits 1
+			// when the user has no crontab.
+			if ee.ExitCode() == 1 && strings.HasPrefix(stderr, "crontab: no crontab for ") {
+				runErr = cronNoCrontabError{err: runErr}
+			}
+			return run, runErr
 		}
-		return string(stdout), invocation, err
+		return run, err
 	}
-	return string(stdout), invocation, nil
+	return run, nil
 }

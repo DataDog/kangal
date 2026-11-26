@@ -24,10 +24,10 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 // stubConnectedDevices returns a module with fake system_profiler/ioreg runners.
@@ -38,20 +38,20 @@ import (
 func stubConnectedDevices(t *testing.T, spOut map[string][]byte, spErr error, ioregOut []byte, ioregErr error) connectedDevicesModule {
 	t.Helper()
 	return connectedDevicesModule{
-		systemProfilerRunner: func(_ context.Context, dataType string, _ time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(_ context.Context, dataType string, _ time.Duration) ([]byte, []byte, error) {
 			if out, ok := spOut[dataType]; ok {
-				return out, nil
+				return out, nil, nil
 			}
 			if spErr != nil {
-				return nil, spErr
+				return nil, nil, spErr
 			}
-			return nil, errors.New("no fixture for " + dataType)
+			return nil, nil, errors.New("no fixture for " + dataType)
 		},
-		ioregRunner: func(_ context.Context, _ time.Duration) ([]byte, error) {
+		ioregRunner: func(_ context.Context, _ time.Duration) ([]byte, []byte, error) {
 			if ioregErr != nil {
-				return nil, ioregErr
+				return nil, nil, ioregErr
 			}
-			return ioregOut, nil
+			return ioregOut, nil, nil
 		},
 		displayHistoryPaths: func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) { return nil, nil, nil, 0 },
 	}
@@ -448,16 +448,18 @@ func TestConnectedDevicesCollect(t *testing.T) {
 	}
 	assertClassification(t, status[0].Data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
 	for k, want := range map[string]int{
-		"displays_emitted":           1,
-		"display_adapters_emitted":   1,
-		"display_history_emitted":    0,
-		"audio_emitted":              1,
-		"audio_filtered":             2,
-		"thunderbolt_emitted":        1,
-		"usb_emitted":                1,
-		"device_log_lines_read":      0,
-		"device_log_events_returned": 0,
-		"entries_skipped":            0,
+		"displays_emitted":            1,
+		"display_adapters_emitted":    1,
+		"display_history_emitted":     0,
+		"audio_emitted":               1,
+		"audio_excluded":              2,
+		"thunderbolt_emitted":         1,
+		"usb_emitted":                 1,
+		"lines_read_count":            0,
+		"events_returned_count":       0,
+		"malformed_emitted":           0,
+		"malformed_truncated_skipped": 0,
+		"encode_errors":               0,
 	} {
 		if got := status[0].Data[k]; got != want {
 			t.Errorf("status %s = %v, want %d", k, got, want)
@@ -466,9 +468,9 @@ func TestConnectedDevicesCollect(t *testing.T) {
 	if status[0].Data["device_log_filter_version"] != deviceLogFilterVersion {
 		t.Errorf("status device_log_filter_version = %v, want %s", status[0].Data["device_log_filter_version"], deviceLogFilterVersion)
 	}
-	filtered, ok := status[0].Data["audio_filtered_by_scope"].(map[string]int)
+	filtered, ok := status[0].Data["audio_excluded_by_scope"].(map[string]int)
 	if !ok {
-		t.Fatalf("audio_filtered_by_scope = %T %v", status[0].Data["audio_filtered_by_scope"], status[0].Data["audio_filtered_by_scope"])
+		t.Fatalf("audio_filtered_by_scope = %T %v", status[0].Data["audio_excluded_by_scope"], status[0].Data["audio_excluded_by_scope"])
 	}
 	if filtered[connectionScopeWirelessExternal] != 1 || filtered[connectionScopeVirtual] != 1 {
 		t.Fatalf("audio_filtered_by_scope = %v, want one wireless_external and one virtual", filtered)
@@ -732,14 +734,16 @@ func TestConnectedDevicesMalformedEntry(t *testing.T) {
 		t.Errorf("raw = %v, want the original value preserved", mal[0].Data["raw"])
 	}
 	status := cdStatus(t, recs)
-	if status.Data["entries_skipped"] != 1 {
-		t.Fatalf("entries_skipped = %v, want 1", status.Data["entries_skipped"])
+	// The record keeps the complete raw value, so it is a neutral count and
+	// not partial evidence (R4).
+	if status.Data["malformed_emitted"] != 1 || mal[0].Data["evidence_partial"] != nil {
+		t.Fatalf("malformed_emitted/evidence_partial = %v/%v, want 1/absent", status.Data["malformed_emitted"], mal[0].Data["evidence_partial"])
 	}
 }
 
 func TestConnectedDevicesMalformedEntryOversizedRawIsBounded(t *testing.T) {
-	stats := &connectedDevicesStats{errors: map[string]string{}}
 	var recs []types.Record
+	stats := cdTestStats(&recs)
 	raw := map[string]any{"oversized": strings.Repeat("A", maxRecordEncodedBytes)}
 	err := (connectedDevicesModule{}).malformed("test source", "display.large", raw, time.Now().UTC(), stats, func(r types.Record) error {
 		recs = append(recs, r)
@@ -820,6 +824,14 @@ func TestConnectedDevicesDisplayHistory(t *testing.T) {
 	}
 	if rec.Data["display_count"] != 2 {
 		t.Errorf("display_count = %v, want 2", rec.Data["display_count"])
+	}
+	if value, ok := rec.Data["source_file_bytes"]; ok {
+		t.Errorf("source_file_bytes = %v, want the size only in file", value)
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "display_history file", file)
+	if file["path"] != path || file["source"] != "fstat" || file["logical_size"] != fi.Size() {
+		t.Errorf("display_history file = %#v, want the fstat object of %s", file, path)
 	}
 	displays, ok := rec.Data["displays"].([]map[string]any)
 	if !ok {
@@ -1048,8 +1060,8 @@ func TestConnectedDevicesJSONDecoderPreservesLargeNumbers(t *testing.T) {
 		t.Fatalf("large_numeric_id = %T %v, want exact json.Number", fields["large_numeric_id"], fields["large_numeric_id"])
 	}
 
-	stats := &connectedDevicesStats{errors: map[string]string{}}
 	var logRecs []types.Record
+	stats := cdTestStats(&logRecs)
 	raw := []byte(`{"timestamp":"2026-06-30 12:00:00.000000-0700","eventType":"logEvent","eventMessage":"USB device connected","subsystem":"com.apple.iokit","large_numeric_id":9007199254740993}`)
 	entry, err := decodeJSONObject(raw)
 	if err != nil {
@@ -1101,8 +1113,8 @@ func TestConnectedDevicesMalformedProfilerBranchesAreSurfaced(t *testing.T) {
 		}
 	}
 	status := cdStatus(t, recs)
-	if status.Data["entries_skipped"] != 4 {
-		t.Fatalf("entries_skipped = %v, want 4", status.Data["entries_skipped"])
+	if status.Data["malformed_emitted"] != 4 {
+		t.Fatalf("malformed_emitted = %v, want 4", status.Data["malformed_emitted"])
 	}
 }
 
@@ -1152,9 +1164,9 @@ func TestConnectedDevicesMalformedDisplayBranchesAreSurfaced(t *testing.T) {
 
 func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T) {
 	m := connectedDevicesModule{}
-	stats := &connectedDevicesStats{errors: map[string]string{}}
-	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	var recs []types.Record
+	stats := cdTestStats(&recs)
+	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	root := map[string]any{
 		"DisplayUUIDMappings_v3": map[string]any{
 			"UsedUUIDs": "not-a-list",
@@ -1183,7 +1195,7 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 		},
 	}
 
-	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", 123, root, stats, func(r types.Record) error {
+	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
@@ -1211,17 +1223,17 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 	if len(cdRecordsByKind(recs, "display_history_display")) == 0 {
 		t.Fatal("valid display-history siblings should still emit despite malformed entries")
 	}
-	if stats.entriesSkipped != len(contexts) {
-		t.Fatalf("entriesSkipped = %d, want %d", stats.entriesSkipped, len(contexts))
+	if got := stats.malformedEmitted + stats.malformedTruncated; got != len(contexts) {
+		t.Fatalf("malformed entries = %d, want %d", got, len(contexts))
 	}
 }
 
 func TestConnectedDevicesDisplayHistoryOversizeRecordIsBounded(t *testing.T) {
-	stats := &connectedDevicesStats{errors: map[string]string{}}
+	var recs []types.Record
+	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	mtime := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
-	var recs []types.Record
-	err := (connectedDevicesModule{}).emitSizedHistoryRecord(at, mtime, "/tmp/display-history.plist", map[string]any{
+	err := (connectedDevicesModule{}).emitSizedHistoryRecord(at, mtime, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), map[string]any{
 		"record_kind": "display_history_config",
 		"oversized":   strings.Repeat("A", maxRecordEncodedBytes),
 	}, stats, func(r types.Record) error {
@@ -1283,17 +1295,17 @@ func TestConnectedDevicesDisplayHistoryRejectsSymlink(t *testing.T) {
 	if len(cdRecordsByKind(recs, "display_history")) != 0 {
 		t.Fatal("symlinked display-history plist should not be read")
 	}
-	errs := cdRecordsByKind(recs, "collection_error")
-	for _, rec := range errs {
-		if rec.Data["source"] != linkPath {
-			continue
-		}
-		if rec.Data["integrity_issues"] == nil {
-			t.Fatalf("collection_error missing integrity_issues: %v", rec.Data)
-		}
-		return
+	if !cdHasSourceFailure(recs, linkPath) {
+		t.Fatalf("expected collection_error for symlinked display-history plist, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	t.Fatalf("expected collection_error for symlinked display-history plist, got %v", errs)
+	rec, ok := cdSourceEvidence(recs, linkPath)
+	if !ok || rec.Data["integrity_issues"] == nil {
+		t.Fatalf("source_evidence missing integrity_issues: %v", rec.Data)
+	}
+	file, _ := rec.Data["file"].(map[string]any)
+	if file["object_type"] != "symlink" || file["symlink_target"] != realPath {
+		t.Errorf("file object_type, symlink_target = %#v, %#v; want symlink and the link text %s", file["object_type"], file["symlink_target"], realPath)
+	}
 }
 
 func TestConnectedDevicesDisplayHistoryRejectsNonRegularPath(t *testing.T) {
@@ -1313,17 +1325,17 @@ func TestConnectedDevicesDisplayHistoryRejectsNonRegularPath(t *testing.T) {
 	if len(cdRecordsByKind(recs, "display_history")) != 0 {
 		t.Fatal("non-regular display-history path should not be read")
 	}
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] != path {
-			continue
-		}
-		issues, ok := rec.Data["integrity_issues"].([]string)
-		if !ok || !slices.Contains(issues, "source_not_regular_file") {
-			t.Fatalf("integrity_issues = %T %v, want source_not_regular_file", rec.Data["integrity_issues"], rec.Data["integrity_issues"])
-		}
-		return
+	if !cdHasSourceFailure(recs, path) {
+		t.Fatalf("expected collection_error for non-regular display-history path, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	t.Fatalf("expected collection_error for non-regular display-history path, got %v", cdRecordsByKind(recs, "collection_error"))
+	rec, _ := cdSourceEvidence(recs, path)
+	if file, _ := rec.Data["file"].(map[string]any); file["source"] != "lstat" || file["object_type"] != "directory" {
+		t.Errorf("file = %#v, want the lstat object of the directory", rec.Data["file"])
+	}
+	issues, ok := rec.Data["integrity_issues"].([]string)
+	if !ok || !slices.Contains(issues, "source_not_regular_file") {
+		t.Fatalf("integrity_issues = %T %v, want source_not_regular_file", rec.Data["integrity_issues"], rec.Data["integrity_issues"])
+	}
 }
 
 func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *testing.T) {
@@ -1347,23 +1359,33 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] != path {
-			continue
-		}
+	if !cdHasSourceFailure(recs, path) {
+		t.Fatalf("expected collection_error for large invalid display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
+	}
+	if rec, ok := cdSourceEvidence(recs, path); ok {
 		if rec.EventTime.Before(at) || rec.EventTime.Equal(mtime) {
-			t.Fatalf("oversized source collection_error event_time = %v, want collection time", rec.EventTime)
+			t.Fatalf("oversized source source_evidence event_time = %v, want collection time", rec.EventTime)
 		}
-		if rec.Data["source_mtime"] != mtime.Format(time.RFC3339Nano) {
-			t.Fatalf("source_mtime = %v, want %s", rec.Data["source_mtime"], mtime.Format(time.RFC3339Nano))
+		file, _ := rec.Data["file"].(map[string]any)
+		assertSystemFileObjectKeys(t, "source_evidence file", file)
+		if file["modified_time"] != mtime.Format(time.RFC3339Nano) || file["source"] != "fstat" {
+			t.Fatalf("file = %v, want the fstat object with modified_time %s", file, mtime.Format(time.RFC3339Nano))
 		}
-		if rec.Data["source_file_bytes"] != int64(largeDisplayHistoryFixtureBytes) {
+		if file["logical_size"] != int64(largeDisplayHistoryFixtureBytes) {
 			t.Fatalf("large source metadata missing: %v", rec.Data)
 		}
+		for _, key := range []string{"source_mtime", "source_file_bytes"} {
+			if value, ok := rec.Data[key]; ok {
+				t.Errorf("%s = %v, want the value only in file", key, value)
+			}
+		}
 		assertFilePrefixPreview(t, rec.Data, "raw", bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes))
+		if rec.Data["evidence_partial"] != true {
+			t.Fatalf("source_evidence with a cut raw prefix: evidence_partial = %v, want true", rec.Data["evidence_partial"])
+		}
 		return
 	}
-	t.Fatalf("expected collection_error for large invalid display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
+	t.Fatalf("expected source_evidence for large invalid display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
 }
 
 func TestConnectedDevicesDisplayHistoryOversizedSourceIsCappedBeforeDecode(t *testing.T) {
@@ -1393,11 +1415,12 @@ func TestConnectedDevicesDisplayHistoryOversizedSourceIsCappedBeforeDecode(t *te
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] != path {
-			continue
-		}
-		if rec.Data["source_file_bytes"] != int64(maxDisplayHistoryBytes+1) || rec.Data["source_file_read_cap"] != maxDisplayHistoryBytes {
+	if !cdHasSourceFailure(recs, path) {
+		t.Fatalf("expected collection_error for oversized display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
+	}
+	if rec, ok := cdSourceEvidence(recs, path); ok {
+		file, _ := rec.Data["file"].(map[string]any)
+		if file["logical_size"] != int64(maxDisplayHistoryBytes+1) || rec.Data["source_file_read_cap"] != maxDisplayHistoryBytes {
 			t.Fatalf("oversized source metadata missing: %v", rec.Data)
 		}
 		issues, ok := rec.Data["integrity_issues"].([]string)
@@ -1409,26 +1432,32 @@ func TestConnectedDevicesDisplayHistoryOversizedSourceIsCappedBeforeDecode(t *te
 		}
 		return
 	}
-	t.Fatalf("expected collection_error for oversized display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
+	t.Fatalf("expected source_evidence for oversized display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
 }
 
 func TestConnectedDevicesDisplayHistoryReadErrorPreservesRawPrefix(t *testing.T) {
-	stats := &connectedDevicesStats{errors: map[string]string{}}
+	var recs []types.Record
+	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	raw := []byte("partial plist bytes")
-	var recs []types.Record
-	err := (connectedDevicesModule{}).sourceErrorRawWithData("/tmp/display-history.plist", errors.New("read failed"), raw, at, stats, func(r types.Record) error {
-		recs = append(recs, r)
-		return nil
-	}, map[string]any{"source_mtime": at.Format(time.RFC3339Nano)})
+	err := (connectedDevicesModule{}).sourceFailure("/tmp/display-history.plist", "/tmp/display-history.plist", "read", errors.New("read failed"), raw,
+		map[string]any{"file": collection.FileObjectNotObserved("/tmp/display-history.plist")}, at, stats, func(r types.Record) error {
+			recs = append(recs, r)
+			return nil
+		})
 	if err != nil {
-		t.Fatalf("sourceErrorRawWithData: %v", err)
+		t.Fatalf("sourceFailure: %v", err)
 	}
-	if len(recs) != 1 {
-		t.Fatalf("records = %d, want 1", len(recs))
+	// The raw bytes go to a source_evidence record. The collection_error
+	// record has only the standard keys (R1).
+	if len(recs) != 2 || recs[0].Data["record_kind"] != "source_evidence" || recs[1].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("records = %v, want source_evidence then collection_error", recs)
 	}
 	data := recs[0].Data
 	assertRawPreview(t, data, "raw", raw)
+	if recs[1].Data["error"] != "read: read failed" || recs[1].Data["source"] != "/tmp/display-history.plist" {
+		t.Fatalf("collection_error = %v", recs[1].Data)
+	}
 }
 
 func TestDisplayHistoryMissingByHostDirIsExpected(t *testing.T) {
@@ -1537,19 +1566,22 @@ func TestConnectedDevicesDisplayHistoryErrorUsesCollectionTime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] != path {
-			continue
-		}
-		if rec.EventTime.Equal(mtime) {
-			t.Fatalf("collection_error event_time = plist mtime %v, want collection time", rec.EventTime)
-		}
-		if rec.Data["source_mtime"] != mtime.Format(time.RFC3339Nano) {
-			t.Fatalf("source_mtime = %v, want %s", rec.Data["source_mtime"], mtime.Format(time.RFC3339Nano))
-		}
-		return
+	if !cdHasSourceFailure(recs, path) {
+		t.Fatalf("expected collection_error for invalid display-history plist, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	t.Fatalf("expected collection_error for invalid display-history plist, got %v", cdRecordsByKind(recs, "collection_error"))
+	for _, kind := range []string{"collection_error", "source_evidence"} {
+		for _, rec := range cdRecordsByKind(recs, kind) {
+			if rec.Data["source"] == path && rec.EventTime.Equal(mtime) {
+				t.Fatalf("%s event_time = plist mtime %v, want collection time", kind, rec.EventTime)
+			}
+		}
+	}
+	rec, ok := cdSourceEvidence(recs, path)
+	file, _ := rec.Data["file"].(map[string]any)
+	if !ok || file["modified_time"] != mtime.Format(time.RFC3339Nano) {
+		t.Fatalf("file = %v, want modified_time %s", rec.Data["file"], mtime.Format(time.RFC3339Nano))
+	}
+	assertSystemFileObjectKeys(t, "source_evidence file", file)
 }
 
 // TestConnectedDevicesSourceIsolation: one failing source emits a
@@ -1584,8 +1616,8 @@ func TestConnectedDevicesSourceIsolation(t *testing.T) {
 
 func TestConnectedDevicesDeviceLogFailureIsIsolated(t *testing.T) {
 	combined := []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices, collection.UnifiedLogInterestSudoCommands}
-	queueKeys := []string{"device_log_queue_capacity", "device_log_backpressure_events", "device_log_backpressure_duration_ms"}
-	sourceKeys := []string{"device_log_source_lines_read", "device_log_routed_lines", "device_log_unroutable_malformed"}
+	queueKeys := []string{"queue_capacity", "backpressure_events", "backpressure_duration_ms"}
+	sourceKeys := []string{"source_lines_read", "routed_lines", "unroutable_malformed"}
 	for _, tc := range []struct {
 		name       string
 		summary    collection.UnifiedLogSummary
@@ -1609,8 +1641,8 @@ func TestConnectedDevicesDeviceLogFailureIsIsolated(t *testing.T) {
 			wantKey: "unified_log", wantError: "prepare: context canceled", wantPartial: true,
 		},
 		// A Consume error carries a zero summary and is the module's own failure.
-		{name: "consume error emits collection_error", consumeErr: errors.New("log unavailable"), wantError: "log unavailable", wantErrorRecords: 1, wantPartial: true},
-		{name: "combined source consume error exports no counts", consumeErr: errors.New("log unavailable"), scopes: combined, wantError: "log unavailable", wantErrorRecords: 1, wantPartial: true},
+		{name: "consume error emits collection_error", consumeErr: errors.New("log unavailable"), wantKey: "unified_log", wantError: "consume: log unavailable", wantErrorRecords: 1, wantPartial: true},
+		{name: "combined source consume error exports no counts", consumeErr: errors.New("log unavailable"), scopes: combined, wantKey: "unified_log", wantError: "consume: log unavailable", wantErrorRecords: 1, wantPartial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := stubConnectedDevices(t, cdFixtures, nil, []byte(cdUSBFixture), nil)
@@ -1648,8 +1680,7 @@ func TestConnectedDevicesDeviceLogFailureIsIsolated(t *testing.T) {
 			if got := status.Data["partial"] == true; got != tc.wantPartial {
 				t.Errorf("status partial = %v, want %v", status.Data["partial"], tc.wantPartial)
 			}
-			// Only a delivered terminal summary is exported as counts; source
-			// counters also need a broad or combined source.
+			// Only a delivered terminal summary is exported as counts.
 			delivered := tc.consumeErr == nil
 			for _, key := range queueKeys {
 				if _, got := status.Data[key]; got != delivered {
@@ -1657,8 +1688,8 @@ func TestConnectedDevicesDeviceLogFailureIsIsolated(t *testing.T) {
 				}
 			}
 			for _, key := range sourceKeys {
-				if _, got := status.Data[key]; got != (delivered && tc.scopes != nil) {
-					t.Errorf("%s present = %v, want %v", key, got, delivered && tc.scopes != nil)
+				if _, got := status.Data[key]; got != delivered {
+					t.Errorf("%s present = %v, want %v", key, got, delivered)
 				}
 			}
 		})
@@ -1775,7 +1806,7 @@ func TestConnectedDevicesUSBLinkedSplitOverCapTruncates(t *testing.T) {
 		}
 		t.Errorf("malformed_entry count = %d, evidence_partial = %v, want one record with evidence_partial: true", len(malformed), partial)
 	}
-	if got := cdStatus(t, recs).Data["partial_records_emitted"]; got != 2 {
+	if got := cdStatus(t, recs).Data["evidence_partial_emitted"]; got != 2 {
 		t.Errorf("partial_records_emitted = %v, want 2 (truncated linked subtree and bounded malformed_entry)", got)
 	}
 	if child.Data["parent"] == nil {
@@ -1845,7 +1876,7 @@ func TestConnectedDevicesUSBUnknownOversizedFieldIsLinked(t *testing.T) {
 	if fields[0].Data["field_value_truncated"] != true || fields[0].Data["evidence_partial"] != true {
 		t.Fatalf("oversized scalar field should be bounded with truncation metadata: %v", fields[0].Data)
 	}
-	if got := cdStatus(t, recs).Data["partial_records_emitted"]; got != 1 {
+	if got := cdStatus(t, recs).Data["evidence_partial_emitted"]; got != 1 {
 		t.Errorf("partial_records_emitted = %v, want 1 for the bounded field", got)
 	}
 	assertJSONPreview(t, fields[0].Data, "field_value", huge)
@@ -1860,12 +1891,12 @@ func TestConnectedDevicesUSBUnknownOversizedFieldIsLinked(t *testing.T) {
 // device_fields preview, so the record is marked partial evidence.
 func TestConnectedDevicesBoundedUSBParentIsPartial(t *testing.T) {
 	m := connectedDevicesModule{}
-	stats := &connectedDevicesStats{errors: map[string]string{}}
+	var recs []types.Record
+	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	deviceFields := encodePayloadValue(map[string]any{"IORegistryEntryName": "Fat Hub", "Huge": strings.Repeat("A", maxRecordEncodedBytes)})
 	data := map[string]any{"device_name": "Fat Hub", "device_fields": deviceFields}
 	rec := m.item("usb_device", usbSource, at, data)
-	var recs []types.Record
 	err := m.emitBoundedUSBEntry(rec, data, map[string]any{"device_name": "Fat Hub"}, maxRecordEncodedBytes+1, maxRecordEncodedBytes+1, at, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
@@ -1873,8 +1904,8 @@ func TestConnectedDevicesBoundedUSBParentIsPartial(t *testing.T) {
 	if err != nil {
 		t.Fatalf("emitBoundedUSBEntry: %v", err)
 	}
-	if len(recs) != 1 || len(stats.errors) != 0 {
-		t.Fatalf("records/source errors = %d/%v, want one bounded usb_device and no source error", len(recs), stats.errors)
+	if len(recs) != 1 || stats.encodeErrors != 0 {
+		t.Fatalf("records/encode errors = %d/%d, want one bounded usb_device and no encode error", len(recs), stats.encodeErrors)
 	}
 	got := recs[0].Data
 	if got["device_fields"] != nil || got["device_fields_truncated"] != true || got["evidence_partial"] != true {
@@ -1892,17 +1923,14 @@ func TestConnectedDevicesRawPreservingError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	var found bool
-	for _, r := range cdRecordsByKind(recs, "collection_error") {
-		if r.Data["source"] == "SPDisplaysDataType" {
-			if r.Data["raw_b64"] == nil || r.Data["raw_length"] == nil {
-				t.Error("decode collection_error should preserve raw_b64 + raw_length")
-			}
-			found = true
-		}
+	// The command key is the tool name (R3). The raw output goes to a
+	// source_evidence record.
+	if !cdHasSourceFailure(recs, "system_profiler") {
+		t.Fatalf("expected a system_profiler collection_error for the bad SPDisplays output, got %v", cdRecordsByKind(recs, "collection_error"))
 	}
-	if !found {
-		t.Error("expected a raw-preserving collection_error for the bad SPDisplays output")
+	r, ok := cdSourceEvidence(recs, "system_profiler")
+	if !ok || r.Data["raw_b64"] == nil || r.Data["raw_length"] == nil || r.Data["stage"] != "SPDisplaysDataType decode" {
+		t.Errorf("source_evidence = %v, want raw_b64, raw_length and the SPDisplaysDataType decode stage", r.Data)
 	}
 }
 
@@ -1914,28 +1942,14 @@ func TestConnectedDevicesRawErrorPreview(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	for _, r := range cdRecordsByKind(recs, "collection_error") {
-		if r.Data["source"] != "SPDisplaysDataType" {
-			continue
-		}
-		if r.Data["raw_inline_truncated"] != true {
-			t.Fatalf("raw_inline_truncated = %v, want true", r.Data["raw_inline_truncated"])
-		}
-		assertRawPreview(t, r.Data, "raw", []byte(strings.Repeat("x", maxInlineErrorRawBytes+1)))
-		return
+	r, ok := cdSourceEvidence(recs, "system_profiler")
+	if !ok {
+		t.Fatal("expected a system_profiler source_evidence record")
 	}
-	t.Fatal("expected SPDisplaysDataType collection_error")
-}
-
-func TestConnectedDevicesCommandStderrPreviewIsCapped(t *testing.T) {
-	stderr := newCappedBuffer(4)
-	if _, err := stderr.Write([]byte("abcdef")); err != nil {
-		t.Fatalf("write capped stderr: %v", err)
+	if r.Data["raw_inline_truncated"] != true || r.Data["evidence_partial"] != true {
+		t.Fatalf("raw_inline_truncated/evidence_partial = %v/%v, want true/true", r.Data["raw_inline_truncated"], r.Data["evidence_partial"])
 	}
-	got := commandStderrPreview(stderr)
-	if got != "abcd [truncated after 4 bytes]" {
-		t.Fatalf("commandStderrPreview = %q", got)
-	}
+	assertRawPreview(t, r.Data, "raw", []byte(strings.Repeat("x", maxInlineErrorRawBytes+1)))
 }
 
 func TestCappedReaderAllowsExactLimitAndErrorsPastLimit(t *testing.T) {
@@ -1972,9 +1986,9 @@ func TestConnectedDevicesPlanDeclaresSharedUnifiedLog(t *testing.T) {
 func TestConnectedDevicesRequiresSharedUnifiedLogBeforeSourceAcquisition(t *testing.T) {
 	acquired := false
 	m := connectedDevicesModule{
-		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, []byte, error) {
 			acquired = true
-			return nil, errors.New("must not run")
+			return nil, nil, errors.New("must not run")
 		},
 	}
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{
@@ -1999,8 +2013,9 @@ func TestConnectedDevicesRequiresSharedUnifiedLogBeforeSourceAcquisition(t *test
 		t.Fatal("source acquisition started before shared Unified Log validation")
 	}
 	status := cdStatus(t, recs)
-	if got, ok := status.Data["device_log_acquisition_error"].(string); !ok || !strings.Contains(got, "shared Unified Log stream") {
-		t.Fatalf("device_log_acquisition_error = %v, want shared-source access error", got)
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if got := sourceErrors["unified_log"]; !strings.HasPrefix(got, "acquire: ") || !strings.Contains(got, "shared Unified Log stream") {
+		t.Fatalf("source_errors[unified_log] = %q, want the shared-source access error", got)
 	}
 	if got := len(cdRecordsByKind(recs, "collection_error")); got != 0 {
 		t.Fatalf("collection_error records = %d, want 0", got)
@@ -2013,7 +2028,7 @@ func TestConnectedDevicesRequiresSharedUnifiedLogBeforeSourceAcquisition(t *test
 	}
 }
 
-func TestConnectedDevicesSharedUnifiedLogAccessErrorJoinsStatusCallbackError(t *testing.T) {
+func TestConnectedDevicesSharedUnifiedLogAccessErrorReturnsStatusCallbackError(t *testing.T) {
 	m := connectedDevicesModule{}
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{
 		connectedDevicesModuleName: m.Plan(),
@@ -2033,8 +2048,8 @@ func TestConnectedDevicesSharedUnifiedLogAccessErrorJoinsStatusCallbackError(t *
 		}
 		return callbackErr
 	})
-	if !errors.Is(err, callbackErr) || !strings.Contains(err.Error(), "shared Unified Log stream") {
-		t.Fatalf("Stream error = %v, want joined access and callback errors", err)
+	if !errors.Is(err, callbackErr) {
+		t.Fatalf("Stream error = %v, want the callback error", err)
 	}
 	if callbackCalls != 1 {
 		t.Fatalf("status callback calls = %d, want 1", callbackCalls)
@@ -2046,17 +2061,17 @@ func TestConnectedDevicesConsumesUnifiedLogAfterLiveSources(t *testing.T) {
 	var displayHistoryResolved bool
 	var ioregCalled bool
 	m := connectedDevicesModule{
-		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, error) {
+		systemProfilerRunner: func(context.Context, string, time.Duration) ([]byte, []byte, error) {
 			profilerCalls++
-			return nil, errors.New("fixture source unavailable")
+			return nil, nil, errors.New("fixture source unavailable")
 		},
 		displayHistoryPaths: func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) {
 			displayHistoryResolved = true
 			return nil, nil, nil, 0
 		},
-		ioregRunner: func(context.Context, time.Duration) ([]byte, error) {
+		ioregRunner: func(context.Context, time.Duration) ([]byte, []byte, error) {
 			ioregCalled = true
-			return nil, errors.New("fixture source unavailable")
+			return nil, nil, errors.New("fixture source unavailable")
 		},
 	}
 	handle := emptyUnifiedLogHandle()
@@ -2127,36 +2142,37 @@ func TestConnectedDevicesDeviceLog(t *testing.T) {
 	if status.Data["device_log_events_emitted"] != 3 {
 		t.Fatalf("device_log_events_emitted = %v, want 3", status.Data["device_log_events_emitted"])
 	}
-	if status.Data["device_log_events_filtered"] != 6 {
-		t.Fatalf("device_log_events_filtered = %v, want 6", status.Data["device_log_events_filtered"])
+	if status.Data["events_excluded"] != 6 {
+		t.Fatalf("events_excluded = %v, want 6", status.Data["events_excluded"])
 	}
-	if status.Data["device_log_trailers"] != 1 {
-		t.Fatalf("device_log_trailers = %v, want 1", status.Data["device_log_trailers"])
+	if status.Data["trailers_emitted"] != 1 {
+		t.Fatalf("trailers_emitted = %v, want 1", status.Data["trailers_emitted"])
 	}
-	if status.Data["device_log_lines_read"] != 11 {
-		t.Fatalf("device_log_lines_read = %v, want 11", status.Data["device_log_lines_read"])
+	if status.Data["lines_read_count"] != 11 {
+		t.Fatalf("lines_read_count = %v, want 11", status.Data["lines_read_count"])
 	}
-	if status.Data["device_log_events_returned"] != 9 {
-		t.Fatalf("device_log_events_returned = %v, want 9", status.Data["device_log_events_returned"])
+	if status.Data["events_returned_count"] != 9 {
+		t.Fatalf("events_returned_count = %v, want 9", status.Data["events_returned_count"])
 	}
-	if status.Data["device_log_reported_count"] != 9 {
-		t.Fatalf("device_log_reported_count = %v, want 9", status.Data["device_log_reported_count"])
+	if status.Data["source_reported_count"] != int64(9) {
+		t.Fatalf("source_reported_count = %v, want 9", status.Data["source_reported_count"])
 	}
 	if status.Data["device_log_filter_version"] != deviceLogFilterVersion {
 		t.Fatalf("device_log_filter_version = %v, want %s", status.Data["device_log_filter_version"], deviceLogFilterVersion)
 	}
 	for key, want := range map[string]any{
-		"device_log_queue_capacity":           16,
-		"device_log_backpressure_events":      2,
-		"device_log_backpressure_duration_ms": int64(1750),
+		"queue_capacity":           16,
+		"backpressure_events":      2,
+		"backpressure_duration_ms": int64(1750),
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status %s = %v (%T), want %v (%T)", key, got, got, want, want)
 		}
 	}
-	for _, key := range []string{"device_log_source_lines_read", "device_log_routed_lines"} {
-		if _, present := status.Data[key]; present {
-			t.Errorf("focused status must not contain broad-only %s", key)
+	// The shared Unified Log key set is the same for every source scope.
+	for _, key := range []string{"source_lines_read", "routed_lines"} {
+		if _, present := status.Data[key]; !present {
+			t.Errorf("focused status has no shared Unified Log key %s", key)
 		}
 	}
 }
@@ -2197,18 +2213,18 @@ func TestConnectedDevicesAllLogScopeKeepsGlobalCountsExplicit(t *testing.T) {
 		t.Fatalf("focused device_log_reported_count must be absent for all-log scope: %v", status.Data)
 	}
 	for key, want := range map[string]any{
-		"device_log_query_scope":              "all",
-		"device_log_source_reported_count":    int64(12345),
-		"device_log_source_lines_read":        2,
-		"device_log_source_entries":           1,
-		"device_log_source_trailers":          1,
-		"device_log_routed_lines":             1,
-		"device_log_routed_entries":           1,
-		"device_log_routed_trailers":          0,
-		"device_log_unroutable_malformed":     4,
-		"device_log_queue_capacity":           64,
-		"device_log_backpressure_events":      3,
-		"device_log_backpressure_duration_ms": int64(1500),
+		"query_scope":              "all",
+		"source_reported_count":    int64(12345),
+		"source_lines_read":        2,
+		"source_entries":           1,
+		"source_trailers":          1,
+		"routed_lines":             1,
+		"routed_entries":           1,
+		"routed_trailers":          0,
+		"unroutable_malformed":     4,
+		"queue_capacity":           64,
+		"backpressure_events":      3,
+		"backpressure_duration_ms": int64(1500),
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status %s = %v (%T), want %v (%T)", key, got, got, want, want)
@@ -2228,14 +2244,14 @@ func TestConnectedDevicesDeviceLogStderrIsDurableStatus(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	status := cdStatus(t, recs)
-	if got := status.Data["device_log_stderr"]; got != handle.summary.Stderr {
+	if got := status.Data["stderr"]; got != handle.summary.Stderr {
 		t.Errorf("device_log_stderr = %v, want %q", got, handle.summary.Stderr)
 	}
-	if got := status.Data["device_log_stderr_truncated"]; got != true {
+	if got := status.Data["stderr_truncated"]; got != true {
 		t.Errorf("device_log_stderr_truncated = %v, want true", got)
 	}
-	if got, ok := status.Data["device_log_warning"].(string); !ok || !strings.Contains(got, "no Unified Log entries collected") {
-		t.Errorf("device_log_warning = %v, want no-entry access warning", status.Data["device_log_warning"])
+	if got, ok := status.Data["note"].(string); !ok || !strings.Contains(got, "No Unified Log entries were collected") {
+		t.Errorf("device_log_warning = %v, want no-entry access warning", status.Data["note"])
 	}
 }
 
@@ -2724,6 +2740,34 @@ func TestConnectedDevicesCancellation(t *testing.T) {
 	}
 }
 
+// TestConnectedDevicesCancelledCommandIsNotSourceFailure checks that a
+// command that the cancellation stopped is not a source failure (R12): no
+// system_profiler source_errors entry and no collection_error record.
+func TestConnectedDevicesCancelledCommandIsNotSourceFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := stubConnectedDevices(t, nil, nil, nil, errors.New("skip"))
+	m.systemProfilerRunner = func(context.Context, string, time.Duration) ([]byte, []byte, error) {
+		cancel()
+		return nil, nil, errors.Join(errors.New("system_profiler SPDisplaysDataType: signal: killed"), context.Canceled)
+	}
+
+	recs, err := collectConnectedDevices(t, ctx, m)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got := cdRecordsByKind(recs, collection.ErrorRecordKind); len(got) != 0 {
+		t.Errorf("collection_error records = %v, want none for a cancelled command", got)
+	}
+	status := cdStatus(t, recs)
+	if errs, _ := status.Data["source_errors"].(map[string]string); errs["system_profiler"] != "" {
+		t.Errorf("source_errors = %v, want no system_profiler entry", errs)
+	}
+	if status.Data["termination"] != collection.TerminationCancelled {
+		t.Errorf("termination = %v, want cancelled", status.Data["termination"])
+	}
+}
+
 // TestConnectedDevicesAudioGroupFields: child audio devices carry the parent
 // group context so no group-level field is lost.
 func TestConnectedDevicesAudioGroupFields(t *testing.T) {
@@ -2762,12 +2806,12 @@ func TestConnectedDevicesCombinedFocusedSource(t *testing.T) {
 		t.Errorf("malformed_entry source_path = %q, want the combined command form", got)
 	}
 	status := cdStatus(t, recs)
-	if status.Data["device_log_source_combined"] != true || status.Data["device_log_source_lines_read"] != 1 || status.Data["device_log_source_malformed"] != 1 {
+	if status.Data["device_log_source_combined"] != true || status.Data["source_lines_read"] != 1 || status.Data["source_malformed"] != 1 {
 		t.Errorf("status combined/source lines/source malformed = %v/%v/%v, want true/1/1",
-			status.Data["device_log_source_combined"], status.Data["device_log_source_lines_read"], status.Data["device_log_source_malformed"])
+			status.Data["device_log_source_combined"], status.Data["source_lines_read"], status.Data["source_malformed"])
 	}
-	if got, ok := status.Data["device_log_query_scope"]; ok {
-		t.Errorf("device_log_query_scope = %v, want omitted for a combined source", got)
+	if got := status.Data["query_scope"]; got != "connected_devices,sudo_commands" {
+		t.Errorf("query_scope = %v, want both interests of the combined source", got)
 	}
 }
 
@@ -2792,7 +2836,7 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 		if status.Data["records_emitted"] != len(recs)-1 {
 			t.Errorf("records_emitted = %v, want %d", status.Data["records_emitted"], len(recs)-1)
 		}
-		if got := status.Data["partial_records_emitted"]; got != 0 {
+		if got := status.Data["evidence_partial_emitted"]; got != 0 {
 			t.Errorf("partial_records_emitted = %v on a clean run, want 0", got)
 		}
 	})
@@ -2808,15 +2852,15 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 			t.Fatalf("collect: %v", err)
 		}
 		status := cdStatus(t, recs)
-		if status.Data["device_log_stderr_truncated"] != true || status.Data["termination"] != "completed" || status.Data["partial"] != true {
+		if status.Data["stderr_truncated"] != true || status.Data["termination"] != "completed" || status.Data["partial"] != true {
 			t.Errorf("stderr_truncated/termination/partial = %v/%v/%v, want true/completed/true",
-				status.Data["device_log_stderr_truncated"], status.Data["termination"], status.Data["partial"])
+				status.Data["stderr_truncated"], status.Data["termination"], status.Data["partial"])
 		}
 	})
-	// A plist branch with an unexpected shape is a surfaced failure: the
-	// module could not emit its structured records (OUT-4), so it alone
-	// makes the run partial even when every raw value is kept.
-	t.Run("malformed plist branch marks partial", func(t *testing.T) {
+	// A plist branch with an unexpected shape keeps its complete raw value
+	// in a malformed_entry record, so it is a neutral count and does not
+	// make the run partial (R4).
+	t.Run("malformed plist branch with the raw value is not partial", func(t *testing.T) {
 		// Clean fixtures, with only the displays entry malformed: the malformed
 		// branch is the sole partial cause.
 		sp := make(map[string][]byte, len(cdFixtures))
@@ -2830,11 +2874,11 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 			t.Fatalf("collect: %v", err)
 		}
 		status := cdStatus(t, recs)
-		if status.Data["entries_skipped"] != 1 {
-			t.Errorf("entries_skipped = %v, want 1", status.Data["entries_skipped"])
+		if status.Data["malformed_emitted"] != 1 {
+			t.Errorf("malformed_emitted = %v, want 1", status.Data["malformed_emitted"])
 		}
-		if status.Data["termination"] != "completed" || status.Data["partial"] != true {
-			t.Errorf("termination/partial = %v/%v, want completed/true", status.Data["termination"], status.Data["partial"])
+		if status.Data["termination"] != "completed" || status.Data["partial"] != false {
+			t.Errorf("termination/partial = %v/%v, want completed/false", status.Data["termination"], status.Data["partial"])
 		}
 	})
 	oversizedEvent, err := json.Marshal(map[string]any{
@@ -2846,18 +2890,20 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal oversized device-log event: %v", err)
 	}
-	// Each line yields one record with evidence_partial: true and nothing else
-	// fails, so that record alone must make the run partial.
+	// A cut line or event yields one record with evidence_partial: true and
+	// nothing else fails, so that record alone must make the run partial. A
+	// malformed line that keeps its complete raw bytes is not partial (R4).
 	for _, tc := range []struct {
-		name    string
-		line    string
-		wantRaw string // a malformed line whose raw bytes must stay in its record
+		name        string
+		line        string
+		wantRaw     string // a malformed line whose raw bytes must stay in its record
+		wantPartial bool
 	}{
-		{name: "truncated log line", line: strings.Repeat("x", testMaxUnifiedLogLineBytes+1)},
+		{name: "truncated log line", line: strings.Repeat("x", testMaxUnifiedLogLineBytes+1), wantPartial: true},
 		{name: "undecodable log line below cap", line: `{"eventMessage":`, wantRaw: `{"eventMessage":`},
-		{name: "oversized device-log event", line: string(oversizedEvent)},
+		{name: "oversized device-log event", line: string(oversizedEvent), wantPartial: true},
 	} {
-		t.Run(tc.name+" marks partial", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, tc.line, collection.UnifiedLogSummary{}, nil)
 			recs, err := collectConnectedDevices(t, t.Context(), cleanProfiler(), handle)
 			if err != nil {
@@ -2865,14 +2911,21 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 			}
 			if tc.wantRaw != "" {
 				malformed := cdRecordsByKind(recs, "malformed_entry")
-				if len(malformed) != 1 || malformed[0].Data["raw"] != tc.wantRaw || malformed[0].Data["evidence_partial"] != true {
-					t.Fatalf("malformed_entry = %v, want one record keeping the raw line", malformed)
+				if len(malformed) != 1 || malformed[0].Data["raw"] != tc.wantRaw || malformed[0].Data["evidence_partial"] != nil {
+					t.Fatalf("malformed_entry = %v, want one record keeping the raw line without evidence_partial", malformed)
 				}
 			}
 			status := cdStatus(t, recs)
-			if status.Data["termination"] != "completed" || status.Data["partial"] != true || status.Data["partial_records_emitted"] != 1 {
-				t.Errorf("termination/partial/partial_records_emitted = %v/%v/%v, want completed/true/1",
-					status.Data["termination"], status.Data["partial"], status.Data["partial_records_emitted"])
+			wantCount := 0
+			if tc.wantPartial {
+				wantCount = 1
+			}
+			if status.Data["termination"] != "completed" || status.Data["partial"] != tc.wantPartial || status.Data["evidence_partial_emitted"] != wantCount {
+				t.Errorf("termination/partial/evidence_partial_emitted = %v/%v/%v, want completed/%v/%d",
+					status.Data["termination"], status.Data["partial"], status.Data["evidence_partial_emitted"], tc.wantPartial, wantCount)
+			}
+			if err := statustest.Validate(recs); err != nil {
+				t.Errorf("Validate: %v", err)
 			}
 		})
 	}
@@ -3006,7 +3059,9 @@ func TestConnectedDevicesMalformedLineLargeIsChunked(t *testing.T) {
 		}
 	}
 	data := malformed[0].Data
-	if data["evidence_partial"] != true || data["evidence_chunked"] != true || data["evidence_id"] == nil {
+	// The chunks keep every raw byte, so the parent is not partial
+	// evidence (R4).
+	if data["evidence_partial"] != nil || data["evidence_chunked"] != true || data["evidence_id"] == nil {
 		t.Fatalf("parent missing evidence keys: %v", data)
 	}
 	for _, key := range []string{"raw_base64", "raw", "raw_truncated"} {
@@ -3032,7 +3087,7 @@ func TestConnectedDevicesMalformedLineShortStaysInline(t *testing.T) {
 		t.Fatalf("want one inline malformed_entry and no chunks, got %d / %d", len(malformed), len(cdRecordsByKind(recs, "evidence_chunk")))
 	}
 	data := malformed[0].Data
-	if data["raw"] != string(raw) || data["raw_sha1"] != sha1Hex(raw) || data["raw_original_length"] != len(raw) || data["evidence_partial"] != true {
+	if data["raw"] != string(raw) || data["raw_sha1"] != sha1Hex(raw) || data["raw_original_length"] != len(raw) || data["evidence_partial"] != nil {
 		t.Fatalf("inline raw keys wrong: %v", data)
 	}
 	if b, _ := base64.StdEncoding.DecodeString(fmt.Sprint(data["raw_base64"])); string(b) != string(raw) {
@@ -3064,8 +3119,8 @@ func TestConnectedDevicesSurfacesHomeDiscovery(t *testing.T) {
 			name:             "dscl failure",
 			issues:           []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "exit status 1"}},
 			wantPartial:      true,
-			wantSourceErrors: map[string]string{"dscl": "exit status 1"},
-			wantErrors:       []map[string]any{{"source": "dscl", "kind": "exec", "error": "exit status 1"}},
+			wantSourceErrors: map[string]string{"dscl": "exec: exit status 1"},
+			wantErrors:       []map[string]any{{"source": "dscl", "error": "exec: exit status 1"}},
 		},
 		{
 			name:             "users directory failure",
@@ -3123,7 +3178,7 @@ func TestConnectedDevicesSurfacesHomeDiscovery(t *testing.T) {
 				t.Errorf("discovery collection_error records = %v, want %v", discoveryErrors, tc.wantErrors)
 			}
 			status := cdStatus(t, recs)
-			if got := status.Data["display_history_homes_skipped"]; got != tc.homesSkipped {
+			if got := status.Data["display_history_homes_excluded"]; got != tc.homesSkipped {
 				t.Errorf("display_history_homes_skipped = %v, want %d", got, tc.homesSkipped)
 			}
 			if got := status.Data["partial"]; got != tc.wantPartial {
@@ -3135,8 +3190,8 @@ func TestConnectedDevicesSurfacesHomeDiscovery(t *testing.T) {
 			if got, _ := status.Data["source_issues"].([]map[string]any); !reflect.DeepEqual(got, tc.wantSourceIssues) {
 				t.Errorf("source_issues = %v, want %v", got, tc.wantSourceIssues)
 			}
-			if status.Data["accounts_skipped"] != tc.wantAccounts || status.Data["homes_skipped"] != tc.wantHomes {
-				t.Errorf("accounts_skipped/homes_skipped = %v/%v, want %d/%d", status.Data["accounts_skipped"], status.Data["homes_skipped"], tc.wantAccounts, tc.wantHomes)
+			if status.Data["accounts_excluded"] != tc.wantAccounts || status.Data["homes_excluded"] != tc.wantHomes {
+				t.Errorf("accounts_skipped/homes_skipped = %v/%v, want %d/%d", status.Data["accounts_excluded"], status.Data["homes_excluded"], tc.wantAccounts, tc.wantHomes)
 			}
 		})
 	}
@@ -3162,12 +3217,151 @@ func TestConnectedDevicesCancelledHomeDiscovery(t *testing.T) {
 		}
 	}
 	status := cdStatus(t, recs)
-	for _, key := range []string{"accounts_skipped", "homes_skipped", "display_history_homes_skipped"} {
+	for _, key := range []string{"accounts_excluded", "homes_excluded", "display_history_homes_excluded"} {
 		if got, ok := status.Data[key]; ok {
 			t.Errorf("%s = %v, want absent: discovery did not finish", key, got)
 		}
 	}
 	if sourceErrors, _ := status.Data["source_errors"].(map[string]string); sourceErrors["dscl"] != "" {
 		t.Errorf("source_errors = %v, want no dscl entry", sourceErrors)
+	}
+}
+
+// cdHasSourceFailure reports whether recs hold a collection_error record for
+// source.
+func cdHasSourceFailure(recs []types.Record, source string) bool {
+	for _, rec := range cdRecordsByKind(recs, collection.ErrorRecordKind) {
+		if rec.Data["source"] == source {
+			return true
+		}
+	}
+	return false
+}
+
+// cdSourceEvidence returns the source_evidence record for source.
+func cdSourceEvidence(recs []types.Record, source string) (types.Record, bool) {
+	for _, rec := range cdRecordsByKind(recs, "source_evidence") {
+		if rec.Data["source"] == source {
+			return rec, true
+		}
+	}
+	return types.Record{Data: map[string]any{}}, false
+}
+
+// TestConnectedDevicesCommandStderrIsKeptInFull checks R17: the stderr of
+// system_profiler and ioreg is kept in full in the status, on success and on
+// failure. The stderr of a run that succeeded also gives stderr issues.
+func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
+	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
+	m.systemProfilerRunner = func(_ context.Context, dataType string, _ time.Duration) ([]byte, []byte, error) {
+		if out, ok := cdFixtures[dataType]; ok && dataType == spDisplaysType {
+			return out, []byte("profiler note\n"), nil
+		}
+		return nil, nil, errors.New("skip")
+	}
+	bigStderr := strings.Repeat("e", maxInlineErrorRawBytes+100)
+	m.ioregRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
+		return nil, []byte(bigStderr), errors.New("ioreg: exit status 1")
+	}
+	recs, err := collectConnectedDevices(t, t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := cdStatus(t, recs)
+	sp, _ := status.Data["system_profiler_stderr"].(map[string]string)
+	if sp[spDisplaysType] != "profiler note\n" {
+		t.Errorf("system_profiler_stderr = %#v, want the displays stderr", status.Data["system_profiler_stderr"])
+	}
+	if status.Data["ioreg_stderr"] != bigStderr {
+		got, _ := status.Data["ioreg_stderr"].(string)
+		t.Errorf("ioreg_stderr length = %d, want %d (no cut)", len(got), len(bigStderr))
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	found := false
+	for _, issue := range issues {
+		if issue["kind"] == "stderr" && issue["path"] == "system_profiler -json "+spDisplaysType && issue["error"] == "profiler note" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("source_issues = %#v, want a stderr issue for system_profiler", issues)
+	}
+}
+
+// TestConnectedDevicesDefaultRunnersKeepFullStderr checks that the default
+// runners do not cut stderr.
+func TestConnectedDevicesDefaultRunnersKeepFullStderr(t *testing.T) {
+	size := maxInlineErrorRawBytes + 100
+	script := filepath.Join(t.TempDir(), "fake")
+	body := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' e >&2\nexit 1\n", size)
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldSP, oldIoreg := connectedDevicesSystemProfilerPath, connectedDevicesIoregPath
+	connectedDevicesSystemProfilerPath, connectedDevicesIoregPath = script, script
+	t.Cleanup(func() { connectedDevicesSystemProfilerPath, connectedDevicesIoregPath = oldSP, oldIoreg })
+
+	_, spStderr, err := defaultSystemProfilerRunner(t.Context(), spDisplaysType, 10*time.Second)
+	if err == nil || len(spStderr) != size {
+		t.Errorf("system_profiler stderr length = %d, err = %v; want %d and an error", len(spStderr), err, size)
+	}
+	_, ioregStderr, err := defaultIoregRunner(t.Context(), 10*time.Second)
+	if err == nil || len(ioregStderr) != size {
+		t.Errorf("ioreg stderr length = %d, err = %v; want %d and an error", len(ioregStderr), err, size)
+	}
+}
+
+// emptyConnectedDevices returns a module whose live sources report no
+// device and whose display history has no file.
+func emptyConnectedDevices(t *testing.T) connectedDevicesModule {
+	t.Helper()
+	spOut := map[string][]byte{
+		spDisplaysType:    []byte(`{"SPDisplaysDataType":[]}`),
+		spAudioType:       []byte(`{"SPAudioDataType":[]}`),
+		spThunderboltType: []byte(`{"SPThunderboltDataType":[]}`),
+	}
+	ioregOut := []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`)
+	return stubConnectedDevices(t, spOut, nil, ioregOut, nil)
+}
+
+// connectedDevicesStatusRun returns a Run with an empty shared Unified Log
+// handle for the module.
+func connectedDevicesStatusRun(t *testing.T, m connectedDevicesModule) *collection.Run {
+	t.Helper()
+	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{connectedDevicesModuleName: m.Plan()})
+	if err != nil {
+		t.Fatalf("WithModulePlans: %v", err)
+	}
+	streams, err := collection.WithUnifiedLogHandles(map[string]collection.UnifiedLogHandle{
+		connectedDevicesModuleName: emptyUnifiedLogHandle(),
+	})
+	if err != nil {
+		t.Fatalf("WithUnifiedLogHandles: %v", err)
+	}
+	return collection.NewRun(collection.NewSnapshot("test", time.Date(2026, 7, 3, 13, 8, 13, 0, time.UTC), "test-host"), plans, streams)
+}
+
+func TestConnectedDevicesStatusContract(t *testing.T) {
+	m := emptyConnectedDevices(t)
+	status := statustest.Completed(t, "connected_devices", m, connectedDevicesStatusRun(t, m))
+	if status.Data["partial"] != false {
+		t.Errorf("empty run partial = %v, want false (status %#v)", status.Data["partial"], status.Data)
+	}
+	statustest.SinkFailure(t, m, connectedDevicesStatusRun(t, m), 1)
+}
+
+// cdTestStats returns stats with a status that appends every record to
+// recs. A test that calls a collect step directly needs the status for a
+// failed source or an item error.
+func cdTestStats(recs *[]types.Record) *connectedDevicesStats {
+	return &connectedDevicesStats{
+		audioFilteredByScope: map[string]int{},
+		st: collection.NewStatus(collection.StatusEnvelope{
+			Module:   connectedDevicesModuleName,
+			Category: connectedDevicesCategory,
+		}, func(r types.Record) error {
+			*recs = append(*recs, r)
+			return nil
+		}),
 	}
 }

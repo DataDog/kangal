@@ -1,13 +1,10 @@
----
-alpha: true
----
 # TAL Apps Relaunch
 
 **Category**: System<br>
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-09
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -17,9 +14,9 @@ The ByHost login-window plist can list applications to reopen after logout or re
 
 ### What Kangal collects
 
-Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A discovery failure can look like zero matches.[^source]
+Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A ByHost directory that Kangal cannot list is a failed source, not zero matches.[^source]
 
-User homes come from [shared home discovery](../ARCHITECTURE.md#home-discovery). Kangal continues with available homes when a discovery source fails. This module has no status record, so it does not report other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -27,21 +24,41 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One source plist, including a failed read or malformed relaunch array.
+One source plist, including a failed read or malformed relaunch array. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A plist larger than 4 MiB keeps its first 4 MiB there. A record that lost evidence has `data.evidence_partial`.
 
 ### `entry`
 
-One array member, including a malformed member with its source value. There is no terminal status record.
+One array member, including a malformed member with its source value.
 
 ### `collection_error`
 
-A home-discovery source failed. Kangal emits one record for each failed source. `data.source` is `dscl` or `/Users`, and `data.error` gives the failure text. A `dscl` record also has `data.kind`. A `/Users` record also has `data.path`.
+A source failed. Kangal emits one record for each failed source. `data.source` is `dscl`, `/Users`, or the ByHost directory of a home that Kangal cannot list. `data.error` gives the failure text as `<stage>: <error>`. Records other than `dscl` also have `data.path`.
 
-The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `source`, `error`, and `kind` or `path`. In the field reference, "Always" means on every `file` and `entry` record.
+The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): its `data` has only `record_kind`, `source`, `error` and an optional `path`.
+
+### `excluded_entry`
+
+One record for each home without a `Library/Preferences/ByHost` directory. No evidence is missing. `data.path` gives the directory, and `data.reason` is `absent`. The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `path` and `reason`.
+
+### `collection_status`
+
+The last record of the run. It uses the [standard status record](../output/status-record.md). This module adds:
+
+- `homes_count`: the number of discovered homes.
+- `byhost_directories_excluded`: homes without a `Library/Preferences/ByHost` directory. Each one is also an `excluded_entry` record.
+- `files_emitted`: `file` records.
+- `entries_emitted`: `entry` records, malformed members included.
+- `malformed_entries_emitted`: `entry` records for a member that is not a dictionary. The record keeps the source value, so this counter does not set `partial`.
+- `plist_errors`: `file` records with `plist_error` and `evidence_partial`. Each one is also a `plist` issue in `source_issues`.
+- `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
+- `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
+- `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+
+In the field reference, "Always" means on every `file` and `entry` record.
 
 ## Data formatting
 
-File times are UTC RFC3339Nano strings. `mode` is an octal permission string.
+`data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
 `data.entry` and `data.other_top_level` keep unknown source keys. Nested plist
 bytes become bare base64 strings. Dates become bare RFC3339 strings. The output
 has no source-type tag for these values. Ordinary text can look like base64 or
@@ -53,19 +70,19 @@ a date. Do not identify bytes or dates from their appearance alone.[^source]
 
 **Source:** Source plist `Lstat` modification time
 
-Source plist modification time after successful `Lstat`. It is a file-change time, not a verified logout time. Failed `Lstat` emits `0001-01-01T00:00:00Z`. A `collection_error` record uses the collection time.
+Source plist modification time after successful `Lstat`. It is a file-change time, not a verified logout time. Failed `Lstat` emits `0001-01-01T00:00:00Z`. A `collection_error` or `excluded_entry` record uses the collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived — plist metadata result
 
-`file modification time`, or `unknown (lstat failed)`. `collection status at collection time` on `collection_error` records.
+`file modification time`, or `unknown (lstat failed)`. `collection_time (source error)` on `collection_error` records. `collection_time (excluded entry)` on `excluded_entry` records. `collection_time (status record)` on the `collection_status` record.
 
 ### `source_path`
 
 **Source:** Source ByHost plist path
 
-Source ByHost plist path. Always. A `collection_error` record has `dscl` or `/Users`.
+Source ByHost plist path. Always. A `collection_error` record has the path of the failed source, or is empty for `dscl`. An `excluded_entry` record has its `data.path`.
 
 ### `username`
 
@@ -77,33 +94,27 @@ One exception is the home of the user that runs Kangal. That home keeps the acco
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error` records.
+A `file` record after a failed `Lstat` also has this name. Kangal does not use the file owner. The owner is in `data.file`. Empty on `collection_error`, `excluded_entry` and `collection_status` records.
 
 ### `data.record_kind`
 
 **Source:** ByHost login-window plist or its collection result
 
-`file`, `entry`, or `collection_error`. Always, on every record.
+`file`, `entry`, `collection_error`, `excluded_entry`, or `collection_status`. Always, on every record.
 
 ### `data.source`
 
 **Source:** Kangal derivation
 
-The failed source: `dscl` (the directory service) or `/Users` (the listing of `/Users`). Included only on `collection_error` records.
+The failed source: `dscl` (the directory service), `/Users` (the listing of `/Users`), or the path of a ByHost directory that Kangal cannot list. Included only on `collection_error` records.
 
 ### `data.error`
 
 **Source:** Kangal derivation
 
-The failure text of the failed source. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a ByHost directory, the stage is `list`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
 
 The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
-
-### `data.kind`
-
-**Source:** Kangal derivation
-
-How `dscl` failed: `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). Included only on `collection_error` records for `dscl`.
 
 ### `data.source_type`
 
@@ -127,7 +138,7 @@ Filename suffix. Always, possibly empty. No host-UUID validation.
 
 **Source:** ByHost login-window plist or its collection result
 
-Source file metadata. Always. Failed stat has only path and hostname.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source plist. Always. When the `lstat` fails, the object has source `not_observed`.
 
 ### `data.entry_count`
 
@@ -141,11 +152,35 @@ Array member count. Always on file records. Zero also covers a missing key or a 
 
 Stat, integrity, size, read, decode, or array-type diagnostic. Only on failure.
 
+### `data.plist_raw_base64`
+
+**Source:** ByHost login-window plist bytes
+
+All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A plist larger than the read limit of 4 MiB also has this field: it then holds the first 4 MiB of the plist, which Kangal does not decode. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+
+### `data.plist_raw_sha1`, `data.plist_raw_original_length`, `data.plist_raw_file_size` and `data.plist_raw_truncated`
+
+**Source:** Kangal derivation
+
+Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
+
+### `data.skip_reason`
+
+**Source:** Kangal derivation
+
+Why Kangal kept only a prefix of the plist. It gives the read limit of 4 MiB. Only on a `file` record of a plist larger than the read limit. A read that stops after some bytes also sets `plist_raw_truncated`, but it does not set `skip_reason`: `plist_error` then gives the read error.
+
+### `data.evidence_partial`
+
+**Source:** Kangal derivation
+
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+
 ### `data.integrity_issues`
 
 **Source:** ByHost login-window plist or its collection result
 
-`symbolic_link` or `non_regular_file`. Only when the initial integrity gate rejects the path.
+`symbolic_link`, `non_regular_file` or `opened_file_mismatch`. Only when the integrity gate rejects the path. Kangal reads a plist as `btm_login_items` reads a store: it opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, and checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`, so a prefix kept after a read error comes from that file. A replacement after the first `Lstat` gives `opened_file_mismatch`, because the `file` metadata is of the earlier file. A replacement is a plist that becomes a symbolic link or another file, or a symbolic link that another symbolic link replaces, also while Kangal reads the link target. Then the record keeps no bytes.
 
 ### `data.other_top_level`
 
@@ -163,7 +198,13 @@ Source `BundleID`. Only when a nonempty string.
 
 **Source:** Source entry — `Path`
 
-Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users`, the path `/Users`.
+Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source. On an `excluded_entry` record, the ByHost directory that does not exist.
+
+### `data.reason`
+
+**Source:** Kangal derivation
+
+Why Kangal excluded the path: `absent` (the ByHost directory does not exist). Included only on `excluded_entry` records.
 
 ### `data.hide`
 
@@ -232,77 +273,11 @@ Non-dictionary member diagnostic. Only malformed members.
 
 Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed members.
 
-### `data.file.path`
-
-**Source:** Plist-path metadata
-
-Path of the observed file. Included even when stat fails.
-
-### `data.file.hostname`
-
-**Source:** Plist-path metadata
-
-Host name for the metadata observation. Included even when stat fails.
-
-### `data.file.mode`
+### `data.file.symlink_target` and `data.file.symlink_target_error`
 
 **Source:** Plist-path `Lstat` and owner lookup
 
-Octal permission bits. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.size`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-File size in bytes. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.uid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner user ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.gid`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Numeric file-owner group ID. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_user`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner account name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.owner_group`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Resolved file-owner group name. Empty when lookup fails. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.mod_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC RFC3339Nano modification time. After successful stat. Included when `stat` returns no error. A failed stat supplies only path and hostname.
-
-### `data.file.birth_time`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-UTC creation time. Only when available.
-
-### `data.file.sha1`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-SHA-1 of raw plist bytes. Only after the decoder returns raw bytes without an error. A decode error prevents this field, even after a read. A later TAL-array type error can have a hash.
-
-### `data.file.symlink_target`
-
-**Source:** Plist-path `Lstat` and owner lookup
-
-Only after a successful, nonempty `Readlink` result. The module does not read symlink content.
+Only for a plist path that is a symbolic link (`object_type` is `symlink`). `symlink_target` is the link target from `Readlink`. When `Readlink` fails, `symlink_target_error` gives the error. When the path is not the same symbolic link after `Readlink`, `symlink_target` is `null`, `symlink_target_error` is `"changed after lstat"` and the record has `integrity_issues: ["opened_file_mismatch"]`. The module does not read symlink content.
 
 ## Retention period
 
@@ -340,15 +315,29 @@ path needs investigation. It does not show maliciousness.
     "entry_count": 2,
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
   }
 }
@@ -387,16 +376,63 @@ path needs investigation. It does not show maliciousness.
     },
     "file": {
       "path": "/Users/john.doe/Library/Preferences/ByHost/com.apple.loginwindow.AABBCCDD-1234-5678-ABCD-AABBCCDDEE00.plist",
-      "mode": "0600",
-      "size": 512,
-      "mod_time": "2026-06-03T22:15:42.123456789Z",
-      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "source": "lstat",
+      "object_type": "regular",
+      "mode": 33152,
+      "access_mask": 384,
       "uid": 501,
       "gid": 20,
       "owner_user": "john.doe",
       "owner_group": "staff",
-      "hostname": "john-mac"
+      "device": 16777231,
+      "inode": 147646321,
+      "link_count": 1,
+      "logical_size": 512,
+      "flags": 0,
+      "stat_generation": 0,
+      "write_generation": null,
+      "modified_time": "2026-06-03T22:15:42.123456789Z",
+      "modified_time_raw": "1780524942.123456789",
+      "changed_time": "2026-06-03T22:15:42.123456789Z",
+      "changed_time_raw": "1780524942.123456789",
+      "accessed_time": "2026-06-03T22:15:42.123456789Z",
+      "accessed_time_raw": "1780524942.123456789",
+      "birth_time": "2026-06-03T22:15:42.123456789Z",
+      "birth_time_raw": "1780524942.123456789"
     }
+  }
+}
+```
+
+### Status record
+
+```json
+{
+  "module": "tal_apps_relaunch",
+  "category": "system",
+  "hostname": "john-mac",
+  "username": "",
+  "collected": "2026-06-04T11:30:00.000000000Z",
+  "event_time": "2026-06-04T11:30:00.000000000Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": false,
+    "records_emitted": 4,
+    "homes_count": 2,
+    "byhost_directories_excluded": 1,
+    "files_emitted": 1,
+    "entries_emitted": 2,
+    "malformed_entries_emitted": 0,
+    "plist_errors": 0,
+    "plist_unparsed_count": 0,
+    "accounts_excluded": 0,
+    "homes_excluded": 0,
+    "evidence_partial_emitted": 0,
+    "source_issue_count": 0
   }
 }
 ```

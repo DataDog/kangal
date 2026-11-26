@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -103,12 +104,25 @@ func unifiedLogItems(t *testing.T, stdout string) []collection.UnifiedLogItem {
 	return items
 }
 
+// statusIssues returns the source_issues entries of kind from a status record.
+func statusIssues(t *testing.T, status types.Record, kind string) []map[string]any {
+	t.Helper()
+	raw, _ := status.Data["source_issues"].([]map[string]any)
+	var out []map[string]any
+	for _, issue := range raw {
+		if issue["kind"] == kind {
+			out = append(out, issue)
+		}
+	}
+	return out
+}
+
 // splitRecords separates the single status record from per-entry records.
 func splitRecords(t *testing.T, recs []types.Record) (status types.Record, entries []types.Record) {
 	t.Helper()
 	var statusCount int
 	for _, r := range recs {
-		if r.Data["record_kind"] == recordKindStatus {
+		if r.Data["record_kind"] == collection.StatusRecordKind {
 			status = r
 			statusCount++
 			continue
@@ -207,14 +221,14 @@ func TestStreamHappyPath(t *testing.T) {
 	}
 
 	// Status counters.
-	if got := status.Data["entries"]; got != 2 {
-		t.Errorf("status entries = %v, want 2", got)
+	if got := status.Data["entries_emitted"]; got != 2 {
+		t.Errorf("status entries_emitted = %v, want 2", got)
 	}
-	if got := status.Data["lines_read"]; got != 2 {
-		t.Errorf("status lines_read = %v, want 2", got)
+	if got := status.Data["lines_read_count"]; got != 2 {
+		t.Errorf("status lines_read_count = %v, want 2", got)
 	}
-	if got := status.Data["parse_errors"]; got != 0 {
-		t.Errorf("status parse_errors = %v, want 0", got)
+	if got := status.Data["malformed_emitted"]; got != 0 {
+		t.Errorf("status malformed_emitted = %v, want 0", got)
 	}
 
 	// First entry: all fields preserved, event time parsed, big ints intact.
@@ -258,8 +272,15 @@ this is not json
 	if len(entries) != 3 {
 		t.Fatalf("expected 3 entry records (2 good + 1 raw), got %d", len(entries))
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	// The raw record keeps the full line, so no evidence is missing (R4).
+	if got := status.Data["malformed_emitted"]; got != 1 {
+		t.Errorf("status malformed_emitted = %v, want 1", got)
+	}
+	if got := status.Data["malformed_truncated_skipped"]; got != 0 {
+		t.Errorf("status malformed_truncated_skipped = %v, want 0", got)
+	}
+	if got := status.Data["partial"]; got != false {
+		t.Errorf("status partial = %v, want false: the raw line is kept", got)
 	}
 
 	var raw *types.Record
@@ -342,8 +363,21 @@ func TestStreamTruncatedMalformedLinePreservesBoundedEvidence(t *testing.T) {
 	if got := data["raw_original_sha1"]; got != originalSHA1 {
 		t.Errorf("raw_original_sha1 = %v, want %q", got, originalSHA1)
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	if got := data["evidence_partial"]; got != true {
+		t.Errorf("evidence_partial = %v, want true: only a prefix is kept", got)
+	}
+	// Only a prefix of the line is kept, so evidence is missing (R4).
+	if got := status.Data["malformed_truncated_skipped"]; got != 1 {
+		t.Errorf("status malformed_truncated_skipped = %v, want 1", got)
+	}
+	if got := status.Data["malformed_emitted"]; got != 0 {
+		t.Errorf("status malformed_emitted = %v, want 0", got)
+	}
+	if got := status.Data["evidence_partial_emitted"]; got != 1 {
+		t.Errorf("status evidence_partial_emitted = %v, want 1", got)
+	}
+	if got := status.Data["partial"]; got != true {
+		t.Errorf("status partial = %v, want true", got)
 	}
 }
 
@@ -356,14 +390,14 @@ func TestStreamRejectsPartialNDJSONLine(t *testing.T) {
 	recs := collectWith(t, handle)
 	status, entries := splitRecords(t, recs)
 
-	if got := status.Data["lines_read"]; got != 2 {
-		t.Errorf("status lines_read = %v, want 2", got)
+	if got := status.Data["lines_read_count"]; got != 2 {
+		t.Errorf("status lines_read_count = %v, want 2", got)
 	}
-	if got := status.Data["entries"]; got != 0 {
-		t.Errorf("status entries = %v, want 0 parsed entries", got)
+	if got := status.Data["entries_emitted"]; got != 0 {
+		t.Errorf("status entries_emitted = %v, want 0 parsed entries", got)
 	}
-	if got := status.Data["parse_errors"]; got != 2 {
-		t.Errorf("status parse_errors = %v, want 2", got)
+	if got := status.Data["malformed_emitted"]; got != 2 {
+		t.Errorf("status malformed_emitted = %v, want 2", got)
 	}
 	if len(entries) != 2 {
 		t.Fatalf("entry records = %d, want 2 raw parse-error records", len(entries))
@@ -395,11 +429,11 @@ func TestStreamRawFallbackPreservesWhitespace(t *testing.T) {
 	recs := collectWith(t, handle)
 	status, entries := splitRecords(t, recs)
 
-	if got := status.Data["lines_read"]; got != 1 {
-		t.Errorf("status lines_read = %v, want 1", got)
+	if got := status.Data["lines_read_count"]; got != 1 {
+		t.Errorf("status lines_read_count = %v, want 1", got)
 	}
-	if got := status.Data["parse_errors"]; got != 1 {
-		t.Errorf("status parse_errors = %v, want 1", got)
+	if got := status.Data["malformed_emitted"]; got != 1 {
+		t.Errorf("status malformed_emitted = %v, want 1", got)
 	}
 	if len(entries) != 1 {
 		t.Fatalf("entry records = %d, want 1 raw parse-error record", len(entries))
@@ -423,7 +457,7 @@ func TestStreamRawFallbackPreservesWhitespace(t *testing.T) {
 func TestStreamTrailerHandledAsCrossCheck(t *testing.T) {
 	// sampleNDJSON's two entries, followed by log's end-of-stream trailer.
 	out := sampleNDJSON + `{"finished":1,"count":2}` + "\n"
-	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{})
+	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{SourceReportedCount: 2, SourceCountSet: true})
 	recs := collectWith(t, handle)
 	status, entries := splitRecords(t, recs)
 
@@ -453,32 +487,42 @@ func TestStreamTrailerHandledAsCrossCheck(t *testing.T) {
 	}
 
 	// Status reflects the trailer and the matching cross-check (no mismatch).
-	if got := status.Data["entries"]; got != 2 {
-		t.Errorf("status entries = %v, want 2 (trailer excluded)", got)
+	if got := status.Data["entries_emitted"]; got != 2 {
+		t.Errorf("status entries_emitted = %v, want 2 (trailer excluded)", got)
 	}
-	if got := status.Data["stream_trailers"]; got != 1 {
-		t.Errorf("status stream_trailers = %v, want 1", got)
+	if got := status.Data["trailers_emitted"]; got != 1 {
+		t.Errorf("status trailers_emitted = %v, want 1", got)
 	}
-	if got := status.Data["log_reported_count"]; got != int64(2) {
-		t.Errorf("status log_reported_count = %v, want 2", got)
+	if got := status.Data["source_reported_count"]; got != int64(2) {
+		t.Errorf("status source_reported_count = %v, want 2", got)
 	}
-	if status.Data["count_mismatch"] != nil {
-		t.Errorf("unexpected count_mismatch: %v", status.Data["count_mismatch"])
+	if got := statusIssues(t, status, "count_mismatch"); len(got) != 0 {
+		t.Errorf("unexpected count_mismatch issue: %v", got)
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("status partial = %v, want false", status.Data["partial"])
 	}
 }
 
 func TestStreamTrailerCountMismatchFlagged(t *testing.T) {
 	// Trailer claims 5 but only 2 entries were emitted — must be surfaced.
 	out := sampleNDJSON + `{"finished":1,"count":5}` + "\n"
-	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{})
+	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{SourceReportedCount: 5, SourceCountSet: true})
 	recs := collectWith(t, handle)
 	status, _ := splitRecords(t, recs)
 
-	if status.Data["count_mismatch"] == nil {
-		t.Error("expected count_mismatch when log's reported count differs from parsed entries")
+	issues := statusIssues(t, status, "count_mismatch")
+	if len(issues) != 1 {
+		t.Fatalf("count_mismatch issues = %v, want 1 when log's reported count differs from parsed entries", status.Data["source_issues"])
 	}
-	if got := status.Data["log_reported_count"]; got != int64(5) {
-		t.Errorf("log_reported_count = %v, want 5", got)
+	if got, want := issues[0]["error"], "parsed 2 entries but log reported 5"; got != want {
+		t.Errorf("count_mismatch error = %v, want %q", got, want)
+	}
+	if got := status.Data["source_reported_count"]; got != int64(5) {
+		t.Errorf("source_reported_count = %v, want 5", got)
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("status partial = %v, want true", status.Data["partial"])
 	}
 }
 
@@ -486,19 +530,25 @@ func TestStreamTrailerCountUnparseablePreserved(t *testing.T) {
 	// A future macOS could emit count as a non-integer. The cross-check must be
 	// skipped, but the raw value preserved and surfaced — never silently dropped.
 	out := sampleNDJSON + `{"finished":1,"count":"lots"}` + "\n"
-	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{})
+	handle := fakeHandle(t, out, "", collection.UnifiedLogSummary{SourceCountRaw: "lots (string)"})
 	recs := collectWith(t, handle)
 	status, _ := splitRecords(t, recs)
 
-	if status.Data["log_reported_count"] != nil {
-		t.Errorf("log_reported_count should be absent when count is unparseable, got %v", status.Data["log_reported_count"])
+	if status.Data["source_reported_count"] != nil {
+		t.Errorf("source_reported_count should be absent when count is unparseable, got %v", status.Data["source_reported_count"])
 	}
-	if status.Data["count_mismatch"] != nil {
-		t.Errorf("count_mismatch should be absent when count is unparseable, got %v", status.Data["count_mismatch"])
+	if got := statusIssues(t, status, "count_mismatch"); len(got) != 0 {
+		t.Errorf("count_mismatch should be absent when count is unparseable, got %v", got)
 	}
-	raw, ok := status.Data["trailer_count_parse_error"].(string)
-	if !ok || !strings.Contains(raw, "lots") {
-		t.Errorf("trailer_count_parse_error = %v, want a string mentioning the raw value", status.Data["trailer_count_parse_error"])
+	issues := statusIssues(t, status, "reported_count_unparsed")
+	if len(issues) != 1 {
+		t.Fatalf("reported_count_unparsed issues = %v, want 1", status.Data["source_issues"])
+	}
+	if raw, _ := issues[0]["error"].(string); !strings.Contains(raw, "lots") {
+		t.Errorf("reported_count_unparsed error = %q, want a text with the raw value", raw)
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("status partial = %v, want false: the raw count is kept", status.Data["partial"])
 	}
 }
 
@@ -514,8 +564,11 @@ func TestStreamMissingTimestampUsesFallback(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("expected 3 entries, got %d", len(entries))
 	}
-	if got := status.Data["timestamp_unparsed"]; got != 3 {
-		t.Errorf("status timestamp_unparsed = %v, want 3", got)
+	if got := status.Data["timestamp_unparsed_count"]; got != 3 {
+		t.Errorf("status timestamp_unparsed_count = %v, want 3", got)
+	}
+	if status.Data["partial"] != false {
+		t.Errorf("status partial = %v, want false: the raw timestamps are kept", status.Data["partial"])
 	}
 	for _, e := range entries {
 		if e.EventTime.IsZero() {
@@ -531,7 +584,7 @@ func TestStreamMissingTimestampUsesFallback(t *testing.T) {
 	}
 }
 
-func TestStreamInaccessibleStoreEmitsWarning(t *testing.T) {
+func TestStreamInaccessibleStoreEmitsNote(t *testing.T) {
 	// Reproduces the no-permission case observed live: zero stdout, the failure
 	// only on stderr, exit 0.
 	stderr := "log: Could not open local log store: Operation not permitted"
@@ -542,14 +595,14 @@ func TestStreamInaccessibleStoreEmitsWarning(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected 0 entries, got %d", len(entries))
 	}
-	if got := status.Data["entries"]; got != 0 {
-		t.Errorf("status entries = %v, want 0", got)
+	if got := status.Data["entries_emitted"]; got != 0 {
+		t.Errorf("status entries_emitted = %v, want 0", got)
 	}
 	if status.Data["stderr"] != stderr {
 		t.Errorf("status stderr = %q, want %q", status.Data["stderr"], stderr)
 	}
-	if status.Data["warning"] == nil {
-		t.Error("expected a warning when zero entries collected with stderr present")
+	if status.Data["note"] == nil {
+		t.Error("expected a note when zero entries collected with stderr present")
 	}
 }
 
@@ -586,10 +639,10 @@ this is not json
 		"invocation":               testInvocation,
 		"query_scope":              "all",
 		"query_end":                end.UTC().Format(time.RFC3339Nano),
-		"lines_read":               3,
-		"entries":                  1,
-		"parse_errors":             1,
-		"stream_trailers":          1,
+		"lines_read_count":         3,
+		"entries_emitted":          1,
+		"malformed_emitted":        1,
+		"trailers_emitted":         1,
 		"source_lines_read":        4,
 		"source_entries":           1,
 		"source_malformed":         2,
@@ -631,8 +684,9 @@ func TestStreamWaitErrorAfterCleanReadIsRecordedInStatus(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 entries before wait failure, got %d", len(entries))
 	}
-	if got := status.Data["wait_error"]; got != waitError {
-		t.Errorf("status wait_error = %v, want %q", got, waitError)
+	assertSourceError(t, status, "unified_log", "wait: "+waitError)
+	if status.Data["termination"] != collection.TerminationCompleted || status.Data["partial"] != true {
+		t.Errorf("termination, partial = %v, %v; want completed, true", status.Data["termination"], status.Data["partial"])
 	}
 	if got := status.Data["stderr"]; got != stderr {
 		t.Errorf("status stderr = %q, want %q", got, stderr)
@@ -655,32 +709,27 @@ func TestStreamStartErrorSurfacedAndStatusEmitted(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected 0 entries on start failure, got %d", len(entries))
 	}
-	if got := status.Data["start_error"]; got != startError {
-		t.Errorf("start_error = %v, want %q", got, startError)
-	}
-	if status.Data["warning"] == nil {
-		t.Error("expected warning recorded in status on start failure")
+	assertSourceError(t, status, "unified_log", "start: "+startError)
+	if status.Data["note"] == nil {
+		t.Error("expected a note recorded in status on start failure")
 	}
 }
 
 func TestStreamPrepareAndReadErrorsAreDurableStatus(t *testing.T) {
 	tests := []struct {
-		name      string
-		summary   collection.UnifiedLogSummary
-		statusKey string
-		want      string
+		name    string
+		summary collection.UnifiedLogSummary
+		want    string
 	}{
 		{
-			name:      "prepare",
-			summary:   collection.UnifiedLogSummary{PrepareError: "subscription setup failed"},
-			statusKey: "prepare_error",
-			want:      "subscription setup failed",
+			name:    "prepare",
+			summary: collection.UnifiedLogSummary{PrepareError: "subscription setup failed"},
+			want:    "prepare: subscription setup failed",
 		},
 		{
-			name:      "read",
-			summary:   collection.UnifiedLogSummary{ReadError: "stdout read failed"},
-			statusKey: "read_error",
-			want:      "stdout read failed",
+			name:    "read",
+			summary: collection.UnifiedLogSummary{ReadError: "stdout read failed"},
+			want:    "read: stdout read failed",
 		},
 	}
 
@@ -691,11 +740,9 @@ func TestStreamPrepareAndReadErrorsAreDurableStatus(t *testing.T) {
 			if len(entries) != 0 {
 				t.Fatalf("entry records = %d, want 0", len(entries))
 			}
-			if got := status.Data[tt.statusKey]; got != tt.want {
-				t.Errorf("status %s = %v, want %q", tt.statusKey, got, tt.want)
-			}
-			if status.Data["warning"] == nil {
-				t.Error("status warning = nil, want warning for zero-entry source failure")
+			assertSourceError(t, status, "unified_log", tt.want)
+			if status.Data["note"] == nil {
+				t.Error("status note = nil, want a note for zero-entry source failure")
 			}
 		})
 	}
@@ -718,9 +765,10 @@ func TestStreamUnexpectedConsumeErrorPropagates(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("entry records = %d, want 0", len(entries))
 	}
-	if status.Data["record_kind"] != recordKindStatus {
-		t.Errorf("record_kind = %v, want %q", status.Data["record_kind"], recordKindStatus)
+	if status.Data["termination"] != collection.TerminationFailed {
+		t.Errorf("termination = %v, want failed", status.Data["termination"])
 	}
+	assertSourceError(t, status, "unified_log", "consume: "+sentinel.Error())
 }
 
 func TestStreamSharedHandleAccessErrorEmitsStatusAndReturnsError(t *testing.T) {
@@ -740,18 +788,31 @@ func TestStreamSharedHandleAccessErrorEmitsStatusAndReturnsError(t *testing.T) {
 		t.Fatalf("Stream() error = %q, want %q", got, want)
 	}
 	status, entries := splitRecords(t, recs)
-	if len(entries) != 0 {
-		t.Fatalf("non-status records = %d, want 0", len(entries))
+	if len(entries) != 1 {
+		t.Fatalf("non-status records = %d, want 1 collection_error record", len(entries))
 	}
-	if got := status.Data["acquisition_error"]; got != err.Error() {
-		t.Errorf("acquisition_error = %v, want %q", got, err.Error())
+	if got := entries[0].Data["record_kind"]; got != collection.ErrorRecordKind {
+		t.Errorf("record_kind = %v, want %q", got, collection.ErrorRecordKind)
 	}
-	if status.Data["warning"] == nil {
-		t.Error("warning = nil, want warning for failed handle acquisition")
+	if got := entries[0].Data["error"]; got != "acquire: "+err.Error() {
+		t.Errorf("collection_error error = %v, want %q", got, "acquire: "+err.Error())
+	}
+	if got := entries[0].Data["source"]; got != "unified_log" {
+		t.Errorf("collection_error source = %v, want unified_log", got)
+	}
+	if got := entries[0].Data["path"]; got != logStore {
+		t.Errorf("collection_error path = %v, want %s", got, logStore)
+	}
+	assertSourceError(t, status, "unified_log", "acquire: "+err.Error())
+	if status.Data["termination"] != collection.TerminationFailed {
+		t.Errorf("termination = %v, want failed", status.Data["termination"])
+	}
+	if status.Data["note"] == nil {
+		t.Error("note = nil, want a note for failed handle acquisition")
 	}
 }
 
-func TestStreamSharedHandleAccessErrorJoinsStatusCallbackError(t *testing.T) {
+func TestStreamSharedHandleAccessErrorReturnsCallbackError(t *testing.T) {
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{moduleName: module{}.Plan()})
 	if err != nil {
 		t.Fatalf("WithModulePlans() error = %v, want nil", err)
@@ -760,19 +821,16 @@ func TestStreamSharedHandleAccessErrorJoinsStatusCallbackError(t *testing.T) {
 	var callbackCalls int
 	err = module{}.Stream(t.Context(), collection.NewRun(unifiedLogTestSnapshot(), plans), func(rec types.Record) error {
 		callbackCalls++
-		if rec.Data["record_kind"] != recordKindStatus {
-			t.Fatalf("record_kind = %v, want %q", rec.Data["record_kind"], recordKindStatus)
+		if rec.Data["record_kind"] != collection.ErrorRecordKind {
+			t.Fatalf("record_kind = %v, want %q", rec.Data["record_kind"], collection.ErrorRecordKind)
 		}
 		return callbackErr
 	})
 	if !errors.Is(err, callbackErr) {
-		t.Fatalf("Stream() error = %v, want joined callback error", err)
-	}
-	if !strings.Contains(err.Error(), `shared Unified Log stream for module "unifiedlogs" is unavailable`) {
-		t.Fatalf("Stream() error = %v, want handle-access error", err)
+		t.Fatalf("Stream() error = %v, want the callback error", err)
 	}
 	if callbackCalls != 1 {
-		t.Fatalf("status callback calls = %d, want 1", callbackCalls)
+		t.Fatalf("callback calls = %d, want 1: no status record after a callback failure", callbackCalls)
 	}
 }
 
@@ -788,7 +846,7 @@ func TestStreamCallbackErrorPropagatesAndStops(t *testing.T) {
 		case recordKindEntry:
 			entryCalls++
 			return sentinel // stop on the first entry
-		case recordKindStatus:
+		case collection.StatusRecordKind:
 			statusSeen = true // let the provenance record through
 		}
 		return nil
@@ -879,6 +937,15 @@ func TestEntryEventTimeLayouts(t *testing.T) {
 	}
 }
 
+// assertSourceError checks one source_errors entry of a status record.
+func assertSourceError(t *testing.T, status types.Record, source, want string) {
+	t.Helper()
+	errs, _ := status.Data["source_errors"].(map[string]string)
+	if got := errs[source]; got != want {
+		t.Errorf("source_errors[%q] = %q, want %q (all: %v)", source, got, want, status.Data["source_errors"])
+	}
+}
+
 // assertExactNumber checks that data[key] decoded as a json.Number with the
 // exact digits want, distinguishing a wrong type from a wrong value.
 func assertExactNumber(t *testing.T, data map[string]any, key, want string) {
@@ -891,4 +958,15 @@ func assertExactNumber(t *testing.T, data map[string]any, key, want string) {
 	if got := n.String(); got != want {
 		t.Errorf("%s = %q, want %q", key, got, want)
 	}
+}
+
+func TestStatusContractUnifiedLogs(t *testing.T) {
+	t.Run("completed", func(t *testing.T) {
+		handle := fakeHandle(t, "", "", collection.UnifiedLogSummary{})
+		statustest.Completed(t, "unifiedlogs", module{}, newUnifiedLogTestRun(t, handle))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		handle := fakeHandle(t, "", "", collection.UnifiedLogSummary{})
+		statustest.SinkFailure(t, module{}, newUnifiedLogTestRun(t, handle), 1)
+	})
 }

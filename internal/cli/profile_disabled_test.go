@@ -10,6 +10,9 @@ import (
 	"testing"
 )
 
+// helpGoldenSuffix names the help golden files of this build.
+const helpGoldenSuffix = ""
+
 func TestProfilingFlagsUnavailableInNormalBuild(t *testing.T) {
 	for _, name := range []string{"cpuprofile", "memprofile", "blockprofile", "mutexprofile", "trace"} {
 		if flag := rootCmd.PersistentFlags().Lookup(name); flag != nil {

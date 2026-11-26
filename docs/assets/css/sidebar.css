@@ -11,8 +11,8 @@
 /* The theme's wide, offset fade covers links. Limit it to the scroll edge. */
 [data-slot="sidebar"] > .absolute.from-background {
   top: calc(var(--spacing) * 9);
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  width: 100%;
   height: calc(var(--spacing) * 2);
   background: linear-gradient(to bottom, var(--background), transparent);
   filter: none;
@@ -22,6 +22,15 @@
 @media (min-width: 64rem) {
   [data-slot="sidebar-wrapper"] {
     --sidebar-width: 20rem !important;
+  }
+
+  /* The theme centres a 14rem menu in the sidebar column. Start it at the
+     left edge instead, so the menu text lines up with the header logo
+     (both are 1.5rem from the page edge). */
+  [data-slot="sidebar"] [data-slot="sidebar-content"] {
+    margin-left: 0;
+    margin-right: 0;
+    width: 100%;
   }
 
   [data-slot="sidebar"] [data-slot="sidebar-menu-button"] {
@@ -35,4 +44,13 @@
   flex-shrink: 0;
   overflow: visible;
   text-overflow: clip;
+}
+
+/* Module names in nested lists wrap instead of being cut. */
+[data-slot="sidebar"] [data-slot="sidebar-menu-sub"] [data-slot="sidebar-menu-button"] {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  min-height: 30px;
+  white-space: normal;
 }

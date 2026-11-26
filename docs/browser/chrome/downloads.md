@@ -1,13 +1,10 @@
----
-new: true
----
 # Chrome Downloads
 
 **Category**: browser<br>
 **Evidence type**: SQLite<br>
 **Default paths**: `~/Library/Application Support/Google/Chrome/<profile>/History`, `Google/Chrome Canary/<profile>/History`, `Google/Chrome Beta/<profile>/History`, and `Chromium/<profile>/History` under the same Application Support directory<br>
 **Source code**: `internal/modules/browser/chrome/downloads.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-21
 
 ## Description
 
@@ -70,12 +67,86 @@ One slice row with unavailable association keys, under the same conditions as
 
 ### `collection_error`
 
-A detected source, schema, query, or integrity failure. `stage`, `error`, and
-`evidence_partial=true` identify the gap.
+One record for each whole source that failed. A failed source is a browser
+root or a profile directory that Kangal could not open or read. It can also be
+a History database that Kangal could not acquire, open or read. The record has the shape of the shared
+[`collection_error` record](../../output/status-record.md).
+`data.source`, `data.path` and `source_path` are the path of the failed
+source, and `data.error` is `<stage>: <error text>`. The stage is
+`browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
+`sqlite_integrity`. The status record has a `source_errors` entry under the
+same path. `username` is the account of the home. The record also has
+`data.chrome_profile`, and `data.refused_component_file` when a path component of
+the source is a symlink that Kangal did not follow, at any stage.
+
+### `source_evidence`
+
+The evidence of a failed stage. Examples are the acquisition data of a History
+copy, the table of a failed query or the refused symlink component of a path.
+It follows the `collection_error` record of a whole source that failed. It
+also comes for a part of a History database that failed while other parts
+were read. Such a part is a missing table or column, a failed count or query,
+or an integrity check that found damage. These parts have a `source_errors` entry or a
+`source_issues` entry, but no `collection_error` record.
+
+### `symlink_not_followed`
+
+One record for each symlinked profile directory. It keeps the link evidence.
+Kangal does not read the link target. An `excluded_entry` record for the same
+path follows it.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. The profile is out of scope by
+design: the record does not set `partial`, and it counts in
+`profiles_excluded`. It has `data.path` and `data.reason`
+(`symlinked profile directory; Kangal does not follow profile symlinks`).
+
+There is also one record for each `History` path or `-wal`, `-shm` or
+`-journal` sidecar that is a stable symbolic link. Kangal does not follow it,
+by design, and does not read its target. The record does not set `partial`,
+and it counts in `symlinks_excluded`. It has `data.path`, `data.reason`
+(`symlink not followed`), `data.file` (the link, with its `symlink_target`),
+`data.post_read_file`, `data.target_followed` (`false`) and
+`data.chrome_profile`. A `History` link stops the read of that profile. Kangal
+does not copy a sidecar link, and reads the database without it. The
+acquisition entry of the link has `excluded_reason`. A link that changes while
+Kangal reads its target is not excluded: the acquisition fails.
 
 ### `collection_status`
 
-One terminal summary when collection finishes and the callback stays usable. Cancellation or callback failure can prevent delivery.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: History databases that the module processed.
+- `downloads_emitted`: written `download` records.
+- `url_chain_rows_count`, `slice_rows_count`: rows in the readable companion
+  tables. Each row counts once, also when a join is ambiguous.
+- `orphans_emitted`: written `orphan_chain` and `orphan_slice` records.
+- `recoveries_emitted`: written `recovery_chain` and `recovery_slice` records.
+  They come after a failed primary scan and can repeat earlier attachments.
+- `unassociated_emitted`: written `unassociated_chain` and `unassociated_slice`
+  records.
+- `download_errors`: `download` records with an item error. The error is an
+  ID that is not an integer (`association_error`), a failed duplicate-ID count
+  (`association_summary_error`) or a failed companion query
+  (`companion_errors`). Each one is also an issue of kind `association`,
+  `association_summary` or `companion_query`. A value above 0 sets `partial`.
+- `profiles_excluded`: symlinked profile directories that the module does not
+  follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
+- `source_errors`: one entry under the path of each source with a failure. A
+  whole source that failed also has a `collection_error` record.
+- `source_issues` of kind `unsupported_schema`: a missing companion table, a
+  missing `downloads` table, or a table without its association column.
+- `acquisition_is_atomic`: always `false`. The copies are sequential.
+- `companion_counts_complete`: `false` when discovery, acquisition, SQLite
+  open or integrity, schema, or a companion count prevents full source counts.
+  A symlinked profile directory is out of scope and does not change it.
+  The counts then describe only the readable sources.
 
 ## Data formatting
 
@@ -95,17 +166,25 @@ Inline errors and `evidence_partial=true` identify detected gaps.
 
 **collection_error collection conditions**
 
-A detected source, schema, query, or integrity failure. `stage`, `error`, and
-`evidence_partial=true` identify the gap. Context fields depend on the failed step.
-Readable rows can follow an error record.
+A whole source that failed. A `source_evidence` record with the evidence of the
+failed stage can follow it.
+
+**source_evidence collection conditions**
+
+The evidence of a failed stage. `failed_stage` and `error` identify the gap.
+Context fields depend on the failed stage. Readable rows can follow the record.
+
+**symlink_not_followed collection conditions**
+
+A symlinked profile directory. The record has `evidence_partial=true` when
+Kangal could not observe the link.
 
 **collection_status collection conditions**
 
-One terminal summary when collection finishes and the callback stays usable.
-Cancellation or callback failure can prevent delivery. Zero data counts with
-`errors=0`, `evidence_partial=false`, and `companion_counts_complete=true` describe
-no rows in the processed scope. Missing status or detected errors do not show
-an empty artifact. This module has no `termination` or `partial` field.
+The module writes the status record on completion, on a source failure and on
+cancellation. It does not write it after a callback failure. Zero data counts
+with `partial=false` and `companion_counts_complete=true` describe no rows in
+the processed scope.
 
 No current live-test field inventory or example receipt is available. This page
 uses source and tests for its inventory. No current record shows the examples’
@@ -189,7 +268,7 @@ A valid nonzero modern start time gives the browser download start time. If it i
 
 **Source:** Derived
 
-`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `collection_error`, or `collection_status`
+`download`, `orphan_chain`, `orphan_slice`, `recovery_chain`, `recovery_slice`, `unassociated_chain`, `unassociated_slice`, `source_evidence`, `symlink_not_followed`, `collection_error`, `excluded_entry`, or `collection_status`. The [status record](../../output/status-record.md) section gives the `collection_status` fields.
 
 ### `data.chrome_profile.directory`
 
@@ -380,7 +459,6 @@ Chain indices have a gap, duplicate, or invalid type
 
 The `files.<name>` paths below are relative to `data.acquisition`.
 `<name>` is `History`, `History-wal`, `History-shm`, or `History-journal`.
-`identity.*` paths are relative to an acquired-file or profile-link identity.
 A file observation can contain only `present=false`; later fields depend on
 successful observation and copy. A failed acquisition can leave missing observations in the
 `files` map. Do not treat omitted fields as zero values.
@@ -416,11 +494,11 @@ One entry each for History, WAL, SHM, and rollback journal
 
 Whether the source file existed
 
-### `data.acquisition.files.<name>.identity`
+### `data.acquisition.files.<name>.file`
 
-**Source:** Source file metadata
+**Source:** `fstatat` of the source file, before the copy
 
-Device, inode, size, mode, UID, GID, modification time, and change time
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text; Kangal did not read the target content `sha1` in the object is the same value as `data.acquisition.files.<name>.sha1`, only after a whole copy of the same file.
 
 ### `data.acquisition.files.<name>.copied_bytes`
 
@@ -440,17 +518,18 @@ Lowercase SHA-1 of the copied source bytes
 
 False for rejected symlink or non-regular source
 
-### `data.acquisition.files.<name>.symlink_target`
+### `data.acquisition.files.<name>.excluded_reason`
 
-**Source:** Link text
+**Source:** Derived safe-read result
 
-Recorded symlink text; no target content was read
+`symlink not followed` for a stable symbolic link that Kangal excluded by
+design. The same path has an `excluded_entry` record.
 
-### `data.acquisition.files.<name>.identity_after`
+### `data.acquisition.files.<name>.post_read_file`
 
-**Source:** Post-observation link metadata
+**Source:** `fstatat` of the link after the link-text read
 
-Full identity after the descriptor-relative target read, or null if unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`; the link text is in `file`
 
 ### `data.acquisition.files.<name>.target_association_unknown`
 
@@ -464,27 +543,36 @@ True when target-read failure or an identity change prevents binding the recorde
 
 Target-read, post-stat, or identity-change error; before and after observations are separate
 
-### `data.stage`
+### `data.failed_stage`
 
-**Source:** Collector diagnostic
+**Source:** Collector diagnostic, on `source_evidence`
 
-Failed discovery, acquisition, schema, integrity, or query step
+Failed step: `browser_discovery`, `profile_discovery`, `acquisition`,
+`sqlite_open`, `sqlite_integrity`, `schema`, `companion_count`,
+`downloads_query` or `companion_query`
 
 ### `data.error`
 
-**Source:** Collector diagnostic
+**Source:** Collector diagnostic, on `source_evidence`
 
-Failed discovery, acquisition, schema, integrity, or query step
+Error text of the failed step
+
+### `data.path`
+
+**Source:** Profile-link observation, on `symlink_not_followed`
+
+Path of the symlinked profile directory
 
 ### `data.evidence_partial`
 
 **Source:** Derived
 
-A source or interpretation gap was detected
+A source or interpretation gap was detected. The status record counts these
+records in `evidence_partial_emitted` and has `partial: true`.
 
-Terminal status is emitted once if collection finishes and the callback remains usable. Callback failure or cancellation stops delivery. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
+The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
 
-Profile-link identities use the same metadata shape as acquired-file identities. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
+Profile-link file objects use the same shape as acquired-file objects. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
 
 ### `data.target_followed`
 
@@ -492,25 +580,17 @@ Profile-link identities use the same metadata shape as acquired-file identities.
 
 False; link target content was not read
 
-### `data.symlink_target`
+### `data.file`
 
-**Source:** Profile-link observation
+**Source:** `fstatat` of the profile link
 
-Recorded link text, or null when unavailable
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink before the link-text read through the enumerated directory descriptor. Its `symlink_target` is the recorded link text, or `null` when unavailable. When the initial observation is unavailable, the object has source `not_observed`. Kangal does not read the target content.
 
-### `data.identity`
+### `data.post_read_file`
 
+**Source:** `fstatat` of the profile link after the link-text read
 
-**Source:** Profile-link metadata
-
-Identity of the profile symlink before the link-text read through the enumerated directory descriptor. Null when the initial observation is unavailable. Kangal does not read the target content.
-
-### `data.identity_after`
-
-
-**Source:** Profile-link metadata
-
-Identity of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. An identity change can prevent association with the original entry.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the profile symlink after the link-text read through the same directory descriptor. Null when the final observation is unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`. A change between `data.file` and this object can prevent association with the original entry.
 
 ### `data.target_association_unknown`
 
@@ -524,15 +604,9 @@ True if the initial observation, target read, or identity check fails, or the li
 
 Failed identity or target observation, or recorded replacement; available identities and target text are visible
 
-### `data.download_id`
-
-**Source:** `downloads.id` on an `association_summary` error
-
-Affected primary-row ID; distinct from nested companion `download_id` columns
-
 ### `data.table`
 
-**Source:** Error context
+**Source:** Error context, on `source_evidence`
 
 Table whose schema, query, or count failed
 
@@ -542,94 +616,17 @@ Table whose schema, query, or count failed
 
 Missing association key required to join the table; unassociated rows are visible
 
-### `data.refused_component`
+### `data.refused_component_file`
 
-**Source:** Refused source-path component
+**Source:** `fstatat` of the refused link, on `collection_error` and `source_evidence`
 
-Full source link `path`, `target`, `identity`, and `target_followed=false`; no target read
-
-### `data.refused_component.identity`
-
-**Source:** Source link stat
-
-Device, Inode, Generation, Mode, LinkCount, UID, GID, Size, Flags, and the Sec/Nsec pairs for ATime, MTime, CTime, and BTime
-
-Evidence and source context
-
-For `data.refused_component.identity`, every member below is a JSON integer
-from the refused component's `stat`: `Device`, `Inode`, `Generation`, `Mode`,
-`LinkCount`, `UID`, `GID`, `Size`, and `Flags`. They identify the source entry,
-mode bits, ownership, size, and flags. Time members `ATimeSec`, `ATimeNsec`,
-`MTimeSec`, `MTimeNsec`, `CTimeSec`, `CTimeNsec`, `BTimeSec`, and `BTimeNsec`
-contain Unix seconds and nanoseconds for access, modification, metadata change,
-and birth time. These capitalised members differ from the lowercase acquired-file
-identity members above.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused source-path component, with source `fstatat`. Its `path` is the link path at which the source open stopped. Its `symlink_target` is the recorded link text; when Kangal has no link text, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. Kangal does not follow the link or read its target. It comes for every failed stage whose error is a refused symlink component
 
 For every source BLOB container, `value`, `hex`, and `base64` are strings and
 `length` is an integer number. `value` is a JSON string conversion; `hex` and
 `base64` give exact bytes. For every non-finite REAL container, `type`, `value`,
 and `ieee754_binary64` are strings with the meanings in Data formatting. These
 members apply inside any kept source row and timestamp `value`.
-
-### `data.companion_counts_complete`
-
-**Source:** Terminal count validity
-
-False when discovery, acquisition, SQLite opening/integrity, schema, or a companion count prevents full source counts; readable-source totals are available
-
-### `data.profiles`
-
-**Source:** Terminal count
-
-History candidates processed
-
-### `data.download_records`
-
-**Source:** Terminal count
-
-Written primary download rows
-
-### `data.url_chain_rows`
-
-**Source:** Terminal source counts
-
-Rows in readable companion tables, counted once despite ambiguous joins
-
-### `data.slice_rows`
-
-**Source:** Terminal source counts
-
-Rows in readable companion tables, counted once despite ambiguous joins
-
-### `data.orphan_records`
-
-**Source:** Terminal count
-
-Written unmatched companion rows
-
-### `data.recovery_records`
-
-**Source:** Terminal count
-
-Written companion recovery rows after failed primary scans; excludes true orphans and can repeat earlier attachments
-
-### `data.unassociated_records`
-
-**Source:** Terminal count
-
-Written companion rows with unavailable association keys; excludes true orphan and recovery counts
-
-### `data.errors`
-
-**Source:** Terminal count
-
-Source errors and invalid primary-ID diagnostics
-
-### `data.acquisition_is_atomic`
-
-**Source:** Terminal acquisition limit
-
-Always false
 
 ### `data.chrome_profile`
 
@@ -648,312 +645,6 @@ Entries for discovered `start_time`, `end_time`, and `last_access_time`
 **Source:** Companion query failure
 
 Error for the affected table
-
-### `data.refused_component.path`
-
-**Source:** Refused path component
-
-Link path at which source opening stopped
-
-### `data.refused_component.target`
-
-**Source:** Link text
-
-Recorded target text; empty if unavailable
-
-### `data.refused_component.target_followed`
-
-**Source:** Safe source open
-
-False
-
-### `data.identity.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity_after.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity_after.device`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity_after.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.acquisition.files.<name>.identity_after.inode`
-
-**Source:** `stat` identity
-
-Recorded source file identity
-
-### `data.identity.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity_after.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity_after.size`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity_after.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.acquisition.files.<name>.identity_after.mode`
-
-**Source:** `stat` metadata
-
-Bytes and full Unix mode bits
-
-### `data.identity.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity_after.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity_after.uid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity_after.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.acquisition.files.<name>.identity_after.gid`
-
-**Source:** `stat` metadata
-
-Source owner and group IDs
-
-### `data.identity.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity_after.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity_after.mtime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity_after.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.acquisition.files.<name>.identity_after.ctime`
-
-**Source:** `stat` metadata
-
-Objects with `Sec` and `Nsec`; change time is not creation time
-
-### `data.identity.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity_after.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity_after.mtime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity_after.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.acquisition.files.<name>.identity_after.ctime.Sec`
-
-**Source:** `stat`
-
-Unix seconds for the named time
-
-### `data.identity.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity_after.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity_after.mtime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.identity_after.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
-
-### `data.acquisition.files.<name>.identity_after.ctime.Nsec`
-
-**Source:** `stat`
-
-Nanosecond part of the named time
 
 ### `data.timestamps.start_time.value`
 
@@ -999,7 +690,10 @@ This module does not show a fixed retention period. It reports rows in acquired 
 
 This existing example has a stated historical local origin, but no current
 receipt verifies that provenance. It is illustrative here. User, path, URL, GUID,
-file identity, and hash values are anonymised. The added `state_name` follows the
+file identity, and hash values are anonymised. The `file` objects keep the
+device, inode, size, mode, owner and times of the original example; their
+link count, flags, generation, access time, birth time and owner names are
+illustrative. The added `state_name` follows the
 stored state. The example has no transfer slices.
 
 ```json
@@ -1021,42 +715,64 @@ stored state. The example has no transfer slices.
       "files": {
         "History": {
           "copied_bytes": 637304832,
-          "identity": {
+          "file": {
+            "access_mask": 384,
+            "accessed_time": "2026-10-02T11:17:57.260528926Z",
+            "accessed_time_raw": "1790939877.260528926",
+            "birth_time": "2024-09-23T14:41:16.435004Z",
+            "birth_time_raw": "1727102476.435004000",
+            "changed_time": "2026-10-02T11:17:57.260528926Z",
+            "changed_time_raw": "1790939877.260528926",
             "device": 16777229,
-            "inode": 100,
-            "size": 637304832,
-            "mode": 33152,
-            "uid": 501,
+            "flags": 0,
             "gid": 20,
-            "mtime": {
-              "Sec": 1790939877,
-              "Nsec": 260528926
-            },
-            "ctime": {
-              "Sec": 1790939877,
-              "Nsec": 260528926
-            }
+            "inode": 100,
+            "link_count": 1,
+            "logical_size": 637304832,
+            "mode": 33152,
+            "modified_time": "2026-10-02T11:17:57.260528926Z",
+            "modified_time_raw": "1790939877.260528926",
+            "object_type": "regular",
+            "owner_group": "staff",
+            "owner_user": "john.doe",
+            "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History",
+            "sha1": "0000000000000000000000000000000000000000",
+            "source": "fstatat",
+            "stat_generation": 0,
+            "uid": 501,
+            "write_generation": null
           },
           "present": true,
           "sha1": "0000000000000000000000000000000000000000"
         },
         "History-journal": {
           "copied_bytes": 8720,
-          "identity": {
+          "file": {
+            "access_mask": 384,
+            "accessed_time": "2026-10-02T11:19:04.140880127Z",
+            "accessed_time_raw": "1790939944.140880127",
+            "birth_time": "2024-09-23T14:41:16.435004Z",
+            "birth_time_raw": "1727102476.435004000",
+            "changed_time": "2026-10-02T11:19:04.140880127Z",
+            "changed_time_raw": "1790939944.140880127",
             "device": 16777229,
-            "inode": 100,
-            "size": 8720,
-            "mode": 33152,
-            "uid": 501,
+            "flags": 0,
             "gid": 20,
-            "mtime": {
-              "Sec": 1790939944,
-              "Nsec": 140880127
-            },
-            "ctime": {
-              "Sec": 1790939944,
-              "Nsec": 140880127
-            }
+            "inode": 100,
+            "link_count": 1,
+            "logical_size": 8720,
+            "mode": 33152,
+            "modified_time": "2026-10-02T11:19:04.140880127Z",
+            "modified_time_raw": "1790939944.140880127",
+            "object_type": "regular",
+            "owner_group": "staff",
+            "owner_user": "john.doe",
+            "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Default/History-journal",
+            "sha1": "0000000000000000000000000000000000000000",
+            "source": "fstatat",
+            "stat_generation": 0,
+            "uid": 501,
+            "write_generation": null
           },
           "present": true,
           "sha1": "0000000000000000000000000000000000000000"
@@ -1137,10 +853,11 @@ stored state. The example has no transfer slices.
 }
 ```
 
-No current provenance record is available for this terminal example. It is not
-a same-run companion to the data example above. Its four source errors prevent
-full host-wide companion totals. The counters describe readable sources.
-Host and collection labels are anonymised.
+No current provenance record is available for this status example. It is not
+a same-run companion to the data example above. One History database has no
+companion tables, and Kangal could not acquire another one. These failures
+prevent full host-wide companion totals. The counters describe readable
+sources. Host, path and collection labels are anonymised.
 
 ```json
 {
@@ -1150,27 +867,44 @@ Host and collection labels are anonymised.
   "hostname": "john-mac",
   "username": "",
   "collected": "2026-10-02T14:17:42.198799Z",
-  "event_time": "2026-10-02T14:17:41.294399Z",
-  "event_time_desc": "collection start time",
+  "event_time": "2026-10-02T14:17:42.198799Z",
+  "event_time_desc": "collection_time (status record)",
   "tool": "kangal",
   "tool_version": "dev",
   "data": {
     "acquisition_is_atomic": false,
-    "chrome_profile": {
-      "browser": "",
-      "directory": ""
-    },
     "companion_counts_complete": false,
-    "download_records": 808,
-    "errors": 4,
-    "evidence_partial": true,
-    "orphan_records": 0,
-    "profiles": 5,
+    "download_errors": 0,
+    "downloads_emitted": 808,
+    "evidence_partial_emitted": 0,
+    "orphans_emitted": 0,
+    "partial": true,
+    "profiles_count": 5,
+    "profiles_excluded": 0,
     "record_kind": "collection_status",
-    "recovery_records": 0,
-    "slice_rows": 0,
-    "unassociated_records": 0,
-    "url_chain_rows": 1028
+    "records_emitted": 812,
+    "recoveries_emitted": 0,
+    "slice_rows_count": 0,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 4/History": "acquisition: permission denied"
+    },
+    "source_issue_count": 2,
+    "source_issues": [
+      {
+        "kind": "unsupported_schema",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History",
+        "error": "missing or unsupported table downloads_url_chains"
+      },
+      {
+        "kind": "unsupported_schema",
+        "path": "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 3/History",
+        "error": "missing or unsupported table downloads_slices"
+      }
+    ],
+    "symlinks_excluded": 0,
+    "termination": "completed",
+    "unassociated_emitted": 0,
+    "url_chain_rows_count": 1028
   }
 }
 ```

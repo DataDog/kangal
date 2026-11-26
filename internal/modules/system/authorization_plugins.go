@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -44,12 +45,24 @@ const (
 	signingAdhoc      = "adhoc"
 	signingUnsigned   = "unsigned"
 	signingFailed     = "signing-check-failed"
+	signingInvalid    = "signed-invalid"
 )
 
 const (
 	authPluginKind = "plugin"
 	authOrphanKind = "orphan_reference"
-	authStatusKind = "status"
+	authStatusKind = collection.StatusRecordKind
+	// authPartialRowKind is one damaged or dangling auth.db mapping row. The
+	// record keeps every readable value of the row.
+	authPartialRowKind = "partial_mapping_row"
+	// authUnreadableRowKind is one auth.db mapping row that the driver cannot
+	// deliver at all.
+	authUnreadableRowKind = "unreadable_mapping_row"
+	// authUnreadableRightKind is one right or rule that the security CLI
+	// cannot read. The record keeps the raw CLI output.
+	authUnreadableRightKind = "unreadable_right"
+	// authPluginLookupKind is one plugin label whose bundle lookup failed.
+	authPluginLookupKind = "plugin_lookup"
 )
 
 // join_state values: whether an installed plugin is invoked by any
@@ -83,6 +96,7 @@ var authPluginsDirs = []authPluginsDir{
 // Test seams (package variables restored with t.Cleanup), never runtime knobs.
 var (
 	authDBPath      = "/var/db/auth.db"
+	authDBDriver    = "sqlite" // database/sql driver that reads the auth.db snapshot
 	authPolicyPath  = "/System/Library/Security/authorization.plist"
 	authPluginsEUID = os.Geteuid
 	authBundleLstat = os.Lstat // alias resolution seam; never a runtime path override
@@ -164,44 +178,79 @@ type authPluginsStats struct {
 	skippedRows        int
 	danglingRows       int
 	partialRows        []map[string]any
-	dirErrors          []map[string]any
-	readErrors         []map[string]any
+	failures           []authFailure
 }
 
-func (s *authPluginsStats) addDirError(dir, errMsg string) {
-	s.dirErrors = append(s.dirErrors, map[string]any{"dir": dir, "error": errMsg})
+// authFailure is one failed read. emitFailures writes it after the walk.
+// A failure without item data is a whole source (a directory): emitFailures
+// records it with st.SourceFailure. A failure with item data is one item:
+// emitFailures emits its item record (with evidence_partial) and adds it to
+// the status issues (R2).
+type authFailure struct {
+	kind  string         // issue kind
+	stage string         // the stage of a whole-source failure
+	path  string         // issue, source and record path
+	err   string         // error text
+	item  map[string]any // the item record data, such as raw_output; nil for a whole source
+}
+
+func (s *authPluginsStats) addDirError(dir, stage, errMsg string) {
+	s.failures = append(s.failures, authFailure{kind: "directory", stage: stage, path: dir, err: errMsg})
 }
 
 type authPluginsWalk struct {
-	collectedAt      time.Time
-	stats            *authPluginsStats
-	fn               func(types.Record) error
-	codeSign         collection.CodeSignHandle
-	coverage         string
-	correlationError string
-	correlationNote  string
-	rightsChecked    []string
-	refsByPlugin     map[string][]authMechanismRef // original plugin label -> mechanism refs
-	resolvedRefs     map[string][]authMechanismRef // enumerated bundle path -> filesystem-resolved refs
-	bundleNames      map[string]struct{}           // original labels resolved to enumerated real bundles
-	mechanismRefs    []authMechanismRef            // every ref, so orphan detection sees references to missing bundles
+	collectedAt     time.Time
+	stats           *authPluginsStats
+	st              *collection.Status
+	fn              func(types.Record) error
+	codeSign        collection.CodeSignHandle
+	coverage        string
+	correlationNote string
+	// dbErr and cliErr are the failed correlation sources. emitFailures
+	// writes them to source_errors.
+	dbErr         error
+	cliErr        error
+	rightsChecked []string
+	refsByPlugin  map[string][]authMechanismRef // original plugin label -> mechanism refs
+	resolvedRefs  map[string][]authMechanismRef // enumerated bundle path -> filesystem-resolved refs
+	bundleNames   map[string]struct{}           // original labels resolved to enumerated real bundles
+	mechanismRefs []authMechanismRef            // every ref, so orphan detection sees references to missing bundles
 }
 
+// Stream emits the plugin, orphan and failure records. The last record is
+// the collection_status record.
 func (m authPluginsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
-	codeSignHandle, err := run.CodeSign(authModuleName)
-	if err != nil {
-		return fmt.Errorf("%s: acquire shared code-signing service: %w", authModuleName, err)
-	}
+	collectedAt := time.Now().UTC()
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:      authModuleName,
+		Category:    authPluginsCategory,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)
 	w := &authPluginsWalk{
-		collectedAt:  time.Now().UTC(),
+		collectedAt:  collectedAt,
 		stats:        &authPluginsStats{},
-		fn:           fn,
-		codeSign:     codeSignHandle,
+		st:           st,
+		fn:           st.Emit,
 		coverage:     coverageUnavailable,
 		refsByPlugin: map[string][]authMechanismRef{},
 		resolvedRefs: map[string][]authMechanismRef{},
 		bundleNames:  map[string]struct{}{},
 	}
+	err := w.collect(ctx, run)
+	w.addStatus()
+	return st.Finish(ctx, err)
+}
+
+func (w *authPluginsWalk) collect(ctx context.Context, run *collection.Run) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	codeSignHandle, err := run.CodeSign(authModuleName)
+	if err != nil {
+		return fmt.Errorf("%s: acquire shared code-signing service: %w", authModuleName, err)
+	}
+	w.codeSign = codeSignHandle
 
 	log.Debug().Int("dirs", len(authPluginsDirs)).Msg("authorization_plugins: starting collection")
 
@@ -223,7 +272,7 @@ func (m authPluginsModule) Stream(ctx context.Context, run *collection.Run, fn f
 			return err
 		}
 	} else {
-		w.correlationNote = joinAuthNote(w.correlationNote, "orphan evaluation skipped: directory enumeration or bundle lookup was incomplete (see dir_errors, read_errors and plugin read_error records)")
+		w.correlationNote = joinAuthNote(w.correlationNote, "orphan evaluation skipped: directory enumeration or bundle lookup was incomplete (see source_errors, source_issues, the collection_error, plugin_lookup and plugin read_error records)")
 		log.Debug().
 			Int("dirs_scanned", w.stats.dirsScanned).
 			Int("dirs_absent", w.stats.dirsAbsent).
@@ -232,11 +281,13 @@ func (m authPluginsModule) Stream(ctx context.Context, run *collection.Run, fn f
 			Msg("authorization_plugins: orphan evaluation skipped; enumeration or lookup incomplete")
 	}
 
+	// A cancellation can cause the failures above. They are not failed
+	// sources then.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := w.emitStatus(); err != nil {
-		return fmt.Errorf("%s: emitting status record: %w", authModuleName, err)
+	if err := w.emitFailures(); err != nil {
+		return err
 	}
 
 	log.Debug().
@@ -264,24 +315,43 @@ func (w *authPluginsWalk) loadMechanismRefs(ctx context.Context) {
 		w.stats.skippedRows = read.skippedRows
 		w.stats.danglingRows = read.danglingRows
 		w.stats.partialRows = append(w.stats.partialRows, read.partialRows...)
-		w.stats.readErrors = append(w.stats.readErrors, read.readErrors...)
+		for _, readErr := range read.readErrors {
+			source, _ := readErr["source"].(string)
+			text, _ := readErr["error"].(string)
+			w.stats.failures = append(w.stats.failures, authFailure{
+				kind: "row_scan",
+				path: source,
+				err:  text,
+				item: map[string]any{"record_kind": authUnreadableRowKind, "source": source, "scan_error": text},
+			})
+		}
 		// The note describes the copy step and stays durable even when the
 		// subsequent query also fails.
 		if read.note != "" {
 			w.correlationNote = read.note
+		}
+		// The rows read before an iteration error stay. The later rows are
+		// lost, so the error goes to source_errors and the status is partial.
+		if read.iterErr != nil && !collection.CancelledFailure(ctx, read.iterErr) {
+			w.st.SourceError(authDBPath, "iterate: "+read.iterErr.Error())
 		}
 		if err == nil {
 			w.setRefs(read.refs, read.checked, read.coverage)
 			return
 		}
 		log.Debug().Err(err).Str("db", authDBPath).Msg("authorization_plugins: auth.db read failed; trying security CLI fallback")
-		w.correlationError = fmt.Sprintf("auth.db read failed: %v", err)
+		w.dbErr = err
 	}
 
 	refs, checked, failures, err := refsFromCLI(ctx)
 	// Per-label failure detail stays durable even when every label failed.
 	for _, f := range failures {
-		w.stats.readErrors = append(w.stats.readErrors, map[string]any{"right": f.label, "error": f.errMsg, "raw_output": f.rawOutput})
+		w.stats.failures = append(w.stats.failures, authFailure{
+			kind: "right_read",
+			path: f.label,
+			err:  f.errMsg,
+			item: map[string]any{"record_kind": authUnreadableRightKind, "right": f.label, "read_error": f.errMsg, "raw_output": f.rawOutput},
+		})
 	}
 	w.stats.labelFailures = len(failures)
 	if err == nil {
@@ -294,16 +364,13 @@ func (w *authPluginsWalk) loadMechanismRefs(ctx context.Context) {
 		// An unreadable label may hold the only reference to an installed
 		// plugin, so a dormant verdict would be unsupported.
 		if len(failures) > 0 {
-			w.correlationNote = joinAuthNote(w.correlationNote, fmt.Sprintf("%d of %d default mechanism-bearing rights or rules could not be read through the security CLI (see read_errors); dormant join_state withheld, and mechanism_refs and orphan_reference records from those entries are unavailable", len(failures), len(failures)+len(checked)))
+			w.correlationNote = joinAuthNote(w.correlationNote, fmt.Sprintf("%d of %d default mechanism-bearing rights or rules could not be read through the security CLI (see the unreadable_right records); dormant join_state withheld, and mechanism_refs and orphan_reference records from those entries are unavailable", len(failures), len(failures)+len(checked)))
 		}
 		w.setRefs(refs, checked, coverageStandard)
 		return
 	}
 
-	if w.correlationError != "" {
-		w.correlationError += "; "
-	}
-	w.correlationError += fmt.Sprintf("security CLI fallback failed: %v", err)
+	w.cliErr = err
 	log.Debug().Err(err).Str("db", authDBPath).Str("policy", authPolicyPath).Msg("authorization_plugins: mechanism correlation unavailable")
 }
 
@@ -355,6 +422,9 @@ type authDBRead struct {
 	danglingRows int
 	readErrors   []map[string]any
 	partialRows  []map[string]any
+	// iterErr is the error that stopped the row iteration after some rows
+	// were read. The rows read stay; the caller records the error.
+	iterErr error
 }
 
 // refsFromDB reads the complete mechanism mapping from a temporary copy of
@@ -373,7 +443,7 @@ func refsFromDB(ctx context.Context) (authDBRead, error) {
 	defer cleanup()
 	log.Debug().Str("db", authDBPath).Str("tmp_path", tmpPath).Msg("authorization_plugins: staged auth.db snapshot")
 
-	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", tmpPath))
+	db, err := sql.Open(authDBDriver, fmt.Sprintf("file:%s?mode=ro", tmpPath))
 	if err != nil {
 		return read, fmt.Errorf("opening auth.db: %w", err)
 	}
@@ -465,6 +535,7 @@ func refsFromDB(ctx context.Context) (authDBRead, error) {
 		log.Debug().Err(iterErr).Str("db", tmpPath).Str("src_path", authDBPath).Int("preserved_rows", len(read.refs)).Msg("authorization_plugins: auth.db iteration failed; preserving rows read so far")
 		read.note = joinAuthNote(read.note, fmt.Sprintf("auth.db iteration failed after %d rows (%v); later rows not read", len(read.refs), iterErr))
 		read.coverage = coveragePartial
+		read.iterErr = iterErr
 	}
 	if read.skippedRows > 0 {
 		read.note = joinAuthNote(read.note, fmt.Sprintf("auth.db row scan skipped %d corrupt row(s); other rows preserved", read.skippedRows))
@@ -670,28 +741,28 @@ func (w *authPluginsWalk) scanDir(ctx context.Context, dir authPluginsDir) error
 		log.Debug().Str("dir", dir.path).Msg("authorization_plugins: directory not present; skipping")
 		return nil
 	case err != nil:
-		w.stats.addDirError(dir.path, err.Error())
+		w.stats.addDirError(dir.path, "stat", err.Error())
 		log.Debug().Err(err).Str("dir", dir.path).Msg("authorization_plugins: directory unreadable; surfacing in status")
 		return nil
 	case di.Mode()&os.ModeSymlink != 0:
 		target, readErr := os.Readlink(dir.path)
 		if readErr != nil {
-			w.stats.addDirError(dir.path, fmt.Sprintf("directory is a symbolic link but could not be resolved: %v", readErr))
+			w.stats.addDirError(dir.path, "check", fmt.Sprintf("directory is a symbolic link but could not be resolved: %v", readErr))
 			log.Debug().Err(readErr).Str("dir", dir.path).Msg("authorization_plugins: directory symlink unreadable")
 			return nil
 		}
-		w.stats.addDirError(dir.path, fmt.Sprintf("directory is a symbolic link to %q; not followed", target))
+		w.stats.addDirError(dir.path, "check", fmt.Sprintf("directory is a symbolic link to %q; not followed", target))
 		log.Debug().Str("dir", dir.path).Str("symlink_target", target).Msg("authorization_plugins: directory is a symlink; not followed")
 		return nil
 	case !di.IsDir():
-		w.stats.addDirError(dir.path, "configured path is not a directory")
+		w.stats.addDirError(dir.path, "check", "configured path is not a directory")
 		log.Debug().Str("dir", dir.path).Msg("authorization_plugins: configured path is not a directory; skipping")
 		return nil
 	}
 
 	entries, err := os.ReadDir(dir.path)
 	if err != nil {
-		w.stats.addDirError(dir.path, err.Error())
+		w.stats.addDirError(dir.path, "read directory", err.Error())
 		log.Debug().Err(err).Str("dir", dir.path).Msg("authorization_plugins: directory unreadable; surfacing in status")
 		return nil
 	}
@@ -785,7 +856,12 @@ func (w *authPluginsWalk) resolveBundleRefs(ctx context.Context, dir authPlugins
 
 func (w *authPluginsWalk) recordLookupError(label, path string, err error) {
 	w.stats.lookupErrors++
-	w.stats.readErrors = append(w.stats.readErrors, map[string]any{"plugin": label, "path": path, "error": err.Error()})
+	w.stats.failures = append(w.stats.failures, authFailure{
+		kind: "bundle_lookup",
+		path: path,
+		err:  err.Error(),
+		item: map[string]any{"record_kind": authPluginLookupKind, "plugin": label, "path": path, "lookup_error": err.Error()},
+	})
 	log.Debug().Err(err).Str("plugin", label).Str("path", path).Msg("authorization_plugins: bundle lookup uncertain; negative correlation suppressed")
 }
 
@@ -837,11 +913,22 @@ func (w *authPluginsWalk) processEntry(ctx context.Context, dir authPluginsDir, 
 
 	if isBundle {
 		signing := checkBundleSigning(ctx, w.codeSign, path)
+		// Code signing is enrichment (R20): a failed check loses no plugin
+		// evidence, so it does not set evidence_partial. signing_detail
+		// keeps the error text.
 		if signing.status == signingFailed {
 			w.stats.signingFailed++
 		}
 		data["signing_status"] = signing.status
-		data["signing_verified"] = false // metadata inspection never performs cryptographic verification
+		// True only when the Apple anchor check ran and passed. When the
+		// check ran with another result, apple_signature_status holds it.
+		data["signing_verified"] = signing.verified
+		if signing.appleStatus != "" {
+			data["apple_signature_status"] = signing.appleStatus
+		}
+		if signing.appleDiagnostic != "" {
+			data["apple_signature_diagnostic"] = signing.appleDiagnostic
+		}
 		if signing.source != "" {
 			data["signing_source"] = signing.source
 		}
@@ -885,13 +972,15 @@ func (w *authPluginsWalk) emitUnreadableEntry(dir authPluginsDir, path string, r
 	w.stats.entries++
 	log.Debug().Err(readErr).Str("path", path).Msg("authorization_plugins: entry unreadable; emitting partial record")
 	data := map[string]any{
-		"record_kind":   authPluginKind,
-		"path":          path,
-		"plugin_name":   filepath.Base(path),
-		"first_party":   dir.firstParty,
-		"coverage_mode": w.coverage,
-		"read_error":    readErr.Error(),
+		"record_kind":      authPluginKind,
+		"path":             path,
+		"plugin_name":      filepath.Base(path),
+		"first_party":      dir.firstParty,
+		"coverage_mode":    w.coverage,
+		"read_error":       readErr.Error(),
+		"evidence_partial": true,
 	}
+	w.st.Issue(collection.Issue{Kind: "entry_read", Path: path, Error: readErr.Error()})
 	return w.fn(w.record(cachedHostname(), "", w.collectedAt, "collection time (entry metadata unavailable)", path, data))
 }
 
@@ -1087,41 +1176,102 @@ func (w *authPluginsWalk) inspectionComplete() bool {
 	return w.stats.dirsScanned+w.stats.dirsAbsent == len(authPluginsDirs) && w.stats.unreadable == 0 && w.stats.lookupErrors == 0
 }
 
-// emitStatus emits exactly one status record per run, preserving confirmed
+// emitFailures records each failed whole source with st.SourceFailure. It
+// emits the item record of each failed item read and of each damaged auth.db
+// mapping row (partial_mapping_row). A failed item and a row with
+// unreadable values also go to the status issues, so the status sample limit
+// never drops evidence (A10). A dangling row keeps all of its values, so it
+// is not an issue.
+func (w *authPluginsWalk) emitFailures() error {
+	if w.dbErr != nil {
+		if err := w.st.SourceFailure(authDBPath, authDBPath, "read", w.dbErr); err != nil {
+			return err
+		}
+	}
+	if w.cliErr != nil {
+		if err := w.st.SourceFailure("security", "", "read rights", w.cliErr); err != nil {
+			return err
+		}
+	}
+	for _, f := range w.stats.failures {
+		if f.item == nil {
+			if err := w.st.SourceFailure(f.path, f.path, f.stage, errors.New(f.err)); err != nil {
+				return err
+			}
+			continue
+		}
+		data := maps.Clone(f.item)
+		data["evidence_partial"] = true
+		if err := w.fn(w.record(cachedHostname(), "", w.collectedAt, "collection time (failed read)", f.path, data)); err != nil {
+			return err
+		}
+		w.st.Issue(collection.Issue{Kind: f.kind, Path: f.path, Error: f.err})
+	}
+	for _, row := range w.stats.partialRows {
+		data := maps.Clone(row)
+		data["record_kind"] = authPartialRowKind
+		source, _ := row["source"].(string)
+		fieldErrors, _ := row["field_errors"].([]string)
+		if len(fieldErrors) > 0 {
+			data["evidence_partial"] = true
+		}
+		if err := w.fn(w.record(cachedHostname(), "", w.collectedAt, "collection time (damaged auth.db mapping row)", source, data)); err != nil {
+			return err
+		}
+		if len(fieldErrors) > 0 {
+			w.st.Issue(collection.Issue{Kind: "partial_row", Path: source, Error: partialRowError(row)})
+		}
+	}
+	return nil
+}
+
+// partialRowError is the issue text of one damaged mapping row.
+func partialRowError(row map[string]any) string {
+	var parts []string
+	if missing, _ := row["missing"].([]string); len(missing) > 0 {
+		parts = append(parts, "missing join side: "+strings.Join(missing, ", "))
+	}
+	if fieldErrors, _ := row["field_errors"].([]string); len(fieldErrors) > 0 {
+		parts = append(parts, fieldErrors...)
+	}
+	if len(parts) == 0 {
+		return "mechanism mapping row is damaged"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// addStatus writes the module fields to the status, preserving confirmed
 // absence separately from presence that could not be established.
-func (w *authPluginsWalk) emitStatus() error {
+func (w *authPluginsWalk) addStatus() {
+	st := w.st
 	dirs := make([]map[string]any, 0, len(authPluginsDirs))
 	for _, d := range authPluginsDirs {
 		dirs = append(dirs, map[string]any{"path": d.path, "first_party": d.firstParty})
 	}
-	data := map[string]any{
-		"record_kind":     authStatusKind,
-		"directories":     dirs,
-		"dirs_scanned":    w.stats.dirsScanned,
-		"dirs_absent":     w.stats.dirsAbsent,
-		"plugins":         w.stats.plugins,
-		"entries":         w.stats.entries,
-		"symlinks":        w.stats.symlinks,
-		"signing_failed":  w.stats.signingFailed,
-		"unreadable":      w.stats.unreadable,
-		"plugins_present": w.stats.plugins > 0,
-		"coverage_mode":   w.coverage,
-		"mechanisms":      w.stats.mechanisms,
-		"orphans":         w.stats.orphans,
-		"skipped_rows":    w.stats.skippedRows,
-		"dangling_rows":   w.stats.danglingRows,
-	}
-	if len(w.stats.partialRows) > 0 {
-		// Damaged and dangling mapping rows are durable partial evidence, not
-		// silently dropped rows.
-		data["partial_rows"] = w.stats.partialRows
-	}
+	st.Set("directories", dirs)
+	st.Set("coverage_mode", w.coverage)
+	st.Add("dirs_scanned_count", w.stats.dirsScanned)
+	st.Add("dirs_excluded", w.stats.dirsAbsent)
+	st.Add("plugins_count", w.stats.plugins)
+	st.Add("entries_emitted", w.stats.entries)
+	st.Add("symlinks_count", w.stats.symlinks)
+	st.Add("signing_failed_count", w.stats.signingFailed)
+	st.Add("entry_read_errors", w.stats.unreadable)
+	st.Add("mechanisms_count", w.stats.mechanisms)
+	st.Add("orphans_emitted", w.stats.orphans)
+	st.Add("rows_skipped", w.stats.skippedRows)
+	st.Add("dangling_rows_count", w.stats.danglingRows)
+	st.Add("partial_rows_emitted", len(w.stats.partialRows))
+	st.Add("non_bundle_provider_refs_count", w.stats.nonBundleProviders)
+	st.Add("correlation_lookup_errors", w.stats.lookupErrors)
+	st.Add("right_read_errors", w.stats.labelFailures)
 	if w.stats.plugins == 0 && !w.inspectionComplete() {
 		// Unreadable entries are counted as evidence, not proven bundles.
 		// Incomplete inspection must not become a false absence assertion.
-		data["plugins_present"] = nil
+		st.Set("plugins_present", nil)
+	} else {
+		st.Set("plugins_present", w.stats.plugins > 0)
 	}
-	data["non_bundle_provider_refs"] = w.stats.nonBundleProviders
 	if !w.inspectionComplete() {
 		var unresolved []authMechanismRef
 		for _, ref := range w.mechanismRefs {
@@ -1132,33 +1282,17 @@ func (w *authPluginsWalk) emitStatus() error {
 				unresolved = append(unresolved, ref)
 			}
 		}
-		data["unresolved_mechanisms"] = len(unresolved)
+		st.Add("unresolved_mechanisms_count", len(unresolved))
 		if len(unresolved) > 0 {
-			data["unresolved_mechanism_refs"] = mechanismRefDetails(unresolved)
+			st.Set("unresolved_mechanism_refs", mechanismRefDetails(unresolved))
 		}
 	}
-	if w.stats.lookupErrors > 0 {
-		data["correlation_lookup_errors"] = w.stats.lookupErrors
-	}
-	if w.stats.labelFailures > 0 {
-		data["rights_failed"] = w.stats.labelFailures
-	}
 	if len(w.rightsChecked) > 0 {
-		data["rights_checked"] = w.rightsChecked
-	}
-	if w.correlationError != "" {
-		data["correlation_error"] = w.correlationError
+		st.Set("rights_checked", w.rightsChecked)
 	}
 	if w.correlationNote != "" {
-		data["correlation_note"] = w.correlationNote
+		st.Set("note", w.correlationNote)
 	}
-	if len(w.stats.dirErrors) > 0 {
-		data["dir_errors"] = w.stats.dirErrors
-	}
-	if len(w.stats.readErrors) > 0 {
-		data["read_errors"] = w.stats.readErrors
-	}
-	return w.fn(w.record(cachedHostname(), "", w.collectedAt, "authorization_plugins collection status at collection time", "", data))
 }
 
 // --- code signing --------------------------------------------------------------
@@ -1172,6 +1306,12 @@ type bundleSigning struct {
 	teamID      string
 	detail      string
 	source      string
+	// appleStatus and appleDiagnostic are the codesign --verify -R=anchor
+	// apple result. They are empty when Kangal did not run the check.
+	appleStatus     string
+	appleDiagnostic string
+	// verified is true when the Apple anchor check ran and passed.
+	verified bool
 }
 
 // unsignedMarker is codesign's exact verdict string for a target
@@ -1225,12 +1365,47 @@ func checkBundleSigning(ctx context.Context, handle collection.CodeSignHandle, p
 		s.status = signingFailed
 		s.detail = "codesign succeeded but reported no signing identity"
 	case isPlatformSigner(s.authorities):
-		s.status = signingApple
+		verifyPlatformBundle(ctx, handle, path, &s)
 	default:
 		s.status = signingThirdParty
 	}
 	log.Debug().Err(err).Str("path", path).Str("signing_status", s.status).Str("signing_detail", s.detail).Msg("authorization_plugins: bundle signing metadata inspected")
 	return s
+}
+
+// verifyPlatformBundle checks a platform leaf name with codesign --verify
+// -R=anchor apple, because a self-signed certificate can have any name. A
+// valid signature without the Apple anchor is third-party, a modified
+// signature is signed-invalid, and no signature is unsigned. Only a check that
+// failed is signing-check-failed. It is enrichment (R20), never gives
+// signed-apple, and keeps the codesign output in the detail.
+func verifyPlatformBundle(ctx context.Context, handle collection.CodeSignHandle, path string, s *bundleSigning) {
+	verified, err := handle.VerifyAppleBundle(ctx, path)
+	s.appleStatus, s.appleDiagnostic = verified.Status, verified.Diagnostic
+	switch failure := serviceResultError(err, verified.Error); {
+	case failure != nil:
+		s.status, s.appleStatus = signingFailed, "unknown"
+		s.detail = "Apple anchor verification: " + failure.Error()
+		if verified.Diagnostic != "" {
+			s.detail += "; codesign output: " + verified.Diagnostic
+		}
+	case isVerifiedApple(verified):
+		s.status, s.verified = signingApple, true
+	case verified.Status == "non_apple":
+		s.status = signingThirdParty
+	case verified.Status == "invalid":
+		s.status = signingInvalid
+	case verified.Status == "unsigned":
+		s.status = signingUnsigned
+	default:
+		s.status = signingFailed
+		s.detail = fmt.Sprintf("Apple anchor verification: status %s: %s", verified.Status, verified.Diagnostic)
+	}
+}
+
+// isVerifiedApple reports a valid signature that satisfies the Apple anchor.
+func isVerifiedApple(result collection.AppleSignatureResult) bool {
+	return result.SignatureValid != nil && *result.SignatureValid && result.AppleAnchor != nil && *result.AppleAnchor
 }
 
 // platformSigningLeaves holds Apple's full platform leaf authority names

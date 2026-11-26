@@ -6,9 +6,10 @@ package output
 import (
 	"bufio"
 	"context"
-	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -16,36 +17,49 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-type tcpWriter struct {
-	addr string
-	conn net.Conn
-	w    *bufio.Writer
-	mu   sync.Mutex // protects conn and w for concurrent log writes
-}
+// ErrReceiverStalled marks a write that failed because the TCP receiver
+// stopped reading. The writer stays failed after it, so callers can stop
+// writing instead of failing once for each record.
+var ErrReceiverStalled = errors.New("tcp receiver stopped reading")
 
-// logEntry is a simple JSON log structure for TCP debug logs.
-type logEntry struct {
-	Timestamp string `json:"timestamp"`
-	Message   string `json:"message"`
+// tcpWriteTimeout is the longest time that one write can wait for the
+// receiver to read. A receiver that still reads resets it with each write.
+const tcpWriteTimeout = 30 * time.Second
+
+type tcpWriter struct {
+	addr         string
+	backoff      time.Duration // first wait between dial attempts; it doubles
+	writeTimeout time.Duration // 0 means tcpWriteTimeout
+	conn         net.Conn
+	w            *bufio.Writer
+	stalled      error      // set after a write timeout; later writes return it at once
+	mu           sync.Mutex // protects conn, w and stalled: several goroutines write records, manifests and debug log records
 }
 
 // TODO: Add TLS support in options when needed.
 func newTCPWriter(addr string) (*tcpWriter, error) {
-	return &tcpWriter{addr: addr}, nil
+	return &tcpWriter{addr: addr, backoff: 500 * time.Millisecond, writeTimeout: tcpWriteTimeout}, nil
 }
 
-// Connect establishes the TCP connection early.
-// This allows log messages to be sent before the first record is written.
+var _ Connector = (*tcpWriter)(nil)
+
+// Connect connects before the first record, so collect can stop at once when
+// no receiver listens.
 func (t *tcpWriter) Connect(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return t.ensureConn(ctx)
 }
 
+// ensureConn connects when there is no connection. The caller holds t.mu, so
+// other writers wait while it dials and backs off. Its log lines go to stderr
+// and to the debug log queue, and neither takes this lock.
 func (t *tcpWriter) ensureConn(ctx context.Context) error {
 	if t.conn != nil {
 		return nil
 	}
 	var lastErr error
-	backoff := 500 * time.Millisecond
+	backoff := t.backoff
 	for i := 0; i < 5; i++ {
 		d := &net.Dialer{}
 		log.Debug().Str("addr", t.addr).Int("attempt", i+1).Msg("tcp dial attempt")
@@ -68,13 +82,32 @@ func (t *tcpWriter) ensureConn(ctx context.Context) error {
 	return lastErr
 }
 
+func (t *tcpWriter) timeout() time.Duration {
+	if t.writeTimeout > 0 {
+		return t.writeTimeout
+	}
+	return tcpWriteTimeout
+}
+
+// Write sends r. A receiver that does not read for writeTimeout makes the
+// write fail. The writer then stays failed and does not reconnect: the
+// receiver still accepts connections, so each record would wait again.
 func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
+	t.mu.Lock()
+	if t.stalled != nil {
+		err := t.stalled
+		t.mu.Unlock()
+		return err
+	}
 	if err := t.ensureConn(ctx); err != nil {
+		t.mu.Unlock()
 		log.Debug().Str("addr", t.addr).Err(err).Msg("tcp ensureConn failed")
 		return err
 	}
-	t.mu.Lock()
 	writeErr := writeRecordLines(ctx, r, func(line []byte) error {
+		if err := t.conn.SetWriteDeadline(time.Now().Add(t.timeout())); err != nil {
+			return err
+		}
 		if _, err := t.w.Write(line); err != nil {
 			return err
 		}
@@ -83,11 +116,15 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 		}
 		return t.w.Flush()
 	})
+	if errors.Is(writeErr, os.ErrDeadlineExceeded) {
+		writeErr = fmt.Errorf("%w: %s did not read for %s: %w", ErrReceiverStalled, t.addr, t.timeout(), writeErr)
+		t.stalled = writeErr
+	}
 	if writeErr != nil {
 		_ = t.closeUnlocked()
 	}
 	t.mu.Unlock()
-	// Log outside the mutex to avoid deadlock with tcpLogWriter (same pattern as Close).
+	// Log after the unlock, as Close does: the lock guards only the connection.
 	if writeErr != nil {
 		log.Debug().Str("addr", t.addr).Err(writeErr).Msg("tcp write failed; closing connection")
 	}
@@ -95,8 +132,10 @@ func (t *tcpWriter) Write(ctx context.Context, r types.Record) error {
 }
 
 // closeUnlocked closes the connection without acquiring the mutex (caller must hold it).
+// The flush keeps the write deadline, so a stalled receiver cannot block it.
 func (t *tcpWriter) closeUnlocked() error {
 	if t.conn != nil {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(t.timeout()))
 		_ = t.w.Flush()
 		err := t.conn.Close()
 		t.conn = nil
@@ -111,6 +150,7 @@ func (t *tcpWriter) Close() error {
 	var remote string
 	var err error
 	if t.conn != nil {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(t.timeout()))
 		_ = t.w.Flush()
 		remote = t.conn.RemoteAddr().String()
 		err = t.conn.Close()
@@ -119,7 +159,7 @@ func (t *tcpWriter) Close() error {
 	}
 	t.mu.Unlock()
 
-	// Log outside the mutex to avoid deadlock with tcpLogWriter
+	// Log after the unlock: the lock guards only the connection.
 	if remote != "" {
 		if err == nil {
 			log.Debug().Str("remote", remote).Msg("tcp connection closed")
@@ -128,75 +168,4 @@ func (t *tcpWriter) Close() error {
 		}
 	}
 	return err
-}
-
-// tcpLogWriter wraps tcpWriter to implement io.Writer for zerolog.
-// It buffers logs until the TCP connection is established, then flushes them.
-type tcpLogWriter struct {
-	tw     *tcpWriter
-	mu     sync.Mutex
-	buffer [][]byte // buffered log entries before connection
-}
-
-// Write implements io.Writer for zerolog integration.
-// It sends each log line as a JSON object with timestamp and message fields.
-// If the connection is not yet established, logs are buffered.
-func (l *tcpLogWriter) Write(p []byte) (n int, err error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	entry := logEntry{
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Message:   string(p),
-	}
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return 0, err
-	}
-	data = append(data, '\n')
-
-	l.tw.mu.Lock()
-	connected := l.tw.conn != nil
-	if connected {
-		_, err = l.tw.w.Write(data)
-		if err == nil {
-			_ = l.tw.w.Flush()
-		}
-	}
-	l.tw.mu.Unlock()
-
-	if !connected {
-		// Buffer the log entry for later
-		l.buffer = append(l.buffer, data)
-	}
-
-	return len(p), err
-}
-
-// Flush sends all buffered log entries to the TCP connection.
-// Call this after the connection is established.
-func (l *tcpLogWriter) Flush() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.tw.mu.Lock()
-	defer l.tw.mu.Unlock()
-
-	if l.tw.conn == nil {
-		return nil
-	}
-
-	for _, data := range l.buffer {
-		if _, err := l.tw.w.Write(data); err != nil {
-			return err
-		}
-	}
-	l.buffer = nil
-	return l.tw.w.Flush()
-}
-
-// LogWriter returns an io.Writer that sends log messages as JSON over TCP.
-// It implements the LogWriterProvider interface.
-func (t *tcpWriter) LogWriter() io.Writer {
-	return &tcpLogWriter{tw: t}
 }

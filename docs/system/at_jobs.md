@@ -1,13 +1,10 @@
----
-alpha: true
----
 # At Jobs
 
 **Category**: System<br>
 **Evidence type**: at job spool + output spool + at.allow/deny + `atq` + `com.apple.atrun` launchd state<br>
 **Default paths**: `/private/var/at/jobs`, `/var/at/jobs`, `/usr/lib/cron/jobs`, `/private/var/at/spool`, `/var/at/spool`, `/usr/lib/cron/spool`, `/private/var/at/at.deny`, `/usr/lib/cron/at.allow`, `/usr/lib/cron/at.deny`<br>
 **Source code**: `internal/modules/system/at_jobs.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-24
 
 ## Description
 
@@ -19,7 +16,7 @@ The `at` service stores commands for scheduled execution. Job files can exist ev
 
 Kangal reads job and output spools, access-control files, the `atq` queue, and `atrun` state. It compares queue entries with files and keeps command failures and unmatched jobs. It does not follow links for content reads.
 
-Directory or stat failures can omit sources without status counters. Empty output or a daemon status record does not prove full queue coverage. Job bodies and command output can contain secrets.
+A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record with `read_error` and `evidence_partial: true`. The module counts an absent source in `artifacts_excluded`. Two directory paths can resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`. Kangal reads that directory one time. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
 
 ## Record kinds
 
@@ -33,14 +30,47 @@ One access-control file, spool control artifact, or output spool file.
 
 One job spool entry or an unmatched queue entry. For malformed filenames, Kangal emits job records with parse errors.
 
-### `status`
+### `atrun_daemon`
 
-Daemon and queue-command state after the file stages finish without an error. An earlier error, cancellation, or output failure can prevent this record.
+One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`, `atq_output_truncated`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
+
+### `collection_error`
+
+One record for each source that failed. It has the [standard `collection_error` fields](../output/status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+
+These are not source failures:
+
+- A failed `launchctl print`: launchd does not know the job when `atrun` is not loaded. The `at_daemon.error` field keeps that text.
+- An atrun plist that does not decode, but whose bytes the record keeps. The status counts it in `atrun_plist_unparsed_count`.
+- A failed `atq` that printed output. The status `source_errors["atq"]` has the error, and Kangal parses the output.
+
+### `collection_status`
+
+The last record of the run. It uses the [standard status fields](../output/status-record.md).
+
+This module adds:
+
+- `access_control_files_emitted`: the number of `at.allow` and `at.deny` file records.
+- `spool_control_files_emitted`: the number of `.SEQ` and `.lockfile` records.
+- `jobs_emitted`: the number of `job` records, file-backed and command-only.
+- `output_spool_files_emitted`: the number of output spool file records.
+- `artifacts_excluded`: the number of access-control files and spool directories that do not exist.
+- `read_errors`: the number of files whose content Kangal could not read. Each record has `read_error` and `evidence_partial: true`.
+- `at_c_command_errors`: the number of `at -c` failures on jobs that have no spool file content in the record. Each record has `at_c_command_error` and `evidence_partial: true`.
+- `atrun_plist_unparsed_count`: 1 when the atrun plist does not decode, but `at_daemon.plist_read_evidence` keeps its bytes. This does not set `partial`.
+
+`source_errors` has one entry for each failed source. The key is the path, `atq` or `launchctl`. `source_issues` can have these kinds:
+
+- `read`: Kangal found the file but could not read its content. The item record has `read_error`.
+- `file_truncated`: the output spool record keeps only the first 256 KiB. The record has `evidence_partial: true`.
+- `output_truncated`: the `atq` output or the `at -c` output of a job with no spool file content keeps only the first 256 KiB. The record has `evidence_partial: true`.
+- `at_c`: `at -c` failed for a job with no spool file content in the record. The job record has `at_c_command_error`.
+- `enrichment`: `at -c` failed, or its output is cut, for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
 
 ## Data formatting
 
 - **Filename decoding (Apple):** `sscanf("%c%5lx%8lx")` → queue + 5 hex job id + 8 hex schedule, e.g. `a0001a019bdcd2`.
-- **Body parsing (phased):** preamble (`#!`, `# atrun`, `# mail`, `umask`, Apple `export VAR=value` with physical-line continuations); generated `cd … || { … }` wrapper (including multiline cwd); post-wrapper `OLDPWD` boilerplate; then user command lines.
+- **Body parsing (phased):** Kangal parses the body in four phases. The first phase is the preamble: `#!`, `# atrun`, `# mail`, `umask`, and Apple `export VAR=value` lines with physical-line continuations. The second phase is the generated `cd … || { … }` wrapper, also with a multiline working directory. The third phase is the `OLDPWD` boilerplate after the wrapper. The last phase is the user command lines.
 - **Execution state:** derived from mode bits and decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
 - **Reconciliation:** `seen_in_file` / `seen_in_atq` with fingerprint `queue|job_id` or POSIX `job_id|decimal` when queue is absent.
 - **Command enrichment:** `atq -v` once per run and `at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).
@@ -53,7 +83,7 @@ Daemon and queue-command state after the file stages finish without an error. An
 
 **Source:** Derived — source timestamp selection
 
-File-backed jobs use the decoded filename schedule, then file creation time, then modification time. Metadata-only file records use the file-time fallback. Command-only jobs use the queue schedule in the local timezone, then queue-command invocation time. Status uses collection time.
+File-backed jobs use the decoded filename schedule, then file creation time, then modification time. Metadata-only file records use the file-time fallback. Command-only jobs use the queue schedule in the local timezone, then queue-command invocation time. The `atrun_daemon` record uses collection time.
 
 ### `event_time_desc`
 
@@ -71,19 +101,19 @@ Source role: `access_control`, `job_spool_control`, `job_file`, `output_spool`, 
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Record role: `file`, `job`, or `status`.
+Record role: `file`, `job`, `atrun_daemon`, `collection_error`, or `collection_status`.
 
 ### `data.path`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-File path. Not included on command-only jobs or status.
+File path. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.canonical_source_path`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Path used for deduplication. For a symlink, this is the link path, not its target. Not included on command-only jobs or status.
+Path used for deduplication. For a symlink, this is the link path, not its target. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.job_filename`
 
@@ -95,85 +125,7 @@ Job file basename. Included only on file-backed jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Metadata on file-backed records. Not included on command-only jobs/status.
-
-### `data.file.path`
-
-**Source:** Filesystem metadata
-
-Path of the observed file. Included when `data.file` is available.
-
-### `data.file.mode`
-
-**Source:** Filesystem metadata
-
-File mode bits. Included when `data.file` is available.
-
-### `data.file.mod_time`
-
-**Source:** Filesystem metadata
-
-File modification time. Included when `data.file` is available.
-
-### `data.file.owner_user`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner account name. Included when `data.file` is available.
-
-### `data.file.owner_group`
-
-**Source:** Filesystem metadata
-
-Resolved file-owner group name. Included when `data.file` is available.
-
-### `data.file.hostname`
-
-**Source:** Filesystem metadata
-
-Host name for the metadata observation. Included when `data.file` is available.
-
-### `data.file.size`
-
-**Source:** Filesystem metadata
-
-File size in bytes. Included when `data.file` is available.
-
-### `data.file.uid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner user ID. Included when `data.file` is available.
-
-### `data.file.gid`
-
-**Source:** Filesystem metadata
-
-Numeric file-owner group ID. Included when `data.file` is available.
-
-### `data.file.birth_time`
-
-**Source:** Filesystem metadata
-
-File creation time, when available.
-
-### `data.file.sha1`
-
-**Source:** Filesystem metadata
-
-SHA-1 of the captured content, when available.
-
-### `data.file.symlink_target`
-
-**Source:** Filesystem metadata
-
-Literal link target, when available.
-
-### `data.file.nlink`
-
-**Source:** Filesystem metadata
-
-Positive link count, when available.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field. `sha1` in the object is the same value as `data.sha1`, only when Kangal read the whole file and the opened file matched the `lstat`. A truncated output spool file has no `sha1` in the object.
 
 ### `data.policy`
 
@@ -210,6 +162,12 @@ SHA-1 of content read with no error. Not included on read error or for a truncat
 **Source:** Job, control, or output spool artifact and collection result
 
 Read failure, link refusal, or integrity failure. Content fields are not included on failure.
+
+### `data.evidence_partial`
+
+**Source:** Collection result
+
+`true` when the record misses evidence. The content read failed, or the record keeps only a prefix of the output spool content or of the command output. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -347,37 +305,37 @@ Whether the decoded filename has canonical form. Included when filename fields a
 
 **Source:** Job shell-wrapper body
 
-User ID text from the job body, not the numeric file-owner ID. Not included when empty or unreadable.
+User ID text from the job body, not the numeric file-owner ID. This field is absent when it is empty or unreadable.
 
 ### `data.gid`
 
 **Source:** Job shell-wrapper body
 
-Group ID text from the job body, not the numeric file-owner ID. Not included when empty or unreadable.
+Group ID text from the job body, not the numeric file-owner ID. This field is absent when it is empty or unreadable.
 
 ### `data.mail_to`
 
 **Source:** Job shell-wrapper body
 
-Mail target from the job body. Not included when empty or unreadable.
+Mail target from the job body. This field is absent when it is empty or unreadable.
 
 ### `data.umask`
 
 **Source:** Job shell-wrapper body
 
-Job-body umask. Not included when empty or unreadable.
+Job-body umask. This field is absent when it is empty or unreadable.
 
 ### `data.shell`
 
 **Source:** Job shell-wrapper body
 
-Job-body shell. Not included when empty or unreadable.
+Job-body shell. This field is absent when it is empty or unreadable.
 
 ### `data.command`
 
 **Source:** Job shell-wrapper body
 
-Parsed job command. Not included when empty or unreadable.
+Parsed job command. This field is absent when it is empty or unreadable.
 
 ### `data.body_parse_error`
 
@@ -395,13 +353,13 @@ Included with body `mail_to`. Requests mail even without command output.
 
 **Source:** Job shell-wrapper body
 
-Body environment variable names and values. Not included when empty.
+Body environment variable names and values. This field is absent when it is empty.
 
 ### `data.commands`
 
 **Source:** Job shell-wrapper body
 
-Body export statements and command lines. Not included when empty.
+Body export statements and command lines. This field is absent when it is empty.
 
 ### `data.match_fingerprint`
 
@@ -479,49 +437,49 @@ Number of possible file matches for an ambiguous POSIX job. Included when greate
 
 **Source:** `atq` output or command result
 
-Command provenance on status and file/command-only jobs, when available.
+Command provenance on `atrun_daemon` and file/command-only jobs, when available.
 
 ### `data.atq_command_error`
 
 **Source:** `atq` output or command result
 
-Command failure on status or file-backed jobs. Command-only jobs do not copy this key.
+Command failure on `atrun_daemon` or file-backed jobs. Command-only jobs do not copy this key. The status `source_errors["atq"]` has the same text.
 
 ### `data.atq_command_attempted`
 
 **Source:** `atq` output or command result
 
-Status only. Always included; false when disabled or no result exists.
+`atrun_daemon` only. Always included; false when disabled or no result exists.
 
 ### `data.atq_invoked_at`
 
 **Source:** `atq` output or command result
 
-Queue-command invocation time. Status only; not included when unavailable.
+Queue-command invocation time. `atrun_daemon` only; not included when unavailable.
 
 ### `data.atq_output_raw`
 
 **Source:** `atq` output or command result
 
-Captured non-empty queue-command output. Status only; read `atq_output_truncated`.
+Captured non-empty queue-command output. `atrun_daemon` only; read `atq_output_truncated`.
 
 ### `data.atq_jobs_parsed`
 
 **Source:** `atq` output or command result
 
-Positive parsed-job count. Status only; not included at zero.
+Positive parsed-job count. `atrun_daemon` only; not included at zero.
 
 ### `data.atq_unparsed_lines`
 
 **Source:** `atq` output or command result
 
-Positive unparsed-line count. Status only; not included at zero.
+Positive unparsed-line count. `atrun_daemon` only; not included at zero.
 
 ### `data.atq_output_truncated`
 
 **Source:** `atq` output or command result
 
-Status only; included when capped stdout is not full.
+`atrun_daemon` only; included when capped stdout is not full.
 
 ### `data.at_c_source`
 
@@ -575,7 +533,7 @@ True when command output is a captured prefix. Not included when false.
 
 **Source:** launchd command output or daemon/override plist
 
-Launchd/atrun state on jobs and status, when resolved.
+Launchd/atrun state on jobs and `atrun_daemon`, when resolved.
 
 ### `data.at_daemon.loaded`
 
@@ -593,25 +551,25 @@ Included when `check_status` is set.
 
 **Source:** launchd command output or daemon/override plist
 
-Result of the daemon-state check. Not included when empty.
+Result of the daemon-state check. This field is absent when it is empty.
 
 ### `data.at_daemon.state`
 
 **Source:** launchd command output or daemon/override plist
 
-State reported by launchd. Not included when empty.
+State reported by launchd. This field is absent when it is empty.
 
 ### `data.at_daemon.source`
 
 **Source:** launchd command output or daemon/override plist
 
-Command or plist used for the daemon-state result. Not included when empty.
+Command or plist used for the daemon-state result. This field is absent when it is empty.
 
 ### `data.at_daemon.error`
 
 **Source:** launchd command output or daemon/override plist
 
-Daemon-state collection error. Not included when empty.
+Daemon-state collection error. This field is absent when it is empty.
 
 ### `data.at_daemon.pid`
 
@@ -647,13 +605,13 @@ Combined disabled state. Not included when unknown.
 
 **Source:** launchd command output or daemon/override plist
 
-Fallback override plist path. Not included when empty.
+Fallback override plist path. This field is absent when it is empty.
 
 ### `data.at_daemon.override_plist_error`
 
 **Source:** launchd command output or daemon/override plist
 
-Fallback override plist read error. Not included when empty.
+Fallback override plist read error. This field is absent when it is empty.
 
 ### `data.at_daemon.plist_read_evidence`
 
@@ -661,7 +619,11 @@ Fallback override plist read error. Not included when empty.
 
 Present when the fallback read or parse fails. `path` identifies the file.
 `parse_error` gives the error, and `evidence_partial` is `true`.
-The parent record also sets `data.evidence_partial` to `true`.
+When the read fails or keeps only a prefix, the `atrun_daemon` record and
+each `job` record set `data.evidence_partial` to `true`. The status
+`source_errors` also has an entry under the plist path. When the plist does not
+decode but the container keeps all its bytes, the status counts it in
+`atrun_plist_unparsed_count`.
 
 The container keeps bytes in `plist_raw_base64`, up to 8 MiB.
 `plist_raw_original_length` gives the full byte count or the initial `Fstat` size.
@@ -670,14 +632,14 @@ A finished read has `plist_raw_sha1`. A partial read has
 The prefix hash is not a full-file hash. A concurrent change can make the initial size stale.
 Devices and FIFOs have no bytes that Kangal kept.
 
-Large records use [linked chunk events](../ARCHITECTURE.md#large-output-records).
+Large records use [linked chunk events](../guide/output.md#large-output-records).
 
 Source: [`at_jobs.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/at_jobs.go)
 and [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
 ## Example output
 
-**Example provenance:** Selected-field excerpt. No current live provenance record is available for this example.
+**Example provenance:** The job excerpt is a selected-field excerpt with no live provenance record. The `atrun_daemon` and status records come from a live run on macOS, 2026-11-20.
 
 ### File-backed job excerpt
 
@@ -696,6 +658,55 @@ and [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/sy
     "seen_in_atq": true,
     "atq_spool_filename": "a0001a019bdcd2",
     "at_c_job_ref": "a0001a019bdcd2"
+  }
+}
+```
+
+### `atrun_daemon` and status records
+
+From a live run as a user that is not root, on a host with no at jobs. `atrun` is not loaded, so `launchctl print` fails and the plist gives the disabled state.
+
+```json
+{
+  "module": "at_jobs",
+  "category": "system",
+  "event_time_desc": "atrun daemon state at collection time",
+  "data": {
+    "record_kind": "atrun_daemon",
+    "source_type": "atrun_daemon",
+    "at_daemon": {
+      "disabled": true,
+      "error": "exit status 113: Bad request.\nCould not find service \"com.apple.atrun\" in domain for system",
+      "loaded": false,
+      "plist_disabled": true,
+      "source": "launchctl print system/com.apple.atrun; plist fallback /System/Library/LaunchDaemons/com.apple.atrun.plist"
+    },
+    "atq_command_attempted": true,
+    "atq_command_invocation": "atq -v",
+    "atq_invoked_at": "2026-11-20T22:42:41.46386Z"
+  }
+}
+```
+
+```json
+{
+  "module": "at_jobs",
+  "category": "system",
+  "event_time_desc": "collection_time (status record)",
+  "data": {
+    "record_kind": "collection_status",
+    "termination": "completed",
+    "partial": false,
+    "records_emitted": 2,
+    "access_control_files_emitted": 1,
+    "artifacts_excluded": 1,
+    "at_c_command_errors": 0,
+    "evidence_partial_emitted": 0,
+    "jobs_emitted": 0,
+    "output_spool_files_emitted": 0,
+    "read_errors": 0,
+    "source_issue_count": 0,
+    "spool_control_files_emitted": 0
   }
 }
 ```

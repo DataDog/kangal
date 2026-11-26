@@ -20,10 +20,11 @@ performance, general package structure, style, and logging belong to
 forensic behavior stay in this lane. Kangal-specific `ModulePlan`, typed-resource,
 and live-cohort admission invariants are module conformance and stay here, as
 do the cancellation semantics of ACQ-8 and OUT-4; goroutine, channel, lock and
-race mechanics belong to `go-code-reviewer`. The lane ownership table that
-`/kangal-review` passes decides which lane owns a finding. List an issue that
-`go-code-reviewer` owns under "Cross-lane items" with its scenario and
-contract, but no severity.
+race mechanics belong to `go-code-reviewer`. The
+[lane ownership](../commands/kangal-review.md#lane-ownership) table decides
+which lane owns a finding, and the
+[report rules](../commands/kangal-review.md#report-rules) set the Minor and
+"no findings" format. Apply them; do not restate them.
 
 ## Input
 
@@ -74,7 +75,9 @@ Read `ai-runbooks/references/kangal-common-pitfalls.md` and audit only the
 active checklist entries in that file. Also audit the OUT, FIELD, BOUNDS and
 ACQ-1–ACQ-8 rules in `ai-runbooks/references/kangal-module-conventions.md`
 that pass 1 does not own, including ACQ-3 staging safety (no-follow opens,
-`O_EXCL` copies, a surfaced sidecar-copy failure; pitfall B1). When pass 1
+`O_EXCL` copies, a surfaced sidecar-copy failure; pitfall B1). For OUT-4,
+check the judgment rules that `statustest` cannot catch, such as counter
+suffixes that agree with their meaning. When pass 1
 returns, rate each item in its "Context for pass 2" list here, or dismiss it
 with the reason. Also rate, under the severity contract, a change the fix
 skill's Invariants reserve for the user that neither the specification nor a
@@ -94,6 +97,13 @@ For each finding, include:
 5. the specific fix
 
 ### 3. Docs correctness and analyst readability
+
+Follow the manifest's "Docs pass" line (the
+[docs pass rule](../commands/kangal-review.md#docs-pass)). For `run`, launch
+the child as below. For `PR text check only`, give the child only the PR
+title and body for a LANG check. For `skipped`, do not launch the child.
+Report a skipped check, and the LANG result of text that no check read, as
+`not checked (docs pass skipped: <reason>)`.
 
 Launch `kangal-docs-reviewer` with the review manifest, target list, change
 patch, and review mode. Include the fix ledger, approved specification, and
@@ -131,7 +141,6 @@ Major findings follow the severity contract in `kangal-common-pitfalls.md`.
 - `file:line` - Finding; scenario; violated contract or threat (W1–W5); in-delta or pre-existing; all instances; exact fix
 
 ### Minor Issues
-[One finding per line, grouped by theme, at most 15; the rest only as `Theme: N (file, file)` lines. When a fix ledger is passed, list every Minor, one line each]
 - `file:line` - Finding; fix in a clause
 - Theme: N (file, file)
 
@@ -142,12 +151,8 @@ Major findings follow the severity contract in `kangal-common-pitfalls.md`.
 ### Passes Completed
 - Forensic completeness: target/context checked, or not applicable
 - Recurring pitfalls: checklist entries and files checked, and each pass 1 "Context for pass 2" item rated or dismissed with its reason
-- Docs correctness/readability: commands run, module-template compliance result required by the docs component, and docs/source/live-test artifacts checked, or not applicable
+- Docs correctness/readability: commands run, module-template compliance result required by the docs component, and docs/source/live-test artifacts checked, PR text check only, or skipped with the manifest's reason
 ```
 
 Order findings by the owning severity policy. Include the LANG result,
 reviewed surfaces, source issue, and unresolved checks in the report.
-
-Treat "no findings" as complete only when each pass states the target files,
-context files, checklist sections, commands, and high-risk checks it actually
-performed.

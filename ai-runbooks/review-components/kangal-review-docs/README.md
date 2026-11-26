@@ -36,7 +36,10 @@ Review the requested docs target plus required context:
   `docs/assets/collection-lazy-concurrency.svg`,
   `docs/assets/collection-output.svg`,
   `docs/assets/filesystem-timeline-scope.svg`,
-  `docs/assets/filesystem-timeline-stream.svg`, `docs/index.md`,
+  `docs/assets/filesystem-timeline-stream.svg`, `docs/guide/quick-start.md`,
+  `docs/guide/modules-and-groups.md`, `docs/guide/output.md`, `docs/output/coverage.md`,
+  `docs/output/status-record.md`, `docs/output/collection-manifest.md`,
+  `docs/output/record-schema.md`,
   `ai-runbooks/references/kangal-collection-orchestration.md` with every file
   in `ai-runbooks/references/kangal-collection-orchestration/`, and the module
   implementation/testing skills
@@ -132,6 +135,9 @@ content. Inspect Markdown outside fenced code blocks and the rendered headings:
   the `filesystem_timeline` page,
   [Filesystem Timeline Documentation](../../skills/kangal-document-module/SKILL.md#filesystem-timeline-documentation)).
   Verify that each exception fits the module's evidence type and content.
+- The template has one optional slot between the header and `## Description`:
+  exactly one `!!! warning "Large output"` admonition, only for a module in
+  `largeOutputModules` in `internal/cli/list.go`.
 - Check field heading levels against the field conventions. Logical grouping
   must not change the required level of individual field headings.
 
@@ -166,10 +172,13 @@ For module docs, verify the page matches the code behavior:
   and its known source keys, with a statement that other source keys are kept
   verbatim (a nested source key needs no entry of its own)
 - documented fields the module cannot emit are removed
+- the status-related sections follow
+  [Status record fields](../../skills/kangal-document-module/SKILL.md#status-record-fields),
+  and each status counter's meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
-  partial and `evidence_chunk` records included), and its binary, timestamp,
-  enum and raw values, are documented
+  `excluded_entry`, partial and `evidence_chunk` records included), and its
+  binary, timestamp, enum and raw values, are documented
 - example output is valid JSON, anonymized, and structurally consistent with the
   module's records
 - caveats and "Further research needed" notes match known parser limitations
@@ -287,8 +296,8 @@ points:
   retains no private walk or full package graph, preserves complete
   observations and the complete manifest, prevents source keys from replacing
   collector evidence, uses lowercase SHA-1, and documents both coverage
-  boundaries with `scope_container_records` and
-  `unexpanded_package_link_records`;
+  boundaries with `scope_containers_emitted` and
+  `unexpanded_package_links_emitted`;
 - the Unified Log view matches the concrete planned handle and shows one command
   with a fixed whole-second boundary derived from the snapshot, one bounded line
   read and decode, interest routing,

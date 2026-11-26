@@ -8,7 +8,6 @@ package network
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -27,6 +26,8 @@ import (
 const connectionsModuleName = "network_connections"
 
 const (
+	// lsofTool is the source_errors key of both lsof commands.
+	lsofTool              = "lsof"
 	lsofConnectionsSource = "/usr/sbin/lsof -nP -w -iTCP -iUDP -F0pcLuftanPT -T fqs"
 	processPathSource     = "/usr/sbin/lsof -nP -w -a -p <pid-list> -d txt -F0pfn"
 	connectionsTimeout    = 20 * time.Second
@@ -92,132 +93,131 @@ var _ registry.Module = connectionsModule{}
 func init() { registry.Register(newConnectionsModule()) }
 
 type connectionsStats struct {
-	sockets           int
-	malformed         int
-	processPaths      int
-	processPathIssues []processPathParseIssue
-	sourceErrors      map[string]string
-	sourceWarnings    map[string]string
-	sourceFailures    []error
+	sockets      int
+	malformed    int
+	processPaths int
+	// malformedPaths counts the malformed_process_path records.
+	malformedPaths int
 }
 
 func (m connectionsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
 	hostname := cachedHostname()
 	stats := &connectionsStats{}
+	st := newNetworkStatus(connectionsModuleName, connectionsModuleName, collectedAt, fn)
+	st.Set("source", lsofConnectionsSource)
+	finish := func(err error) error {
+		st.Add("sockets_emitted", stats.sockets)
+		st.Add("malformed_emitted", stats.malformed)
+		st.Add("malformed_process_paths_emitted", stats.malformedPaths)
+		st.Add("process_paths_cached_count", stats.processPaths)
+		return st.Finish(ctx, err)
+	}
 
 	log.Debug().
 		Str("hostname", hostname).
 		Msg("network_connections: starting collection")
 
+	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
+		return finish(err)
+	}
 	result, err := m.runLsof(ctx)
-	if result.stderr != "" {
-		stats.addSourceWarning(lsofConnectionsSource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(lsofConnectionsSource, err)
+	failed, emitErr := recordCommand(ctx, st, lsofTool, lsofConnectionsSource, "lsof_stderr", result, err)
+	if emitErr != nil {
+		return finish(emitErr)
 	}
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
-		return stats.withSourceFailures(err)
+		return finish(err)
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", lsofConnectionsSource).Msg("network_connections: source collection failed")
-		record := newRecord(recordSpec{
-			module:      connectionsModuleName,
-			tool:        "kangal",
-			collectedAt: collectedAt,
-			eventTime:   collectedAt,
-			eventDesc:   "collection status at collection time",
-			sourcePath:  lsofConnectionsSource,
-			hostname:    hostname,
-			data:        map[string]any{"record_kind": "collection_error", "source": lsofConnectionsSource, "error": err.Error()},
-		})
-		if emitErr := fn(record); emitErr != nil {
-			return errors.Join(
-				fmt.Errorf("network_connections: source collection failed for %s: %w", lsofConnectionsSource, err),
-				fmt.Errorf("network_connections: emit collection_error for %s: %w", lsofConnectionsSource, emitErr),
-			)
-		}
-		if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
-			return stats.withSourceFailures(err)
-		}
-	} else {
-		if err != nil {
-			log.Debug().
-				Err(err).
-				Str("source", lsofConnectionsSource).
-				Int("output_bytes", len(result.stdout)).
-				Msg("network_connections: lsof errored but produced output; parsing anyway")
-		}
-		sockets := parseLsofSockets(result.stdout)
-		processPaths, err := m.collectProcessPaths(ctx, stats, sockets)
-		if err != nil {
-			return stats.withSourceFailures(err)
-		}
-		if err := m.emitLsof(ctx, sockets, processPaths, collectedAt, hostname, stats, fn); err != nil {
-			return stats.withSourceFailures(err)
-		}
+		return finish(nil)
 	}
-
-	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
-		return stats.withSourceFailures(err)
+	if failed {
+		log.Debug().
+			Err(err).
+			Str("source", lsofConnectionsSource).
+			Int("output_bytes", len(result.stdout)).
+			Msg("network_connections: lsof errored but produced output; parsing anyway")
+	}
+	sockets := parseLsofSockets(result.stdout)
+	processPaths, err := m.collectProcessPaths(ctx, st, stats, sockets, collectedAt, hostname)
+	if err != nil {
+		return finish(err)
+	}
+	if err := m.emitLsof(ctx, sockets, processPaths, collectedAt, hostname, stats, st); err != nil {
+		return finish(err)
 	}
 	log.Debug().
 		Int("sockets", stats.sockets).
 		Int("malformed_records", stats.malformed).
 		Int("process_paths", stats.processPaths).
-		Int("source_errors", len(stats.sourceErrors)).
-		Int("source_warnings", len(stats.sourceWarnings)).
 		Msg("network_connections: finished collection")
-	if err := fn(m.statusRecord(collectedAt, stats)); err != nil {
-		return stats.withSourceFailures(fmt.Errorf("network_connections: emit collection_status: %w", err))
-	}
-	return stats.withSourceFailures(checkInterrupted(ctx, connectionsModuleName))
+	return finish(checkInterrupted(ctx, connectionsModuleName))
 }
 
-func (m connectionsModule) collectProcessPaths(ctx context.Context, stats *connectionsStats, sockets []lsofSocket) (map[int]processPathInfo, error) {
+func (m connectionsModule) collectProcessPaths(ctx context.Context, st *collection.Status, stats *connectionsStats, sockets []lsofSocket, at time.Time, hostname string) (map[int]processPathInfo, error) {
 	pids := socketProcessIDs(sockets)
 	if len(pids) == 0 {
 		return nil, nil
 	}
 	result, err := m.runProcessPaths(ctx, pids)
-	if result.stderr != "" {
-		stats.addSourceWarning(processPathSource, result.stderr)
-	}
-	if err != nil {
-		stats.addSourceError(processPathSource, err)
-	}
+	failed := recordEnrichmentCommand(ctx, st, processPathSource, "process_path_stderr", result, err)
 	if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 		return nil, err
 	}
-	if err != nil && len(bytes.TrimSpace(result.stdout)) == 0 {
+	if failed && len(bytes.TrimSpace(result.stdout)) == 0 {
 		log.Debug().Err(err).Str("source", processPathSource).Msg("network_connections: process path enrichment failed")
 		return nil, nil
 	}
-	if err != nil {
+	if failed {
 		log.Debug().Err(err).Str("source", processPathSource).Msg("network_connections: process path enrichment errored but produced output; parsing anyway")
 	}
 	paths, issues := parseProcessPaths(result.stdout)
 	for _, issue := range issues {
-		stats.addProcessPathParseIssue(issue)
 		log.Debug().
 			Str("source", processPathSource).
 			Str("parse_error", issue.reason).
 			Any("raw_fields", issue.rawFields).
 			Msg("network_connections: malformed process path enrichment; preserved raw fields")
+		if err := emitMalformedProcessPath(st, issue, at, hostname); err != nil {
+			return nil, err
+		}
+		stats.malformedPaths++
 	}
 	stats.processPaths = len(paths)
 	return paths, nil
 }
 
-func (m connectionsModule) emitLsof(ctx context.Context, sockets []lsofSocket, processPaths map[int]processPathInfo, at time.Time, hostname string, stats *connectionsStats, fn func(types.Record) error) error {
+// emitMalformedProcessPath writes one process path fragment that did not
+// parse. The malformed_process_path record keeps the raw lsof fields, so no
+// evidence is missing and the fragment does not set partial (R4).
+func emitMalformedProcessPath(st *collection.Status, issue processPathParseIssue, at time.Time, hostname string) error {
+	return st.Emit(newRecord(recordSpec{
+		module:      connectionsModuleName,
+		tool:        "kangal",
+		collectedAt: at,
+		eventTime:   at,
+		eventDesc:   "collection_time (live system state)",
+		sourcePath:  processPathSource,
+		hostname:    hostname,
+		data: map[string]any{
+			"record_kind": "malformed_process_path",
+			"source":      processPathSource,
+			"parse_error": issue.reason,
+			"raw_fields":  issue.rawFields,
+		},
+	}))
+}
+
+func (m connectionsModule) emitLsof(ctx context.Context, sockets []lsofSocket, processPaths map[int]processPathInfo, at time.Time, hostname string, stats *connectionsStats, st *collection.Status) error {
 	for _, socket := range sockets {
 		if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
 			return err
 		}
 		data := socket.data(processPaths)
-		if data["parse_error"] != nil {
-			stats.malformed++
+		malformed := data["parse_error"] != nil
+		if malformed {
 			parseErr, _ := data["parse_error"].(string)
 			log.Debug().
 				Str("source", lsofConnectionsSource).
@@ -226,7 +226,6 @@ func (m connectionsModule) emitLsof(ctx context.Context, sockets []lsofSocket, p
 				Any("raw_fields", data["raw_fields"]).
 				Msg("network_connections: malformed lsof socket record; emitted raw fields")
 		}
-		stats.sockets++
 		record := newRecord(recordSpec{
 			module:      connectionsModuleName,
 			tool:        "kangal",
@@ -238,95 +237,15 @@ func (m connectionsModule) emitLsof(ctx context.Context, sockets []lsofSocket, p
 			username:    socket.username(),
 			data:        data,
 		})
-		if err := fn(record); err != nil {
-			return fmt.Errorf("network_connections: emit socket from %s: %w", lsofConnectionsSource, err)
-		}
-		if err := checkInterrupted(ctx, connectionsModuleName); err != nil {
+		if err := st.Emit(record); err != nil {
 			return err
+		}
+		stats.sockets++
+		if malformed {
+			stats.malformed++
 		}
 	}
 	return nil
-}
-
-func (connectionsModule) statusRecord(at time.Time, stats *connectionsStats) types.Record {
-	data := map[string]any{
-		"record_kind":          "collection_status",
-		"source":               lsofConnectionsSource,
-		"sockets_emitted":      stats.sockets,
-		"malformed_records":    stats.malformed,
-		"process_paths_cached": stats.processPaths,
-	}
-	if len(stats.sourceErrors) > 0 {
-		data["source_errors"] = stats.sourceErrors
-	}
-	if len(stats.sourceWarnings) > 0 {
-		data["source_warnings"] = stats.sourceWarnings
-	}
-	if len(stats.processPathIssues) > 0 {
-		data["process_path_parse_errors"] = processPathIssueData(stats.processPathIssues)
-	}
-	return newRecord(recordSpec{
-		module:      connectionsModuleName,
-		tool:        "kangal",
-		collectedAt: at,
-		eventTime:   at,
-		eventDesc:   "collection status at collection time",
-		sourcePath:  connectionsModuleName,
-		hostname:    cachedHostname(),
-		data:        data,
-	})
-}
-
-func (s *connectionsStats) addSourceError(source string, cause error) {
-	if cause == nil {
-		return
-	}
-	s.addSourceFailure(source, cause.Error(), cause)
-}
-
-func (s *connectionsStats) addSourceMessage(source, msg string) {
-	if msg == "" {
-		return
-	}
-	s.addSourceFailure(source, msg, errors.New(msg))
-}
-
-func (s *connectionsStats) addProcessPathParseIssue(issue processPathParseIssue) {
-	s.processPathIssues = append(s.processPathIssues, issue)
-	s.addSourceMessage(processPathSource, "one or more unparsed process path fragments")
-}
-
-func (s *connectionsStats) addSourceFailure(source, msg string, cause error) {
-	if s.sourceErrors == nil {
-		s.sourceErrors = make(map[string]string, 2)
-	}
-	existing := s.sourceErrors[source]
-	merged := mergeSourceMessage(existing, msg)
-	s.sourceErrors[source] = merged
-	if merged == existing {
-		return
-	}
-	s.sourceFailures = append(s.sourceFailures, fmt.Errorf("%s: %w", source, cause))
-}
-
-func (s *connectionsStats) addSourceWarning(source, msg string) {
-	if msg == "" {
-		return
-	}
-	if s.sourceWarnings == nil {
-		s.sourceWarnings = make(map[string]string, 2)
-	}
-	s.sourceWarnings[source] = mergeSourceMessage(s.sourceWarnings[source], msg)
-}
-
-func (s *connectionsStats) withSourceFailures(err error) error {
-	if err == nil || len(s.sourceFailures) == 0 {
-		return err
-	}
-	errs := make([]error, 0, len(s.sourceFailures)+1)
-	errs = append(errs, err)
-	errs = append(errs, s.sourceFailures...)
-	return errors.Join(errs...)
 }
 
 type lsofSocket struct {
@@ -545,17 +464,6 @@ type processPathInfo struct {
 type processPathParseIssue struct {
 	reason    string
 	rawFields map[string]any
-}
-
-func processPathIssueData(issues []processPathParseIssue) []map[string]any {
-	out := make([]map[string]any, 0, len(issues))
-	for _, issue := range issues {
-		out = append(out, map[string]any{
-			"parse_error": issue.reason,
-			"raw_fields":  issue.rawFields,
-		})
-	}
-	return out
 }
 
 func parseProcessPaths(out []byte) (map[int]processPathInfo, []processPathParseIssue) {

@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 var errLoginHooksStop = errors.New("stop collection")
@@ -189,6 +189,7 @@ func TestLoginHooksClassicPlistEmitsFileAndHookRecords(t *testing.T) {
 	if extracted["LoginHook"] == nil || extracted["LogoutHook"] == nil {
 		t.Fatalf("extracted = %#v, want LoginHook and LogoutHook", extracted)
 	}
+	assertRecordFileObject(t, "preference file", files[0].Data, "file", pref)
 }
 
 func TestLoginHooksMissingArtifacts(t *testing.T) {
@@ -212,11 +213,11 @@ func TestLoginHooksMissingArtifacts(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["files_seen"] != 0 {
-		t.Fatalf("files_seen = %v, want 0", status[0].Data["files_seen"])
+	if status[0].Data["files_count"] != 0 {
+		t.Fatalf("files_count = %v, want 0", status[0].Data["files_count"])
 	}
-	if status[0].Data["paths_skipped"] != 1 {
-		t.Fatalf("paths_skipped = %v, want 1", status[0].Data["paths_skipped"])
+	if status[0].Data["paths_excluded"] != 1 {
+		t.Fatalf("paths_excluded = %v, want 1", status[0].Data["paths_excluded"])
 	}
 }
 
@@ -280,13 +281,11 @@ func TestLoginHooksProfilesPlainTextStdoutSetsSkipReasonOnStatus(t *testing.T) {
 	})
 	recs := collectLoginHooks(t, m)
 	status := firstRecordByKind(t, recs, kindStatus)
-	if status.Data["profiles_output_plist_error"] == nil {
-		t.Fatalf("profiles_output_plist_error = %v, want non-nil", status.Data["profiles_output_plist_error"])
-	}
-	errMsg, ok := status.Data["profiles_output_plist_error"].(string)
+	out := firstRecordByKind(t, recs, kindProfiles)
+	errMsg, ok := out.Data["profiles_output_plist_error"].(string)
 	if !ok || !strings.Contains(errMsg, "not plist XML") {
 		t.Fatalf("profiles_output_plist_error = %v (%T), want string containing %q",
-			status.Data["profiles_output_plist_error"], status.Data["profiles_output_plist_error"], "not plist XML")
+			out.Data["profiles_output_plist_error"], out.Data["profiles_output_plist_error"], "not plist XML")
 	}
 	if got := len(recordsByKind(recs, kindProfile)); got != 0 {
 		t.Fatalf("profile payload records = %d, want 0", got)
@@ -664,11 +663,11 @@ func TestLoginHooksPlistExceedsDecodeCap(t *testing.T) {
 		t.Fatalf("error = %q, want containing %q", errMsg, "preference plist exceeds")
 	}
 	status := firstRecordByKind(t, recs, kindStatus)
-	if status.Data["files_seen"] != 1 {
-		t.Fatalf("files_seen = %v, want 1", status.Data["files_seen"])
+	if status.Data["files_count"] != 1 {
+		t.Fatalf("files_count = %v, want 1", status.Data["files_count"])
 	}
-	if status.Data["files_parsed"] != 0 {
-		t.Fatalf("files_parsed = %v, want 0", status.Data["files_parsed"])
+	if status.Data["files_parsed_count"] != 0 {
+		t.Fatalf("files_parsed_count = %v, want 0", status.Data["files_parsed_count"])
 	}
 }
 
@@ -864,8 +863,17 @@ func TestLoginHooksProfilesStderrDoesNotBlockPayloadParsing(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["profiles_command_stderr"] == nil {
-		t.Fatalf("profiles_command_stderr = %v, want non-nil", status[0].Data["profiles_command_stderr"])
+	out := firstRecordByKind(t, recs, kindProfiles)
+	if out.Data["profiles_command_stderr"] == nil {
+		t.Fatalf("profiles_command_stderr = %v, want non-nil", out.Data["profiles_command_stderr"])
+	}
+	// A5: stderr of a command that succeeded is an issue that keeps partial false.
+	want := []map[string]any{{"kind": "stderr", "path": "profiles (test)", "error": "profiles warning"}}
+	if got := status[0].Data["source_issues"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("source_issues = %v, want %v", got, want)
+	}
+	if status[0].Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status[0].Data["partial"])
 	}
 }
 
@@ -888,10 +896,11 @@ func TestLoginHooksProfilesEmitWithStatus(t *testing.T) {
 }
 
 // partial is true when any item failure was surfaced (D7): a record
-// carrying read_error, plist_error, target_read_error or a capped field, a
-// preference path whose Lstat failed for a reason other than absence (a
-// placeholder record), or a profiles output failure. An absent path is a
-// counter only.
+// carrying read_error, target_read_error or a capped field, a preference
+// path whose Lstat failed for a reason other than absence (a placeholder
+// record), or a cut profiles output. A plist or a profiles output that does
+// not decode, but whose bytes the record keeps, is a neutral count (R4). An
+// absent path is a counter only.
 func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 	dir := t.TempDir()
 	notDir := filepath.Join(dir, "regular")
@@ -912,14 +921,14 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 		wantPartial bool
 		wantCounts  map[string]any
 	}{
-		{name: "absent path", pref: filepath.Join(dir, "missing.plist"), wantCounts: map[string]any{"paths_skipped": 1, "path_errors": 0}},
-		{name: "path lstat failure", pref: filepath.Join(notDir, "child.plist"), wantPartial: true, wantCounts: map[string]any{"paths_skipped": 0, "path_errors": 1}},
+		{name: "absent path", pref: filepath.Join(dir, "missing.plist"), wantCounts: map[string]any{"paths_excluded": 1, "path_errors": 0}},
+		{name: "path lstat failure", pref: filepath.Join(notDir, "child.plist"), wantPartial: true, wantCounts: map[string]any{"paths_excluded": 0, "path_errors": 1}},
 		{name: "preference read error", pref: dir, wantPartial: true},
-		{name: "preference plist error", pref: undecodable, wantPartial: true},
+		{name: "preference plist error", pref: undecodable, wantCounts: map[string]any{"plist_unparsed_count": 1, "item_errors": 0}},
 		{name: "hook target read error", pref: hookPlist("absent-target.plist", filepath.Join(dir, "absent-hook.sh")), wantPartial: true},
 		{name: "hook target truncated", pref: hookPlist("big-target.plist", bigTarget), wantPartial: true},
 		{name: "readable hook", pref: hookPlist("readable.plist", notDir)},
-		{name: "profiles output not plist", profiles: &profilesCommandResult{Attempted: true, Stdout: "plain text"}, wantPartial: true},
+		{name: "profiles output not plist", profiles: &profilesCommandResult{Attempted: true, Stdout: "plain text"}, wantCounts: map[string]any{"profiles_output_unparsed_count": 1}},
 		{name: "profiles stdout truncated", profiles: &profilesCommandResult{Attempted: true, Stdout: "<plist>", StdoutTruncated: true}, wantPartial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -973,16 +982,15 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 		disabled    bool
 		wantPartial bool
 	}{
-		{name: "profiles command error", res: profilesCommandResult{err: errors.New("exit status 1")}, wantPartial: true},
-		{name: "profiles stdout truncated", res: profilesCommandResult{StdoutTruncated: true}, wantPartial: true},
-		{name: "profiles stderr truncated", res: profilesCommandResult{StderrTruncated: true}, wantPartial: true},
-		{name: "disabled profiles command error", res: profilesCommandResult{err: errors.New("exit status 1"), StdoutTruncated: true, StderrTruncated: true}, disabled: true},
+		{name: "profiles command error", res: profilesCommandResult{Attempted: true, err: errors.New("exit status 1")}, wantPartial: true},
+		{name: "profiles stdout truncated", res: profilesCommandResult{Attempted: true, StdoutTruncated: true}, wantPartial: true},
+		{name: "profiles stderr truncated", res: profilesCommandResult{Attempted: true, StderrTruncated: true}, wantPartial: true},
+		{name: "disabled profiles command error", res: profilesCommandResult{Attempted: true, err: errors.New("exit status 1"), StdoutTruncated: true, StderrTruncated: true}, disabled: true},
 	} {
 		t.Run("status "+tc.name, func(t *testing.T) {
-			var status types.Record
-			if err := emitStatusRecord(&hooksState{profilesRes: tc.res}, tc.disabled, func(r types.Record) error { status = r; return nil }); err != nil {
-				t.Fatal(err)
-			}
+			m := newProfilesOnlyModule(func(context.Context) profilesCommandResult { return tc.res })
+			m.profilesDisabled = tc.disabled
+			status := firstRecordByKind(t, collectLoginHooks(t, m), kindStatus)
 			if got := status.Data["partial"]; got != tc.wantPartial {
 				t.Errorf("partial = %v, want %v", got, tc.wantPartial)
 			}
@@ -1007,8 +1015,9 @@ func TestLoginHooksProfilesNonPlistStdoutSetsSkipReasonOnStatus(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["profiles_output_plist_error"] == nil {
-		t.Fatalf("profiles_output_plist_error = %v, want non-nil", status[0].Data["profiles_output_plist_error"])
+	out := firstRecordByKind(t, recs, kindProfiles)
+	if out.Data["profiles_output_plist_error"] == nil {
+		t.Fatalf("profiles_output_plist_error = %v, want non-nil", out.Data["profiles_output_plist_error"])
 	}
 }
 
@@ -1028,8 +1037,9 @@ func TestLoginHooksProfilesMalformedPlistSetsDecodeErrorOnStatus(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["profiles_output_plist_error"] == nil {
-		t.Fatalf("profiles_output_plist_error = %v, want non-nil", status[0].Data["profiles_output_plist_error"])
+	out := firstRecordByKind(t, recs, kindProfiles)
+	if out.Data["profiles_output_plist_error"] == nil {
+		t.Fatalf("profiles_output_plist_error = %v, want non-nil", out.Data["profiles_output_plist_error"])
 	}
 }
 
@@ -1047,19 +1057,27 @@ func TestLoginHooksProfilesNonZeroWithStdoutStillParses(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["profiles_command_error"] == nil {
-		t.Fatalf("profiles_command_error = %v, want non-nil", status[0].Data["profiles_command_error"])
+	out := firstRecordByKind(t, recs, kindProfiles)
+	if out.Data["profiles_command_error"] == nil {
+		t.Fatalf("profiles_command_error = %v, want non-nil", out.Data["profiles_command_error"])
 	}
-	// A surfaced command failure sets partial (OUT-4).
+	// A failed command that printed usable output (R2): source_errors and
+	// partial, no collection_error record, and the output is parsed.
 	if status[0].Data["partial"] != true {
-		t.Errorf("partial = %v, want true with profiles_command_error", status[0].Data["partial"])
+		t.Errorf("partial = %v, want true with a failed profiles command", status[0].Data["partial"])
+	}
+	if got := status[0].Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"profiles": "run: exit status 1"}) {
+		t.Errorf("source_errors = %v, want the profiles entry", got)
+	}
+	if got := len(recordsByKind(recs, "collection_error")); got != 0 {
+		t.Errorf("collection_error records = %d, want 0", got)
 	}
 	if got := len(recordsByKind(recs, kindProfile)); got != 1 {
 		t.Fatalf("profile payload records = %d, want 1", got)
 	}
 }
 
-func TestLoginHooksProfilesOutputOnlyOnStatusRecord(t *testing.T) {
+func TestLoginHooksProfilesOutputOnlyOnProfilesOutputRecord(t *testing.T) {
 	raw := strings.Repeat("x", profilesMaxBytes+100)
 	m := newProfilesOnlyModule(func(_ context.Context) profilesCommandResult {
 		return profilesCommandResult{
@@ -1069,7 +1087,7 @@ func TestLoginHooksProfilesOutputOnlyOnStatusRecord(t *testing.T) {
 		}
 	})
 	recs := collectLoginHooks(t, m)
-	status := firstRecordByKind(t, recs, kindStatus)
+	status := firstRecordByKind(t, recs, kindProfiles)
 	if status.Data["profiles_output_raw"] == nil {
 		t.Fatalf("profiles_output_raw = %v, want non-nil", status.Data["profiles_output_raw"])
 	}
@@ -1083,7 +1101,7 @@ func TestLoginHooksProfilesOutputOnlyOnStatusRecord(t *testing.T) {
 		t.Fatalf("profiles_output_plist_error = %v, want non-nil", status.Data["profiles_output_plist_error"])
 	}
 	for _, r := range recs {
-		if r.Data["record_kind"] != string(kindStatus) && r.Data["profiles_output_raw"] != nil {
+		if r.Data["record_kind"] != string(kindProfiles) && r.Data["profiles_output_raw"] != nil {
 			t.Fatalf("profiles_output_raw duplicated on %s record", r.Data["record_kind"])
 		}
 	}
@@ -1123,8 +1141,8 @@ func TestLoginHooksStatusWhenNoHooksConfigured(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["source_type"] != string(sourceCollectionStatus) {
-		t.Fatalf("source_type = %v, want %q", status[0].Data["source_type"], sourceCollectionStatus)
+	if got := len(recordsByKind(recs, kindProfiles)); got != 1 {
+		t.Fatalf("profiles_output records = %d, want 1", got)
 	}
 }
 
@@ -1147,6 +1165,17 @@ func TestLoginHooksHookTargetContentWhenPresent(t *testing.T) {
 		t.Fatalf("target_sha1 = %v, target_content_sha1 = %v; want at least one non-nil",
 			hooks[0].Data["target_sha1"], hooks[0].Data["target_content_sha1"])
 	}
+	assertRecordFileObject(t, "hook", hooks[0].Data, "target_file", target, "sha1")
+	wantSHA1 := sha1Sum(readLoginHooksFixture(t, "hook_target.sh"))
+	if hooks[0].Data["target_sha1"] != wantSHA1 {
+		t.Fatalf("target_sha1 = %v, want %s", hooks[0].Data["target_sha1"], wantSHA1)
+	}
+	if got := hooks[0].Data["target_file"].(map[string]any)["sha1"]; got != wantSHA1 {
+		t.Fatalf("target_file.sha1 = %v, want the verified whole-file hash %s", got, wantSHA1)
+	}
+	if _, ok := hooks[0].Data["referenced_target"]; ok {
+		t.Errorf("referenced_target = %#v, want absent (the role key is target_file)", hooks[0].Data["referenced_target"])
+	}
 }
 
 func TestLoginHooksProfilesCommandDisabled(t *testing.T) {
@@ -1164,7 +1193,7 @@ func TestLoginHooksProfilesCommandDisabled(t *testing.T) {
 	if profilesCalled {
 		t.Fatal("profiles runner should not run when the profiles command is disabled")
 	}
-	status := firstRecordByKind(t, recs, kindStatus)
+	status := firstRecordByKind(t, recs, kindProfiles)
 	if status.Data["profiles_command_attempted"] != false {
 		t.Fatalf("profiles_command_attempted = %v, want false", status.Data["profiles_command_attempted"])
 	}
@@ -1279,12 +1308,12 @@ func TestLoginHooksContextCanceledBeforeProfiles(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
-	if len(recs) != 0 {
-		t.Fatalf("records = %d, want 0", len(recs))
+	if len(recs) != 1 || recs[0].Data["record_kind"] != string(kindStatus) || recs[0].Data["termination"] != "cancelled" {
+		t.Fatalf("records = %+v, want only the cancelled status record", recs)
 	}
 }
 
-func TestLoginHooksProfilesRunnerCanceledSkipsPayloadAndStatus(t *testing.T) {
+func TestLoginHooksProfilesRunnerCanceledSkipsPayload(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	m := hooksModule{}
@@ -1309,8 +1338,9 @@ func TestLoginHooksProfilesRunnerCanceledSkipsPayloadAndStatus(t *testing.T) {
 	if len(recordsByKind(recs, kindProfile)) != 0 {
 		t.Fatal("expected no profile records after cancel")
 	}
-	if len(recordsByKind(recs, kindStatus)) != 0 {
-		t.Fatal("expected no status record after cancel")
+	status := recordsByKind(recs, kindStatus)
+	if len(status) != 1 || status[0].Data["termination"] != "cancelled" {
+		t.Fatalf("status records = %v, want one cancelled status record", status)
 	}
 }
 
@@ -1393,8 +1423,8 @@ func TestLoginHooksRelativeHookPathNoTargetEvidence(t *testing.T) {
 	if hook.Data["hook_path_is_absolute"] != false {
 		t.Fatalf("hook_path_is_absolute = %v, want false", hook.Data["hook_path_is_absolute"])
 	}
-	if hook.Data["referenced_target"] != nil {
-		t.Fatal("expected no referenced_target for relative hook path")
+	if hook.Data["target_file"] != nil {
+		t.Fatal("expected no target_file for relative hook path")
 	}
 	if hook.Data["target_read_error"] != nil {
 		t.Fatal("expected no target_read_error for relative hook path")
@@ -1528,6 +1558,9 @@ func TestLoginHooksOversizedHookTargetTruncated(t *testing.T) {
 	if hook.Data["target_sha1"] != nil {
 		t.Fatalf("target_sha1 = %v, want nil when truncated", hook.Data["target_sha1"])
 	}
+	if got, ok := hook.Data["target_file"].(map[string]any)["sha1"]; ok {
+		t.Fatalf("target_file.sha1 = %v, want absent when truncated", got)
+	}
 	if hook.Data["target_content_sha1"] == nil {
 		t.Fatal("expected target_content_sha1 hash of emitted prefix")
 	}
@@ -1553,11 +1586,11 @@ func TestLoginHooksOldMalformedPlistEmitsFileRecord(t *testing.T) {
 	if len(status) != 1 {
 		t.Fatalf("status records = %d, want 1", len(status))
 	}
-	if status[0].Data["files_parsed"] != 0 {
-		t.Fatalf("files_parsed = %v, want 0", status[0].Data["files_parsed"])
+	if status[0].Data["files_parsed_count"] != 0 {
+		t.Fatalf("files_parsed_count = %v, want 0", status[0].Data["files_parsed_count"])
 	}
-	if status[0].Data["files_seen"] != 1 {
-		t.Fatalf("files_seen = %v, want 1", status[0].Data["files_seen"])
+	if status[0].Data["files_count"] != 1 {
+		t.Fatalf("files_count = %v, want 1", status[0].Data["files_count"])
 	}
 }
 
@@ -1675,7 +1708,7 @@ func TestLoginHooksProfilesRunnerErrorCaptured(t *testing.T) {
 		}
 	})
 	recs := collectLoginHooks(t, m)
-	status := firstRecordByKind(t, recs, kindStatus)
+	status := firstRecordByKind(t, recs, kindProfiles)
 	if status.Data["profiles_command_error"] == nil {
 		t.Fatalf("profiles_command_error = %v, want non-nil", status.Data["profiles_command_error"])
 	}
@@ -1715,21 +1748,21 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 		fallback         []userHome
 		wantErrors       []map[string]any
 		wantSourceErrors any
-		wantSourceIssues any
+		wantSourceIssues []map[string]any
 		wantPartial      bool
 	}{
 		{
 			name:             "dscl failure alone",
 			issues:           []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "exit status 1"}},
-			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"}},
-			wantSourceErrors: map[string]any{"dscl": "exit status 1"},
+			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"}},
+			wantSourceErrors: map[string]string{"dscl": "exec: exit status 1"},
 			wantPartial:      true,
 		},
 		{
 			name:             "users directory failure alone",
 			usersDirErr:      errors.New("permission denied"),
-			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"}},
-			wantSourceErrors: map[string]any{"/Users": "permission denied"},
+			wantErrors:       []map[string]any{{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"}},
+			wantSourceErrors: map[string]string{"/Users": "list: permission denied"},
 			wantPartial:      true,
 		},
 		{
@@ -1760,7 +1793,7 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 				}
 				// The root targets are host paths: unreadable to a non-root
 				// test run, they set partial themselves.
-				if r.Data["scope"] == string(scopeRootUser) && itemFailed(r.Data) {
+				if r.Data["scope"] == string(scopeRootUser) && r.Data["evidence_partial"] == true {
 					wantPartial = true
 				}
 			}
@@ -1774,8 +1807,17 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 			if got := status.Data["source_errors"]; !reflect.DeepEqual(got, tc.wantSourceErrors) {
 				t.Errorf("source_errors = %v, want %v", got, tc.wantSourceErrors)
 			}
-			if got := status.Data["source_issues"]; !reflect.DeepEqual(got, tc.wantSourceIssues) {
-				t.Errorf("source_issues = %v, want %v", got, tc.wantSourceIssues)
+			// The root targets are host paths: a non-root test run gets
+			// their stat issues too. Compare only the home discovery issues.
+			var issues []map[string]any
+			all, _ := status.Data["source_issues"].([]map[string]any)
+			for _, issue := range all {
+				if issue["kind"] != "stat" {
+					issues = append(issues, issue)
+				}
+			}
+			if !reflect.DeepEqual(issues, tc.wantSourceIssues) {
+				t.Errorf("source_issues = %v, want %v", issues, tc.wantSourceIssues)
 			}
 		})
 	}
@@ -1793,8 +1835,8 @@ func TestLoginHooksSurfacesHomeDiscovery(t *testing.T) {
 			recs = append(recs, r)
 			return nil
 		})
-		if !errors.Is(err, cause) || len(recs) != 0 {
-			t.Fatalf("Stream = %+v, %v; want no record and the cause", recs, err)
+		if !errors.Is(err, cause) || len(recs) != 1 || recs[0].Data["termination"] != "cancelled" {
+			t.Fatalf("Stream = %+v, %v; want only the cancelled status record and the cause", recs, err)
 		}
 	})
 }
@@ -1888,6 +1930,12 @@ func TestResolveHookTargetsRootTargetsInRootHome(t *testing.T) {
 	}
 }
 
+// itemFailed reports whether itemFailure finds a failure in data.
+func itemFailed(data map[string]any) bool {
+	_, _, ok := itemFailure(data)
+	return ok
+}
+
 // D7: a capped field nested inside a decoded container (a truncated filedata
 // value inside the plist map) is a surfaced item failure.
 func TestItemFailedProfilePayloadTruncation(t *testing.T) {
@@ -1935,4 +1983,13 @@ func TestLoginHooksProfilePayloadItemFailureSetsPartial(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoginHooksStatusContract(t *testing.T) {
+	m := testHooksModule(nil, nil, nil)
+	rec := statustest.Completed(t, "login_hooks", m, newTestCollectionRun(m))
+	if rec.Data["partial"] != false {
+		t.Errorf("partial = %v, want false on an empty fixture", rec.Data["partial"])
+	}
+	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }

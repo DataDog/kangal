@@ -57,6 +57,61 @@ type Plan struct {
 	providers            resourceProviders
 	modulePlansOption    collection.RunOption
 	stats                *Stats
+	observer             Observer
+}
+
+// Observer receives module and shared source events during Execute, for
+// example for a progress display. Calls come from several goroutines. A
+// failed module or source can follow a done event for the same name.
+type Observer interface {
+	ModuleStarted(name string)
+	ModuleDone(name string)
+	ModuleFailed(name string)
+	// SourceStarted gives a live count of the source's entries or lines,
+	// or nil when the source has no count.
+	SourceStarted(name string, count func() int64)
+	SourceDone(name string)
+	SourceFailed(name string)
+}
+
+// SetObserver makes Execute report events to o. Call it before Execute.
+func (p *Plan) SetObserver(o Observer) { p.observer = o }
+
+// ModuleNames returns the planned module names in plan order.
+func (p *Plan) ModuleNames() []string {
+	names := make([]string, 0, len(p.modules))
+	for _, m := range p.modules {
+		names = append(names, m.name)
+	}
+	return names
+}
+
+// SourceConsumers returns, for each shared source that the plan uses, the
+// modules that read it, in plan order.
+func (p *Plan) SourceConsumers() map[string][]string {
+	consumers := map[string][]string{}
+	for _, m := range p.modules {
+		if m.sources&sourceFilesystem != 0 {
+			consumers["filesystem"] = append(consumers["filesystem"], m.name)
+		}
+		if m.sources&sourceUnifiedLog != 0 {
+			consumers["unified_log"] = append(consumers["unified_log"], m.name)
+		}
+	}
+	return consumers
+}
+
+// SourceNames returns the shared sources that the plan uses: "filesystem",
+// "unified_log", or both.
+func (p *Plan) SourceNames() []string {
+	var names []string
+	if len(p.filesystemInterests) > 0 {
+		names = append(names, "filesystem")
+	}
+	if len(p.unifiedLogInterests) > 0 {
+		names = append(names, "unified_log")
+	}
+	return names
 }
 
 // Build validates and merges the selected module plans before collection work

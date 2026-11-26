@@ -249,7 +249,13 @@ func TestTriageGroupMembers(t *testing.T) {
 		t.Fatal("triage group not registered")
 	}
 
-	want := append(expectedPersistenceModules(), "chrome_cookies", "chrome_downloads", "chrome_history", "keychain_items", "safari_downloads", "safari_history", "shell_history", "utmpx")
+	want := []string{"process", "network_connections", "neighbor_cache", "utmpx"}
+	for _, name := range expectedPersistenceModules() {
+		if name != "git_hooks" && name != "ide_automation" {
+			want = append(want, name)
+		}
+	}
+	want = append(want, "install_history", "firewall", "chrome_cookies", "chrome_downloads", "chrome_history", "keychain_items", "safari_downloads", "safari_history", "shell_history")
 	sort.Strings(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("triage = %v, want %v", got, want)
@@ -273,6 +279,7 @@ func expectedPersistenceModules() []string {
 		"kernel_extensions",
 		"launch_items",
 		"login_hooks",
+		"pam_modules",
 		"preference_panes",
 		"quicklook_plugins",
 		"directory_service_plugins",
@@ -282,6 +289,7 @@ func expectedPersistenceModules() []string {
 		"spotlight_importers",
 		"system_extensions",
 		"tal_apps_relaunch",
+		"tcc_grants",
 		"vscode_extensions",
 	}
 	sort.Strings(mods)

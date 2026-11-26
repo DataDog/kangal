@@ -38,3 +38,12 @@ func collectTestRecords(t testing.TB, ctx context.Context, module registry.Modul
 	})
 	return records, err
 }
+
+// withSafariHomes points home discovery at homes (comma-separated) for the
+// test.
+func withSafariHomes(t testing.TB, homes string) {
+	t.Helper()
+	old := safariHomesOverride
+	safariHomesOverride = homes
+	t.Cleanup(func() { safariHomesOverride = old })
+}

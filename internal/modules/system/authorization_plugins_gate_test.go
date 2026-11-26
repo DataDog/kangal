@@ -47,17 +47,15 @@ func TestAuthPlugins_UncertaintyRetainsRegistrations(t *testing.T) {
 		refsByPlugin: map[string][]authMechanismRef{},
 		resolvedRefs: map[string][]authMechanismRef{},
 		bundleNames:  map[string]struct{}{},
-		fn:           func(r types.Record) error { records = append(records, r); return nil },
 	}
+	useAuthTestStatus(w, &records)
 	w.setRefs([]authMechanismRef{
 		{right: "fixture.right", plugin: "Evil", mechanism: "login", privileged: true, ord: 2, rightCreated: 1.5, rightModified: 2.5, raw: "Evil:login,privileged,other"},
 		{right: "fixture.right", plugin: "builtin", mechanism: "authenticate", ord: 0},
 	}, nil, coverageFull)
-	if err := w.emitStatus(); err != nil {
-		t.Fatal(err)
-	}
+	finishAuthTestStatus(t, w)
 	status := statusRecord(t, records)
-	if status.Data["non_bundle_provider_refs"] != 1 || status.Data["unresolved_mechanisms"] != 1 || status.Data["orphans"] != 0 {
+	if status.Data["non_bundle_provider_refs_count"] != 1 || status.Data["unresolved_mechanisms_count"] != 1 || status.Data["orphans_emitted"] != 0 {
 		t.Fatalf("uncertainty erased accounting: %v", status.Data)
 	}
 	refs, ok := status.Data["unresolved_mechanism_refs"].([]map[string]any)

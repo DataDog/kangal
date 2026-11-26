@@ -7,7 +7,6 @@ package system
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -32,6 +31,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -64,29 +64,73 @@ func init() { registry.Register(launchdModule{}) }
 var _ registry.Module = launchdModule{}
 
 func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:   launchdModuleName,
+		Category: launchdCategory,
+		Hostname: cachedHostname(),
+	}, fn)
+	return st.Finish(ctx, m.collect(ctx, run, st))
+}
+
+// collect emits the launch item records through st and writes the counters
+// to st.
+func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
+	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", "plist_truncated_skipped"} {
+		st.Add(counter, 0)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sha1Handle, codeSignHandle, notarizationHandle, err := acquireSHA1CodeSignNotarization(run, launchdModuleName)
 	if err != nil {
 		return fmt.Errorf("launch_items: acquire shared enrichment services: %w", err)
 	}
 
 	log.Debug().
-		Msg("launchd: starting collection")
+		Msg("launch_items: starting collection")
 
 	seen := make(map[string]struct{})
-	overrides := loadLaunchdOverrides()
+	overrides, overrideFailures := loadLaunchdOverrides()
+	for _, failure := range overrideFailures {
+		if err := st.SourceFailure(failure.Path, failure.Path, failure.Stage, failure.Err); err != nil {
+			return err
+		}
+	}
 	homes, homeIssues := launchdUserHomes(ctx)
-	// No status record exists here, so only the failed sources are surfaced.
-	if err := emitHomeDiscoveryFailures(ctx, fn, launchdModuleName, launchdCategory, time.Now().UTC(), homeIssues); err != nil {
+	addHomeDiscovery(st, homeIssues)
+	if err := emitHomeDiscoveryFailures(ctx, st, homeIssues); err != nil {
 		return err
 	}
 	targets := resolveTargets(homes)
+	st.Add("directories_count", len(targets))
 	resolveStatus := newLaunchctlStatusResolver()
-	log.Debug().Int("candidate_targets", len(targets)).Msg("launchd: built target list")
+	log.Debug().Int("candidate_targets", len(targets)).Msg("launch_items: built target list")
+
+	emit := func(rec types.Record) error {
+		if err := st.Emit(rec); err != nil {
+			return err
+		}
+		launchdCountRecord(st, rec)
+		return nil
+	}
 
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entries, err := os.ReadDir(target.Dir)
 		if err != nil {
-			log.Debug().Err(err).Str("dir", target.Dir).Msg("launchd: skip directory")
+			log.Debug().Err(err).Str("dir", target.Dir).Msg("launch_items: skip directory")
+			if errors.Is(err, fs.ErrNotExist) {
+				// Most homes have no LaunchAgents directory (R6).
+				if err := st.Excluded("directories_excluded", target.Dir, "absent"); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := st.SourceFailure(target.Dir, target.Dir, "list", err); err != nil {
+				return err
+			}
 			continue
 		}
 		for _, ent := range entries {
@@ -102,15 +146,54 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 				continue
 			}
 			seen[key] = struct{}{}
-			if err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, fn); err != nil {
+			err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, emit)
+			var statErr *launchdPlistStatError
+			if errors.As(err, &statErr) {
+				// The directory listed this plist, so a failed lstat is a
+				// failed source (R2, OUT-7).
+				err = st.SourceFailure(full, full, "lstat", statErr.Err)
+			}
+			if err != nil {
 				return err
 			}
 		}
 	}
 
-	log.Debug().Int("items_processed", len(seen)).Msg("launchd: finished processing launch items")
+	log.Debug().Int("items_processed", len(seen)).Msg("launch_items: finished processing launch items")
 	return nil
 }
+
+// launchdCountRecord writes one emitted launch item record to the status.
+// A plist that does not decode but whose bytes the record keeps loses no
+// evidence: it counts in plist_unparsed_count (R4). A record with
+// evidence_partial lost part of its plist: a cut plist counts in
+// plist_truncated_skipped and adds a file_truncated issue, and a plist that
+// could not be read counts in plist_errors and adds a plist issue.
+func launchdCountRecord(st *collection.Status, rec types.Record) {
+	st.Add("items_emitted", 1)
+	text, _ := rec.Data["plist_error"].(string)
+	if text == "" {
+		text, _ = rec.Data["parse_error"].(string)
+	}
+	switch {
+	case rec.Data["evidence_partial"] == true && rec.Data["plist_raw_truncated"] == true:
+		st.Add("plist_truncated_skipped", 1)
+		st.Issue(collection.Issue{Kind: "file_truncated", Path: rec.SourcePath, Error: text, Account: rec.Username})
+	case rec.Data["evidence_partial"] == true:
+		st.Add("plist_errors", 1)
+		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: text, Account: rec.Username})
+	case rec.Data["plist_error"] != nil:
+		st.Add("plist_unparsed_count", 1)
+	}
+}
+
+// launchdPlistStatError is the error of emitLaunchdRecord when lstat of a
+// listed plist fails. The caller records it as a failed source.
+type launchdPlistStatError struct{ Err error }
+
+func (e *launchdPlistStatError) Error() string { return e.Err.Error() }
+
+func (e *launchdPlistStatError) Unwrap() error { return e.Err }
 
 type launchdKind string
 
@@ -192,19 +275,33 @@ func resolveTargets(userHomes []userHome) []launchdTarget {
 	return targets
 }
 
-func loadLaunchdOverrides() launchdOverrides {
+// launchdOverrideFailure is one override source that could not be read.
+type launchdOverrideFailure struct {
+	Path  string
+	Stage string
+	Err   error
+}
+
+// loadLaunchdOverrides reads the disabled labels from the launchd override
+// databases. It returns each source that could not be read. An absent
+// overrides directory or overrides.plist is not a failure.
+func loadLaunchdOverrides() (launchdOverrides, []launchdOverrideFailure) {
 	ov := launchdOverrides{
 		disabled: make(map[string]struct{}),
 	}
 
-	baseDir := "/private/var/db/launchd.db"
+	baseDir := launchdOverridesDir
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
-		log.Debug().Err(err).Str("dir", baseDir).Msg("launchd: overrides enumeration failed")
-		return ov
+		log.Debug().Err(err).Str("dir", baseDir).Msg("launch_items: overrides enumeration failed")
+		if errors.Is(err, fs.ErrNotExist) {
+			return ov, nil
+		}
+		return ov, []launchdOverrideFailure{{Path: baseDir, Stage: "list", Err: err}}
 	}
 
 	currentUID := uint64(os.Getuid())
+	var failures []launchdOverrideFailure
 
 	for _, ent := range entries {
 		if !ent.IsDir() {
@@ -222,17 +319,33 @@ func loadLaunchdOverrides() launchdOverrides {
 
 		overridePath := filepath.Join(baseDir, name, "overrides.plist")
 		info, err := os.Stat(overridePath)
-		if err != nil || info.IsDir() {
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				log.Debug().Err(err).Str("path", overridePath).Msg("launch_items: override stat failed")
+				failures = append(failures, launchdOverrideFailure{Path: overridePath, Stage: "stat", Err: err})
+			}
+			continue
+		}
+		if info.IsDir() {
 			continue
 		}
 
-		for _, lbl := range parseDisabledOverrides(overridePath) {
+		labels, stage, err := parseDisabledOverrides(overridePath)
+		if err != nil {
+			failures = append(failures, launchdOverrideFailure{Path: overridePath, Stage: stage, Err: err})
+			continue
+		}
+		for _, lbl := range labels {
 			ov.disabled[lbl] = struct{}{}
 		}
 	}
 
-	return ov
+	return ov, failures
 }
+
+// launchdAfterLstat, when set, runs between the lstat of a plist and its
+// read. Tests use it to replace the file in that window.
+var launchdAfterLstat func(path string)
 
 func emitLaunchdRecord(
 	ctx context.Context,
@@ -247,13 +360,20 @@ func emitLaunchdRecord(
 ) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return nil
+		// The directory listed this plist, so the caller records a failed
+		// lstat as a failed source (OUT-7).
+		log.Debug().Err(err).Str("path", path).Msg("launch_items: cannot stat plist; emitting error record")
+		return &launchdPlistStatError{Err: err}
 	}
 
 	meta := buildFileMetadata(path, fi)
 	eventTime, eventDesc := meta.eventTime()
 
-	plistData, plistRaw, plistErr := decodePlist(path)
+	if launchdAfterLstat != nil {
+		launchdAfterLstat(path)
+	}
+
+	plistData, plistRaw, opened, plistErr := decodePlistOpened(path)
 
 	label := labelFromPlist(plistData, path)
 	program, programArgs := programFromPlist(plistData)
@@ -272,7 +392,12 @@ func emitLaunchdRecord(
 		}
 	}
 
-	if tag == "custom" && len(plistRaw) > 0 {
+	// The read follows a symbolic link and opens by path, so the bytes can
+	// be those of a link target or of a file that replaced the plist after
+	// the lstat. The object gets their SHA-1 only when the read descriptor is
+	// the lstat inode with the same size; otherwise it is only in
+	// plist_raw_sha1.
+	if tag == "custom" && len(plistRaw) > 0 && safefile.SameFile(fi, opened) && int64(len(plistRaw)) == fi.Size() {
 		meta.SHA1 = sha1Sum(plistRaw)
 	}
 
@@ -306,6 +431,7 @@ func emitLaunchdRecord(
 
 	if binaryMeta.Path != "" {
 		data["binary"] = binaryMeta.toMap()
+		data["binary_file"] = binaryMeta.fileObject()
 	}
 
 	if plistData != nil {
@@ -317,10 +443,15 @@ func emitLaunchdRecord(
 		if len(plistRaw) > 0 {
 			data["plist_raw_base64"] = base64.StdEncoding.EncodeToString(plistRaw)
 		}
-		log.Debug().Err(plistErr).Str("path", path).Str("label", label).Msg("launchd: plist decode failed; raw plist captured")
+		log.Debug().Err(plistErr).Str("path", path).Str("label", label).Msg("launch_items: plist decode failed; raw plist captured")
 	}
 
 	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
+	if plistErr != nil && len(plistRaw) > 0 {
+		// The plist does not decode, but the record keeps all of its bytes:
+		// no evidence is lost (R4).
+		delete(data, "evidence_partial")
+	}
 
 	rec := types.Record{
 		Module:        launchdModuleName,
@@ -456,7 +587,9 @@ func (s statusInfo) toMap() map[string]any {
 var (
 	launchdUserHomes = userHomes
 	activeGUIUserUID = consoleUserUID
-	launchdAgentDirs = func() []string {
+	// launchdOverridesDir holds the launchd override databases.
+	launchdOverridesDir = "/private/var/db/launchd.db"
+	launchdAgentDirs    = func() []string {
 		return []string{
 			"/Library/LaunchAgents",
 			"/System/Library/LaunchAgents",
@@ -766,7 +899,7 @@ func triStateBool(val any) (int, bool) {
 // then every filesystem home the directory service does not list, with
 // Username "" (the current user's fallback home keeps its account-database
 // name). The issues say what discovery did not turn into a home; each
-// consumer surfaces them (emitHomeDiscoveryFailures, addHomeDiscoveryOutcome).
+// consumer surfaces them (emitHomeDiscoveryFailures, addHomeDiscovery).
 func userHomes(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	var homes []userHome
 	seen := map[string]struct{}{}
@@ -899,8 +1032,8 @@ func listUsersDir(dir string) usersDirListing {
 
 // dsclDiscoveryIssue describes one candidate that discovery did not turn
 // into a home, or a home with no account record, so discovery gaps stay
-// durable evidence instead of silent drops. summarizeHomeDiscovery owns the
-// ACQ-6 class of each Reason.
+// durable evidence instead of silent drops. addHomeDiscovery and
+// homeDiscoveryFailures own the ACQ-6 class of each Reason.
 type dsclDiscoveryIssue struct {
 	Home       string // the candidate home, when there is one
 	UIDRaw     string
@@ -972,140 +1105,6 @@ func newHomeIssue(home, uidRaw, reason string, err error) dsclDiscoveryIssue {
 	return issue
 }
 
-// dsclFailureKinds maps each failed-dscl reason to the kind of the
-// collection_error record.
-var dsclFailureKinds = map[string]string{
-	"dscl_exec_failed":       "exec",
-	"dscl_deadline_exceeded": "deadline",
-	"dscl_decode_failed":     "decode",
-}
-
-// homeDiscoveryFailures returns each failed discovery source, keyed "dscl"
-// or "/Users". Either one is a failed source (ACQ-6, OUT-7): every consumer
-// emits a collection_error record for it and continues with the union homes.
-func homeDiscoveryFailures(issues []dsclDiscoveryIssue) map[string]dsclDiscoveryIssue {
-	failures := map[string]dsclDiscoveryIssue{}
-	for _, issue := range issues {
-		switch {
-		case dsclFailureKinds[issue.Reason] != "":
-			failures["dscl"] = issue
-		case issue.Reason == "users_dir_unreadable":
-			failures["/Users"] = issue
-		}
-	}
-	return failures
-}
-
-// emitHomeDiscoveryFailures emits one collection_error record per failed
-// discovery source. When ctx is done it emits nothing and returns
-// context.Cause(ctx): a cancellation is never a source failure.
-func emitHomeDiscoveryFailures(ctx context.Context, fn func(types.Record) error, module, category string, at time.Time, issues []dsclDiscoveryIssue) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	failures := homeDiscoveryFailures(issues)
-	for _, source := range slices.Sorted(maps.Keys(failures)) {
-		if err := fn(homeDiscoveryErrorRecord(module, category, at, source, failures[source])); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// homeDiscoveryErrorRecord is the collection_error record for one failed
-// discovery source (OUT-7): kind for dscl, path for the users directory.
-func homeDiscoveryErrorRecord(module, category string, at time.Time, source string, issue dsclDiscoveryIssue) types.Record {
-	data := issue.failureFields()
-	data["record_kind"], data["source"], data["error"] = "collection_error", source, issue.ParseError
-	return newRecord(module, category, "kangal", at, at, "collection status at collection time", cmp.Or(issue.Home, source), cachedHostname(), "", data)
-}
-
-// failureFields are the fields that identify a failed source in its
-// collection_error record: kind for dscl, path for the users directory.
-func (issue dsclDiscoveryIssue) failureFields() map[string]any {
-	if kind := dsclFailureKinds[issue.Reason]; kind != "" {
-		return map[string]any{"kind": kind}
-	}
-	return map[string]any{"path": issue.Home}
-}
-
-// homeDiscoveryStatus is the status-record view of discovery issues (ACQ-6,
-// OUT-4). It leaves out the failed sources (homeDiscoveryFailures). ran is
-// false when discovery did not run, so no counter is written as 0.
-const maxHomeDiscoveryIssues = 256 // BOUNDS
-
-type homeDiscoveryStatus struct {
-	ran                           bool
-	accountsSkipped, homesSkipped int
-	sourceIssues                  []map[string]any
-	sourceIssuesTruncated         bool
-	partial                       bool
-}
-
-func summarizeHomeDiscovery(issues []dsclDiscoveryIssue) homeDiscoveryStatus {
-	s := homeDiscoveryStatus{ran: true}
-	for _, issue := range issues {
-		switch issue.Reason {
-		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "users_dir_unreadable":
-			continue
-		case "missing_home", "var_empty_home", "relative_home", "home_absent":
-			s.accountsSkipped++
-			continue
-		case "users_shared", "users_entry_not_directory":
-			s.homesSkipped++
-			continue
-		case "shared_home", "home_without_account":
-			// No evidence is lost (OUT-4): not partial.
-		default:
-			s.partial = true // that home's evidence is not collected
-		}
-		if len(s.sourceIssues) >= maxHomeDiscoveryIssues {
-			s.sourceIssuesTruncated = true
-			continue
-		}
-		entry := map[string]any{"kind": issue.Reason, "path": issue.Home, "error": issue.ParseError}
-		if issue.Account != "" {
-			entry["account"] = issue.Account
-		}
-		s.sourceIssues = append(s.sourceIssues, entry)
-	}
-	return s
-}
-
-// addTo writes the counters and the source_issues entries to status data,
-// only when discovery ran.
-func (s homeDiscoveryStatus) addTo(data map[string]any) {
-	if !s.ran {
-		return
-	}
-	data["accounts_skipped"] = s.accountsSkipped
-	data["homes_skipped"] = s.homesSkipped
-	if len(s.sourceIssues) > 0 {
-		data["source_issues"] = s.sourceIssues
-	}
-	if s.sourceIssuesTruncated {
-		data["source_issues_truncated"] = true
-	}
-}
-
-// addHomeDiscoveryOutcome writes the discovery outcome to a status record
-// that has no source_errors of its own: the counters, the source_issues
-// entries and each failed source under source_errors. It returns whether
-// discovery lost evidence, for the record's partial (OUT-4).
-func addHomeDiscoveryOutcome(data map[string]any, issues []dsclDiscoveryIssue) bool {
-	s := summarizeHomeDiscovery(issues)
-	s.addTo(data)
-	failures := homeDiscoveryFailures(issues)
-	if len(failures) > 0 {
-		sourceErrors := map[string]any{}
-		for source, issue := range failures {
-			sourceErrors[source] = issue.ParseError
-		}
-		data["source_errors"] = sourceErrors
-	}
-	return s.partial || len(failures) > 0
-}
-
 func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	callCtx, cancel := context.WithTimeout(ctx, homeDiscoveryTimeout)
 	defer cancel()
@@ -1117,7 +1116,7 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	// account and fell back to filesystem enumeration.
 	out, err := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory").Output()
 	if err != nil {
-		log.Debug().Err(err).Msg("launchd: dscl enumeration failed")
+		log.Debug().Err(err).Msg("system: dscl enumeration failed")
 		if ctx.Err() != nil {
 			// The run was cancelled: the consumer returns the cause.
 			return nil, nil
@@ -1166,7 +1165,7 @@ func dsclStderrDetail(stderr []byte) string {
 func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 	var records []map[string]any
 	if _, err := plist.Unmarshal(out, &records); err != nil {
-		log.Debug().Err(err).Msg("launchd: cannot decode dscl plist output")
+		log.Debug().Err(err).Msg("system: cannot decode dscl plist output")
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_decode_failed", ParseError: err.Error()}}
 	}
 	var homes []userHome
@@ -1177,7 +1176,7 @@ func parseDsclUsers(out []byte) ([]userHome, []dsclDiscoveryIssue) {
 		if uidErr != nil {
 			// The rejected input can carry arbitrary text. Log and keep only
 			// the failure category, never the unvalidated value.
-			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("launchd: skip dscl entry with unusable uid")
+			log.Debug().Err(uidErr).Str("attribute", "UniqueID").Msg("system: skip dscl entry with unusable uid")
 		}
 		name := firstDsclValue(record, "dsAttrTypeStandard:RecordName")
 		published := dsclValues(record, "dsAttrTypeStandard:NFSHomeDirectory")
@@ -1314,17 +1313,19 @@ func parseOverrideUID(name string) uint64 {
 	return uid
 }
 
-func parseDisabledOverrides(path string) []string {
+// parseDisabledOverrides returns the disabled labels of one overrides.plist.
+// It returns an error when the file cannot be read or decoded.
+func parseDisabledOverrides(path string) ([]string, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		log.Debug().Err(err).Str("path", path).Msg("launchd: override read failed")
-		return nil
+		log.Debug().Err(err).Str("path", path).Msg("launch_items: override read failed")
+		return nil, "read", err
 	}
 
 	var parsed map[string]any
 	if err := plist.NewDecoder(bytes.NewReader(data)).Decode(&parsed); err != nil {
-		log.Debug().Err(err).Str("path", path).Msg("launchd: override decode failed")
-		return nil
+		log.Debug().Err(err).Str("path", path).Msg("launch_items: override decode failed")
+		return nil, "decode", err
 	}
 
 	var disabled []string
@@ -1342,5 +1343,5 @@ func parseDisabledOverrides(path string) []string {
 		}
 	}
 
-	return disabled
+	return disabled, "", nil
 }

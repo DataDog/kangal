@@ -1,10 +1,7 @@
----
-alpha: true
----
 # Chrome Notifications
 
 **Category**: Browser<br>
-**Evidence type**: JSON (Preferences), LevelDB WAL (Platform Notifications)<br>
+**Evidence type**: JSON (Preferences), LevelDB WAL logs and SSTables (Platform Notifications)<br>
 **Default paths** (scanned for every Chrome-family variant — Chrome, Chrome Canary, Chrome Beta, and Chromium):
 
 - `~/Library/Application Support/Google/Chrome/[Profile]/Preferences`
@@ -20,8 +17,8 @@ alpha: true
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.log`
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
 
-**Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
-**Last updated**: 2026-10-22
+**Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/leveldb_table.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
+**Last updated**: 2026-11-23
 
 ## Description
 
@@ -31,7 +28,7 @@ Chrome stores notification permissions and interaction counts in `Preferences`, 
 
 ### What Kangal collects
 
-Kangal collects permission settings, interaction counts, raw content settings and LevelDB WAL entries.[^database] It reports unsupported SSTables and detected source or parsing gaps; a missing record does not prove missing activity.
+Kangal collects permission settings, interaction counts, raw content settings and the LevelDB entries of the `Platform Notifications` store.[^database] It reads the entries of the WAL logs (`.log`) and of the SSTables (`.ldb`), and it keeps deletion entries. It reports detected source or parsing gaps; a missing record does not prove missing activity.
 
 ## Record kinds
 
@@ -51,35 +48,73 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 
 ### `parser_diagnostic`
 
-This kind reports Preferences, profile-directory, or WAL parsing and access problems. For Preferences, it reports files that Kangal cannot safely open, read, or parse, and files above the size limit.
+This kind reports items that Kangal read but could not fully parse, and keeps their raw values. Such items are a `Preferences` file that does not parse as JSON, wrong-type `Preferences` subtrees and entries, malformed WAL entries and SSTable blocks or entries that do not decode. For a `Preferences` file above the size limit or with a failed read, it keeps the captured prefix after the `collection_error` record of the file. For a WAL log or an SSTable whose parse stopped after it gave records, a record with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"` keeps the count and the file data.
+
+### `collection_error`
+
+One record for each whole source that Kangal could not safely open, read or parse. A source is a Chrome variant directory, a profile directory or a `Preferences` file. It can also be a `Platform Notifications` directory, a WAL log or an `.ldb` SSTable. Refer to [`collection_error` records](#collection_error-records) in the field reference.
+
+### `excluded_entry`
+
+One record for each symlinked profile directory. Kangal does not follow profile symlinks, so the profile is out of scope by design. There is also one record for each artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. When `Preferences` is a link, Kangal still reads the `Platform Notifications` store of the profile. Refer to [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
 ### `DATA`
 
-One record per DATA notification entry in the LevelDB WAL. Writes include stored notification content when the protobuf value can be parsed.
+One record per DATA notification entry in a LevelDB WAL log or SSTable. Writes include stored notification content when the protobuf value can be parsed.
 
 ### `RESOURCES`
 
-One record per RESOURCES entry in the LevelDB WAL. These records keep the LevelDB key identity and raw key metadata.
+One record per RESOURCES entry in a LevelDB WAL log or SSTable. These records keep the LevelDB key identity and raw key metadata.
 
 ### Other parsed WAL prefixes
 
-The WAL parser can keep other parsed prefix strings as `data.record_kind` values. These records keep key identity and raw values.
-
-### `unsupported_sstable`
-
-Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
+The key parser can keep other parsed prefix strings as `data.record_kind` values. These records keep key identity and raw values.
 
 ### `collection_status`
 
-Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
+The module writes the standard [status record](../../output/status-record.md) as its last record.
+
+This module adds:
+
+- `profiles_count`: profile directories that the module processed. A
+  symlinked profile directory does not count.
+- `profiles_excluded`: symlinked profile directories that the module does not
+  follow. Each one has an `excluded_entry` record.
+- `symlinks_excluded`: artifact paths that are symbolic links. Kangal does not
+  follow them, by design. Each one has an `excluded_entry` record. This count
+  does not set `partial`.
+- `read_errors`: sources that the module could not open, read or parse. Each
+  one has a `source_errors` entry under its path. A source without records
+  also has a `collection_error` record. A value above 0 sets `partial`.
+- `preferences_unparsed_count`: `Preferences` files that do not parse as JSON.
+  The `parser_diagnostic` record keeps all raw bytes, so the value does not
+  set `partial`.
 
 ## Data formatting
 
 ### Source access and profile metadata
 
-The collector opens each Chrome profile directory relative to the verified Chrome variant directory, and opens `Preferences` plus `Platform Notifications` relative to that pinned profile directory. WAL children are opened relative to the verified `Platform Notifications` directory with `O_NOFOLLOW`. This avoids following final path components and avoids reopening profile-relative artifacts through mutable absolute paths.
+The collector opens each Chrome profile directory relative to the verified Chrome variant directory, and opens `Preferences` plus `Platform Notifications` relative to that pinned profile directory. WAL log and SSTable children are opened relative to the verified `Platform Notifications` directory with `O_NOFOLLOW`. This avoids following final path components and avoids reopening profile-relative artifacts through mutable absolute paths.
 
-The collector also extracts Chrome profile metadata (display name, Google account email, GAIA ID) from the same `Preferences` file and attaches it to every profile-scoped record as `data.chrome_profile`. Chrome variant directory diagnostics that happen before a profile is discovered emit `data.chrome_variant` instead.
+The collector also reads Chrome profile metadata (display name, Google account email, GAIA ID) from the same `Preferences` file. It adds this metadata to every profile-scoped record as `data.chrome_profile`. `collection_error` and `excluded_entry` records also have `data.chrome_profile`, with the metadata that Kangal knew when the source failed. A `collection_error` record of a Chrome variant directory has `data.chrome_variant` instead.
+
+### WAL log and SSTable records
+
+LevelDB writes new entries to the WAL log (`.log`) first. Later, it moves them to SSTables (`.ldb`) and starts a new log. Thus, a store can have notification entries in both file types. Kangal reads all of them with the same key and value decoders, and the records of both file types have the same shape:
+
+- `source_path` is the `.log` or `.ldb` file that has the entry.
+- `data.source_format` is `wal` for a WAL log entry and `sstable` for an SSTable entry.
+- `data.ldb_op` is `write` for a value entry and `delete` for a deletion entry (a tombstone).
+- `data.ldb_seq` is the LevelDB sequence number of the entry. A higher number is a newer change.
+- An SSTable record also has `data.block_offset` (the file offset of the data block) and `data.entry_offset` (the offset of the entry in the decompressed block).
+
+A deletion entry is evidence: it shows that Chrome removed the notification after it stored it. Kangal keeps each deletion as a record with the key fields and no content fields.
+
+Kangal does not merge or remove duplicate keys. When the same key is in a WAL log and in an SSTable, or more than one time in one file, Kangal writes one record for each entry. Use `data.ldb_seq` to put the changes of one key in sequence.
+
+Kangal reads an SSTable only through the file descriptor of its safe open (`O_NOFOLLOW`). It does not open the LevelDB database, and it does not write to the store. It does not create `LOCK`, `LOG` or `MANIFEST` files. It reads one block at a time. It verifies the CRC32C of each block and decompresses Snappy blocks. The SSTable filter block has no entries, so Kangal does not read it.
+
+**Partial rule for SSTables.** A fully read SSTable does not set `partial`. A data block with a bad CRC32C, a decompression failure or an unknown compression type gives a `parser_diagnostic` record with all raw block bytes in `raw`. A bad entry in a block gives a `parser_diagnostic` record with `status = "malformed_block_entry"` and all raw bytes from that entry to the end of the entries. The entries before it stay. Kangal continues with the next block in the two cases. These records do not set `evidence_partial`, because they keep all raw bytes of the bad data. This is the same rule as for a WAL `crc_mismatch` record. A block handle outside the file gives `block_handle_out_of_range` with no raw bytes and `evidence_partial = true`. An SSTable whose footer or index block Kangal cannot read gives a `collection_error` record with the status `sstable_unreadable`. That record keeps all bytes of the file in `raw_table`. If the index has the same block handle more than one time, Kangal parses that block one time and gives one `parser_diagnostic` record with `status = "duplicate_block_handle"` and the number of repeats in `error`. This record does not set `evidence_partial`, because no entry is lost. A read error after some records gives a `source_errors` entry and a `parser_diagnostic` record with `status = "sstable_parse_aborted"`.
 
 ### Timestamp storage
 
@@ -94,7 +129,7 @@ Small binary fields use `value`, `hex`, `base64`, and `length` while the record 
 It includes exact `base64`, full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`.
 You can reconstruct the bytes from the base64 text. Budget-exhausted fields include `format_reason = "record_exact_output_budget_exhausted"` and `exact_output_budget_bytes`. This applies to resource blobs, `data_payload`, unknown protobuf raw bytes, parser-error raw bytes, and diagnostic `raw`, `raw_fragment`, `raw_current`, and `raw_value` fields. Oversized protobuf text fields use the same exact base64 representation with `encoding = "utf-8"` instead of emitting an unbounded string.
 
-Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file exceeded the read limit or failed mid-read, the collector emits only the captured prefix with `length` set to the full known file size, `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"`, and `capture_reason`.
+Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file was above the read limit of 32 MiB or failed mid-read, the collector emits the bytes that it read, up to 32 MiB. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
 
 **Empty results**
 
@@ -107,49 +142,53 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 
 **parser_diagnostic collection conditions**
 
-This kind reports Preferences, profile-directory, or WAL parsing and access problems.
-For Preferences, it reports files that Kangal cannot safely open, read, or parse, and files above the size limit.
+This kind reports items that Kangal read but could not fully parse.
+For Preferences, it reports a file that does not parse as JSON (`json_parse_failed`, with all raw bytes). It also reports the captured prefix of a file above the size limit (`size_limit_exceeded`) or with a failed read (`read_failed`). The last two also have a `collection_error` record.
 It also reports notification subtrees with an incorrect JSON type. Recoverable raw values and status fields identify the evidence limits.
-WAL diagnostics can use `ldb_op = "malformed"`, as well as `write` or `delete`.
+WAL log and SSTable diagnostics can use `ldb_op = "malformed"`, as well as `write` or `delete`.
 
-For a symlinked profile directory, the record has `status = "symlinked_profile_skipped"`, `phase = "find_notification_profiles"`, `path`, and `entry_name`.
-`path` identifies the Chrome variant directory; `entry_name` identifies the skipped symlink. Other non-directory, non-symlink entries are skipped without a diagnostic.
+**collection_error collection conditions**
+
+A whole source that failed. An SSTable whose footer or index block Kangal cannot read is a failed source (`sstable_unreadable`). A WAL log or an SSTable that gave records before its parse error has a `source_errors` entry but no `collection_error` record, and its records stay. It also has a `parser_diagnostic` record with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"`. That record has `records_emitted_before_error`, the file data and `evidence_partial = true`. Non-directory, non-symlink entries of a Chrome variant directory are skipped without a record.
+
+**excluded_entry collection conditions**
+
+A symlinked profile directory. `path` is the path of the symlink. The record also keeps the Chrome variant directory that has the symlink.
+
+An artifact path that is a symbolic link: `Preferences`, the `Platform Notifications` directory, a `.log` WAL file or an `.ldb` file. `path` is the path of the link, and `file.symlink_target` is its target. A path that the directory listing or an earlier probe saw as a file that is not a link, but that the open sees as a link, is not excluded. It gives a `collection_error` record whose `integrity_issues` have `opened_file_mismatch`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, gives the same `collection_error` record, with `status: opened_file_mismatch`. This also applies to a `Preferences` link that changes while Kangal finds the profiles. Kangal runs the `Lstat` and the `Readlink` of a path relative to the open parent directory, as it does the open, so the link in the record is the link that the open saw. The directory listing can be old, so Kangal runs `Lstat` again on a `.log` file that the listing shows as a link. When the path is not a link now, Kangal opens and reads it as a regular file. A symbolic link at the Chrome variant directory is not an artifact path: it gives a `collection_error` record.
 
 **DATA collection conditions**
 
-One record per DATA notification entry in the LevelDB WAL.
+One record per DATA notification entry in a LevelDB WAL log or SSTable.
 Writes include stored notification content when the protobuf value can be parsed.
 Deletes keep the key, operation, sequence, origin, and URL, but have no content fields.
 Kangal merges matching Preferences permission and interaction data when available.
-The event time prefers the protobuf notification timestamp, then creation time, then the WAL file's modification time.
+The event time prefers the protobuf notification timestamp, then creation time, then the modification time of the WAL log or SSTable.
 
 **RESOURCES collection conditions**
 
-One record per RESOURCES entry in the LevelDB WAL. These records keep the LevelDB key identity and raw key metadata.
+One record per RESOURCES entry in a LevelDB WAL log or SSTable. These records keep the LevelDB key identity and raw key metadata.
 They can contain decoded resource bytes without user-visible notification text.
-Kangal merges matching Preferences permission and interaction data when available. The event time uses the WAL file's modification time.
+Kangal merges matching Preferences permission and interaction data when available. The event time uses the modification time of the WAL log or SSTable.
 
 **Other parsed WAL prefixes collection conditions**
 
-The WAL parser can keep other parsed prefix strings as `data.record_kind` values.
+The key parser can keep other parsed prefix strings as `data.record_kind` values.
 These records keep key identity and raw values. A write with a value has `value_parse_status: "unsupported_record_type"`.
-They use the WAL file's modification time. Kangal can also attach matching Preferences permission and interaction data.
+They use the modification time of the WAL log or SSTable. Kangal can also attach matching Preferences permission and interaction data.
 
-**unsupported_sstable collection conditions**
+**SSTable collection conditions**
 
-Kangal does not parse `.ldb` SSTable files. It emits one record of this kind per regular `.ldb` file.
-These records show that compacted notification data exists outside the parsed WAL window.
-A final-component symlink or other non-regular `.ldb` path produces a diagnostic instead of target metadata.
+Kangal reads each regular `.ldb` file and writes one record for each entry, as for a WAL log entry. The [WAL log and SSTable records](#wal-log-and-sstable-records) section gives the source fields and the partial rule.
+A final-component symlink at an `.ldb` path produces an `excluded_entry` record instead of target metadata. Another non-regular `.ldb` path produces a `collection_error` record.
 
 **collection_status collection conditions**
 
-Kangal attempts a final `data.record_kind = "collection_status"` record, including after a stored stream error. A callback failure can prevent delivery.
-The status record has no `source_path`, `data.source` or `data.chrome_profile`.
-Its `event_time` is the module-start time, with `collection time`.
-
-`status = "ok"` means only that the stream has no stored error.
-Handled unreadable artifacts can increase `unreadable` while status stays `ok`. `partial` has an `error` string.
-`records_emitted` excludes the final status record. These values do not prove full parsing or full source coverage.
+The module writes the status record on completion, on a stream error and on
+cancellation. After a callback failure, the module does not call the callback
+again, so no status record follows. The status record has no `source_path`,
+`data.source` or `data.chrome_profile`. These values do not prove full parsing
+or full source coverage.
 
 ## Field reference
 
@@ -186,7 +225,7 @@ Host name for the collection.
 
 **Source:** Kangal envelope
 
-User name from the home directory path that contains the profile. This does not identify an actor; module status uses an empty string.
+User name from the home directory path that contains the profile, also on `excluded_entry` records. This does not identify an actor; module status uses an empty string.
 
 ### `collected`
 
@@ -220,11 +259,11 @@ Label describing `event_time`:
 - `"preferences file mtime"` — for raw `content_settings` and readable Preferences diagnostic records
 - `"platform notification timestamp"` — for platform records with a protobuf notification timestamp
 - `"platform notification creation time"` — for platform records with only protobuf creation time
-- `"platform notification log mtime"` — for platform records or diagnostics that fall back to WAL mtime
-- `"artifact file mtime"` — for unsupported `.ldb` SSTable records and non-regular `.ldb` diagnostics where lstat metadata was available
-- `"chrome variant directory mtime"` — for Chrome variant directory open/read diagnostics where directory metadata was available
-- `"profile directory mtime"` — for profile directory open diagnostics where directory metadata was available
-- `"collection time"` — for diagnostics where the artifact mtime could not be determined
+- `"platform notification log mtime"` — for platform records or diagnostics that fall back to WAL log mtime
+- `"platform notification SSTable mtime"` — for platform records or diagnostics that fall back to SSTable mtime
+- `"collection time"` — for a Preferences diagnostic record when the file mtime could not be determined
+- `"collection_time (source error)"` — for `collection_error` records
+- `"collection_time (excluded entry)"` — for `excluded_entry` records
 
 ### `tool`
 
@@ -268,9 +307,9 @@ Source identifier: `preferences` for Preferences records, or `platform_notificat
 
 **Source:** Kangal routing
 
-Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `unsupported_sstable` and `collection_status`.
+Record shape. The module uses `permission`, `interaction`, `content_settings`, `parser_diagnostic`, `collection_error`, `excluded_entry` and `collection_status`. The [status record](../../output/status-record.md) section gives the `collection_status` fields.
 
-Platform entries keep their parsed prefix, including `DATA` for notification content and `RESOURCES` for resource bytes. Other parsed WAL prefixes can also occur.
+Platform entries keep their parsed prefix, including `DATA` for notification content and `RESOURCES` for resource bytes. Other parsed key prefixes can also occur.
 
 ### `data.chrome_profile`
 
@@ -314,48 +353,86 @@ First Google account email address from Preferences. Missing when blank or unava
 
 First Google account GAIA identifier from Preferences. Missing when blank or unavailable.
 
-### `data.chrome_variant`
-
-**Source:** Directory discovery
-
-Browser name before profile discovery.
-
-Browser variant name for diagnostics emitted before a profile directory is available, such as `phase = "chrome_variant_directory_open"` and `phase = "chrome_variant_directory_read"`. These records do not include `data.chrome_profile`.
-
-### `data.profiles_processed`
-
-
-**Source:** Module counters
-
-Number of profiles processed. Included only on module status.
-
-### `data.records_emitted`
-
-
-**Source:** Module counters
-
-Number of records emitted before the final status record. Included only on module status.
-
-### `data.unreadable`
-
-
-**Source:** Module counters
-
-Count of handled unreadable artifacts. Included only on module status; a positive count can occur with `status = "ok"`.
-
 ### `data.status`
 
-**Source:** Kangal diagnostic or status
+**Source:** Kangal diagnostic
 
-Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+Status code of a diagnostic record. The conditions for each path apply.
 
-Diagnostic records use `record_kind = "parser_diagnostic"` or `record_kind = "unsupported_sstable"`. They preserve parser status for cases such as unreadable/malformed `Preferences` (`raw_preferences` is emitted when JSON bytes were read but parsing failed, and as a capped prefix for size/read failures when bytes were recoverable), `size_limit_exceeded` with `max_size_bytes`, Chrome variant or profile directory open/read failures (`phase = "chrome_variant_directory_open"`, `"chrome_variant_directory_read"`, or `"profile_directory_open"`), wrong-type Preferences subtrees (`unexpected_json_type` with `json_path`, `expected`, `raw_type`, and `raw`), malformed permission settings (`setting_parse_status`, `setting_raw_type`, `setting_raw`), final-component symlink or non-regular files (`non_regular_file` with `mode`), unparseable platform-notification keys, short or malformed WriteBatch payloads, CRC-mismatched physical WAL records (`crc_mismatch` with raw WAL record bytes), trailing partial WAL headers (`trailing_partial_header`), empty-key deletions, per-log WAL parse aborts (`platform_log_parse_aborted`), and unsupported regular `.ldb` SSTables. Common fields include `status`, `error`, `path`, `size_bytes`, `max_size_bytes`, `json_path`, `raw_type`, `mode`, `phase`, `chrome_variant`, `ldb_op`, `ldb_seq`, `batch_offset`, `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current`, `records_emitted_before_error`, `stat_error`, and `integrity_issues` depending on what was recoverable.
+Diagnostic records use `record_kind = "parser_diagnostic"`. They keep the parser status for these cases:
+
+- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. After a size or read failure, it holds the bytes that Kangal read, up to the read limit of 32 MiB.
+- `size_limit_exceeded`, with `max_size_bytes`.
+- Wrong-type Preferences subtrees: `unexpected_json_type` with `json_path`, `expected`, `raw_type` and `raw`.
+- Malformed permission settings: `setting_parse_status`, `setting_raw_type` and `setting_raw`.
+- Unparseable platform-notification keys, and short or malformed WriteBatch payloads.
+- CRC-mismatched physical WAL records: `crc_mismatch`, with the raw WAL record bytes.
+- Trailing partial WAL headers (`trailing_partial_header`) and empty-key deletions.
+- A WAL log whose parse stopped after it gave records. The record has `platform_log_parse_aborted`, `records_emitted_before_error`, `file` (with `stat_error` when the entry stat failed) and `evidence_partial = true`.
+- SSTable data blocks that do not decode: `block_checksum_mismatch`, `block_decompress_failed`, `unknown_block_compression` or `block_handle_out_of_range`, with all raw block and trailer bytes in `raw` when Kangal read them. Only `block_handle_out_of_range`, which has no raw bytes, has `evidence_partial = true`.
+- SSTable block handles that the index repeats: `duplicate_block_handle`, with `block_offset` and the number of repeats in `error`. Chrome does not write repeated handles.
+- SSTable entries that do not decode: `malformed_block_entry`, `short_internal_key` or `unknown_value_type`, with the raw bytes in `raw` and `raw_value`.
+- An SSTable whose parse stopped after it gave records: `sstable_parse_aborted`, with the same fields as `platform_log_parse_aborted`.
+
+The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `file`, `max_size_bytes`, `json_path`, `raw_type`, `source_format`, `ldb_op`, `ldb_seq`, `batch_offset` (WAL logs), `block_offset` and `entry_offset` (SSTables). Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
+
+### `collection_error` records
+
+One record for each whole source that failed. The record has the shape of the shared [`collection_error` record](../../output/status-record.md). `source_path`, `data.source` and `data.path` are the path of the failed source. The status record has a `source_errors` entry under the same path.
+
+| Field | Content |
+|-------|---------|
+| `data.record_kind` | `collection_error` |
+| `data.source` | Path of the failed source |
+| `data.path` | Path of the failed source |
+| `data.error` | `<stage>: <status>: <error text>`, then `; mode <mode>` and `; integrity issues: <list>` when they are known. The stage is `chrome_variant_directory_open`, `chrome_variant_directory_read`, `profile_directory_open`, `preferences_probe`, `preferences`, `platform_directory_open`, `platform_directory_read`, `platform_log_open`, `platform_log`, `platform_notifications`, `preference_notifications`, `sstable_stat`, `sstable_open` or `sstable`. The status is `stat_failed`, `open_failed`, `non_regular_file`, `integrity_mismatch`, `read_failed`, `size_limit_exceeded`, `sstable_unreadable` or another failure status |
+| `username` | Account of the home that has the source |
+| `data.status` | Failure status, as in `data.error`, when the stage has one |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source. `source` is `fstat` when the values come from the open descriptor, `lstat` or `fstatat` when they come from the `Lstat` before the open (`fstatat` relative to an open directory), and `not_observed` when Kangal has no stat. For a WAL log without an open, the `Lstat` of the directory entry. Its times are descriptive: the record `event_time` is the collection time |
+| `data.stat_error` | Error of the WAL log entry stat, when it failed. `data.file` is then `not_observed` |
+| `data.max_size_bytes` | Size limit, for a `Preferences` file with `size_limit_exceeded` |
+| `data.integrity_issues` | Integrity issues of the open, when there are some |
+| `data.records_emitted_before_error` | For the `platform_log` and `sstable` stages: records written before the parse error (0) |
+| `data.raw_table` | For `sstable_unreadable`: all bytes of the SSTable file, as a binary object. If the read stopped, the bytes read before the error |
+| `data.raw_table_read_error` | For `sstable_unreadable`: the read error when Kangal could not read all bytes of the file |
+| `data.chrome_profile` | `directory`, `browser` and, when known, `name`, `email` and `gaia_id` of the profile. Not on a Chrome variant directory |
+| `data.chrome_variant` | Browser name, only for a Chrome variant directory stage |
+
+### `excluded_entry` records
+
+One record for each symlinked profile directory. The record does not set `partial`, and it counts in `profiles_excluded`.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symlinked profile directory |
+| `data.reason` | `symlinked profile directory; Kangal does not follow profile symlinks` |
+| `data.chrome_profile` | `directory` (the symlink name) and `browser` |
+| `data.chrome_variant` | Browser name of the Chrome variant directory |
+| `data.chrome_variant_path` | Path of the Chrome variant directory that has the symlink |
+| `data.chrome_variant_file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the Chrome variant directory, from the `fstat` of its open descriptor. Its times are descriptive: the record `event_time` is the collection time |
+
+
+One record for each artifact path that is a symbolic link. Kangal does not
+follow the link, by design, also when its target does not exist. The record
+does not set `partial`, and it counts in `symlinks_excluded`. Kangal does not
+read the link target.
+
+| Field | Content |
+|-------|---------|
+| `username` | Account from the home directory path that contains the profile |
+| `data.record_kind` | `excluded_entry` |
+| `data.path` | Path of the symbolic link |
+| `data.reason` | `symlink not followed` |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat` (`source: fstatat` for an entry of the open profile or store directory), not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
+| `data.chrome_profile` | `directory` and `browser` of the profile |
 
 ### `data.error`
 
-**Source:** Kangal diagnostic or status
+**Source:** Kangal diagnostic
 
-Status code and error text. Module error is missing for ok. Other records use the conditions for each path.
+Error text of a diagnostic record. The conditions for each path apply.
 
 ### `data.origin`
 
@@ -488,7 +565,7 @@ When permission or interaction data exists in `Preferences` for the same origin 
 
 Absent when no `Preferences` data matches the notification's origin.
 
-When the merged Preferences entry contains unexpected or malformed values, parse-diagnostic sub-fields are emitted alongside the decoded fields, following the same conventions as the top-level Preference parse-status fields documented under [Preference parse status fields](#preference-parse-status-fields):
+The merged Preferences entry can contain unexpected or malformed values. Kangal then emits parse-diagnostic sub-fields next to the decoded fields. They use the conventions of the [Preference parse status fields](#preference-parse-status-fields):
 
 - `setting_parse_status`, `setting_raw_type`, `setting_raw` — present when the `setting` value is not a recognized integer type
 - `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, unsupported, or at risk of precision loss
@@ -510,7 +587,7 @@ Array of daily interaction objects, sorted ascending by date. Each object contai
 
 If Chrome stores a non-integer day key, the collector preserves that bucket with `parse_status = "invalid_day_key"` and `date_raw` instead of dropping the counts.
 
-If Chrome stores a daily bucket that is not an object, the collector emits `parse_status = "unexpected_counts_type"`, `raw_counts`, and `raw_counts_type`; decoded `display_count` and `click_count` are zero in that bucket. If the bucket is an object but an individual count value is non-numeric, the collector emits `parse_status = "unexpected_count_value"`, preserves the full `raw_counts` object, and zeroes only the invalid decoded count. When multiple parse problems affect the same bucket, `parse_statuses` lists all statuses while `parse_status` keeps the first status for compatibility.
+If Chrome stores a daily bucket that is not an object, the collector emits `parse_status = "unexpected_counts_type"`, `raw_counts` and `raw_counts_type`. The decoded `display_count` and `click_count` are then zero in that bucket. A count value in an object bucket can be non-numeric. The collector then emits `parse_status = "unexpected_count_value"` and keeps the full `raw_counts` object. It sets only the invalid decoded count to zero. When multiple parse problems affect the same bucket, `parse_statuses` lists all statuses while `parse_status` keeps the first status for compatibility.
 
 Absent when no interaction data exists for the origin.
 
@@ -841,7 +918,7 @@ Array of source-integrity warnings observed while opening the artifact, such as 
 
 ### `data.key`
 
-**Source:** WAL entry
+**Source:** WAL log or SSTable entry
 
 Key bytes; raw_value exists when the entry has a value, including recoverable malformed keys.
 
@@ -849,31 +926,47 @@ Binary formatting of the LevelDB key bytes. Keys at or below the binary exact-ou
 
 ### `data.raw_value`
 
-**Source:** WAL entry
+**Source:** WAL log or SSTable entry
 
-Key bytes; raw_value exists when the entry has a value, including recoverable malformed keys.
+Value bytes. Present when the entry has a value, including recoverable malformed keys and SSTable entries that do not decode.
 
 ### `data.ldb_op`
 
-**Source:** WAL operation
+**Source:** WAL log or SSTable entry
 
 write, delete or malformed.
 
-`"write"` for an insert/update; `"delete"` for a tombstone entry; `"malformed"` for malformed WAL operations.
+`"write"` for an insert or update; `"delete"` for a deletion entry (a tombstone); `"malformed"` for a WAL log or SSTable item that does not decode.
 
 ### `data.ldb_seq`
 
-**Source:** WAL operation
+**Source:** WAL log or SSTable entry
 
-Sequence number; batch_offset is diagnostic-only.
-
-Monotonically increasing sequence number for the WAL entry.
+LevelDB sequence number of the entry. In a WAL log it comes from the WriteBatch header; in an SSTable it comes from the internal key. A higher number is a newer change.
 
 ### `data.batch_offset`
 
-**Source:** WAL operation
+**Source:** WAL log
 
-Sequence number; batch_offset is diagnostic-only.
+Offset of the item in the WAL block or WriteBatch. Only on WAL log diagnostics.
+
+### `data.source_format`
+
+**Source:** Kangal
+
+`wal` for a record from a WAL log (`.log`), `sstable` for a record from an SSTable (`.ldb`). On platform notification records and their diagnostics.
+
+### `data.block_offset`
+
+**Source:** SSTable
+
+File offset of the SSTable data block that has the entry. Only on SSTable records.
+
+### `data.entry_offset`
+
+**Source:** SSTable
+
+Offset of the entry in the decompressed data block. Only on SSTable records.
 
 ### `data.key_parts`
 
@@ -1423,7 +1516,7 @@ Conditional unknown fields; scope identifies the source message.
 When present, the collector emits additional protobuf fields including:
 
 - `notification_id_from_proto`, `persistent_notification_id`, `origin_from_proto`, `service_worker_registration_id`
-- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects with a `value` field (always present) and a `formatted` RFC3339Nano UTC field (present only when `value > 0`; absent when the value is zero or negative). `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
+- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
 - `num_clicks`, `num_action_button_clicks`, `time_until_first_click_millis`, `time_until_last_click_millis`, `time_until_close_millis`, `closed_reason`, `has_triggered`, `is_shown_by_browser`
 - `replaced_existing_notification`: boolean (proto field 6 of `NotificationDatabaseDataProto`); `true` when Chrome overwrote an earlier notification carrying the same tag. Relevant for detecting notification-tag persistence patterns where successive writes shadow a prior record.
 - `image_url`, `badge_url`, `direction`, `silent`, `renotify`, `require_interaction`
@@ -1432,7 +1525,7 @@ When present, the collector emits additional protobuf fields including:
 - `vibration_pattern` as an integer array or null. A valid empty packed value can produce null.
 - `serialized_metadata` as a key/value map plus `serialized_metadata_entries` preserving every raw metadata entry; `serialized_metadata_duplicate_keys` is emitted when repeated keys are collapsed in the map
 
-Unknown or future protobuf fields are preserved in `unknown_proto_fields` with scope, field number, wire type, raw length, and raw bytes. Malformed protobuf tails are preserved in `proto_parse_errors`. Very large or highly repetitive protobufs are bounded with explicit truncation markers such as `proto_fields_truncated`, `notification_data_fields_truncated`, `actions_truncated`, `vibration_pattern_truncated`, `unknown_proto_fields_truncated`, and `proto_parse_errors_truncated`. If outer `creation_time` or embedded `timestamp` is present but non-positive, the collector still emits the raw `*.value`, adds `creation_time_parse_status = "non_positive"` or `timestamp_parse_status = "non_positive"`, and falls back to the next available timestamp source for the record event time.
+Unknown or future protobuf fields are preserved in `unknown_proto_fields` with scope, field number, wire type, raw length, and raw bytes. Malformed protobuf tails are preserved in `proto_parse_errors`. Very large or highly repetitive protobufs are bounded with explicit truncation markers such as `proto_fields_truncated`, `notification_data_fields_truncated`, `actions_truncated`, `vibration_pattern_truncated`, `unknown_proto_fields_truncated`, and `proto_parse_errors_truncated`. The outer `creation_time` or the embedded `timestamp` can be present but non-positive. The collector then still emits the raw `*.value` and adds `creation_time_parse_status = "non_positive"` or `timestamp_parse_status = "non_positive"`. The record event time then comes from the next available timestamp source.
 
 ### `data.unknown_proto_fields[].scope`
 
@@ -1746,85 +1839,47 @@ True when repeated values exceed the bound.
 
 Applicable limit; included with truncation.
 
-### `data.reason`
+### `data.file`
 
+**Source:** `fstat` of the open descriptor, or the `Lstat` before the open
 
-**Source:** SSTable diagnostic
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file. Included on Preferences `parser_diagnostic` records (a `not_observed` object when Kangal could not stat the file) and on `parser_diagnostic` records with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"`. On these two, `modified_time` is the `event_time` when it is available.
 
-Kangal does not parse SSTables; compacted records can be absent from WAL output. Included on `unsupported_sstable` records.
+### `data.evidence_partial`
 
-### `data.mod_time`
+**Source:** Kangal diagnostic
 
-
-**Source:** SSTable diagnostic
-
-SSTable source modification time in UTC RFC3339Nano. Included on `unsupported_sstable` records.
+Always `true` when present. The record does not have all the evidence of its source. Included on `parser_diagnostic` records with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"`, and on SSTable diagnostics with `status = "block_handle_out_of_range"`. SSTable diagnostics that keep all raw bytes of a bad block or entry do not have it. The status record counts these records in `evidence_partial_emitted`.
 
 ### `data.path`
 
 **Source:** Kangal diagnostic
 
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
-
-### `data.mode`
-
-**Source:** Kangal diagnostic
-
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
-
-### `data.phase`
-
-**Source:** Kangal diagnostic
-
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
-
-### `data.entry_name`
-
-**Source:** Kangal diagnostic
-
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+Conditional source path, JSON path, expected type or observed type.
 
 ### `data.json_path`
 
 **Source:** Kangal diagnostic
 
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+Conditional source path, JSON path, expected type or observed type.
 
 ### `data.expected`
 
 **Source:** Kangal diagnostic
 
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
+Conditional source path, JSON path, expected type or observed type.
 
 ### `data.raw_type`
 
 **Source:** Kangal diagnostic
 
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
-
-### `data.stat_error`
-
-**Source:** Kangal diagnostic
-
-Conditional source path, file mode, acquisition phase, entry name, JSON path, expected type, observed type or stat error.
-
-### `data.size_bytes`
-
-**Source:** Kangal diagnostic
-
-Conditional source size, read bound or preceding record count.
+Conditional source path, JSON path, expected type or observed type.
 
 ### `data.max_size_bytes`
 
 **Source:** Kangal diagnostic
 
-Conditional source size, read bound or preceding record count.
-
-### `data.records_emitted_before_error`
-
-**Source:** Kangal diagnostic
-
-Conditional source size, read bound or preceding record count.
+The read limit, for a `Preferences` file with `size_limit_exceeded`.
 
 ### `data.raw`
 
@@ -2139,6 +2194,7 @@ Platform notification write: selected-field excerpt. The required `data.raw_valu
     "origin_from_key": "https://news.example.com",
     "notification_url": "https://news.example.com/#1breaking-story-42",
     "notification_id": "p#https://news.example.com/#1breaking-story-42",
+    "source_format": "wal",
     "ldb_op": "write",
     "ldb_seq": 17,
     "key": {
@@ -2190,6 +2246,40 @@ Platform notification write: selected-field excerpt. The required `data.raw_valu
     }
   },
   "collection_id": ""
+}
+```
+
+**Status record example.** This is an illustrative example with anonymised
+host values. One profile had a `Platform Notifications` path that is not a
+directory, so `read_errors` is 1 and `partial` is `true`.
+
+```json
+{
+  "module": "chrome_notifications",
+  "category": "browser",
+  "collection_id": "00000000-0000-4000-8000-000000000301",
+  "hostname": "john-mac",
+  "collected": "2026-03-10T09:00:00Z",
+  "event_time": "2026-03-10T09:00:00Z",
+  "event_time_desc": "collection_time (status record)",
+  "tool": "kangal",
+  "tool_version": "dev",
+  "data": {
+    "evidence_partial_emitted": 0,
+    "partial": true,
+    "preferences_unparsed_count": 0,
+    "profiles_count": 2,
+    "profiles_excluded": 0,
+    "read_errors": 1,
+    "record_kind": "collection_status",
+    "records_emitted": 14,
+    "source_errors": {
+      "/Users/john.doe/Library/Application Support/Google/Chrome/Profile 1/Platform Notifications": "platform_directory_open: non_regular_file: not a directory: mode -rw-r--r--"
+    },
+    "source_issue_count": 0,
+    "symlinks_excluded": 0,
+    "termination": "completed"
+  }
 }
 ```
 

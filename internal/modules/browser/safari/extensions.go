@@ -7,6 +7,9 @@ package safari
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -14,13 +17,17 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/modules/browser"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 type extensionsModule struct{}
 
-func (extensionsModule) Name() string { return "safari_extensions" }
+const extensionsModuleName = "safari_extensions"
+
+func (extensionsModule) Name() string { return extensionsModuleName }
 func (extensionsModule) Description() string {
 	return "Safari extensions (Extensions.plist + directory)"
 }
@@ -30,95 +37,158 @@ func (extensionsModule) Plan() collection.ModulePlan { return collection.ModuleP
 
 func init() { registry.Register(extensionsModule{}) }
 
-// Stream implements the registry.Module streaming contract by calling fn for each record.
-func (extensionsModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
-	log.Debug().
-		Msg("safari_extensions: starting collection")
+// testAfterDirLstat is a test hook. When it is set, Stream calls it after
+// the Lstat of the Extensions directory, before the open. Production leaves
+// it nil.
+var testAfterDirLstat func(path string)
+
+// Stream implements the registry.Module streaming contract by calling fn for
+// each record. It ends with one collection_status record.
+func (extensionsModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
+	log.Debug().Msg("safari_extensions: starting collection")
 
 	iter := newUserIterator()
+	r := newSafariRun(run, extensionsModuleName, iter.Hostname, fn)
+	r.st.Add("extensions_emitted", 0)
+	r.st.Add("directory_entries_emitted", 0)
+	r.st.Add("metadata_emitted", 0)
+	r.st.Add(unparsedPlistCounter, 0)
+	r.st.Add("artifacts_excluded", 0)
+	r.st.Add(browser.SymlinksExcludedCounter, 0)
+	r.st.Add("entry_stat_errors", 0)
+	r.st.Add("homes_count", len(iter.Homes))
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("safari_extensions: built home list")
 
-	usersProcessed := 0
-	streamErr := iter.ForEach(ctx, func(home, username, hostname string) error {
-		usersProcessed++
-		if err := streamExtensionsForUser(home, hostname, username, fn); err != nil {
-			log.Debug().Err(err).Str("home", home).Str("user", username).Msg("safari_extensions: user collection failed")
+	streamErr := iter.ForEach(ctx, func(home, username, _ string) error {
+		// An Extensions directory that is a symbolic link is excluded by
+		// design (R6, R18). Kangal reads neither the plist below it nor
+		// its listing.
+		dir := filepath.Join(home, "Library", "Safari", "Extensions")
+		fi, err := os.Lstat(dir)
+		if testAfterDirLstat != nil {
+			testAfterDirLstat(dir)
+		}
+		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return browser.ExcludeSymlinkPath(r.st, dir, username, fi, nil, func(err error) error {
+				return r.sourceFailed(dir, "stat", err)
+			})
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// Neither Extensions.plist nor the directory exists.
+				r.st.Add("artifacts_excluded", 2)
+				return nil
+			}
+			return r.sourceFailed(dir, "stat", err)
+		}
+		// Kangal opens the directory once and checks it against the
+		// Lstat. It reads Extensions.plist and the listing through the open
+		// directory, so a later change of the path has no effect (R18). A
+		// directory that changes after the Lstat is an opened_file_mismatch
+		// failure.
+		d, err := safefile.OpenDirSame(dir, fi)
+		if err != nil {
+			return r.sourceFailed(dir, "read_dir", err)
+		}
+		defer func() { _ = d.Close() }()
+		// 1) Structured data from Extensions.plist.
+		if err := streamExtensionsPlist(r, d, username); err != nil {
 			return err
 		}
-		log.Debug().Str("home", home).Str("user", username).Msg("safari_extensions: processed extensions")
-		return nil
+		// 2) The directory listing as filesystem context.
+		return streamExtensionsDirectory(r, d, username)
 	})
-
-	log.Debug().Int("users_processed", usersProcessed).Msg("safari_extensions: finished iterating users")
-	return streamErr
+	return r.st.Finish(ctx, streamErr)
 }
 
-// streamExtensionsForUser streams extension data for a single user by calling fn for each record.
-func streamExtensionsForUser(home, hostname, username string, fn func(types.Record) error) error {
-	// 1) Prefer structured data from Extensions.plist
-	if err := streamExtensionsPlist(home, hostname, username, fn); err != nil {
+// streamExtensionsPlist processes the Extensions.plist file of the open
+// Extensions directory dir. A stat, open or read failure is a failed
+// source. When the bytes do not decode, or the root is not a dictionary, a
+// metadata record keeps them (R16). Only sink errors are returned.
+func streamExtensionsPlist(r *safariRun, dir *os.File, username string) error {
+	const name = "Extensions.plist"
+	plistPath := filepath.Join(dir.Name(), name)
+	fi, ok, err := r.statArtifactAt(dir, name, username)
+	if !ok {
 		return err
 	}
-
-	// 2) Also emit directory listing as filesystem context (best-effort)
-	if err := streamExtensionsDirectory(home, hostname, username, fn); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// streamExtensionsPlist processes Extensions.plist file by calling fn for each record.
-func streamExtensionsPlist(home, hostname, username string, fn func(types.Record) error) error {
-	plistPath := filepath.Join(home, "Library", "Safari", "Extensions", "Extensions.plist")
-	root, err := decodePlist(plistPath)
+	root, raw, err := decodePlistAt(dir, name, fi)
 	if err != nil {
-		return nil
+		return r.plistFailure(plistPath, err, func(add func(data map[string]any)) error {
+			rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, collection.FileSourceFstatat, fi)
+			add(rec.Data)
+			return r.emitCounted("metadata_emitted", rec)
+		})
 	}
 	log.Debug().Str("plist", plistPath).Msg("safari_extensions: decoded plist successfully")
 
 	dict, ok := root.(map[string]any)
 	if !ok {
-		return nil
+		r.unsupportedSchema(plistPath, fmt.Sprintf("the plist root is %T, want a dictionary", root))
+		rec := newRecordBuilder(extensionsModuleName).buildMetadataRecord(plistPath, r.hostname, username, collection.FileSourceFstatat, fi)
+		browser.AddUnparsedBytes(rec.Data, "plist", raw, nil)
+		return r.emitCounted("metadata_emitted", rec)
 	}
 
-	proc := newPlistProcessor("safari_extensions", plistPath, hostname, username)
+	proc := newPlistProcessor(extensionsModuleName, plistPath, r.hostname, username)
 
 	timePicker := func(flat map[string]any) (time.Time, string) {
 		return pickBestTime(flat, time.Now().UTC()), "extension metadata time"
 	}
 
-	return proc.streamArrayWithContainer(dict, "Installed Extensions", timePicker, fn)
+	return proc.streamArrayWithContainer(dict, "Installed Extensions", timePicker, r.counted("extensions_emitted"))
 }
 
-// streamExtensionsDirectory processes Extensions directory contents by calling fn for each record.
-func streamExtensionsDirectory(home, hostname, username string, fn func(types.Record) error) error {
-	dir := filepath.Join(home, "Library", "Safari", "Extensions")
-	ents, err := os.ReadDir(dir)
+// streamExtensionsDirectory emits one record for each entry of the open
+// Extensions directory dir. A directory read failure is a failed source.
+// The metadata of each entry comes from an Lstat relative to dir. An entry
+// whose metadata cannot be read is still emitted, with stat_error and
+// evidence_partial. Only sink errors are returned.
+func streamExtensionsDirectory(r *safariRun, dir *os.File, username string) error {
+	ents, err := dir.ReadDir(-1)
 	if err != nil {
-		return nil
+		return r.sourceFailed(dir.Name(), "read_dir", err)
 	}
 
-	builder := newRecordBuilder("safari_extensions")
+	builder := newRecordBuilder(extensionsModuleName)
 	for _, e := range ents {
-		info, err := e.Info()
+		p := filepath.Join(dir.Name(), e.Name())
+		info, err := safefile.LstatAt(dir, e.Name())
 		if err != nil {
-			log.Debug().Err(err).Str("path", filepath.Join(dir, e.Name())).Msg("safari_extensions: stat failed")
+			log.Debug().Err(err).Str("path", p).Msg("safari_extensions: stat failed")
+			r.st.Add("entry_stat_errors", 1)
+			r.st.Issue(collection.Issue{Kind: "stat", Path: p, Error: err.Error()})
+			data := map[string]any{
+				"name":             e.Name(),
+				"is_dir":           e.IsDir(),
+				"file":             collection.FileObjectNotObserved(p),
+				"stat_error":       err.Error(),
+				"evidence_partial": true,
+			}
+			rec := builder.buildRecord(p, r.hostname, username, time.Now().UTC(), "collection time", data)
+			if err := r.emitCounted("directory_entries_emitted", rec); err != nil {
+				return err
+			}
 			continue
 		}
 
-		p := filepath.Join(dir, e.Name())
 		mt := info.ModTime().UTC()
 
+		// A link entry keeps its link text. The module does not follow it.
+		var options collection.FileObjectOptions
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, readlinkErr, changed := safefile.ReadlinkSameAt(dir, e.Name(), info)
+			options.SymlinkTarget = target
+			options.SymlinkTargetError = collection.SymlinkTargetErrorText(readlinkErr, changed)
+		}
 		data := map[string]any{
-			"name":       e.Name(),
-			"is_dir":     e.IsDir(),
-			"size_bytes": info.Size(),
-			"mod_time":   mt.Format(time.RFC3339Nano),
+			"name":   e.Name(),
+			"is_dir": e.IsDir(),
+			"file":   collection.FileObjectFromInfo(p, collection.FileSourceFstatat, info, options),
 		}
 
-		rec := builder.buildRecord(p, hostname, username, mt, "artifact file mtime", data)
-		if err := fn(rec); err != nil {
+		rec := builder.buildRecord(p, r.hostname, username, mt, "artifact file mtime", data)
+		if err := r.emitCounted("directory_entries_emitted", rec); err != nil {
 			return err
 		}
 	}

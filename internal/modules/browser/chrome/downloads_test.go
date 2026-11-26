@@ -13,14 +13,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 	"golang.org/x/sys/unix"
@@ -244,9 +249,11 @@ func TestChromeDownloadsProfileLinkStaysInEnumeratedRoot(t *testing.T) {
 	}
 	seen := false
 	for _, record := range records {
-		if record.Data["stage"] == "profile_symlink" {
+		if record.Data["record_kind"] == "symlink_not_followed" {
 			seen = true
-			if record.Data["symlink_target"] != "original-not-read" || record.Data["identity"] != downloadIdentity(before) || record.Data["target_followed"] != false {
+			file := browsertest.RequireFileObject(t, record.Data["file"], link, collection.FileSourceFstatat, "symlink")
+			browsertest.RequireNoKeys(t, record.Data, "identity", "identity_after", "symlink_target")
+			if file["symlink_target"] != "original-not-read" || !sameDownloadFile(file, before) || record.Data["target_followed"] != false {
 				t.Fatalf("profile target came from replacement namespace: %v", record.Data)
 			}
 		}
@@ -314,7 +321,7 @@ func TestChromeDownloadsProfileLinkFailuresRetainObservations(t *testing.T) {
 			}
 			seen := false
 			for _, record := range records {
-				if record.Data["stage"] != "profile_symlink" {
+				if record.Data["record_kind"] != "symlink_not_followed" {
 					continue
 				}
 				seen = true
@@ -323,22 +330,24 @@ func TestChromeDownloadsProfileLinkFailuresRetainObservations(t *testing.T) {
 					t.Fatalf("profile link uncertainty wrong: %v", d)
 				}
 				if scenario == "before stat failure" {
-					if readCalled || d["identity"] != nil || d["identity_after"] != nil || d["symlink_target"] != nil {
+					if file, _ := d["file"].(map[string]any); readCalled || file["source"] != collection.FileSourceNotObserved || d["post_read_file"] != nil {
 						t.Fatal("failed before-stat invented observations")
 					}
-				} else if !readCalled || d["identity"] != downloadIdentity(initial) {
+				} else if !readCalled || !sameDownloadFile(d["file"], initial) {
 					t.Fatal("initial observed identity lost")
 				}
 				if scenario != "stable" && d["symlink_observation_error"] == nil {
 					t.Fatal("failed link observation hidden")
 				}
-				if scenario == "stable" && (d["identity_after"] != downloadIdentity(initial) || d["symlink_target"] != "original-not-read") {
+				dFile, _ := d["file"].(map[string]any)
+				target, _ := dFile["symlink_target"].(string)
+				if scenario == "stable" && (!sameDownloadFile(d["post_read_file"], initial) || target != "original-not-read") {
 					t.Fatal("stable link evidence lost")
 				}
-				if scenario == "replacement" && (d["identity_after"] == downloadIdentity(initial) || d["symlink_target"] != "replacement-not-read") {
+				if scenario == "replacement" && (sameDownloadFile(d["post_read_file"], initial) || target != "replacement-not-read") {
 					t.Fatal("replacement observations conflated")
 				}
-				if scenario == "after stat failure" && (d["identity_after"] != nil || d["symlink_target"] != "original-not-read") {
+				if scenario == "after stat failure" && (d["post_read_file"] != nil || target != "original-not-read") {
 					t.Fatal("read prefix lost on failed after-stat")
 				}
 			}
@@ -424,13 +433,16 @@ func TestChromeDownloadsErrorOnlySourcesKeepAcquisition(t *testing.T) {
 				case "download", "orphan_chain", "orphan_slice":
 					t.Fatal("fixture unexpectedly produced usable rows")
 				case "collection_error":
+					t.Fatalf("a source with usable parts wrote a collection_error record: %v", record.Data)
+				case "source_evidence":
 					acquired, ok := record.Data["acquisition"].(map[string]any)
 					if !ok {
 						t.Fatalf("diagnostic lacks acquisition: %v", record.Data)
 					}
 					files := acquired["files"].(map[string]any)
 					main := files["History"].(map[string]any)
-					if main["identity"] != downloadIdentity(stat) || main["sha1"] != hex.EncodeToString(digest[:]) || main["copied_bytes"] != int64(len(raw)) || main["present"] != true || acquired["method"] != "no_follow_byte_copy" {
+					browsertest.RequireFileObject(t, main["file"], filepath.Join(filepath.Dir(path), "History"), collection.FileSourceFstatat, "regular")
+					if !sameDownloadFile(main["file"], stat) || main["sha1"] != hex.EncodeToString(digest[:]) || main["copied_bytes"] != int64(len(raw)) || main["present"] != true || acquired["method"] != "no_follow_byte_copy" {
 						t.Fatalf("acquired bytes lost: %v", acquired)
 					}
 					for _, suffix := range []string{"-wal", "-shm", "-journal"} {
@@ -438,7 +450,7 @@ func TestChromeDownloadsErrorOnlySourcesKeepAcquisition(t *testing.T) {
 							t.Fatal("absent sidecar evidence lost")
 						}
 					}
-					if record.Data["stage"] == tc.stage {
+					if record.Data["failed_stage"] == tc.stage {
 						seen++
 						if record.Data["table"] == nil {
 							t.Fatal("table diagnostic lacks table context")
@@ -446,7 +458,7 @@ func TestChromeDownloadsErrorOnlySourcesKeepAcquisition(t *testing.T) {
 					}
 				}
 			}
-			if seen == 0 || records[len(records)-1].Data["evidence_partial"] != true {
+			if seen == 0 || records[len(records)-1].Data["partial"] != true {
 				t.Fatalf("missing expected %s diagnostic or partial status", tc.stage)
 			}
 		})
@@ -510,7 +522,7 @@ INSERT INTO downloads_slices VALUES(1,10,'prefix'),(2,20,'unread-primary'),(999,
 				t.Fatal("complete companion columns lost")
 			}
 			status := records[len(records)-1].Data
-			if status["download_records"] != tc.primaries || status["orphan_records"] != 0 || status["recovery_records"] != 6 || status["url_chain_rows"] != 3 || status["slice_rows"] != 3 || status["evidence_partial"] != true {
+			if status["downloads_emitted"] != tc.primaries || status["orphans_emitted"] != 0 || status["recoveries_emitted"] != 6 || status["url_chain_rows_count"] != 3 || status["slice_rows_count"] != 3 || status["partial"] != true {
 				t.Fatalf("recovery counters wrong: %v", status)
 			}
 		})
@@ -564,7 +576,7 @@ INSERT INTO downloads_slices VALUES(1,10,NULL);`)
 				}
 			}
 			status := records[len(records)-1].Data
-			if len(seen) != 2 || status["orphan_records"] != 0 || status["recovery_records"] != 0 || status["unassociated_records"] != 2 || status["url_chain_rows"] != 1 || status["slice_rows"] != 1 || status["evidence_partial"] != true {
+			if len(seen) != 2 || status["orphans_emitted"] != 0 || status["recoveries_emitted"] != 0 || status["unassociated_emitted"] != 2 || status["url_chain_rows_count"] != 1 || status["slice_rows_count"] != 1 || status["partial"] != true {
 				t.Fatalf("unassociated counts wrong: %v", status)
 			}
 		})
@@ -606,15 +618,29 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 					return downloadsReadlink(fd, name)
 				})
 				defer cleanup()
-				if err == nil || !called {
-					t.Fatal("source symlink was not refused")
+				if !called {
+					t.Fatal("source symlink was not observed")
 				}
 				entry := acquired["files"].(map[string]any)["History"+suffix].(map[string]any)
+				switch {
+				case changed && (err == nil || errors.Is(err, errDownloadsHistoryLink) || entry["excluded_reason"] != nil):
+					// A link that changed during the observation is not
+					// excluded by design: the acquisition fails.
+					t.Fatalf("changed link: err = %v, entry = %v, want an acquisition failure", err, entry)
+				case !changed && suffix == "" && !errors.Is(err, errDownloadsHistoryLink):
+					t.Fatalf("stable History link: err = %v, want errDownloadsHistoryLink", err)
+				case !changed && suffix != "" && err != nil:
+					t.Fatalf("stable sidecar link: err = %v, want the database staged without the sidecar", err)
+				case !changed && entry["excluded_reason"] != browser.SymlinkExcludedReason:
+					t.Fatalf("stable link entry = %v, want excluded_reason", entry)
+				}
 				var after unix.Stat_t
 				if err := unix.Lstat(link, &after); err != nil {
 					t.Fatal(err)
 				}
-				if entry["identity"] != downloadIdentity(before) || entry["identity_after"] != downloadIdentity(after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
+				file := browsertest.RequireFileObject(t, entry["file"], link, collection.FileSourceFstatat, "symlink")
+				browsertest.RequireNoKeys(t, entry, "identity", "identity_after", "symlink_target")
+				if !sameDownloadFile(file, before) || !sameDownloadFile(entry["post_read_file"], after) || entry["target_followed"] != false || entry["target_association_unknown"] != changed {
 					t.Fatalf("link observations conflated: %v", entry)
 				}
 				want := "original-not-read"
@@ -624,7 +650,7 @@ func TestChromeDownloadsSymlinkTargetIdentityBinding(t *testing.T) {
 						t.Fatal("changed link lacks diagnostic")
 					}
 				}
-				if entry["symlink_target"] != want {
+				if file["symlink_target"] != want {
 					t.Fatal("observed target lost")
 				}
 			})
@@ -742,13 +768,16 @@ func TestChromeDownloadsCompleteContract(t *testing.T) {
 		t.Fatal("orphan evidence lost")
 	}
 	status := records[3].Data
-	if status["download_records"] != 1 || status["url_chain_rows"] != 3 || status["slice_rows"] != 2 || status["errors"] != 0 || status["companion_counts_complete"] != true {
+	if status["downloads_emitted"] != 1 || status["url_chain_rows_count"] != 3 || status["slice_rows_count"] != 2 || status["download_errors"] != 0 || status["source_issue_count"] != 0 || status["partial"] != false || status["companion_counts_complete"] != true {
 		t.Fatalf("status=%v", status)
 	}
 	acq := d.Data["acquisition"].(map[string]any)
 	main := acq["files"].(map[string]any)["History"].(map[string]any)
 	if len(main["sha1"].(string)) != 40 || acq["acquisition_is_atomic"] != false {
 		t.Fatalf("acquisition=%v", acq)
+	}
+	if file := main["file"].(map[string]any); file["sha1"] != main["sha1"] {
+		t.Errorf("files.History.file.sha1 = %v, want the copy SHA-1 %v", file["sha1"], main["sha1"])
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -776,7 +805,8 @@ func TestChromeDownloadsMissingCompanionsAndTimes(t *testing.T) {
 			}
 		}
 	}
-	if count != 3 || records[len(records)-1].Data["errors"] != 2 {
+	// downloads_url_chains and downloads_slices are absent: two schema issues.
+	if status := records[len(records)-1].Data; count != 3 || status["source_issue_count"] != 2 || status["partial"] != true {
 		t.Fatalf("records=%v", records)
 	}
 }
@@ -815,7 +845,7 @@ func TestChromeDownloadsEmptyAndRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 1 || records[0].Data["record_kind"] != "collection_status" || records[0].Data["profiles"] != 0 {
+	if len(records) != 1 || records[0].Data["record_kind"] != "collection_status" || records[0].Data["profiles_count"] != 0 {
 		t.Fatalf("records=%v", records)
 	}
 	if !reflect.DeepEqual(m.Plan(), collection.ModulePlan{}) {
@@ -843,9 +873,13 @@ func TestChromeDownloadsCallbackAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	calls = 0
-	err = m.Stream(ctx, newTestCollectionRun(t, m), func(types.Record) error { calls++; return nil })
-	if !errors.Is(err, context.Canceled) || calls != 0 {
+	var status types.Record
+	err = m.Stream(ctx, newTestCollectionRun(t, m), func(r types.Record) error { calls++; status = r; return nil })
+	if !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("cancel error=%v calls=%d", err, calls)
+	}
+	if status.Data["record_kind"] != "collection_status" || status.Data["termination"] != "cancelled" {
+		t.Fatalf("cancel status=%v", status.Data)
 	}
 }
 func TestChromeDownloadsUnsafeSources(t *testing.T) {
@@ -892,7 +926,7 @@ func TestChromeDownloadsUnsafeSources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var failures int
+			var failures, excluded int
 			for _, r := range records {
 				if r.Data["record_kind"] == "download" {
 					t.Fatal("unsafe artifact parsed")
@@ -900,8 +934,35 @@ func TestChromeDownloadsUnsafeSources(t *testing.T) {
 				if r.Data["record_kind"] == "collection_error" {
 					failures++
 				}
+				if r.Data["record_kind"] == "excluded_entry" {
+					excluded++
+				}
 			}
-			if failures == 0 || records[len(records)-1].Data["evidence_partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
+			status := records[len(records)-1].Data
+			if kind == "profile_symlink" {
+				// A symlinked profile is out of scope by design (R6).
+				if excluded != 1 || failures != 0 || status["profiles_excluded"] != 1 {
+					t.Fatalf("missing excluded profile evidence: %v", records)
+				}
+				return
+			}
+			if kind == "history_symlink" || kind == "sidecar_symlink" {
+				// A symbolic link at History or at a sidecar is excluded
+				// by design (R6, R18). The link target is not read.
+				link := path
+				if kind == "sidecar_symlink" {
+					link += "-wal"
+				}
+				requireExcludedLink(t, records, link, target)
+				if failures != 0 || status["symlinks_excluded"] != 1 || strings.Contains(recordsJSON(t, records), "private bytes") {
+					t.Fatalf("missing excluded link evidence: %v", records)
+				}
+				if kind == "history_symlink" && (status["partial"] != false || status["companion_counts_complete"] != true) {
+					t.Fatalf("status = %v, want not partial", status)
+				}
+				return
+			}
+			if failures == 0 || status["partial"] != true || status["companion_counts_complete"] != false {
 				t.Fatalf("missing failure evidence: %v", records)
 			}
 		})
@@ -984,7 +1045,7 @@ func TestChromeDownloadsDuplicateIDs(t *testing.T) {
 			t.Fatal("duplicate association unmarked")
 		}
 	}
-	if status := records[len(records)-1].Data; status["download_records"] != 2 || status["url_chain_rows"] != 1 {
+	if status := records[len(records)-1].Data; status["downloads_emitted"] != 2 || status["url_chain_rows_count"] != 1 {
 		t.Fatalf("source counts wrong: %v", status)
 	}
 }
@@ -1040,10 +1101,18 @@ func TestChromeDownloadsCompanionFailuresKeepPrimary(t *testing.T) {
 					}
 				}
 				if r.Data["record_kind"] == "collection_error" {
+					t.Fatalf("a source with usable parts wrote a collection_error record: %v", r.Data)
+				}
+				if r.Data["record_kind"] == "source_evidence" {
 					errorsSeen++
 				}
 			}
-			if downloads != 2 || errorsSeen == 0 || records[len(records)-1].Data["record_kind"] != "collection_status" {
+			status := records[len(records)-1].Data
+			if kind == "column_failure" {
+				// Each download is one failed item (R2).
+				errorsSeen = status["download_errors"].(int)
+			}
+			if downloads != 2 || errorsSeen == 0 || status["record_kind"] != "collection_status" || status["partial"] != true {
 				t.Fatalf("primary rows lost: downloads=%d errors=%d", downloads, errorsSeen)
 			}
 			if kind == "count_failure" && records[len(records)-1].Data["companion_counts_complete"] != false {
@@ -1065,19 +1134,73 @@ func TestChromeDownloadsReadDirPrefixSurvivesError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var downloads, issues int
+	var downloads, failures int
 	for _, r := range records {
 		if r.Data["record_kind"] == "download" {
 			downloads++
 		}
-		if r.Data["stage"] == "profile_discovery" {
-			issues++
+		if r.Data["record_kind"] == "collection_error" {
+			failures++
 		}
 	}
-	if downloads != 1 || issues != 1 || records[len(records)-1].Data["evidence_partial"] != true || records[len(records)-1].Data["companion_counts_complete"] != false {
-		t.Fatalf("prefix lost: downloads=%d issues=%d", downloads, issues)
+	status := records[len(records)-1].Data
+	root := filepath.Join(m.homes[0], "Library", "Application Support", "Google", "Chrome")
+	errs, _ := status["source_errors"].(map[string]string)
+	// The read gave a prefix: a source error without a collection_error record (R2).
+	if downloads != 1 || failures != 0 || !strings.HasPrefix(errs[root], "profile_discovery: ") || status["partial"] != true || status["companion_counts_complete"] != false {
+		t.Fatalf("prefix lost: downloads=%d failures=%d status=%v", downloads, failures, status)
 	}
 }
+
+// A profile directory that becomes a symlink after enumeration fails at
+// acquisition. The collection_error record keeps the refused component, the
+// account and the chrome_profile (R10).
+func TestChromeDownloadsAcquisitionFailureKeepsRefusedComponent(t *testing.T) {
+	m, _ := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
+	profile := filepath.Join(m.homes[0], "Library", "Application Support", "Google", "Chrome", "Default")
+	m.readProfiles = func(dir *os.File) ([]os.DirEntry, error) {
+		entries, err := dir.ReadDir(-1)
+		if err != nil {
+			return entries, err
+		}
+		if err := os.Rename(profile, profile+"-target"); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(profile+"-target", profile); err != nil {
+			return nil, err
+		}
+		return entries, nil
+	}
+	records, err := collectTestRecords(t, t.Context(), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range records {
+		if r.Data["record_kind"] != "collection_error" {
+			continue
+		}
+		if !strings.HasPrefix(r.Data["error"].(string), "acquisition: ") {
+			t.Fatalf("unexpected collection_error %v", r.Data)
+		}
+		found = true
+		browsertest.RequireNoKeys(t, r.Data, "refused_component")
+		file := browsertest.RequireFileObject(t, r.Data["refused_component_file"], profile, collection.FileSourceFstatat, "symlink")
+		if file["symlink_target"] != profile+"-target" || file["inode"] == uint64(0) {
+			t.Fatalf("missing link file: %v", file)
+		}
+		if r.Username != filepath.Base(m.homes[0]) {
+			t.Fatalf("username = %q", r.Username)
+		}
+		if cp, _ := r.Data["chrome_profile"].(map[string]any); cp["directory"] != "Default" || cp["browser"] != "Chrome" {
+			t.Fatalf("chrome_profile = %v", r.Data["chrome_profile"])
+		}
+	}
+	if !found {
+		t.Fatal("no acquisition collection_error record")
+	}
+}
+
 func TestChromeDownloadsAncestorSymlinkEvidence(t *testing.T) {
 	m, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
 	library := filepath.Join(m.homes[0], "Library")
@@ -1091,27 +1214,108 @@ func TestChromeDownloadsAncestorSymlinkEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failures := 0
+	failures, evidence := 0, 0
 	for _, r := range records {
 		if r.Data["record_kind"] == "download" {
 			t.Fatal("link target parsed")
 		}
 		if r.Data["record_kind"] == "collection_error" {
 			failures++
-			link := r.Data["refused_component"].(map[string]any)
-			if link["path"] != library || link["target"] != library+"-target" || link["target_followed"] != false {
-				t.Fatalf("bad link evidence %v", link)
-			}
-			id := link["identity"].(collection.FileIdentity)
-			if id.Mode&unix.S_IFMT != unix.S_IFLNK || id.Inode == 0 {
-				t.Fatalf("missing link identity: %v", id)
+		}
+		if r.Data["record_kind"] == "source_evidence" {
+			evidence++
+			browsertest.RequireNoKeys(t, r.Data, "refused_component")
+			file := browsertest.RequireFileObject(t, r.Data["refused_component_file"], library, collection.FileSourceFstatat, "symlink")
+			if file["symlink_target"] != library+"-target" || file["inode"] == uint64(0) {
+				t.Fatalf("missing link file: %v", file)
 			}
 		}
 	}
 	if records[len(records)-1].Data["companion_counts_complete"] != false {
 		t.Fatal("refused ancestor counts claimed complete")
 	}
-	if failures != 4 {
-		t.Fatalf("failures=%d, want four browser-root observations for refused ancestor of %s", failures, filepath.Base(path))
+	if failures != 4 || evidence != 4 {
+		t.Fatalf("failures=%d evidence=%d, want four browser-root observations for refused ancestor of %s", failures, evidence, filepath.Base(path))
 	}
+}
+
+func TestChromeDownloadsStatusContract(t *testing.T) {
+	// t.TempDir is below the /var symlink; the module does not follow it.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := downloadsModule{homes: []string{home}}
+	rec := statustest.Completed(t, "chrome_downloads", m, newTestCollectionRun(t, m))
+	if rec.Data["partial"] != false || rec.Data["records_emitted"] != 0 {
+		t.Errorf("status = %v, want an empty run that is not partial", rec.Data)
+	}
+	statustest.SinkFailure(t, m, newTestCollectionRun(t, m), 1)
+}
+
+func TestChromeDownloadsStatusSourceErrors(t *testing.T) {
+	m, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER,start_time INTEGER);INSERT INTO downloads VALUES(1,1);`)
+	status := collectStatus(t, m)
+	// The two companion tables are absent: two schema issues, no source error.
+	if status["partial"] != true || status["source_issue_count"] != 2 || status["source_errors"] != nil || status["downloads_emitted"] != 1 {
+		t.Errorf("status = %v, want partial, source_issue_count 2 and no source_errors", status)
+	}
+	issues, _ := status["source_issues"].([]map[string]any)
+	if len(issues) != 2 || issues[0]["kind"] != "unsupported_schema" || issues[0]["path"] != path {
+		t.Errorf("source_issues = %v, want two unsupported_schema issues for %s", issues, path)
+	}
+}
+
+func TestChromeDownloadsStatusSourceFailure(t *testing.T) {
+	m, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
+	writeFile(t, path, "not a database")
+	failures := errorRecords(t, m)
+	if len(failures) != 1 || failures[0].Data["source"] != path || !strings.HasPrefix(failures[0].Data["error"].(string), "sqlite_integrity: ") {
+		t.Fatalf("collection_error records = %v, want one sqlite_integrity failure for %s", failures, path)
+	}
+	status := collectStatus(t, m)
+	if status["partial"] != true || sourceErrorFor(status, path) == "" {
+		t.Errorf("status = %v, want partial with a source_errors entry for %s", status, path)
+	}
+}
+
+// TestChromeDownloadsSidecarLinkChangedAfterCopyIsNotExcluded checks that a
+// sidecar link that changes after the copy fails the acquisition, and that
+// its acquisition entry then has no excluded_reason (R1, R6).
+func TestChromeDownloadsSidecarLinkChangedAfterCopyIsNotExcluded(t *testing.T) {
+	_, path := downloadsFixture(t, `CREATE TABLE downloads(id INTEGER);`)
+	link := path + "-wal"
+	if err := os.Symlink("original-not-read", link); err != nil {
+		t.Fatal(err)
+	}
+	_, acquired, cleanup, err := stageDownloads(t.Context(), path, func() {
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(link, []byte("swapped-in wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	defer cleanup()
+	if err == nil || !strings.Contains(err.Error(), "History-wal: the symbolic link changed during acquisition") {
+		t.Fatalf("stageDownloads = %v, want a failure that names History-wal", err)
+	}
+	entry := acquired["files"].(map[string]any)["History-wal"].(map[string]any)
+	if entry["excluded_reason"] != nil {
+		t.Errorf("History-wal entry = %v, want no excluded_reason for a changed link", entry)
+	}
+}
+
+// sameDownloadFile reports whether value is a file object with the
+// identity that the acquisition compares (device, inode, size, mode, uid,
+// gid, mtime and ctime) of st.
+func sameDownloadFile(value any, st unix.Stat_t) bool {
+	file, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	raw := func(ts unix.Timespec) string { return fmt.Sprintf("%d.%09d", ts.Sec, ts.Nsec) }
+	return file["device"] == uint64(st.Dev) && file["inode"] == st.Ino && file["logical_size"] == st.Size &&
+		file["mode"] == uint32(st.Mode) && file["uid"] == st.Uid && file["gid"] == st.Gid &&
+		file["modified_time_raw"] == raw(st.Mtim) && file["changed_time_raw"] == raw(st.Ctim)
 }

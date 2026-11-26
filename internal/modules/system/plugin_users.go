@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
@@ -21,6 +22,8 @@ import (
 
 	"golang.org/x/sys/unix"
 	"howett.net/plist"
+
+	"github.com/DataDog/kangal/internal/collection"
 )
 
 type pluginHome struct {
@@ -28,9 +31,28 @@ type pluginHome struct {
 	Username string
 }
 
+// pluginDiscoveryIssue is one home discovery issue. Stage is set only for a
+// whole-source failure: "run" or "decode" for dscl, and "read directory",
+// "identity", "verify" or "close" for /Users. An issue with no Stage
+// concerns one account or one home.
 type pluginDiscoveryIssue struct {
 	Path  string
 	Error string
+	Stage string
+}
+
+// pluginUsersDirSteps holds the descriptor steps that discoverPluginHomes
+// applies to /Users. Tests replace them.
+type pluginUsersDirSteps struct {
+	identity func(*os.File) (collection.FileIdentity, error)
+	verify   func(context.Context, string, collection.FileIdentity, bool) error
+	close    func(*os.File) error
+}
+
+var pluginUsersDir = pluginUsersDirSteps{
+	identity: pluginDescriptorIdentity,
+	verify:   verifyPluginPath,
+	close:    func(f *os.File) error { return f.Close() },
 }
 
 // discoverPluginHomes combines account records with visible local homes.
@@ -59,7 +81,7 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 	commandErr := command.Run()
 	cancel()
 	if commandErr != nil {
-		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: fmt.Sprintf("discover account homes: %v", commandErr)})
+		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: fmt.Sprintf("discover account homes: %v", commandErr), Stage: "run"})
 	} else {
 		accounts, parseIssues := parseAccountHomes(output.Bytes())
 		issues = append(issues, parseIssues...)
@@ -77,11 +99,11 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 	}
 	dir, err := openPluginPath(ctx, "/Users", true)
 	if err != nil {
-		issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error()})
+		issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error(), Stage: "read directory"})
 	} else {
-		identity, identityErr := pluginDescriptorIdentity(dir)
+		identity, identityErr := pluginUsersDir.identity(dir)
 		if identityErr != nil {
-			issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: identityErr.Error()})
+			issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: identityErr.Error(), Stage: "identity"})
 		}
 		for ctx.Err() == nil {
 			entries, readErr := dir.ReadDir(64)
@@ -107,18 +129,18 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) {
-					issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: readErr.Error()})
+					issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: readErr.Error(), Stage: "read directory"})
 				}
 				break
 			}
 		}
 		if identityErr == nil {
-			if err := verifyPluginPath(ctx, "/Users", identity, true); err != nil {
-				issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error()})
+			if err := pluginUsersDir.verify(ctx, "/Users", identity, true); err != nil {
+				issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error(), Stage: "verify"})
 			}
 		}
-		if err := dir.Close(); err != nil {
-			issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error()})
+		if err := pluginUsersDir.close(dir); err != nil {
+			issues = append(issues, pluginDiscoveryIssue{Path: "/Users", Error: err.Error(), Stage: "close"})
 		}
 	}
 	result := make([]pluginHome, 0, len(homes))
@@ -137,7 +159,7 @@ var pluginAccountQuery = []string{"-plist", ".", "-readall", "/Users", "NFSHomeD
 func parseAccountHomes(raw []byte) ([]pluginHome, []pluginDiscoveryIssue) {
 	var accounts []map[string]any
 	if _, err := plist.Unmarshal(raw, &accounts); err != nil {
-		return nil, []pluginDiscoveryIssue{{Path: "directory_service", Error: fmt.Sprintf("decode account-home plist: %v", err)}}
+		return nil, []pluginDiscoveryIssue{{Path: "directory_service", Error: fmt.Sprintf("decode account-home plist: %v", err), Stage: "decode"}}
 	}
 	var homes []pluginHome
 	var issues []pluginDiscoveryIssue

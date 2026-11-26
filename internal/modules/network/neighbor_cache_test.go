@@ -7,6 +7,7 @@ package network
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -161,17 +164,17 @@ func TestNeighborCacheStream(t *testing.T) {
 	if status[0].Data["arp_emitted"] != 4 {
 		t.Errorf("arp_emitted = %v, want 4", status[0].Data["arp_emitted"])
 	}
-	if status[0].Data["arp_parsed"] != 3 {
-		t.Errorf("arp_parsed = %v, want 3", status[0].Data["arp_parsed"])
+	if status[0].Data["arp_parsed_count"] != 3 {
+		t.Errorf("arp_parsed = %v, want 3", status[0].Data["arp_parsed_count"])
 	}
 	if status[0].Data["ndp_emitted"] != 2 {
 		t.Errorf("ndp_emitted = %v, want 2", status[0].Data["ndp_emitted"])
 	}
-	if status[0].Data["ndp_parsed"] != 2 {
-		t.Errorf("ndp_parsed = %v, want 2", status[0].Data["ndp_parsed"])
+	if status[0].Data["ndp_parsed_count"] != 2 {
+		t.Errorf("ndp_parsed = %v, want 2", status[0].Data["ndp_parsed_count"])
 	}
-	if status[0].Data["unparsed_lines"] != 1 {
-		t.Errorf("unparsed_lines = %v, want 1", status[0].Data["unparsed_lines"])
+	if status[0].Data["unparsed_lines_count"] != 1 {
+		t.Errorf("unparsed_lines = %v, want 1", status[0].Data["unparsed_lines_count"])
 	}
 }
 
@@ -205,8 +208,8 @@ func TestNeighborHostnameUpdate(t *testing.T) {
 		t.Fatalf("ARP table hostname = %v / %v, want host.local / arp_table", existing["hostname_resolved"], existing["hostname_source"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["hostname_enrichment_resolved"] != 2 || status.Data["hostname_records_enriched"] != 2 {
-		t.Fatalf("hostname counters = resolved %v, records %v; want 2 / 2", status.Data["hostname_enrichment_resolved"], status.Data["hostname_records_enriched"])
+	if status.Data["hostname_enrichment_resolved_count"] != 2 || status.Data["hostname_records_enriched_count"] != 2 {
+		t.Fatalf("hostname counters = resolved %v, records %v; want 2 / 2", status.Data["hostname_enrichment_resolved_count"], status.Data["hostname_records_enriched_count"])
 	}
 }
 
@@ -230,7 +233,7 @@ func TestNeighborBroadcastMACSkipsHostnameLookup(t *testing.T) {
 		t.Fatalf("broadcast classification missing: %v", arp.Data)
 	}
 	status := requireKindRecord(t, records, "collection_status")
-	if status.Data["hostname_enrichment_candidates"] != 0 || status.Data["hostname_ineligible_records"] != 1 {
+	if status.Data["hostname_enrichment_candidates_count"] != 0 || status.Data["hostname_ineligible_records_excluded"] != 1 {
 		t.Fatalf("hostname eligibility counters do not exclude broadcast record: %v", status.Data)
 	}
 }
@@ -399,17 +402,17 @@ func TestNeighborHostnameBudget(t *testing.T) {
 	if status.Data["hostname_enrichment_budget_exhausted"] != true {
 		t.Fatalf("hostname_enrichment_budget_exhausted = %v, want true", status.Data["hostname_enrichment_budget_exhausted"])
 	}
-	if timeouts, _ := status.Data["hostname_enrichment_timeouts"].(int); timeouts == 0 {
-		t.Fatalf("hostname_enrichment_timeouts = %v, want non-zero", status.Data["hostname_enrichment_timeouts"])
+	if timeouts, _ := status.Data["hostname_enrichment_timeout_count"].(int); timeouts == 0 {
+		t.Fatalf("hostname_enrichment_timeout_count = %v, want non-zero", status.Data["hostname_enrichment_timeout_count"])
 	}
-	if status.Data["hostname_enrichment_attempted"] != 4 || status.Data["hostname_enrichment_completed"] != 0 {
-		t.Fatalf("hostname lookup accounting = attempted %v, completed %v; want 4 / 0", status.Data["hostname_enrichment_attempted"], status.Data["hostname_enrichment_completed"])
+	if status.Data["hostname_enrichment_attempted_count"] != 4 || status.Data["hostname_enrichment_completed_count"] != 0 {
+		t.Fatalf("hostname lookup accounting = attempted %v, completed %v; want 4 / 0", status.Data["hostname_enrichment_attempted_count"], status.Data["hostname_enrichment_completed_count"])
 	}
-	if status.Data["hostname_enrichment_abandoned_in_flight"] != 4 {
-		t.Fatalf("hostname_enrichment_abandoned_in_flight = %v, want 4", status.Data["hostname_enrichment_abandoned_in_flight"])
+	if status.Data["hostname_enrichment_abandoned_in_flight_count"] != 4 {
+		t.Fatalf("hostname_enrichment_abandoned_in_flight = %v, want 4", status.Data["hostname_enrichment_abandoned_in_flight_count"])
 	}
-	if status.Data["hostname_enrichment_skipped"] != 60 {
-		t.Fatalf("hostname_enrichment_skipped = %v, want 60 unstarted lookup targets", status.Data["hostname_enrichment_skipped"])
+	if status.Data["hostname_enrichment_skipped_count"] != 60 {
+		t.Fatalf("hostname_enrichment_skipped = %v, want 60 unstarted lookup targets", status.Data["hostname_enrichment_skipped_count"])
 	}
 }
 
@@ -508,17 +511,17 @@ func TestNeighborCancellationFlush(t *testing.T) {
 		}
 	}
 	status := requireKindRecord(t, records, "collection_status")
-	if status.Data["arp_captured"] != 1 || status.Data["arp_emitted"] != 1 || status.Data["ndp_captured"] != 1 || status.Data["ndp_emitted"] != 1 {
+	if status.Data["arp_captured_count"] != 1 || status.Data["arp_emitted"] != 1 || status.Data["ndp_captured_count"] != 1 || status.Data["ndp_emitted"] != 1 {
 		t.Fatalf("interrupted primary counters are not accurate: %v", status.Data)
 	}
-	if status.Data["collection_interrupted"] == nil {
-		t.Fatalf("interrupted status missing collection_interrupted: %v", status.Data)
+	if status.Data["termination"] != collection.TerminationCancelled || status.Data["partial"] != true {
+		t.Fatalf("interrupted status termination, partial = %v, %v; want cancelled, true", status.Data["termination"], status.Data["partial"])
 	}
-	attempted, _ := status.Data["hostname_enrichment_attempted"].(int)
-	if status.Data["hostname_enrichment_canceled"] != attempted {
-		t.Fatalf("canceled hostname lookups = %v, want attempted count %d", status.Data["hostname_enrichment_canceled"], attempted)
+	attempted, _ := status.Data["hostname_enrichment_attempted_count"].(int)
+	if status.Data["hostname_enrichment_canceled_count"] != attempted {
+		t.Fatalf("canceled hostname lookups = %v, want attempted count %d", status.Data["hostname_enrichment_canceled_count"], attempted)
 	}
-	if status.Data["hostname_enrichment_timeouts"] != 0 || status.Data["hostname_enrichment_errors"] != 0 || status.Data["hostname_enrichment_abandoned_in_flight"] != 0 {
+	if status.Data["hostname_enrichment_timeout_count"] != 0 || status.Data["hostname_enrichment_error_count"] != 0 || status.Data["hostname_enrichment_abandoned_in_flight_count"] != 0 {
 		t.Fatalf("parent cancellation was classified as a resolver failure: %v", status.Data)
 	}
 	if status.Data["hostname_enrichment_budget_exhausted"] != false {
@@ -546,8 +549,9 @@ func TestNeighborCallbackFailureStopsEmission(t *testing.T) {
 		}
 		return nil
 	})
-	if !errors.Is(err, callbackErr) {
-		t.Fatalf("stream error = %v, want callback error", err)
+	// The callback also cancelled ctx, so Stream returns the cause.
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
 	if calls != 2 {
 		t.Fatalf("callback calls = %d, want primary record and one failed reachability record", calls)
@@ -562,6 +566,7 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 		ndpOut        []byte
 		ndpErr        error
 		wantErrSource string
+		wantErrPath   string
 		wantOtherKind string
 		wantOther     int
 	}{
@@ -569,7 +574,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 			name:          "arp fails ndp succeeds",
 			arpErr:        errors.New("arp exploded"),
 			ndpOut:        []byte(ndpFixture),
-			wantErrSource: arpSource,
+			wantErrSource: arpTool,
+			wantErrPath:   arpSource,
 			wantOtherKind: "ndp_entry",
 			wantOther:     2,
 		},
@@ -577,7 +583,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 			name:          "ndp fails arp succeeds",
 			arpOut:        []byte(arpFixture),
 			ndpErr:        errors.New("ndp exploded"),
-			wantErrSource: ndpSource,
+			wantErrSource: ndpTool,
+			wantErrPath:   ndpSource,
 			wantOtherKind: "arp_entry",
 			wantOther:     4,
 		},
@@ -590,8 +597,8 @@ func TestNeighborCacheSourceIsolation(t *testing.T) {
 				t.Fatalf("collect: %v", err)
 			}
 			errRec := requireKindRecord(t, recs, "collection_error")
-			if errRec.Data["source"] != tc.wantErrSource {
-				t.Fatalf("collection_error source = %v, want %s", errRec.Data["source"], tc.wantErrSource)
+			if errRec.Data["source"] != tc.wantErrSource || errRec.Data["path"] != tc.wantErrPath {
+				t.Fatalf("collection_error source, path = %v, %v; want %s, %s", errRec.Data["source"], errRec.Data["path"], tc.wantErrSource, tc.wantErrPath)
 			}
 			if errRec.Data["error"] == "" {
 				t.Fatal("collection_error error is empty")
@@ -623,14 +630,14 @@ func TestNeighborCachePartialError(t *testing.T) {
 		{
 			name:       "arp partial error",
 			arpErr:     errors.New("arp: partial ioctl failure"),
-			wantSource: arpSource,
+			wantSource: arpTool,
 			wantKind:   "arp_entry",
 			wantCount:  4,
 		},
 		{
 			name:       "ndp partial error",
 			ndpErr:     errors.New("ndp: ioctl(SIOCGNBRINFO_IN6): Invalid argument"),
-			wantSource: ndpSource,
+			wantSource: ndpTool,
 			wantKind:   "ndp_entry",
 			wantCount:  2,
 		},
@@ -661,14 +668,16 @@ func TestNeighborCacheEmitErrorPreservesSourceError(t *testing.T) {
 	emitErr := errors.New("emit failed")
 	m := stubNeighbor([]byte("? (10.0.0.1) at 0:1:2:3:4:5 on en0 ifscope [ethernet]\n"), sourceErr, nil, nil)
 
+	calls := 0
 	err := m.Stream(t.Context(), newTestCollectionRun(m), func(types.Record) error {
+		calls++
 		return emitErr
 	})
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
-	}
 	if !errors.Is(err, emitErr) {
 		t.Fatalf("stream error = %v, want emit error %v", err, emitErr)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls = %d, want 1: no record after a callback failure", calls)
 	}
 }
 
@@ -678,7 +687,9 @@ func TestNeighborCacheSourceErrorCancellationPreservesSourceError(t *testing.T) 
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
+	var recs []types.Record
 	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		if r.Data["record_kind"] == "collection_error" {
 			cancel()
 		}
@@ -687,9 +698,8 @@ func TestNeighborCacheSourceErrorCancellationPreservesSourceError(t *testing.T) 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
-	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNeighborCacheSourceExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -715,16 +725,20 @@ func TestNeighborCacheSourceExecutionCancellationPreservesSourceError(t *testing
 		},
 	}
 
-	err := m.Stream(ctx, newTestCollectionRun(m), func(types.Record) error {
-		t.Fatal("no records should emit after source execution cancellation")
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
+	// Only the status record: the source failed and ctx stopped the run.
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want only the status record after source execution cancellation", len(recs))
 	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNeighborCacheEnrichmentExecutionCancellationPreservesSourceError(t *testing.T) {
@@ -750,16 +764,20 @@ func TestNeighborCacheEnrichmentExecutionCancellationPreservesSourceError(t *tes
 		},
 	}
 
-	err := m.Stream(ctx, newTestCollectionRun(m), func(types.Record) error {
-		t.Fatal("no records should emit after enrichment execution cancellation")
+	var recs []types.Record
+	err := m.Stream(ctx, newTestCollectionRun(m), func(r types.Record) error {
+		recs = append(recs, r)
 		return nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("stream error = %v, want context.Canceled", err)
 	}
-	if !errors.Is(err, sourceErr) {
-		t.Fatalf("stream error = %v, want source error %v", err, sourceErr)
+	// Only the status record: the source failed and ctx stopped the run.
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want only the status record after enrichment execution cancellation", len(recs))
 	}
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	requireSourceError(t, status, arpTool, sourceErr.Error())
 }
 
 func TestNormalizeMAC(t *testing.T) {
@@ -806,7 +824,7 @@ not-an-ip%en0                           2:0:5e:0:53:7   en0 permanent R`
 		t.Fatalf("ndp parse_error = %v, want invalid neighbor ip", ndp.Data["parse_error"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["arp_emitted"] != 1 || status.Data["arp_parsed"] != 0 || status.Data["ndp_emitted"] != 1 || status.Data["ndp_parsed"] != 0 {
+	if status.Data["arp_emitted"] != 1 || status.Data["arp_parsed_count"] != 0 || status.Data["ndp_emitted"] != 1 || status.Data["ndp_parsed_count"] != 0 {
 		t.Fatalf("status counts = %#v, want emitted raw records with zero parsed primary rows", status.Data)
 	}
 }
@@ -848,12 +866,12 @@ not-an-ip%en0                          12:34:56:78:9a:bc    en0  21h expired   S
 		t.Fatalf("ndp reachability parse_error = %v", ndp.Data["parse_error"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[arpReachabilitySource] == "" || sourceErrors[ndpReachabilitySource] == "" {
-		t.Fatalf("source_errors missing reachability parse issues: %#v", status.Data["source_errors"])
+	// The raw lines are kept, so no evidence is missing.
+	if status.Data["source_errors"] != nil || status.Data["partial"] != false {
+		t.Fatalf("source_errors, partial = %#v, %v; want none, false: the raw lines are kept", status.Data["source_errors"], status.Data["partial"])
 	}
-	if status.Data["unparsed_lines"] != 2 {
-		t.Fatalf("unparsed_lines = %v, want 2 malformed reachability rows", status.Data["unparsed_lines"])
+	if status.Data["unparsed_lines_count"] != 2 {
+		t.Fatalf("unparsed_lines = %v, want 2 malformed reachability rows", status.Data["unparsed_lines_count"])
 	}
 	unparsed, ok := status.Data["unparsed_context_lines"].(map[string][]string)
 	if !ok {
@@ -898,12 +916,12 @@ fe80::200%en0                          not-a-mac    en0  21h expired   S  R    4
 		t.Fatalf("ndp reachability parse_error = %v", ndp.Data["parse_error"])
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["unparsed_lines"] != 2 {
-		t.Fatalf("unparsed_lines = %v, want 2 malformed reachability rows", status.Data["unparsed_lines"])
+	if status.Data["unparsed_lines_count"] != 2 {
+		t.Fatalf("unparsed_lines = %v, want 2 malformed reachability rows", status.Data["unparsed_lines_count"])
 	}
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok || sourceErrors[arpReachabilitySource] == "" || sourceErrors[ndpReachabilitySource] == "" {
-		t.Fatalf("source_errors missing reachability mac parse issues: %#v", status.Data["source_errors"])
+	// The raw lines are kept, so no evidence is missing.
+	if status.Data["source_errors"] != nil || status.Data["partial"] != false {
+		t.Fatalf("source_errors, partial = %#v, %v; want none, false: the raw lines are kept", status.Data["source_errors"], status.Data["partial"])
 	}
 	unparsed, ok := status.Data["unparsed_context_lines"].(map[string][]string)
 	if !ok {
@@ -933,8 +951,8 @@ func TestNeighborCacheMalformedPrimaryRowsEmitRaw(t *testing.T) {
 		t.Fatalf("malformed ndp row not preserved with parse_error: %#v", ndp.Data)
 	}
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["unparsed_lines"] != 2 {
-		t.Fatalf("unparsed_lines = %v, want 2", status.Data["unparsed_lines"])
+	if status.Data["unparsed_lines_count"] != 2 {
+		t.Fatalf("unparsed_lines = %v, want 2", status.Data["unparsed_lines_count"])
 	}
 }
 
@@ -995,8 +1013,8 @@ func TestNeighborCacheContextEnrichment(t *testing.T) {
 	assertMulticastContext(t, recs)
 	assertNDPContext(t, recs)
 	status := requireKindRecord(t, recs, "collection_status")
-	if status.Data["context_enrichers"] != 3 {
-		t.Errorf("context_enrichers = %v, want 3", status.Data["context_enrichers"])
+	if status.Data["context_enrichers_count"] != 3 {
+		t.Errorf("context_enrichers = %v, want 3", status.Data["context_enrichers_count"])
 	}
 }
 
@@ -1192,8 +1210,8 @@ destination: default
 	if status.Data["unmatched_context_emitted"] != 3 {
 		t.Fatalf("unmatched_context_emitted = %v, want 3", status.Data["unmatched_context_emitted"])
 	}
-	if status.Data["default_route_records_emitted"] != 1 {
-		t.Fatalf("default_route_records_emitted = %v, want 1", status.Data["default_route_records_emitted"])
+	if status.Data["default_routes_emitted"] != 1 {
+		t.Fatalf("default_routes_emitted = %v, want 1", status.Data["default_routes_emitted"])
 	}
 }
 
@@ -1222,14 +1240,17 @@ func TestNeighborCacheContextErrorsAreSurfaced(t *testing.T) {
 	if !ok {
 		t.Fatalf("source_errors type = %T", status.Data["source_errors"])
 	}
-	if sourceErrors[arpReachabilitySource] == "" {
+	if sourceErrors[arpTool] != "run: arp reachability failed" {
 		t.Fatalf("missing arp reachability source error: %#v", sourceErrors)
 	}
-	if sourceErrors[ndpReachabilitySource] == "" {
-		t.Fatalf("missing ndp reachability parse error: %#v", sourceErrors)
+	errRec := requireKindRecord(t, recs, "collection_error")
+	if errRec.Data["source"] != arpTool || errRec.Data["path"] != arpReachabilitySource || errRec.Data["error"] != "run: arp reachability failed" {
+		t.Fatalf("collection_error = %#v, want the arp reachability failure", errRec.Data)
 	}
-	if sourceErrors[defaultRouteSource] == "" {
-		t.Fatalf("missing route parse error: %#v", sourceErrors)
+	// The default_route record keeps the raw output, so a missing gateway
+	// is a neutral count (R4).
+	if status.Data["default_route_unparsed_count"] != 1 {
+		t.Fatalf("default_route_unparsed_count = %v, want 1", status.Data["default_route_unparsed_count"])
 	}
 	route := requireKindRecord(t, recs, "default_route")
 	if route.SourcePath != defaultRouteSource {
@@ -1242,12 +1263,14 @@ func TestNeighborCacheContextErrorsAreSurfaced(t *testing.T) {
 		t.Fatalf("default_route parse_error = %v, want missing gateway parse error", route.Data["parse_error"])
 	}
 	requireAbsent(t, route.Data, "gateway")
-	if status.Data["default_route_records_emitted"] != 1 {
-		t.Fatalf("default_route_records_emitted = %v, want 1", status.Data["default_route_records_emitted"])
+	if status.Data["default_routes_emitted"] != 1 {
+		t.Fatalf("default_routes_emitted = %v, want 1", status.Data["default_routes_emitted"])
 	}
-	sourceWarnings, ok := status.Data["source_warnings"].(map[string]string)
-	if !ok || sourceWarnings[defaultRouteSource] != "route warning" {
-		t.Fatalf("source_warnings = %#v, want route warning", status.Data["source_warnings"])
+	if issues := statusIssues(status, "stderr"); len(issues) != 1 || issues[0]["path"] != defaultRouteSource || issues[0]["error"] != stderrPointer(len("route warning"), "route_stderr") {
+		t.Fatalf("stderr issues = %#v, want a pointer to route_stderr", issues)
+	}
+	if status.Data["route_stderr"] != "route warning" {
+		t.Fatalf("route_stderr = %v, want route warning", status.Data["route_stderr"])
 	}
 	unparsed, ok := status.Data["unparsed_context_lines"].(map[string][]string)
 	if !ok {
@@ -1329,4 +1352,73 @@ func TestNDPStateDescription(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStatusContractNeighborCache(t *testing.T) {
+	m := stubNeighborFull(neighborStub{})
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "neighbor_cache", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
+}
+
+// TestNeighborCacheKeepsStderrAboveStatusLimit checks R17: the status keeps
+// the full stderr of each command in a descriptive key, also when the stderr
+// is larger than the status record limit. Stderr that is not valid UTF-8 goes
+// to the _base64 key. Each stderr issue stays in the sample as a short
+// pointer to its key.
+func TestNeighborCacheKeepsStderrAboveStatusLimit(t *testing.T) {
+	huge := "arp: " + strings.Repeat("a", 1<<20)
+	binary := "ndp: \xff\xfe"
+	m := stubNeighborFull(neighborStub{
+		arpOut:                []byte(arpFixture),
+		ndpOut:                []byte(ndpFixture),
+		arpStderr:             huge,
+		ndpStderr:             binary,
+		arpReachabilityStderr: "arp -l warning",
+		ndpReachabilityStderr: "ndp -l warning",
+		routeStderr:           "route warning",
+	})
+
+	recs, err := collectTestModule(t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	status := requireKindRecord(t, recs, "collection_status")
+	if status.Data["arp_stderr"] != huge {
+		t.Errorf("arp_stderr has %d bytes, want the full %d bytes", len(fmt.Sprint(status.Data["arp_stderr"])), len(huge))
+	}
+	if got, want := status.Data["ndp_stderr_base64"], base64.StdEncoding.EncodeToString([]byte(binary)); got != want {
+		t.Errorf("ndp_stderr_base64 = %v, want %q", got, want)
+	}
+	if v, ok := status.Data["ndp_stderr"]; ok {
+		t.Errorf("ndp_stderr present = %#v, want absent", v)
+	}
+	for key, want := range map[string]string{
+		"arp_reachability_stderr": "arp -l warning",
+		"ndp_reachability_stderr": "ndp -l warning",
+		"route_stderr":            "route warning",
+	} {
+		if status.Data[key] != want {
+			t.Errorf("%s = %v, want %q", key, status.Data[key], want)
+		}
+		if v, ok := status.Data[key+"_base64"]; ok {
+			t.Errorf("%s_base64 present = %#v, want absent for valid UTF-8 stderr", key, v)
+		}
+	}
+	if v, ok := status.Data["arp_stderr_base64"]; ok {
+		t.Errorf("arp_stderr_base64 present = %.40v, want absent for valid UTF-8 stderr", v)
+	}
+	if status.Data["source_issue_count"] != 5 {
+		t.Errorf("source_issue_count = %v, want 5", status.Data["source_issue_count"])
+	}
+	requireStderrPointers(t, status, map[string]string{
+		arpSource:             stderrPointer(len(huge), "arp_stderr"),
+		ndpSource:             stderrPointer(len(binary), "ndp_stderr_base64"),
+		arpReachabilitySource: stderrPointer(len("arp -l warning"), "arp_reachability_stderr"),
+		ndpReachabilitySource: stderrPointer(len("ndp -l warning"), "ndp_reachability_stderr"),
+		defaultRouteSource:    stderrPointer(len("route warning"), "route_stderr"),
+	})
 }

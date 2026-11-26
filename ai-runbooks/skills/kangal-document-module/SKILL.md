@@ -69,6 +69,15 @@ new: true
 **Source code**: `internal/modules/<category>/<package>/<file>.go`<br>
 **Last updated**: <YYYY-MM-DD>
 
+<Optional slot: only for a module in `largeOutputModules` in
+`internal/cli/list.go`. Put exactly one large-output warning here, after the
+header and before `## Description`. Use the text of the `kangal list` note.
+Put all other size facts for the module in this one admonition.>
+!!! warning "Large output"
+    `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
+    Keep compression on (do not use `--no-compression`) or send the output
+    with `--tcp`.
+
 ## Description
 
 ### Evidence context
@@ -93,6 +102,13 @@ only when the reader needs it to interpret the evidence correctly.>
 Use one or two sentences. Include every kind the source and tests can emit.
 Give the discriminator that the code uses, or explain that it emits none. Keep field
 definitions and detailed status conditions in Field reference.>
+
+### `collection_status`
+
+The last record of the module. It uses the standard fields of the [status record](<../ per directory level>output/status-record.md).
+
+This module adds: <each status field that the module adds, as a link to its
+Field reference entry, for example [`data.parse_errors`](#dataparse_errors)>.
 
 ## Data formatting
 
@@ -232,7 +248,29 @@ other `<stage>_error` keys, raw-evidence and `_truncated` keys,
 `<container>_values`), taken from the module source and tests. Document a
 source container by its key and its known source keys, and state that other
 source keys are kept verbatim; a nested source key needs no entry of its own.
+Document a file object as one `data.file` or `data.<role>_file` entry with a
+one-line meaning and a link to the shared
+[file metadata object](../../../docs/output/record-schema.md#file-metadata-object)
+section; do not repeat its keys.
 Remove a documented field the module cannot emit.
+
+#### Status record fields
+
+The [status record](../../../docs/output/status-record.md) page,
+`docs/output/status-record.md`, owns the standard status fields and the
+`collection_error` and `excluded_entry` fields. The tables in its
+[Filesystem walker status keys](../../../docs/output/status-record.md#filesystem-walker-status-keys)
+and [Unified Log status keys](../../../docs/output/status-record.md#unified-log-status-keys)
+sections own the walker and Unified Log key sets. The module page does not
+repeat them. Its sections for these three kinds each give one sentence
+and a link to that section (`../output/status-record.md`, or
+`../../output/status-record.md` one level deeper). Then they list only
+the module's own status fields (each in Field reference), its sources with
+their `source_errors` keys, or its reasons. Call a record incomplete only
+when it has `evidence_partial: true`.
+
+Give Full Disk Access to "the app that starts Kangal (the terminal app, or
+the EDR agent)", never to Kangal.
 
 The notes are current only when "Evidence validity" is `current` and
 `kangal_fix_diff "<Implementation identity>" --name-only` (after
@@ -308,7 +346,8 @@ an invented sample can hide source-specific `null` fields and scope failures.
 ### Filesystem Timeline Documentation
 
 For `filesystem_timeline`, document these items in addition to the standard
-template, in its three permitted extra sections: `## Collection scope` and
+template, in the large-output warning (the size and `all` group facts) and in
+its three permitted extra sections: `## Collection scope` and
 `## Collection and record flow` after Description (the two diagrams), and
 `## Forensic interpretation` after Field reference (the docs lane checks
 every item on each review of this page, per
@@ -323,7 +362,8 @@ every item on each review of this page, per
 - show separate readable diagrams for startup-disk mount/firmlink scope and
   bounded entry/error/status streaming;
 - document `filesystem_entry`, `coverage_error`, and `collection_status`,
-  including every nested observation, coverage, and counter field;
+  including every nested observation and coverage field and every status
+  field that the module adds;
 - distinguish the bounded status issue sample
   ([orchestration contract](../../references/kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming))
   from the complete streamed non-symlink coverage-error records;
@@ -360,30 +400,35 @@ criteria are in
 
 After creating the documentation file, add it to the `nav` section in `mkdocs.yml` at the project root. Without this, the page will not appear in the site navigation.
 
-Find the category section in `nav` and add the new entry in alphabetical order within that section:
+Find the category section under `Modules` in `nav` and add the new entry in alphabetical order within that section:
 
 ```yaml
 nav:
     - Overview: index.md
     # ...
-    - Browser:
-      - Chrome History: browser/chrome/history.md
-      - Safari Downloads: browser/safari/downloads.md
-      - Safari Extensions: browser/safari/extensions.md
-      - Safari History: browser/safari/history.md
-      - Safari Notifications: browser/safari/notifications.md
-      - <New Module Name>: browser/<subcategory>/<module>.md    # <-- add here
-    - System:
-      - Launch Items: system/launch_items.md
-    - Packages:
-      - npm: packages/npm.md
+    - Modules:
+      # ...
+      - Browser:
+        - Chrome History: browser/chrome/history.md
+        - Safari Downloads: browser/safari/downloads.md
+        - Safari Extensions: browser/safari/extensions.md
+        - Safari History: browser/safari/history.md
+        - Safari Notifications: browser/safari/notifications.md
+        - <New Module Name>: browser/<subcategory>/<module>.md    # <-- add here
+      # ...
+      - Packages:
+        - npm: packages/npm.md
+      - System:
+        - Launch Items: system/launch_items.md
+        # ...
+    - Contributing:
       # ...
 ```
 
 **Rules:**
 - The nav label is the human-readable display name (e.g., `Safari History`, `Launch Items`, `npm`)
 - The path is relative to `docs/`
-- If the category section doesn't exist yet, create it in the nav matching the module's `Category()` value
+- If the category section doesn't exist yet, create it under `Modules` in the nav, with the name of the module's `Category()` value
 - Keep entries alphabetically sorted within each category section
 
 ## Verification Checklist
@@ -393,11 +438,12 @@ nav:
 - [ ] Description has Evidence context and What Kangal collects, with at most three short paragraphs each
 - [ ] Caveats match the specification's residual risks and the Live-Test Notes gaps
 - [ ] Every Kangal-defined "Emitted keys" path and every error-path key the code can emit is documented with its source and meaning; each source container with its key, its known source keys and the verbatim statement; no field the module cannot emit (or the stale-notes residual risk is stated)
-- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, partial, `evidence_chunk`, and any other); Field reference explains how status identifies failed collection and empty results
+- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, `excluded_entry`, partial, `evidence_chunk`, and any other); their sections follow [Status record fields](#status-record-fields); Field reference explains how the module's status fields identify failed collection and empty results
 - [ ] Enum/bitfield `_label` and out-of-range timestamp `_error` keys are documented when emitted
 - [ ] Example output uses real (anonymized) data from a root + Full Disk Access live test, a partial run's real records with its residual risk stated, or the approved fallback (labelled fixture, `alpha: true`, with the real status/error record identified in the Live-Test Notes), and states its provenance, with the "Example provenance" line written
 - [ ] Field names and `event_time_desc` follow FIELD and OUT-2 in `ai-runbooks/references/kangal-module-conventions.md`
 - [ ] Section order follows the template, with `## References` last
+- [ ] A module in `largeOutputModules` has exactly one `!!! warning "Large output"` admonition, after the header and before `## Description`; other modules have none there
 - [ ] Example output is valid JSON
 - [ ] File placed at correct path under `docs/`
 - [ ] Entry added to `nav` in `mkdocs.yml`

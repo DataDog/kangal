@@ -24,7 +24,7 @@ import (
 
 type cookiesModule struct{}
 
-func (cookiesModule) Name() string        { return "chrome_cookies" }
+func (cookiesModule) Name() string        { return cookiesModuleName }
 func (cookiesModule) Description() string { return "Chrome Cookies database" }
 func (cookiesModule) Category() string    { return "browser" }
 
@@ -32,23 +32,39 @@ func (cookiesModule) Plan() collection.ModulePlan { return collection.ModulePlan
 
 func init() { registry.Register(cookiesModule{}) }
 
+const cookiesModuleName = "chrome_cookies"
+
+// cookieDatabases are the cookie databases of one profile.
+var cookieDatabases = []string{"Cookies", "Extension Cookies", "Safe Browsing Cookies"}
+
 // Stream implements the registry.Module streaming contract by calling fn for each record.
-// If fn returns an error, row iteration stops immediately and the error is
-// propagated; no further profiles are processed. Per-profile staging, open,
-// and query failures are logged at Debug and skipped (forensic fail-open).
-func (m cookiesModule) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
+// If fn returns an error, row iteration stops immediately and no further
+// profiles are processed. A database that is absent counts in
+// artifacts_excluded. A stage, open or query failure becomes a
+// collection_error record and a source_errors entry, and collection
+// continues with the next database (forensic fail-open). The last record is
+// the collection_status record.
+func (m cookiesModule) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
 	log.Debug().
 		Msg("chrome_cookies: starting collection")
+	st := newModuleStatus(cookiesModuleName, run, fn)
+	st.Add("profiles_count", 0)
+	st.Add("cookies_emitted", 0)
+	st.Add("artifacts_excluded", 0)
+	st.Add(profilesExcludedCounter, 0)
+	st.Add("row_scan_errors", 0)
+	st.Add(browser.SidecarCopyErrorsCounter, 0)
+	st.Add(browser.SymlinksExcludedCounter, 0)
 
 	iter := newUserIterator()
 	log.Debug().Int("candidate_homes", len(iter.Homes)).Msg("chrome_cookies: built home list")
 
-	profileCount := 0
-	streamErr := forEachProfile(ctx, iter, func(info profileInfo) error {
-		profileCount++
-		for _, dbName := range []string{"Cookies", "Extension Cookies", "Safe Browsing Cookies"} {
+	report := profileFailureReporter(st)
+	streamErr := forEachProfileReport(ctx, iter, report, func(info profileInfo) error {
+		st.Add("profiles_count", 1)
+		for _, dbName := range cookieDatabases {
 			srcPath := filepath.Join(info.profilePath, dbName)
-			if err := streamProfileCookies(ctx, srcPath, info, fn); err != nil {
+			if err := streamProfileCookies(ctx, st, srcPath, info); err != nil {
 				log.Debug().Err(err).
 					Str("db", srcPath).
 					Str("user", info.username).
@@ -60,8 +76,8 @@ func (m cookiesModule) Stream(ctx context.Context, _ *collection.Run, fn func(ty
 		return nil
 	})
 
-	log.Debug().Int("profiles_processed", profileCount).Msg("chrome_cookies: finished iterating profiles")
-	return streamErr
+	log.Debug().Msg("chrome_cookies: finished iterating profiles")
+	return st.Finish(ctx, streamErr)
 }
 
 // errUnsupportedSchema is returned by streamCookieRows when the cookies table is absent
@@ -69,19 +85,38 @@ func (m cookiesModule) Stream(ctx context.Context, _ *collection.Run, fn func(ty
 var errUnsupportedSchema = errors.New("cookies table not found or has no columns")
 
 // streamProfileCookies stages and queries the Cookies SQLite database for the given profile.
-func streamProfileCookies(ctx context.Context, srcPath string, info profileInfo, fn func(types.Record) error) error {
+// It returns only a context error or a sink error.
+func streamProfileCookies(ctx context.Context, st *collection.Status, srcPath string, info profileInfo) error {
+	fail := func(stage string, err error) error {
+		return sourceFailure(st, srcPath, stage, err)
+	}
 	log.Debug().Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_cookies: checking cookies db")
-	if _, err := os.Stat(srcPath); err != nil {
-		log.Debug().Err(err).Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_cookies: cannot stat cookies db; skipping profile")
-		return nil
+	fi, err := os.Lstat(srcPath)
+	if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		// A symbolic link is excluded by design (R6, R18), also when its
+		// target does not exist.
+		return browser.ExcludeSymlinkPath(st, srcPath, info.username, fi, chromeProfileFields(info), func(err error) error {
+			return fail("stat", err)
+		})
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			st.Add("artifacts_excluded", 1)
+			return nil
+		}
+		log.Debug().Err(err).Str("db", srcPath).Str("user", info.username).Str("profile", info.profileName).Msg("chrome_cookies: cannot stat cookies db")
+		return fail("stat", err)
 	}
 
-	tmpPath, cleanup, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_cookies")
+	tmpPath, cleanup, sidecarErrs, err := browser.CopyDBWithSidecars(srcPath, "kangal_chrome_cookies")
 	if err != nil {
 		log.Debug().Err(err).Str("db", srcPath).Msg("chrome_cookies: failed to stage temp db")
-		return nil
+		return fail("stage", browser.ChangedAfterLstat(err))
 	}
 	defer cleanup()
+	if err := browser.RecordSidecarCopyErrors(st, info.username, sidecarErrs, chromeProfileFields(info)); err != nil {
+		return err
+	}
 	log.Debug().Str("tmp_path", tmpPath).Str("src_path", srcPath).Msg("chrome_cookies: staged temp db")
 
 	// Open read-write so SQLite automatically replays any hot rollback journal
@@ -90,31 +125,33 @@ func streamProfileCookies(ctx context.Context, srcPath string, info profileInfo,
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Debug().Err(err).Str("db", tmpPath).Str("src_path", srcPath).Msg("chrome_cookies: failed to open temp db")
-		return nil
+		return fail("open", err)
 	}
 	defer db.Close()
 	log.Debug().Str("db", tmpPath).Str("src_path", srcPath).Msg("chrome_cookies: opened temp db")
 
-	count, err := streamCookieRows(ctx, db, info, srcPath, fn)
+	count, scanErrors, err := streamCookieRows(ctx, db, info, srcPath, st.Emit)
+	st.Add("cookies_emitted", count)
+	st.Add("row_scan_errors", scanErrors)
 	if err != nil {
-		var fnErr browser.CallbackError
-		if errors.As(err, &fnErr) {
-			// Consumer callback failed (e.g. write error); propagate to stop
-			// collecting from other profiles.
-			return fnErr.Err
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// Context was cancelled; propagate to stop collecting from other profiles.
+		var sinkErr *collection.SinkError
+		if errors.As(err, &sinkErr) {
+			// The sink failed; stop collecting from other profiles.
 			return err
+		}
+		if ctx.Err() != nil {
+			// Context was cancelled; propagate to stop collecting from other profiles.
+			return ctx.Err()
 		}
 		if errors.Is(err, errUnsupportedSchema) {
 			log.Debug().Err(err).Str("user", info.username).Str("profile", info.profileName).
-				Msg("chrome_cookies: unsupported schema; skipping profile")
+				Msg("chrome_cookies: unsupported schema; skipping database")
+			st.Issue(collection.Issue{Kind: "unsupported_schema", Path: srcPath, Error: err.Error()})
 			return nil
 		}
-		// Per-profile query error; log at Debug and continue (forensic fail-open).
-		log.Debug().Err(err).Str("db", tmpPath).Str("src_path", srcPath).Int("records_emitted", count).Msg("chrome_cookies: query failed; skipping profile")
-		return nil
+		// Per-database query error (forensic fail-open).
+		log.Debug().Err(err).Str("db", tmpPath).Str("src_path", srcPath).Int("records_emitted", count).Msg("chrome_cookies: query failed")
+		return fail("query", err)
 	}
 	log.Debug().Str("user", info.username).Str("profile", info.profileName).Int("records", count).Msg("chrome_cookies: collected records")
 	return nil
@@ -202,36 +239,40 @@ func decodeColumnValue(val any, dbType string) any {
 	}
 }
 
-func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath string, fn func(types.Record) error) (int, error) {
+// streamCookieRows calls fn for each row of the cookies table. It returns the
+// number of records that fn accepted and the number of rows that could not be
+// scanned. An error from fn is returned as it is.
+func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath string, fn func(types.Record) error) (int, int, error) {
 	cols, err := browser.GetTableColumns(ctx, db, "cookies")
 	if err != nil {
-		return 0, fmt.Errorf("failed to introspect cookies table: %w", err)
+		return 0, 0, fmt.Errorf("failed to introspect cookies table: %w", err)
 	}
 	log.Debug().Int("cookie_columns", len(cols)).Msg("chrome_cookies: introspected cookies table")
 
 	if len(cols) == 0 {
-		return 0, errUnsupportedSchema
+		return 0, 0, errUnsupportedSchema
 	}
 
 	colNames := make([]string, len(cols))
 	colDBTypes := make([]string, len(cols))
+	selectParts := make([]string, len(cols))
 	for i, c := range cols {
-		if !browser.IsSafeSQLIdentifier(c.Name) {
-			return 0, fmt.Errorf("cookies table contains invalid column name %q", c.Name)
-		}
 		colNames[i] = c.Name
 		colDBTypes[i] = c.DBType
+		// A column name comes from the database, so quote it. This keeps a
+		// column with an unusual name instead of rejecting the table.
+		selectParts[i] = browser.QuoteIdentifier(c.Name)
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM cookies ORDER BY creation_utc DESC", browser.JoinSelectParts(colNames))
+	query := fmt.Sprintf("SELECT %s FROM cookies ORDER BY creation_utc DESC", browser.JoinSelectParts(selectParts))
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return 0, fmt.Errorf("failed to query cookies table: %w", err)
+		return 0, 0, fmt.Errorf("failed to query cookies table: %w", err)
 	}
 	defer rows.Close()
 	log.Debug().Str("user", info.username).Str("profile", info.profileName).Msg("chrome_cookies: executed query, starting row iteration")
 
-	rb := newRecordBuilder("chrome_cookies")
+	rb := newRecordBuilder(cookiesModuleName)
 	cookieDB := filepath.Base(srcPath)
 
 	numCols := len(colNames)
@@ -250,7 +291,7 @@ func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath
 	for rows.Next() {
 		select {
 		case <-ctx.Done():
-			return count, ctx.Err()
+			return count, skipped, ctx.Err()
 		default:
 		}
 
@@ -352,13 +393,13 @@ func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath
 		data["cookie_db"] = cookieDB
 		rec := rb.buildRecord(srcPath, info.hostname, info.username, info, creationTime, "cookie creation time", data)
 		if err := fn(rec); err != nil {
-			return count, browser.CallbackError{Err: err}
+			return count, skipped, err
 		}
 		count++
 	}
 
 	if err := rows.Err(); err != nil {
-		return count, fmt.Errorf("row iteration error: %w", err)
+		return count, skipped, fmt.Errorf("row iteration error: %w", err)
 	}
 
 	log.Debug().
@@ -369,7 +410,7 @@ func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath
 		Str("profile", info.profileName).
 		Msg("chrome_cookies: finished processing rows")
 
-	return count, nil
+	return count, skipped, nil
 }
 
 // maskCookieValue masks s to avoid exposing sensitive cookie content.

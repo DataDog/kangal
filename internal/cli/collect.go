@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -15,9 +17,9 @@ import (
 	"github.com/DataDog/kangal/internal/output"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/upload"
 
 	"github.com/google/uuid"
-	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -25,23 +27,64 @@ import (
 const defaultModuleConcurrency = 8
 
 func init() {
-	rootCmd.AddCommand(collectCmd)
-	// Flags relevant only to 'collect'
-	collectCmd.Flags().StringP("out", "o", "", "output file path for JSONL records (timestamped multi-file output if empty)")
-	collectCmd.Flags().StringP("tcp", "t", "", "port for tcp writer (connects to localhost)")
-	collectCmd.Flags().Bool("no-compression", false, "write file output as plain JSONL instead of gzip")
-	collectCmd.Flags().StringP("modules", "m", "", "comma-separated module list (collect only)")
-	collectCmd.Flags().String("collection-id", "", "collection ID for this run (generates a UUID if empty)")
-	collectCmd.Flags().Int("concurrency", defaultModuleConcurrency, "maximum number of modules to run concurrently (0 = unlimited)")
+	// Flags relevant only to 'collect'. Flags are listed in help in the
+	// order they are defined here, inside their help group.
+	flags := collectCmd.Flags()
+	flags.SortFlags = false
+	flags.StringP("modules", "m", "", "modules or groups to run, comma-separated (see kangal list)")
+	flags.Int("concurrency", defaultModuleConcurrency, "maximum modules that run at the same time; 0 means no limit")
+	flags.String("collection-id", "", "ID for this run (default: a new UUID)")
+	flags.StringP("out", "o", "", "write all records to this one file (gzip JSONL unless --no-compression)")
+	flags.Bool("no-compression", false, "write plain JSONL, not gzip")
+	flags.Bool("no-archive", false, "keep the output directory; do not make a .tar")
+	flags.String("split-size", "", "split the .tar into parts of this size, e.g. 500M or 2G (binary units)")
+	flags.StringP("tcp", "t", "", "send records to this port on localhost; a receiver must listen")
+	flags.BoolP("progress", "p", false, "show live progress on stderr, with the Kangal logo when the terminal can draw images (terminal only)")
+	flags.Bool("s3-upload", false, "upload the output file to the presigned S3 PUT URL in KANGAL_S3_PUT_URL (⚠️ use sudo -E)")
+	flags.Bool("keep-local", false, "keep the local file after the upload")
+	setHelpGroup(collectCmd, "Collection", "modules", "concurrency", "collection-id")
+	setHelpGroup(collectCmd, "Output", "out", "no-compression", "no-archive", "split-size", "tcp", "progress")
+	setHelpGroup(collectCmd, "Upload", "s3-upload", "keep-local")
+	collectCmd.SetUsageFunc(collectUsage)
 }
 
 var collectCmd = &cobra.Command{
-	Use:   "collect",
-	Short: "Run specified modules to collect artifacts",
+	Use:   "collect -m <modules> [flags]",
+	Short: "Run modules and write their records to files, TCP or S3",
+	Long: `Run modules and write their records. By default, Kangal writes one file,
+<timestamp>-<host>-kangal.tar, in the current directory.`,
+	Example: `  # Run the triage group
+  kangal collect -m triage
+
+  # Run the browser/chrome category with its short name, and keep the
+  # output directory; do not make a .tar
+  kangal collect -m chrome --no-archive
+
+  # Send records as plain JSONL to a receiver on localhost port 9000
+  kangal collect -m triage --tcp 9000
+
+  # Upload the .tar to S3. Kangal deletes the local file only after S3
+  # confirms the upload.
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --s3-upload
+
+  # Upload one gzip JSONL file for a log pipeline
+  export KANGAL_S3_PUT_URL="$PUT_URL"
+  sudo -E kangal collect -m all --out records.json.gz --s3-upload`,
 	RunE: func(cmd *cobra.Command, args []string) (err error) {
 		ctx := cmd.Context()
 		opts := FromContext(ctx)
 		if err := validateModuleConcurrency(opts.Concurrency); err != nil {
+			return err
+		}
+		if err := validateArchiveOptions(opts); err != nil {
+			return err
+		}
+		if err := validateModuleNames(opts.Modules); err != nil {
+			return err
+		}
+		uploader, err := newUploader(opts, time.Now())
+		if err != nil {
 			return err
 		}
 
@@ -50,7 +93,8 @@ var collectCmd = &cobra.Command{
 		// Add collection_id to logger for all subsequent logs
 		log.Logger = log.Logger.With().Str("collection_id", collectionID).Logger()
 
-		// Resolve modules — do NOT early-return; defer errors so manifests can be emitted.
+		// Resolve modules. After the pre-run checks above, do not return early:
+		// the "no modules" and "no valid modules" cases still emit manifests.
 		var preflightErr error
 		var unknownModules []string
 		var mods []registry.Module
@@ -68,7 +112,9 @@ var collectCmd = &cobra.Command{
 			for _, name := range resolvedNames {
 				m, ok := registry.Get(name)
 				if !ok {
-					log.Warn().Str("module", name).Msg("unknown module; skipping")
+					// validateModuleNames rejects unknown names that the user
+					// typed. A name here comes from a group definition, and
+					// ResolveModules already logged it.
 					unknownModules = append(unknownModules, name)
 					continue
 				}
@@ -102,33 +148,39 @@ var collectCmd = &cobra.Command{
 			OutPath:       opts.OutPath,
 			TCPAddr:       opts.TCPAddr,
 			NoCompression: opts.NoCompression,
+			NoArchive:     opts.NoArchive,
+			SplitSize:     opts.SplitSize,
+			Hostname:      snapshot.Hostname(),
+			StartedAt:     snapshot.StartedAt(),
+			Uploader:      uploader,
+			KeepLocal:     opts.KeepLocal,
 		})
 		if err != nil {
 			return err
 		}
-		fallbackLogger := log.Logger
-		defer func() {
-			err = closeOutputWriter(err, w, fallbackLogger)
-		}()
-
-		// If TCP mode and verbose, configure zerolog to buffer logs to TCP,
-		// then connect and flush buffered logs
-		if lwp, ok := w.(output.LogWriterProvider); ok && opts.Verbose {
-			tcpLogWriter := lwp.LogWriter()
-			log.Logger = zerolog.New(tcpLogWriter).With().Timestamp().Str("tool", "kangal").Str("tool_version", types.Version).Str("collection_id", collectionID).Logger().Level(zerolog.DebugLevel)
-
-			if ec, ok := w.(output.EarlyConnector); ok {
-				if err := ec.Connect(ctx); err != nil {
-					return fmt.Errorf("tcp connect failed: %w", err)
-				}
-			}
-
-			if flusher, ok := tcpLogWriter.(output.BufferedLogFlusher); ok {
-				if err := flusher.Flush(); err != nil {
-					log.Warn().Err(err).Msg("failed to flush buffered logs")
-				}
+		// A TCP receiver must listen before the run starts. Without one, each
+		// record would retry the connection.
+		if c, ok := w.(output.Connector); ok {
+			if err := c.Connect(ctx); err != nil {
+				return fmt.Errorf("tcp connect failed: %w", err)
 			}
 		}
+
+		// The debug log writes the lines that it queued since startup, and
+		// the later lines until Close, to the output.
+		debug := activeDebugLog
+		activeDebugLog = nil // one collect run uses it
+		// The display replaces the global logger, so it starts before the
+		// debug log goroutine can log. It finishes after the output closes,
+		// so its summary can give the upload result.
+		display := startProgress(opts, executionPlan, snapshot, collectionID, w, debug)
+		defer display.finish(w)
+		if debug != nil {
+			debug.Start(context.WithoutCancel(ctx), w, collectionID)
+		}
+		defer func() {
+			err = closeOutputWriter(err, w, debug)
+		}()
 
 		// Write the started manifest synchronously before any module runs.
 		startedRec := collection.NewStartedManifest(collectionID, requestedModules, resolvedModuleNames, startedErrors)
@@ -153,7 +205,7 @@ var collectCmd = &cobra.Command{
 		var moduleRecordCounts map[string]int
 		go func() {
 			defer close(done)
-			totalRecords, moduleRecordCounts, writeErr = drainRecords(ctx, recordsCh, w, collectionID)
+			totalRecords, moduleRecordCounts, writeErr = drainRecords(ctx, recordsCh, w, collectionID, display.onRecord)
 		}()
 
 		// Run modules only if preflight succeeded. Outcomes are recorded into
@@ -299,13 +351,91 @@ func isInterrupted(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-func closeOutputWriter(commandErr error, w output.Writer, fallbackLogger zerolog.Logger) error {
-	log.Logger = fallbackLogger
-	closeErr := w.Close()
+// closeOutputWriter closes debug, then w, so the output contains the debug
+// log lines from before the close. Lines that Kangal logs while w closes come
+// after the debug log closes. The lines below, about the output location and
+// the upload result, also come after it. Only stderr shows these lines: Debug
+// lines with -v, and Error lines always. With --progress, these lines go only
+// to the display with -v, and to no place without -v. The final frame does
+// not show them; the summary gives the upload result. A run without -v
+// prints nothing on success.
+func closeOutputWriter(commandErr error, w output.Writer, debug *debugLog) error {
+	var debugErr error
+	if debug != nil {
+		debugErr = debug.Close()
+	}
+	closeErr := errors.Join(debugErr, w.Close())
 	if closeErr != nil && errors.Is(commandErr, context.Canceled) {
 		log.Error().Err(closeErr).Msg("failed to finalize output after cancellation")
 	}
+	if reporter, ok := w.(output.OutcomeReporter); ok {
+		for _, outcome := range reporter.Outcomes() {
+			log.Debug().Msg(formatOutcome(outcome))
+		}
+	}
 	return errors.Join(commandErr, closeErr)
+}
+
+// formatOutcome gives the result line for one output file or directory.
+func formatOutcome(o output.Outcome) string {
+	switch {
+	case o.Upload == nil:
+		return "output: " + o.Path
+	case !o.Upload.Verified:
+		reason := "S3 returned no CRC-64/NVME checksum"
+		if o.Upload.RemoteChecksum != "" {
+			// %q: the value is an S3 response header, so it can hold any bytes.
+			reason = fmt.Sprintf("S3 returned CRC-64/NVME %q, Kangal computed %s", o.Upload.RemoteChecksum, o.Upload.LocalChecksum)
+		}
+		return fmt.Sprintf("upload not verified; local file kept: %s (sha1 %s; %s)", o.Path, o.Upload.SHA1, reason)
+	case o.Deleted:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file deleted)", o.Path, o.Upload.SHA1)
+	case o.DeleteError != "":
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file not deleted: %s)", o.Path, o.Upload.SHA1, o.DeleteError)
+	default:
+		return fmt.Sprintf("uploaded: %s (sha1 %s, verified; local file kept)", o.Path, o.Upload.SHA1)
+	}
+}
+
+// resolveName gives the full name of a -m name or of a kangal list name.
+// Tests replace it.
+var resolveName = registry.ResolveName
+
+// validateModuleNames returns an error when a name in -m is empty, is a short
+// name of two or more groups, or is not a module, a group or a short name.
+// The error names each unknown name and each ambiguous name once.
+func validateModuleNames(names []string) error {
+	var unknown []string
+	var ambiguous []error
+	seen := make(map[string]bool)
+	for _, name := range names {
+		if name == "" {
+			return errors.New("empty name in -m; give a module or group name, or remove the extra comma")
+		}
+		_, err := resolveName(name)
+		if err == nil {
+			continue
+		}
+		var ambiguousErr *registry.AmbiguousNameError
+		isAmbiguous := errors.As(err, &ambiguousErr)
+		if !isAmbiguous && !errors.Is(err, registry.ErrUnknownName) {
+			return err
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if isAmbiguous {
+			ambiguous = append(ambiguous, err)
+		} else {
+			unknown = append(unknown, strconv.Quote(name))
+		}
+	}
+	var errs []error
+	if len(unknown) > 0 {
+		errs = append(errs, fmt.Errorf("unknown module or group: %s; run kangal list to see the module and group names", strings.Join(unknown, ", ")))
+	}
+	return errors.Join(append(errs, ambiguous...)...)
 }
 
 func validateModuleConcurrency(concurrency int) error {
@@ -315,26 +445,133 @@ func validateModuleConcurrency(concurrency int) error {
 	return nil
 }
 
+// validateArchiveOptions rejects --split-size where no archive is made: the
+// archive exists only for the timestamped multi-file directory.
+func validateArchiveOptions(opts Opts) error {
+	if opts.SplitSize == 0 {
+		return nil
+	}
+	if opts.TCPAddr != "" || opts.OutPath != "" {
+		return errors.New("--split-size applies only to the default directory output; remove --out and --tcp")
+	}
+	if opts.NoArchive {
+		return errors.New("--split-size cannot be used with --no-archive")
+	}
+	return nil
+}
+
+// newUploader checks the upload options before the collection starts, so a
+// wrong or expired URL fails at once instead of after the collection. It
+// returns nil when no upload is requested.
+func newUploader(opts Opts, now time.Time) (output.Uploader, error) {
+	if !opts.S3Upload {
+		if opts.KeepLocal {
+			return nil, errors.New("--keep-local needs --s3-upload")
+		}
+		if opts.S3PutURL != "" {
+			return nil, errors.New("KANGAL_S3_PUT_URL is set, but --s3-upload is not given; add --s3-upload to upload, or unset KANGAL_S3_PUT_URL")
+		}
+		return nil, nil
+	}
+	switch {
+	case opts.S3PutURL == "":
+		if os.Getenv("SUDO_USER") != "" {
+			return nil, errors.New("--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL; sudo removes environment variables, so export the variable and run sudo -E")
+		}
+		return nil, errors.New("--s3-upload needs the presigned PUT URL in KANGAL_S3_PUT_URL")
+	case opts.TCPAddr != "":
+		return nil, errors.New("--s3-upload uploads a file; it cannot be used with --tcp")
+	case opts.OutPath == "" && opts.NoArchive:
+		return nil, errors.New("--s3-upload uploads the .tar file or the --out file; it cannot be used with --no-archive")
+	case opts.SplitSize > 0:
+		return nil, errors.New("--s3-upload uploads one file; it cannot be used with --split-size")
+	}
+	uploader, err := upload.NewS3Put(opts.S3PutURL, now)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", s3PutURLEnv, err)
+	}
+	return uploader, nil
+}
+
 // drainRecords reads records from recordsCh, writes them to w, and returns
 // delivery counts. Counts reflect records that were successfully written,
 // not merely emitted — a failed write does not increment the count, so the
-// manifest's total_records is a delivered-records figure. Every write error
-// is joined into writeErr so none are silently dropped.
-func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
+// manifest's total_records is a delivered-records figure. No write error is
+// silently dropped.
+// A full disk fails every record, so the error log gets the first failure of
+// each module and error text in full, and at the end one line with the count
+// of the later failures. Each later failure also goes to the debug level.
+// writeErr has one entry for each module and error text: the first error,
+// with "(and N more records of <module>)" when the same failure occurred
+// again. Thus the error text and the manifest errors list grow with the
+// number of different failures, not with the number of failed records.
+// onWritten, when not nil, gets each record that the writer accepted.
+func drainRecords(ctx context.Context, recordsCh <-chan types.Record, w output.Writer, collectionID string, onWritten func(types.Record)) (totalRecords int, moduleRecordCounts map[string]int, writeErr error) {
 	moduleRecordCounts = make(map[string]int)
+	// After a TCP receiver stops reading, every later write fails at once.
+	// The drain then stops writing and reports one error with a count.
+	var stalled error
+	notWritten := 0
+	type failureKey struct{ module, err string }
+	var failureOrder []failureKey
+	moreFailures := make(map[failureKey]int)
+	firstErr := make(map[failureKey]error)
 	profileRegion(ctx, "writer", "", func(profileCtx context.Context) {
 		for r := range recordsCh {
+			if stalled != nil {
+				notWritten++
+				continue
+			}
 			r.CollectionID = collectionID
 			if err := w.Write(profileCtx, r); err != nil {
-				log.Error().Err(err).Str("module", r.Module).Msg("write failed")
-				writeErr = errors.Join(writeErr, err)
+				key := failureKey{module: r.Module, err: err.Error()}
+				if n, seen := moreFailures[key]; seen {
+					moreFailures[key] = n + 1
+					log.Debug().Err(err).Str("module", r.Module).Msg("write failed")
+				} else {
+					moreFailures[key] = 0
+					failureOrder = append(failureOrder, key)
+					log.Error().Err(err).Str("module", r.Module).Msg("write failed")
+				}
+				if errors.Is(err, output.ErrReceiverStalled) {
+					stalled = err
+					notWritten++
+					continue
+				}
+				if _, seen := firstErr[key]; !seen {
+					firstErr[key] = err
+				}
 				continue
+			}
+			if onWritten != nil {
+				onWritten(r)
 			}
 			moduleRecordCounts[r.Module]++
 			totalRecords++
 		}
 	})
-	return totalRecords, moduleRecordCounts, writeErr
+	errs := make([]error, 0, len(failureOrder)+1)
+	for _, key := range failureOrder {
+		n := moreFailures[key]
+		if n > 0 {
+			log.Error().Str("module", key.module).Int("count", n).
+				Msgf("write failed for %d more records of %s: %s", n, key.module, key.err)
+		}
+		first, ok := firstErr[key]
+		if !ok {
+			// A receiver stall. It goes into writeErr below, with the
+			// number of records that Kangal did not write.
+			continue
+		}
+		if n > 0 {
+			first = fmt.Errorf("%w (and %d more records of %s)", first, n, key.module)
+		}
+		errs = append(errs, first)
+	}
+	if stalled != nil {
+		errs = append(errs, fmt.Errorf("%d records not written: %w", notWritten, stalled))
+	}
+	return totalRecords, moduleRecordCounts, errors.Join(errs...)
 }
 
 // executeCollectionPlan runs the planned modules against the collection

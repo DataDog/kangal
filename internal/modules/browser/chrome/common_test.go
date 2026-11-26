@@ -9,10 +9,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -58,7 +61,7 @@ func TestForEachProfileStopsAtFirstError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			visited := 0
-			err := forEachProfile(tt.ctx, iter, func(info profileInfo) error {
+			err := forEachProfileReport(tt.ctx, iter, nil, func(info profileInfo) error {
 				visited++
 				if info.hostname != "host" {
 					t.Errorf("profile hostname = %q, want %q", info.hostname, "host")
@@ -69,17 +72,17 @@ func TestForEachProfileStopsAtFirstError(t *testing.T) {
 				return nil
 			})
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("forEachProfile() error = %v, want %v", err, tt.wantErr)
+				t.Errorf("forEachProfileReport() error = %v, want %v", err, tt.wantErr)
 			}
 			if visited != tt.want {
-				t.Errorf("forEachProfile() visited %d profiles, want %d", visited, tt.want)
+				t.Errorf("forEachProfileReport() visited %d profiles, want %d", visited, tt.want)
 			}
 		})
 	}
 }
 
-// TestStreamStopsAtFirstCallbackError verifies that an unreadable per-profile
-// database is skipped, while a callback failure stops collection across cookie
+// TestStreamStopsAtFirstCallbackError verifies that a database with an
+// unsupported schema is skipped and reported as an issue, while a callback failure stops collection across cookie
 // databases and profiles instead of reaching fn again.
 func TestStreamStopsAtFirstCallbackError(t *testing.T) {
 	root := t.TempDir()
@@ -116,12 +119,17 @@ func TestStreamStopsAtFirstCallbackError(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.module.Name(), func(t *testing.T) {
-			records, err := collectTestRecords(t, t.Context(), tt.module)
+			records, err := collectDataRecords(t, t.Context(), tt.module)
 			if err != nil {
 				t.Errorf("Stream() error = %v, want nil after skipping unreadable databases", err)
 			}
 			if len(records) != tt.want {
 				t.Errorf("Stream() emitted %d records, want %d", len(records), tt.want)
+			}
+			status := collectStatus(t, tt.module)
+			issues, _ := status["source_issues"].([]map[string]any)
+			if status["partial"] != true || len(issues) != 1 || issues[0]["kind"] != "unsupported_schema" {
+				t.Errorf("status = %v, want partial with one unsupported_schema issue", status)
 			}
 
 			calls := 0
@@ -136,5 +144,90 @@ func TestStreamStopsAtFirstCallbackError(t *testing.T) {
 				t.Errorf("Stream() with failing callback called fn %d times, want 1", calls)
 			}
 		})
+	}
+}
+
+// useEmptyChromeHomes points home discovery at one empty home for the test.
+func useEmptyChromeHomes(t *testing.T) {
+	t.Helper()
+	useChromeHomes(t, t.TempDir())
+}
+
+// useChromeHomes points home discovery at homes for the test.
+func useChromeHomes(t *testing.T, homes string) {
+	t.Helper()
+	old := chromeHomesOverride
+	chromeHomesOverride = homes
+	t.Cleanup(func() { chromeHomesOverride = old })
+}
+
+// writeFile writes data to path and creates the parent directories.
+func writeFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// errorRecords returns the collection_error records of module.
+func errorRecords(t *testing.T, module registry.Module) []types.Record {
+	t.Helper()
+	records, err := collectDataRecords(t, t.Context(), module)
+	if err != nil {
+		t.Fatalf("%s: Stream = %v", module.Name(), err)
+	}
+	var out []types.Record
+	for _, rec := range records {
+		if rec.Data["record_kind"] == collection.ErrorRecordKind {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// sourceErrorFor returns the source_errors text for path.
+func sourceErrorFor(status map[string]any, path string) string {
+	errs, _ := status["source_errors"].(map[string]string)
+	return errs[path]
+}
+
+// requireExcludedLink checks that recs have one excluded_entry record for
+// the symbolic link path with the target target, and no collection_error
+// record for path. A symbolic link at an artifact path is excluded by
+// design (R6, R18). It returns the excluded_entry data.
+func requireExcludedLink(t *testing.T, recs []types.Record, path, target string) map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for _, rec := range recs {
+		if rec.SourcePath != path {
+			continue
+		}
+		switch rec.Data["record_kind"] {
+		case collection.ErrorRecordKind:
+			t.Errorf("collection_error record for %s: %v, want an excluded_entry record", path, rec.Data)
+		case collection.ExcludedRecordKind:
+			found = append(found, rec.Data)
+		}
+	}
+	if len(found) != 1 || found[0]["path"] != path || found[0]["reason"] != "symlink not followed" {
+		t.Fatalf("excluded_entry records for %s = %v, want one", path, found)
+	}
+	if file := browsertest.RequireFileObject(t, found[0]["file"], path, "", "symlink"); file["symlink_target"] != target {
+		t.Fatalf("excluded_entry file = %v, want symlink_target %s", file, target)
+	}
+	browsertest.RequireNoKeys(t, found[0], "symlink_target", "link_mode", "link_mod_time", "link_size_bytes")
+	return found[0]
+}
+
+// requireExcludedStatus checks that the status of a run with n excluded
+// symbolic links and no other failure counts them in symlinks_excluded, and
+// is not partial.
+func requireExcludedStatus(t *testing.T, status map[string]any, n int) {
+	t.Helper()
+	if status["symlinks_excluded"] != n || status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("status = %v, want symlinks_excluded %d, partial false and no source_errors", status, n)
 	}
 }

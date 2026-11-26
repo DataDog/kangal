@@ -78,18 +78,36 @@ type profileLocation struct {
 	browserName string
 }
 
-// findProfilesContext returns all Chrome-family profile directories for a given home.
-// Profiles are identified by the presence of a Preferences file, which every Chrome
-// profile contains regardless of browsing history. This avoids missing profiles
-// whose History file was deleted. Only context errors are returned; unreadable
-// variant directories are logged and skipped.
-func findProfilesContext(ctx context.Context, home string) ([]profileLocation, error) {
+// profileFailure is one directory or Preferences file that profile discovery
+// could not read, or one profile path that it does not collect by design.
+type profileFailure struct {
+	path string
+	err  error
+	// excludedReason is set for a path that is out of scope by design. Then
+	// err is nil.
+	excludedReason string
+}
+
+// symlinkedProfileReason is the excluded_entry reason of a symlinked profile
+// directory.
+const symlinkedProfileReason = "symlinked profile directory; Kangal does not follow profile symlinks"
+
+// findProfiles returns all Chrome-family profile directories for a given home.
+// Profiles are identified by the presence of a Preferences entry, which every Chrome
+// profile contains regardless of browsing history. A symbolic link at
+// Preferences also marks a profile, also when its target does not exist. This avoids missing profiles
+// whose History file was deleted. Only context errors are returned. A variant
+// directory or a Preferences file that cannot be read becomes a profileFailure;
+// an absent one does not. A symlinked profile directory becomes a
+// profileFailure with an excluded reason.
+func findProfiles(ctx context.Context, home string) ([]profileLocation, []profileFailure, error) {
 	appSupportBase := filepath.Join(home, "Library", "Application Support")
 	var profiles []profileLocation
+	var failures []profileFailure
 
 	for _, variant := range chromeVariants {
 		if err := ctx.Err(); err != nil {
-			return profiles, err
+			return profiles, failures, err
 		}
 		chromeDir := filepath.Join(appSupportBase, variant.dir)
 		// Verify the resolved path stays within appSupportBase. filepath.Join
@@ -101,22 +119,24 @@ func findProfilesContext(ctx context.Context, home string) ([]profileLocation, e
 		entries, err := readDirNoFollow(chromeDir)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return profiles, ctxErr
+				return profiles, failures, ctxErr
 			}
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			log.Debug().Str("path", chromeDir).Err(err).Msg("chrome: failed to read Chrome directory")
+			failures = append(failures, profileFailure{path: chromeDir, err: err})
 			continue
 		}
 
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
-				return profiles, err
+				return profiles, failures, err
 			}
 			if entry.Type()&os.ModeSymlink != 0 {
 				// Do not follow profile symlinks.
 				log.Debug().Str("path", chromeDir).Msg("chrome: symlinked profile directory entry skipped; not traversing")
+				failures = append(failures, profileFailure{path: filepath.Join(chromeDir, entry.Name()), excludedReason: symlinkedProfileReason})
 				continue
 			} else if !entry.IsDir() {
 				continue
@@ -125,18 +145,26 @@ func findProfilesContext(ctx context.Context, home string) ([]profileLocation, e
 			profilePath := filepath.Join(chromeDir, name)
 			prefsPath := filepath.Join(profilePath, "Preferences")
 
-			if _, err := os.Stat(prefsPath); err == nil {
+			// Lstat, not Stat: a symbolic link at Preferences, also one
+			// whose target does not exist, marks a profile. The modules
+			// exclude the link by design and still collect the profile.
+			_, err := os.Lstat(prefsPath)
+			switch {
+			case err == nil:
 				profiles = append(profiles, profileLocation{
 					path:        profilePath,
 					browserName: variant.name,
 				})
 				log.Debug().Str("path", prefsPath).Msg("chrome: found profile")
-			} else if ctxErr := ctx.Err(); ctxErr != nil {
-				return profiles, ctxErr
+			case ctx.Err() != nil:
+				return profiles, failures, ctx.Err()
+			case !errors.Is(err, os.ErrNotExist):
+				log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to stat Preferences")
+				failures = append(failures, profileFailure{path: prefsPath, err: err})
 			}
 		}
 	}
-	return profiles, nil
+	return profiles, failures, nil
 }
 
 func readDirNoFollow(path string) ([]os.DirEntry, error) {
@@ -153,13 +181,22 @@ func readDirNoFollow(path string) ([]os.DirEntry, error) {
 	return f.ReadDir(-1)
 }
 
-// forEachProfile calls fn for each Chrome-family profile found in the iterator's
-// user homes. It stops at and returns the first context or fn error.
-func forEachProfile(ctx context.Context, iter browser.UserIterator, fn func(info profileInfo) error) error {
+// forEachProfileReport calls fn for each Chrome-family profile found in the
+// iterator's user homes. It stops at and returns the first context, report or
+// fn error. report gets each discovery failure with the user of the home.
+// When report is nil, the failures are dropped.
+func forEachProfileReport(ctx context.Context, iter browser.UserIterator, report func(info profileInfo, failure profileFailure) error, fn func(info profileInfo) error) error {
 	return iter.ForEach(ctx, func(home, username, hostname string) error {
-		locations, err := findProfilesContext(ctx, home)
+		locations, failures, err := findProfiles(ctx, home)
 		if err != nil {
 			return err
+		}
+		if report != nil {
+			for _, failure := range failures {
+				if err := report(profileInfo{username: username, hostname: hostname}, failure); err != nil {
+					return err
+				}
+			}
 		}
 		for _, loc := range locations {
 			if err := ctx.Err(); err != nil {
@@ -185,9 +222,13 @@ func forEachProfile(ctx context.Context, iter browser.UserIterator, fn func(info
 }
 
 // readProfileMetadata reads the Preferences JSON file to extract profile display name and account info.
+// It opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPrefsFileSize (R18). The values only
+// add context to records, so a file that Kangal cannot read or parse gives
+// empty values. The modules that collect Preferences record that failure.
 func readProfileMetadata(profilePath string) (string, string, string) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, err := os.ReadFile(prefsPath)
+	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to read Preferences")
 		return "", "", ""

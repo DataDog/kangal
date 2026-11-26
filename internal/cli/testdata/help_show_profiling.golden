@@ -1,0 +1,24 @@
+Run one module and print its records in readable form.
+Kangal writes no output files.
+
+Usage:
+  kangal show <module> [flags]
+
+Examples:
+  kangal show launch_items
+
+Flags:
+  -h, --help   show help for show
+
+Global Flags:
+      --blockprofile string   write a goroutine blocking profile to this
+                              file (profiling build only)
+      --cpuprofile string     write a CPU profile to this file (profiling
+                              build only)
+      --memprofile string     write a cumulative allocation profile to
+                              this file (profiling build only)
+      --mutexprofile string   write a mutex contention profile to this
+                              file (profiling build only)
+      --trace string          write a Go runtime execution trace to this
+                              file (profiling build only)
+  -v, --verbose               also print debug logs on stderr

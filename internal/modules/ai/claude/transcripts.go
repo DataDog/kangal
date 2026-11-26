@@ -35,10 +35,8 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,8 +70,8 @@ const (
 	recordKindEntry          = "transcript_entry"
 	recordKindSubagentMeta   = "subagent_metadata"
 	recordKindToolResultFile = "tool_result_file"
-	recordKindSourceError    = "source_error"
-	recordKindStatus         = "collection_status"
+	recordKindNotCollected   = "not_collected_entry"
+	recordKindStatus         = collection.StatusRecordKind
 
 	// source_kind values, describing which part of the session tree a record
 	// came from.
@@ -82,7 +80,8 @@ const (
 	sourceKindSubagentMeta   = "subagent_metadata"
 	sourceKindToolResultFile = "tool_result_file"
 
-	// reason values on source_error records.
+	// reason values on not_collected_entry records. They are also the
+	// excluded_entry reason, the collection_error stage or the issue kind.
 	reasonSymlink        = "symlink"
 	reasonNonRegular     = "non_regular_file"
 	reasonUnreadable     = "unreadable"
@@ -153,84 +152,61 @@ func (module) Plan() collection.ModulePlan { return collection.ModulePlan{} }
 func init() { registry.Register(module{}) }
 
 // collectStats accumulates the counters surfaced in the status record, so a
-// run that emits no entries is still self-describing evidence.
+// run that emits no entries is still self-describing evidence. status sends
+// every record and writes the status record.
 type collectStats struct {
-	homesScanned      int
-	homesSkipped      int
-	projectDirs       int
-	sessionDirs       int
-	subagentDirs      int
-	mainTranscripts   int
-	subagentScripts   int
-	subagentMetadata  int
-	toolResultFiles   int
-	linesRead         int
-	entries           int
-	parseErrors       int
-	timestampMissing  int
-	sourceErrors      int
-	keyCollisions     int
-	retention         []map[string]any
-	canceled          bool
-	callbackFailed    bool
-	directoryFailures int
+	status           *collection.Status
+	homesScanned     int
+	projectDirs      int
+	sessionDirs      int
+	subagentDirs     int
+	mainTranscripts  int
+	subagentScripts  int
+	subagentMetadata int
+	toolResultFiles  int
+	linesRead        int
+	entries          int
+	linesUnparsed    int
+	metadataUnparsed int
+	timestampMissing int
+	sourceReadErrors int
+	directoryErrors  int
+	subagentDirsSkip int
+	keyCollisions    int
+	retention        []map[string]any
 }
-
-// callbackError marks an error that came from the consumer rather than from
-// artifact handling, so Stream can tell "the consumer rejected a record" apart
-// from "the artifact could not be read".
-type callbackError struct{ err error }
-
-func (e callbackError) Error() string { return e.err.Error() }
-func (e callbackError) Unwrap() error { return e.err }
 
 func (m module) Stream(ctx context.Context, _ *collection.Run, fn func(types.Record) error) error {
 	collectedAt := time.Now().UTC()
-	st := &collectStats{}
+	st := &collectStats{status: collection.NewStatus(collection.StatusEnvelope{
+		Module:      moduleName,
+		Category:    category,
+		Hostname:    cachedHostname(),
+		CollectedAt: collectedAt,
+	}, fn)}
 
 	log.Debug().Msg(moduleName + ": starting collection")
 
-	err := collectAll(ctx, collectedAt, st, fn)
-
-	var cbErr callbackError
-	st.callbackFailed = errors.As(err, &cbErr)
-	st.canceled = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-
-	// The status record is emitted on every exit path, including cancellation
-	// and an unreadable artifact: a reviewer must always learn what ran and what
-	// failed. The one exception is a consumer that has already returned an
-	// error, because the module contract requires streaming to stop at that
-	// point; calling fn again could re-enter a writer that is closed or in a
-	// failed state. The counters are logged instead, so the run is still
-	// described somewhere.
-	if st.callbackFailed {
-		log.Debug().
-			Int("entries", st.entries).
-			Int("source_errors", st.sourceErrors).
-			Msg(moduleName + ": consumer failed; status record not emitted because streaming must stop")
-	} else if sErr := emitStatus(fn, collectedAt, st); sErr != nil {
-		if err == nil {
-			return fmt.Errorf("emitting collection status record: %w", sErr)
-		}
-		log.Debug().Err(sErr).Msg(moduleName + ": could not emit collection status record after an earlier failure")
-	}
+	// Every record goes through the status, so the status counts it and never
+	// calls fn again after a consumer error.
+	err := collectAll(ctx, collectedAt, st, st.status.Emit)
 
 	log.Debug().
-		Int("homes_scanned", st.homesScanned).
-		Int("entries", st.entries).
-		Int("parse_errors", st.parseErrors).
-		Int("source_errors", st.sourceErrors).
+		Int("homes_scanned_count", st.homesScanned).
+		Int("entries_emitted", st.entries).
+		Int("lines_unparsed_count", st.linesUnparsed).
+		Int("source_read_errors", st.sourceReadErrors).
 		Msg(moduleName + ": collection complete")
 
-	if st.callbackFailed {
-		return cbErr.err
-	}
-	return err
+	// The status record is written on every exit path, also on cancellation
+	// and after an unreadable artifact. Finish does not write it after a
+	// consumer error.
+	addStatusFields(st)
+	return st.status.Finish(ctx, err)
 }
 
 func collectAll(ctx context.Context, collectedAt time.Time, st *collectStats, fn func(types.Record) error) error {
 	homes, skipped := resolveHomes()
-	st.homesSkipped = len(skipped)
 	log.Debug().Int("candidate_homes", len(homes)).Int("skipped_homes", len(skipped)).
 		Msg(moduleName + ": built home list")
 
@@ -241,7 +217,7 @@ func collectAll(ctx context.Context, collectedAt time.Time, st *collectStats, fn
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := emitSourceError(fn, collectedAt, st, pathLoc(s.path), artifactOrigin{}, s.reason, s.err); err != nil {
+		if err := emitNotCollected(fn, collectedAt, st, pathLoc(s.path), artifactOrigin{}, s.reason, s.err, true); err != nil {
 			return err
 		}
 	}
@@ -477,7 +453,7 @@ func openClaudeDir(home string) (*dirHandle, string, error) {
 	return claudeDir, claudeDir.path, nil
 }
 
-// sourceLoc names the artifact a source_error is about, and pins the descriptor
+// sourceLoc names the artifact a not_collected_entry record is about, and pins the descriptor
 // its metadata is read through so a record never describes a path that was
 // swapped after the walk reached it. It is built by entryLoc, dirLoc, or
 // pathLoc.
@@ -515,7 +491,7 @@ func (l sourceLoc) metadata() (fileMetadata, error) {
 		if err := unix.Fstat(l.dir.fd(), &st); err != nil {
 			return fileMetadata{}, err
 		}
-		return buildFileMetadata(l.path, &st), nil
+		return buildFileMetadata(l.path, collection.FileSourceFstat, &st), nil
 	case l.dir != nil:
 		_, meta, err := statArtifact(l.dir, l.name)
 		return meta, err
@@ -994,7 +970,7 @@ func emitRawLine(line []byte, src transcriptSource, collectedAt time.Time, st *c
 		return err
 	}
 
-	st.parseErrors++
+	st.linesUnparsed++
 	st.entries++
 	st.keyCollisions += collisions
 	return nil
@@ -1072,7 +1048,7 @@ func emitSubagentMetadata(dir *dirHandle, name string, origin artifactOrigin, co
 
 	st.keyCollisions += collisions
 	if parseFailed {
-		st.parseErrors++
+		st.metadataUnparsed++
 	}
 	return nil
 }
@@ -1130,12 +1106,32 @@ func emitToolResultFile(dir *dirHandle, name string, origin artifactOrigin, coll
 // unreadable, symlinked, or unrecognized artifact is visible in the output
 // instead of vanishing.
 func emitSourceError(fn func(types.Record) error, collectedAt time.Time, st *collectStats, loc sourceLoc, origin artifactOrigin, reason string, cause error) error {
+	return emitNotCollected(fn, collectedAt, st, loc, origin, reason, cause, false)
+}
+
+// emitNotCollected records one path that Kangal did not collect. It first
+// writes a not_collected_entry record that keeps the reason, the location in
+// the session tree and the path metadata (never drop data). Then it writes
+// the standard record and counts the path in the status:
+//   - a symlink, a non-user account or an entry of an unknown type is
+//     excluded by design: an excluded_entry record and homes_excluded or
+//     artifacts_excluded (R6). It does not set partial.
+//   - a directory past the depth limit is skipped: subagent_dirs_skipped and
+//     an issue. It sets partial.
+//   - a read failure is a source failure: a collection_error record,
+//     source_read_errors and a source_errors entry (R1). It sets partial.
+//
+// home is true for a candidate home directory.
+func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *collectStats, loc sourceLoc, origin artifactOrigin, reason string, cause error, home bool) error {
 	path := loc.path
 	log.Debug().Str("path", path).Str("reason", reason).Err(cause).Msg(moduleName + ": source not collected")
 
 	data := map[string]any{
-		"record_kind": recordKindSourceError,
+		"record_kind": recordKindNotCollected,
 		"reason":      reason,
+	}
+	if path != "" {
+		data["path"] = path
 	}
 	if cause != nil {
 		data["error"] = cause.Error()
@@ -1160,10 +1156,10 @@ func emitSourceError(fn func(types.Record) error, collectedAt time.Time, st *col
 		eventTime = meta.ModTime
 		eventDesc = "source file modification time"
 	} else {
-		data["file"] = map[string]any{"path": path, "hostname": cachedHostname()}
+		data["file"] = collection.FileObjectNotObserved(path)
 	}
 
-	if err := emitRecord(fn, "emitting source error record", types.Record{
+	if err := emitRecord(fn, "emitting not-collected record", types.Record{
 		Module:        moduleName,
 		Category:      category,
 		Hostname:      cachedHostname(),
@@ -1177,59 +1173,82 @@ func emitSourceError(fn func(types.Record) error, collectedAt time.Time, st *col
 	}); err != nil {
 		return err
 	}
-
-	// Counted only after the consumer accepted the record, so the status
-	// record's totals describe what was actually emitted.
-	st.sourceErrors++
-	if reason == reasonDirUnreadable {
-		st.directoryFailures++
-	}
-	return nil
+	return recordNotCollected(st, path, reason, cause, home)
 }
 
-func emitStatus(fn func(types.Record) error, collectedAt time.Time, st *collectStats) error {
-	data := map[string]any{
-		"record_kind":             recordKindStatus,
-		"homes_scanned":           st.homesScanned,
-		"homes_skipped":           st.homesSkipped,
-		"project_dirs":            st.projectDirs,
-		"session_dirs":            st.sessionDirs,
-		"subagent_dirs":           st.subagentDirs,
-		"main_transcripts":        st.mainTranscripts,
-		"subagent_transcripts":    st.subagentScripts,
-		"subagent_metadata":       st.subagentMetadata,
-		"tool_result_files":       st.toolResultFiles,
-		"lines_read":              st.linesRead,
-		"entries_emitted":         st.entries,
-		"parse_errors":            st.parseErrors,
-		"timestamp_missing":       st.timestampMissing,
-		"source_errors":           st.sourceErrors,
-		"directory_failures":      st.directoryFailures,
-		"envelope_key_collisions": st.keyCollisions,
-		"canceled":                st.canceled,
-		"callback_failed":         st.callbackFailed,
+// recordNotCollected writes the standard record for one path that was not
+// collected and counts it in the status. See emitNotCollected.
+func recordNotCollected(st *collectStats, path, reason string, cause error, home bool) error {
+	switch reason {
+	case reasonMaxDepth:
+		st.subagentDirsSkip++
+		issue := collection.Issue{Kind: reasonMaxDepth, Path: path}
+		if cause != nil {
+			issue.Error = cause.Error()
+		}
+		st.status.Issue(issue)
+		return nil
+	case reasonSymlink, reasonNonRegular, reasonUnrecognized, reasonNonUserAccount:
+		counter := "artifacts_excluded"
+		if home {
+			counter = "homes_excluded"
+		}
+		return st.status.Excluded(counter, path, reason)
+	default:
+		st.sourceReadErrors++
+		if reason == reasonDirUnreadable {
+			st.directoryErrors++
+		}
+		// The path is the source_errors key (R3). A home that Kangal could
+		// not find has no path.
+		source := path
+		if source == "" {
+			source = "home_discovery"
+		}
+		return st.status.SourceFailure(source, path, reason, cause)
+	}
+}
+
+// addStatusFields writes the module counters and notes to the status.
+func addStatusFields(st *collectStats) {
+	s := st.status
+	for _, c := range []struct {
+		name string
+		n    int
+	}{
+		{"homes_scanned_count", st.homesScanned},
+		// Excluded adds to the two _excluded counters. Add 0 here so that
+		// the keys are always there.
+		{"homes_excluded", 0},
+		{"project_dirs_count", st.projectDirs},
+		{"session_dirs_count", st.sessionDirs},
+		{"subagent_dirs_count", st.subagentDirs},
+		{"subagent_dirs_skipped", st.subagentDirsSkip},
+		{"main_transcripts_count", st.mainTranscripts},
+		{"subagent_transcripts_count", st.subagentScripts},
+		{"subagent_metadata_count", st.subagentMetadata},
+		{"tool_result_files_count", st.toolResultFiles},
+		{"lines_read_count", st.linesRead},
+		{"entries_emitted", st.entries},
+		{"lines_unparsed_count", st.linesUnparsed},
+		{"subagent_metadata_unparsed_count", st.metadataUnparsed},
+		{"timestamp_missing_count", st.timestampMissing},
+		{"source_read_errors", st.sourceReadErrors},
+		{"directory_errors", st.directoryErrors},
+		{"artifacts_excluded", 0},
+		{"envelope_key_collisions_count", st.keyCollisions},
+	} {
+		s.Add(c.name, c.n)
 	}
 	if len(st.retention) > 0 {
-		data["retention"] = st.retention
+		s.Set("retention", st.retention)
 	}
 	// Absence of transcripts is not absence of activity: Anthropic sweeps them
 	// on a timer by default and ships a purge command, so a reviewer needs the
 	// distinction spelled out rather than inferred from a zero count.
 	if st.entries == 0 {
-		data["note"] = "no transcript entries collected; Claude Code may not be installed, transcripts may have aged out (see retention), session persistence may be disabled, or a purge may have removed them"
+		s.Set("note", "Kangal collected no transcript entries. Claude Code may not be installed, the transcripts may have aged out (see retention), session persistence may be off, or a purge may have removed them.")
 	}
-
-	return fn(types.Record{
-		Module:        moduleName,
-		Category:      category,
-		Hostname:      cachedHostname(),
-		Collected:     collectedAt,
-		EventTime:     collectedAt,
-		EventTimeDesc: moduleName + " collection status at collection time",
-		Tool:          tool,
-		ToolVersion:   types.Version,
-		Data:          data,
-	})
 }
 
 // readRetention records the effective transcript retention for one home.
@@ -1290,9 +1309,7 @@ type transcriptSource struct {
 	meta            fileMetadata
 	integrityIssues []string
 
-	fileMap     map[string]any
-	modTimeStr  string
-	createdTime any
+	fileMap map[string]any
 }
 
 func newTranscriptSource(path string, origin artifactOrigin, sourceKind string, meta fileMetadata, issues []string) transcriptSource {
@@ -1303,10 +1320,6 @@ func newTranscriptSource(path string, origin artifactOrigin, sourceKind string, 
 		meta:            meta,
 		integrityIssues: issues,
 		fileMap:         meta.toMap(),
-		modTimeStr:      meta.ModTime.Format(time.RFC3339Nano),
-	}
-	if !meta.Birth.IsZero() {
-		src.createdTime = meta.Birth.Format(time.RFC3339Nano)
 	}
 	return src
 }
@@ -1359,14 +1372,11 @@ func applyEnvelope(data map[string]any, recordKind string, src transcriptSource)
 	}
 	// Cloned so each record owns its copy and a consumer mutating one record
 	// cannot alter every other record from the same file.
-	set("file", maps.Clone(src.fileMap))
 	// Entries of some types carry no timestamp of their own. The file's
-	// modification time is not the entry time, but it lets an analyst sort those
-	// entries near their real session instead of at collection time.
-	set("source_file_modified", src.modTimeStr)
-	// Always present, explicitly null when the filesystem does not record a
-	// birth time, so "unknown" is distinguishable from "not collected".
-	set("source_file_created", src.createdTime)
+	// modification time (file.modified_time) is not the entry time, but it lets
+	// an analyst sort those entries near their real session instead of at
+	// collection time.
+	set("file", maps.Clone(src.fileMap))
 	// A file that changed between lstat and open is a tampering signal, so it
 	// rides on every record drawn from that file rather than only in the run log.
 	if len(src.integrityIssues) > 0 {
@@ -1408,9 +1418,11 @@ func entryEventTime(entry map[string]any, fallback time.Time) (time.Time, string
 	return fallback, "collection time (unparseable entry timestamp)", false
 }
 
+// emitRecord sends one record. The error wraps the *collection.SinkError
+// from the status, so Finish knows that the consumer failed.
 func emitRecord(fn func(types.Record) error, desc string, rec types.Record) error {
 	if err := fn(rec); err != nil {
-		return callbackError{err: fmt.Errorf("%s: %w", desc, err)}
+		return fmt.Errorf("%s: %w", desc, err)
 	}
 	return nil
 }
@@ -1424,7 +1436,7 @@ func trimLineTerminator(line []byte) []byte {
 // layout. A symlink is named specifically rather than lumped in with
 // unrecognized entries: DirEntry.IsDir reports the entry's own type without
 // following it, so a symlinked directory looks like a non-directory here, and
-// an analyst filtering source_error records for symlink tampering would
+// an analyst filtering not_collected_entry records for symlink tampering would
 // otherwise never see it.
 func dirEntryReason(e os.DirEntry) string {
 	if e.Type()&os.ModeSymlink != 0 {
@@ -1469,16 +1481,17 @@ func statArtifact(dir *dirHandle, name string) (unix.Stat_t, fileMetadata, error
 	if err := unix.Fstatat(dir.fd(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return st, fileMetadata{}, err
 	}
-	meta := buildFileMetadata(filepath.Join(dir.path, name), &st)
+	meta := buildFileMetadata(filepath.Join(dir.path, name), collection.FileSourceFstatat, &st)
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		meta.Symlink = readlinkAt(dir, name)
+		meta.Symlink, meta.SymlinkError = readlinkAt(dir, name)
 	}
 	return st, meta, nil
 }
 
 // readlinkAt reads a symlink's target through the parent descriptor. The target
-// is recorded as evidence; it is never opened.
-func readlinkAt(dir *dirHandle, name string) string {
+// is recorded as evidence; it is never opened. A failure gives an empty target
+// and the cause.
+func readlinkAt(dir *dirHandle, name string) (string, string) {
 	path := filepath.Join(dir.path, name)
 	// The buffer grows until the target fits: readlinkat fills what it is given
 	// and reports no overflow, and a target silently cut short is misleading
@@ -1488,16 +1501,16 @@ func readlinkAt(dir *dirHandle, name string) string {
 		n, err := unix.Readlinkat(dir.fd(), name, buf)
 		if err != nil {
 			log.Debug().Err(err).Str("path", path).
-				Msg(moduleName + ": readlink failed; symlink_target absent in record")
-			return ""
+				Msg(moduleName + ": readlink failed; symlink_target is null in record")
+			return "", err.Error()
 		}
 		if n < size {
-			return string(buf[:n])
+			return string(buf[:n]), ""
 		}
 	}
 	log.Debug().Str("path", path).Int("limit_bytes", maxSymlinkTargetBytes).
-		Msg(moduleName + ": symlink target exceeds the read limit; symlink_target absent in record")
-	return ""
+		Msg(moduleName + ": symlink target exceeds the read limit; symlink_target is null in record")
+	return "", fmt.Sprintf("the symlink target is longer than %d bytes", maxSymlinkTargetBytes)
 }
 
 // statPath is the path-based stat used where no parent descriptor is held: a
@@ -1508,18 +1521,19 @@ func statPath(path string) (fileMetadata, error) {
 	if err := unix.Lstat(path, &st); err != nil {
 		return fileMetadata{}, err
 	}
-	meta := buildFileMetadata(path, &st)
+	meta := buildFileMetadata(path, collection.FileSourceLstat, &st)
 	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
 		if target, err := os.Readlink(path); err == nil {
 			meta.Symlink = target
 		} else {
-			log.Debug().Err(err).Str("path", path).Msg(moduleName + ": readlink failed; symlink_target absent in record")
+			meta.SymlinkError = err.Error()
+			log.Debug().Err(err).Str("path", path).Msg(moduleName + ": readlink failed; symlink_target is null in record")
 		}
 	}
 	return meta, nil
 }
 
-// artifactError pairs a read failure with the source_error reason that explains
+// artifactError pairs a read failure with the not_collected_entry reason that explains
 // it, so callers emit an accurate record without re-deriving the cause.
 type artifactError struct {
 	reason string
@@ -1529,7 +1543,7 @@ type artifactError struct {
 func (e *artifactError) Error() string { return e.err.Error() }
 func (e *artifactError) Unwrap() error { return e.err }
 
-// artifactErrorReason returns the source_error reason carried by err, falling
+// artifactErrorReason returns the not_collected_entry reason carried by err, falling
 // back to a plain unreadable classification for any other error.
 func artifactErrorReason(err error) string {
 	var aerr *artifactError
@@ -1541,7 +1555,7 @@ func artifactErrorReason(err error) string {
 
 // readArtifact reads a whole artifact named inside dir, with the same safety
 // checks as openArtifact. Any error it returns wraps an *artifactError, so
-// callers can recover the source_error reason with artifactErrorReason.
+// callers can recover the not_collected_entry reason with artifactErrorReason.
 func readArtifact(dir *dirHandle, name string) (raw []byte, meta fileMetadata, issues []string, err error) {
 	path := filepath.Join(dir.path, name)
 
@@ -1631,7 +1645,7 @@ func openArtifact(dir *dirHandle, name string, preMeta fileMetadata) (*os.File, 
 	// swap between the caller's stat and the open, but not a regular-file swap,
 	// and reporting the pre-open stat would attribute the content read here to
 	// the wrong owner, size, and timestamps.
-	meta := buildFileMetadata(path, &fst)
+	meta := buildFileMetadata(path, collection.FileSourceFstat, &fst)
 	issues := fileIntegrityIssues(preMeta, meta)
 	if len(issues) > 0 {
 		log.Debug().Str("path", path).Strs("integrity_issues", issues).
@@ -1665,76 +1679,80 @@ func fileIntegrityIssues(lstatMeta, opened fileMetadata) []string {
 	return issues
 }
 
-// fileMetadata is the forensic metadata recorded for every source file.
+// fileMetadata is the forensic metadata recorded for every source file. The
+// record gets it as the shared file metadata object (toMap); the struct keeps
+// the values that the module compares and uses for event times and usernames.
 type fileMetadata struct {
-	Path       string
-	Mode       string
-	Size       int64
-	ModTime    time.Time
-	Birth      time.Time
-	Dev        uint64
-	Ino        uint64
-	UID        uint64
-	GID        uint64
-	OwnerUser  string
-	OwnerGroup string
-	Symlink    string
-	Hostname   string
+	Path         string
+	Source       string
+	Size         int64
+	ModTime      time.Time
+	Dev          uint64
+	Ino          uint64
+	UID          uint64
+	GID          uint64
+	OwnerUser    string
+	Symlink      string
+	SymlinkError string
+	stat         collection.FilesystemMetadata
 }
 
 // buildFileMetadata captures the forensic metadata recorded for a source file.
-// Callers reading content should pass the post-open fstat, not a pre-open stat,
-// so the metadata describes the bytes actually read. A symlink's target is
-// filled in by the caller that stat'd it, since resolving it needs the
-// descriptor the name was read through.
-func buildFileMetadata(path string, st *unix.Stat_t) fileMetadata {
+// source names the stat (one of the collection.FileSource constants). Callers
+// reading content should pass the post-open fstat, not a pre-open stat, so the
+// metadata describes the bytes actually read. A symlink's target is filled in
+// by the caller that stat'd it, since resolving it needs the descriptor the
+// name was read through.
+func buildFileMetadata(path, source string, st *unix.Stat_t) fileMetadata {
 	meta := fileMetadata{
-		Path:     path,
-		Mode:     fmt.Sprintf("%#o", st.Mode&0o777),
-		Size:     st.Size,
-		ModTime:  time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC(),
-		Dev:      uint64(st.Dev),
-		Ino:      st.Ino,
-		UID:      uint64(st.Uid),
-		GID:      uint64(st.Gid),
-		Hostname: cachedHostname(),
+		Path:    path,
+		Source:  source,
+		Size:    st.Size,
+		ModTime: time.Unix(st.Mtim.Sec, st.Mtim.Nsec).UTC(),
+		Dev:     uint64(st.Dev),
+		Ino:     st.Ino,
+		UID:     uint64(st.Uid),
+		GID:     uint64(st.Gid),
+		stat:    statFileMetadata(source, st),
 	}
-
-	// Only trust a positive birth time: filesystems that do not record one
-	// report {0,0}, which is the Unix epoch rather than Go's zero Time and
-	// would otherwise surface as a bogus 1970 creation date.
-	if st.Btim.Sec > 0 {
-		meta.Birth = time.Unix(st.Btim.Sec, st.Btim.Nsec).UTC()
+	// A failed lookup is an enrichment gap, not partial evidence.
+	if name, ok := collection.OwnerUserName(st.Uid); ok {
+		meta.OwnerUser = name
 	}
-	if u, err := user.LookupId(strconv.FormatUint(meta.UID, 10)); err == nil {
-		meta.OwnerUser = u.Username
-	}
-	if g, err := user.LookupGroupId(strconv.FormatUint(meta.GID, 10)); err == nil {
-		meta.OwnerGroup = g.Name
-	}
-
 	return meta
 }
 
+// statFileMetadata returns the metadata of a stat result for the shared file
+// object. The Darwin write generation and the vnode type do not come from a
+// stat; the object type comes from the mode.
+func statFileMetadata(source string, st *unix.Stat_t) collection.FilesystemMetadata {
+	identity := collection.FileIdentity{
+		Device: uint64(st.Dev), Inode: st.Ino, Generation: st.Gen, Mode: uint32(st.Mode),
+		LinkCount: uint64(st.Nlink), UID: st.Uid, GID: st.Gid, Size: st.Size, Flags: st.Flags,
+		ATimeSec: st.Atim.Sec, ATimeNsec: st.Atim.Nsec,
+		MTimeSec: st.Mtim.Sec, MTimeNsec: st.Mtim.Nsec,
+		CTimeSec: st.Ctim.Sec, CTimeNsec: st.Ctim.Nsec,
+		BTimeSec: st.Btim.Sec, BTimeNsec: st.Btim.Nsec,
+	}
+	available := collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode |
+		collection.FilesystemMetadataStatGeneration | collection.FilesystemMetadataAccessMask |
+		collection.FilesystemMetadataMode | collection.FilesystemMetadataLinkCount |
+		collection.FilesystemMetadataUID | collection.FilesystemMetadataGID |
+		collection.FilesystemMetadataLogicalSize | collection.FilesystemMetadataFlags |
+		collection.FilesystemMetadataAccessTime | collection.FilesystemMetadataModificationTime |
+		collection.FilesystemMetadataChangeTime | collection.FilesystemMetadataBirthTime
+	// The source is set and the write generation is not available, so the
+	// constructor cannot fail.
+	metadata, _ := collection.NewFilesystemMetadata(source, identity, 0, 0, available)
+	return metadata
+}
+
+// toMap returns the shared file metadata object of the file.
 func (m fileMetadata) toMap() map[string]any {
-	out := map[string]any{
-		"path":        m.Path,
-		"mode":        m.Mode,
-		"size":        m.Size,
-		"mod_time":    m.ModTime.Format(time.RFC3339Nano),
-		"uid":         m.UID,
-		"gid":         m.GID,
-		"owner_user":  m.OwnerUser,
-		"owner_group": m.OwnerGroup,
-		"hostname":    m.Hostname,
-	}
-	if !m.Birth.IsZero() {
-		out["birth_time"] = m.Birth.Format(time.RFC3339Nano)
-	}
-	if m.Symlink != "" {
-		out["symlink_target"] = m.Symlink
-	}
-	return out
+	return collection.FileObject(m.Path, m.Source, m.stat, collection.FileObjectOptions{
+		SymlinkTarget:      m.Symlink,
+		SymlinkTargetError: m.SymlinkError,
+	})
 }
 
 var cachedHostname = sync.OnceValue(func() string {

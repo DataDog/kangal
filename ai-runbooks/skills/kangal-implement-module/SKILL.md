@@ -32,7 +32,7 @@ Pick the closest match for the data source type:
 
 | Data source | Reference module | Path |
 |---|---|---|
-| SQLite database | chrome_downloads (staged acquisition, `stageDownloads`, only; its record envelope and status record are deviations) | [chrome/downloads.go](../../../internal/modules/browser/chrome/downloads.go) |
+| SQLite database | chrome_downloads (staged acquisition, `stageDownloads`, only; its record envelope is a deviation) | [chrome/downloads.go](../../../internal/modules/browser/chrome/downloads.go) |
 | Plist file | safari_downloads (skeleton only; its user iterator, record builder and `os.Stat`/`os.Open` reads are known deviations in the [conventions header](../../references/kangal-module-conventions.md)) | `internal/modules/browser/safari/downloads.go` |
 | Plist + filesystem | launchd (skeleton only; see known deviations in the [conventions header](../../references/kangal-module-conventions.md)) | `internal/modules/system/launchd.go` |
 | JSON/config files | [ACQ-4](../../references/kangal-module-conventions.md#acq-4-plist-and-json) (`handleLine` is the reference for the trailing check only; its envelope merge, `applyEnvelope`, is a known deviation) | [ai/claude/transcripts.go](../../../internal/modules/ai/claude/transcripts.go) |
@@ -47,7 +47,9 @@ Modules live under `internal/modules/<category>/<optional-subcategory>/`.
 `Category()` returns the top-level source category: the first path component
 under `internal/modules`; the allowed list is in
 [pitfall E1](../../references/kangal-common-pitfalls.md#e-repo-conventions-and-module-conformance).
-Subdirectories become registry groups, not categories.
+A subdirectory is a subcategory, such as `browser/chrome`. `kangal list` shows
+it under its category, and `-m` accepts it, but `Category()` and the record
+field `category` keep the top-level value.
 
 #### How categorization works today
 
@@ -55,6 +57,12 @@ Kangal has two grouping mechanisms, both resolved via `kangal collect -m <name>`
 
 1. **Source groups (automatic):** The registry auto-builds groups from the package path. A module at `internal/modules/browser/safari/` is automatically in groups `browser` and `browser/safari`.
 2. **Static groups (manual):** Named groups defined in `registry init()` (e.g., `triage`). These can reference module names or other groups.
+
+`kangal list` shows a short summary for each module. Add one line for the new
+module to `moduleSummaries` in `internal/cli/list.go`. A test fails when a
+registered module has no summary. Can the module write tens of millions of
+records? Then add it to `largeOutputModules` in the same file. Add the
+large-output warning to its documentation page.
 
 A module has exactly **one** `Category()`. When an artifact could fit several
 categories, **pick the category from where the artifact physically comes
@@ -81,9 +89,10 @@ disagrees with this table. Membership is managed there, never on the module
 
 | Static group | A module belongs when | Notes |
 |---|---|---|
-| `triage` | Its evidence is a fast, high-value first look at a suspect host | `triage` includes every member of `forensic/persistence`. Every member runs on each triage collection, so weigh its cost: a Unified Log query, long subprocesses, or a large filesystem walk |
-| `forensic/persistence` | The artifact keeps code or content active without the user acting again: at boot, login, on a schedule, at application launch (extensions), or through browser push (notifications) | Permission state (TCC grants), history, and inventories of software that does not start on its own are not persistence |
-| `forensic/peripherals` | The evidence describes devices attached to the host, now or in the past | |
+| `triage` | Its evidence is a fast, high-value first look at a suspect host | `triage` names each module itself and refers to no group. Its list order is: the `live` modules, then the `forensic/persistence` modules except `git_hooks` and `ide_automation`, then the user-activity modules. The list order does not set the start order; the scheduler sets it. When you add a module to `live` or `forensic/persistence`, also add it to `triage`. If you do not add it, record the reason. Every member runs on each triage collection, so weigh its cost: a Unified Log query, long subprocesses, or a large filesystem walk |
+| `live` | The evidence is live system state that changes quickly: processes, sockets, neighbors or sessions. A module that reads the Unified Log is slow and does not belong here | Add the module to the live part of `triage` too |
+| `forensic/persistence` | The artifact keeps code or content active without the user acting again: at boot, login, on a schedule, at application launch (extensions), or through browser push (notifications) | History and inventories of software that does not start on its own are not persistence |
+| `forensic/peripherals` | The evidence describes devices attached to the host or near it, now or in the past: attached devices, wireless devices, devices on the local network, or open network connections | |
 
 #### Package directory structure
 
@@ -182,122 +191,69 @@ treat an unavailable handle as an error, not an empty artifact set.
 
 The helpers below and in step 6 form one set that compiles with any one of the
 three `Plan`/`Stream` variants (zero-plan, filesystem, Unified Log). Besides
-the step 2 imports they use `fmt`, `maps` and `time`. Each variant's template
+the step 2 imports they use `fmt` and `time`. Each variant's template
 is its own file below; load only the module's variant.
 
-#### Status, emission and the finalize helper
+#### Status and emission
 
-Every module has one stats type, one emit helper and one finalize helper
+Every module uses the shared status helper `collection.Status`
 ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record),
 [ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration),
 [pitfall A1](../../references/kangal-common-pitfalls.md#a-kangal-collection-contracts)).
-Every `Stream` ends with `return finalizeExample(...)`; no other code emits
-the status record or unwraps a callback error.
+Do not write a stats type, an emit helper or a finalize helper. `Stream`
+makes one `st` with `newExampleStatus`, sends every record through
+`st.Emit`, and ends with `return st.Finish(ctx, err)`. No other code calls
+`fn` or builds the status record.
 
 ```go
-// exampleStats holds the status counters (FIELD status suffixes, OUT-4).
-type exampleStats struct {
-	recordsEmitted        int               // always emitted (OUT-4)
-	chunksEmitted         int               // OUT-6 evidence_chunk records, also counted in recordsEmitted (pitfall A9)
-	artifactsSkipped      int               // absent artifacts; not partial
-	parseErrors           int               // items emitted with a parse_error
-	accountsSkipped       int               // ACQ-6 only; a module without home discovery deletes it
-	homesSkipped          int               // ACQ-6 only; a module without home discovery deletes it
-	partial               bool              // any omission or failure surfaced, except the OUT-4 exceptions
-	sourceErrors          map[string]string // source name -> error text (OUT-7)
-	sourceIssues          []map[string]any  // {kind, path, error}, through addExampleIssue (step 7)
-	sourceIssuesTruncated bool              // an issue past the BOUNDS issue limit was not listed
-}
-
-// exampleCallbackError marks a sink rejection so per-item fail-open handling
-// cannot swallow it (ACQ-8).
-type exampleCallbackError struct{ err error }
-
-func (e exampleCallbackError) Error() string { return e.err.Error() }
-func (e exampleCallbackError) Unwrap() error { return e.err }
-
-// emitExample sends one non-status record (data, collection_error or
-// evidence_chunk) and counts it in recordsEmitted (OUT-4).
-func emitExample(fn func(types.Record) error, stats *exampleStats, rec types.Record) error {
-	if err := fn(rec); err != nil {
-		return exampleCallbackError{err: err}
+// newExampleStatus makes the one status of a run (OUT-4). CollectedAt
+// stays zero, so the status time is the time Stream starts. It adds every
+// counter of the module at 0, so a clean run shows its zeros.
+func newExampleStatus(envelope exampleEnvelope, fn func(types.Record) error) *collection.Status {
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:   exampleName,
+		Category: exampleCategory,
+		Hostname: envelope.hostname,
+	}, fn)
+	for _, counter := range []string{
+		"artifacts_excluded", // absent artifacts; not partial
+		"unparsed_count",     // items not decoded, raw bytes kept in full; not partial
+		"parse_errors",       // items not decoded, raw bytes cut or not kept; partial
+		"read_errors",        // items emitted with a read_error; partial
+		"chunks_emitted",     // OUT-6 evidence_chunk records, also in records_emitted (pitfall A9)
+	} {
+		st.Add(counter, 0)
 	}
-	stats.recordsEmitted++
-	return nil
-}
-
-// finalizeExample owns every exit path (OUT-4). source holds shared-source
-// summary keys, or nil; the keys finalizeExample sets win over it.
-func finalizeExample(
-	ctx context.Context,
-	fn func(types.Record) error,
-	envelope exampleEnvelope,
-	stats *exampleStats,
-	source map[string]any,
-	err error,
-) error {
-	var callbackErr exampleCallbackError
-	if errors.As(err, &callbackErr) {
-		// The sink rejected a record: never call fn again.
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return callbackErr.err
-	}
-
-	termination := "completed"
-	switch {
-	case ctx.Err() != nil:
-		termination = "cancelled"
-	case err != nil:
-		termination = "failed"
-	}
-	data := make(map[string]any, len(source)+12)
-	maps.Copy(data, source)
-	data["record_kind"] = "collection_status"
-	data["termination"] = termination
-	data["partial"] = stats.partial || termination != "completed"
-	data["records_emitted"] = stats.recordsEmitted
-	data["chunks_emitted"] = stats.chunksEmitted
-	data["artifacts_skipped"] = stats.artifactsSkipped
-	data["parse_errors"] = stats.parseErrors
-	data["accounts_skipped"] = stats.accountsSkipped // ACQ-6 only
-	data["homes_skipped"] = stats.homesSkipped       // ACQ-6 only
-	if len(stats.sourceErrors) > 0 {
-		data["source_errors"] = stats.sourceErrors
-	}
-	if len(stats.sourceIssues) > 0 {
-		data["source_issues"] = stats.sourceIssues
-	}
-	if stats.sourceIssuesTruncated {
-		data["source_issues_truncated"] = true
-	}
-
-	status := newExampleRecord(envelope, "", "", envelope.collectedAt,
-		"collection_time (status record)", data)
-	if emitErr := fn(status); emitErr != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx) // the production sink rejects after cancellation
-		}
-		return fmt.Errorf("emit collection status: %w", emitErr)
-	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return err
+	return st
 }
 ```
 
+The helper writes the standard fields and derives `partial`. Record each
+outcome with the call that matches it (OUT-4, OUT-7):
+
+| Outcome | Call |
+|---|---|
+| A record (data, `evidence_chunk`) | `if err := st.Emit(rec); err != nil { return err }` |
+| A counter (FIELD suffix) | `st.Add("read_errors", 1)` |
+| A whole source that fails (OUT-7) | `if err := st.SourceFailure(source, path, "open", err); err != nil { return err }` |
+| A command that fails but gave usable output | `st.SourceError("<tool>", "run: "+err.Error())`, then parse the output |
+| One item that fails | Its record with `<stage>_error` and `evidence_partial: true`, `st.Add("<stage>_errors", 1)` and `st.Issue(…)` |
+| An item not decoded, raw bytes kept in full | Its record with `parse_error` and the raw bytes, no `evidence_partial`; `st.Add("unparsed_count", 1)` |
+| A failed enrichment | `st.Add("<x>_count", 1)` or an issue of kind `enrichment`; no `evidence_partial` |
+| A path excluded by design | `if err := st.Excluded("<x>_excluded", path, reason); err != nil { return err }` |
+| An issue about one item | `st.Issue(collection.Issue{Kind: kind, Path: path, Error: text})` |
+| A note to the analyst | `st.Set("note", "<a full sentence>")` |
+| A shared provider summary | `st.AddFilesystemSummary(summary)` or `st.AddUnifiedLogSummary(query, summary)` |
+
 Errors a helper or `Consume` returns to `Stream` are wrapped with `%w` and
-context (`fmt.Errorf("read %s: %w", path, err)`). Two are returned unwrapped
-(ACQ-8): the callback's own error, which `finalizeExample` takes out of the
-typed `exampleCallbackError` from `emitExample`, and `context.Cause(ctx)`. A
-rejection of the status record itself, with the context still live, is
-wrapped (`emit collection status: %w`). A shared provider failure is never an
-error here: `Consume` returns the terminal summary with the failed phase's
-field set and a nil error, and the module records that phase in status only
+context (`fmt.Errorf("read %s: %w", path, err)`). Two are returned as they
+are (ACQ-8): the `*collection.SinkError` from `st.Emit`, and
+`context.Cause(ctx)`. `st.Finish` picks the result. A shared
+provider failure is never an error here: `Consume` returns the terminal
+summary with the failed phase's field set and a nil error, and the summary
+call records that phase in status only
 ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)).
-A helper that produces records either emits them through `emitExample` or
+A helper that produces records either emits them through `st.Emit` or
 returns them to a caller that does
 ([pitfall A2](../../references/kangal-common-pitfalls.md#a-kangal-collection-contracts)).
 
@@ -346,23 +302,23 @@ provider change; never a `map[string]any` service locator in a module.
 **These rules are critical for forensic soundness:**
 
 - **Parse ALL fields/columns dynamically.** SQLite per [ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite), plist and JSON per [ACQ-4](../../references/kangal-module-conventions.md#acq-4-plist-and-json), undecoded bytes per [OUT-6](../../references/kangal-module-conventions.md#out-6-raw-evidence). Cherry-picking a fixed subset of keys/columns/fields is a forensic-completeness violation.
-- **Never silently drop a present-but-unparseable record.** Any `continue`, `return nil`, failed type assertion, size cap, decode failure or parser bail-out that skips a record, field or artifact is a candidate silent loss. Emit a partial, raw or error record ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)) and count it in `stats`. Logs are optional ([ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging)); only the durable record counts.
+- **Never silently drop a present-but-unparseable record.** Any `continue`, `return nil`, failed type assertion, size cap, decode failure or parser bail-out that skips a record, field or artifact is a candidate silent loss. Emit a partial, raw or error record ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)) and count it in the status (`st.Add`, `st.Issue`). Logs are optional ([ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging)); only the durable record counts.
 - **Surface unsupported artifact branches** (family, version, extension, block or record type, grammar construct) as durable placeholder, raw or status evidence with the reason.
-- **Emit the terminal status record** through `finalizeExample` on every exit path ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)).
+- **Emit the terminal status record** through `st.Finish` on every exit path ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)).
 - **Faithful values** ([OUT-8](../../references/kangal-module-conventions.md#out-8-faithful-values)): decode each timestamp with its source epoch and unit into `<name>_time` plus `<name>_raw`, keep an enum's raw code in `<name>` and add `<name>_label`, and pick the most meaningful `EventTime`.
 - **Encodable values**: a promoted timestamp follows [OUT-2](../../references/kangal-module-conventions.md#out-2-event-time); a leaf inside a source container that JSON cannot carry gets a stand-in and a `<container>_values` entry ([FIELD](../../references/kangal-module-conventions.md#field-field-naming), `walkExampleValues` in step 9).
 - **Record size**: limit per [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits) and [pitfall A9](../../references/kangal-common-pitfalls.md#a-kangal-collection-contracts).
 - **Never modify source artifacts.** SQLite is always read from a staged private copy ([ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite)).
 - **Privileged reads and artifact values**: symlinks ([pitfall B3](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security)), artifact values steering privileged work (B4), and cross-module schema coupling ([pitfall C3](../../references/kangal-common-pitfalls.md#c-determinism-and-schema-stability)).
 - **Subprocesses**: mechanics per [ACQ-5](../../references/kangal-module-conventions.md#acq-5-subprocesses); per-input dedup and the per-run tool cap (BOUNDS) per [pitfall B6](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security). Code signing and notarization use the shared handles.
-- **File metadata**: a walker candidate carries its complete `ObservationData()`. For a path the module opens itself, record the [ACQ-2](../../references/kangal-module-conventions.md#acq-2-reading-user-writable-paths) descriptor fields with FIELD names. A decoded plist, JSON or text artifact keeps `<field>_sha1` and `<field>_original_length` ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)); a SQLite record carries the per-staged-file keys of [ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite) instead.
+- **File metadata**: a walker candidate carries its complete `ObservationData()`. For a path the module opens itself, record the [ACQ-2](../../references/kangal-module-conventions.md#acq-2-reading-user-writable-paths) descriptor stat as the [file metadata object](../../references/kangal-module-conventions.md#field-field-naming) (`collection.FileObject` or `collection.FileObjectFromInfo`). A decoded plist, JSON or text artifact keeps `<field>_sha1` and `<field>_original_length` ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)); a SQLite record carries the per-staged-file keys of [ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite) instead.
 - **No behavior knobs; seams only** ([ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration)).
 
 ### 5. Logging Pattern
 
 Follow [ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging).
 These are fragments; `homes`, `srcPath`, `tmpPath`, `path`, `username` and
-`stats` come from the surrounding code, and `log` is
+`st` come from the surrounding code, and `log` is
 `github.com/rs/zerolog/log`.
 
 ```go
@@ -371,7 +327,7 @@ log.Debug().Int("candidate_homes", len(homes)).Msg("<module_name>: built home li
 log.Debug().Str("db", srcPath).Str("user", username).Msg("<module_name>: checking artifact")
 
 // Absent artifact: count it in the status record (OUT-4); the log is optional.
-stats.artifactsSkipped++
+st.Add("artifacts_excluded", 1)
 log.Debug().Err(err).Str("path", path).Msg("<module_name>: artifact not present; skipping")
 
 // Partial evidence: emit the partial record first. No .Err: decoder errors
@@ -380,7 +336,7 @@ log.Debug().Str("path", path).Msg("<module_name>: captured partial evidence")
 
 log.Debug().Str("src_path", srcPath).Str("path", tmpPath).Msg("<module_name>: staged temp copy")
 
-log.Debug().Int("records_emitted", stats.recordsEmitted).Msg("<module_name>: collected records")
+log.Debug().Str("path", path).Msg("<module_name>: collected artifact")
 ```
 
 ### 6. Record Construction
@@ -448,31 +404,20 @@ override for homes or artifact paths ([pitfall C1](../../references/kangal-commo
 Tests reach fixture roots and a fake `dscl` runner through an
 [ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration) seam.
 
-Record each ACQ-6 outcome in the step 3 status: `stats.accountsSkipped`,
-`stats.homesSkipped`, a `dscl` failure as a failed source (OUT-7: its
-`collection_error` through `emitExample`, `stats.sourceErrors["dscl"]` and
-`stats.partial`), and every issue through `addExampleIssue`.
+Record each ACQ-6 outcome in the step 3 status:
+`st.Add("accounts_excluded", n)` and `st.Add("homes_excluded", n)`, a `dscl`
+or `/Users` failure as a failed source (OUT-7:
+`st.SourceFailure("dscl", "", "run", err)` or
+`st.SourceFailure("/Users", "/Users", "list", err)`), and every other
+discovery issue through `st.Issue` with its `Account`. A `shared_home` or
+`home_without_account` issue keeps the evidence, so it does not set
+`partial`. A module in the `system` package calls `addHomeDiscovery(st,
+issues)` and `emitHomeDiscoveryFailures` instead
+(`system/home_discovery_status.go`).
 
 ```go
-const maxExampleIssueCount = 256 // BOUNDS issues listed
-
-// addExampleIssue lists one source_issues entry (OUT-4) up to the BOUNDS issue
-// limit; past it, only source_issues_truncated records the rest. losesEvidence
-// is false for an issue that keeps the evidence (shared_home,
-// home_without_account) and true for a home that cannot be collected (ACQ-6).
-// A walker issue passes false: exampleFilesystemStatus sets partial by count.
-func addExampleIssue(stats *exampleStats, kind, path, errText string, losesEvidence bool) {
-	if losesEvidence {
-		stats.partial = true
-	}
-	if len(stats.sourceIssues) >= maxExampleIssueCount {
-		stats.sourceIssuesTruncated = true
-		return
-	}
-	stats.sourceIssues = append(stats.sourceIssues, map[string]any{
-		"kind": kind, "path": path, "error": errText,
-	})
-}
+// A home that cannot become a home loses its evidence: the issue sets partial.
+st.Issue(collection.Issue{Kind: "home_not_directory", Path: home, Error: err.Error(), Account: account})
 ```
 
 ### 8. Register the Module Import
@@ -486,11 +431,12 @@ _ "github.com/DataDog/kangal/internal/modules/<category>/<package>"
 ### 9. Data Source-Specific Patterns
 
 Each decoder below returns an error to its caller, which emits the item with
-`parse_error`, `evidence_partial: true`
-([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
-and the raw bytes kept per
+`parse_error` and the raw bytes kept per
 [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)
-and OUT-6. On success the record keeps the decoded value under one
+and OUT-6. With the raw bytes kept in full, the record has no
+`evidence_partial` and counts in `unparsed_count`; with the bytes cut, it
+has `evidence_partial: true` and counts in `parse_errors`
+([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). On success the record keeps the decoded value under one
 Kangal-named key plus the BOUNDS file keys (`<field>_sha1`,
 `<field>_original_length`) for a plist or JSON file, or the ACQ-3 keys for each
 staged SQLite file, and the A9 size check from step 4 applies. Each source
@@ -577,7 +523,7 @@ Before proceeding to testing (kangal-test-module skill):
 - [ ] Filesystem and Unified Log consumers follow the orchestration contract (pitfalls A5, A6); every candidate record carries the complete `ObservationData()`
 - [ ] SHA-1, code-signing, notarization and bundle metadata go through the shared services (pitfalls A7, A8)
 - [ ] One constructor builds every record with the run-level envelope ([OUT-1](../../references/kangal-module-conventions.md#out-1-record-construction)); every record has `record_kind` (OUT-3)
-- [ ] Every exit path goes through the one finalize helper; callback-error stop and cancellation follow [OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record) and [ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration)
+- [ ] Every record goes through `st.Emit` and every exit path ends in `st.Finish`; callback-error stop and cancellation follow [OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record) and [ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration)
 - [ ] All artifact fields parsed dynamically; no present-but-unparseable item dropped without a durable record and a counter (OUT-6, OUT-7)
 - [ ] Unsupported artifact branches emit durable placeholder, raw or status evidence
 - [ ] Helper-returned records are consumed by every caller (pitfall A2)

@@ -4,7 +4,7 @@
 **Evidence type**: Preferences plists (binary)[^plist] + `system_profiler SPBluetoothDataType`[^system-profiler]<br>
 **Default paths**: `/Library/Preferences/com.apple.wifi.known-networks.plist`, `/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist`, `/Library/Preferences/com.apple.Bluetooth.plist` (+ Bluetooth via CLI)<br>
 **Source code**: `internal/modules/network/wireless.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -56,24 +56,40 @@ The full decoded Bluetooth history plist.
 
 A source entry with the wrong shape. The record keeps its context, Go type, and raw value.
 
+### `unparsed_source`
+
+A source that Kangal read but could not decode: a plist file, or the `system_profiler` output. The record keeps all the bytes, so no evidence is missing.
+
+### `unparsed_source_chunk`
+
+One base64 part of the bytes of an `unparsed_source` record that is too large for one record.
+
+### `excluded_entry`
+
+An optional history plist (Airport, Bluetooth) that is not on the host. The record has `path` and `reason` (`file does not exist`).
+
 ### `collection_error`
 
-A source failure, with raw decode evidence when available.
-
-### `collection_error_raw_chunk`
-
-One base64 part of decode evidence that cannot fit in the parent error record.
+A source failed: Kangal could not read a plist file, or `system_profiler` printed no output. The record has `source`, `path` and `error`. When `system_profiler` fails but prints output, Kangal parses the output and writes no `collection_error` record.
 
 ### `collection_status`
 
-One source-count and error summary. Output, encoding, or error-record size failure can prevent it.
+The last record of the run uses the standard fields of the [status record](../output/status-record.md). This module adds:
+
+- `networks_emitted`, `bssids_emitted`, `airport_networks_emitted`: the number of current WiFi network, BSSID, and Airport network records written.
+- `bt_controllers_emitted`, `bt_devices_emitted`, `bt_live_details_emitted`, `bt_paired_emitted`: the number of Bluetooth controller, live device, full live source, and history entry records written.
+- `malformed_emitted`: the number of `malformed_entry` records written. Each record keeps the raw value, so this count does not set `partial`.
+- `unparsed_sources_emitted`: the number of `unparsed_source` records written. Each record keeps all the bytes, so this count does not set `partial`.
+- `artifacts_excluded`: the number of `excluded_entry` records written.
+
+The `source_errors` key of a plist is its path, and the text starts with `read: `. The key of the Bluetooth command is `system_profiler`, and the text starts with `run: `. Read `source_errors`, `malformed_emitted` and `unparsed_sources_emitted` before you interpret zero counts.
 
 ## Data formatting
 
 - **Plists:** decoded with `howett.net/plist`; every field preserved verbatim (`network_fields` / `bss_fields` / `prefs` / `plist` / `device_fields`); `<data>` values base64-encoded, `<date>` normalised to RFC3339Nano UTC.
 - **Network signature:** `IPv4NetworkSignature` parsed into `router_ip` + `router_hardware_address`.
 - **system_profiler (Bluetooth):** `-json` decoded into `map[string]any`; every field preserved in `bluetooth_live_detail.system_profiler_fields`.
-- **Decode failures:** `collection_error` carries `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64` when the encoded record fits within 1 MB. Larger raw payloads are split into `collection_error_raw_chunk` records with `raw_chunk_index`, `raw_chunk_count`, and `raw_chunk_offset`.
+- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64` when the encoded record fits within 1 MB. Kangal splits larger raw payloads into `unparsed_source_chunk` records with `raw_chunk_index`, `raw_chunk_count`, and `raw_chunk_offset`.
 
 ## Field reference
 
@@ -92,8 +108,10 @@ Missing, invalid, numeric, and zero-time values do not produce a derived timesta
 | Live Bluetooth records | Collection time | `collection_time (live system state)` |
 | Bluetooth history records | Bluetooth plist mtime | `bluetooth plist mtime` |
 | `malformed_entry` | Collection time for current WiFi/live Bluetooth; source mtime for Airport/Bluetooth history | Source-specific malformed-entry description |
-| `collection_error` and raw chunks | Collection time, except Airport/Bluetooth plist decode errors use the already-read source mtime | `collection_error at collection time`, `airport preferences plist mtime (decode failed)`, or `bluetooth plist mtime (decode failed)` |
-| `collection_status` | Collection time | `collection status at collection time` |
+| `unparsed_source` and chunks | Collection time, except Airport/Bluetooth plist decode failures use the already-read source mtime | `collection_time (unparsed source)`, `airport preferences plist mtime (decode failed)`, or `bluetooth plist mtime (decode failed)` |
+| `excluded_entry` | Collection time | `collection_time (excluded entry)` |
+| `collection_error` | Collection time | `collection_time (source error)` |
+| `collection_status` | Collection time | `collection_time (status record)` |
 
 ### `event_time_desc`
 
@@ -285,7 +303,7 @@ DeviceCache, PersistentPorts, or PairedDevices.
 
 **Source:** Derived
 
-airport_preferences for legacy networks; source path/command on errors and chunks.
+airport_preferences for legacy networks. The source path or command on `unparsed_source` and chunk records. The `source_errors` key (the path, or `system_profiler`) on `collection_error` records.
 
 ### `data.context`
 
@@ -309,13 +327,31 @@ Source value with byte/date JSON conversion.
 
 **Source:** Source failure
 
-Error message on error and chunk records.
+The stage and the error message on `collection_error` records, for example `read: open …: permission denied`.
+
+### `data.path`
+
+**Source:** Derived
+
+The file path or the command string on `collection_error` records. The file path on `excluded_entry` records.
+
+### `data.reason`
+
+**Source:** Derived
+
+Why Kangal did not collect the path, on `excluded_entry` records.
+
+### `data.parse_error`
+
+**Source:** Decoder
+
+The decode error on `unparsed_source` records.
 
 ### `data.raw_b64`
 
 **Source:** Failed decode bytes
 
-Base64 of full failed-decode bytes, or one chunk. The parent error omits this field when full bytes do not fit. Group chunks by collection, source path, and `raw_sha1`; sort by index and join decoded bytes. Compare indices, offsets, count, length, and SHA-1 with the summary before you use the result.
+Base64 of full failed-decode bytes, or one chunk. The parent `unparsed_source` record omits this field when full bytes do not fit. Group chunks by collection, source path, and `raw_sha1`; sort by index and join decoded bytes. Compare indices, offsets, count, length, and SHA-1 with the summary before you use the result.
 
 ### `data.raw_length`
 
@@ -339,7 +375,7 @@ base64.
 
 **Source:** Derived
 
-Total number of raw-evidence chunks. Also included on the parent error when full bytes do not fit.
+Total number of raw-evidence chunks. The parent `unparsed_source` record also has this field when the full bytes do not fit.
 
 ### `data.raw_chunk_index`
 
@@ -352,60 +388,6 @@ Zero-based index of this raw-evidence chunk.
 **Source:** Derived
 
 Byte offset of this chunk in the full captured source.
-
-### `data.networks_emitted`
-
-**Source:** Derived status
-
-Number of current WiFi network records accepted by the output callback.
-
-### `data.bssids_emitted`
-
-**Source:** Derived status
-
-Number of BSSID records accepted by the output callback.
-
-### `data.airport_networks_emitted`
-
-**Source:** Derived status
-
-Number of Airport network records accepted by the output callback.
-
-### `data.bt_controllers_emitted`
-
-**Source:** Derived status
-
-Number of Bluetooth controller records accepted by the output callback.
-
-### `data.bt_devices_emitted`
-
-**Source:** Derived status
-
-Number of live Bluetooth device records accepted by the output callback.
-
-### `data.bt_live_details_emitted`
-
-**Source:** Derived status
-
-Number of full live Bluetooth source records accepted by the output callback.
-
-### `data.bt_paired_emitted`
-
-**Source:** Derived status
-
-Number of Bluetooth history entry records accepted by the output callback.
-
-### `data.entries_skipped`
-
-**Source:** Derived status
-
-Malformed source entries reported separately.
-
-### `data.source_errors`
-
-**Source:** Derived status
-
-Source names and error messages. Includes `context` when interruption is detected before the status attempt. Read this field and `entries_skipped` before you interpret zero counts; not included when empty.
 
 ## Example output
 

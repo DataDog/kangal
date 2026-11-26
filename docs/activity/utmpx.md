@@ -1,13 +1,10 @@
----
-new: true
----
 # utmpx
 
 **Category**: Activity<br>
 **Evidence type**: Binary file (fixed-size records)<br>
 **Default paths**: `/private/var/run/utmpx` (`/var/run/utmpx`)<br>
 **Source code**: `internal/modules/activity/utmpx.go`<br>
-**Last updated**: 2026-11-02
+**Last updated**: 2026-11-20
 
 ## Description
 
@@ -35,7 +32,7 @@ Kangal could not open, examine or read the file, or the path is a symbolic link 
 
 ### `collection_status`
 
-The last record of the collection. It gives the result, the counters, and the result of the signature check.
+The last record of the collection. The [status record](../output/status-record.md) section gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped`, `signature_valid` and `file_truncated`.
 
 ## Data formatting
 
@@ -50,7 +47,7 @@ The last record of the collection. It gives the result, the counters, and the re
 
 **Source:** Derived — `ut_tv`
 
-The time when the program wrote the slot. For `USER_PROCESS` it is the login time. For `DEAD_PROCESS` it is the logout time. For `BOOT_TIME` it is the boot time. It is the collection time when `ut_tv` is zero or not correct, and for a slot that is not full. It is also the collection time on error and status records.
+The time when the program wrote the slot. For `USER_PROCESS` it is the login time. For `DEAD_PROCESS` it is the logout time. For `BOOT_TIME` it is the boot time. It is the collection time when `ut_tv` is zero or not correct, and for a slot that is not full. It is also the collection time on error and status records. The collection time is the collection start time, the same as `collected`.
 
 ### `event_time_desc`
 
@@ -240,77 +237,29 @@ These bytes are usually zero. Kangal writes them as base64 only when one or more
 
 The cause when Kangal could not decode all of the slot. The slot has less than 628 bytes, or slot 0 is not the `utmpx-1.00` signature. If the file has no signature, the file can have a different layout, and the decoded fields can be incorrect. `entry_base64` keeps the bytes.
 
-### `data.evidence_partial`
-
-**Source:** Derived
-
-`true` on each record that has a `parse_error`.
-
 ### `data.file_original_length`
 
 **Source:** Derived — the number of bytes read, or the `fstat` size
 
 The file length at collection time. Usually it is the number of bytes that Kangal read. If Kangal could not read all of the file, it is the higher of 2 values. These values are the number of bytes that Kangal read, and `st_size` from `fstat`. Kangal counts the slots that it did not read in `entries_skipped`.
 
-### `data.file_sha1`
+### `data.file`
 
-**Source:** Derived — SHA-1 of all file bytes
+**Source:** `fstat` of the descriptor that Kangal read, and the SHA-1 of all file bytes
 
-The file identity at collection time. Kangal does not write it when Kangal could not read all of the file.
-
-### `data.file_device`
-
-**Source:** `fstat` `st_dev`
-
-The device of the file system that holds the file.
-
-### `data.file_inode`
-
-**Source:** `fstat` `st_ino`
-
-The inode number. If the inode is different in a subsequent collection, this can show that a different file is at the path.
-
-### `data.file_uid`
-
-**Source:** `fstat` `st_uid`
-
-The user ID of the file owner. On a usual system it is `0` (`root`).
-
-### `data.file_gid`
-
-**Source:** `fstat` `st_gid`
-
-The group ID of the file owner. On a usual system it is `1` (`daemon`).
-
-### `data.file_mode`
-
-**Source:** `fstat` `st_mode`
-
-The file type and permissions in octal. On a usual system it is `0100644`. A different value can show that a person or program changed the file, or put a different file at the path.
-
-### `data.file_modified_time`
-
-**Source:** `fstat` `st_mtimespec`
-
-The last time that the file changed, in UTC.
-
-### `data.file_modified_raw`
-
-**Source:** `fstat` `st_mtimespec`
-
-The same time in Unix nanoseconds.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the utmpx file. `source` is `fstat`. `sha1` is the SHA-1 of all the bytes that Kangal read. Kangal does not write `sha1` when Kangal could not read all of the file. On a usual system, `mode` is `33188` (octal `0100644`), `uid` is `0` (`root`) and `gid` is `1` (`daemon`). A different `mode`, owner or `inode` in a subsequent collection can show that a person or program changed the file, or put a different file at the path. Each `utmpx_entry` record has a copy of the same object.
 
 ### `data.file_truncated`
 
 **Source:** Derived
 
-`true` when the file has more than 8 MiB. Kangal decodes only the bytes before the 8 MiB limit. `file_sha1` and `file_original_length` include all of the file.
+`true` when the file has more than 8 MiB. Kangal decodes only the bytes before the 8 MiB limit. `file.sha1` and `file_original_length` include all of the file. Kangal writes this field on each `utmpx_entry` record and on `collection_status`.
 
 ### `data.source`
 
 **Source:** Derived
 
-On `collection_error`: the source name, `utmpx`.
+On `collection_error`: the file path. The status `source_errors` map has an entry with the same key.
 
 ### `data.path`
 
@@ -322,49 +271,25 @@ On `collection_error`: the path that Kangal tried to read.
 
 **Source:** Derived
 
-On `collection_error`: the error text, for example `open: …` or `read: …`.
+On `collection_error`: the stage and the error text, for example `open: …` or `read: …`. When the path is a symbolic link, the text ends with the link target, for example `open: too many levels of symbolic links (symbolic link to "/tmp/x")`. Kangal does not follow the symbolic link.
 
-### `data.symlink_target`
-
-**Source:** `readlink` of the path
-
-On `collection_error`: the path in the symbolic link, when the path is a symbolic link. Kangal does not follow the symbolic link.
-
-### `data.termination`
+### `data.artifacts_excluded`
 
 **Source:** Derived
 
-On `collection_status`: `completed`, `cancelled` or `failed`.
+On `collection_status`: `1` when the file is not there. `0` when Kangal found the file. This counter does not set `partial`.
 
-### `data.partial`
-
-**Source:** Derived
-
-On `collection_status`: `true` when Kangal did not collect some data, or could not decode all of the data.
-
-### `data.records_emitted`
+### `data.entries_unparsed_count`
 
 **Source:** Derived
 
-On `collection_status`: the number of records before the status record.
-
-### `data.artifacts_skipped`
-
-**Source:** Derived
-
-On `collection_status`: `1` when the file is not there. `0` when Kangal found the file.
-
-### `data.parse_errors`
-
-**Source:** Derived
-
-On `collection_status`: the number of slots with a `parse_error`.
+On `collection_status`: the number of slots with a `parse_error`. `entry_base64` keeps all bytes of these slots, so this count does not set `partial`.
 
 ### `data.entries_skipped`
 
 **Source:** Derived
 
-On `collection_status`: the number of file slots that Kangal did not write. This includes slots after slot 4,095, slots after the 8 MiB limit, and slots that Kangal could not read.
+On `collection_status`: the number of file slots that Kangal did not write. This includes slots after slot 4,095, slots after the 8 MiB limit, and slots that Kangal could not read. A value above 0 sets `partial`.
 
 ### `data.signature_valid`
 
@@ -372,19 +297,13 @@ On `collection_status`: the number of file slots that Kangal did not write. This
 
 On `collection_status`: `true` when slot 0 is the `utmpx-1.00` signature. `false` for an empty file, or when slot 0 is a different entry. An empty file can show that a person or program removed the entries.
 
-### `data.source_errors`
-
-**Source:** Derived
-
-On `collection_status`: the source name and error text when Kangal could not read the file.
-
 ## Retention period
 
 The file shows only the condition at collection time. A slot stays in the file until a different session uses it. Kangal found 20 slots on a test system.
 
 ## Example output
 
-A full `utmpx_entry` record for a console login. Kangal collected it without root on macOS 26.6.2. The user name, host name, inode, file SHA-1 and collection ID are changed. `entry_base64` and `entry_sha1` are calculated again with the changed user name.
+A full `utmpx_entry` record for a console login. Kangal collected it without root on macOS 26.6.2. The user name, host name, inode, file SHA-1 and collection ID are changed. The `file` object has the keys and value types of a live run of this version. `entry_base64` and `entry_sha1` are calculated again with the changed user name.
 
 ```json
 {
@@ -408,15 +327,34 @@ A full `utmpx_entry` record for a console login. Kangal collected it without roo
     "entry_time": "2026-10-27T13:08:59.777785Z",
     "entry_time_raw": 1793106539,
     "entry_time_usec_raw": 777785,
-    "file_device": 16777230,
-    "file_gid": 1,
-    "file_inode": 81234567,
-    "file_mode": "0100644",
-    "file_modified_raw": 1793613519680059130,
-    "file_modified_time": "2026-11-02T09:58:39.68005913Z",
+    "file": {
+      "access_mask": 420,
+      "accessed_time": "2026-11-02T09:58:39.68005913Z",
+      "accessed_time_raw": "1793613519.680059130",
+      "birth_time": "2026-10-27T13:08:31.120443871Z",
+      "birth_time_raw": "1793106511.120443871",
+      "changed_time": "2026-11-02T09:58:39.68005913Z",
+      "changed_time_raw": "1793613519.680059130",
+      "device": 16777230,
+      "flags": 0,
+      "gid": 1,
+      "inode": 81234567,
+      "link_count": 1,
+      "logical_size": 12560,
+      "mode": 33188,
+      "modified_time": "2026-11-02T09:58:39.68005913Z",
+      "modified_time_raw": "1793613519.680059130",
+      "object_type": "regular",
+      "owner_group": "daemon",
+      "owner_user": "root",
+      "path": "/private/var/run/utmpx",
+      "sha1": "3f2a9c41d0b7e85a6c19f4e2b8d07a5c9e1f3b26",
+      "source": "fstat",
+      "stat_generation": 0,
+      "uid": 0,
+      "write_generation": null
+    },
     "file_original_length": 12560,
-    "file_sha1": "3f2a9c41d0b7e85a6c19f4e2b8d07a5c9e1f3b26",
-    "file_uid": 0,
     "host": "",
     "id": "/",
     "id_base64": "LwABAQ==",

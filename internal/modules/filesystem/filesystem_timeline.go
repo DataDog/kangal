@@ -8,7 +8,6 @@ package filesystem
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"time"
 
@@ -25,7 +24,6 @@ const (
 
 	filesystemTimelineEntryRecord    = "filesystem_entry"
 	filesystemTimelineCoverageRecord = "coverage_error"
-	filesystemTimelineStatusRecord   = "collection_status"
 )
 
 type module struct{}
@@ -49,47 +47,42 @@ func (module) Plan() collection.ModulePlan {
 func init() { registry.Register(module{}) }
 
 type timelineStats struct {
-	filesystemEntryRecords        int
-	coverageErrorRecords          int
-	observationErrorRecords       int
-	symlinkRecords                int
-	getattrlistbulkFstatatRecords int
-	objectTypeUnavailableRecords  int
-	eventTimeFallbackRecords      int
+	entries                int
+	coverageErrors         int
+	observationErrors      int
+	symlinks               int
+	getattrlistbulkFstatat int
+	objectTypeUnavailable  int
+	eventTimeFallback      int
 }
 
-type timelineCallbackError struct{ err error }
-
-func (e timelineCallbackError) Error() string { return e.err.Error() }
-func (e timelineCallbackError) Unwrap() error { return e.err }
-
 // Stream emits each observation and coverage failure as it arrives. It does
-// not open paths, retain a catalog, or enrich the shared bulk metadata.
+// not open paths, retain a catalog, or enrich the shared bulk metadata. The
+// last record is always the collection_status record, except after a sink
+// failure.
 func (m module) Stream(
 	ctx context.Context,
 	run *collection.Run,
 	emit func(types.Record) error,
 ) error {
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	stats := &timelineStats{}
 	snapshot := collection.Snapshot{}
 	if run != nil {
 		snapshot = run.Snapshot()
 	}
+	st := collection.NewStatus(collection.StatusEnvelope{
+		Module:       filesystemTimelineModuleName,
+		Category:     filesystemTimelineCategory,
+		Hostname:     snapshot.Hostname(),
+		CollectionID: snapshot.CollectionID(),
+	}, emit)
+	stats := &timelineStats{}
+	if ctx.Err() != nil {
+		return finishTimeline(ctx, st, stats, nil)
+	}
 
 	handle, err := run.Filesystem(m.Name())
 	if err != nil {
-		statusErr := emitTimelineStatus(
-			emit,
-			snapshot,
-			collection.FilesystemSummary{},
-			stats,
-			err.Error(),
-			"",
-		)
-		return errors.Join(err, statusErr)
+		return timelineSourceFailure(ctx, st, stats, "acquire", err)
 	}
 
 	log.Debug().Msg("filesystem_timeline: starting collection")
@@ -99,25 +92,25 @@ func (m module) Stream(
 				return err
 			}
 			record, eventTimeFallback := timelineEntryRecord(snapshot, candidate)
-			if err := emit(record); err != nil {
-				return timelineCallbackError{err: err}
+			if err := st.Emit(record); err != nil {
+				return err
 			}
-			stats.filesystemEntryRecords++
+			stats.entries++
 			if candidate.ObservationError() != "" {
-				stats.observationErrorRecords++
+				stats.observationErrors++
 			}
 			if candidate.Type()&fs.ModeSymlink != 0 {
-				stats.symlinkRecords++
+				stats.symlinks++
 			}
 			metadata := candidate.Metadata()
 			if metadata.Source() == "getattrlistbulk+fstatat" {
-				stats.getattrlistbulkFstatatRecords++
+				stats.getattrlistbulkFstatat++
 			}
 			if !metadata.Has(collection.FilesystemMetadataObjectType) {
-				stats.objectTypeUnavailableRecords++
+				stats.objectTypeUnavailable++
 			}
 			if eventTimeFallback {
-				stats.eventTimeFallbackRecords++
+				stats.eventTimeFallback++
 			}
 			return nil
 		},
@@ -125,67 +118,89 @@ func (m module) Stream(
 			if err := context.Cause(ctx); err != nil {
 				return err
 			}
-			if err := emit(timelineCoverageRecord(snapshot, coverageError)); err != nil {
-				return timelineCallbackError{err: err}
+			if err := st.Emit(timelineCoverageRecord(snapshot, coverageError)); err != nil {
+				return err
 			}
-			stats.coverageErrorRecords++
+			stats.coverageErrors++
 			return nil
 		},
 	})
+	st.AddFilesystemSummary(summary)
 
-	var callbackErr timelineCallbackError
-	if errors.As(consumeErr, &callbackErr) ||
-		errors.Is(consumeErr, context.Canceled) ||
-		errors.Is(consumeErr, context.DeadlineExceeded) {
-		return consumeErr
-	}
-	if err := context.Cause(ctx); err != nil {
-		return err
+	var sinkErr *collection.SinkError
+	if errors.As(consumeErr, &sinkErr) || ctx.Err() != nil {
+		return finishTimeline(ctx, st, stats, consumeErr)
 	}
 	if consumeErr != nil {
-		statusErr := emitTimelineStatus(emit, snapshot, summary, stats, "", consumeErr.Error())
-		return errors.Join(consumeErr, statusErr)
+		return timelineSourceFailure(ctx, st, stats, "consume", consumeErr)
 	}
 
-	// Prepare and fatal walk failures are terminal summary fields rather than
-	// ordinary streamed issues. Preserve each one as durable coverage evidence
-	// before the final status.
+	// Prepare and fatal walk failures are terminal summary fields, not
+	// streamed issues. Keep each one as a coverage_error record before the
+	// status record.
 	if summary.PrepareError != "" {
-		if err := emit(timelineTerminalCoverageRecord(
+		if err := st.Emit(timelineTerminalCoverageRecord(
 			snapshot,
 			collection.FilesystemIssueRootDiscovery,
 			"",
 			summary.PrepareError,
 		)); err != nil {
-			return fmt.Errorf("emit filesystem prepare coverage error: %w", err)
+			return finishTimeline(ctx, st, stats, err)
 		}
-		stats.coverageErrorRecords++
+		stats.coverageErrors++
 	}
 	if summary.WalkError != "" {
-		if err := emit(timelineTerminalCoverageRecord(
+		if err := st.Emit(timelineTerminalCoverageRecord(
 			snapshot,
 			collection.FilesystemIssueWalk,
 			"",
 			summary.WalkError,
 		)); err != nil {
-			return fmt.Errorf("emit filesystem walk coverage error: %w", err)
+			return finishTimeline(ctx, st, stats, err)
 		}
-		stats.coverageErrorRecords++
-	}
-	if err := emitTimelineStatus(emit, snapshot, summary, stats, "", ""); err != nil {
-		return fmt.Errorf("emit collection status: %w", err)
+		stats.coverageErrors++
 	}
 
 	log.Debug().
-		Int("filesystem_entry_records", stats.filesystemEntryRecords).
-		Int("coverage_error_records", stats.coverageErrorRecords).
-		Int("observation_error_records", stats.observationErrorRecords).
-		Int("symlink_records", stats.symlinkRecords).
-		Int("getattrlistbulk_fstatat_records", stats.getattrlistbulkFstatatRecords).
-		Int("object_type_unavailable_records", stats.objectTypeUnavailableRecords).
-		Int("event_time_fallback_records", stats.eventTimeFallbackRecords).
+		Int("entries_emitted", stats.entries).
+		Int("coverage_errors", stats.coverageErrors).
+		Int("observation_errors", stats.observationErrors).
+		Int("symlinks_emitted", stats.symlinks).
+		Int("getattrlistbulk_fstatat_emitted", stats.getattrlistbulkFstatat).
+		Int("object_type_unavailable_emitted", stats.objectTypeUnavailable).
+		Int("event_time_fallback_emitted", stats.eventTimeFallback).
 		Msg("filesystem_timeline: collection complete")
-	return nil
+	return finishTimeline(ctx, st, stats, nil)
+}
+
+// timelineSourceFailure records a failed stage of the shared filesystem
+// source. st.SourceFailure writes "<stage>: <err>" to
+// source_errors["filesystem"] and emits one collection_error record. Then
+// the status record follows. The module result is the source error.
+func timelineSourceFailure(
+	ctx context.Context,
+	st *collection.Status,
+	stats *timelineStats,
+	stage string,
+	sourceErr error,
+) error {
+	log.Debug().Err(sourceErr).Str("stage", stage).Msg("filesystem_timeline: filesystem source failed")
+	if err := st.SourceFailure("filesystem", "", stage, sourceErr); err != nil {
+		return finishTimeline(ctx, st, stats, err)
+	}
+	return finishTimeline(ctx, st, stats, sourceErr)
+}
+
+// finishTimeline adds the module counters and writes the status record.
+func finishTimeline(ctx context.Context, st *collection.Status, stats *timelineStats, err error) error {
+	st.Add("entries_emitted", stats.entries)
+	st.Add("coverage_errors", stats.coverageErrors)
+	st.Add("observation_errors", stats.observationErrors)
+	st.Add("symlinks_emitted", stats.symlinks)
+	st.Add("getattrlistbulk_fstatat_emitted", stats.getattrlistbulkFstatat)
+	st.Add("object_type_unavailable_emitted", stats.objectTypeUnavailable)
+	st.Add("event_time_fallback_emitted", stats.eventTimeFallback)
+	return st.Finish(ctx, err)
 }
 
 func timelineEntryRecord(
@@ -265,70 +280,4 @@ func timelineTerminalCoverageRecord(
 		Error: errorText,
 	}, nil)
 	return timelineCoverageRecord(snapshot, coverageError)
-}
-
-func emitTimelineStatus(
-	emit func(types.Record) error,
-	snapshot collection.Snapshot,
-	summary collection.FilesystemSummary,
-	stats *timelineStats,
-	acquisitionError string,
-	consumeError string,
-) error {
-	issues := make([]map[string]any, 0, len(summary.Issues))
-	for _, issue := range summary.Issues {
-		issues = append(issues, map[string]any{
-			"kind":  issue.Kind,
-			"path":  issue.Path,
-			"error": issue.Error,
-		})
-	}
-	now := time.Now().UTC()
-	partial := acquisitionError != "" ||
-		consumeError != "" ||
-		summary.PrepareError != "" ||
-		summary.WalkError != "" ||
-		summary.IssueCount > summary.SymlinksNotFollowed ||
-		stats.coverageErrorRecords > 0 ||
-		stats.observationErrorRecords > 0
-	return emit(types.Record{
-		Module:        filesystemTimelineModuleName,
-		Category:      filesystemTimelineCategory,
-		CollectionID:  snapshot.CollectionID(),
-		Hostname:      snapshot.Hostname(),
-		Collected:     now,
-		EventTime:     now,
-		EventTimeDesc: "collection completion time",
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind":                       filesystemTimelineStatusRecord,
-			"source_roots":                      summary.Roots,
-			"source_entries":                    summary.SourceEntries,
-			"source_directories":                summary.SourceDirectories,
-			"routed_candidates":                 summary.RoutedCandidates,
-			"pruned_directories":                summary.PrunedDirectories,
-			"symlinks_not_followed":             summary.SymlinksNotFollowed,
-			"mount_boundaries_not_descended":    summary.MountBoundariesNotDescended,
-			"firmlink_duplicates_not_descended": summary.FirmlinkDuplicatesNotDescended,
-			"source_issue_count":                summary.IssueCount,
-			"source_issues":                     issues,
-			"source_issues_truncated":           summary.IssuesTruncated,
-			"queue_capacity":                    summary.QueueCapacity,
-			"backpressure_events":               summary.BackpressureEvents,
-			"backpressure_duration_ms":          summary.BackpressureDuration.Milliseconds(),
-			"prepare_error":                     summary.PrepareError,
-			"walk_error":                        summary.WalkError,
-			"acquisition_error":                 acquisitionError,
-			"consume_error":                     consumeError,
-			"filesystem_entry_records":          stats.filesystemEntryRecords,
-			"coverage_error_records":            stats.coverageErrorRecords,
-			"observation_error_records":         stats.observationErrorRecords,
-			"symlink_records":                   stats.symlinkRecords,
-			"getattrlistbulk_fstatat_records":   stats.getattrlistbulkFstatatRecords,
-			"object_type_unavailable_records":   stats.objectTypeUnavailableRecords,
-			"event_time_fallback_records":       stats.eventTimeFallbackRecords,
-			"partial":                           partial,
-		},
-	})
 }

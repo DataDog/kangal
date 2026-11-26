@@ -15,9 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"howett.net/plist"
-
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"howett.net/plist"
 )
 
 // Device identifiers and coordinates below are synthetic test data.
@@ -201,9 +202,8 @@ func TestWirelessSourceIsolation(t *testing.T) {
 		t.Error("bluetooth should still collect despite wifi failure")
 	}
 	status := requireWirelessStatus(t, recs)
-	if status.Data["source_errors"] == nil {
-		t.Error("status should summarize source_errors")
-	}
+	// The source_errors key of a file source is its path (R3).
+	requireSourceError(t, status, wifiKnownNetworksPath, "read: ")
 }
 
 // TestWirelessMalformedEntry: a top-level plist key whose value is not a network
@@ -232,7 +232,21 @@ func TestWirelessMalformedEntry(t *testing.T) {
 	if len(recordsByKind(recs, "wifi_known_network")) != 1 {
 		t.Error("valid network should still be collected alongside the malformed entry")
 	}
-	requireWirelessStatus(t, recs)
+	status := requireWirelessStatus(t, recs)
+	// The malformed_entry record keeps the raw value, so no evidence is missing.
+	if status.Data["malformed_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("malformed_emitted, partial = %v, %v; want 1, false", status.Data["malformed_emitted"], status.Data["partial"])
+	}
+	// stubBluetooth points both optional history plists at absent paths.
+	if status.Data["artifacts_excluded"] != 2 {
+		t.Errorf("artifacts_excluded = %v, want 2", status.Data["artifacts_excluded"])
+	}
+	excluded := requireRecordsByKind(t, recs, "excluded_entry", 2)
+	for i, want := range []string{airportPrefsPath, bluetoothPlistPath} {
+		if excluded[i].Data["path"] != want || excluded[i].Data["reason"] != "file does not exist" {
+			t.Errorf("excluded_entry %d = %#v, want %s", i, excluded[i].Data, want)
+		}
+	}
 }
 
 func TestWirelessBluetoothError(t *testing.T) {
@@ -246,10 +260,34 @@ func TestWirelessBluetoothError(t *testing.T) {
 	if len(recordsByKind(recs, "wifi_bssid")) != 1 {
 		t.Error("wifi should still collect despite bluetooth failure")
 	}
-	if len(recordsByKind(recs, "collection_error")) != 1 {
-		t.Error("expected 1 collection_error for bluetooth")
+	errRec := requireRecordsByKind(t, recs, "collection_error", 1)[0]
+	if errRec.Data["source"] != systemProfilerTool || errRec.Data["error"] != "run: bt failed" {
+		t.Errorf("collection_error = %#v, want the system_profiler failure", errRec.Data)
 	}
-	requireWirelessStatus(t, recs)
+	status := requireWirelessStatus(t, recs)
+	requireSourceError(t, status, systemProfilerTool, "run: bt failed")
+}
+
+// TestWirelessBluetoothErrorWithOutputParsesOutput: a system_profiler run
+// that fails but prints output is parsed. Only source_errors keeps the
+// failure (R2).
+func TestWirelessBluetoothErrorWithOutputParsesOutput(t *testing.T) {
+	writeWiFiFixture(t, oneNetworkFixture())
+	stubBluetooth(t, []byte(btFixture), errors.New("bt warned"))
+
+	recs, err := collectTestModule(t.Context(), wirelessModule{})
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if got := len(recordsByKind(recs, "bluetooth_device")); got != 2 {
+		t.Errorf("bluetooth_device records = %d, want 2: the output is parsed", got)
+	}
+	requireRecordsByKind(t, recs, "collection_error", 0)
+	status := requireWirelessStatus(t, recs)
+	requireSourceError(t, status, systemProfilerTool, "run: bt warned")
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
+	}
 }
 
 func TestWirelessCallbackErrorAborts(t *testing.T) {
@@ -258,11 +296,16 @@ func TestWirelessCallbackErrorAborts(t *testing.T) {
 	want := errors.New("callback failed")
 
 	module := wirelessModule{}
+	calls := 0
 	err := module.Stream(t.Context(), newTestCollectionRun(module), func(types.Record) error {
+		calls++
 		return want
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("Stream error = %v, want callback error %v", err, want)
+	}
+	if calls != 1 {
+		t.Fatalf("callback calls = %d, want 1: no record after a callback failure", calls)
 	}
 }
 
@@ -279,13 +322,12 @@ func TestWirelessCancellationReturnsErrorAndStatus(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Stream error = %v, want context.Canceled", err)
 	}
-	status := requireWirelessStatus(t, recs)
-	sourceErrors, ok := status.Data["source_errors"].(map[string]string)
-	if !ok {
-		t.Fatalf("source_errors = %#v, want map", status.Data["source_errors"])
+	status := requireStatus(t, recs, collection.TerminationCancelled)
+	if status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
 	}
-	if sourceErrors["context"] != context.Canceled.Error() {
-		t.Errorf("context source error = %q, want %q", sourceErrors["context"], context.Canceled.Error())
+	if status.Data["source_errors"] != nil {
+		t.Errorf("source_errors = %#v, want none: cancellation is not a source failure", status.Data["source_errors"])
 	}
 }
 
@@ -302,7 +344,11 @@ func TestWirelessWiFiDecodeErrorPreservesRaw(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	errs := requireRecordsByKind(t, recs, "collection_error", 1)
+	requireRecordsByKind(t, recs, "collection_error", 0)
+	errs := requireRecordsByKind(t, recs, "unparsed_source", 1)
+	if errs[0].Data["source"] != p || errs[0].Data["parse_error"] == "" {
+		t.Errorf("unparsed_source = %#v, want source %s and a parse_error", errs[0].Data, p)
+	}
 	gotRaw, err := base64.StdEncoding.DecodeString(errs[0].Data["raw_b64"].(string))
 	if err != nil {
 		t.Fatalf("decode raw_b64: %v", err)
@@ -317,31 +363,32 @@ func TestWirelessWiFiDecodeErrorPreservesRaw(t *testing.T) {
 		t.Errorf("raw_sha1 = %v, want %s", errs[0].Data["raw_sha1"], rawSHA1(raw))
 	}
 	if fits, err := recordFitsDatadogLimit(errs[0]); err != nil || !fits {
-		t.Fatalf("collection_error should fit final Datadog log shape: fits=%v err=%v", fits, err)
+		t.Fatalf("unparsed_source should fit final Datadog log shape: fits=%v err=%v", fits, err)
 	}
-	requireWirelessStatus(t, recs)
+	// The record keeps all the bytes, so no evidence is missing (R4).
+	status := requireWirelessStatus(t, recs)
+	if status.Data["unparsed_sources_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("unparsed_sources_emitted, partial = %v, %v; want 1, false", status.Data["unparsed_sources_emitted"], status.Data["partial"])
+	}
 }
 
-func TestWirelessBluetoothDecodeErrorPreservesEmptyRaw(t *testing.T) {
-	raw := []byte{}
+// TestWirelessBluetoothEmptyOutputIsSourceFailure: system_profiler output
+// with no bytes has no usable evidence, so the whole source failed (R2).
+func TestWirelessBluetoothEmptyOutputIsSourceFailure(t *testing.T) {
 	writeWiFiFixture(t, oneNetworkFixture())
-	stubBluetooth(t, raw, nil)
+	stubBluetooth(t, []byte{}, nil)
 
 	recs, err := collectTestModule(t.Context(), wirelessModule{})
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	errs := requireRecordsByKind(t, recs, "collection_error", 1)
-	if errs[0].Data["raw_b64"] != "" {
-		t.Errorf("raw_b64 = %#v, want empty string", errs[0].Data["raw_b64"])
+	errRec := requireRecordsByKind(t, recs, "collection_error", 1)[0]
+	if errRec.Data["source"] != systemProfilerTool || errRec.Data["error"] != "run: "+errSystemProfilerNoOutput.Error() {
+		t.Errorf("collection_error = %#v, want the no-output failure", errRec.Data)
 	}
-	if errs[0].Data["raw_length"] != 0 {
-		t.Errorf("raw_length = %#v, want 0", errs[0].Data["raw_length"])
-	}
-	if errs[0].Data["raw_sha1"] != rawSHA1(raw) {
-		t.Errorf("raw_sha1 = %v, want %s", errs[0].Data["raw_sha1"], rawSHA1(raw))
-	}
-	requireWirelessStatus(t, recs)
+	requireRecordsByKind(t, recs, "unparsed_source", 0)
+	status := requireWirelessStatus(t, recs)
+	requireSourceError(t, status, systemProfilerTool, errSystemProfilerNoOutput.Error())
 }
 
 func TestWirelessWiFiDecodeErrorChunksRawAboveDatadogLimit(t *testing.T) {
@@ -357,9 +404,10 @@ func TestWirelessWiFiDecodeErrorChunksRawAboveDatadogLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	errs := requireRecordsByKind(t, recs, "collection_error", 1)
+	requireRecordsByKind(t, recs, "collection_error", 0)
+	errs := requireRecordsByKind(t, recs, "unparsed_source", 1)
 	if _, ok := errs[0].Data["raw_b64"]; ok {
-		t.Fatal("collection_error should omit raw_b64 when the full record exceeds the Datadog limit")
+		t.Fatal("unparsed_source should omit raw_b64 when the full record exceeds the Datadog limit")
 	}
 	chunkCount, ok := errs[0].Data["raw_chunk_count"].(int)
 	if !ok || chunkCount <= 1 {
@@ -368,7 +416,7 @@ func TestWirelessWiFiDecodeErrorChunksRawAboveDatadogLimit(t *testing.T) {
 	if fits, err := recordFitsDatadogLimit(errs[0]); err != nil || !fits {
 		t.Fatalf("chunk parent should fit final Datadog log shape: fits=%v err=%v", fits, err)
 	}
-	chunks := requireRecordsByKind(t, recs, "collection_error_raw_chunk", chunkCount)
+	chunks := requireRecordsByKind(t, recs, "unparsed_source_chunk", chunkCount)
 	reassembled := make([]byte, 0, len(raw))
 	for i, chunk := range chunks {
 		if chunk.Data["raw_chunk_index"] != i {
@@ -526,4 +574,16 @@ func TestWirelessBluetoothKeyAbsent(t *testing.T) {
 		t.Error("no bluetooth_device records expected when key is absent")
 	}
 	requireWirelessStatus(t, recs)
+}
+
+func TestStatusContractWirelessDevices(t *testing.T) {
+	writeWiFiFixture(t, map[string]any{})
+	stubBluetooth(t, []byte(`{"SPBluetoothDataType":[]}`), nil)
+	m := wirelessModule{}
+	t.Run("completed", func(t *testing.T) {
+		statustest.Completed(t, "wireless_devices", m, newTestCollectionRun(m))
+	})
+	t.Run("sink failure", func(t *testing.T) {
+		statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+	})
 }

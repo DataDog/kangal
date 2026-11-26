@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 )
@@ -67,7 +68,7 @@ func readDirectoryReport(ctx context.Context) map[string]any {
 func collectDirectoryReport(ctx context.Context, command directoryReportCommand) map[string]any {
 	const path = "/usr/bin/odutil"
 	started := time.Now().UTC()
-	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_metadata": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "partial": false, "errors": []string{}}
+	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_file": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
 	defer func() { data["finished_at"] = time.Now().UTC().Format(time.RFC3339Nano) }()
 	observed, err := openPluginPath(ctx, path, false)
 	if err != nil {
@@ -81,7 +82,7 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 		directoryReportError(data, err)
 		return data
 	}
-	data["command_metadata"] = pluginMetadata(identity)
+	data["command_file"] = pluginFileObject(path, collection.FileSourceFstat, identity, "", nil)
 	if identity.Mode&unix.S_IFMT != unix.S_IFREG || identity.UID != 0 || identity.Mode&0022 != 0 || identity.Mode&0111 == 0 {
 		directoryReportError(data, errors.New("odutil is not a root-owned non-writable executable regular file"))
 		return data
@@ -99,7 +100,7 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 	stderr := &directoryReportStream{budget: budget, digest: sha1.New()} // #nosec G401 -- Forensic correlation hash, not authenticity.
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	log.Debug().Str("module", directoryPluginsName).Str("source_path", path).Msg("reading current loaded module report")
+	log.Debug().Str("module", directoryPluginsName).Str("source_path", path).Msg(directoryPluginsName + ": reading current loaded module report")
 	err = command(callCtx, stdout, stderr)
 	interrupted := callCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)
 	data["stdout"], data["stderr"] = stdout.evidence(!interrupted), stderr.evidence(!interrupted)
@@ -124,7 +125,7 @@ func directoryReportError(data map[string]any, err error) {
 	if err == nil {
 		return
 	}
-	data["partial"] = true
+	data["evidence_partial"] = true
 	data["errors"] = append(data["errors"].([]string), err.Error())
-	log.Debug().Err(err).Str("module", directoryPluginsName).Str("source_path", "/usr/bin/odutil").Msg("loaded module report evidence is partial")
+	log.Debug().Err(err).Str("module", directoryPluginsName).Str("source_path", "/usr/bin/odutil").Msg(directoryPluginsName + ": loaded module report evidence is partial")
 }

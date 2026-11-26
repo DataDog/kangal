@@ -6,20 +6,26 @@
 package system
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
-
-	"github.com/google/uuid"
-	"howett.net/plist"
+	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/google/uuid"
+	"howett.net/plist"
 )
 
 func TestEnrichBTMLoginItemSigningKeepsDiscoveredAppSemantics(t *testing.T) {
@@ -204,7 +210,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -260,18 +266,20 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	if got, ok := rec.Data["source_home"].(string); !ok || got != home {
 		t.Errorf("source_home = %#v, want %q", rec.Data["source_home"], home)
 	}
+	assertRecordFileObject(t, "item", rec.Data, "file", btmFixturePath(home), "sha1")
 }
 
 func TestBTMLoginItemsMissingArtifact(t *testing.T) {
 	home := t.TempDir()
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect should not fail: %v", err)
 	}
-	if len(recs) != 0 {
-		t.Fatalf("expected 0 records, got %d", len(recs))
+	// An absent store is excluded by design (R6): one excluded_entry record.
+	if len(recs) != 1 || recs[0].Data["record_kind"] != "excluded_entry" || recs[0].Data["path"] != btmFixturePath(home) {
+		t.Fatalf("records = %v, want one excluded_entry for %s", recs, btmFixturePath(home))
 	}
 }
 
@@ -282,7 +290,7 @@ func TestBTMLoginItemsEmitsRecords(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -311,7 +319,7 @@ func TestBTMLoginItemsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := collectSystemTestModule(ctx, btmLoginItemsModule{}, nil)
+	_, err := collectBTM(t, ctx)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context canceled, got %v", err)
 	}
@@ -353,7 +361,7 @@ func TestBTMLoginItemsUserElection(t *testing.T) {
 				t.Fatalf("write fixture: %v", err)
 			}
 			setBTMLegacyHomeFixture(t, home)
-			recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+			recs, err := collectBTM(t, t.Context())
 			if err != nil {
 				t.Fatalf("collect: %v", err)
 			}
@@ -401,7 +409,7 @@ func TestBTMLoginItemsParseErrorRecord(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect corrupt fixture: %v", err)
 	}
@@ -416,6 +424,78 @@ func TestBTMLoginItemsParseErrorRecord(t *testing.T) {
 	}
 }
 
+// A store that the run cannot access (lstat) or read is a failed source.
+// Its collection_error record keeps the account, source_type, source_home
+// and btm_store_version of the store, and the file metadata when lstat
+// worked (R10).
+func TestBTMLoginItemsStoreFailureKeepsTarget(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not constrain root")
+	}
+	denied, unreadable := t.TempDir(), t.TempDir()
+	deniedPath := btmFixturePath(denied)
+	unreadablePath := btmFixturePath(unreadable)
+	for _, path := range []string{deniedPath, unreadablePath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(unreadablePath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	deniedDir := filepath.Dir(deniedPath)
+	if err := os.Chmod(deniedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(deniedDir, 0o755)
+		_ = os.Chmod(unreadablePath, 0o644)
+	})
+	setBTMLoginItemTargets(t,
+		btmLoginItemTarget{Home: denied, BTMPath: deniedPath, Username: "alice", Kind: btmLoginItemSourceBTMUserFile, StoreVersion: "v4"},
+		btmLoginItemTarget{Home: unreadable, BTMPath: unreadablePath, Username: "bob", Kind: btmLoginItemSourceBTMUserFile},
+	)
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]types.Record{}
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ErrorRecordKind {
+			got[rec.SourcePath] = rec
+		}
+	}
+	for _, tc := range []struct {
+		path, home, user, stage, version string
+		wantFile                         bool
+	}{
+		{path: deniedPath, home: denied, user: "alice", stage: "lstat: ", version: "v4"},
+		{path: unreadablePath, home: unreadable, user: "bob", stage: "read: ", wantFile: true},
+	} {
+		rec, ok := got[tc.path]
+		if !ok {
+			t.Errorf("no collection_error record for %s in %#v", tc.path, recs)
+			continue
+		}
+		if text, _ := rec.Data["error"].(string); !strings.HasPrefix(text, tc.stage) {
+			t.Errorf("%s error = %q, want the %q stage", tc.path, text, tc.stage)
+		}
+		if rec.Username != tc.user || rec.Data["source_home"] != tc.home || rec.Data["source_type"] != string(btmLoginItemSourceBTMUserFile) {
+			t.Errorf("%s record = %s %#v, want user %s, source_home %s and source_type", tc.path, rec.Username, rec.Data, tc.user, tc.home)
+		}
+		if version, _ := rec.Data["btm_store_version"].(string); version != tc.version {
+			t.Errorf("%s btm_store_version = %q, want %q", tc.path, version, tc.version)
+		}
+		if _, ok := rec.Data["file"].(map[string]any); ok != tc.wantFile {
+			t.Errorf("%s file = %#v, want present %v", tc.path, rec.Data["file"], tc.wantFile)
+		}
+	}
+}
+
 func TestBTMLoginItemsMissingObjectsRecord(t *testing.T) {
 	home := t.TempDir()
 	if err := writeBTMDocument(home, map[string]any{
@@ -427,7 +507,7 @@ func TestBTMLoginItemsMissingObjectsRecord(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect missing objects fixture: %v", err)
 	}
@@ -449,7 +529,7 @@ func TestBTMLoginItemsUnreconciledObjects(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect unreconciled fixture: %v", err)
 	}
@@ -500,7 +580,7 @@ func TestBTMLoginItemsNonUIDInternalItemReference(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect non-uid fixture: %v", err)
 	}
@@ -536,7 +616,7 @@ func TestBTMLoginItemsDanglingInternalReference(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect dangling fixture: %v", err)
 	}
@@ -676,12 +756,12 @@ func TestBTMSystemStoreCollect(t *testing.T) {
 
 	// Stub the dscl-backed username resolver so the test is hermetic.
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{userUUID: "alice"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -748,12 +828,12 @@ func TestBTMSystemStoreDisabledAndScope(t *testing.T) {
 	}
 	setBTMSystemStoreFixtures(t, dir)
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{rootUUID: "root"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{rootUUID: "root"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -786,12 +866,12 @@ func TestBTMSystemStoreSurfacesNonObjectBucketMember(t *testing.T) {
 	}
 	setBTMSystemStoreFixtures(t, dir)
 	origResolver := btmUserNameResolver
-	btmUserNameResolver = func(context.Context) map[string]string {
-		return map[string]string{userUUID: "alice"}
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
 	}
 	defer func() { btmUserNameResolver = origResolver }()
 
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
@@ -988,9 +1068,9 @@ func writeFixtureModernBTM(dir, userUUID string, disposition, itemType int64, ex
 	return f.Close()
 }
 
-// btm_login_items has no status record: each failed discovery source (dscl,
-// /Users) is still one collection_error record (OUT-7). A cancelled run
-// returns its cause, never a dscl failure.
+// Each failed discovery source (dscl, /Users) is one collection_error
+// record (OUT-7) and one source_errors entry. A cancelled run returns its
+// cause, never a dscl failure.
 func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 	original := btmLoginItemTargetsResolver
 	t.Cleanup(func() { btmLoginItemTargetsResolver = original })
@@ -1001,17 +1081,23 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 			{Home: "/Users", Reason: "users_dir_unreadable", ParseError: "permission denied"},
 		}
 	}
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, status, err := collectBTMWithStatus(t, t.Context())
 	if err != nil {
 		t.Fatalf("collect: %v", err)
+	}
+	if want := map[string]string{"dscl": "exec: exit status 1", "/Users": "list: permission denied"}; !reflect.DeepEqual(status.Data["source_errors"], want) {
+		t.Errorf("status source_errors = %v, want %v", status.Data["source_errors"], want)
+	}
+	if status.Data["accounts_excluded"] != 1 {
+		t.Errorf("status accounts_excluded = %v, want 1", status.Data["accounts_excluded"])
 	}
 	var got []map[string]any
 	for _, rec := range recs {
 		got = append(got, rec.Data)
 	}
 	want := []map[string]any{
-		{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "permission denied"},
-		{"record_kind": "collection_error", "source": "dscl", "kind": "exec", "error": "exit status 1"},
+		{"record_kind": "collection_error", "source": "/Users", "path": "/Users", "error": "list: permission denied"},
+		{"record_kind": "collection_error", "source": "dscl", "error": "exec: exit status 1"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("records = %v, want %v", got, want)
@@ -1023,7 +1109,7 @@ func TestBTMLoginItemsSurfacesDsclFailure(t *testing.T) {
 		cancel(cause) // cancelled while dscl runs
 		return nil, []dsclDiscoveryIssue{{Reason: "dscl_exec_failed", ParseError: "signal: killed"}}
 	}
-	recs, err = collectSystemTestModule(ctx, btmLoginItemsModule{}, nil)
+	recs, err = collectBTM(t, ctx)
 	if !errors.Is(err, cause) || len(recs) != 0 {
 		t.Fatalf("cancelled collect = %+v, %v; want no record and the cause", recs, err)
 	}
@@ -1057,7 +1143,7 @@ func TestBTMLoginItemsHomeAttribution(t *testing.T) {
 		t.Fatalf("writeFixtureBTM: %v", err)
 	}
 	setBTMLoginItemTargets(t, btmLoginItemTarget{Home: departed, BTMPath: filepath.Join(departed, btmLoginItemsRelPath), Kind: btmLoginItemSourceBTMUserFile})
-	recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+	recs, err := collectBTM(t, t.Context())
 	if err != nil || len(recs) == 0 {
 		t.Fatalf("collect: %v, %d records", err, len(recs))
 	}
@@ -1065,5 +1151,479 @@ func TestBTMLoginItemsHomeAttribution(t *testing.T) {
 		if rec.Username != "" {
 			t.Errorf("record %q Username = %q, want empty for a home with no account", rec.SourcePath, rec.Username)
 		}
+	}
+}
+
+// assertBTMUnreadStoreRecord checks that recs is one file record for path
+// with the Lstat metadata, evidence_partial and no store content (R18).
+func assertBTMUnreadStoreRecord(t *testing.T, recs []types.Record, path, wantIssue string) {
+	t.Helper()
+	if len(recs) != 1 {
+		t.Fatalf("records = %#v, want one file record", recs)
+	}
+	data := recs[0].Data
+	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
+		t.Fatalf("record = %#v, want a file record for %s", data, path)
+	}
+	// A symbolic link is not followed by design: its metadata is the
+	// evidence, so the record is complete, as in tal_apps_relaunch.
+	if wantPartial := wantIssue != "symbolic_link"; data["evidence_partial"] != wantPartial && (wantPartial || data["evidence_partial"] != nil) {
+		t.Errorf("evidence_partial = %#v, want %v", data["evidence_partial"], wantPartial)
+	}
+	if _, ok := data["file"].(map[string]any); !ok {
+		t.Errorf("file = %#v, want the Lstat metadata", data["file"])
+	}
+	if text, _ := data["read_error"].(string); text == "" {
+		t.Errorf("read_error = %#v, want the reason", data["read_error"])
+	}
+	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s = present, want absent (no content read)", key)
+		}
+	}
+	issues, _ := data["integrity_issues"].([]string)
+	if wantIssue == "" {
+		if len(issues) != 0 {
+			t.Errorf("integrity_issues = %#v, want absent", issues)
+		}
+	} else if !slices.Contains(issues, wantIssue) {
+		t.Errorf("integrity_issues = %#v, want %q", issues, wantIssue)
+	}
+}
+
+// collectBTMWithTimeout runs the module and fails the test when the run
+// does not finish, for example when a read blocks on a FIFO.
+func collectBTMWithTimeout(t *testing.T) ([]types.Record, types.Record) {
+	t.Helper()
+	type result struct {
+		recs []types.Record
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		recs, err := collectSystemTestModule(t.Context(), btmLoginItemsModule{}, nil)
+		done <- result{recs, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("collect: %v", res.err)
+		}
+		if verr := statustest.Validate(res.recs); verr != nil {
+			t.Fatalf("status record: %v", verr)
+		}
+		return res.recs[:len(res.recs)-1], res.recs[len(res.recs)-1]
+	case <-time.After(10 * time.Second):
+		t.Fatal("collect did not finish: the store read blocked")
+		return nil, types.Record{}
+	}
+}
+
+// A per-user store that is a symbolic link to another store is not
+// followed (R18): the file record keeps the link metadata only.
+func TestBTMLoginItemsSymlinkStoreNotFollowed(t *testing.T) {
+	other := t.TempDir()
+	if err := writeFixtureBTM(other); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(btmFixturePath(other), path); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, status := collectBTMWithTimeout(t)
+	assertBTMUnreadStoreRecord(t, recs, path, "symbolic_link")
+	// The link counts in symlinks_excluded. It is not an issue and does not
+	// set partial.
+	if status.Data["partial"] != false || status.Data["symlinks_excluded"] != 1 || status.Data["source_issue_count"] != 0 {
+		t.Errorf("status = %#v, want partial false, symlinks_excluded 1 and no issue", status.Data)
+	}
+	if _, ok := status.Data["source_errors"]; ok {
+		t.Errorf("source_errors = %#v, want absent", status.Data["source_errors"])
+	}
+}
+
+// A per-user store that is a FIFO is not read (R18): the read does not
+// block, and the file record keeps the metadata only.
+func TestBTMLoginItemsFIFOStoreNotRead(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, _ := collectBTMWithTimeout(t)
+	assertBTMUnreadStoreRecord(t, recs, path, "non_regular_file")
+}
+
+// A per-user store above the BOUNDS limit keeps a prefix of the limit size
+// on its file record (never drop data), with evidence_partial (R11).
+func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := []byte("bplist00 oversize store prefix")
+	if _, err := f.Write(head); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxPlistFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	// The byte after the limit must not reach the record.
+	if _, err := f.WriteAt([]byte{0xff}, maxPlistFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, status := collectBTMWithTimeout(t)
+	if len(recs) != 1 {
+		t.Fatalf("records = %#v, want one file record", recs)
+	}
+	data := recs[0].Data
+	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
+		t.Fatalf("record = %#v, want a file record for %s", data, path)
+	}
+	if data["evidence_partial"] != true {
+		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	}
+	if text, _ := data["skip_reason"].(string); text == "" {
+		t.Errorf("skip_reason = %#v, want the reason", data["skip_reason"])
+	}
+	if data["raw_btm_truncated"] != true {
+		t.Errorf("raw_btm_truncated = %#v, want true", data["raw_btm_truncated"])
+	}
+	if data["raw_btm_original_size"] != int64(maxPlistFileBytes+1) {
+		t.Errorf("raw_btm_original_size = %#v, want %d", data["raw_btm_original_size"], maxPlistFileBytes+1)
+	}
+	encoded, _ := data["raw_btm_prefix_base64"].(string)
+	prefix, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode raw_btm_prefix_base64: %v", err)
+	}
+	if len(prefix) != maxPlistFileBytes {
+		t.Fatalf("prefix length = %d, want %d", len(prefix), maxPlistFileBytes)
+	}
+	if !bytes.HasPrefix(prefix, head) {
+		t.Errorf("prefix does not start with the store bytes")
+	}
+	if data["raw_btm_prefix_sha1"] != sha1Sum(prefix) {
+		t.Errorf("raw_btm_prefix_sha1 = %#v, want the SHA-1 of the prefix", data["raw_btm_prefix_sha1"])
+	}
+	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error", "integrity_issues", "read_error"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s = present, want absent", key)
+		}
+	}
+	if status.Data["partial"] != true {
+		t.Errorf("status partial = %#v, want true", status.Data["partial"])
+	}
+}
+
+// writeBTMStoreFixture writes data to a store file and returns its path and
+// its Lstat baseline.
+func writeBTMStoreFixture(t *testing.T, name string, data []byte) (string, os.FileInfo) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, fi
+}
+
+// A stale Lstat baseline of another file gives opened_file_mismatch.
+func TestReadBTMStoreOpenedFileMismatch(t *testing.T) {
+	path, _ := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	_, other := writeBTMStoreFixture(t, "other.btm", []byte("bplist00"))
+	_, err := readBTMStore(path, other)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+	}
+}
+
+// An empty home gives one completed status record. A sink failure on the
+// status record stops the run with that error.
+func TestStatusContractBTMLoginItems(t *testing.T) {
+	setBTMLegacyHomeFixture(t, t.TempDir())
+	statustest.Completed(t, "btm_login_items", btmLoginItemsModule{}, newSystemTestRun(btmLoginItemsModule{}, nil))
+	statustest.SinkFailure(t, btmLoginItemsModule{}, newSystemTestRun(btmLoginItemsModule{}, nil), 1)
+}
+
+// collectBTM runs the module, checks its status record and returns the
+// records before the status record.
+func collectBTM(t *testing.T, ctx context.Context) ([]types.Record, error) {
+	t.Helper()
+	recs, _, err := collectBTMWithStatus(t, ctx)
+	return recs, err
+}
+
+// collectBTMWithStatus runs the module, checks its status record and
+// returns the records before the status record and the status record.
+func collectBTMWithStatus(t *testing.T, ctx context.Context) ([]types.Record, types.Record, error) {
+	t.Helper()
+	recs, err := collectSystemTestModule(ctx, btmLoginItemsModule{}, nil)
+	if verr := statustest.Validate(recs); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	return recs[:len(recs)-1], recs[len(recs)-1], err
+}
+
+// The status record counts the stores and the records. An absent store is
+// excluded (an excluded_entry record, R6). A store that does not parse keeps
+// its raw bytes in the file record, so it counts in stores_unparsed_count
+// and adds no issue (R4). A failed GeneratedUID lookup is enrichment.
+func TestBTMLoginItemsStatusCounters(t *testing.T) {
+	absent, corrupt := t.TempDir(), t.TempDir()
+	corruptPath := btmFixturePath(corrupt)
+	if err := os.MkdirAll(filepath.Dir(corruptPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corruptPath, []byte("not a plist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	if err := writeFixtureModernBTM(store, "00000000-0000-4000-8000-000000000105", 3, 2); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(store, "BackgroundItems-v*.btm"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("system store fixture = %v, %v", matches, err)
+	}
+	setBTMLoginItemTargets(t,
+		btmLoginItemTarget{Home: absent, BTMPath: btmFixturePath(absent), Kind: btmLoginItemSourceBTMUserFile},
+		btmLoginItemTarget{Home: corrupt, BTMPath: corruptPath, Kind: btmLoginItemSourceBTMUserFile},
+		btmLoginItemTarget{BTMPath: matches[0], Kind: btmLoginItemSourceBTMSystemStore, StoreVersion: btmStoreVersionFromPath(matches[0])},
+	)
+	original := btmUserNameResolver
+	t.Cleanup(func() { btmUserNameResolver = original })
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return nil, errors.New("exit status 1")
+	}
+
+	recs, status, err := collectBTMWithStatus(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	want := map[string]any{
+		"stores_count": 3, "stores_excluded": 1, "stores_unparsed_count": 1,
+		"items_emitted": 1, "files_emitted": 1, "containers_emitted": 0, "unresolved_references_emitted": 0,
+		"partial": false, "termination": "completed",
+	}
+	for key, value := range want {
+		if status.Data[key] != value {
+			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
+		}
+	}
+	wantText := "dscl list GeneratedUID: exit status 1"
+	if _, present := status.Data["source_errors"]; present {
+		t.Errorf("source_errors = %v, want none for enrichment", status.Data["source_errors"])
+	}
+	wantIssues := []map[string]any{{"kind": "enrichment", "path": "", "error": wantText}}
+	if !reflect.DeepEqual(status.Data["source_issues"], wantIssues) {
+		t.Errorf("source_issues = %v, want %v", status.Data["source_issues"], wantIssues)
+	}
+	var errorRecords, excludedRecords int
+	for _, rec := range recs {
+		switch rec.Data["record_kind"] {
+		case "collection_error":
+			errorRecords++
+		case "excluded_entry":
+			excludedRecords++
+			if rec.Data["path"] != btmFixturePath(absent) {
+				t.Errorf("excluded_entry = %v, want the absent store", rec.Data)
+			}
+		case btmLoginItemKindFile:
+			if rec.SourcePath == corruptPath && (rec.Data["raw_btm_base64"] == nil || rec.Data["evidence_partial"] != nil) {
+				t.Errorf("corrupt store record = %v, want raw_btm_base64 and no evidence_partial", rec.Data)
+			}
+		}
+	}
+	if errorRecords != 0 || excludedRecords != 1 {
+		t.Errorf("collection_error records = %d, excluded_entry records = %d, want 0 and 1", errorRecords, excludedRecords)
+	}
+}
+
+// A store that becomes a symbolic link after the caller's Lstat is not a
+// link by design. It gives opened_file_mismatch, so the record keeps
+// evidence_partial (R18).
+func TestReadBTMStoreSymlinkAfterLstatIsMismatch(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	target, _ := writeBTMStoreFixture(t, "target.btm", []byte("bplist00"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readBTMStore(path, baseline)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+	}
+	if raw != nil {
+		t.Fatalf("readBTMStore() raw = %q, want nil", raw)
+	}
+	rec := buildBTMUnreadStoreRecord(btmLoginItemTarget{BTMPath: path}, fileMetadata{}, time.Time{}, "", notRead)
+	if rec.Data["evidence_partial"] != true {
+		t.Fatalf("evidence_partial = %v, want true", rec.Data["evidence_partial"])
+	}
+}
+
+// A read error after some bytes keeps those bytes on the failed source
+// (R16). The error is still a read failure.
+func TestCheckBTMStoreReadKeepsPrefixOnReadError(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	prefix := []byte("bplist")
+	_, err := checkBTMStoreRead(path, baseline, prefix, baseline, &os.PathError{Op: "read", Path: path, Err: syscall.EIO})
+	var readErr *btmStoreReadError
+	if !errors.As(err, &readErr) || !bytes.Equal(readErr.Prefix, prefix) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("checkBTMStoreRead() error = %#v, want *btmStoreReadError with the prefix and EIO", err)
+	}
+	failure := btmStoreFailure(btmLoginItemTarget{BTMPath: path}, "read", err, nil)
+	if got := failure.Fields["raw_btm_prefix_base64"]; got != base64.StdEncoding.EncodeToString(prefix) {
+		t.Fatalf("raw_btm_prefix_base64 = %v", got)
+	}
+	if got := failure.Fields["raw_btm_prefix_sha1"]; got != sha1Sum(prefix) {
+		t.Fatalf("raw_btm_prefix_sha1 = %v", got)
+	}
+	if failure.Fields["raw_btm_truncated"] != true {
+		t.Fatalf("raw_btm_truncated = %v, want true", failure.Fields["raw_btm_truncated"])
+	}
+}
+
+// A store that changes after the caller's Lstat is mapped to an integrity
+// result, not followed and not a plain read failure (R18, BOUNDS).
+func TestReadBTMStoreChangeAfterLstat(t *testing.T) {
+	t.Run("fifo", func(t *testing.T) {
+		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The FIFO is a replacement of the file of the baseline.
+		_, err := readBTMStore(path, baseline)
+		var notRead *btmStoreNotReadError
+		if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+			t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
+		}
+	})
+	t.Run("growth past the limit", func(t *testing.T) {
+		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+		if err := os.WriteFile(path, bytes.Repeat([]byte{'a'}, maxPlistFileBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readBTMStore(path, baseline)
+		var oversize *btmStoreOversizeError
+		if !errors.As(err, &oversize) {
+			t.Fatalf("readBTMStore() error = %v, want *btmStoreOversizeError", err)
+		}
+		if len(oversize.Prefix) != maxPlistFileBytes || oversize.OriginalSize <= maxPlistFileBytes {
+			t.Fatalf("prefix = %d bytes, original size = %d", len(oversize.Prefix), oversize.OriginalSize)
+		}
+	})
+}
+
+// A read that failed on a file that is not the file of the baseline keeps
+// no prefix: it is opened_file_mismatch (R16, R18).
+func TestCheckBTMStoreReadMismatchOnReadError(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	_, other := writeBTMStoreFixture(t, "other.btm", []byte("bplist00"))
+	raw, err := checkBTMStoreRead(path, baseline, []byte("bplist"), other, &os.PathError{Op: "read", Path: path, Err: syscall.EIO})
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" || raw != nil {
+		t.Fatalf("checkBTMStoreRead() = %q, %v, want opened_file_mismatch with no bytes", raw, err)
+	}
+}
+
+// A symbolic link that changes during the Readlink of the open is
+// opened_file_mismatch, not a plain read failure.
+func TestCheckBTMStoreReadLinkChangedIsMismatch(t *testing.T) {
+	path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
+	changed := &os.PathError{Op: "readlink", Path: path, Err: safefile.ErrLinkChanged}
+	_, err := checkBTMStoreRead(path, baseline, nil, nil, changed)
+	var notRead *btmStoreNotReadError
+	if !errors.As(err, &notRead) || notRead.Issue != "opened_file_mismatch" {
+		t.Fatalf("checkBTMStoreRead() error = %v, want opened_file_mismatch", err)
+	}
+}
+
+// A symbolic link store that another link replaces after the Lstat does not
+// give the target of the new link. The file record is opened_file_mismatch.
+func TestBTMStoreSymlinkReplacedAfterLstat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "BackgroundItems-v4.btm")
+	if err := os.Symlink("first", path); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("second", path); err != nil {
+		t.Fatal(err)
+	}
+	meta := buildFileMetadata(path, baseline)
+	if meta.Symlink != "" {
+		t.Fatalf("buildFileMetadata() symlink target = %q, want none for a replaced link", meta.Symlink)
+	}
+
+	meta, raw, readErr := readBTMStoreWithMetadata(path, baseline)
+	var notRead *btmStoreNotReadError
+	if !errors.As(readErr, &notRead) || notRead.Issue != "opened_file_mismatch" || meta.Symlink != "" || raw != nil {
+		t.Fatalf("readBTMStoreWithMetadata() = %+v, %q, %v, want opened_file_mismatch and no target", meta, raw, readErr)
+	}
+
+}
+
+// A store that Kangal read in full gets its SHA-1 in the file object, so a
+// search on file.sha1 finds it as in other modules. A store that was not
+// read gets no sha1.
+func TestReadBTMStoreWithMetadataSetsFileSHA1(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "BackgroundItems-v4.btm")
+	content := []byte("btm store content")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, raw, err := readBTMStoreWithMetadata(path, fi)
+	if err != nil {
+		t.Fatalf("readBTMStoreWithMetadata: %v", err)
+	}
+	if string(raw) != string(content) {
+		t.Fatalf("raw = %q, want %q", raw, content)
+	}
+	if got, want := meta.toMap()["sha1"], sha1Sum(content); got != want {
+		t.Errorf("file.sha1 = %v, want %s", got, want)
 	}
 }

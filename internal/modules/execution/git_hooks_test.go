@@ -21,10 +21,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 // parseLastCoreHooksPathFromBytes is test-only scaffolding: production parses config via the streaming
@@ -103,6 +103,8 @@ func TestGitHooksPlan(t *testing.T) {
 }
 
 func TestGitHooksStreamRequiresSharedFilesystemHandle(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	plans, err := collection.WithModulePlans(map[string]collection.ModulePlan{
 		gitHooksModuleName: (gitHooksModule{}).Plan(),
 	})
@@ -121,15 +123,22 @@ func TestGitHooksStreamRequiresSharedFilesystemHandle(t *testing.T) {
 	if err == nil {
 		t.Fatal("Stream() error = nil, want unavailable shared-filesystem error")
 	}
-	if len(records) != 1 {
-		t.Fatalf("Stream() records = %d, want one acquisition status", len(records))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
 	}
-	status := records[0]
-	if status.Data["record_kind"] != "collection_status" || status.Data["partial"] != true {
-		t.Fatalf("status = %v, want partial collection_status", status.Data)
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind {
+		t.Fatalf("Stream() records = %#v, want one collection_error and the status", records)
 	}
-	if acquisitionError, _ := status.Data["acquisition_error"].(string); acquisitionError == "" {
-		t.Fatalf("acquisition_error is empty: %v", status.Data)
+	status := records[1]
+	if status.Data["termination"] != collection.TerminationFailed || status.Data["partial"] != true {
+		t.Fatalf("status = %v, want a failed partial collection_status", status.Data)
+	}
+	sourceErrors, _ := status.Data["source_errors"].(map[string]string)
+	if !strings.HasPrefix(sourceErrors["filesystem"], "acquire: ") {
+		t.Fatalf("source_errors = %v, want the acquire error", status.Data["source_errors"])
+	}
+	if got := status.Data["default_git_install"]; got != gitHooksInstallAppleCLT {
+		t.Fatalf("default_git_install = %v, want %q on the failure status record", got, gitHooksInstallAppleCLT)
 	}
 }
 
@@ -157,32 +166,34 @@ func TestGitHooksStatusReportsParserFailures(t *testing.T) {
 	stats.observeEmittedRecord(types.Record{Data: map[string]any{
 		"record_kind":     "hook",
 		"repository_path": "/repo",
-		"file": map[string]any{
-			"symlink_read_error": "cannot read link text",
+		"entry_file": map[string]any{
+			"symlink_target_error": "cannot read link text",
 		},
 	}})
 
 	var status types.Record
-	if err := emitGitHooksStatus(func(record types.Record) error {
+	st := collection.NewStatus(collection.StatusEnvelope{Module: gitHooksModuleName, Category: gitHooksCategory}, func(record types.Record) error {
 		status = record
 		return nil
-	}, "test-host", collection.FilesystemSummary{}, stats, ""); err != nil {
+	})
+	addGitHooksStatus(st, stats)
+	if err := st.Finish(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]any{
-		"evidence_records":              4,
-		"repository_records":            1,
-		"hook_records":                  3,
-		"parser_error_count":            15,
-		"hook_read_errors":              2,
-		"hook_directory_errors":         3,
-		"modules_walk_errors":           4,
-		"config_truncated_repositories": 1,
-		"config_error_repositories":     1,
-		"commondir_errors":              1,
-		"shared_hook_read_errors":       2,
-		"hook_symlink_read_errors":      1,
-		"partial":                       true,
+		"evidence_emitted":         4,
+		"repositories_emitted":     1,
+		"hooks_emitted":            3,
+		"parser_errors":            15,
+		"hook_read_errors":         2,
+		"hook_directory_errors":    3,
+		"modules_walk_errors":      4,
+		"config_truncated_skipped": 1,
+		"config_errors":            1,
+		"commondir_errors":         1,
+		"shared_hook_read_errors":  2,
+		"hook_symlink_read_errors": 1,
+		"partial":                  true,
 	} {
 		if got := status.Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -240,7 +251,7 @@ func TestGitHooksStreamPreservesRepositoryObservationAndSourceStatus(t *testing.
 	status := findRecordByType(t, records, "collection_status")
 	for key, want := range map[string]any{
 		"source_entries": 9, "source_directories": 4, "routed_candidates": 1,
-		"candidates_processed": 1, "repository_records": 1, "hook_records": 1,
+		"candidates_count": 1, "repositories_emitted": 1, "hooks_emitted": 1,
 		"observation_errors": 1, "source_issue_count": 1, "partial": true,
 	} {
 		if got := status.Data[key]; got != want {
@@ -250,6 +261,8 @@ func TestGitHooksStreamPreservesRepositoryObservationAndSourceStatus(t *testing.
 }
 
 func TestGitHooksStreamPreservesResolveErrorObservationAndCounts(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	root := filepath.Join(t.TempDir(), "scan")
 	workTree := filepath.Join(root, "repo")
 	if err := os.MkdirAll(workTree, 0o755); err != nil {
@@ -297,14 +310,14 @@ func TestGitHooksStreamPreservesResolveErrorObservationAndCounts(t *testing.T) {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))
 	}
 	for key, want := range map[string]any{
-		"candidates_processed":   1,
-		"evidence_records":       1,
-		"repository_records":     0,
-		"hook_records":           0,
-		"resolve_error_records":  1,
-		"observation_errors":     1,
-		"duplicate_repositories": 0,
-		"partial":                true,
+		"candidates_count":                1,
+		"evidence_emitted":                1,
+		"repositories_emitted":            0,
+		"hooks_emitted":                   0,
+		"resolve_errors":                  1,
+		"observation_errors":              1,
+		"duplicate_repositories_excluded": 0,
+		"partial":                         true,
 	} {
 		if got := statusRecords[0].Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -346,19 +359,27 @@ func TestGitHooksStreamDeduplicatesRepeatedCandidate(t *testing.T) {
 	if got := len(recordsByType(records, "hook")); got != 1 {
 		t.Fatalf("hook records = %d, want 1", got)
 	}
+	excluded := recordsByType(records, collection.ExcludedRecordKind)
+	if len(excluded) != 1 || excluded[0].Data["path"] != gitDir || excluded[0].SourcePath != gitDir ||
+		excluded[0].Data["reason"] == "" {
+		t.Fatalf("excluded_entry records = %#v, want one for the duplicate .git entry", excluded)
+	}
+	if err := statustest.Validate(records); err != nil {
+		t.Fatalf("status record: %v", err)
+	}
 	statusRecords := recordsByType(records, "collection_status")
 	if len(statusRecords) != 1 {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))
 	}
 	for key, want := range map[string]any{
-		"routed_candidates":      2,
-		"candidates_processed":   2,
-		"evidence_records":       2,
-		"repository_records":     1,
-		"hook_records":           1,
-		"resolve_error_records":  0,
-		"duplicate_repositories": 1,
-		"partial":                false,
+		"routed_candidates":               2,
+		"candidates_count":                2,
+		"evidence_emitted":                2,
+		"repositories_emitted":            1,
+		"hooks_emitted":                   1,
+		"resolve_errors":                  0,
+		"duplicate_repositories_excluded": 1,
+		"partial":                         false,
 	} {
 		if got := statusRecords[0].Data[key]; got != want {
 			t.Errorf("status[%q] = %v, want %v", key, got, want)
@@ -392,16 +413,11 @@ func TestGitHooksStreamResolvesRoutedGitDirectorySymlink(t *testing.T) {
 	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
 		candidates: []collection.FilesystemCandidate{candidate},
 		summary: collection.FilesystemSummary{
-			Roots:               []string{root},
-			SourceEntries:       2,
-			RoutedCandidates:    1,
-			SymlinksNotFollowed: 1,
-			IssueCount:          1,
-			Issues: []collection.FilesystemIssue{{
-				Kind: collection.FilesystemIssueSymlinkNotFollowed, Path: gitEntry,
-				Error: "symlink target was not followed",
-			}},
-			QueueCapacity: 64,
+			Roots:            []string{root},
+			SourceEntries:    2,
+			RoutedCandidates: 1,
+			SymlinksExcluded: 1,
+			QueueCapacity:    64,
 		},
 	})
 	var records []types.Record
@@ -428,8 +444,8 @@ func TestGitHooksStreamResolvesRoutedGitDirectorySymlink(t *testing.T) {
 	if len(statusRecords) != 1 {
 		t.Fatalf("collection-status records = %d, want 1", len(statusRecords))
 	}
-	if got := statusRecords[0].Data["symlinks_not_followed"]; got != 1 {
-		t.Errorf("symlinks_not_followed = %v, want 1", got)
+	if got := statusRecords[0].Data["symlinks_excluded"]; got != 1 {
+		t.Errorf("symlinks_excluded = %v, want 1", got)
 	}
 	if got := statusRecords[0].Data["partial"]; got != false {
 		t.Errorf("partial = %v, want false for an intentional symlink boundary", got)
@@ -495,13 +511,28 @@ func TestGitHooksStreamRejectsReplacedQueuedGitEntry(t *testing.T) {
 	if got, ok := resolve.Data["filesystem_observation"].(map[string]any); !ok || !reflect.DeepEqual(got, candidate.ObservationData()) {
 		t.Fatalf("filesystem_observation = %#v, want original queued observation", resolve.Data["filesystem_observation"])
 	}
+	// The replacement .git directory is the descriptor that Kangal opened.
+	observed := assertFileObject(t, "observed_file", resolve.Data["observed_file"], collection.FileSourceFstat)
+	var replacement unix.Stat_t
+	if err := unix.Stat(gitDir, &replacement); err != nil {
+		t.Fatal(err)
+	}
+	if observed["path"] != gitDir || observed["inode"] != replacement.Ino || observed["object_type"] != "directory" {
+		t.Errorf("observed_file path/inode/object_type = %v/%v/%v, want %s/%d/directory",
+			observed["path"], observed["inode"], observed["object_type"], gitDir, replacement.Ino)
+	}
+	if _, exists := resolve.Data["observed_identity"]; exists {
+		t.Errorf("observed_identity = %v, want only observed_file", resolve.Data["observed_identity"])
+	}
 	status := findRecordByType(t, records, "collection_status")
-	if status.Data["resolve_error_records"] != 1 || status.Data["partial"] != true {
+	if status.Data["resolve_errors"] != 1 || status.Data["partial"] != true {
 		t.Fatalf("status = %v, want one partial resolve error", status.Data)
 	}
 }
 
 func TestGitHooksStreamDoesNotParseCandidateWithoutStableIdentity(t *testing.T) {
+	// The status record reads the system config: keep the host files out of the test.
+	isolateGitHooksConfigScopes(t)
 	root := filepath.Join(t.TempDir(), "scan")
 	gitDir := filepath.Join(root, "repo", ".git")
 	if err := os.MkdirAll(filepath.Join(gitDir, "hooks"), 0o755); err != nil {
@@ -865,7 +896,8 @@ func TestMergeCoreHooksPath_unquotedEscapedQuote(t *testing.T) {
 }
 
 // TestStream_* integration tests intentionally omit t.Parallel() because they all mutate the
-// package-level useSearchRoots seam, which is not safe to set in parallel with other tests.
+// package-level useSearchRoots and testGitHooksSystemPaths seams, which are not safe to set in
+// parallel with other tests.
 func TestStream_commondirHooks(t *testing.T) {
 	root := t.TempDir()
 	scan := filepath.Join(root, "scan")
@@ -1051,8 +1083,8 @@ func TestStream_symlinkedSearchRootIsNotFollowed(t *testing.T) {
 		t.Fatalf("got %d repository records, want none through a symlinked root: %v", len(repos), recordPaths(records))
 	}
 	status := findRecordByType(t, records, "collection_status")
-	if got, _ := status.Data["symlinks_not_followed"].(int); got != 1 {
-		t.Fatalf("symlinks_not_followed = %d, want 1", got)
+	if got, _ := status.Data["symlinks_excluded"].(int); got != 1 {
+		t.Fatalf("symlinks_excluded = %d, want 1", got)
 	}
 }
 
@@ -1465,10 +1497,8 @@ func TestStream_hookPreviewAlwaysOn(t *testing.T) {
 	}
 	rec := theRepoRecord(t, records)
 	m := findHookMap(t, records, rec, "pre-commit")
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	// content_preview and shebang are hook record keys, not file object keys.
+	fm := m
 	if cp, _ := fm["content_preview"].(string); cp == "" {
 		t.Fatalf("expected content_preview to be emitted by default, file=%v", fm)
 	}
@@ -1869,39 +1899,43 @@ func TestStream_unreadableModulesHooksDir(t *testing.T) {
 }
 
 // TestBuildHookFileMap_symlinkReadError asserts that when os.Readlink fails for a symlinked hook,
-// buildHookFileMap still records is_symlink:true and surfaces symlink_read_error (M2). The
+// buildHookFileMap still records entry_file as a symlink and surfaces symlink_target_error (M2). The
 // readlink-failure branch cannot be triggered deterministically through the OS, so the wiring is
 // asserted directly here; TestStream_symlinkedHook covers the readable-target path end to end.
 func TestBuildHookFileMap_symlinkReadError(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	p := filepath.Join(dir, "pre-commit")
+	p := filepath.Join(dir, "real-hook.sh")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(dir, "pre-commit")
+	if err := os.Symlink(p, entry); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
+	lfi, err := os.Lstat(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cf := hookComputedFields{
 		fi:             fi,
-		mod:            fi.ModTime().UTC(),
-		isSymlink:      true,
+		entryInfo:      lfi,
 		symlinkReadErr: "readlink x: permission denied",
 	}
-	m := buildHookFileMap(p, cf, hookReadOpts{}, false)
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
+	m := buildHookFileMap(p, cf, hookReadOpts{entryPath: entry}, false)
+	ef := assertFileObject(t, "entry_file", m["entry_file"], collection.FileSourceLstat)
+	if ef["object_type"] != "symlink" {
+		t.Fatalf("entry_file.object_type = %v, want symlink", ef["object_type"])
 	}
-	if v, _ := fm["is_symlink"].(bool); !v {
-		t.Fatalf("is_symlink = %v, want true", fm["is_symlink"])
+	if re, _ := ef["symlink_target_error"].(string); re == "" {
+		t.Fatalf("symlink_target_error not emitted; entry_file=%v", ef)
 	}
-	if re, _ := fm["symlink_read_error"].(string); re == "" {
-		t.Fatalf("symlink_read_error not emitted; file=%v", fm)
-	}
-	if _, ok := fm["symlink_target"]; ok {
-		t.Fatalf("symlink_target should be omitted when readlink failed; file=%v", fm)
+	if ef["symlink_target"] != nil {
+		t.Fatalf("symlink_target should be null when readlink failed; entry_file=%v", ef)
 	}
 }
 
@@ -1921,10 +1955,7 @@ func TestBuildHookFileMap_execFromFd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cf := hookComputedFields{
-		fi:  fi,
-		mod: fi.ModTime().UTC(),
-	}
+	cf := hookComputedFields{fi: fi}
 	tests := []struct {
 		name               string
 		activeIfExecutable bool
@@ -1952,7 +1983,7 @@ func TestBuildHookFileMap_execFromFd(t *testing.T) {
 	}
 }
 
-// TestStream_symlinkedHook asserts is_symlink + symlink_target for a valid symlinked hook (M2).
+// TestStream_symlinkedHook asserts entry_file (symlink) + symlink_target for a valid symlinked hook (M2).
 // Omits t.Parallel(); mutates the useSearchRoots seam.
 func TestStream_symlinkedHook(t *testing.T) {
 	root := t.TempDir()
@@ -1994,12 +2025,9 @@ func TestStream_symlinkedHook(t *testing.T) {
 	if n, _ := hooks[0]["hook_name"].(string); n != "pre-commit" {
 		t.Fatalf("hook_name = %q, want %q (entry name, not resolved target basename)", n, "pre-commit")
 	}
-	fm, _ := hooks[0]["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map for symlinked hook")
-	}
-	if v, _ := fm["is_symlink"].(bool); !v {
-		t.Fatalf("is_symlink = %v, want true; file=%v", fm["is_symlink"], fm)
+	fm := assertFileObject(t, "entry_file", hooks[0]["entry_file"], collection.FileSourceLstat)
+	if fm["object_type"] != "symlink" {
+		t.Fatalf("entry_file.object_type = %v, want symlink; entry_file=%v", fm["object_type"], fm)
 	}
 	if tgt, _ := fm["symlink_target"].(string); tgt == "" {
 		t.Fatalf("symlink_target empty for a valid symlink; file=%v", fm)
@@ -3249,7 +3277,7 @@ func newGitHooksTestCandidate(t *testing.T, root, path, observationError string)
 		filepath.Clean(root),
 		filepath.Clean(path),
 		info.Mode().Type(),
-		gitHooksIdentityFromStat(stat),
+		fileIdentityFromUnixStat(stat),
 		linkTarget,
 		observationError,
 		[]collection.FilesystemInterest{collection.FilesystemInterestGitHooks},
@@ -3333,7 +3361,7 @@ func useSearchRoots(t *testing.T, roots ...string) {
 				summary.SourceDirectories++
 			}
 			if entry.Type()&os.ModeSymlink != 0 {
-				summary.SymlinksNotFollowed++
+				summary.SymlinksExcluded++
 			}
 			if path == root || !strings.EqualFold(entry.Name(), ".git") {
 				return nil
@@ -3355,14 +3383,158 @@ func useSearchRoots(t *testing.T, roots ...string) {
 	isolateGitHooksConfigScopes(t)
 }
 
+// isolatedGitHooksSystemPaths returns system paths under a new temporary root. None of the paths
+// exists, so every Git installation's system scope is empty until a test creates a file.
+func isolatedGitHooksSystemPaths(t *testing.T) gitHooksSystemPaths {
+	t.Helper()
+	root := t.TempDir()
+	return gitHooksSystemPaths{
+		xcodeSelectLink:        filepath.Join(root, "var", "db", "xcode_select_link"),
+		xcodeDeveloperDir:      filepath.Join(root, "Applications", "Xcode.app", "Contents", "Developer"),
+		cltDeveloperDir:        filepath.Join(root, "Library", "Developer", "CommandLineTools"),
+		etcGitconfig:           filepath.Join(root, "etc", "gitconfig"),
+		homebrewArm64Gitconfig: filepath.Join(root, "opt", "homebrew", "etc", "gitconfig"),
+		homebrewX8664Gitconfig: filepath.Join(root, "usr", "local", "etc", "gitconfig"),
+		homebrewArm64Git:       filepath.Join(root, "opt", "homebrew", "bin", "git"),
+		homebrewX8664Git:       filepath.Join(root, "usr", "local", "bin", "git"),
+	}
+}
+
+// useGitHooksSystemPaths points the system config candidates at paths. The cleanup resets the seam.
+func useGitHooksSystemPaths(t *testing.T, paths gitHooksSystemPaths) {
+	t.Helper()
+	testGitHooksSystemPaths = &paths
+	t.Cleanup(func() { testGitHooksSystemPaths = nil })
+}
+
+// useGitHooksSystemConfigFiles points the default Apple Git installation's /etc/gitconfig at file.
+// Every other system path is a missing file under a temporary root, so the host's real system files
+// are never read.
+func useGitHooksSystemConfigFiles(t *testing.T, file string) {
+	t.Helper()
+	paths := isolatedGitHooksSystemPaths(t)
+	paths.etcGitconfig = file
+	useGitHooksSystemPaths(t, paths)
+}
+
+// gitHooksEnvironmentNames are the variables that change which system config files Git or xcrun read.
+var gitHooksEnvironmentNames = []string{"GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "DEVELOPER_DIR", "HOMEBREW_PREFIX", "PREFIX"}
+
+// TestGitHooksDefaultSystemPathsAreFixed pins the production system paths to literal values.
+func TestGitHooksDefaultSystemPathsAreFixed(t *testing.T) {
+	want := gitHooksSystemPaths{
+		xcodeSelectLink:        "/var/db/xcode_select_link",
+		xcodeDeveloperDir:      "/Applications/Xcode.app/Contents/Developer",
+		cltDeveloperDir:        "/Library/Developer/CommandLineTools",
+		etcGitconfig:           "/etc/gitconfig",
+		homebrewArm64Gitconfig: "/opt/homebrew/etc/gitconfig",
+		homebrewX8664Gitconfig: "/usr/local/etc/gitconfig",
+		homebrewArm64Git:       "/opt/homebrew/bin/git",
+		homebrewX8664Git:       "/usr/local/bin/git",
+	}
+	if gitHooksDefaultSystemPaths != want {
+		t.Fatalf("gitHooksDefaultSystemPaths = %+v, want %+v", gitHooksDefaultSystemPaths, want)
+	}
+	if gitHooksShareConfigRelPath != "usr/share/git-core/gitconfig" {
+		t.Fatalf("gitHooksShareConfigRelPath = %q", gitHooksShareConfigRelPath)
+	}
+}
+
+// TestGitHooksSystemConfigFilesIgnoreEnvironment checks that the analyst's environment does not change
+// which system config files Kangal reads, or which Apple Git installation is the default. The
+// analyst's environment is not evidence about the host. sudo -E passes GIT_CONFIG_SYSTEM,
+// DEVELOPER_DIR and HOMEBREW_PREFIX from the shell to the root process. The test uses isolated seam
+// paths, so the host's real installations do not change the result.
+func TestGitHooksSystemConfigFilesIgnoreEnvironment(t *testing.T) {
+	p := isolatedGitHooksSystemPaths(t)
+	for _, dir := range []string{p.xcodeDeveloperDir, p.cltDeveloperDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantFiles := map[string][]string{
+		gitHooksInstallAppleXcode:    {filepath.Join(p.xcodeDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallAppleCLT:      {filepath.Join(p.cltDeveloperDir, gitHooksShareConfigRelPath), p.etcGitconfig},
+		gitHooksInstallHomebrewArm64: {p.homebrewArm64Gitconfig},
+		gitHooksInstallHomebrewX8664: {p.homebrewX8664Gitconfig},
+	}
+	check := func(t *testing.T, label string) {
+		t.Helper()
+		installs, defaultIndex, linkErr := gitHooksSystemInstalls(p)
+		if linkErr != nil {
+			t.Fatalf("%s: link error %v", label, linkErr)
+		}
+		if got := installs[defaultIndex].install; got != gitHooksInstallAppleXcode {
+			t.Fatalf("%s: default = %q, want %q", label, got, gitHooksInstallAppleXcode)
+		}
+		byName := make(map[string][]string, len(installs))
+		for _, install := range installs {
+			if _, dup := byName[install.install]; dup {
+				t.Fatalf("%s: duplicate installation %q in %v", label, install.install, installs)
+			}
+			byName[install.install] = install.files
+		}
+		if len(byName) != len(wantFiles) {
+			t.Fatalf("%s: installations = %v, want %v", label, byName, wantFiles)
+		}
+		for name, want := range wantFiles {
+			if got := byName[name]; !slices.Equal(got, want) {
+				t.Fatalf("%s: %s files = %v, want %v", label, name, got, want)
+			}
+		}
+	}
+	for _, name := range gitHooksEnvironmentNames {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(t, "unset")
+	for _, value := range []string{"/dev/null", filepath.Join(t.TempDir(), "decoy"), ""} {
+		t.Run(filepath.Base(value), func(t *testing.T) {
+			for _, name := range gitHooksEnvironmentNames {
+				t.Setenv(name, value)
+			}
+			check(t, "set to "+value)
+		})
+	}
+}
+
+// TestStream_gitHooksDecoyGitConfigSystemIgnored sets GIT_CONFIG_SYSTEM to a decoy file that defines
+// core.hooksPath. Stream must not read it: the system scope stays empty. Omits t.Parallel(); mutates
+// the package-level seams.
+func TestStream_gitHooksDecoyGitConfigSystemIgnored(t *testing.T) {
+	scan := setupSingleRepoFixture(t)
+	useSearchRoots(t, scan)
+	decoy := filepath.Join(t.TempDir(), "decoy-gitconfig")
+	if err := os.WriteFile(decoy, []byte("[core]\n\thooksPath = /tmp/decoy-hooks\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_SYSTEM", decoy)
+
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
+		records = append(records, r)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := theRepoRecord(t, records)
+	for _, key := range []string{"core_hooks_path_defined", "core_hooks_path_raw", "core_hooks_path_config_origin", "core_hooks_path_system_candidates"} {
+		if v, ok := rec.Data[key]; ok {
+			t.Fatalf("%s = %v, want absent: the decoy GIT_CONFIG_SYSTEM was read", key, v)
+		}
+	}
+}
+
 func isolateGitHooksConfigScopes(t *testing.T) {
 	t.Helper()
 	testHomeDirForUID = func(uint64) (string, bool) { return "", false }
 	t.Cleanup(func() { testHomeDirForUID = nil })
 
-	// A nonexistent system config file: parseLastCoreHooksPathFromFile treats a missing file as
-	// "not defined", so the system scope is empty and deterministic.
-	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(t.TempDir(), "nonexistent-system-gitconfig"))
+	// Nonexistent system config files: parseLastCoreHooksPathFromFile treats a missing file as
+	// "not defined", so every installation's system scope is empty and deterministic.
+	useGitHooksSystemPaths(t, isolatedGitHooksSystemPaths(t))
 }
 
 // setupSingleRepoFixture creates scan/r/.git with HEAD and one executable pre-commit hook,
@@ -3453,7 +3625,8 @@ func TestStream_repoUnderDependencyDirScanned(t *testing.T) {
 }
 
 // TestStream_contextCancellation verifies a pre-canceled context aborts collection before any
-// record is produced. Omits t.Parallel() because it mutates the useSearchRoots seam.
+// evidence record. Only the cancelled status record is emitted. Omits t.Parallel() because it
+// mutates the useSearchRoots seam.
 func TestStream_contextCancellation(t *testing.T) {
 	useSearchRoots(t, setupSingleRepoFixture(t))
 
@@ -3467,8 +3640,11 @@ func TestStream_contextCancellation(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if len(records) != 0 {
-		t.Fatalf("expected 0 records after cancellation, got %d", len(records))
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 1 || records[0].Data["termination"] != collection.TerminationCancelled {
+		t.Fatalf("expected one cancelled status record, got %#v", records)
 	}
 }
 
@@ -3562,8 +3738,8 @@ func TestStream_directorySymlinkNotFollowed(t *testing.T) {
 		}
 	}
 	status := findRecordByType(t, records, "collection_status")
-	if got, _ := status.Data["symlinks_not_followed"].(int); got != 1 {
-		t.Fatalf("symlinks_not_followed = %d, want 1", got)
+	if got, _ := status.Data["symlinks_excluded"].(int); got != 1 {
+		t.Fatalf("symlinks_excluded = %d, want 1", got)
 	}
 }
 
@@ -3624,10 +3800,7 @@ func TestStream_symlinkedHookNameIsEntryName(t *testing.T) {
 	if hep, _ := h["hook_entry_path"].(string); hep != wantEntryPath {
 		t.Fatalf("hook_entry_path = %q, want unresolved entry path %q", hep, wantEntryPath)
 	}
-	fm, _ := h["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map for symlinked hook")
-	}
+	fm := assertFileObject(t, "entry_file", h["entry_file"], collection.FileSourceLstat)
 	if tgt, _ := fm["symlink_target"].(string); tgt == "" {
 		t.Fatalf("symlink_target empty for a valid symlink; file=%v", fm)
 	}
@@ -4526,10 +4699,7 @@ func TestStream_largeHookBodyPreviewTruncated(t *testing.T) {
 	}
 	rec := theRepoRecord(t, records)
 	m := findHookMap(t, records, rec, "pre-commit")
-	fm, _ := m["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	fm := m
 	if pt, _ := fm["preview_truncated"].(bool); !pt {
 		t.Fatalf("preview_truncated = %v, want true for a hook larger than %d bytes; file=%v", fm["preview_truncated"], maxHookPreviewBytes, fm)
 	}
@@ -4592,10 +4762,7 @@ func TestStream_largeHookRecordEncodedSizeGuard(t *testing.T) {
 	if len(encoded) > maxHookRecordEncodedBytes {
 		t.Fatalf("encoded per-hook record = %d bytes, exceeds the guard cap %d", len(encoded), maxHookRecordEncodedBytes)
 	}
-	fm, _ := hr.Data["file"].(map[string]any)
-	if fm == nil {
-		t.Fatal("missing file map")
-	}
+	fm := hr.Data
 	if c, _ := fm["content_preview_size_capped"].(bool); !c {
 		t.Fatalf("content_preview_size_capped = %v, want true; file keys=%v", fm["content_preview_size_capped"], fm)
 	}
@@ -4623,7 +4790,7 @@ func sharedHookRecords(records []types.Record) []types.Record {
 	return out
 }
 
-// TestStream_systemScopeHooksPath drives the SYSTEM core.hooksPath scope via GIT_CONFIG_SYSTEM: the
+// TestStream_systemScopeHooksPath sets testGitHooksSystemPaths to drive the SYSTEM core.hooksPath scope: the
 // repo defines no repo-local hooksPath, so the system value wins. The repository record carries
 // core_hooks_path_scope:"system", a resolved path, and scopes_searched including "system"; the hooks
 // in the system dir are emitted as SHARED hook records (no repository_path) with scope "system" and
@@ -4655,7 +4822,7 @@ func TestStream_systemScopeHooksPath(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+sharedHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GIT_CONFIG_SYSTEM", sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4740,7 +4907,7 @@ func TestStream_repoLocalWinsOverSystem(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+systemHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GIT_CONFIG_SYSTEM", sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4793,7 +4960,7 @@ func TestStream_sharedHooksPathDedup(t *testing.T) {
 	if err := os.WriteFile(sysCfg, []byte("[core]\n\thooksPath = "+sharedHooks+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GIT_CONFIG_SYSTEM", sysCfg)
+	useGitHooksSystemConfigFiles(t, sysCfg)
 
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
@@ -4877,7 +5044,7 @@ func TestResolveEffectiveHooksPath_globalScope(t *testing.T) {
 		return "", false
 	}
 	t.Cleanup(func() { testHomeDirForUID = nil })
-	t.Setenv("GIT_CONFIG_SYSTEM", filepath.Join(root, "no-system"))
+	useGitHooksSystemConfigFiles(t, filepath.Join(root, "no-system"))
 
 	// (a) Global wins when nothing repo-local is defined.
 	rc := newRunConfigCache()
@@ -4904,5 +5071,98 @@ func TestResolveEffectiveHooksPath_globalScope(t *testing.T) {
 	}
 	if hpc2.resolved != filepath.Clean(localHooks) {
 		t.Fatalf("resolved = %q, want repo-local %q", hpc2.resolved, filepath.Clean(localHooks))
+	}
+}
+
+// The test omits t.Parallel(): isolateGitHooksConfigScopes sets package seams.
+func TestGitHooksStatusContract(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	statustest.Completed(t, "git_hooks", gitHooksModule{}, newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{}))
+	statustest.SinkFailure(t, gitHooksModule{}, newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{}), 1)
+}
+
+// The test omits t.Parallel(): isolateGitHooksConfigScopes sets package seams.
+func TestGitHooksConsumeFailureEmitsStatus(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	wantErr := errors.New("filesystem stream stopped")
+	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{err: wantErr})
+	var records []types.Record
+	err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Stream() error = %v, want %v", err, wantErr)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	if len(records) != 2 || records[0].Data["record_kind"] != collection.ErrorRecordKind ||
+		records[0].Data["error"] != "consume: "+wantErr.Error() {
+		t.Fatalf("records = %#v, want one collection_error and the status", records)
+	}
+	status := records[1].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != "consume: "+wantErr.Error() || status["termination"] != collection.TerminationFailed {
+		t.Fatalf("status = %#v, want a failed status with the consume error", status)
+	}
+}
+
+// The test omits t.Parallel(): isolateGitHooksConfigScopes sets package seams.
+func TestGitHooksWalkerErrorsGoOnlyToSourceErrors(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
+		summary: collection.FilesystemSummary{PrepareError: "roots unavailable", WalkError: "walk stopped"},
+	})
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	if verr := statustest.Validate(records); verr != nil {
+		t.Fatalf("status record: %v", verr)
+	}
+	// R15: the provider owns its failure. The consumer writes no
+	// collection_error record for it.
+	if len(records) != 1 || records[0].Data["record_kind"] == collection.ErrorRecordKind {
+		t.Fatalf("records = %#v, want only the status", records)
+	}
+	status := records[0].Data
+	sourceErrors, _ := status["source_errors"].(map[string]string)
+	if sourceErrors["filesystem"] != "prepare: roots unavailable; walk: walk stopped" || status["partial"] != true {
+		t.Fatalf("status = %#v, want each walker error one time in source_errors", status)
+	}
+}
+
+// A hook whose birth time is later than its modification time has
+// logical_max_time and logical_max_time_raw beside the file object: the later
+// of the two times. A hook with no later birth time has neither key.
+func TestBuildHookFileMapLogicalMaxTime(t *testing.T) {
+	t.Parallel()
+	mod := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	birth := time.Date(2021, 2, 3, 4, 5, 6, 7, time.UTC)
+	info := func(birth time.Time) fakeFileInfo {
+		return fakeFileInfo{name: "pre-commit", mode: 0o755, mod: mod, sys: &syscall.Stat_t{
+			Mode:          syscall.S_IFREG | 0o755,
+			Mtimespec:     syscall.Timespec{Sec: mod.Unix(), Nsec: int64(mod.Nanosecond())},
+			Birthtimespec: syscall.Timespec{Sec: birth.Unix(), Nsec: int64(birth.Nanosecond())},
+		}}
+	}
+	m := buildHookFileMap("/repo/.git/hooks/pre-commit", hookComputedFields{fi: info(birth)}, hookReadOpts{}, true)
+	if m["logical_max_time"] != "2021-02-03T04:05:06.000000007Z" || m["logical_max_time_raw"] != "1612325106.000000007" {
+		t.Fatalf("logical_max_time, logical_max_time_raw = %v, %v; want the later birth time", m["logical_max_time"], m["logical_max_time_raw"])
+	}
+	file := m["file"].(map[string]any)
+	if _, ok := file["logical_max_time"]; ok {
+		t.Fatalf("file has logical_max_time, want it only beside the file object")
+	}
+
+	m = buildHookFileMap("/repo/.git/hooks/pre-commit", hookComputedFields{fi: info(mod.Add(-time.Hour))}, hookReadOpts{}, true)
+	for _, key := range []string{"logical_max_time", "logical_max_time_raw"} {
+		if value, ok := m[key]; ok {
+			t.Fatalf("%s = %v, want absent when the birth time is not later", key, value)
+		}
 	}
 }

@@ -14,10 +14,10 @@ you raise will look like "good Go" to a generic reviewer (a clean `continue`, a
 sensible size cap, a fail-open `return nil`); flag them anyway, because in a
 forensic tool they destroy or misrepresent evidence.
 
-**References:** SQLite dynamic column capture and read-only use of the private
-copy (no statement that changes its data) follow [ACQ-3](../references/kangal-module-conventions.md#acq-3-sqlite) (`stageDownloads`); ACQ-3
-staging safety (no-follow opens, `O_EXCL` copies, a surfaced sidecar-copy
-failure) is pitfall B1, rated in pass 2 (`kangal-reviewer`'s pitfalls pass).
+**References:** the rule IDs you own are the pass 1 list in
+[`kangal-reviewer`](kangal-reviewer.md#1-forensic-completeness); for SQLite
+see [ACQ-3](../references/kangal-module-conventions.md#acq-3-sqlite)
+(`stageDownloads`). ACQ-3 staging safety is pitfall B1, rated in pass 2.
 A per-source failure is durable evidence per [OUT-7](../references/kangal-module-conventions.md#out-7-errors-as-evidence), not a logged reason.
 
 ## The Forensic Principles
@@ -29,7 +29,7 @@ candidate **silent evidence loss**. The correct behavior is to capture the
 partial record / raw bytes / placeholder or status record anyway. The durable
 emitted record is the contract this reviewer enforces: a record dropped with only
 a log and no durable emitted evidence is a finding, regardless of log level.
-Logging level policy belongs to `go-logging-reviewer`.
+Logging level policy (ACQ-9) belongs to `go-code-reviewer`.
 
 ### Principle 2 — Dynamic / complete parsing
 Capture ALL fields/columns/keys dynamically. SQLite: capture every column per
@@ -74,7 +74,7 @@ diff.
 
 | # | Pattern to grep | What to look for | Why it loses evidence |
 |---|---|---|---|
-| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: a BOUNDS count limit, an ACQ-6 skip, or an OUT-4 exception such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
+| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: a BOUNDS count limit (`_skipped`), an ACQ-6 exclusion, or an OUT-4 `_excluded` count such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
 | 2 | `return nil` inside a callback / per-item / parse fn | whole artifact or batch abandoned | every later record in that artifact is lost silently |
 | 3 | `, ok :=` followed by `if !ok {` / `if ok {` … else drop | failed type assertion → record dropped | malformed-but-present evidence is discarded instead of captured raw |
 | 4 | `> max`, `Size()`, `exceeds`, `MaxSize`, `cap`, `limit` | size cap that bails on the whole artifact / field | a large or corrupt artifact yields ZERO output instead of partial + flag |
@@ -101,12 +101,15 @@ After the checklist pass, trace these failure modes explicitly:
 - Status counters ([OUT-4](../references/kangal-module-conventions.md#out-4-terminal-status-record), rated in
   pass 2, so list gaps under Context for pass 2): verify the counters
   cover every scanned, unreadable/unsupported, emitted, and skipped/partial path
-  that exists. A counter that stays zero on an error branch is an OUT-4
-  finding, not A1 (A1 covers a missing, extra or log-only status record).
+  that exists. A counter that stays zero on an error branch, or lost
+  evidence counted as `_excluded` or `_count`, is an OUT-4 finding, not A1
+  (A1 covers a missing, extra, hand-built or log-only status record). Check
+  the OUT-4 and OUT-7 judgment rules: whole source or item, `_excluded` or
+  `_skipped`, and raw kept or failed enrichment is not partial.
 
 ### Per-finding judgement rule
 - **Absent artifact** (file not found, dir missing): skipping it is OK once it is
-  counted in the status record (OUT-4); a log is then optional
+  counted in `artifacts_excluded` in the status record (OUT-4); a log is then optional
   ([ACQ-9](../references/kangal-module-conventions.md#acq-9-logging)).
 - **Present but unparseable / partially parseable**: MUST emit what you can:
   a partial record or a placeholder carrying the error, with the raw bytes the
@@ -167,7 +170,7 @@ These are calibration anchors — the kind and shape of finding you must produce
   parse; `count` not incremented, no log. **Principle 1, rows #2/#3.** Lost: the
   entire notification whose key format is unexpected, even though `entry.value`
   (title/body/icon) is in hand. Fix: emit a record with the raw key per OUT-6 + the raw
-  value + a `parse_error` and `evidence_partial` (OUT-7).
+  value + a `parse_error` (OUT-7; raw kept in full, so not partial).
 - `notifications.go:517-542` — protobuf parse emits only inner fields 1/3/4/5/6 and
   `break`s after outer field 4. **Principle 2, row #5.** Lost: every other proto
   field present (actions, data payload, per-notification timestamp). Fix: iterate
@@ -177,9 +180,10 @@ These are calibration anchors — the kind and shape of finding you must produce
   rows #4/#8.** Lost: all notification-permission evidence for the profile. Fix:
   a stat or read failure is an item failure: emit the file's record with an
   inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
-  decode failure keeps `parse_error` with `evidence_partial` and the raw bytes, and an over-limit file follows the
+  decode failure keeps `parse_error` and the raw bytes in full (not
+  partial), and an over-limit file follows the
   over-the-parse-limit rule (BOUNDS artifact retention).
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a
-  `parse_error` with `evidence_partial` (OUT-7).
+  `parse_error` (OUT-7); only a cut payload is partial.

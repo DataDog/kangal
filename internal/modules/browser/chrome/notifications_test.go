@@ -22,10 +22,12 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/sys/unix"
-
+	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/modules/browser/browsertest"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"golang.org/x/sys/unix"
 )
 
 // chromeMicrosStr formats a Chrome microsecond timestamp the way Chrome stores it in
@@ -194,8 +196,10 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 	t.Helper()
 	for i, rec := range recs {
 		t.Run(fmt.Sprintf("record %d invariants", i), func(t *testing.T) {
-			// collection_status records are module-level (no source/username/chrome_profile).
-			if rec.Data["record_kind"] == "collection_status" {
+			// collection_status, collection_error and excluded_entry records
+			// are module-level (no username or chrome_profile).
+			switch rec.Data["record_kind"] {
+			case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind:
 				return
 			}
 			verifyRecordStructure(t, rec)
@@ -207,9 +211,7 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 				t.Fatalf("data.source = %q, want preferences or platform_notifications", source)
 			}
 			if _, ok := rec.Data["chrome_profile"].(map[string]any); !ok {
-				if variant, ok := rec.Data["chrome_variant"].(string); !ok || variant == "" {
-					t.Fatalf("data.chrome_profile = %v (%T), want map or non-empty data.chrome_variant", rec.Data["chrome_profile"], rec.Data["chrome_profile"])
-				}
+				t.Fatalf("data.chrome_profile = %v (%T), want map", rec.Data["chrome_profile"], rec.Data["chrome_profile"])
 			}
 			recordType, hasRecordType := rec.Data["record_kind"].(string)
 			if source == "platform_notifications" && !hasRecordType {
@@ -225,18 +227,32 @@ func verifyNotificationRecordInvariants(t *testing.T, recs []types.Record) {
 	}
 }
 
-func platformRecords(recs []types.Record) []types.Record {
-	var out []types.Record
+// findSourceFailure returns the collection_error record of path.
+func findSourceFailure(recs []types.Record, path string) types.Record {
 	for _, rec := range recs {
-		if rec.Data["source"] == "platform_notifications" {
-			out = append(out, rec)
+		if rec.Data["record_kind"] == collection.ErrorRecordKind && rec.Data["source"] == path {
+			return rec
 		}
 	}
-	return out
+	return types.Record{}
 }
 
-func hasRecordStatus(recs []types.Record, source, status string) bool {
-	return findDiagnosticByStatus(recs, source, status).Module != ""
+// requireSourceFailure checks that path has one collection_error record
+// whose error text starts with prefix, and returns the error text.
+func requireSourceFailure(t *testing.T, recs []types.Record, path, prefix string) string {
+	t.Helper()
+	rec := findSourceFailure(recs, path)
+	if rec.Module == "" {
+		t.Fatalf("no collection_error record for %s in %v", path, recs)
+	}
+	text, _ := rec.Data["error"].(string)
+	if !strings.HasPrefix(text, prefix) {
+		t.Fatalf("collection_error error = %q, want prefix %q", text, prefix)
+	}
+	if rec.SourcePath != path || rec.Data["path"] != path {
+		t.Fatalf("collection_error path = %q / %v, want %s", rec.SourcePath, rec.Data["path"], path)
+	}
+	return text
 }
 
 func findDiagnosticByStatus(recs []types.Record, source, status string) types.Record {
@@ -417,29 +433,15 @@ func TestNotificationsChromeVariantSymlinkDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected one diagnostic for symlinked Chrome variant directory, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected one collection_error for symlinked Chrome variant directory, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
+	chromeDir := filepath.Join(googleDir, "Chrome")
+	text := requireSourceFailure(t, recs, chromeDir, "chrome_variant_directory_open: non_regular_file: ")
+	if !strings.Contains(text, "mode L") {
+		t.Fatalf("collection_error error = %q, want the symlink mode", text)
 	}
-	if got, want := rec.Data["phase"], "chrome_variant_directory_open"; got != want {
-		t.Fatalf("phase = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.EventTimeDesc, "chrome variant directory mtime"; got != want {
-		t.Fatalf("EventTimeDesc = %q, want %q", got, want)
-	}
-	if got, want := rec.Data["chrome_variant"], "Chrome"; got != want {
-		t.Fatalf("chrome_variant = %v, want %v", got, want)
-	}
-	if _, ok := rec.Data["chrome_profile"]; ok {
-		t.Fatalf("chrome_profile should be absent for variant directory diagnostic: %+v", rec.Data["chrome_profile"])
-	}
-	if rec.Data["origin"] == origin {
-		t.Fatalf("symlinked Chrome variant target was traversed: %+v", rec.Data)
+	if recs[0].Data["origin"] == origin {
+		t.Fatalf("symlinked Chrome variant target was traversed: %+v", recs[0].Data)
 	}
 }
 
@@ -722,9 +724,11 @@ func TestNotificationsEmptyPreferencesDiagnosticPreservesRawBytes(t *testing.T) 
 	if got, want := rec.Data["status"], "json_parse_failed"; got != want {
 		t.Fatalf("status = %v, want %v", got, want)
 	}
-	if got, want := rec.Data["size_bytes"], int64(0); got != want {
-		t.Fatalf("size_bytes = %v, want %d", got, want)
+	file := browsertest.RequireFileObject(t, rec.Data["file"], filepath.Join(profilePath, "Preferences"), collection.FileSourceFstat, "regular")
+	if got, want := file["logical_size"], int64(0); got != want {
+		t.Fatalf("file.logical_size = %v, want %d", got, want)
 	}
+	browsertest.RequireNoKeys(t, rec.Data, "size_bytes", "mod_time", "mode")
 	rawPrefs := dataMap(t, rec.Data, "raw_preferences")
 	if got := rawPrefs["value"]; got != "" {
 		t.Fatalf("raw_preferences.value = %v, want empty string", got)
@@ -811,18 +815,23 @@ func TestNotificationsOversizedPreferencesDiagnosticPreservesCapturedPrefix(t *t
 	}()
 
 	recs := collectNotifications(t, home)
-	if len(recs) != 1 {
-		t.Fatalf("collectNotifications oversized Preferences records = %d, want 1: %+v", len(recs), recs)
+	if len(recs) != 2 {
+		t.Fatalf("collectNotifications oversized Preferences records = %d, want 2: %+v", len(recs), recs)
 	}
+	// The size limit makes the file a failed source; the diagnostic record
+	// keeps the captured prefix.
+	requireSourceFailure(t, recs, filepath.Join(profilePath, "Preferences"), "preferences: size_limit_exceeded: ")
 
-	rec := recs[0]
+	rec := recs[1]
 	if got, want := rec.Data["status"], "size_limit_exceeded"; got != want {
 		t.Fatalf("status = %v, want %v", got, want)
 	}
 	if got, want := rec.Data["raw_preferences_capture_status"], "captured"; got != want {
 		t.Fatalf("raw_preferences_capture_status = %v, want %v", got, want)
 	}
-	if got, want := rec.Data["raw_preferences_capture_bytes"], prefsCaptureLimit; got != want {
+	// The record keeps the bytes up to the read limit, as chrome_extensions
+	// does (never drop data).
+	if got, want := rec.Data["raw_preferences_capture_bytes"], maxPrefsFileSize; got != want {
 		t.Fatalf("raw_preferences_capture_bytes = %v, want %d", got, want)
 	}
 
@@ -830,7 +839,7 @@ func TestNotificationsOversizedPreferencesDiagnosticPreservesCapturedPrefix(t *t
 	if got, want := rawPrefs["length"], int64(maxPrefsFileSize+1); got != want {
 		t.Fatalf("raw_preferences.length = %v, want %d", got, want)
 	}
-	if got, want := rawPrefs["captured_length"], prefsCaptureLimit; got != want {
+	if got, want := rawPrefs["captured_length"], maxPrefsFileSize; got != want {
 		t.Fatalf("raw_preferences.captured_length = %v, want %d", got, want)
 	}
 	encoded, ok := rawPrefs["base64"].(string)
@@ -1193,7 +1202,7 @@ func TestNotificationsPreferencesSymlinkRejected(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) == 0 {
-		t.Fatal("expected diagnostic record for symlinked Preferences")
+		t.Fatal("expected an excluded_entry record for symlinked Preferences")
 	}
 
 	for _, rec := range recs {
@@ -1204,8 +1213,35 @@ func TestNotificationsPreferencesSymlinkRejected(t *testing.T) {
 			t.Fatalf("symlink target Preferences metadata was trusted: %+v", rec.Data)
 		}
 	}
-	if !hasRecordStatus(recs, "preferences", "non_regular_file") {
-		t.Fatalf("expected Preferences symlink diagnostic status non_regular_file, got %+v", recs)
+	requireExcludedLink(t, recs, filepath.Join(profilePath, "Preferences"), targetPath)
+	requireExcludedStatus(t, collectStatus(t, notificationsModule{}), 1)
+}
+
+// A symbolic link at Preferences does not stop the collection of the
+// Platform Notifications store of the profile.
+func TestNotificationsPreferencesSymlinkKeepsPlatformRecords(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Users", "john.doe")
+	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	key := notificationKey("DATA", "https_a.example.com_0", "https://a.example.com/n#1")
+	val := notificationValue("Kept", "", "body", "tag", "https://a.example.com/i.png")
+	writePlatformLog(t, profilePath, "000003.log", frameRecord(ldbRecordFull, buildWriteBatch(1, putEntry(key, val), 1)))
+	prefsPath := filepath.Join(profilePath, "Preferences")
+	targetPath := filepath.Join(t.TempDir(), "target-preferences.json")
+	if err := os.Rename(prefsPath, targetPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetPath, prefsPath); err != nil {
+		t.Fatal(err)
+	}
+
+	recs := collectNotifications(t, home)
+	requireExcludedLink(t, recs, prefsPath, targetPath)
+	var kept bool
+	for _, rec := range recs {
+		kept = kept || rec.Data["title"] == "Kept"
+	}
+	if !kept {
+		t.Fatalf("records = %v, want the platform notification of the profile", recs)
 	}
 }
 
@@ -1251,15 +1287,8 @@ func TestNotificationsFailsOpenOnProfileParseError(t *testing.T) {
 	}
 
 	recs := collectNotificationsWithModule(t, home, mod)
-	diag := findDiagnosticByStatus(recs, "platform_notifications", "platform_log_parse_aborted")
-	if diag.Module == "" {
-		t.Fatalf("expected platform_log_parse_aborted diagnostic, got %+v", recs)
-	}
 	wantLogPath := filepath.Join(firstProfile, "Platform Notifications", "000003.log")
-	if got, want := diag.SourcePath, wantLogPath; got != want {
-		t.Errorf("platform_log_parse_aborted SourcePath = %q, want %q", got, want)
-	}
-	if got, _ := diag.Data["error"].(string); !strings.Contains(got, sentinel.Error()) {
+	if got := requireSourceFailure(t, recs, wantLogPath, "platform_log: platform_log_parse_aborted: "); !strings.Contains(got, sentinel.Error()) {
 		t.Errorf("platform_log_parse_aborted error = %q, want to contain %q", got, sentinel.Error())
 	}
 	if rec := findRecordByOrigin(t, recs, laterOrigin); rec.Data["origin"] != laterOrigin {
@@ -1406,19 +1435,13 @@ func TestNotificationsWALSymlinkRejected(t *testing.T) {
 	}
 
 	recs := collectNotifications(t, home)
-	platform := platformRecords(recs)
-	if len(platform) == 0 {
-		t.Fatalf("expected platform diagnostic for symlinked WAL, got %+v", recs)
-	}
-
-	for _, rec := range platform {
+	for _, rec := range recs {
 		if rec.Data["title"] == "SymlinkTarget" || rec.Data["ldb_op"] == "write" {
 			t.Fatalf("symlink target WAL content was trusted: %+v", rec.Data)
 		}
 	}
-	if !hasRecordStatus(platform, "platform_notifications", "non_regular_file") {
-		t.Fatalf("expected WAL symlink diagnostic status non_regular_file, got %+v", platform)
-	}
+	requireExcludedLink(t, recs, filepath.Join(dir, "000003.log"), targetPath)
+	requireExcludedStatus(t, collectStatus(t, notificationsModule{}), 1)
 }
 
 func TestNotificationsPlatformLangEmittedWhenPresent(t *testing.T) {
@@ -1560,30 +1583,7 @@ func TestNotificationsPlatformResourcesRecord(t *testing.T) {
 	}
 }
 
-func TestNotificationsPlatformUnsupportedSSTableDiagnostic(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "Users", "john.doe")
-	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
-	dir := filepath.Join(profilePath, "Platform Notifications")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "000004.ldb"), []byte("sstable bytes"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	recs := collectNotifications(t, home)
-	if len(recs) != 1 {
-		t.Fatalf("expected 1 unsupported SSTable record, got %d", len(recs))
-	}
-	if got, want := recs[0].Data["record_kind"], "unsupported_sstable"; got != want {
-		t.Errorf("rec.Data[\"record_kind\"] = %v, want %v", got, want)
-	}
-	if got, want := recs[0].Data["status"], "unsupported_artifact"; got != want {
-		t.Errorf("rec.Data[\"status\"] = %v, want %v", got, want)
-	}
-}
-
-func TestNotificationsPlatformUnsupportedSSTableSymlinkDiagnostic(t *testing.T) {
+func TestNotificationsPlatformSSTableSymlinkExcluded(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "Users", "john.doe")
 	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
 	dir := filepath.Join(profilePath, "Platform Notifications")
@@ -1601,24 +1601,13 @@ func TestNotificationsPlatformUnsupportedSSTableSymlinkDiagnostic(t *testing.T) 
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 .ldb symlink diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 .ldb symlink excluded_entry, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
+	excluded := requireExcludedLink(t, recs, ldbPath, targetPath)
+	if file, _ := excluded["file"].(map[string]any); file["source"] != collection.FileSourceFstatat {
+		t.Fatalf("excluded_entry file = %v, want source fstatat (the Lstat relative to the store directory)", file)
 	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["path"], ldbPath; got != want {
-		t.Fatalf("path = %v, want %v", got, want)
-	}
-	if _, ok := rec.Data["size_bytes"]; ok {
-		t.Fatalf("symlink target metadata was trusted: %+v", rec.Data)
-	}
-	if rec.EventTimeDesc != "artifact file mtime" {
-		t.Fatalf("EventTimeDesc = %q, want artifact file mtime", rec.EventTimeDesc)
-	}
+	requireExcludedStatus(t, collectStatus(t, notificationsModule{}), 1)
 }
 
 func TestNotificationsPlatformDirAccessFailureDiagnostic(t *testing.T) {
@@ -1631,21 +1620,9 @@ func TestNotificationsPlatformDirAccessFailureDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 platform directory diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 platform directory collection_error, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["source"], "platform_notifications"; got != want {
-		t.Errorf("source = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Errorf("record_kind = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Errorf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.SourcePath, platformPath; got != want {
-		t.Errorf("source_path = %q, want %q", got, want)
-	}
+	requireSourceFailure(t, recs, platformPath, "platform_directory_open: non_regular_file: ")
 }
 
 func TestNotificationsPlatformDirSymlinkDiagnostic(t *testing.T) {
@@ -1668,17 +1645,12 @@ func TestNotificationsPlatformDirSymlinkDiagnostic(t *testing.T) {
 
 	recs := collectNotifications(t, home)
 	if len(recs) != 1 {
-		t.Fatalf("expected 1 platform directory diagnostic, got %d: %+v", len(recs), recs)
+		t.Fatalf("expected 1 platform directory excluded_entry, got %d: %+v", len(recs), recs)
 	}
-	rec := recs[0]
-	if got, want := rec.Data["record_kind"], "parser_diagnostic"; got != want {
-		t.Fatalf("record_kind = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["status"], "non_regular_file"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if rec.Data["title"] == "SymlinkDirTarget" || rec.Data["ldb_op"] == "write" {
-		t.Fatalf("symlinked platform directory content was trusted: %+v", rec.Data)
+	requireExcludedLink(t, recs, platformPath, targetDir)
+	requireExcludedStatus(t, collectStatus(t, notificationsModule{}), 1)
+	if recs[0].Data["title"] == "SymlinkDirTarget" || recs[0].Data["ldb_op"] == "write" {
+		t.Fatalf("symlinked platform directory content was trusted: %+v", recs[0].Data)
 	}
 }
 
@@ -2519,3 +2491,357 @@ func TestChromeNotificationsRegistration(t *testing.T) {
 		t.Errorf("group browser/chrome does not contain chrome_notifications: %v", g)
 	}
 }
+
+func TestChromeNotificationsStatusContract(t *testing.T) {
+	useEmptyChromeHomes(t)
+	m := notificationsModule{}
+	statustest.Completed(t, "chrome_notifications", m, newTestCollectionRun(t, m))
+	statustest.SinkFailure(t, m, newTestCollectionRun(t, m), 1)
+}
+
+// TestChromeNotificationsNoCallAfterSinkFailure checks that the module does
+// not call the callback after it fails, also not for the status record.
+func TestChromeNotificationsNoCallAfterSinkFailure(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	writeFile(t, filepath.Join(profile, "Preferences"), "{broken")
+	useChromeHomes(t, home)
+
+	sinkErr := errors.New("sink failed")
+	calls := 0
+	m := notificationsModule{}
+	err := m.Stream(t.Context(), newTestCollectionRun(t, m), func(types.Record) error {
+		calls++
+		return sinkErr
+	})
+	if !errors.Is(err, sinkErr) {
+		t.Errorf("Stream = %v, want the sink error", err)
+	}
+	if calls != 1 {
+		t.Errorf("callback calls = %d, want 1", calls)
+	}
+}
+
+func TestChromeNotificationsStatusUnparsedPreferences(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	writeFile(t, filepath.Join(profile, "Preferences"), "{broken")
+	useChromeHomes(t, home)
+
+	// The parser_diagnostic record keeps all raw bytes: a neutral count (R4).
+	status := collectStatus(t, notificationsModule{})
+	if status["profiles_count"] != 1 || status["preferences_unparsed_count"] != 1 || status["read_errors"] != 0 || status["partial"] != false {
+		t.Errorf("status = %v, want profiles_count 1, preferences_unparsed_count 1, read_errors 0 and not partial", status)
+	}
+}
+
+func TestChromeNotificationsStatusSourceFailure(t *testing.T) {
+	home := t.TempDir()
+	profile := writeChromeProfile(t, home, "Default", map[string]any{})
+	platform := filepath.Join(profile, "Platform Notifications")
+	writeFile(t, platform, "not a directory")
+	useChromeHomes(t, home)
+
+	failures := errorRecords(t, notificationsModule{})
+	if len(failures) != 1 || failures[0].Data["source"] != platform || !strings.HasPrefix(failures[0].Data["error"].(string), "platform_directory_open: ") {
+		t.Fatalf("collection_error records = %v, want one failure for %s", failures, platform)
+	}
+	records, err := collectDataRecords(t, t.Context(), notificationsModule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range records {
+		if rec.Data["record_kind"] == "parser_diagnostic" {
+			t.Fatalf("failed source wrote a parser_diagnostic record: %v", rec.Data)
+		}
+	}
+	status := collectStatus(t, notificationsModule{})
+	if status["read_errors"] != 1 || status["partial"] != true || sourceErrorFor(status, platform) == "" {
+		t.Errorf("status = %v, want read_errors 1, partial and a source_errors entry for %s", status, platform)
+	}
+}
+
+func TestChromeNotificationsSymlinkedProfileIsExcluded(t *testing.T) {
+	home := t.TempDir()
+	target := writeChromeProfile(t, home, "Default", map[string]any{})
+	link := filepath.Join(filepath.Dir(target), "Profile 1")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	status := collectStatus(t, notificationsModule{})
+	if status["profiles_excluded"] != 1 || status["profiles_count"] != 1 || status["read_errors"] != 0 || status["partial"] != false {
+		t.Errorf("status = %v, want profiles_excluded 1, profiles_count 1, read_errors 0 and not partial", status)
+	}
+}
+
+// TestChromeNotificationsSourceFailureKeepsFileValues checks that the
+// collection_error records of a failed SSTable and a failed WAL log keep the
+// status, the mode, the mtime, the size, the account and the chrome_profile
+// (R10).
+func TestChromeNotificationsSourceFailureKeepsFileValues(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "john.doe")
+	profile := writeChromeProfile(t, home, "Default", permsPrefs("Work", map[string]any{}, map[string]any{}, map[string]any{"email": "john@example.com", "gaia": "1234"}))
+	platform := filepath.Join(profile, "Platform Notifications")
+	ldb := filepath.Join(platform, "000005.ldb")
+	wal := filepath.Join(platform, "000003.log")
+	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	for _, dir := range []string{ldb, wal} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	useChromeHomes(t, home)
+
+	failures := errorRecords(t, notificationsModule{})
+	if len(failures) != 2 {
+		t.Fatalf("collection_error records = %v, want two", failures)
+	}
+	for _, rec := range failures {
+		if rec.Username != "john.doe" {
+			t.Errorf("username = %q, want john.doe", rec.Username)
+		}
+		source, _ := rec.Data["source"].(string)
+		file := browsertest.RequireFileObject(t, rec.Data["file"], source, "", "directory")
+		if file["access_mask"] != uint32(0o755) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["status"] == nil {
+			t.Errorf("file values lost: %v", rec.Data)
+		}
+		if file["source"] == collection.FileSourceNotObserved || file["logical_size"] == nil {
+			t.Errorf("file = %v, want the observed stat with the size", file)
+		}
+		browsertest.RequireNoKeys(t, rec.Data, "mode", "mod_time", "size_bytes")
+		cp, _ := rec.Data["chrome_profile"].(map[string]any)
+		if cp["directory"] != "Default" || cp["browser"] != "Chrome" || cp["name"] != "Work" || cp["email"] != "john@example.com" || cp["gaia_id"] != "1234" {
+			t.Errorf("chrome_profile = %v", rec.Data["chrome_profile"])
+		}
+	}
+}
+
+// TestChromeNotificationsPreferencesFailureKeepsValues checks that a
+// Preferences file that failed with no raw bytes keeps its size, mtime,
+// integrity issues, size limit and chrome_profile in the collection_error
+// record (R10).
+func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
+	var records []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: "browser"}, func(rec types.Record) error {
+		records = append(records, rec)
+		return nil
+	})
+	stats := collectionStats{st: st}
+	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	info := profileInfo{username: "john.doe", profilePath: "/Users/john.doe/Default", profileName: "Default", browserName: "Chrome"}
+	prefs := notificationPrefsData{path: "/Users/john.doe/Default/Preferences", status: "size_limit_exceeded", errorMessage: "too big", size: 99 << 20, mtime: mtime, integrityIssues: []string{"link_count_changed"},
+		info: fakeFileInfo{name: "Preferences", size: 99 << 20, mtime: mtime}, infoSource: collection.FileSourceFstat}
+	count, err := streamProfileNotifications(t.Context(), info, prefs, &stats, st.Emit)
+	if err != nil || count != 1 || len(records) != 1 {
+		t.Fatalf("count = %d, err = %v, records = %v", count, err, records)
+	}
+	data := records[0].Data
+	if data["record_kind"] != collection.ErrorRecordKind || records[0].Username != "john.doe" {
+		t.Fatalf("record = %v", records[0])
+	}
+	file := browsertest.RequireFileObject(t, data["file"], prefs.path, collection.FileSourceFstat, "regular")
+	if file["logical_size"] != int64(99<<20) || data["max_size_bytes"] != int64(maxPrefsFileSize) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || data["status"] != "size_limit_exceeded" {
+		t.Errorf("Preferences values lost: %v", data)
+	}
+	browsertest.RequireNoKeys(t, data, "size_bytes", "mod_time")
+	if issues, _ := data["integrity_issues"].([]string); len(issues) != 1 || issues[0] != "link_count_changed" {
+		t.Errorf("integrity_issues = %v", data["integrity_issues"])
+	}
+	if cp, _ := data["chrome_profile"].(map[string]any); cp["directory"] != "Default" || cp["browser"] != "Chrome" {
+		t.Errorf("chrome_profile = %v", data["chrome_profile"])
+	}
+}
+
+// A path that was a link at the Lstat and is not the same link after the
+// Readlink gives a symlink object with symlink_target_error.
+func TestChromeNotificationsChangedLinkHasSymlinkTargetError(t *testing.T) {
+	var records []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: "browser"}, func(rec types.Record) error {
+		records = append(records, rec)
+		return nil
+	})
+	stats := collectionStats{st: st}
+	link := filepath.Join(t.TempDir(), "000003.ldb")
+	if err := os.Symlink("first", link); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := profileInfo{username: "john.doe", profilePath: "/Users/john.doe/Default", profileName: "Default", browserName: "Chrome"}
+	if err := stats.failChangedLink(info, link, "sstable_open", fi, errors.New("link changed")); err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %v, want one collection_error", records)
+	}
+	file := browsertest.RequireFileObject(t, records[0].Data["file"], link, collection.FileSourceFstatat, "symlink")
+	if file["symlink_target"] != nil || file["symlink_target_error"] != collection.SymlinkTargetChangedAfterLstat {
+		t.Errorf("file symlink_target, symlink_target_error = %#v, %#v; want nil, changed after lstat", file["symlink_target"], file["symlink_target_error"])
+	}
+}
+
+// TestChromeNotificationsPlatformLogAbortKeepsCount checks that a WAL log
+// whose parse stopped after it gave records keeps the count, the size and
+// the mtime in a parser_diagnostic record.
+func TestChromeNotificationsPlatformLogAbortKeepsCount(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "john.doe")
+	profile := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	writePlatformLog(t, profile, "000003.log", []byte("0123456789"))
+	logPath := filepath.Join(profile, "Platform Notifications", "000003.log")
+	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	if err := os.Chtimes(logPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("synthetic parser failure")
+	mod := notificationsModule{logParser: func(_ context.Context, _ io.Reader, _ string, cb func(ldbEntry) error) error {
+		if err := cb(ldbEntry{opType: "malformed", parseStatus: "short_batch", parseError: "short"}); err != nil {
+			return err
+		}
+		return sentinel
+	}}
+	recs := collectNotificationsWithModule(t, home, mod)
+	var found bool
+	for _, rec := range recs {
+		if rec.Data["status"] != "platform_log_parse_aborted" {
+			continue
+		}
+		found = true
+		file := browsertest.RequireFileObject(t, rec.Data["file"], logPath, collection.FileSourceLstat, "regular")
+		if rec.Data["record_kind"] != "parser_diagnostic" || rec.Data["records_emitted_before_error"] != 1 || file["logical_size"] != int64(10) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || rec.Data["evidence_partial"] != true {
+			t.Errorf("platform log values lost: %v", rec.Data)
+		}
+		browsertest.RequireNoKeys(t, rec.Data, "size_bytes", "mod_time", "mode")
+		if !rec.EventTime.Equal(mtime) || rec.Username != "john.doe" {
+			t.Errorf("event_time = %v, username = %q", rec.EventTime, rec.Username)
+		}
+	}
+	if !found {
+		t.Fatalf("no platform_log_parse_aborted record in %v", recs)
+	}
+}
+
+// TestChromeNotificationsSymlinkedProfileKeepsVariantValues checks that the
+// excluded_entry record of a symlinked profile keeps the account as its
+// username, the Chrome variant directory, its mode and mtime, and the
+// chrome_profile.
+func TestChromeNotificationsSymlinkedProfileKeepsVariantValues(t *testing.T) {
+	home := t.TempDir()
+	target := writeChromeProfile(t, home, "Default", map[string]any{})
+	variant := filepath.Dir(target)
+	link := filepath.Join(variant, "Profile 1")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	if err := os.Chtimes(variant, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	useChromeHomes(t, home)
+
+	records, err := collectDataRecords(t, t.Context(), notificationsModule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, rec := range records {
+		if rec.Data["record_kind"] != collection.ExcludedRecordKind {
+			continue
+		}
+		found = true
+		file := browsertest.RequireFileObject(t, rec.Data["chrome_variant_file"], variant, collection.FileSourceFstat, "directory")
+		if rec.Data["path"] != link || rec.Data["chrome_variant"] != "Chrome" || rec.Data["chrome_variant_path"] != variant || file["modified_time"] != mtime.Format(time.RFC3339Nano) {
+			t.Errorf("variant values lost: %v", rec.Data)
+		}
+		browsertest.RequireNoKeys(t, rec.Data, "chrome_variant_mode", "chrome_variant_mod_time")
+		if cp, _ := rec.Data["chrome_profile"].(map[string]any); cp["directory"] != "Profile 1" || cp["browser"] != "Chrome" {
+			t.Errorf("chrome_profile = %v", rec.Data["chrome_profile"])
+		}
+		if want := filepath.Base(home); rec.Username != want {
+			t.Errorf("Username = %q, want the account %q", rec.Username, want)
+		}
+	}
+	if !found {
+		t.Fatal("no excluded_entry record")
+	}
+}
+
+// TestNotificationsWALListedAsLinkIsCheckedAgain checks that a WAL log that
+// the directory listing showed as a symbolic link, but that is a regular
+// file when Kangal processes it, is not recorded as an excluded link. The
+// listing is old, so Kangal runs Lstat again and reads the regular file
+// (R1, R6).
+func TestNotificationsWALListedAsLinkIsCheckedAgain(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "Users", "john.doe")
+	profilePath := writeChromeProfile(t, home, "Default", permsPrefs("", map[string]any{}, map[string]any{}, nil))
+	dir := filepath.Join(profilePath, "Platform Notifications")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "000003.log")
+	if err := os.Symlink("/elsewhere/000003.log", logPath); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Type()&os.ModeSymlink == 0 {
+		t.Fatalf("ReadDir = %v, %v, want one symbolic link", entries, err)
+	}
+	// The link becomes a regular WAL after the listing.
+	if err := os.Remove(logPath); err != nil {
+		t.Fatal(err)
+	}
+	key := notificationKey("DATA", "https_x.com_0", "https://x.com/n#1")
+	val := notificationValue("SwappedIn", "", "Body", "tag", "https://x.com/i.png")
+	if err := os.WriteFile(logPath, frameRecord(ldbRecordFull, buildWriteBatch(1, putEntry(key, val), 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirFile.Close()
+
+	var recs []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: "browser"}, func(rec types.Record) error {
+		recs = append(recs, rec)
+		return nil
+	})
+	stats := collectionStats{st: st}
+	info := profileInfo{username: "john.doe", profilePath: profilePath, profileName: "Default", browserName: "Chrome"}
+	artifact := platformArtifact{name: "000003.log", path: logPath, entry: entries[0]}
+	if _, err := processPlatformLog(t.Context(), dirFile, artifact, info, notificationPrefsData{}, newRecordBuilder(moduleName), parseLevelDBLog, &stats, st.Emit); err != nil {
+		t.Fatalf("processPlatformLog = %v", err)
+	}
+	var read bool
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ExcludedRecordKind {
+			t.Fatalf("record = %v, want no excluded_entry: the path is not a symbolic link now", rec.Data)
+		}
+		if rec.Data["title"] == "SwappedIn" {
+			read = true
+		}
+	}
+	if !read {
+		t.Errorf("records = %v, want the record of the regular WAL", recs)
+	}
+}
+
+// fakeFileInfo is an os.FileInfo without a stat structure.
+type fakeFileInfo struct {
+	name  string
+	size  int64
+	mtime time.Time
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return f.size }
+func (f fakeFileInfo) Mode() os.FileMode  { return 0o644 }
+func (f fakeFileInfo) ModTime() time.Time { return f.mtime }
+func (f fakeFileInfo) IsDir() bool        { return false }
+func (f fakeFileInfo) Sys() any           { return nil }

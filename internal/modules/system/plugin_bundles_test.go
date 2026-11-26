@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -21,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,16 +40,61 @@ func TestSharedPluginBundleAssessmentIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	invoked := false
-	data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
+	data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, &prefTestSign{}, func(_ context.Context, _ string, data map[string]any) error {
 		invoked = true
 		data["fixture_assessment"] = "reported"
 		return os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), []byte("replaced during assessment"), 0600)
 	})
-	if !invoked || data["enrichment_integrity_valid"] != false || data["partial"] != true {
-		t.Errorf("invoked = %v, want true; enrichment_integrity_valid = %v, want false; partial = %v, want true", invoked, data["enrichment_integrity_valid"], data["partial"])
+	if !invoked || data["enrichment_integrity_valid"] != false || data["evidence_partial"] != true {
+		t.Errorf("invoked = %v, want true; enrichment_integrity_valid = %v, want false; partial = %v, want true", invoked, data["enrichment_integrity_valid"], data["evidence_partial"])
 	}
 	if data["fixture_assessment"] != "reported" {
 		t.Errorf("fixture_assessment = %v, want %q", data["fixture_assessment"], "reported")
+	}
+}
+
+// A failed SHA-1 of the bundle executable is enrichment (R20): the record
+// keeps the error text without evidence_partial, the later enrichment steps
+// still run, and the status counts the bundle in enrichment_failed_count
+// without partial.
+func TestSharedPluginBundleExecutableHashFailureIsEnrichment(t *testing.T) {
+	root := prefTestRoot(t)
+	prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+	m := prefRoots(preferencePaneRoot{Path: root, Scope: "system"})
+	sha := &prefTestSHA{digestErr: errors.New("fixture hash failure")}
+	sign := &prefTestSign{}
+	run := prefTestRun(t, m, sha, sign)
+	var records []types.Record
+	if err := m.Stream(t.Context(), run, func(record types.Record) error { records = append(records, record); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 1 {
+		t.Fatalf("bundle records = %d, want 1", len(data))
+	}
+	bundle := data[0].Data
+	if bundle["evidence_partial"] != false || bundle["executable_sha1"] != nil {
+		t.Errorf("evidence_partial = %v, want false; executable_sha1 = %v, want nil", bundle["evidence_partial"], bundle["executable_sha1"])
+	}
+	if errs, _ := bundle["errors"].([]string); !slices.Contains(errs, "fixture hash failure") {
+		t.Errorf("errors = %v, want the hash error text", bundle["errors"])
+	}
+	if bundle["binary_file"] == nil || bundle["enrichment_skipped"] != nil || len(sign.calls) != 1 || bundle["enrichment_integrity_valid"] != true {
+		t.Errorf("binary_file = %v, enrichment_skipped = %v, signing calls = %d, enrichment_integrity_valid = %v; want the executable observed and code signing run", bundle["binary_file"], bundle["enrichment_skipped"], len(sign.calls), bundle["enrichment_integrity_valid"])
+	}
+	executable, _ := bundle["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", executable)
+	if executable["source"] != "fstat" || executable["object_type"] != "regular" || executable["path"] != filepath.Join(data[0].SourcePath, "Contents", "MacOS", "fixture") {
+		t.Errorf("binary_file = %v, want an fstat regular object of the bundle executable", executable)
+	}
+	plistFile, _ := bundle["info_plist_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "info_plist_file", plistFile, "sha1")
+	if plistFile["source"] != "fstat" || plistFile["object_type"] != "regular" || plistFile["path"] != filepath.Join(data[0].SourcePath, "Contents", "Info.plist") {
+		t.Errorf("info_plist_file = %v, want an fstat regular object of the Info.plist", plistFile)
+	}
+	status := prefTestStatus(t, records)
+	if status["partial"] != false || status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 {
+		t.Errorf("partial/enrichment_failed_count/evidence_partial_emitted = %v/%v/%v, want false/1/0", status["partial"], status["enrichment_failed_count"], status["evidence_partial_emitted"])
 	}
 }
 
@@ -77,8 +124,8 @@ func TestSharedPluginBundleExecutableSymlinkAndFIFO(t *testing.T) {
 			if len(data) != 1 {
 				t.Fatalf("kind %s: bundle records = %d, want 1", kind, len(data))
 			}
-			if data[0].Data["partial"] != true || data[0].Data["executable_sha1"] != nil {
-				t.Errorf("kind %s: partial = %v, want true; executable_sha1 = %v, want nil", kind, data[0].Data["partial"], data[0].Data["executable_sha1"])
+			if data[0].Data["evidence_partial"] != true || data[0].Data["executable_sha1"] != nil {
+				t.Errorf("kind %s: partial = %v, want true; executable_sha1 = %v, want nil", kind, data[0].Data["evidence_partial"], data[0].Data["executable_sha1"])
 			}
 		})
 	}
@@ -117,40 +164,42 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 				t.Fatalf("%s link: bundle records = %d, want 1", position, len(bundles))
 			}
 			data := bundles[0].Data
-			if data["partial"] != true || data["executable_sha1"] != nil {
-				t.Errorf("%s link: partial = %v, want true; executable_sha1 = %v, want nil", position, data["partial"], data["executable_sha1"])
+			if data["evidence_partial"] != true || data["executable_sha1"] != nil {
+				t.Errorf("%s link: partial = %v, want true; executable_sha1 = %v, want nil", position, data["evidence_partial"], data["executable_sha1"])
 			}
-			file, isMap := data["executable_file"].(map[string]any)
+			file, isMap := data["binary_file"].(map[string]any)
 			if !isMap {
-				t.Fatalf("%s link: executable_file = %T, want a map", position, data["executable_file"])
+				t.Fatalf("%s link: binary_file = %T, want a map", position, data["binary_file"])
 			}
-			fileMetadata, _ := file["metadata"].(map[string]any)
 			observation, observed := data["executable_observation"].(map[string]any)
 			if position == "final executable" {
 				// The refused executable link is the observed reference itself.
-				if fmt.Sprint(fileMetadata["inode"]) != fmt.Sprint(linkStat.Ino) || file["symlink_target"] != target {
-					t.Errorf("final link: executable_file inode = %v, symlink_target = %v; want the link's inode %d and target %q", fileMetadata["inode"], file["symlink_target"], linkStat.Ino, target)
+				assertSystemFileObjectKeys(t, "final link binary_file", file, "symlink_target")
+				if fmt.Sprint(file["inode"]) != fmt.Sprint(linkStat.Ino) || file["symlink_target"] != target || file["object_type"] != "symlink" || file["source"] != "fstatat" || file["path"] != executable {
+					t.Errorf("final link: binary_file = %v; want the link's inode %d, target %q, object_type symlink, source fstatat and path %q", file, linkStat.Ino, target, executable)
 				}
 				if observed {
-					t.Errorf("final link: executable_observation = %v, want none because executable_file holds the link", observation)
+					t.Errorf("final link: executable_observation = %v, want none because binary_file holds the link", observation)
 				}
 				return
 			}
 			// The executable itself was never observed; the refused ancestor
 			// link keeps its identity in a separate diagnostic observation.
-			if fileMetadata["source"] != "not_observed" {
-				t.Errorf("ancestor link: executable_file metadata source = %v, want not_observed", fileMetadata["source"])
+			assertSystemFileObjectKeys(t, "ancestor link binary_file", file)
+			if file["source"] != "not_observed" || file["path"] != executable {
+				t.Errorf("ancestor link: binary_file source = %v, path = %v; want not_observed and %q", file["source"], file["path"], executable)
 			}
 			if !observed {
 				t.Fatalf("ancestor link: executable_observation = %v, want the refused ancestor link", data["executable_observation"])
 			}
-			if observation["path"] != executable || observation["refused_component"] != macOS || observation["symlink_target"] != target {
-				t.Errorf("ancestor link: observation path = %v, refused_component = %v, symlink_target = %v; want %q, %q, %q", observation["path"], observation["refused_component"], observation["symlink_target"], executable, macOS, target)
+			metadata, _ := observation["refused_component_file"].(map[string]any)
+			assertSystemFileObjectKeys(t, "executable_observation.refused_component_file", metadata, "symlink_target")
+			if observation["path"] != executable || metadata["path"] != macOS || metadata["symlink_target"] != target {
+				t.Errorf("ancestor link: observation path = %v, refused_component_file path = %v, symlink_target = %v; want %q, %q, %q", observation["path"], metadata["path"], metadata["symlink_target"], executable, macOS, target)
 			}
-			metadata, _ := observation["metadata"].(map[string]any)
-			for key, want := range map[string]any{"source": "fstatat", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "mtime_sec": linkStat.Mtim.Sec} {
+			for key, want := range map[string]any{"source": "fstatat", "object_type": "symlink", "inode": linkStat.Ino, "device": linkStat.Dev, "uid": linkStat.Uid, "mode": linkStat.Mode, "modified_time_raw": fmt.Sprintf("%d.%09d", linkStat.Mtim.Sec, linkStat.Mtim.Nsec)} {
 				if fmt.Sprint(metadata[key]) != fmt.Sprint(want) {
-					t.Errorf("ancestor link: observation metadata %s = %v, want %v from lstat", key, metadata[key], want)
+					t.Errorf("ancestor link: refused_component_file %s = %v, want %v from lstat", key, metadata[key], want)
 				}
 			}
 		})
@@ -173,8 +222,8 @@ func TestSharedPluginBundleOversizedPlist(t *testing.T) {
 		t.Errorf("parent evidence_chunked = %v, want true", parent.Data["evidence_chunked"])
 	}
 	data := pluginTestReconstructData(t, records, parent)
-	if data["partial"] != true || data["info_plist_truncated"] != true || data["info_plist_sha1"] != sha1Sum(raw) || data["info_plist"] != nil {
-		t.Errorf("partial = %v, want true; info_plist_truncated = %v, want true; info_plist_sha1 = %v, want %v; info_plist = %v, want nil", data["partial"], data["info_plist_truncated"], data["info_plist_sha1"], sha1Sum(raw), data["info_plist"])
+	if data["evidence_partial"] != true || data["info_plist_truncated"] != true || data["info_plist_sha1"] != sha1Sum(raw) || data["info_plist"] != nil {
+		t.Errorf("partial = %v, want true; info_plist_truncated = %v, want true; info_plist_sha1 = %v, want %v; info_plist = %v, want nil", data["evidence_partial"], data["info_plist_truncated"], data["info_plist_sha1"], sha1Sum(raw), data["info_plist"])
 	}
 	if data["info_plist_raw"].(map[string]any)["length"] != float64(pluginPlistLimit) || len(sha.observed) != 0 {
 		t.Errorf("info_plist_raw.length = %v, want %d; sha observed = %d, want 0", data["info_plist_raw"].(map[string]any)["length"], pluginPlistLimit, len(sha.observed))
@@ -205,9 +254,9 @@ func TestSharedPluginBundleExecutableMutationAcrossCommands(t *testing.T) {
 			} else {
 				assess = func(context.Context, string, map[string]any) error { return mutate() }
 			}
-			data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, signer, assess)
-			if data["partial"] != true || data["enrichment_integrity_valid"] != false {
-				t.Errorf("kind %s: partial = %v, want true; enrichment_integrity_valid = %v, want false", kind, data["partial"], data["enrichment_integrity_valid"])
+			data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signer, assess)
+			if data["evidence_partial"] != true || data["enrichment_integrity_valid"] != false {
+				t.Errorf("kind %s: partial = %v, want true; enrichment_integrity_valid = %v, want false", kind, data["evidence_partial"], data["enrichment_integrity_valid"])
 			}
 			if data["executable_sha1"] == nil || len(data["errors"].([]string)) == 0 {
 				t.Errorf("kind %s: executable_sha1 = %v, want observed digest; errors = %v, want non-empty", kind, data["executable_sha1"], data["errors"])
@@ -233,10 +282,14 @@ func TestSharedPluginBundleExecutableObserveDiagnostic(t *testing.T) {
 	// The production service reports a refused final link as the reference
 	// itself: its path, target, and lstat identity, with no original_path
 	// because the discovered path is already canonical.
-	reference := data["executable_file"].(map[string]any)
-	_, hasOriginal := reference["original_path"]
-	if reference["path"] != executable || hasOriginal || reference["symlink_target"] != "/not/read" || reference["metadata"].(map[string]any)["inode"] == nil {
-		t.Errorf("executable_file: path = %v, want %v; original_path present = %v, want false; symlink_target = %v, want /not/read; metadata.inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["metadata"].(map[string]any)["inode"])
+	reference := data["binary_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "binary_file", reference, "symlink_target")
+	_, hasOriginal := data["executable_original_path"]
+	if reference["path"] != executable || hasOriginal || reference["symlink_target"] != "/not/read" || reference["inode"] == nil {
+		t.Errorf("binary_file: path = %v, want %v; executable_original_path present = %v, want false; symlink_target = %v, want /not/read; inode = %v, want non-nil", reference["path"], executable, hasOriginal, reference["symlink_target"], reference["inode"])
+	}
+	if _, ok := data["executable_integrity_issues"]; !ok {
+		t.Error("executable_integrity_issues is missing")
 	}
 	if data["enrichment_integrity_valid"] != false {
 		t.Errorf("enrichment_integrity_valid = %v, want false", data["enrichment_integrity_valid"])
@@ -259,11 +312,13 @@ func TestSharedPluginPlistLinkRetainsIdentity(t *testing.T) {
 	}
 	data := prefTestData(records)[0].Data
 	reference := data["info_plist_observation"].(map[string]any)
-	if reference["path"] != source || reference["refused_component"] != source || reference["symlink_target"] != "/not/read" || reference["metadata"].(map[string]any)["inode"] == nil || reference["metadata"].(map[string]any)["source"] != "fstatat" {
-		t.Errorf("info_plist_observation: path = %v, refused_component = %v, symlink_target = %v, metadata.inode = %v, metadata.source = %v; want %v, %v, /not/read, non-nil, fstatat", reference["path"], reference["refused_component"], reference["symlink_target"], reference["metadata"].(map[string]any)["inode"], reference["metadata"].(map[string]any)["source"], source, source)
+	refused, _ := reference["refused_component_file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "info_plist_observation.refused_component_file", refused, "symlink_target")
+	if reference["path"] != source || len(reference) != 2 || refused["path"] != source || refused["symlink_target"] != "/not/read" || refused["inode"] == nil || refused["source"] != "fstatat" {
+		t.Errorf("info_plist_observation = %v; want path %v and a refused_component_file with path %v, target /not/read, an inode and source fstatat", reference, source, source)
 	}
-	if data["enrichment_integrity_valid"] != false || data["partial"] != true {
-		t.Errorf("enrichment_integrity_valid = %v, want false; partial = %v, want true", data["enrichment_integrity_valid"], data["partial"])
+	if data["enrichment_integrity_valid"] != false || data["evidence_partial"] != true {
+		t.Errorf("enrichment_integrity_valid = %v, want false; partial = %v, want true", data["enrichment_integrity_valid"], data["evidence_partial"])
 	}
 }
 
@@ -295,8 +350,15 @@ func TestSharedPluginLinkReadFailurePreservesOriginalIdentity(t *testing.T) {
 		t.Fatalf("original failed observation lost: %v", err)
 	}
 	observed := pluginSourceObservation(t.Context(), link, err)
-	if observed["entry_type"] != "symlink" || observed["metadata"].(map[string]any)["inode"] != original.Inode || observed["observation_error"] == nil {
-		t.Errorf("source_entry.entry_type = %v, want symlink; metadata.inode = %v, want %v; observation_error = %v, want non-nil", observed["entry_type"], observed["metadata"].(map[string]any)["inode"], original.Inode, observed["observation_error"])
+	entry, _ := observed["file"].(map[string]any)
+	assertSystemFileObjectKeys(t, "source_entry.file", entry, "symlink_target", "symlink_target_error")
+	if entry["object_type"] != "symlink" || entry["path"] != link || entry["inode"] != original.Inode || entry["symlink_target"] != nil || entry["symlink_target_error"] != sentinel.Error() || observed["observation_error"] == nil {
+		t.Errorf("source_entry.file = %v, want a symlink object of %q with inode %v, symlink_target null and symlink_target_error %q; observation_error = %v, want non-nil", entry, link, original.Inode, sentinel.Error(), observed["observation_error"])
+	}
+	for _, old := range []string{"path", "entry_type", "symlink_target", "metadata"} {
+		if _, ok := observed[old]; ok {
+			t.Errorf("source_entry has the old key %q", old)
+		}
 	}
 }
 
@@ -424,8 +486,8 @@ func TestSharedPluginDecoderPanicContained(t *testing.T) {
 		t.Fatal("panic-evidence record is invalid JSON")
 	}
 	data := bundles[0].Data
-	if data["partial"] != true {
-		t.Fatalf("partial = %v, want true", data["partial"])
+	if data["evidence_partial"] != true {
+		t.Fatalf("partial = %v, want true", data["evidence_partial"])
 	}
 	joined := strings.Join(data["errors"].([]string), ";")
 	if !strings.Contains(joined, "plist decoder panic") {
@@ -510,13 +572,13 @@ func TestSharedPluginBundleRelaxedAppleXML(t *testing.T) {
 			}
 			signing := &prefTestSign{}
 			assessed := false
-			data := inspectPluginBundle(t.Context(), path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
+			data, _ := inspectPluginBundle(t.Context(), "test_plugins", path, identity, &prefTestSHA{}, signing, func(context.Context, string, map[string]any) error { assessed = true; return nil })
 			if data["info_plist_sha1"] != sha1Sum(raw) {
 				t.Fatal("digest must identify original bytes")
 			}
 			if malformed {
-				if data["info_plist"] != nil || data["partial"] != true || assessed || len(signing.calls) != 0 {
-					t.Errorf("info_plist = %v, want nil; partial = %v, want true; assessed = %v, want false; signing calls = %d, want 0", data["info_plist"], data["partial"], assessed, len(signing.calls))
+				if data["info_plist"] != nil || data["evidence_partial"] != true || assessed || len(signing.calls) != 0 {
+					t.Errorf("info_plist = %v, want nil; partial = %v, want true; assessed = %v, want false; signing calls = %d, want 0", data["info_plist"], data["evidence_partial"], assessed, len(signing.calls))
 				}
 				encoded := data["info_plist_raw"].(map[string]any)["base64"].(string)
 				if encoded != base64.StdEncoding.EncodeToString(raw) {
@@ -559,12 +621,12 @@ func TestPluginEvidenceErrorsKeepDistinctDiagnostics(t *testing.T) {
 	origLogger := log.Logger
 	log.Logger = zerolog.New(&logged)
 	t.Cleanup(func() { log.Logger = origLogger })
-	data := map[string]any{"errors": []string{}, "partial": false}
+	data := map[string]any{"errors": []string{}, "evidence_partial": false}
 	for _, message := range []string{"read failed", "read failed", "integrity failed"} {
-		pluginEvidenceError(data, errors.New(message))
+		pluginEvidenceError("test_plugins", data, errors.New(message))
 	}
-	if data["partial"] != true || strings.Join(data["errors"].([]string), ";") != "read failed;integrity failed" {
-		t.Errorf("partial = %v, want true; errors = %q, want %q", data["partial"], strings.Join(data["errors"].([]string), ";"), "read failed;integrity failed")
+	if data["evidence_partial"] != true || strings.Join(data["errors"].([]string), ";") != "read failed;integrity failed" {
+		t.Errorf("partial = %v, want true; errors = %q, want %q", data["evidence_partial"], strings.Join(data["errors"].([]string), ";"), "read failed;integrity failed")
 	}
 	// Error text can quote artifact content, so it stays in the record only.
 	if out := logged.String(); strings.Contains(out, "read failed") || strings.Contains(out, "integrity failed") || !strings.Contains(out, errPluginEvidenceLogged.Error()) {
@@ -615,4 +677,227 @@ func TestOpenPathSearchOnlyIntermediate(t *testing.T) {
 		t.Fatalf("search-only final folder %q: %v", guard, err)
 	}
 	_ = file.Close() // Read-only fixture descriptor.
+}
+
+// The shared helper logs with the caller's module name as the message
+// prefix (ACQ-9), so the debug log can be filtered by module.
+func TestPluginEvidenceErrorLogsWithModulePrefix(t *testing.T) {
+	var logs bytes.Buffer
+	original := log.Logger
+	log.Logger = zerolog.New(&logs).Level(zerolog.DebugLevel)
+	t.Cleanup(func() { log.Logger = original })
+
+	data := map[string]any{"bundle_path": "/Library/X.bundle", "errors": []string{}}
+	pluginEvidenceError("preference_panes", data, errors.New("read failed"))
+
+	if !strings.Contains(logs.String(), `"message":"preference_panes: plugin evidence is partial"`) {
+		t.Errorf("log = %s, want the module name prefix", logs.String())
+	}
+}
+
+// A cancellation during an enrichment step is not a failed enrichment
+// (R12, R20): the bundle is not counted in enrichment_failed_count, and the
+// record is partial because the run stopped.
+func TestSharedPluginBundleCancelledEnrichmentIsNotAFailure(t *testing.T) {
+	for _, step := range []string{"signing", "assess", "hash"} {
+		t.Run(step, func(t *testing.T) {
+			root := prefTestRoot(t)
+			path := prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+			file, err := openPluginPath(t.Context(), path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity, err := pluginDescriptorIdentity(file)
+			_ = file.Close() // Read-only fixture descriptor.
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sha := &prefTestSHA{}
+			signer := &prefTestSign{}
+			var assess func(context.Context, string, map[string]any) error
+			switch step {
+			case "signing":
+				signer.inspect = func(string) (collection.CodeSignResult, error) {
+					cancel()
+					return collection.CodeSignResult{}, fmt.Errorf("codesign: %w", context.Canceled)
+				}
+			case "assess":
+				assess = func(context.Context, string, map[string]any) error {
+					cancel()
+					return fmt.Errorf("assess: %w", context.Canceled)
+				}
+			case "hash":
+				// Cancel in the hash step, so the earlier steps run.
+				sha.beforeDigest = cancel
+				sha.digestErr = fmt.Errorf("digest: %w", context.Canceled)
+			}
+			data, enrichmentFailed := inspectPluginBundle(ctx, "test_plugins", path, identity, sha, signer, assess)
+			if enrichmentFailed {
+				t.Errorf("enrichmentFailed = true, want false for a cancellation")
+			}
+			if data["evidence_partial"] != true {
+				t.Errorf("evidence_partial = %v, want true after a cancellation", data["evidence_partial"])
+			}
+			if step == "hash" {
+				if len(sha.observed) != 1 {
+					t.Errorf("observed = %q, want the executable once", sha.observed)
+				}
+				if errs, _ := data["errors"].([]string); !slices.Contains(errs, "digest: context canceled") {
+					t.Errorf("errors = %q, want the digest error", errs)
+				}
+			}
+		})
+	}
+}
+
+// The errors of a joined error are kept as separate entries, also when
+// another error wraps the joined error.
+func TestPluginEnrichmentErrorSplitsWrappedJoinedError(t *testing.T) {
+	data := map[string]any{"errors": []string{}}
+	err := fmt.Errorf("signing: %w", errors.Join(errors.New("first"), errors.New("second")))
+	if !pluginEnrichmentError("test_plugins", data, err) {
+		t.Fatal("pluginEnrichmentError = false, want true")
+	}
+	if got := data["errors"].([]string); !slices.Equal(got, []string{"first", "second"}) {
+		t.Errorf("errors = %q, want [first second]", got)
+	}
+}
+
+// A record whose errors value is not a []string does not panic: the module
+// keeps the old value and adds the new text.
+func TestPluginErrorListToleratesAnotherType(t *testing.T) {
+	data := map[string]any{"errors": "replaced by a callback"}
+	pluginEnrichmentError("test_plugins", data, errors.New("enrichment"))
+	pluginEvidenceError("test_plugins", data, errors.New("evidence"))
+	got, ok := data["errors"].([]string)
+	if !ok || !slices.Contains(got, "enrichment") || !slices.Contains(got, "evidence") || !slices.Contains(got, "replaced by a callback") {
+		t.Errorf("errors = %#v, want the old value and both texts", data["errors"])
+	}
+}
+
+// A bundle component that does not exist on disk is an observed fact, not lost
+// evidence: the record keeps the error text and bundle_incomplete, and it is
+// not partial. Many /System/Library/PreferencePanes bundles are stubs of this
+// type on current macOS.
+func TestSharedPluginBundleMissingComponentIsIncomplete(t *testing.T) {
+	for _, missing := range []string{"Contents", "Contents/Info.plist", "Contents/MacOS", "Contents/MacOS/fixture"} {
+		t.Run(missing, func(t *testing.T) {
+			root := prefTestRoot(t)
+			path := prefTestBundle(t, root, "stub.prefPane", prefTestValues(), plist.XMLFormat)
+			if err := os.RemoveAll(filepath.Join(path, missing)); err != nil {
+				t.Fatal(err)
+			}
+			records, _, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "system"}), &prefTestSign{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := prefTestData(records)
+			if len(data) != 1 {
+				t.Fatalf("bundle records = %d, want 1", len(data))
+			}
+			bundle := data[0].Data
+			if bundle["evidence_partial"] != false || bundle["bundle_incomplete"] != true {
+				t.Errorf("evidence_partial = %v, want false; bundle_incomplete = %v, want true", bundle["evidence_partial"], bundle["bundle_incomplete"])
+			}
+			if errs, _ := bundle["errors"].([]string); len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "no such file or directory") {
+				t.Errorf("errors = %v, want the missing-component error text", bundle["errors"])
+			}
+			if bundle["enrichment_skipped"] != "incomplete_primary_evidence" {
+				t.Errorf("enrichment_skipped = %v, want incomplete_primary_evidence", bundle["enrichment_skipped"])
+			}
+			status := prefTestStatus(t, records)
+			if status["partial"] != false || status["evidence_partial_emitted"] != 0 {
+				t.Errorf("partial/evidence_partial_emitted = %v/%v, want false/0", status["partial"], status["evidence_partial_emitted"])
+			}
+		})
+	}
+}
+
+// An Info.plist that exists but cannot be read is lost evidence: the record
+// stays partial and is not marked bundle_incomplete.
+func TestSharedPluginBundleUnreadablePlistIsPartial(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("permission denial is not reproducible as root")
+	}
+	root := prefTestRoot(t)
+	path := prefTestBundle(t, root, "fixture.prefPane", prefTestValues(), plist.XMLFormat)
+	plistPath := filepath.Join(path, "Contents", "Info.plist")
+	if err := os.Chmod(plistPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(plistPath, 0o600) })
+	records, _, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "system"}), &prefTestSign{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := prefTestData(records)
+	if len(data) != 1 {
+		t.Fatalf("bundle records = %d, want 1", len(data))
+	}
+	bundle := data[0].Data
+	if bundle["evidence_partial"] != true || bundle["bundle_incomplete"] != nil {
+		t.Errorf("evidence_partial = %v, want true; bundle_incomplete = %v, want absent", bundle["evidence_partial"], bundle["bundle_incomplete"])
+	}
+	if status := prefTestStatus(t, records); status["partial"] != true {
+		t.Errorf("partial = %v, want true", status["partial"])
+	}
+}
+
+// pluginReferenceFile labels the identity with the stat that gave it. The
+// SHA-1 service sets the fstat identity of the opened descriptor before its
+// observation check, so a failed check keeps source fstat. A refusal before
+// the open keeps the fstatat of the entry.
+func TestPluginReferenceFileSource(t *testing.T) {
+	identity := collection.FileIdentity{Device: 1, Inode: 2, Mode: 0o100644, Size: 3}
+	reference := collection.FileReference{Path: "/p/exec", Identity: identity}
+	for _, test := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "observed", err: nil, want: collection.FileSourceFstat},
+		{name: "descriptor check", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "observation", Issues: []string{"inode_changed"}}, want: collection.FileSourceFstat},
+		{name: "path check", err: errors.Join(&collection.FileIntegrityError{Path: "/p/exec", Stage: "observation-path", Issues: []string{"inode_changed"}}), want: collection.FileSourceFstat},
+		{name: "symlink", err: &collection.FileSymlinkError{Path: "/p/exec", Component: "/p/exec"}, want: collection.FileSourceFstatat},
+		{name: "not regular", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "pre-open", Issues: []string{"not_regular_file"}}, want: collection.FileSourceFstatat},
+		{name: "open mismatch", err: &collection.FileIntegrityError{Path: "/p/exec", Stage: "open", Issues: []string{"inode_changed"}}, want: collection.FileSourceFstatat},
+	} {
+		if got := pluginReferenceFile("/p/exec", reference, test.err)["source"]; got != test.want {
+			t.Errorf("%s: source = %v, want %s", test.name, got, test.want)
+		}
+	}
+}
+
+// A symlink whose readlink failed has no link text. Its file object has
+// symlink_target null and symlink_target_error "not read" when no readlink
+// error is known, for a refused component and for a SHA-1 reference. A
+// readlink error, from the caller or in the FileSymlinkError, stays the error
+// text.
+func TestPluginFileObjectSymlinkTargetNotRead(t *testing.T) {
+	link := collection.FileIdentity{Device: 1, Inode: 2, Mode: unix.S_IFLNK | 0o755}
+	for _, test := range []struct {
+		name      string
+		object    map[string]any
+		wantError string
+	}{
+		{name: "refused component", object: pluginRefusedFile(&collection.FileSymlinkError{Path: "/p/x", Component: "/p", Identity: link}), wantError: collection.SymlinkTargetNotRead},
+		{name: "reference", object: pluginReferenceFile("/p/exec", collection.FileReference{Path: "/p/exec", Identity: link}, &collection.FileSymlinkError{Path: "/p/exec", Component: "/p/exec", Identity: link}), wantError: collection.SymlinkTargetNotRead},
+		{name: "readlink error", object: pluginFileObject("/p", collection.FileSourceFstatat, link, "", errors.New("readlink failed")), wantError: "readlink failed"},
+		{name: "refused component readlink error", object: pluginRefusedFile(&collection.FileSymlinkError{Path: "/p/x", Component: "/p", Identity: link, ReadlinkError: errors.New("readlink /p: permission denied")}), wantError: "readlink /p: permission denied"},
+		{name: "reference readlink error", object: pluginReferenceFile("/p/exec", collection.FileReference{Path: "/p/exec", Identity: link},
+			errors.Join(&collection.FileSymlinkError{Path: "/p/exec", Component: "/p/exec", Identity: link, ReadlinkError: errors.New("readlink /p/exec: input/output error")})), wantError: "readlink /p/exec: input/output error"},
+	} {
+		if test.object["object_type"] != "symlink" || test.object["symlink_target"] != nil || test.object["symlink_target_error"] != test.wantError {
+			t.Errorf("%s: object_type = %v, symlink_target = %v, symlink_target_error = %v, want symlink, nil, %q", test.name, test.object["object_type"], test.object["symlink_target"], test.object["symlink_target_error"], test.wantError)
+		}
+	}
+	withTarget := pluginRefusedFile(&collection.FileSymlinkError{Path: "/p/x", Component: "/p", Target: "../q", Identity: link})
+	if withTarget["symlink_target"] != "../q" {
+		t.Errorf("symlink_target = %v, want ../q", withTarget["symlink_target"])
+	}
+	if _, ok := withTarget["symlink_target_error"]; ok {
+		t.Errorf("symlink_target_error = %v, want absent", withTarget["symlink_target_error"])
+	}
 }

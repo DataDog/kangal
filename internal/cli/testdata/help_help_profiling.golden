@@ -1,0 +1,21 @@
+Help provides help for any command in the application.
+Simply type kangal help [path to command] for full details.
+
+Usage:
+  kangal help [command] [flags]
+
+Flags:
+  -h, --help   show help for help
+
+Global Flags:
+      --blockprofile string   write a goroutine blocking profile to this
+                              file (profiling build only)
+      --cpuprofile string     write a CPU profile to this file (profiling
+                              build only)
+      --memprofile string     write a cumulative allocation profile to
+                              this file (profiling build only)
+      --mutexprofile string   write a mutex contention profile to this
+                              file (profiling build only)
+      --trace string          write a Go runtime execution trace to this
+                              file (profiling build only)
+  -v, --verbose               also print debug logs on stderr

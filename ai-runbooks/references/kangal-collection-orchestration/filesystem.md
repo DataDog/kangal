@@ -177,7 +177,9 @@ that traversal scope.
 
 The npm home policy keeps the established exclusions for hidden directories
 other than `.config`, and for `Library`, `Applications`, `Movies`, `Music`,
-`Pictures`, `Public`, `Downloads`, and `__pycache__`. Inside `node_modules`,
+`Pictures`, `Public`, `Downloads`, and `__pycache__`. It also excludes the Go
+package cache `go/pkg` in each home. The `GOPATH` environment variable does not
+change these exclusions (pitfall C1). Inside `node_modules`,
 prune hidden `.bin` and `.pnpm` stores and unrelated package content. An
 explicit npm global root remains reachable even when its parent home path would
 be pruned. Within
@@ -230,9 +232,10 @@ matching symlink needs a best-effort `readlink`.
 discovery evidence. `Metadata()` returns typed metadata with explicit field
 availability.
 `ObservationData()` returns an independent complete record map with root, path,
-name, entry type, interests, symlink text, observation error, metadata source,
-and every supported metadata key. An unavailable metadata value is `null`; a
-returned zero stays a valid zero. Do not emit separate available/unavailable
+name, entry type, interests, symlink text, observation error, the walker
+mechanism in `metadata_source`, and `metadata`: the FIELD file metadata object
+(`collection.FileObject`, source `walker`). An unavailable metadata value is
+`null`; a returned zero stays a valid zero. Do not emit separate available/unavailable
 field lists. Every filesystem consumer must add this complete observation to
 each candidate evidence record. Do not silently select a smaller walker field
 set. The candidate contains no file bytes. `Interests()` returns a caller-owned
@@ -256,24 +259,24 @@ retain the original candidate observation and link text. It must not enumerate
 the target subtree. Every routed package-slot link
 sets `target_packages_unexpanded=true` and `evidence_partial=true`, even when
 target validation or the manifest read fails. Count it in
-`unexpanded_package_link_records`. Other consumers do not gain implicit
+`unexpanded_package_links_emitted`. Other consumers do not gain implicit
 permission to read a symlink target. This exception does not apply to a
 non-directory direct `@scope` entry. The npm parser must not resolve or
-enumerate that scope container. Count reachable symlinks that were not followed.
+enumerate that scope container. Count reachable symlinks that were not followed
+in `symlinks_excluded`; they are not issues.
 Surface
-root-discovery, directory-open, bulk-read, entry-metadata, `readlink`, and
-symlink-not-followed issues through the consumer summary. Keep exact issue and
-pruning totals, but retain no more than 256 detailed issues per consumer and set
-the truncation flag when needed. When that buffer is full, keep non-symlink
-failures ahead of routine symlink-not-followed details.
-A consumer that declares the timeline interest also receives every non-symlink
+root-discovery, directory-open, bulk-read, entry-metadata and `readlink`
+issues through the consumer summary. Keep exact issue and
+pruning totals, but retain no more than 1,024 detailed issues per consumer and set
+the truncation flag when needed.
+A consumer that declares the timeline interest also receives every
 issue as one ordered `FilesystemCoverageError`. Attach the immutable candidate
 when the affected entry was observed. Do not limit this durable failure stream
-to the summary's 256 retained details. Preparation and fatal walk failures stay
+to the summary's 1,024 retained details. Preparation and fatal walk failures stay
 in the terminal summary; the existing timeline module converts each non-empty
 terminal field to one `coverage_error` before its status (a known deviation in
-`kangal-module-conventions.md`; a new consumer follows OUT-7). A symlink-not-followed issue
-by itself does not make collection status partial
+`kangal-module-conventions.md`; a new consumer follows OUT-7). A symlink that
+is not followed does not make collection status partial
 because target non-traversal is the provider contract.
 The npm parser can still try a routed package-slot target manifest as described
 above, but that record is partial because target packages remain unexpanded.
@@ -340,7 +343,7 @@ local anchor, it reads the sibling project manifest through the safely opened
 parent. A package-slot symlink uses the explicit safe target flow above. It
 attempts the target manifest only. It remains partial with
 `target_packages_unexpanded=true`, and it contributes to
-`unexpanded_package_link_records` whether or not target or manifest access
+`unexpanded_package_links_emitted` whether or not target or manifest access
 succeeds. Nested packages that are available only through that target are not
 collected. A blocked scope container produces one durable partial record
 without an open, target resolution, or child enumeration. That record has the complete walker
@@ -367,7 +370,8 @@ module keeps at most 1,024 parent-name entries (a known deviation outside
 BOUNDS), and retain at most 4 KiB for each decoded name in this
 attribution cache. Cache both successful results and diagnostics; a cache hit
 must not reread the parent until replacement or eviction. Any attribution
-diagnostic makes each affected child partial. When no acceptable decoded name
+diagnostic is a failed enrichment; it does not make the child partial
+(OUT-7). When no acceptable decoded name
 is available, use the path-derived fallback and emit
 `installed_by_lookup_error`. An oversized name must stay complete in the parent
 record's `data.manifest`. The module must not retain a full package graph or wait
@@ -375,8 +379,8 @@ for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
 status record with source-global, routed, parsed, partial, pruned, symlink,
 integrity, queue-pressure, blocked-scope, and bounded source-issue information.
-The coverage-boundary counts are `scope_container_records` and
-`unexpanded_package_link_records`.
+The coverage-boundary counts are `scope_containers_emitted` and
+`unexpanded_package_links_emitted`.
 
 `filesystem_timeline` consumes entry observations and coverage failures inline.
 Emit one `filesystem_entry` with the complete `filesystem_observation` for each
@@ -394,10 +398,8 @@ no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
 mount and firmlink no-descent counters, exact source issue total, bounded issue
-sample, queue pressure, `prepare_error`, `walk_error`, `acquisition_error`, and
-`consume_error` (flat keys, a known deviation; a new consumer uses OUT-7's
-`source_errors` entry). Emit exactly one terminal status when the callback remains
-usable. The module belongs to the automatic `filesystem` and `all` groups;
+sample and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
+one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of
 records and multiple gigabytes.
 

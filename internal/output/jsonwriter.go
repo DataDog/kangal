@@ -43,7 +43,11 @@ func newJSONWriter(path string, compress bool) (*jsonWriter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create output file %s: %w", path, err)
 	}
+	return newJSONWriterTo(out, compress)
+}
 
+// newJSONWriterTo writes records to out. Close closes out.
+func newJSONWriterTo(out io.WriteCloser, compress bool) (*jsonWriter, error) {
 	var destination io.Writer = out
 	var compressor *gzip.Writer
 	if compress {

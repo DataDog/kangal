@@ -15,25 +15,48 @@ import (
 	plist "howett.net/plist"
 
 	"github.com/DataDog/kangal/internal/modules/browser"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
 // --- Plist Utilities (Safari-specific) ---
 
-// decodePlist reads a plist file and decodes it into a generic Go value.
-func decodePlist(path string) (any, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var v any
-	dec := plist.NewDecoder(f)
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
-	}
-	return v, nil
+// maxPlistFileBytes is the largest plist file that Kangal reads.
+const maxPlistFileBytes = 8 << 20 // BOUNDS: bytes read from one plist file
+
+// decodePlist reads a plist file and decodes it into a generic Go value. It
+// opens the file without following a symbolic link, checks that it is a
+// regular file, and reads at most maxPlistFileBytes (R18). It also returns
+// the bytes it read. A larger file is a *browser.TruncatedError that keeps
+// the bytes read. A decode failure is a *browser.UnparsedError that keeps
+// the bytes (R16).
+func decodePlist(path string) (any, []byte, error) {
+	return decodeRead(browser.ReadRegularNoFollow(path, maxPlistFileBytes))
 }
+
+// decodePlistAt is decodePlist for the entry name of the open directory
+// dir. baseline is the caller's Lstat of the entry: the file must be that
+// file before Kangal reads a byte.
+func decodePlistAt(dir *os.File, name string, baseline os.FileInfo) (any, []byte, error) {
+	return decodeRead(safefile.ReadRegularAt(dir, name, baseline, maxPlistFileBytes))
+}
+
+// decodeRead decodes the bytes of a read.
+func decodeRead(raw []byte, _ os.FileInfo, err error) (any, []byte, error) {
+	if err != nil {
+		return nil, raw, err
+	}
+	var v any
+	if _, err := plist.Unmarshal(raw, &v); err != nil {
+		return nil, raw, &browser.UnparsedError{Raw: raw, Err: err}
+	}
+	return v, raw, nil
+}
+
+// unparsedPlistCounter counts the plist files that did not decode. The
+// record of the file keeps all the bytes, so the count does not set partial
+// (R4).
+const unparsedPlistCounter = "plist_unparsed_count"
 
 // flattenAny flattens arbitrarily nested plist structures into dot-notated keys.
 func flattenAny(prefix string, v any, out map[string]any) {
@@ -113,9 +136,10 @@ func (rb recordBuilder) buildRecord(sourcePath, hostname, username string, event
 	return rb.RecordBuilder.BuildRecord(sourcePath, hostname, username, eventTime, eventTimeDesc, data)
 }
 
-// buildMetadataRecord creates a metadata-only record.
-func (rb recordBuilder) buildMetadataRecord(sourcePath, hostname, username string, fi os.FileInfo) types.Record {
-	return rb.RecordBuilder.BuildMetadataRecord(sourcePath, hostname, username, fi)
+// buildMetadataRecord creates a metadata-only record. source names the stat
+// that gave fi (a collection.FileSource value).
+func (rb recordBuilder) buildMetadataRecord(sourcePath, hostname, username, source string, fi os.FileInfo) types.Record {
+	return rb.RecordBuilder.BuildMetadataRecord(sourcePath, hostname, username, source, fi)
 }
 
 // --- Plist Processor ---
