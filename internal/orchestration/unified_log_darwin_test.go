@@ -5,6 +5,7 @@ package orchestration
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -2015,4 +2017,97 @@ func TestUnifiedLogRouteItemGapCancellationAndRelease(t *testing.T) {
 			t.Fatal("remaining sudo consumer did not receive the gap control")
 		}
 	})
+}
+
+// unifiedLogDecodeCases are NDJSON lines where the v2 fast path and the v1
+// decoder could disagree.
+var unifiedLogDecodeCases = []string{
+	`{"timestamp":"2026-01-02 03:04:05.000000-0800","eventMessage":"hello"}`,
+	`{"finished":1,"count":42}`,
+	`{"a":1,"a":2}`,
+	`{"a":{"x":1},"a":{"y":2}}`,
+	`{"a":[1],"a":[2,3]}`,
+	`{"a":"x","a":null}`,
+	`{"a":null,"a":1}`,
+	`{"a":"x","a":1}`,
+	`{"a":{"b":1},"a":{"b":2}}`,
+	"{\"bad\":\"\xff\xfe\"}",
+	"{\"\xff\":1}",
+	`{"big":1e999,"neg":-0,"zero":0,"frac":-1.50E+10}`,
+	`{"int":123456789012345678901234567890}`,
+	`{"esc":"\u0041\ud800\u2028\"\\"}`,
+	`{"nested":{"a":[1,{"b":[true,false,null,"s",-2.5e-3]}],"c":{}}}`,
+	` {"a":1} `,
+	"\t{\"a\":1}\r",
+	`null`,
+	` null `,
+	`{"a":1}{"b":2}`,
+	`{"a":1} {"b":2}`,
+	`{"a":1}x`,
+	`{"a":1}]`,
+	`{"a":1`,
+	`{"a":01}`,
+	`{"a":1.}`,
+	`{"a":tru}`,
+	`[1,2]`,
+	`"s"`,
+	`1`,
+	``,
+	` `,
+	`{}`,
+	`{"a":"\x"}`,
+	"\ufeff{\"a\":1}",
+}
+
+func TestUnifiedLogDecodeMatchesV1(t *testing.T) {
+	for _, raw := range unifiedLogDecodeCases {
+		assertUnifiedLogDecodeMatchesV1(t, []byte(raw))
+	}
+}
+
+func FuzzUnifiedLogDecodeMatchesV1(f *testing.F) {
+	for _, raw := range unifiedLogDecodeCases {
+		f.Add([]byte(raw))
+	}
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		assertUnifiedLogDecodeMatchesV1(t, raw)
+	})
+}
+
+// assertUnifiedLogDecodeMatchesV1 checks that newUnifiedLogItem, with its
+// fast path, gives the same item and fields as the v1 decoder.
+func assertUnifiedLogDecodeMatchesV1(t *testing.T, raw []byte) {
+	t.Helper()
+	item, fields, err := newUnifiedLogItem(unifiedLogLine{raw: raw, present: true})
+	wantItem, wantFields, wantErr := decodeUnifiedLogItemV1(raw)
+	if (err == nil) != (wantErr == nil) {
+		t.Fatalf("%q: error = %v, want %v", raw, err, wantErr)
+	}
+	if item.Kind() != wantItem.Kind() || item.ParseError() != wantItem.ParseError() || !bytes.Equal(item.Raw(), wantItem.Raw()) {
+		t.Fatalf("%q: item = %v %q, want %v %q", raw, item.Kind(), item.ParseError(), wantItem.Kind(), wantItem.ParseError())
+	}
+	if !reflect.DeepEqual(fields, wantFields) || !reflect.DeepEqual(item.Fields(), wantItem.Fields()) {
+		t.Fatalf("%q: fields = %#v, want %#v", raw, fields, wantFields)
+	}
+}
+
+var unifiedLogBenchLine = []byte(`{"traceID":1234567890123,"eventMessage":"USB device attached: vendor 0x05ac product 0x12a8 location 0x01100000","eventType":"logEvent","source":null,"formatString":"%{public}s","activityIdentifier":0,"subsystem":"com.apple.iokit","category":"usb","threadID":987654,"senderImageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB","backtrace":{"frames":[{"imageOffset":12345,"imageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB"}]},"bootUUID":"","processImagePath":"/usr/libexec/usbd","timestamp":"2026-11-26 05:00:00.123456+0100","senderImagePath":"/usr/libexec/usbd","machTimestamp":123456789012345,"messageType":"Default","processImageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB","processID":321,"senderProgramCounter":4567,"parentActivityIdentifier":0,"timezoneName":""}`)
+
+func BenchmarkUnifiedLogDecodeFast(b *testing.B) {
+	line := unifiedLogLine{raw: unifiedLogBenchLine, present: true}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := newUnifiedLogItem(line); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnifiedLogDecodeV1(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := decodeUnifiedLogItemV1(unifiedLogBenchLine); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
