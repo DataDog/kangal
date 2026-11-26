@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
@@ -261,9 +262,13 @@ func TestJSONWriterCompletedMemberSurvivesTruncatedLaterMember(t *testing.T) {
 	if err := writer.Flush(); err != nil {
 		t.Fatalf("flush completed member: %v", err)
 	}
+	// Random bytes do not compress, so the later member passes both 64 KiB
+	// buffers and reaches the file before it is complete.
+	payload := make([]byte, 3*jsonBufferSize)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(payload)
 	if err := writer.Write(t.Context(), types.Record{
 		Module: "large",
-		Data:   map[string]any{"payload": bytes.Repeat([]byte("x"), 2*jsonBufferSize)},
+		Data:   map[string]any{"payload": payload},
 	}); err != nil {
 		t.Fatalf("write later member: %v", err)
 	}
@@ -298,14 +303,15 @@ func TestJSONWriterCloseReportsFlushAndCloseErrors(t *testing.T) {
 		writeErr: flushErr,
 		closeErr: closeErr,
 	}
-	w := bufio.NewWriterSize(out, jsonBufferSize)
-	enc := json.NewEncoder(w)
-	writer := &jsonWriter{w: w, enc: enc, out: out}
+	writer, err := newJSONWriterTo(out, false)
+	if err != nil {
+		t.Fatalf("newJSONWriterTo() error = %v", err)
+	}
 
 	if err := writer.Write(t.Context(), types.Record{Module: "test"}); err != nil {
 		t.Fatalf("Write() error = %v, want buffered write to succeed", err)
 	}
-	err := writer.Close()
+	err = writer.Close()
 	if !errors.Is(err, flushErr) {
 		t.Errorf("Close() error = %v, want flush error", err)
 	}
@@ -321,17 +327,9 @@ func TestJSONWriterCloseReportsCompressionAndOutputErrors(t *testing.T) {
 		writeErr: writeErr,
 		closeErr: closeErr,
 	}
-	compressor, err := gzip.NewWriterLevel(out, jsonCompressionLevel)
+	writer, err := newJSONWriterTo(out, true)
 	if err != nil {
-		t.Fatalf("create gzip writer: %v", err)
-	}
-	w := bufio.NewWriterSize(compressor, jsonBufferSize)
-	enc := json.NewEncoder(w)
-	writer := &jsonWriter{
-		w:          w,
-		enc:        enc,
-		compressor: compressor,
-		out:        out,
+		t.Fatalf("newJSONWriterTo() error = %v", err)
 	}
 
 	if err := writer.Write(t.Context(), types.Record{Module: "test"}); err != nil {
@@ -354,18 +352,11 @@ func TestJSONWriterFailedCompressionCloseDoesNotWriteAgain(t *testing.T) {
 		writeErr:  writeErr,
 		closeErr:  closeErr,
 	}
-	compressor, err := gzip.NewWriterLevel(output, jsonCompressionLevel)
+	writer, err := newJSONWriterTo(output, true)
 	if err != nil {
-		t.Fatalf("create gzip writer: %v", err)
+		t.Fatalf("newJSONWriterTo() error = %v", err)
 	}
-	buffer := bufio.NewWriterSize(compressor, jsonBufferSize)
-	encoder := json.NewEncoder(buffer)
-	writer := &jsonWriter{
-		w:          buffer,
-		enc:        encoder,
-		compressor: compressor,
-		out:        output,
-	}
+	buffer := writer.w
 
 	if err := writer.Write(t.Context(), types.Record{Module: "test"}); err != nil {
 		t.Fatalf("Write() error = %v, want buffered write to succeed", err)
