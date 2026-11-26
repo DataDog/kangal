@@ -246,7 +246,11 @@ in this runtime review reference.
   drop a pnpm store link: one whose fresh link text resolves to a routed
   store package gets a compact non-partial record. Decide that from the
   kernel resolution of the fresh link text, not from a lexical clean.
-  Match npm local
+  Never follow a symlinked npm `node_modules` anchor: describe the link
+  (fresh `lstat` and `readlink`, one resolution and an `lstat` of the result),
+  read the project manifest, and count it as `_excluded`, not partial. A
+  non-directory package-slot entry other than a scope container is an
+  `excluded_entry`, not a package record. Match npm local
   `node_modules` anchors and structural package slots without parsing manifests
   in the provider. Route a non-directory direct scope container once, but do not
   enter or resolve it. The npm module must retain its complete observation in a

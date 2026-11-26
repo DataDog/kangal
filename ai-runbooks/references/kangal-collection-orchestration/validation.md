@@ -100,7 +100,10 @@ When changing this contract, test at least:
   link through a hidden symlink and `..`, reads the store location with the
   layout predicates of the walker, which match `node_modules` and `.pnpm` in
   any letter case (a shared table that both sides run), leaves
-  blocked scope containers unresolved, retains no private walk or full package
+  blocked scope containers unresolved, describes a symlinked `node_modules`
+  anchor without following it (not partial, `anchor_link_targets_excluded`),
+  writes a non-directory package-slot entry as an `excluded_entry`
+  (`non_directory_slot_entries_excluded`), retains no private walk or full package
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with
   `scope_containers_emitted` and `unexpanded_package_links_emitted`;

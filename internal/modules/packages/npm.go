@@ -29,6 +29,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -47,6 +48,15 @@ const (
 	npmTimestampDirectory      = "directory"
 	npmTimestampObservedEntry  = "observed filesystem entry"
 	npmTimestampStoreLink      = "pnpm store link"
+
+	// npmAnchorLinkTargetsExcluded counts node_modules anchors that are
+	// symlinks. Kangal does not follow such a link, so the packages behind it
+	// are out of scope by design (not partial).
+	npmAnchorLinkTargetsExcluded = "anchor_link_targets_excluded"
+	// npmNonDirectorySlotsExcluded counts files and other non-directory
+	// entries in a package slot. Such an entry is not a package.
+	npmNonDirectorySlotsExcluded = "non_directory_slot_entries_excluded"
+	npmNonDirectorySlotReason    = "entry in a package slot is not a directory; it is not a package"
 )
 
 var (
@@ -54,6 +64,7 @@ var (
 	npmLstat           = unix.Lstat
 	npmOpenDirectory   = unix.Open
 	npmReadlink        = os.Readlink
+	npmEvalSymlinks    = filepath.EvalSymlinks
 	npmFileClose       = (*os.File).Close
 	npmDescriptorClose = unix.Close
 
@@ -101,6 +112,8 @@ type npmStats struct {
 	storePackageLinks  int
 	storeLinks         int
 	storeLinksRetained int
+	anchorLinks        int
+	anchorLinkFailures int
 }
 
 type npmOutcome struct {
@@ -127,6 +140,13 @@ type npmOutcome struct {
 	// directory of the same store (npmStoreLinkOutcome).
 	storeLink         bool
 	storeLinkRetained bool
+	// anchorLink is a node_modules anchor that is a symlink.
+	anchorLink bool
+	// anchorLinkFailed is an anchor link whose target description failed
+	// (target_resolution_error). It is an enrichment failure, not partial.
+	anchorLinkFailed bool
+	// exclusion, when set, is written with Status.Exclude instead of record.
+	exclusion *collection.Exclusion
 }
 
 func (s *npmStats) apply(outcome npmOutcome) {
@@ -187,6 +207,12 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	if outcome.storeLinkRetained {
 		s.storeLinksRetained++
 	}
+	if outcome.anchorLink {
+		s.anchorLinks++
+	}
+	if outcome.anchorLinkFailed {
+		s.anchorLinkFailures++
+	}
 }
 
 // Stream consumes package-directory candidates from the shared Darwin walker.
@@ -207,6 +233,8 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 		CollectionID: snapshot.CollectionID(),
 	}, emit)
 	stats := &npmStats{}
+	// Exclude adds to this counter, so it starts at 0 here.
+	st.Add(npmNonDirectorySlotsExcluded, 0)
 	if ctx.Err() != nil {
 		return finishNPM(ctx, st, stats, nil)
 	}
@@ -230,6 +258,9 @@ func (m module) Stream(ctx context.Context, run *collection.Run, emit func(types
 			return err
 		}
 		stats.apply(outcome)
+		if outcome.exclusion != nil {
+			return st.Exclude(*outcome.exclusion)
+		}
 		if outcome.partial {
 			log.Debug().Str("path", candidate.Path()).Msg("npm_packages: captured partial candidate evidence")
 		}
@@ -303,6 +334,8 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"pnpm_store_package_links_emitted", stats.storePackageLinks},
 		{"pnpm_store_links_emitted", stats.storeLinks},
 		{"pnpm_store_retained_links_emitted", stats.storeLinksRetained},
+		{npmAnchorLinkTargetsExcluded, stats.anchorLinks},
+		{"anchor_link_resolution_failed_count", stats.anchorLinkFailures},
 	} {
 		st.Add(counter.name, counter.value)
 	}
@@ -362,6 +395,10 @@ type npmPackageAccess struct {
 	symlink            bool
 	symlinkTarget      string
 	resolvedTargetPath string
+	// anchorLink is true for a node_modules anchor that is a symlink. Then
+	// directory is the project directory, candidateFile is nil, and
+	// candidateBefore and symlinkTarget describe the link.
+	anchorLink bool
 }
 
 func (a *npmPackageAccess) close() error {
@@ -425,6 +462,13 @@ func inspectNPMCandidate(
 	if anchor {
 		data["discovery_role"] = "local_node_modules_anchor"
 		data["node_modules_path"] = candidate.Path()
+		if candidate.Type()&fs.ModeSymlink != 0 {
+			// Kangal does not follow the link. The packages behind it are
+			// out of scope by design, so this alone is not partial.
+			data["anchor_link_not_followed"] = true
+			data["target_followed"] = false
+			outcome.anchorLink = true
+		}
 	} else {
 		data["discovery_role"] = "package_directory"
 	}
@@ -439,7 +483,10 @@ func inspectNPMCandidate(
 		}
 	}
 	if npmIsNonDirectoryScopeContainer(candidate) {
-		return npmScopeContainerOutcome(candidate, hostname, data, outcome), nil
+		return npmScopeContainerOutcome(candidate, hostname, data, outcome, usernames), nil
+	}
+	if !anchor && npmIsNonDirectorySlotEntry(candidate) {
+		return npmNonDirectorySlotOutcome(candidate, usernames), nil
 	}
 	linkSlot := !anchor && candidate.Type()&fs.ModeSymlink != 0
 	// A store package directory counts also when a later step fails.
@@ -458,7 +505,7 @@ func inspectNPMCandidate(
 		if linkSlot {
 			npmMarkTargetUnexpanded(data, &outcome)
 		}
-		return npmPlaceholder(candidate, hostname, data, outcome, "observation_error", npmIncompleteObservationError(candidate)), nil
+		return npmPlaceholder(candidate, hostname, data, outcome, usernames, "observation_error", npmIncompleteObservationError(candidate)), nil
 	}
 
 	access, field, err := openNPMPackageCandidate(candidate, anchor)
@@ -474,9 +521,14 @@ func inspectNPMCandidate(
 		default:
 			outcome.openError = true
 		}
-		return npmPlaceholder(candidate, hostname, data, outcome, field, err.Error()), nil
+		return npmPlaceholder(candidate, hostname, data, outcome, usernames, field, err.Error()), nil
 	}
 	data["path_installed"] = access.displayPath
+	if access.anchorLink {
+		data["symlink"] = true
+		data["symlink_target"] = access.symlinkTarget
+		outcome.anchorLinkFailed = !npmDescribeAnchorLinkTarget(candidate.Path(), access.symlinkTarget, data)
+	}
 	if access.symlink {
 		outcome.symlink = true
 		data["symlink"] = true
@@ -858,6 +910,7 @@ func npmScopeContainerOutcome(
 	hostname string,
 	data map[string]any,
 	outcome npmOutcome,
+	usernames *npmBoundedCache[string],
 ) npmOutcome {
 	data["discovery_role"] = "scope_container"
 	data["target_followed"] = false
@@ -879,6 +932,7 @@ func npmScopeContainerOutcome(
 			hostname,
 			data,
 			outcome,
+			usernames,
 			"observation_error",
 			npmIncompleteObservationError(candidate),
 		)
@@ -888,6 +942,7 @@ func npmScopeContainerOutcome(
 		hostname,
 		data,
 		outcome,
+		usernames,
 		"non_regular_reason",
 		data["non_regular_reason"].(string),
 	)
@@ -896,7 +951,7 @@ func npmScopeContainerOutcome(
 func openNPMPackageCandidate(candidate collection.FilesystemCandidate, anchor bool) (*npmPackageAccess, string, error) {
 	if candidate.Type()&fs.ModeSymlink != 0 {
 		if anchor {
-			return nil, "non_regular_reason", fmt.Errorf("local node_modules anchor is a symlink")
+			return openNPMAnchorLink(candidate)
 		}
 		return openNPMSymlinkPackage(candidate)
 	}
@@ -936,6 +991,115 @@ func openNPMPackageCandidate(candidate collection.FilesystemCandidate, anchor bo
 	}
 	access.displayPath, access.directory, access.directoryBefore = filepath.Dir(candidate.Path()), parent, npmIdentityFromStat(stat)
 	return access, "", nil
+}
+
+// npmIsNonDirectorySlotEntry reports whether a package-slot candidate is a
+// file or another entry that is not a directory or a symlink. Node can load
+// such a file with require, but it is not a package. A candidate with an
+// observation error or without identity metadata keeps its normal record.
+func npmIsNonDirectorySlotEntry(candidate collection.FilesystemCandidate) bool {
+	return !candidate.Type().IsDir() && candidate.Type()&fs.ModeSymlink == 0 &&
+		candidate.ObservationError() == "" && candidate.Metadata().Has(npmRequiredCandidateFields)
+}
+
+// npmNonDirectorySlotOutcome returns the excluded_entry of a non-directory
+// entry in a package slot. The record keeps the complete walker observation.
+func npmNonDirectorySlotOutcome(candidate collection.FilesystemCandidate, usernames *npmBoundedCache[string]) npmOutcome {
+	exclusion := collection.Exclusion{
+		Counter: npmNonDirectorySlotsExcluded,
+		Path:    candidate.Path(),
+		Reason:  npmNonDirectorySlotReason,
+		Fields:  map[string]any{"filesystem_observation": candidate.ObservationData()},
+	}
+	exclusion.Username = npmObservedUsername(candidate, usernames)
+	return npmOutcome{exclusion: &exclusion}
+}
+
+// openNPMAnchorLink opens the project directory of a node_modules anchor that
+// is a symlink. It does not follow the link. A fresh lstat and readlink of
+// the link, relative to the opened project directory, must agree with the
+// walker observation.
+func openNPMAnchorLink(candidate collection.FilesystemCandidate) (*npmPackageAccess, string, error) {
+	projectPath := filepath.Dir(candidate.Path())
+	project, projectIdentity, err := openNPMDirectory(projectPath)
+	if err != nil {
+		return nil, "open_error", fmt.Errorf("open project directory of node_modules anchor link: %w", err)
+	}
+	name := filepath.Base(candidate.Path())
+	fail := func(field string, err error) (*npmPackageAccess, string, error) {
+		return nil, field, errors.Join(err, npmCloseFileError(project, fmt.Sprintf("project directory %q", projectPath)))
+	}
+	info, err := safefile.LstatAt(project, name)
+	if err != nil {
+		return fail("open_error", fmt.Errorf("inspect node_modules anchor link: %w", err))
+	}
+	linkIdentity := collection.FilesystemMetadataFromInfo(collection.FileSourceLstat, info).Identity()
+	issues := npmFilesystemMetadataIssues(candidate.Metadata(), linkIdentity, false)
+	if info.Mode()&fs.ModeSymlink == 0 {
+		issues = append(issues, "entry_type_changed")
+	}
+	if len(issues) > 0 {
+		return fail("integrity_error", fmt.Errorf("node_modules anchor link changed before read: %s", strings.Join(issues, ", ")))
+	}
+	linkText, readlinkErr, changed := safefile.ReadlinkSameAt(project, name, info)
+	if readlinkErr != nil {
+		return fail("open_error", fmt.Errorf("read node_modules anchor link: %w", readlinkErr))
+	}
+	if changed != nil {
+		return fail("integrity_error", fmt.Errorf("node_modules anchor link changed during read: %w", changed))
+	}
+	if candidate.SymlinkTarget() != "" && linkText != candidate.SymlinkTarget() {
+		return fail("integrity_error", fmt.Errorf("node_modules anchor link target changed before read"))
+	}
+	return &npmPackageAccess{displayPath: projectPath, directory: project, directoryBefore: projectIdentity,
+		candidateBefore: linkIdentity, anchor: true, anchorLink: true, symlinkTarget: linkText}, "", nil
+}
+
+// npmDescribeAnchorLinkTarget adds the target of a node_modules anchor link to
+// data: resolved_node_modules_path, target_exists and target_file (the lstat
+// of the resolved path). It resolves the fresh link text once and does not
+// open, enter or list the target. A dangling link gives target_exists=false.
+// Any other failure gives only target_resolution_error and returns false. The
+// target only describes the link, so a failure here is not partial.
+func npmDescribeAnchorLinkTarget(linkPath, linkText string, data map[string]any) bool {
+	target := linkText
+	if !filepath.IsAbs(target) {
+		// Not filepath.Join: a lexical clean of ".." is wrong after a symlink
+		// in the text. EvalSymlinks resolves ".." after each link, as the
+		// kernel does.
+		target = filepath.Dir(linkPath) + string(filepath.Separator) + linkText
+	}
+	resolved, err := npmEvalSymlinks(target)
+	if npmTargetAbsent(err) {
+		data["target_exists"] = false
+		return true
+	}
+	if err == nil {
+		resolved, err = filepath.Abs(resolved)
+	}
+	if err != nil {
+		data["target_resolution_error"] = fmt.Sprintf("resolve node_modules anchor link: %v", err)
+		return false
+	}
+	resolved = filepath.Clean(resolved)
+	var stat unix.Stat_t
+	if err := npmLstat(resolved, &stat); err != nil {
+		if npmTargetAbsent(err) {
+			data["target_exists"] = false
+			return true
+		}
+		data["target_resolution_error"] = fmt.Sprintf("lstat resolved node_modules anchor target %q: %v", resolved, err)
+		return false
+	}
+	data["resolved_node_modules_path"] = resolved
+	data["target_exists"] = true
+	data["target_file"] = npmStatFileObject(resolved, collection.FileSourceLstat, npmIdentityFromStat(stat), "", npmStatFields)
+	return true
+}
+
+// npmTargetAbsent reports whether err shows that a path does not exist.
+func npmTargetAbsent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR)
 }
 
 func openNPMSymlinkPackage(candidate collection.FilesystemCandidate) (*npmPackageAccess, string, error) {
@@ -1285,6 +1449,11 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"pnpm_store_entry",
 		"pnpm_store_link_retained",
 		"target_pnpm_store_path",
+		"anchor_link_not_followed",
+		"resolved_node_modules_path",
+		"target_exists",
+		"target_file",
+		"target_resolution_error",
 		"integrity_error",
 		"integrity_issues",
 		// validation_errors is a retired collector field. A manifest key
@@ -1353,7 +1522,7 @@ func npmCandidatePostReadIssues(
 	candidate collection.FilesystemCandidate,
 	access *npmPackageAccess,
 ) ([]string, string, string) {
-	if access.symlink {
+	if access.symlink || access.anchorLink {
 		var after unix.Stat_t
 		if err := npmCandidatePostLstat(candidate.Path(), &after); err != nil {
 			return []string{"symlink_post_lstat_failed"},
@@ -1543,17 +1712,29 @@ func npmIncompleteObservationError(candidate collection.FilesystemCandidate) str
 	return missing
 }
 
-func npmPlaceholder(candidate collection.FilesystemCandidate, hostname string, data map[string]any, outcome npmOutcome, field, message string) npmOutcome {
+// npmObservedUsername returns the account name of the walker-observed owner
+// UID (npmUsername), or "" when the observation has no UID.
+func npmObservedUsername(candidate collection.FilesystemCandidate, usernames *npmBoundedCache[string]) string {
+	if !candidate.Metadata().Has(collection.FilesystemMetadataUID) {
+		return ""
+	}
+	return npmUsername(candidate.Identity().UID, usernames)
+}
+
+func npmPlaceholder(
+	candidate collection.FilesystemCandidate,
+	hostname string,
+	data map[string]any,
+	outcome npmOutcome,
+	usernames *npmBoundedCache[string],
+	field, message string,
+) npmOutcome {
 	data[field], data["evidence_partial"] = message, true
 	outcome.partial = true
 	identity := candidate.Identity()
-	username := ""
-	if candidate.Metadata().Has(collection.FilesystemMetadataUID) {
-		username = strconv.FormatUint(uint64(identity.UID), 10)
-	}
 	outcome.record = npmRecord(
 		hostname,
-		username,
+		npmObservedUsername(candidate, usernames),
 		data["path_installed"].(string),
 		identity,
 		candidate.Metadata().Has(collection.FilesystemMetadataBirthTime),

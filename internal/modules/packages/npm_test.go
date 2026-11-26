@@ -344,6 +344,11 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"integrity_error",
 		"integrity_issues",
 		"validation_errors",
+		"anchor_link_not_followed",
+		"resolved_node_modules_path",
+		"target_exists",
+		"target_file",
+		"target_resolution_error",
 	}
 	manifest := make(map[string]any, len(collectorKeys)+1)
 	for _, key := range collectorKeys {
@@ -559,8 +564,11 @@ func TestNPMStreamEmitsPartialCandidateFailures(t *testing.T) {
 	root := t.TempDir()
 	unreadableManifest := filepath.Join(root, "node_modules", "linked-manifest")
 	malformed := filepath.Join(root, "node_modules", "malformed")
-	regularFile := filepath.Join(root, "node_modules", "not-a-directory")
-	for _, path := range []string{unreadableManifest, malformed} {
+	// A node_modules anchor that is a regular file is not a directory. A
+	// non-directory package slot entry is excluded instead
+	// (TestNPMStreamExcludesNonDirectoryPackageSlotEntries).
+	regularFile := filepath.Join(root, "project", "node_modules")
+	for _, path := range []string{unreadableManifest, malformed, filepath.Dir(regularFile)} {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1125,6 +1133,11 @@ func TestNPMStreamUsesArtifactAccurateTimestampDescriptions(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "node_modules")
 			path := filepath.Join(root, "timestamp-package")
+			if !test.directory {
+				// A non-directory scope container keeps an observed-entry
+				// record. Another non-directory slot entry is excluded.
+				path = filepath.Join(root, "@scope")
+			}
 			if test.directory {
 				writeNPMManifest(t, path, `{"name":"timestamp-package","version":"1"}`)
 			} else {
