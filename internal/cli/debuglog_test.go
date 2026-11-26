@@ -51,8 +51,7 @@ func (w *recordingWriter) messages() []string {
 	defer w.mu.Unlock()
 	var got []string
 	for _, r := range w.records {
-		msg, _ := r.Data["message"].(string)
-		got = append(got, msg)
+		got = append(got, r.LogMessage)
 	}
 	return got
 }
@@ -81,8 +80,8 @@ func TestDebugLogWritesQueuedAndLaterLines(t *testing.T) {
 	if rec.CollectionID != "case-1" {
 		t.Errorf("CollectionID = %q, want case-1", rec.CollectionID)
 	}
-	if rec.Data["level"] != "debug" || rec.Data["path"] != "/etc/hosts" {
-		t.Errorf("Data = %v, want level debug and the path field", rec.Data)
+	if rec.LogLevel != "debug" || rec.Data["path"] != "/etc/hosts" {
+		t.Errorf("level = %q, Data = %v; want level debug and the path field", rec.LogLevel, rec.Data)
 	}
 	if rec.EventTimeDesc != debugLogEventTimeDesc || rec.EventTime.IsZero() {
 		t.Errorf("event time = %v (%q), want the log time", rec.EventTime, rec.EventTimeDesc)
@@ -252,7 +251,7 @@ func TestCollectWritesDebugLogFileInRunDirectory(t *testing.T) {
 		if r.Module != collection.DebugLogModule || r.CollectionID != "case-debug" {
 			t.Errorf("debug record module/collection ID = %s/%s", r.Module, r.CollectionID)
 		}
-		found = found || r.Data["message"] == moduleName+": debug line from the module"
+		found = found || r.LogMessage == moduleName+": debug line from the module"
 	}
 	if !found {
 		t.Errorf("debug log = %s, want the module's Debug line", data)
@@ -285,7 +284,7 @@ func TestCollectWritesDebugLogIntoOutFile(t *testing.T) {
 	var found bool
 	for _, r := range decodeJSONL(t, data) {
 		kinds[r.Module]++
-		found = found || (r.Module == collection.DebugLogModule && r.Data["message"] == moduleName+": debug line from the module")
+		found = found || (r.Module == collection.DebugLogModule && r.LogMessage == moduleName+": debug line from the module")
 	}
 	if kinds[moduleName] != 1 || kinds[collection.ManifestModule] != 2 || !found {
 		t.Errorf("records by module = %v, debug line found = %v; want 1 module record, 2 manifests and the debug line", kinds, found)
@@ -415,6 +414,65 @@ func TestCloseOutputWriterClosesDebugLogFirst(t *testing.T) {
 			t.Fatalf("closeOutputWriter() error = %v, want %v", err, writeErr)
 		}
 	})
+}
+
+// The level and message of the line go to the top level of the record, so
+// that log tools such as Datadog show the debug level and the message. They
+// move: data keeps every other field of the line, and not these two.
+func TestDebugLogRecordMovesLevelAndMessageToTopLevel(t *testing.T) {
+	var line bytes.Buffer
+	logger := zerolog.New(&line).With().Timestamp().Logger()
+	logger.Debug().Str("path", "/etc/hosts").Msg("cron_jobs: resolved sources")
+	rec := debugLogRecord(line.Bytes(), "case-1")
+	encoded, err := rec.JSONLine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["level"] != "debug" || got["message"] != "cron_jobs: resolved sources" {
+		t.Errorf("top-level level/message = %v/%v, want debug and the log message", got["level"], got["message"])
+	}
+	data, _ := got["data"].(map[string]any)
+	for _, key := range []string{"level", "message"} {
+		if v, ok := data[key]; ok {
+			t.Errorf("data.%s = %v, want no field (it moved to the top level)", key, v)
+		}
+	}
+	if data["path"] != "/etc/hosts" || data["log_source"] != "cron_jobs" || data["time"] == nil {
+		t.Errorf("data = %v, want the other fields of the line and log_source", data)
+	}
+}
+
+// A level or message that is empty or not a string stays in data, because
+// the top-level fields omit an empty value. A line that is not JSON has
+// neither top-level field.
+func TestDebugLogRecordKeepsOtherLevelAndMessageValuesInData(t *testing.T) {
+	tests := []struct {
+		line    string
+		keep    []string // keys that stay in data
+		wantTop [2]string
+	}{
+		{line: `{"level":"debug"}`, wantTop: [2]string{"debug", ""}},
+		{line: `{"level":"","message":""}`, keep: []string{"level", "message"}},
+		{line: `{"level":1,"message":{"a":1}}`, keep: []string{"level", "message"}},
+		{line: `not json`, keep: []string{"raw", "parse_error"}},
+	}
+	for _, test := range tests {
+		t.Run(test.line, func(t *testing.T) {
+			rec := debugLogRecord([]byte(test.line), "")
+			if got := [2]string{rec.LogLevel, rec.LogMessage}; got != test.wantTop {
+				t.Errorf("top-level level/message = %q, want %q", got, test.wantTop)
+			}
+			for _, key := range test.keep {
+				if _, ok := rec.Data[key]; !ok {
+					t.Errorf("data = %v, want the %s field", rec.Data, key)
+				}
+			}
+		})
+	}
 }
 
 func TestDebugLogRecordEventTime(t *testing.T) {

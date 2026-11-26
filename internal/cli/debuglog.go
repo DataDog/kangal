@@ -149,10 +149,13 @@ func (d *debugLog) Close() error {
 // name, or the package name of a helper that several modules share.
 var logSourcePattern = regexp.MustCompile(`^([a-z][a-z0-9_]*): `)
 
-// debugLogRecord makes a kangal_debug record from one zerolog JSON line. data
-// holds every field of the line. When the message starts with "<name>: ",
-// data.log_source holds the name, so the debug log can be filtered by module. For a line that is not valid JSON, data.raw
-// keeps the text and data.parse_error keeps the error.
+// debugLogRecord makes a kangal_debug record from one zerolog JSON line. A
+// level or message that is a non-empty string moves to the top-level level or
+// message of the record, so that log tools such as Datadog find it. data holds
+// every other field of the line. When the message starts with "<name>: ",
+// data.log_source holds the name, so the debug log can be filtered by module.
+// For a line that is not valid JSON, data.raw keeps the text and
+// data.parse_error keeps the error.
 func debugLogRecord(line []byte, collectionID string) types.Record {
 	line = bytes.TrimRight(line, "\n")
 	data := map[string]any{}
@@ -167,6 +170,16 @@ func debugLogRecord(line []byte, collectionID string) types.Record {
 		}
 	}
 	rec := types.NewRecord(collection.DebugLogModule, data)
+	// Move only non-empty strings: the top-level fields omit an empty value,
+	// so a value that is empty or not a string stays in data.
+	if level, ok := data[zerolog.LevelFieldName].(string); ok && level != "" {
+		rec.LogLevel = level
+		delete(data, zerolog.LevelFieldName)
+	}
+	if msg, ok := data[zerolog.MessageFieldName].(string); ok && msg != "" {
+		rec.LogMessage = msg
+		delete(data, zerolog.MessageFieldName)
+	}
 	rec.Category = collection.ManifestCategory
 	rec.CollectionID = collectionID
 	rec.EventTime = rec.Collected
