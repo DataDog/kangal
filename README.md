@@ -16,7 +16,7 @@ Collect browser artifacts:
 ./kangal collect -m browser
 ```
 
-Kangal writes one `<timestamp>-<host>-kangal.tar` file. Some sources require root access or Full Disk Access. For more information, see the [documentation](https://scaling-chainsaw-77rmeyw.pages.github.io/).
+Kangal writes one `<timestamp>-<host>-kangal.tar` file. Some sources require root access or Full Disk Access. For more information, see the [documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
 
 ## Contributing
 

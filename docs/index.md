@@ -6,7 +6,7 @@ It is delivered as a single, statically compiled binary for macOS on both Intel 
 
 ## Why the name?
 
-> At Datadog, we like to name things after dog breeds. [Kangal](#how-to-pronounce) takes its name from the [Kangal shepherd dog](https://www.fci.be/nomenclature/Standards/331g02-en.pdf) of Türkiye.
+> At Datadog, we like to name things after dog breeds. [Kangal](#how-to-pronounce) takes its name from the [Kangal shepherd dog](https://en.wikipedia.org/wiki/Kangal_Shepherd_Dog) of Türkiye.
 >
 > For me, the name also has a connection to home, Türkiye. My grandfather was a farmer, and our family had Kangals too. I grew up with stories of these large dogs that protected flocks of sheep from wolves. Their spiked collars helped protect them.
 >
