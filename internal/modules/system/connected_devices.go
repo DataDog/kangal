@@ -806,6 +806,9 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 			return e
 		}
 	}
+	if e := excludeProtectedHomes(stats.st, issues); e != nil {
+		return e
+	}
 	for _, dir := range slices.Sorted(maps.Keys(dirErrs)) {
 		if e := m.sourceFailure(dir, dir, "read_dir", dirErrs[dir], nil, nil, at, stats, fn); e != nil {
 			return e

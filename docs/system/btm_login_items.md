@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -58,9 +58,25 @@ A source failed. Kangal emits one record for each failed source. `data.error` gi
 
 The record uses the collection time as `event_time`. It has the shape of the shared [`collection_error` record](../output/status-record.md): `record_kind`, `source`, `error` and an optional `path`, and for a BTM store the fields above.
 
+A BTM store record also has `data.uf_datavault_error` when the error is EPERM and Kangal could not read the file flags. A store that macOS protects has no `collection_error` record. See [`excluded_entry`](#excluded_entry).
+
 ### `excluded_entry`
 
 One record for each candidate store path that does not exist. Most homes have no legacy store. No evidence is missing. `data.path` gives the path, and `data.reason` is `absent`. The record uses the collection time as `event_time`.
+
+A path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+Kangal applies these rules at these steps:
+
+- The no-follow `lstat` of a home in home discovery. `data.path` is the home, and `data.read_error` is `lstat: <error>`.
+- The `Lstat` of a BTM store. `data.path` is the store, and `data.read_error` is `lstat: <error>`.
+- The read of a BTM store. `data.path` is the store, and `data.read_error` is `read: <error>`. The record also has `data.file`, the file metadata object of the store from its `Lstat`.
+
+For a store, when Kangal cannot read the file flags of the store and the home has the `UF_DATAVAULT` flag, `data.path` is the home. The record then has no `data.file`. The record of a store also has `data.source_type`, `data.source_home` and `data.btm_store_version`, as on the `collection_error` record.
+
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue.
+
+In all other cases, EPERM stays a failure and sets `partial`. A home stays a `home_unreadable` issue. A store stays a `collection_error` record. A read error that kept some bytes of the store also stays a `collection_error` record, so that the record keeps these bytes.
 
 ### `collection_status`
 
@@ -72,6 +88,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `symlinks_excluded`: stores that are a symbolic link. Each one is also a `file` record with `read_error`. Kangal does not follow a symbolic link, by design, so this counter does not set `partial`.
 - `items_emitted`, `containers_emitted`, `files_emitted` and `unresolved_references_emitted`: the records of each kind.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and stores that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
 
 A failed GeneratedUID-to-account-name lookup adds an issue of kind `enrichment` to `source_issues`. It does not set `partial` or emit a `collection_error`. Modern records keep their UUID values; `username` gives the scope when no account name is available. Home-discovery failures remain source errors.
 
@@ -164,7 +181,7 @@ The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quote
 
 **Source:** BTM archive or Kangal derivation
 
-`btm_system_store` for modern items. `btm_user_file` for legacy items. `btm_unreconciled_object` for legacy fallback records and modern errors. File errors and BTM store `collection_error` records use the target source type.
+`btm_system_store` for modern items. `btm_user_file` for legacy items. `btm_unreconciled_object` for legacy fallback records and modern errors. File errors and BTM store `collection_error` records use the target source type. So does the `excluded_entry` record of a store that macOS protects.
 
 ### `data.canonical_source_path`
 
@@ -176,13 +193,13 @@ Canonical BTM file path. Kangal includes this field on parsed records. Kangal do
 
 **Source:** BTM archive or Kangal derivation
 
-Target user home. Kangal includes this field only when the target has a home, also on a BTM store `collection_error` record.
+Target user home. Kangal includes this field only when the target has a home. It is also on a BTM store `collection_error` record. It is also on the `excluded_entry` record of a store that macOS protects.
 
 ### `data.btm_store_version`
 
 **Source:** BTM archive or Kangal derivation
 
-System filename suffix, such as `16`. Kangal includes this field on modern records, versioned file errors and `collection_error` records of versioned stores.
+System filename suffix, such as `16`. Kangal includes this field on modern records, versioned file errors, and `collection_error` and `excluded_entry` records of versioned stores.
 
 ### `data.btm_schema_version`
 
@@ -230,13 +247,37 @@ Derived reason for a fallback or unresolved record. Kangal does not include this
 
 **Source:** BTM archive or Kangal derivation
 
-Modern URL, then executable path, first absolute `items` path, then bookmark path. Legacy bookmark path. Empty when no path resolves. On file errors, the BTM file path. On a `collection_error` record for `/Users` or a BTM store, the path of the failed source. On an `excluded_entry` record, the store path that does not exist.
+Modern URL, then executable path, first absolute `items` path, then bookmark path. Legacy bookmark path. Empty when no path resolves. On file errors, the BTM file path. On a `collection_error` record for `/Users` or a BTM store, the path of the failed source. On an `excluded_entry` record, the store path that does not exist, or the home or store that macOS protects.
 
 ### `data.reason`
 
 **Source:** Kangal derivation
 
-Why Kangal excluded the path: `absent` (the store does not exist). Included only on `excluded_entry` records.
+Why Kangal excluded the path: `absent` (the store does not exist), or one of the two reasons of a path that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage is `lstat` or `read`. Included only on `excluded_entry` records of such a path. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a `collection_error` record after EPERM, only when the flags lookup failed.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Derived — discovered homes and BTM stores
+
+Counts of homes and stores that macOS protects. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. Included only on the `collection_status` record.
 
 ### `data.name`
 
@@ -554,7 +595,7 @@ Resolved UID value when supported and the depth limit permits it. Otherwise Kang
 
 **Source:** BTM archive or Kangal derivation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the BTM store, from its `lstat`. On parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `lstat` but cannot read.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the BTM store, from its `lstat`. On parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `lstat` but cannot read. It is also on the `excluded_entry` record of a store that macOS protects at the read.
 
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
@@ -924,6 +965,8 @@ are not a macOS bookmark. The length and SHA-1 match these bytes.
     "unresolved_references_emitted": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
+    "data_vaults_excluded": 0,
+    "protected_by_macos_excluded": 0,
     "evidence_partial_emitted": 0,
     "source_issue_count": 0,
     "source_errors": {

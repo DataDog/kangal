@@ -4,7 +4,7 @@
 **Evidence type**: Security.framework item attributes + filesystem metadata<br>
 **Default paths**: Per-user Security.framework configured search-list paths, with `~/Library/Keychains/*.keychain-db` and `~/Library/Keychains/*.keychain` as filesystem fallbacks<br>
 **Source code**: `internal/modules/system/keychain_items.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-25
 
 ## Description
 
@@ -42,7 +42,19 @@ One unsupported store that Kangal does not query by design: a data-protection or
 - `source_user_uid`: the UID of that account.
 - `file`: the [file metadata object](../output/record-schema.md#file-metadata-object) of the store path, or null.
 
-This record It does not set `partial`.
+This record does not set `partial`.
+
+A discovery path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+
+Kangal applies these rules at these steps:
+
+- The `lstat` of a `/Users` home or of `/var/root`. `data.read_error` is `lstat: <error>`.
+- The listing of a `~/Library/Keychains` directory. `data.read_error` is `list: <error>`.
+- The `lstat` of a data-protection `keychain-2.db` store. `data.read_error` is `lstat: <error>`.
+
+`path` is the path that got EPERM. Sometimes Kangal cannot read the file flags of a path in a home. If the home has the `UF_DATAVAULT` flag, `path` is then the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
+
+Such a path does not set `partial`. It has no `discovery_issue` record, no `collection_error` record, no `source_issues` entry, and it does not count in `discovery_errors`. A protected home does not set `user_discovery_complete` to `false`. In all other cases, EPERM stays a discovery failure and sets `partial`.
 
 ### `collection_error`
 
@@ -59,6 +71,8 @@ A failed discovery source of one user is a `~/Library/Keychains` directory or a 
 
 A `dscl` command that fails but prints output that Kangal can use adds only a `source_errors` entry.
 
+The record of a `~/Library/Keychains` directory also has `data.uf_datavault_error` when the error is EPERM and Kangal could not read the file flags.
+
 ### `collection_status`
 
 The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields.
@@ -68,6 +82,7 @@ This module adds:
 - the fixed query settings: `strategy`, `classes_requested`, `secret_values_requested`, `references_requested`, `persistent_references_requested`, `authentication_ui`, `match_limit` and `search_list`
 - the scope limits: `data_protection_keychains_supported`, `data_protection_keychains_reason`, `acl_metadata_supported` and `acl_metadata_reason`
 - the discovery result: `user_discovery_complete`, `search_lists_attempted_count`, `search_lists_succeeded_count`, `search_list_errors`, `discovery_errors`, `stores_discovered_count`, `symlinks_discovered_count` and `unsupported_stores_excluded`
+- the paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`. They are present also when they are 0.
 - the query result: `stores_queried_count`, `store_errors`, `class_queries_attempted_count`, `class_queries_succeeded_count`, `class_queries_empty_count`, `class_query_errors`, `conversion_errors` and `class_outcomes`
 - the record count: `items_emitted`
 
@@ -527,7 +542,7 @@ Failed search-list requests. A value above 0 sets `partial`.
 
 **Source:** Security.framework attributes or source-store observation
 
-Discovery issues that are not unsupported stores: `discovery_issue` records and failed discovery sources. A value above 0 sets `partial`.
+Discovery issues that are not unsupported stores: `discovery_issue` records and failed discovery sources. A path that macOS protects does not count here. A value above 0 sets `partial`.
 
 ### `data.stores_discovered_count`
 
@@ -558,6 +573,30 @@ Queried stores with at least one symlink alias.
 **Source:** Security.framework attributes or source-store observation
 
 Unsupported stores that Kangal found and did not query by design. Each one has an `excluded_entry` record. It does not set `partial`.
+
+### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
+
+**Source:** Derived — keychain discovery paths
+
+Counts of discovery paths that macOS protects: homes, `~/Library/Keychains` directories and data-protection stores. `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. They do not set `partial`. See [`excluded_entry`](#excluded_entry).
+
+### `data.read_error`
+
+**Source:** Derived
+
+The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage is `lstat` or `list`. Included only on `excluded_entry` records of such a path. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+
+### `data.uf_datavault`
+
+**Source:** Filesystem — file flags from the listing of the parent directory
+
+`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+
+### `data.uf_datavault_error`
+
+**Source:** Derived
+
+Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a `~/Library/Keychains` directory `collection_error` record after EPERM, only when the flags lookup failed.
 
 ### `data.class_queries_attempted_count`
 

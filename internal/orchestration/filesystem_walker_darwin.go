@@ -6,16 +6,18 @@
 package orchestration
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/DataDog/kangal/internal/bulkattr"
 	"github.com/DataDog/kangal/internal/collection"
+	"github.com/DataDog/kangal/internal/sysretry"
 )
 
 const (
@@ -110,13 +112,6 @@ func (e *filesystemBulkFramingError) Error() string {
 
 func (e *filesystemBulkFramingError) Unwrap() error { return e.err }
 
-func newFilesystemBulkFramingError(recordIndex int, format string, args ...any) error {
-	return &filesystemBulkFramingError{
-		recordIndex: recordIndex,
-		err:         fmt.Errorf(format, args...),
-	}
-}
-
 // filesystemClassificationError marks an entry-level failure that prevented
 // the walker from deciding whether it can descend. The entry still carries all
 // valid bulk metadata and must be delivered exactly once as partial evidence.
@@ -125,17 +120,10 @@ type filesystemClassificationError struct{ err error }
 func (e *filesystemClassificationError) Error() string { return e.err.Error() }
 func (e *filesystemClassificationError) Unwrap() error { return e.err }
 
-func closeFilesystemDirectory(fd int, path string) error {
-	if err := unix.Close(fd); err != nil {
-		return fmt.Errorf("close filesystem directory %q: %w", path, err)
-	}
-	return nil
-}
-
 // classifyFilesystemBulkEntry uses the open parent descriptor only when the
 // bulk result cannot classify an entry. AT_SYMLINK_NOFOLLOW keeps this
 // discovery fallback on the directory entry itself.
-func classifyFilesystemBulkEntry(directoryFD int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
+func classifyFilesystemBulkEntry(ctx context.Context, directoryFD int, entry filesystemBulkDirEntry) (filesystemBulkDirEntry, error) {
 	// A native transition marker itself identifies a directory. Its target is
 	// observed separately, only if a selected interest can descend into it.
 	if entry.transition {
@@ -153,7 +141,7 @@ func classifyFilesystemBulkEntry(directoryFD int, entry filesystemBulkDirEntry) 
 	}
 
 	var stat unix.Stat_t
-	if err := unix.Fstatat(directoryFD, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := sysretry.Fstatat(ctx, directoryFD, entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		classificationErr := fmt.Errorf("fstatat entry classification for %q: %w", entry.Name(), err)
 		return filesystemBulkEntryClassificationError(entry, classificationErr)
 	}
@@ -294,28 +282,9 @@ func visitFilesystemBulkEntries(
 	}
 	offset := 0
 	for index := 0; index < entryCount; index++ {
-		if len(buffer)-offset < 4 {
-			return newFilesystemBulkFramingError(index, "has no length field")
-		}
-		recordLength := int(binary.LittleEndian.Uint32(buffer[offset : offset+4]))
-		if recordLength < filesystemBulkFixedBytes {
-			return newFilesystemBulkFramingError(
-				index,
-				"length %d is smaller than fixed data length %d",
-				recordLength,
-				filesystemBulkFixedBytes,
-			)
-		}
-		if recordLength > len(buffer)-offset {
-			return newFilesystemBulkFramingError(
-				index,
-				"length %d exceeds remaining buffer length %d",
-				recordLength,
-				len(buffer)-offset,
-			)
-		}
-		if recordLength%8 != 0 {
-			return newFilesystemBulkFramingError(index, "length %d is not eight-byte aligned", recordLength)
+		recordLength, err := bulkattr.RecordLength(buffer, offset, filesystemBulkFixedBytes)
+		if err != nil {
+			return &filesystemBulkFramingError{recordIndex: index, err: err}
 		}
 		entry, err := parseFilesystemBulkEntry(buffer[offset : offset+recordLength])
 		if err != nil {
@@ -490,28 +459,10 @@ func parseFilesystemBulkEntry(record []byte) (filesystemBulkDirEntry, error) {
 	}, nil
 }
 
+// parseFilesystemBulkName reads the name of a walker record: its
+// attrreference follows ATTR_CMN_ERROR at offset 28.
 func parseFilesystemBulkName(record []byte) (string, error) {
-	nameOffset := int(int32(binary.LittleEndian.Uint32(record[28:32])))
-	nameLength := int(binary.LittleEndian.Uint32(record[32:36]))
-	nameStart := 28 + nameOffset
-	if nameOffset < 0 || nameStart < filesystemBulkFixedBytes || nameStart > len(record) {
-		return "", fmt.Errorf("name offset %d is outside record data", nameOffset)
-	}
-	if nameLength <= 1 || nameLength > len(record)-nameStart {
-		return "", fmt.Errorf("name length %d is outside record data", nameLength)
-	}
-	nameBytes := record[nameStart : nameStart+nameLength]
-	if nameBytes[len(nameBytes)-1] != 0 {
-		return "", fmt.Errorf("name is not NUL-terminated")
-	}
-	name := string(nameBytes[:len(nameBytes)-1])
-	if strings.IndexByte(name, 0) >= 0 {
-		return "", fmt.Errorf("name contains an embedded NUL")
-	}
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
-		return "", fmt.Errorf("invalid directory entry name %q", name)
-	}
-	return name, nil
+	return bulkattr.Name(record, 28, filesystemBulkFixedBytes)
 }
 
 func filesystemBulkTimespec(data []byte) (int64, int64) {

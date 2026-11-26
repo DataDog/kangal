@@ -3252,6 +3252,7 @@ func TestBirthTimeFromInfo_epochSentinel(t *testing.T) {
 
 type fakeGitHooksFilesystemHandle struct {
 	candidates []collection.FilesystemCandidate
+	exclusions []collection.Exclusion
 	summary    collection.FilesystemSummary
 	err        error
 }
@@ -3300,6 +3301,14 @@ func (h *fakeGitHooksFilesystemHandle) Consume(
 			return h.summary, err
 		}
 		if err := callbacks.Candidate(candidate); err != nil {
+			return h.summary, err
+		}
+	}
+	for _, exclusion := range h.exclusions {
+		if callbacks.Exclusion == nil {
+			return h.summary, errors.New("exclusion callback is nil")
+		}
+		if err := callbacks.Exclusion(exclusion); err != nil {
 			return h.summary, err
 		}
 	}
@@ -5164,5 +5173,42 @@ func TestBuildHookFileMapLogicalMaxTime(t *testing.T) {
 		if value, ok := m[key]; ok {
 			t.Fatalf("%s = %v, want absent when the birth time is not later", key, value)
 		}
+	}
+}
+
+// A directory that macOS protects, which the walker delivers through the
+// Exclusion callback, gets an excluded_entry and counts one time. It does
+// not set partial.
+func TestGitHooksRecordsWalkerExclusions(t *testing.T) {
+	isolateGitHooksConfigScopes(t)
+	issue := collection.FilesystemIssue{Kind: collection.FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"}
+	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
+	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
+		exclusions: []collection.Exclusion{exclusion},
+		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+	})
+	var records []types.Record
+	if err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	}); err != nil {
+		t.Fatalf("Stream() error = %v", err)
+	}
+	walkerExclusionsCheck(t, records, issue.Path)
+}
+
+// walkerExclusionsCheck checks one excluded_entry for path, counted in
+// data_vaults_excluded, and a status that is not partial.
+func walkerExclusionsCheck(t *testing.T, records []types.Record, path string) {
+	t.Helper()
+	excluded := 0
+	for _, record := range records {
+		if record.Data["record_kind"] == collection.ExcludedRecordKind && record.Data["path"] == path {
+			excluded++
+		}
+	}
+	status := records[len(records)-1].Data
+	if excluded != 1 || status[collection.DataVaultCounter] != 1 || status["partial"] != false {
+		t.Fatalf("excluded_entry records = %d, status = %v; want one record, data_vaults_excluded 1 and not partial", excluded, status)
 	}
 }

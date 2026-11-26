@@ -124,6 +124,14 @@ func (m module) Stream(
 			stats.coverageErrors++
 			return nil
 		},
+		// A path that the walker excluded by design, for example a
+		// directory that macOS protects. Its entry record is already out.
+		Exclusion: func(exclusion collection.Exclusion) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			return st.Exclude(exclusion)
+		},
 	})
 	st.AddFilesystemSummary(summary)
 

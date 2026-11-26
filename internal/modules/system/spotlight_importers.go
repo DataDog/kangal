@@ -25,13 +25,15 @@ import (
 
 // documentPluginRoot identifies one narrow root; owner labels user scope rather
 // than attributing source installation to the collector's current user.
-type documentPluginRoot struct{ path, scope, username string }
+// documentPluginRoot is one root; home is the account home of a user root.
+type documentPluginRoot struct{ path, scope, username, home string }
 
 type documentPluginModule struct {
 	name, subsystem, suffix string
 	fixtureRoots            []documentPluginRoot
 	fixtureIssues           []pluginDiscoveryIssue
 	readDirectory           func(*os.File, int) ([]os.DirEntry, error)
+	openPath                func(context.Context, string, bool) (*os.File, error)
 }
 
 func newSpotlightImportersModule() documentPluginModule {
@@ -56,7 +58,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	st := collection.NewStatus(env, emit)
 	st.Set("scope", "installed_bundles_in_declared_roots")
 	st.Set("home_scope", "discovered_local_accounts")
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count", "enrichment_failed_count", "symlinks_excluded"} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -68,10 +70,10 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		rec := types.Record{Module: env.Module, Category: env.Category, Hostname: env.Hostname, CollectionID: env.CollectionID, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Username: root.username, Tool: "kangal", ToolVersion: types.Version, Data: data}
 		return emitPluginRecord(ctx, st, rec)
 	}
-	// failed records one failed root: the status counter, a source_status
-	// record, and st.SourceFailure (the source error and a collection_error
-	// record).
-	failed := func(root documentPluginRoot, status, stage string, err error, extra map[string]any) error {
+	// failedWith records one failed root: the status counter, a
+	// source_status record, and st.SourceFailureWith (the source error and a
+	// collection_error record with fields). failed has no fields.
+	failedWith := func(root documentPluginRoot, status, stage string, err error, extra, fields map[string]any) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // A cancellation is not a source failure.
 		}
@@ -81,7 +83,10 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 		if emitErr := record(root, root.path, "source_status", data, time.Now().UTC(), "collection time"); emitErr != nil {
 			return emitErr
 		}
-		return st.SourceFailure(root.path, root.path, stage, err)
+		return st.SourceFailureWith(root.path, root.path, stage, err, fields)
+	}
+	failed := func(root documentPluginRoot, status, stage string, err error, extra map[string]any) error {
+		return failedWith(root, status, stage, err, extra, nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -98,6 +103,13 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	// A whole-source failure (dscl, /Users) is a failed source. An issue
 	// with one account or home is a status issue only.
 	for _, issue := range issues {
+		if issue.Excluded != nil {
+			// A home that macOS protects is not partial.
+			if err := st.Exclude(*issue.Excluded); err != nil {
+				return err
+			}
+			continue
+		}
 		st.Add("home_discovery_errors", 1)
 		if issue.Stage == "" {
 			st.Issue(collection.Issue{Kind: "home_discovery", Path: issue.Path, Error: issue.Error})
@@ -116,7 +128,11 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 			return err
 		}
 		log.Debug().Str("module", m.Name()).Str("source_path", root.path).Msg(m.Name() + ": enumerating document plugin root")
-		dir, err := openPluginPath(ctx, root.path, true)
+		openPath := m.openPath
+		if openPath == nil {
+			openPath = openPluginPath
+		}
+		dir, err := openPath(ctx, root.path, true)
 		if err != nil {
 			extra := map[string]any{"source_entry": pluginSourceObservation(ctx, root.path, err)}
 			if errors.Is(err, os.ErrNotExist) {
@@ -127,7 +143,20 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 				}
 				continue
 			}
-			if err := failed(root, "unavailable", "open", err, extra); err != nil {
+			// A root that macOS protects is not partial: its source_status
+			// record and an excluded_entry.
+			excluded, fields := pluginProtectedRead(ctx, root.path, root.home, root.username, "open", err)
+			if excluded != nil {
+				extra["status"], extra["error"], extra["scope"] = pluginProtectedStatus, err.Error(), root.scope
+				if err := record(root, root.path, "source_status", extra, time.Now().UTC(), "collection time"); err != nil {
+					return err
+				}
+				if err := st.Exclude(*excluded); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := failedWith(root, "unavailable", "open", err, extra, fields); err != nil {
 				return err
 			}
 			continue
@@ -338,7 +367,7 @@ func (m documentPluginModule) roots(ctx context.Context) ([]documentPluginRoot, 
 	roots := []documentPluginRoot{{path: "/System/Library/" + m.subsystem, scope: "system"}, {path: "/Library/" + m.subsystem, scope: "local"}}
 	homes, issues := discoverPluginHomes(ctx)
 	for _, home := range homes {
-		roots = append(roots, documentPluginRoot{path: filepath.Join(home.Path, "Library", m.subsystem), scope: "user", username: home.Username})
+		roots = append(roots, documentPluginRoot{path: filepath.Join(home.Path, "Library", m.subsystem), scope: "user", username: home.Username, home: home.Path})
 	}
 	return roots, issues
 }

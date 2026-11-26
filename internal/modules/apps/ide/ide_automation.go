@@ -111,7 +111,16 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		}
 		stats.evidenceRecords++
 		return nil
-	}})
+	},
+		// A path that the walker excluded by design, for example a
+		// directory that macOS protects (collection.FilesystemIssueExclusion).
+		Exclusion: func(exclusion collection.Exclusion) error {
+			if err := context.Cause(ctx); err != nil {
+				return err
+			}
+			return st.Exclude(exclusion)
+		},
+	})
 	// A walker prepare or walk failure goes only to
 	// source_errors["filesystem"]. The provider owns it, so this module
 	// writes no collection_error record for it.

@@ -72,9 +72,11 @@ var (
 	transcriptsRootHome    = "/var/root"
 	transcriptsDsclTimeout = 5 * time.Second
 	// transcriptsOpenHome opens a home directory and checks it against its
-	// Lstat. transcriptsFullDiskAccess tells if Kangal has Full Disk Access.
-	transcriptsOpenHome       = safefile.OpenDirSame
-	transcriptsFullDiskAccess = collection.HasFullDiskAccess
+	// Lstat. transcriptsEntryFlags and transcriptsRootWithFullDiskAccess run
+	// only after an EPERM on a home (collection.MacOSProtectionFor).
+	transcriptsOpenHome               = safefile.OpenDirSame
+	transcriptsEntryFlags             = collection.EntryFlags
+	transcriptsRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
 
 // discoverTranscriptsHomes finds the homes to scan (ACQ-6): every directory

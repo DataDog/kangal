@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/types"
 )
@@ -188,6 +189,28 @@ func TestRecordChunksKeepEncodedValues(t *testing.T) {
 	}
 	if manifest.Data["header_truncated"] != true || !strings.HasPrefix(record.SourcePath, manifest.SourcePath) {
 		t.Fatal("missing header preview marker")
+	}
+}
+
+// A debug log record with a message above the event limit becomes chunks.
+// The chunk header keeps the level and a preview of the message, and the
+// chunks keep the full message.
+func TestRecordChunksKeepLongLogMessage(t *testing.T) {
+	record := types.Record{Module: "kangal_debug", LogLevel: "debug", LogMessage: strings.Repeat("世", 1<<20), Data: map[string]any{"path": "/etc/hosts"}}
+	var lines [][]byte
+	if err := writeRecordLines(t.Context(), record, func(line []byte) error { lines = append(lines, append(bytes.Clone(line), '\n')); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	assertRecordRoundTrip(t, record, lines)
+	for i, line := range lines {
+		var header types.Record
+		if err := json.Unmarshal(line, &header); err != nil {
+			t.Fatal(err)
+		}
+		if header.LogLevel != "debug" || len(header.LogMessage) > maxHeaderBytes || len(header.LogMessage) <= maxHeaderBytes-utf8.UTFMax || !strings.HasPrefix(record.LogMessage, header.LogMessage) || header.Data["header_truncated"] != true {
+			t.Fatalf("event %d: level %q, message preview %d bytes, header_truncated %v; want debug, a prefix of %d to %d bytes and true",
+				i, header.LogLevel, len(header.LogMessage), header.Data["header_truncated"], maxHeaderBytes-utf8.UTFMax+1, maxHeaderBytes)
+		}
 	}
 }
 

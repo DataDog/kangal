@@ -5,45 +5,174 @@ package collection
 
 import (
 	"errors"
-	"path/filepath"
+	"os"
 	"syscall"
 )
 
-// dataVaultHomes are the homes of macOS service accounts that are macOS data
-// vaults. The kernel sandbox lets only the owning Apple daemon read a data
-// vault: root with Full Disk Access also gets EPERM. A module that walks
-// every account home does not try to open these homes.
-var dataVaultHomes = []string{
-	"/private/var/db/appinstalld",          // _appinstalld
-	"/private/var/db/installcoordinationd", // _installcoordinationd
-	"/private/var/db/lockdown",             // _usbmuxd
-}
+// UFDataVault is the UF_DATAVAULT file flag (xnu bsd/sys/stat.h). macOS
+// lets only an Apple service with a matching entitlement read a directory
+// that has this flag. Root with Full Disk Access also gets EPERM.
+const UFDataVault = 0x00000080
 
 const (
-	// DataVaultReason is the excluded_entry reason for a data-vault home.
-	DataVaultReason = "protected by macOS (data vault); only its Apple service can read it"
-	// DataVaultCounter counts the data-vault homes that a module excluded.
-	DataVaultCounter = "data_vault_homes_excluded"
+	// DataVaultCounter counts the excluded paths that macOS denied and that
+	// have the UF_DATAVAULT flag.
+	DataVaultCounter = "data_vaults_excluded"
+	// DataVaultReason is the excluded_entry reason for a data vault.
+	DataVaultReason = "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it"
+	// ProtectedByMacOSCounter counts the excluded paths that macOS denied to
+	// root with Full Disk Access and that have no UF_DATAVAULT flag.
+	ProtectedByMacOSCounter = "protected_by_macos_excluded"
+	// ProtectedByMacOSReason is the excluded_entry reason for such a path.
+	ProtectedByMacOSReason = "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it"
 )
 
-// IsDataVaultHome tells if path is a data-vault home. It maps the /var, /tmp
-// and /etc aliases to /private first.
-func IsDataVaultHome(path string) bool {
-	path = PrivateAliasPath(filepath.Clean(path))
-	for _, vault := range dataVaultHomes {
-		if path == vault {
-			return true
-		}
-	}
-	return false
+// MacOSProtection tells why macOS denied a read that root with Full Disk
+// Access cannot get. Kind is FilesystemIssueDataVault or
+// FilesystemIssueProtectedByMacOS.
+type MacOSProtection struct {
+	Kind FilesystemIssueKind
+	// FlagsError is the error text when Kangal could not read the flags of
+	// the entry. The entry is then not known to be a data vault.
+	FlagsError string
 }
 
-// IsDataVaultDenial tells if err, from the open of an account home, comes
-// from a macOS data vault that is not in the list above: err is EPERM, the
-// home belongs to a service account, and the process has Full Disk Access.
-// Without Full Disk Access, EPERM is a privacy denial and stays a failure.
-// It calls serviceHome and fullDiskAccess only when the earlier checks
-// pass.
-func IsDataVaultDenial(err error, serviceHome, fullDiskAccess func() bool) bool {
-	return errors.Is(err, syscall.EPERM) && serviceHome() && fullDiskAccess()
+// DataVault tells if the entry has the UF_DATAVAULT flag.
+func (p MacOSProtection) DataVault() bool {
+	return p.Kind == FilesystemIssueDataVault
+}
+
+// MacOSProtectionFor tells if err, from the open or stat of a path, is a
+// macOS protection that Kangal cannot get past on a live system:
+//
+//   - err is EPERM and the entry has the UF_DATAVAULT flag: a data vault;
+//   - err is EPERM, the entry has no UF_DATAVAULT flag, and the process runs
+//     as root with Full Disk Access: protected by macOS.
+//
+// Otherwise the result is false and err stays a failure: without root or
+// Full Disk Access, EPERM is a privacy denial that the user can fix. An
+// Endpoint Security (EDR) block also gives EPERM; such a path is not a data
+// vault. MacOSProtectionFor calls entryFlags and
+// rootWithFullDiskAccess only for EPERM, so a caller pays for them only on
+// the failure path. When the result is false after EPERM and entryFlags
+// failed, FlagsError still has the error, so that the caller can add it to
+// the failure (FailureFields).
+func MacOSProtectionFor(err error, entryFlags func() (uint32, error), rootWithFullDiskAccess func() bool) (MacOSProtection, bool) {
+	if !errors.Is(err, syscall.EPERM) {
+		return MacOSProtection{}, false
+	}
+	flags, flagsErr := entryFlags()
+	if flagsErr == nil && flags&UFDataVault != 0 {
+		return MacOSProtection{Kind: FilesystemIssueDataVault}, true
+	}
+	var protection MacOSProtection
+	if flagsErr != nil {
+		protection.FlagsError = flagsErr.Error()
+	}
+	if !rootWithFullDiskAccess() {
+		return protection, false
+	}
+	protection.Kind = FilesystemIssueProtectedByMacOS
+	return protection, true
+}
+
+// RootWithFullDiskAccess tells if the process runs as root (effective UID
+// 0) and has Full Disk Access. HasFullDiskAccess probes one time for each
+// process. A caller keeps it in a function variable so that a test can
+// replace it.
+func RootWithFullDiskAccess() bool {
+	return os.Geteuid() == 0 && HasFullDiskAccess()
+}
+
+// Counter returns the _excluded counter of the protection.
+func (p MacOSProtection) Counter() string {
+	if p.DataVault() {
+		return DataVaultCounter
+	}
+	return ProtectedByMacOSCounter
+}
+
+// Reason returns the excluded_entry reason of the protection.
+func (p MacOSProtection) Reason() string {
+	if p.DataVault() {
+		return DataVaultReason
+	}
+	return ProtectedByMacOSReason
+}
+
+// ProtectedRead is a read of a path that macOS denied (MacOSProtectionFor).
+type ProtectedRead struct {
+	// Path is the denied path. Username is the account of the path, or "".
+	Path, Username string
+	// Stage is the step that got the error, for example "open", "lstat" or
+	// "list". read_error is then "<stage>: <error>", as the error of a
+	// collection_error. Stage can be empty.
+	Stage string
+	// Error is the error text of the denied step. It can be empty.
+	Error string
+	// File is the file metadata object of Path (FileObject) from a stat
+	// before the denial, or nil when Kangal did not stat the path.
+	File map[string]any
+}
+
+// Exclusion returns the excluded_entry of read: the counter and reason of
+// the protection, the username, and these fields:
+//
+//   - uf_datavault: the flag; null when Kangal could not read the flags;
+//   - uf_datavault_error: why Kangal could not read the flags, if so;
+//   - read_error: "<stage>: <error>" when read.Error is not empty;
+//   - file: read.File when it is not nil.
+//
+// A caller can add more fields to the returned Fields map.
+func (p MacOSProtection) Exclusion(read ProtectedRead) Exclusion {
+	fields := map[string]any{"uf_datavault": p.DataVault()}
+	if p.FlagsError != "" {
+		fields["uf_datavault"] = nil
+		fields["uf_datavault_error"] = p.FlagsError
+	}
+	if read.Error != "" {
+		text := read.Error
+		if read.Stage != "" {
+			text = read.Stage + ": " + text
+		}
+		fields["read_error"] = text
+	}
+	if read.File != nil {
+		fields["file"] = read.File
+	}
+	return Exclusion{Counter: p.Counter(), Path: read.Path, Reason: p.Reason(), Username: read.Username, Fields: fields}
+}
+
+// FailureFields returns the fields that a caller adds to the failure of a
+// path when MacOSProtectionFor gave false: uf_datavault_error when Kangal
+// could not read the flags, otherwise nil.
+func (p MacOSProtection) FailureFields() map[string]any {
+	if p.FlagsError == "" {
+		return nil
+	}
+	return map[string]any{"uf_datavault_error": p.FlagsError}
+}
+
+// filesystemFlagsNotObserved is the uf_datavault_error of a protected
+// directory whose file flags the walker did not observe.
+const filesystemFlagsNotObserved = "the walker did not observe the file flags of the entry"
+
+// FilesystemIssueExclusion returns the excluded_entry of a walker issue for
+// a directory that macOS protects (kind data_vault or protected_by_macos).
+// The walker kept the entry and did not enter the directory. candidate is
+// the observed entry or nil; its observation goes in
+// filesystem_observation. For another kind, the result is false.
+func FilesystemIssueExclusion(issue FilesystemIssue, candidate *FilesystemCandidate) (Exclusion, bool) {
+	if issue.Kind != FilesystemIssueDataVault && issue.Kind != FilesystemIssueProtectedByMacOS {
+		return Exclusion{}, false
+	}
+	protection := MacOSProtection{Kind: issue.Kind}
+	if !protection.DataVault() && (candidate == nil || !candidate.Metadata().Has(FilesystemMetadataFlags)) {
+		protection.FlagsError = filesystemFlagsNotObserved
+	}
+	exclusion := protection.Exclusion(ProtectedRead{Path: issue.Path, Error: issue.Error})
+	if candidate != nil {
+		exclusion.Fields["filesystem_observation"] = candidate.ObservationData()
+	}
+	return exclusion, true
 }

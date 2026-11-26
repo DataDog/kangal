@@ -15,10 +15,10 @@ import (
 // variable so that a test can use a different file.
 var fullDiskAccessProbePath = "/Library/Application Support/com.apple.TCC/TCC.db"
 
-var (
-	fullDiskAccessOnce   sync.Once
-	fullDiskAccessResult bool
-)
+// hasFullDiskAccess keeps the probe result for the run.
+var hasFullDiskAccess = sync.OnceValue(func() bool {
+	return probeFullDiskAccess(fullDiskAccessProbePath)
+})
 
 // HasFullDiskAccess tells if the process has macOS Full Disk Access. It opens
 // the system TCC database read-only one time for each process and closes it
@@ -26,10 +26,7 @@ var (
 // no Full Disk Access. Any other error gives an unknown result, which is
 // also false.
 func HasFullDiskAccess() bool {
-	fullDiskAccessOnce.Do(func() {
-		fullDiskAccessResult = probeFullDiskAccess(fullDiskAccessProbePath)
-	})
-	return fullDiskAccessResult
+	return hasFullDiskAccess()
 }
 
 func probeFullDiskAccess(path string) bool {
