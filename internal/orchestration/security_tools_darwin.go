@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,14 +25,12 @@ import (
 
 const (
 	defaultSecurityToolConcurrency = 4
-	securityToolOutputBytes        = 64 << 10
 	maxCachedSecurityResultBytes   = 8 << 10
 	cachedAuthorityOverheadBytes   = 32
 	securityToolWaitDelay          = 500 * time.Millisecond
 )
 
 var errSecurityServiceClosed = errors.New("shared Darwin security service is closed")
-var errSecurityToolOutputTruncated = errors.New("security tool output exceeded the collection limit")
 
 type securityToolLimiter struct {
 	tokens chan struct{}
@@ -101,7 +100,9 @@ func (b *boundedCommandBuffer) output() securityCommandOutput {
 }
 
 func runSecurityCommand(ctx context.Context, executable string, args ...string) (securityCommandOutput, error) {
-	buffer := &boundedCommandBuffer{limit: securityToolOutputBytes}
+	// The security tools keep all of their output (OUT-7, BOUNDS): the buffer
+	// has no effective limit, so output().truncated stays false.
+	buffer := &boundedCommandBuffer{limit: math.MaxInt}
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Stdout = buffer
 	cmd.Stderr = buffer
@@ -121,20 +122,16 @@ func runSecurityCommand(ctx context.Context, executable string, args ...string) 
 }
 
 type securityToolError struct {
-	tool      string
-	path      string
-	output    string
-	truncated bool
-	err       error
+	tool   string
+	path   string
+	output string
+	err    error
 }
 
 func (e *securityToolError) Error() string {
 	message := fmt.Sprintf("%s assessment for %q: %v", e.tool, e.path, e.err)
 	if output := strings.TrimSpace(e.output); output != "" {
 		message += ": " + output
-	}
-	if e.truncated {
-		message += " (output truncated)"
 	}
 	return message
 }
@@ -146,11 +143,10 @@ func commandAssessmentError(tool, path string, output securityCommandOutput, err
 		return nil
 	}
 	return &securityToolError{
-		tool:      tool,
-		path:      path,
-		output:    output.text,
-		truncated: output.truncated,
-		err:       err,
+		tool:   tool,
+		path:   path,
+		output: output.text,
+		err:    err,
 	}
 }
 
@@ -291,7 +287,7 @@ func errorIsNonCacheableEnrichmentError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errSecurityToolOutputTruncated) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var integrityErr *collection.FileIntegrityError

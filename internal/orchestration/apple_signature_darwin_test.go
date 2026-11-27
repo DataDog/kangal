@@ -86,7 +86,7 @@ func TestVerifyAppleSignatureOneRun(t *testing.T) {
 }
 
 func TestVerifyAppleBundleUnknownEvidence(t *testing.T) {
-	for _, kind := range []string{"truncated", "unprefixed", "multiple lines", "cancelled", "replacement"} {
+	for _, kind := range []string{"unprefixed", "multiple lines", "cancelled", "replacement"} {
 		t.Run(kind, func(t *testing.T) {
 			bundle := enrichmentTestBundleDir(t)
 			service := newCodeSignService(0, newSecurityToolLimiter(1))
@@ -97,8 +97,6 @@ func TestVerifyAppleBundleUnknownEvidence(t *testing.T) {
 			service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
 				calls++
 				switch kind {
-				case "truncated":
-					return securityCommandOutput{text: bundle + ": code object is not signed at all", truncated: true}, errors.New("exit")
 				case "unprefixed":
 					return securityCommandOutput{text: "code object is not signed at all"}, errors.New("exit")
 				case "multiple lines":
@@ -145,26 +143,6 @@ func TestVerifyAppleBundleRejectsSymlink(t *testing.T) {
 	var symlinkErr *collection.FileSymlinkError
 	if !errors.As(err, &symlinkErr) || result.Status != "unknown" {
 		t.Fatalf("result=%+v error=%v", result, err)
-	}
-}
-
-func TestVerifyAppleBundleRetainsTruncatedDiagnostic(t *testing.T) {
-	bundle := enrichmentTestBundleDir(t)
-	service := newCodeSignService(0, newSecurityToolLimiter(1))
-	t.Cleanup(func() { _ = service.Close() })
-	diagnostic := bundle + ": retained diagnostic prefix"
-	commandErr := testProcessExitError{code: 3}
-	calls := 0
-	service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
-		calls++
-		return securityCommandOutput{text: diagnostic, truncated: true}, commandErr
-	}
-	result, err := service.VerifyAppleBundle(t.Context(), bundle)
-	if !errors.Is(err, errSecurityToolOutputTruncated) || !errors.Is(err, commandErr) || result.Error == "" || result.Diagnostic != diagnostic {
-		t.Fatalf("truncated diagnostic lost: result=%+v error=%v", result, err)
-	}
-	if result.Status != "unknown" || result.AppleAnchor != nil || result.SignatureValid != nil || calls != 1 {
-		t.Fatalf("truncated output classified: result=%+v calls=%d", result, calls)
 	}
 }
 

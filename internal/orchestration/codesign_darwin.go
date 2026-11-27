@@ -214,13 +214,6 @@ func (s *codeSignService) runCodeSign(ctx context.Context, path string) (collect
 		result.Error = timeoutErr.Error()
 		return result, timeoutErr
 	}
-	if output.truncated {
-		truncationErr := fmt.Errorf("codesign assessment for %q: %w", path, errSecurityToolOutputTruncated)
-		assessmentErr := commandAssessmentError("codesign", path, output, err)
-		joined := errors.Join(truncationErr, assessmentErr)
-		result.Error = joined.Error()
-		return result, joined
-	}
 	assessmentErr := commandAssessmentError("codesign", path, output, err)
 	result.Unsigned = err != nil && appleSignatureDiagnostic(path, output.text) == "code object is not signed at all"
 	if result.Error != "" {
