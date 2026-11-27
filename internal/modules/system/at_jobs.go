@@ -1905,7 +1905,8 @@ func atJobSpoolDedupeKey(path string, fi os.FileInfo) string {
 }
 
 // readAtJobFileNoFollow reads the whole regular file at path with
-// O_NOFOLLOW. It returns the integrity issues of the lstat and fstat
+// O_NOFOLLOW and O_NONBLOCK, and refuses an opened entry that is not a
+// regular file. It returns the integrity issues of the lstat and fstat
 // comparison (atOpenedFileIntegrityIssues). A read that fails after some
 // bytes returns a *partialFileReadError that keeps them.
 func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string, error) {
@@ -1932,14 +1933,14 @@ func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string
 	if err != nil {
 		return nil, nil, fmt.Errorf("fstat %s: %w", path, err)
 	}
-	if !fstatInfo.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("open %s: the opened entry is not a regular file", path)
-	}
 	openedSnap, ok := atFileStatSnapshotFrom(fstatInfo)
 	if !ok {
 		return nil, nil, fmt.Errorf("missing fstat metadata for %s", path)
 	}
 	openIssues := atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
+	if !fstatInfo.Mode().IsRegular() {
+		return nil, openIssues, fmt.Errorf("open %s: the opened entry is not a regular file", path)
+	}
 
 	content, err := io.ReadAll(f)
 	if err != nil {

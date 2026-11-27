@@ -94,7 +94,7 @@ The keys of `source_errors` are:
 
 Named sources come before database paths. Each entry keeps its full text.
 
-Each `source_issues` entry is one home discovery issue. A record with `evidence_partial: true` sets `partial` through the standard `evidence_partial_emitted` counter. The kinds are:
+Each `source_issues` entry is one home discovery issue. No `tcc_grants` record sets `evidence_partial`. The kinds are:
 
 | `kind` | Meaning | Sets `partial` |
 |---|---|---|
@@ -111,7 +111,7 @@ The module counts `/Users/Shared` and entries that are neither a directory nor a
 
 - **Blobs and invalid UTF-8 text**: a cell becomes `{base64, length, sha256}`. `base64` keeps all the bytes. Example: the `csreq` column.[^4]
 - **Text**: a valid UTF-8 text cell stays a string, at any length.
-- **Column names**: the module replaces a column name that is not valid UTF-8 with the key `<name>…[<n> bytes, sha256:<hex>]`. In `<name>`, U+FFFD replaces each invalid byte sequence. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value. The row keeps the whole name, so it is not partial.
+- **Column names**: the module replaces a column name that is not valid UTF-8 with the key `<name>…[<n> bytes, sha256:<hex>]`. In `<name>`, U+FFFD replaces each invalid byte sequence. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` keeps the whole column name from the database, in base64, for each changed key. Each column keeps its value. The row keeps the whole name, so it is not partial.
 - **Column names with ` [<k>]`**: the key shows a column name in the database that is the same as a key from the module. Examine the schema. This key is not sufficient to show that a person changed the database.
 - **Non-finite numbers and out-of-range dates**: a `REAL` that is NaN or infinite becomes the string `"NaN"`, `"+Inf"` or `"-Inf"`. A date outside years 0 to 9999 becomes an RFC 3339 string. `columns_values` describes each such cell with an RFC 6901 pointer into `columns`.
 - **Timestamps**: `last_modified` is Unix seconds. `event_time` is its UTC conversion, and `last_modified_raw` keeps the original value. `last_modified_time` repeats the conversion as a string when the value is an integer. The integer must fall between the first second of year 0 and the last second of year 9999.

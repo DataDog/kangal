@@ -367,8 +367,8 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 				// Clone so each record owns its file map; consumers may mutate Data.
 				"file":              maps.Clone(fileMeta),
 				"entry_parse_error": fmt.Sprintf("entry at index %d is %T, want map[string]any", i, rawEntry),
-				"entry_raw":         rawEntry,
 			}
+			addPlistValues(data, "entry_raw", rawEntry)
 			if err := st.Emit(newTALRecord(collectedAt, eventTime, eventDesc, plistPath, meta.Hostname, username, data)); err != nil {
 				return err
 			}
@@ -430,7 +430,8 @@ func buildTALEntry(entry map[string]any, uuid, plistPath, keyName string, index 
 		"file": maps.Clone(fileMeta),
 	}
 	// The full decoded entry dict, preserving every key, with the FIELD
-	// stand-ins for bytes, dates and NaN or infinite reals in entry_values.
+	// stand-ins. entry_values has the details of bytes, NaN or infinite
+	// reals and out-of-range dates.
 	addPlistValues(data, "entry", entry)
 	// Promote the most forensically-relevant fields for easy querying. macOS
 	// writes BundleID/Path/Hide/BackgroundState into each entry dict.

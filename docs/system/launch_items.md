@@ -90,7 +90,7 @@ It reads each plist whole, at any size.
 Devices and FIFOs cause a read error without a content read.
 
 A read that stops after some bytes keeps these bytes as a prefix, with `evidence_partial`.
-A failed parse keeps all bytes read. No evidence is missing, so the record has no `evidence_partial`.
+A failed parse keeps all bytes of the file. Then no evidence is missing, so the record has no `evidence_partial`.
 In `plist`, values that JSON cannot carry get a text stand-in (see `data.plist_values`).
 The output writer splits a large record into [linked chunk events](../guide/output.md#large-output-records).
 
@@ -258,13 +258,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Decoded plist
 
-Only after successful decoding. Known keys include Label, Program, ProgramArguments, KeepAlive, Disabled, RunAtLoad, StartInterval and StartCalendarInterval. Other source keys are kept. Bytes become base64 text, a date becomes its RFC 3339 text and a NaN or infinite real becomes its text (for example `NaN` or `+Inf`). So the record always encodes as JSON. `plist_values` gives the details of each changed value.
+Only after successful decoding. Known keys include Label, Program, ProgramArguments, KeepAlive, Disabled, RunAtLoad, StartInterval and StartCalendarInterval. Other source keys are kept. Bytes become base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes its text, for example `NaN` or `+Inf`. So the record always encodes as JSON. `plist_values` has the details of bytes, NaN or infinite reals and dates outside the years 0–9999.
 
 ### `data.plist_values`
 
 **Source:** Decoded plist
 
-A map from the JSON Pointer of a changed value in `plist` (for example `/KeepAlive`) to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+A map from a JSON Pointer in `plist` (for example `/KeepAlive`) to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.plist_error`
 

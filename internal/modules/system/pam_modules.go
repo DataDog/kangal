@@ -455,8 +455,8 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 	return nil
 }
 
-// readPolicy reads a regular policy file whole. A file whose size changed
-// after the lstat keeps all the bytes that Kangal read, with
+// readPolicy reads a regular policy file whole. For a file whose size changed
+// after the lstat, the record keeps all the bytes that Kangal read, with
 // changed_during_read. It reports the bytes that Kangal read.
 func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, data map[string]any) ([]byte, bool) {
 	if r.module.afterLstat != nil {

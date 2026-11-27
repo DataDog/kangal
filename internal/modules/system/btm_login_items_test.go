@@ -1621,3 +1621,27 @@ func TestNormalizeArchiveValueVisitedSet(t *testing.T) {
 		level = value["child"].(map[string]any)
 	}
 }
+
+// A record view shows an object that has its own record as a uid
+// reference only, so a record does not hold the whole archive.
+func TestArchiveObjectFieldsOwnedObjectsAreReferences(t *testing.T) {
+	objects := []any{
+		"$null",
+		map[string]any{"sibling": plist.UID(2), "detail": plist.UID(3)},
+		map[string]any{"name": "other item"},
+		map[string]any{"leaf": "kept"},
+	}
+	view := archiveObjectFields(1, objectMap(objects[1]), objects, map[int]bool{1: true, 2: true})
+	sibling, _ := view["sibling"].(map[string]any)
+	detail, _ := view["detail"].(map[string]any)
+	if sibling["uid"] != 2 || sibling["value"] != nil {
+		t.Errorf("sibling = %v, want a uid reference only", sibling)
+	}
+	if value, _ := detail["value"].(map[string]any); value["leaf"] != "kept" {
+		t.Errorf("detail = %v, want the resolved object", detail)
+	}
+	top := normalizeArchiveMap(map[string]any{"root": plist.UID(1)}, objects, allArchiveObjects(objects))
+	if root, _ := top["root"].(map[string]any); root["uid"] != 1 || root["value"] != nil {
+		t.Errorf("top = %v, want uid references only", top)
+	}
+}

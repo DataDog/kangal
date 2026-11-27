@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -1189,20 +1190,20 @@ func payloadDedupeKey(dict map[string]any, path string) string {
 }
 
 func payloadProfileRecord(payload map[string]any, payloadType, walkPath string, state *hooksState) types.Record {
-	bounded := sanitizeProfilePayload(payload)
+	sanitized := sanitizeProfilePayload(payload)
 	data := map[string]any{
 		"source_type":       string(sourceProfilePayload),
 		"record_kind":       string(kindProfile),
 		"PayloadType":       payloadType,
-		"payload":           encodePayloadValue(bounded),
+		"payload":           encodePayloadValue(sanitized),
 		"payload_walk_path": walkPath,
 	}
 	for _, k := range []string{"PayloadIdentifier", "PayloadUUID", "PayloadDisplayName"} {
-		if v, ok := bounded[k]; ok {
+		if v, ok := sanitized[k]; ok {
 			data[k] = encodePayloadValue(v)
 		}
 	}
-	extractedPrefFields(data, bounded)
+	extractedPrefFields(data, sanitized)
 	if !state.profilesRes.InvokedAt.IsZero() {
 		data["profiles_invoked_at"] = state.profilesRes.InvokedAt.UTC().Format(time.RFC3339Nano)
 	}
@@ -1307,12 +1308,21 @@ func addProfilesStatus(data map[string]any, commandDisabled bool, res profilesCo
 	if res.err != nil {
 		data["profiles_command_error"] = res.err.Error()
 	}
-	if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
-		setTextField(data, "profiles_command_stderr", stderr)
+	if strings.TrimSpace(res.Stderr) != "" {
+		setTextField(data, "profiles_command_stderr", trimValidText(res.Stderr))
 	}
-	if stdout := strings.TrimSpace(res.Stdout); stdout != "" {
-		setTextField(data, "profiles_output_raw", stdout)
+	if strings.TrimSpace(res.Stdout) != "" {
+		setTextField(data, "profiles_output_raw", trimValidText(res.Stdout))
 	}
+}
+
+// trimValidText trims the white space of text that is valid UTF-8. Other
+// text stays exact, so its _base64 keeps every byte.
+func trimValidText(text string) string {
+	if utf8.ValidString(text) {
+		return strings.TrimSpace(text)
+	}
+	return text
 }
 
 func canonicalHookPath(path string, fi os.FileInfo) string {

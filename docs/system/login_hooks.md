@@ -219,13 +219,13 @@ Error string when `profiles` exits non-zero (stdout may still be present). The s
 
 **Source:** Derived
 
-All of the `profiles` stderr, with leading and trailing white space removed. `profiles_command_stderr` holds valid UTF-8 text. `profiles_command_stderr_base64` holds the bytes in base64 when they are not valid UTF-8.
+All of the `profiles` stderr. `profiles_command_stderr` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_command_stderr_base64` holds the exact bytes in base64 when they are not valid UTF-8.
 
 ### `data.profiles_output_raw`, `data.profiles_output_raw_base64`
 
 **Source:** Derived
 
-All of the XML or text stdout, with leading and trailing white space removed, on the **`profiles_output` record only** (not duplicated on payload records). `profiles_output_raw` holds valid UTF-8 text. `profiles_output_raw_base64` holds the bytes in base64 when they are not valid UTF-8.
+All of the XML or text stdout, on the **`profiles_output` record only** (not duplicated on payload records). `profiles_output_raw` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_output_raw_base64` holds the exact bytes in base64 when they are not valid UTF-8.
 
 ### `data.profiles_output_plist_error`
 
@@ -269,19 +269,19 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 Decoded plist when parsing succeeds, with every key.
 Dictionary entries inside `loginscripts` and `logoutscripts` keep every key, with converted `filedata`. Non-dictionary members are unchanged.
-Bytes become base64 text, a date becomes its RFC 3339 text and a NaN or infinite real becomes its text, so the record always encodes as JSON. `plist_values` gives the details of each changed value.
+Bytes become base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes its text. So the record always encodes as JSON. `plist_values` has the details of bytes, NaN or infinite reals and dates outside the years 0–9999.
 
 ### `data.plist_values`
 
 **Source:** Decoded plist
 
-A map from the JSON Pointer of a changed value in `plist` (for example `/loginscripts/0/Weight`) to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+A map from a JSON Pointer in `plist` (for example `/loginscripts/0/Weight`) to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.extracted`
 
 **Source:** Plist — selected keys
 
-Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
+Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
 
 Populated from the selected payload keys when they exist.
 
@@ -489,7 +489,7 @@ Unexpected type for `filedata` in the plist.
 
 **Source:** Plist — script item
 
-Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
+Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
 
 ### `data.malformed`
 
@@ -521,7 +521,7 @@ Which loginwindow plist supplied the observed value.
 
 **Source:** Profile payload — copy of selected keys
 
-Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
+Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 `data.extracted` copies only `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, and `logoutscripts`.
 Values can be string, number, boolean, null, array, or object. Kangal includes these keys only when they exist in the source.

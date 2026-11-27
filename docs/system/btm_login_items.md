@@ -499,7 +499,7 @@ BTM file byte count. Always in summary.
 
 **Source:** BTM archive or Kangal derivation
 
-Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names.
+Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names. A UID reference here keeps only `uid` and `class_name`, because the objects are on their own records.
 
 ### `data.container.unexpected_container_ref`
 
@@ -577,19 +577,19 @@ UID reference wrapper. Keeps the object index, including invalid references.
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.container.value`
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.<archive_object>.value`
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.file`
 

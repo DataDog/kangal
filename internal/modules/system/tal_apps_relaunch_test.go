@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1187,5 +1188,27 @@ func TestClassifyTALReadMismatchOnFailedRead(t *testing.T) {
 		if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.raw != nil || got.readFailed {
 			t.Errorf("%s: classifyTALRead() = %+v, want opened_file_mismatch with no bytes", name, got)
 		}
+	}
+}
+
+// A relaunch entry that is not a dictionary and holds a NaN real still
+// encodes: entry_raw holds the stand-in and entry_raw_values its details.
+func TestTALAppsRelaunchNaNEntryEncodes(t *testing.T) {
+	home := t.TempDir()
+	writeTALPlist(t, home, talUUID, map[string]any{talKey: []any{math.NaN()}})
+	setTALHomes(t, home)
+	recs, _ := collectTALWithStatus(t)
+	var entry map[string]any
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
+		}
+		if rec.Data["record_kind"] == talKindEntry {
+			entry = rec.Data
+		}
+	}
+	values, _ := entry["entry_raw_values"].(map[string]any)
+	if entry["entry_raw"] != "NaN" || values[""] == nil {
+		t.Fatalf("entry record = %v, want entry_raw NaN text and its entry_raw_values detail", entry)
 	}
 }

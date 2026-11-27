@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2946,5 +2947,39 @@ func TestRunAtCommandKeepsWholeStderr(t *testing.T) {
 				t.Fatalf("exit 0: err = %v", err)
 			}
 		}
+	}
+}
+
+// A FIFO that replaced a regular file after its lstat does not block the
+// open, and the reader refuses it with no bytes.
+func TestReadAtJobFileNoFollowRefusesFIFO(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	writeBytes(t, regular, []byte("job"))
+	fi, err := os.Lstat(regular)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	type result struct {
+		content []byte
+		issues  []string
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		content, issues, err := readAtJobFileNoFollow(fifo, fi)
+		done <- result{content, issues, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err == nil || got.content != nil || len(got.issues) == 0 {
+			t.Fatalf("readAtJobFileNoFollow(FIFO) = %q, %v, %v, want an error, no bytes and integrity issues", got.content, got.issues, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("readAtJobFileNoFollow blocked on a FIFO")
 	}
 }

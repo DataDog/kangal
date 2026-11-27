@@ -181,7 +181,7 @@ Decoded Go type of the source value; variable records only.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Original non-null value when it is not a string, or when its string differs after normalisation or removal of quotes. Otherwise Kangal does not include this field. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
+Original non-null value when it is not a string, or when its string differs after normalisation or removal of quotes. Otherwise Kangal does not include this field. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 ### `data.path_role`
 
@@ -235,7 +235,7 @@ Source context when available; fields depend on source type.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Full launchd EnvironmentVariables or app LSEnvironment dictionary. Kangal keeps all source keys and decoded value types, including non-DYLD keys. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
+Full launchd EnvironmentVariables or app LSEnvironment dictionary. Kangal keeps all source keys and decoded value types, including non-DYLD keys. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 ### `data.assignment`
 
@@ -848,13 +848,13 @@ A failed dylib hash does not set it. The status counts the records above in `evi
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Malformed non-null launchd environment block, when available. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
+Malformed non-null launchd environment block, when available. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 ### `data.ls_environment_raw`
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Malformed non-null app environment block, when available. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
+Malformed non-null app environment block, when available. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 ### `data`
 

@@ -66,10 +66,13 @@ In the field reference, "Always" means on every `file` and `entry` record.
 ## Data formatting
 
 `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
-`data.entry`, `data.other_top_level` and `data.entries_value` keep unknown source keys.
-Nested plist bytes become base64 text, dates become RFC 3339 text and a NaN or
-infinite real becomes its text. So the record always encodes as JSON. The
-`<field>_values` map gives the source type of each changed value.[^source]
+`data.entry` and `data.other_top_level` keep unknown source keys. So does
+`data.entries_value` when the value is a dictionary.
+In `entry`, `entry_raw`, `other_top_level` and `entries_value`, bytes become
+base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes
+its text. So the record always encodes as JSON. The `<field>_values` map has
+the details of bytes, NaN or infinite reals and dates outside the years
+0–9999.[^source]
 
 ## Field reference
 
@@ -193,7 +196,7 @@ Decoded top-level dictionary without the TAL array. Only when other keys exist. 
 
 **Source:** Kangal derivation from `other_top_level`
 
-A map from the JSON Pointer of a changed value in `other_top_level` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+A map from a JSON Pointer in `other_top_level` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.entries_value`
 
@@ -205,7 +208,7 @@ The relaunch value as found, when it is not an array. Only on `file` records. Th
 
 **Source:** Kangal derivation from `entries_value`
 
-A map from the JSON Pointer of a changed value in `entries_value` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+A map from a JSON Pointer in `entries_value` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.bundle_identifier`
 
@@ -302,7 +305,7 @@ Full decoded member dictionary, with unknown keys. Only dictionary members.
 
 **Source:** Kangal derivation from `entry`
 
-A map from the JSON Pointer of a changed value in `entry` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+A map from a JSON Pointer in `entry` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.entry_parse_error`
 
@@ -314,7 +317,13 @@ Non-dictionary member diagnostic. Only malformed members.
 
 **Source:** ByHost login-window plist or its collection result
 
-Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed members.
+Decoded non-dictionary member, with the stand-ins above. Only malformed members.
+
+### `data.entry_raw_values`
+
+**Source:** Kangal derivation from `entry_raw`
+
+A map from a JSON Pointer in `entry_raw` to the details of a value that JSON cannot carry as is. The pointer of a scalar member is the empty string. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 

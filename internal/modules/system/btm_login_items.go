@@ -854,7 +854,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 		Archiver:    stringFromAny(archive["$archiver"]),
 		Version:     toInt64(archive["$version"]),
 		ObjectCount: len(objectsRaw),
-		Top:         normalizeArchiveMap(top, objectsRaw, map[int]bool{}),
+		Top:         normalizeArchiveMap(top, objectsRaw, allArchiveObjects(objectsRaw)),
 		FileSHA1:    sha1Sum(raw),
 		FileLength:  len(raw),
 	}
@@ -878,20 +878,28 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 	backgroundItems := objectMap(resolveObj(backgroundItemsObj, objectsRaw))
 
 	result := parsedBTMArchive{Summary: summary}
-	allItems := collectBTMItems(objectsRaw)
-	seenItems := map[int]struct{}{}
 	containerRefs := collectionMemberRefs(backgroundItems["allContainers"], objectsRaw)
+	// Each BackgroundItem and each container has its own record, so another
+	// view shows it as a uid reference only.
+	owned := backgroundItemIndexes(objectsRaw)
+	for _, containerRef := range containerRefs {
+		if containerRef.Index >= 0 {
+			owned[containerRef.Index] = true
+		}
+	}
+	allItems := collectBTMItems(objectsRaw, owned)
+	seenItems := map[int]struct{}{}
 	for _, containerRef := range containerRefs {
 		if containerRef.Index < 0 {
 			result.UnreconciledContainers = append(result.UnreconciledContainers, parsedBTMContainer{
 				ObjectIndex: -1,
 				Raw: map[string]any{
-					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, map[int]bool{}),
+					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, maps.Clone(owned)),
 				},
 			})
 			continue
 		}
-		container := parseBTMContainer(containerRef.Index, objectMap(containerRef.Value), objectsRaw)
+		container := parseBTMContainer(containerRef.Index, objectMap(containerRef.Value), objectsRaw, owned)
 		matched := 0
 		for _, itemUID := range container.InternalItemUIDs {
 			item, ok := allItems[itemUID]
@@ -901,7 +909,9 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 				// object it points at) rather than dropping it.
 				var raw any
 				if itemUID >= 0 && itemUID < len(objectsRaw) {
-					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, map[int]bool{itemUID: true})
+					visited := maps.Clone(owned)
+					visited[itemUID] = true
+					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, visited)
 				}
 				result.UnresolvedRefs = append(result.UnresolvedRefs, parsedBTMUnresolvedRef{
 					Container: container,
@@ -1003,6 +1013,16 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 		})
 	}
 	n := min(len(keyRefs), len(valRefs))
+	// Each item record has its own record, so another view shows it as a
+	// uid reference only.
+	owned := map[int]bool{}
+	for i := range n {
+		for _, itemRef := range collectionMemberRefs(valRefs[i].Value, objects) {
+			if itemRef.Index >= 0 {
+				owned[itemRef.Index] = true
+			}
+		}
+	}
 	for i := range n {
 		userUUID := archiveString(keyRefs[i].Value)
 		itemRefs := collectionMemberRefs(valRefs[i].Value, objects)
@@ -1022,7 +1042,7 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 						UserUUID: userUUID,
 						Index:    j,
 						Reason:   "user bucket member is not an object",
-						Raw:      normalizeArchiveValue(itemRef.Value, objects, map[int]bool{}),
+						Raw:      normalizeArchiveValue(itemRef.Value, objects, maps.Clone(owned)),
 					})
 				}
 				continue
@@ -1030,14 +1050,14 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 			store.Items = append(store.Items, parsedModernItem{
 				UserUUID: userUUID,
 				Index:    j,
-				Record:   parseModernItemRecord(itemRef.Index, itemObj, objects),
+				Record:   parseModernItemRecord(itemRef.Index, itemObj, objects, owned),
 			})
 		}
 	}
 	return store
 }
 
-func parseModernItemRecord(idx int, m map[string]any, objects []any) modernItemRecord {
+func parseModernItemRecord(idx int, m map[string]any, objects []any, owned map[int]bool) modernItemRecord {
 	rec := modernItemRecord{
 		ObjectIndex:         idx,
 		Class:               classNameForObject(m, objects),
@@ -1058,7 +1078,7 @@ func parseModernItemRecord(idx int, m map[string]any, objects []any) modernItemR
 		AssociatedBundleIDs: decodeArchiveStringArray(m["associatedBundleIdentifiers"], objects),
 		ProgramArguments:    decodeArchiveStringArray(m["programArguments"], objects),
 		Bookmark:            decodeBookmark(resolveObj(m["bookmark"], objects), objects),
-		Raw:                 archiveObjectFields(idx, m, objects),
+		Raw:                 archiveObjectFields(idx, m, objects, owned),
 	}
 	// data.path must be a real filesystem path: it is handed to codesign and is
 	// read by analysts as a path. The item's url/executablePath/bookmark are
@@ -1465,19 +1485,36 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	return names, nil
 }
 
-func collectBTMItems(objects []any) map[int]parsedBTMItem {
+func collectBTMItems(objects []any, owned map[int]bool) map[int]parsedBTMItem {
 	items := make(map[int]parsedBTMItem)
-	for idx, obj := range objects {
-		m := objectMap(obj)
-		if len(m) == 0 || classNameForObject(m, objects) != "BackgroundItem" {
-			continue
-		}
-		items[idx] = parseBTMItem(idx, m, objects)
+	for idx := range backgroundItemIndexes(objects) {
+		items[idx] = parseBTMItem(idx, objectMap(objects[idx]), objects, owned)
 	}
 	return items
 }
 
-func parseBTMContainer(idx int, container map[string]any, objects []any) parsedBTMContainer {
+// backgroundItemIndexes returns the indexes of the BackgroundItem objects.
+func backgroundItemIndexes(objects []any) map[int]bool {
+	out := map[int]bool{}
+	for idx, obj := range objects {
+		if m := objectMap(obj); len(m) > 0 && classNameForObject(m, objects) == "BackgroundItem" {
+			out[idx] = true
+		}
+	}
+	return out
+}
+
+// allArchiveObjects returns every object index, so that a view of it holds
+// uid references only.
+func allArchiveObjects(objects []any) map[int]bool {
+	out := make(map[int]bool, len(objects))
+	for idx := range objects {
+		out[idx] = true
+	}
+	return out
+}
+
+func parseBTMContainer(idx int, container map[string]any, objects []any, owned map[int]bool) parsedBTMContainer {
 	userElection := toInt64(container["userElection"])
 	enabled, enabledKnown, enabledState := mapUserElection(userElection)
 	refs := collectionMemberRefs(container["internalItems"], objects)
@@ -1489,10 +1526,10 @@ func parseBTMContainer(idx int, container map[string]any, objects []any) parsedB
 			continue
 		}
 		unexpectedRefs = append(unexpectedRefs, map[string]any{
-			"value": normalizeArchiveValue(ref.Raw, objects, map[int]bool{}),
+			"value": normalizeArchiveValue(ref.Raw, objects, maps.Clone(owned)),
 		})
 	}
-	raw := archiveObjectFields(idx, container, objects)
+	raw := archiveObjectFields(idx, container, objects, owned)
 	if len(unexpectedRefs) > 0 {
 		raw["unexpected_internal_item_refs"] = unexpectedRefs
 	}
@@ -1509,7 +1546,7 @@ func parseBTMContainer(idx int, container map[string]any, objects []any) parsedB
 	}
 }
 
-func parseBTMItem(idx int, item map[string]any, objects []any) parsedBTMItem {
+func parseBTMItem(idx int, item map[string]any, objects []any, owned map[int]bool) parsedBTMItem {
 	bookmarkRef := resolveObj(item["bookmark"], objects)
 	bookmark := decodeBookmark(bookmarkRef, objects)
 	itemID := decodeNSUUID(resolveObj(item["identifier"], objects))
@@ -1524,7 +1561,7 @@ func parseBTMItem(idx int, item map[string]any, objects []any) parsedBTMItem {
 		Path:        bookmark.Path,
 		Name:        itemNameFromPath(bookmark.Path),
 		Bookmark:    bookmark,
-		Raw:         archiveObjectFields(idx, item, objects),
+		Raw:         archiveObjectFields(idx, item, objects, owned),
 	}
 }
 
@@ -1678,14 +1715,22 @@ func objectMap(v any) map[string]any {
 	return m
 }
 
-func archiveObjectFields(idx int, obj map[string]any, objects []any) map[string]any {
+// archiveObjectFields returns the decoded view of the object idx. owned
+// holds the objects that have their own record: the view shows them as uid
+// references only, so each record holds its own object and not the whole
+// archive.
+func archiveObjectFields(idx int, obj map[string]any, objects []any, owned map[int]bool) map[string]any {
 	out := map[string]any{
 		"object_uid": idx,
 	}
 	if className := classNameForObject(obj, objects); className != "" {
 		out["class_name"] = className
 	}
-	visited := map[int]bool{idx: true}
+	visited := maps.Clone(owned)
+	if visited == nil {
+		visited = map[int]bool{}
+	}
+	visited[idx] = true
 	for _, key := range sortedKeys(obj) {
 		out[key] = normalizeArchiveValue(obj[key], objects, visited)
 	}
