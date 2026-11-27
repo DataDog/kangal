@@ -117,13 +117,11 @@ Field reference entry, for example [`data.parse_errors`](#dataparse_errors)>.
 <- Timestamps (FIELD `_time` + `_raw`): the source epoch and unit (OUT-8), and the>
 <  out-of-range case (OUT-2: a year outside 0–9999 or NaN/±Inf)>
 <- Enums and bitfields (OUT-8): the raw code in `<name>` plus `<name>_label`>
-<- A decoded structure omitted for size (BOUNDS): `<container>_truncated`,>
-<  `<container>_encoded_length`, and the chunked file bytes>
 <- Any other transformations>
 
 ## Field reference
 
-<Document every Kangal-defined key in Live-Test Notes "Emitted keys", plus every key the code emits only on other paths (error, partial, chunk, out-of-range, `_values`, `_encoded_length`), and no key the module cannot emit.>
+<Document every Kangal-defined key in Live-Test Notes "Emitted keys", plus every key the code emits only on other paths (error, partial, out-of-range, `_values`), and no key the module cannot emit. Document a module-written chunk record from an existing cap (BOUNDS). Output-writer `evidence_manifest` and `evidence_chunk` records are not module keys: link the output guide section `docs/guide/output.md#large-output-records` instead.>
 <Document a source container by its key and its known source keys, and state that other source keys are kept verbatim; a nested source key needs no entry of its own.>
 <Place related fields next to each other. Define shared fields once.>
 
@@ -243,9 +241,11 @@ for the final review.
 **Document every Kangal-defined field** in the Live-Test Notes "Emitted keys"
 line. That inventory is the minimum: also document every
 key the code emits only on paths a live run rarely hits (`parse_error` and
-other `<stage>_error` keys, raw-evidence and `_truncated` keys,
-`<container>_encoded_length`, `evidence_chunk` records, out-of-range `_error`,
-`<container>_values`), taken from the module source and tests. Document a
+other `<stage>_error` keys, raw-evidence keys, out-of-range `_error`,
+`<container>_values`), taken from the module source and tests. The module
+keeps each value whole. A `_truncated` key exists only where an existing cap
+still cuts a value (BOUNDS); document it as a known gap, and remove the line
+when the cap goes. Document a
 source container by its key and its known source keys, and state that other
 source keys are kept verbatim; a nested source key needs no entry of its own.
 Document a file object as one `data.file` or `data.<role>_file` entry with a
@@ -440,7 +440,7 @@ nav:
 - [ ] Description has Evidence context and What Kangal collects, with at most three short paragraphs each
 - [ ] Caveats match the specification's residual risks and the Live-Test Notes gaps
 - [ ] Every Kangal-defined "Emitted keys" path and every error-path key the code can emit is documented with its source and meaning; each source container with its key, its known source keys and the verbatim statement; no field the module cannot emit (or the stale-notes residual risk is stated)
-- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, `excluded_entry`, partial, `evidence_chunk`, and any other); their sections follow [Status record fields](#status-record-fields); Field reference explains how the module's status fields identify failed collection and empty results
+- [ ] `## Record kinds` covers every kind the code can emit (data, `collection_status`, `collection_error`, `excluded_entry`, partial, a module-written chunk record from an existing cap, and any other); their sections follow [Status record fields](#status-record-fields); Field reference explains how the module's status fields identify failed collection and empty results
 - [ ] Enum/bitfield `_label` and out-of-range timestamp `_error` keys are documented when emitted
 - [ ] Example output uses real (anonymized) data from a root + Full Disk Access live test, a partial run's real records with its residual risk stated, or the approved fallback (labelled fixture, `alpha: true`, with the real status/error record identified in the Live-Test Notes), and states its provenance, with the "Example provenance" line written
 - [ ] Field names and `event_time_desc` follow FIELD and OUT-2 in `ai-runbooks/references/kangal-module-conventions.md`

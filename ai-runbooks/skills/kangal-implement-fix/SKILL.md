@@ -65,12 +65,14 @@ touches before editing.
   checkout of that branch, and do not edit any other branch's checkout.
 - Change only the declared surface and its recorded scope changes. Fix a Minor only when the fix rewrites the
   same lines anyway.
-- A new mechanism, a new record kind, a new kind of limit (one with no row
-  in BOUNDS), a limit value other than its BOUNDS row's that no specification
+- A new mechanism, a new record kind, a limit of a kind that BOUNDS does
+  not permit, a timeout other than its BOUNDS row's that no specification
   exception declares, or, when an approved specification
   exists, any emitted field it does not list (new, renamed, retyped or with a
   changed meaning) is a scope decision for the user, never a silent part of a
-  fix. A new cap of a kind BOUNDS lists, at its BOUNDS value, is not. When the
+  fix. A limit on evidence is never a fix (BOUNDS, pitfall B7). Removing an
+  existing cap on the surface is part of the fix (BOUNDS); remove its
+  `_truncated` and chunk keys from the specification too. When the
   user approves and a specification exists, amend the Collection Contract (fields, record kinds) or the Limits table (limits), and the decision log.
 - Replying to or resolving PR threads is a write: do it only when the user
   asks.
@@ -234,9 +236,9 @@ For each finding marked `fix`, before editing:
   mechanism.
 - Use the bounds policy values, the FIELD vocabulary, and the conventions. Do
   not invent a field-name synonym. Every change the Invariants reserve for the
-  user (a new mechanism, record kind or kind of limit, a limit value other
-  than its BOUNDS row's that no specification exception declares, an emitted
-  field the specification lacks) follows the stop, revert and escalate rule.
+  user (a new mechanism or record kind, a limit of a kind that BOUNDS does
+  not permit, a timeout other than its BOUNDS row's that no specification
+  exception declares, an emitted field the specification lacks) follows the stop, revert and escalate rule.
 - Append this round's declared surface to the entry's `surface` cell.
 - Mark the checks the surface touches `stale`, and every live receipt once
   the surface includes a path outside `docs/`, `ai-runbooks/` and `mkdocs.yml`,
@@ -275,7 +277,7 @@ review and does not hunt for unrelated issues.
    | Declared surface | Check |
    |---|---|
    | Provider data held past a callback | The data is copied while the item is valid (pitfall A5) |
-   | New or changed limit, or a larger field | The value comes from BOUNDS or a declared exception; every consumer of the value is audited; records stay under the encoded-size limit (pitfall A9) |
+   | New or changed limit, or a larger field | The limit is a permitted kind in BOUNDS, never a limit on evidence; a timeout comes from its BOUNDS row or a declared exception; every consumer of the value is audited; the record is emitted whole, with no record-size check or module chunking (the output writer splits it) |
    | New parsing of untrusted input | Worst-offender threats; linear time; raw evidence kept |
    | State across callbacks or a flush | Callback-error and production-sink cancellation tests |
    | New field, record kind or counter (with its user decision when the Invariants reserve it) | FIELD vocabulary; docs field reference; status counters; `event_time_desc` |

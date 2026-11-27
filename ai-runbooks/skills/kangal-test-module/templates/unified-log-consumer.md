@@ -54,7 +54,7 @@ func newExampleUnifiedLogRun(
 }
 ```
 
-Test entry, trailer, malformed, oversized-line, source-phase failure, callback
+Test entry, trailer, malformed, large-line, source-phase failure, callback
 and cancellation behaviour through this handle. For a `sudo_commands` consumer,
 also test a gap control on a broad query (the last test below). Make sure that
 it emits no record and counts the gap in `gaps_skipped`, which sets `partial`.
@@ -63,12 +63,13 @@ Also test that a malformed line counts in `malformed_emitted`, which does not se
 A malformed item is still emitted with `parse_error` and the
 `raw_line*` keys of `addExampleRawLine`. It has no `evidence_partial`, because
 the record keeps the complete line ([OUT-6](../../../references/kangal-module-conventions.md#out-6-raw-evidence),
-[OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). An oversized line is chunked (pitfall A9),
-and a well-formed one also marks its dropped `entry` with `entry_truncated` and
-`entry_encoded_length` ([BOUNDS](../../../references/kangal-module-conventions.md#bounds-limits)).
+[OUT-7](../../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). A line over 1 MiB is
+emitted whole in one record, with no `_truncated` key and no `evidence_chunk`
+record: the output writer splits a large record with no loss
+([BOUNDS](../../../references/kangal-module-conventions.md#bounds-limits)).
 
 The golden values are computed outside the module. Imports: `bytes`,
-`crypto/sha1`, `encoding/base64`, `encoding/hex`, `maps`, `slices`, `strings`.
+`crypto/sha1`, `encoding/base64`, `encoding/hex`, `slices`, `strings`.
 
 ```go
 func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
@@ -114,8 +115,8 @@ func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
 	}
 }
 
-func TestExampleStreamChunksOversizedUnifiedLogLine(t *testing.T) {
-	long := strings.Repeat("a", 1<<20) // over the BOUNDS encoded record size
+func TestExampleStreamKeepsLargeUnifiedLogLineWhole(t *testing.T) {
+	long := strings.Repeat("a", 1<<20) // with the JSON around it, the line is over 1 MiB
 	malformed := []byte(`{"eventMessage":"` + long)
 	wellFormed := []byte(`{"eventMessage":"` + long + `"}`)
 	tests := []struct {
@@ -124,13 +125,9 @@ func TestExampleStreamChunksOversizedUnifiedLogLine(t *testing.T) {
 		fields map[string]any
 		raw    []byte
 		pe     string
-		want   map[string]any // parent keys beyond the chunking ones
 	}{
-		{"malformed", collection.UnifiedLogItemMalformed, nil, malformed, "unexpected end of JSON input",
-			map[string]any{"parse_error": "unexpected end of JSON input"}}, // OUT-7: the chunks keep the complete line
-		{"well-formed", collection.UnifiedLogItemEntry, map[string]any{"eventMessage": long}, wellFormed, "",
-			// BOUNDS: the JSON encoding of fields is the same bytes as the line.
-			map[string]any{"entry_truncated": true, "entry_encoded_length": len(wellFormed)}},
+		{"malformed", collection.UnifiedLogItemMalformed, nil, malformed, "unexpected end of JSON input"},
+		{"well-formed", collection.UnifiedLogItemEntry, map[string]any{"eventMessage": long}, wellFormed, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -149,64 +146,41 @@ func TestExampleStreamChunksOversizedUnifiedLogLine(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream(%d-byte line) error = %v", len(raw), err)
 			}
-			const chunks = 6 // BOUNDS chunk size: ceil((1<<20 + 17 or 19 bytes) / (192 << 10))
-			if len(recs) != chunks+2 || !exampleIsStatus(recs[chunks+1]) {
-				t.Fatalf("Stream(%d-byte line) record kinds = %v, want parent, %d evidence_chunk, status", len(raw), exampleKinds(recs), chunks)
+			// BOUNDS: one whole record, no evidence_chunk. The output writer
+			// splits it.
+			if got, want := exampleKinds(recs), []string{"<record_kind>", "collection_status"}; !slices.Equal(got, want) {
+				t.Fatalf("Stream(%d-byte line) record kinds = %v, want %v", len(raw), got, want)
 			}
-			parent := recs[0].Data
-			sum := sha1.Sum(raw)
-			want := map[string]any{
-				"evidence_chunked":         true,
-				"raw_line_original_length": len(raw),
-				"raw_line_sha1":            hex.EncodeToString(sum[:]),
-			}
-			maps.Copy(want, tt.want)
-			for key, want := range want {
-				if got := parent[key]; got != want {
-					t.Errorf("Stream(%d-byte line) parent %s = %v, want %v", len(raw), key, got, want)
+			data := recs[0].Data
+			if tt.pe != "" { // OUT-6, OUT-7: the complete line, base64 and printable
+				encoded, _ := data["raw_line_base64"].(string)
+				got, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil || !bytes.Equal(got, raw) {
+					t.Errorf("Stream(%d-byte line) raw_line_base64 = %d bytes, %v, want the whole line", len(raw), len(got), err)
 				}
-			}
-			// OUT-6: chunked, no printable twin. The chunks keep the complete
-			// line, so no evidence_partial (OUT-4, OUT-7).
-			absent := []string{"entry", "raw_line", "raw_line_base64", "evidence_partial"}
-			if tt.pe != "" {
-				absent = append(absent, "entry_truncated")
-			}
-			for _, key := range absent {
-				if _, ok := parent[key]; ok {
-					t.Errorf("Stream(%d-byte line) parent %s present, want absent", len(raw), key)
-				}
-			}
-			var joined []byte
-			for i, rec := range recs[:chunks+1] {
-				if line, err := rec.JSONLine(); err != nil || len(line) > maxExampleRecordBytes {
-					t.Errorf("Stream(%d-byte line) record %d JSONLine() = %d bytes, %v, want <= %d bytes", len(raw), i, len(line), err, maxExampleRecordBytes)
-				}
-				if i == 0 {
-					continue
-				}
+				sum := sha1.Sum(raw)
 				for key, want := range map[string]any{
-					"record_kind":          "evidence_chunk",
-					"evidence_id":          parent["evidence_id"],
-					"raw_line_chunk_index": i - 1,
-					"raw_line_chunk_count": chunks,
+					"raw_line":                 string(raw),
+					"raw_line_original_length": len(raw),
+					"raw_line_sha1":            hex.EncodeToString(sum[:]),
 				} {
-					if got := rec.Data[key]; got != want {
-						t.Errorf("Stream(%d-byte line) chunk %d %s = %v, want %v", len(raw), i-1, key, got, want)
+					if got := data[key]; got != want {
+						t.Errorf("Stream(%d-byte line) %s does not match the whole line", len(raw), key)
 					}
 				}
-				encoded, _ := rec.Data["raw_line_base64"].(string)
-				part, err := base64.StdEncoding.DecodeString(encoded)
-				if err != nil {
-					t.Fatalf("Stream(%d-byte line) chunk %d raw_line_base64 decode error = %v", len(raw), i-1, err)
+			} else {
+				entry, _ := data["entry"].(map[string]any)
+				if got := entry["eventMessage"]; got != long {
+					t.Errorf("Stream(%d-byte line) entry.eventMessage is not the whole value", len(raw))
 				}
-				joined = append(joined, part...)
 			}
-			if !bytes.Equal(joined, raw) {
-				t.Errorf("Stream(%d-byte line) joined chunks = %d bytes, want the %d-byte line", len(raw), len(joined), len(raw))
+			for key := range data {
+				if strings.HasSuffix(key, "_truncated") || key == "evidence_partial" || key == "evidence_chunked" {
+					t.Errorf("Stream(%d-byte line) %s present, want the record whole", len(raw), key)
+				}
 			}
-			if got := recs[chunks+1].Data["chunks_emitted"]; got != chunks {
-				t.Errorf("Stream(%d-byte line) status chunks_emitted = %v, want %d", len(raw), got, chunks)
+			if got := recs[1].Data["partial"]; got != false {
+				t.Errorf("Stream(%d-byte line) status partial = %v, want false", len(raw), got)
 			}
 		})
 	}
