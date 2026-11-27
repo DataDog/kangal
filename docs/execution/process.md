@@ -36,10 +36,6 @@ See [Descriptor storage and overflow](#descriptor-storage-and-overflow) for the 
 
 A parser or join diagnostic for one item of `ps` or `lsof` output, or for an unterminated tail of a failed tool. `source`, `class`, and `message` identify it. When the raw value stays in a record, the diagnostic counts in [`parse_unparsed_count`](#dataparse_unparsed_count) and does not set `partial`. This is different when the raw value is not kept or when the diagnostic is for the tail of a failed tool. Then the diagnostic has `evidence_partial: true`, counts in [`parse_errors`](#dataparse_errors) and gets a `source_issues` entry.
 
-### `unrepresentable_record`
-
-One record that the module cannot JSON-encode. It has `evidence_partial: true` and counts in [`emission_errors`](#dataemission_errors). The run then stops.
-
 ### `collection_error`
 
 One failed tool without usable output. `source` is `ps` or `lsof`, `path` is the tool path, and `error` is `<stage>: <error text>`. The stage is `ps structured`, `ps args`, or `run` (lsof). A structured `ps` snapshot without a usable row also gets this record, and the run fails.
@@ -54,11 +50,11 @@ This module adds:
 - Args rows: [`ps_args_rows_matched_count`](#dataps_args_rows_matched_count), [`ps_args_rows_mismatched_count`](#dataps_args_rows_mismatched_count), [`ps_args_rows_unverified_count`](#dataps_args_rows_unverified_count).
 - Descriptors: [`file_descriptors_listed_count`](#datafile_descriptors_listed_count), [`socket_fds_excluded`](#datasocket_fds_excluded), [`pseudo_fds_excluded`](#datapseudo_fds_excluded), [`file_descriptors_eligible_count`](#datafile_descriptors_eligible_count), [`file_descriptors_matched_count`](#datafile_descriptors_matched_count), [`file_descriptors_mismatched_count`](#datafile_descriptors_mismatched_count), [`file_descriptors_unverified_count`](#datafile_descriptors_unverified_count), [`file_descriptors_emitted`](#datafile_descriptors_emitted), [`file_descriptors_unemitted_count`](#datafile_descriptors_unemitted_count), [`file_descriptors_inline_count`](#datafile_descriptors_inline_count), [`file_descriptors_chunked_count`](#datafile_descriptors_chunked_count), [`descriptor_chunks_emitted`](#datadescriptor_chunks_emitted), [`descriptor_sets_chunked_count`](#datadescriptor_sets_chunked_count), [`descriptor_owner_observations_emitted`](#datadescriptor_owner_observations_emitted).
 - Working directories: [`working_directories_resolved_count`](#dataworking_directories_resolved_count), [`orphaned_cwd_count`](#dataorphaned_cwd_count).
-- Errors: [`parse_errors`](#dataparse_errors), [`parse_unparsed_count`](#dataparse_unparsed_count), [`emission_errors`](#dataemission_errors).
+- Errors: [`parse_errors`](#dataparse_errors), [`parse_unparsed_count`](#dataparse_unparsed_count).
 - Invocation: [`concurrent_invocation`](#dataconcurrent_invocation).
 - Tool stderr: [`lsof_stderr`](#datalsof_stderr), [`ps_stderr`](#dataps_stderr), [`ps_args_stderr`](#dataps_args_stderr).
 
-A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. The full stderr of each tool is also in `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`, with no cap. A `stderr` issue keeps the evidence, so it does not set `partial`. A failure because a record cannot be JSON-encoded goes under `output`.
+A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. The full stderr of each tool is also in `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`, with no cap. A `stderr` issue keeps the evidence, so it does not set `partial`.
 
 ## Data formatting
 
@@ -178,8 +174,8 @@ The module does not try to send a status record through the failed callback.
 **Source:** Derived — Kangal record classification
 
 Selects the schema: `process`, `descriptor_owner`,
-`file_descriptor_chunk`, `parser_diagnostic`, `unrepresentable_record`,
-`collection_error`, or `collection_status`.
+`file_descriptor_chunk`, `parser_diagnostic`, `collection_error`, or
+`collection_status`.
 
 **process conditions**
 
@@ -209,8 +205,7 @@ description. Minimal args-only processes use snapshot start because their
 start-time field is association evidence, not a safely joined process time.
 
 `descriptor_owner`, `file_descriptor_chunk`, `parser_diagnostic`,
-`unrepresentable_record`, `collection_error`, and `collection_status` use the
-snapshot-start time. For `collection_status`,
+`collection_error`, and `collection_status` use the snapshot-start time. For `collection_status`,
 `event_time` is equal to `collected`. The
 matching `event_time_desc` states those semantics explicitly.
 
@@ -601,7 +596,7 @@ Device identifier, when reported
 
 **Source:** Derived
 
-Failing source: `ps` or `lsof`, or `output` on `unrepresentable_record`. On `collection_error`, it is the key in `source_errors`.
+Failing source: `ps` or `lsof`. On `collection_error`, it is the key in `source_errors`.
 
 ### `data.class`
 
@@ -615,11 +610,8 @@ Stable diagnostic category used to group the failure
 
 Sanitised explanation without raw argv, paths, or endpoints
 
-`parser_diagnostic` and `unrepresentable_record` use `source`, `class`, and a
-sanitised `message`. The module never puts raw host evidence into the message.
+`parser_diagnostic` uses `source`, `class`, and a sanitised `message`. The module never puts raw host evidence into the message.
 Where required, data fields keep the full raw token or line.
-
-`unrepresentable_record` includes `failed_record_kind` and the PID when known.
 
 ### `data.raw`
 
@@ -631,7 +623,7 @@ The full malformed source line or token. It keeps the evidence, so the diagnosti
 
 **Source:** Derived
 
-`true` on a `parser_diagnostic` whose raw value is not kept, on a `*_truncated_tail` diagnostic, and on every `unrepresentable_record`. The status counts these records in `evidence_partial_emitted`.
+`true` on a `parser_diagnostic` whose raw value is not kept and on a `*_truncated_tail` diagnostic. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.<field>_raw`
 
@@ -650,12 +642,6 @@ Name of the field that caused this per-field diagnostic.
 **Source:** Derived
 
 Number of failures counted by this per-field diagnostic.
-
-### `data.failed_record_kind`
-
-**Source:** Derived
-
-Record shape that could not be JSON-encoded
 
 **Collection status**
 
@@ -679,8 +665,8 @@ describe source coverage. A source failure with usable salvaged evidence can
 still finish with `termination: completed` and `partial: true`. A structured ps
 invocation with no usable process row fails even when the command exited
 successfully. It emits a `collection_error` with the `ps structured` stage, sets `ps_snapshot_truncated: true`,
-and still salvages independent args/lsof evidence. Cancellation and
-unrepresentable records also stop the run.
+and still salvages independent args/lsof evidence. Cancellation also
+stops the run.
 
 ### `data.processes_listed_count`
 
@@ -837,12 +823,6 @@ Source parse failures whose raw value is not kept, and unterminated tails of fai
 **Source:** Kangal record construction
 
 Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in the full diagnostic `raw` value. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. It does not set `partial`.
-
-### `data.emission_errors`
-
-**Source:** Kangal record construction
-
-Records that could not be JSON-encoded. Each one has an `unrepresentable_record` record and stops the run. The run error goes to `source_errors["output"]`.
 
 ### `data.concurrent_invocation`
 

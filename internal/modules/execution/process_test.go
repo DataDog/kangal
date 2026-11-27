@@ -956,13 +956,10 @@ func TestProcess_LargeArgvKept(t *testing.T) {
 	if procs[0].Data["evidence_partial"] == true {
 		t.Error("large argv record is partial, want complete")
 	}
-	if len(byKind[processKindUnrepresentable]) != 0 {
-		t.Errorf("unrepresentable records = %d, want 0", len(byKind[processKindUnrepresentable]))
-	}
 	status := byKind[processKindCollectionStatus][0].Data
-	if status["termination"] != "completed" || status["partial"] != false || status["emission_errors"] != 0 {
-		t.Errorf("status termination=%v partial=%v emission_errors=%v, want completed/false/0",
-			status["termination"], status["partial"], status["emission_errors"])
+	if status["termination"] != "completed" || status["partial"] != false {
+		t.Errorf("status termination=%v partial=%v, want completed/false",
+			status["termination"], status["partial"])
 	}
 }
 
@@ -1019,18 +1016,15 @@ func TestProcess_DescriptorChunkBoundary(t *testing.T) {
 		candidate.Data["file_descriptors"] = descriptors
 		return candidate
 	}
-	inlineSize, err := encodedRecordSize(inlineCandidate(observation))
-	if err != nil {
-		t.Fatalf("encode inline baseline: %v", err)
-	}
+	inlineSize := encodedRecordSize(inlineCandidate(observation))
 	padding := processDescriptorChunkBytes - inlineSize
 	if padding <= 1 {
 		t.Fatalf("inline padding = %d, want room to construct exact boundary", padding)
 	}
 	exactName := observation.descriptors[0].name + strings.Repeat("x", padding)
 	observation.descriptors[0].name = exactName
-	if size, sizeErr := encodedRecordSize(inlineCandidate(observation)); sizeErr != nil || size != processDescriptorChunkBytes {
-		t.Fatalf("inline exact size = %d, error %v; want %d", size, sizeErr, processDescriptorChunkBytes)
+	if size := encodedRecordSize(inlineCandidate(observation)); size != processDescriptorChunkBytes {
+		t.Fatalf("inline exact size = %d, want %d", size, processDescriptorChunkBytes)
 	}
 
 	exactState := newState()
@@ -1233,10 +1227,7 @@ func TestProcess_ChunkCountWidth(t *testing.T) {
 	descriptor := map[string]any{"fd": 1, "file_type": "REG", "name": "/tmp/"}
 	oneDigit := newDescriptorChunk(state, parent, observation, "lsof:0", 0, 1, 0,
 		[]map[string]any{descriptor})
-	size, err := encodedRecordSize(oneDigit)
-	if err != nil {
-		t.Fatalf("encode initial chunk: %v", err)
-	}
+	size := encodedRecordSize(oneDigit)
 	descriptor["name"] = descriptor["name"].(string) + strings.Repeat("x", processDescriptorChunkBytes-size)
 
 	descriptors := make([]map[string]any, 10)
@@ -1256,10 +1247,7 @@ func TestProcess_ChunkCountWidth(t *testing.T) {
 	for i, chunkRange := range ranges {
 		chunk := newDescriptorChunk(state, parent, observation, "lsof:0", i, len(ranges),
 			chunkRange.start, descriptors[chunkRange.start:chunkRange.end])
-		chunkSize, sizeErr := encodedRecordSize(chunk)
-		if sizeErr != nil {
-			t.Fatalf("encode finalized chunk %d: %v", i, sizeErr)
-		}
+		chunkSize := encodedRecordSize(chunk)
 		if chunkSize > processDescriptorChunkBytes {
 			t.Errorf("finalized chunk %d size = %d, exceeds %d", i, chunkSize, processDescriptorChunkBytes)
 		}
@@ -1294,9 +1282,6 @@ func TestProcess_DescriptorLargerThanChunkKept(t *testing.T) {
 	descriptors := fileDescriptors(t, chunks[0])
 	if len(descriptors) != 1 || descriptors[0]["fd"] != 7 || descriptors[0]["name"] != largeName {
 		t.Error("large descriptor not kept whole in its chunk")
-	}
-	if len(byKind[processKindUnrepresentable]) != 0 {
-		t.Errorf("unrepresentable records = %d, want 0", len(byKind[processKindUnrepresentable]))
 	}
 	status := byKind[processKindCollectionStatus][0].Data
 	if status["termination"] != "completed" || status["partial"] != false ||

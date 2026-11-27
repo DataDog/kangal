@@ -41,13 +41,9 @@ const (
 	// processKindDiagnostic is a parser or join diagnostic for one item of
 	// ps or lsof output.
 	processKindDiagnostic = "parser_diagnostic"
-	// processKindUnrepresentable is the diagnostic of one record that the
-	// module cannot JSON-encode.
-	processKindUnrepresentable = "unrepresentable_record"
 
-	processSourcePS     = "ps"
-	processSourceLSOF   = "lsof"
-	processSourceOutput = "output"
+	processSourcePS   = "ps"
+	processSourceLSOF = "lsof"
 
 	// Stages in the source_errors text of a failed tool.
 	processStagePSStructured = "ps structured"
@@ -244,7 +240,6 @@ type processStats struct {
 	orphanedCWD                  int
 	parseErrors                  int
 	parseUnparsed                int
-	emissionErrors               int
 	lsofStderr                   string // lsof stderr of the run, durable coverage evidence
 	psStderr                     string // structured ps stderr of the run, kept in full
 	psArgsStderr                 string // args ps stderr of the run, kept in full
@@ -257,9 +252,9 @@ func newProcessStats() *processStats { return &processStats{concurrentInvocation
 
 // Stream runs ps and lsof concurrently, joins their snapshots by PID, and
 // emits process, descriptor_owner, file_descriptor_chunk, parser_diagnostic,
-// unrepresentable_record, collection_error, and collection_status records. A
-// structured ps failure with no usable row, context cancellation, an
-// unrepresentable record, or a sink callback failure ends the module.
+// collection_error, and collection_status records. A structured ps failure
+// with no usable row, context cancellation, or a sink callback failure ends
+// the module.
 // Args-ps and lsof failures degrade to salvaged evidence: a failed tool with
 // usable output gets a source error, and a failed tool without usable output
 // gets a collection_error record.
@@ -320,7 +315,7 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 	aRes, bRes, lRes := <-aCh, <-bCh, <-lCh
 
 	collectErr := collect(ctx, state, aRes, bRes, lRes, emit)
-	addProcessStatus(ctx, st, state, collectErr)
+	addProcessStatus(st, state)
 	// A fatal ps failure is already in source_errors. Finish gets its text
 	// as the run error, so the text is not added again under lsof.
 	finishErr := collectErr
@@ -343,8 +338,7 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		Int("processes_emitted", state.stats.processesEmitted).
 		Int("file_descriptors_emitted", state.stats.fileDescriptorsEmitted).
 		Int("parse_errors", state.stats.parseErrors).
-		Int("parse_unparsed", state.stats.parseUnparsed).
-		Int("emission_errors", state.stats.emissionErrors)
+		Int("parse_unparsed", state.stats.parseUnparsed)
 	if collectErr != nil {
 		finished = finished.Err(collectErr)
 	}
@@ -695,7 +689,7 @@ func emitProcessRecords(
 				return err
 			}
 		} else {
-			if err := emitStandaloneRecord(state, rec, emit); err != nil {
+			if err := emit(rec); err != nil {
 				return err
 			}
 			state.stats.processesEmitted++
@@ -728,7 +722,7 @@ func emitMinimalProcessRecords(
 		if contestedByPID[pid] {
 			rec.Data["command_contested"] = true
 		}
-		if err := emitStandaloneRecord(state, rec, emit); err != nil {
+		if err := emit(rec); err != nil {
 			return err
 		}
 		state.stats.processesEmitted++
@@ -1758,11 +1752,7 @@ func emitDescriptorSet(
 	inline.Data["file_descriptor_storage"] = descriptorStorageInline
 	inline.Data["file_descriptor_count"] = len(descriptors)
 	inline.Data["file_descriptors"] = descriptors
-	inlineSize, err := encodedRecordSize(inline)
-	if err != nil {
-		return false, emitUnrepresentableRecord(state, inline, err, emit)
-	}
-	if inlineSize <= processDescriptorChunkBytes || len(descriptors) == 0 {
+	if encodedRecordSize(inline) <= processDescriptorChunkBytes || len(descriptors) == 0 {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -1813,10 +1803,6 @@ func emitDescriptorSet(
 // than the chunk size is kept whole in its own chunk. This keeps planning
 // linear in descriptor bytes. It starts with a one-digit chunk-count hint and
 // replans only when the result crosses a decimal-width boundary.
-//
-// The caller encoded the inline record first. That record holds every
-// descriptor and every parent value that a chunk copies, so no value here can
-// fail to encode.
 func planDescriptorChunks(
 	state *processRunState,
 	parent types.Record,
@@ -1855,8 +1841,7 @@ func packDescriptorChunks(
 	for start := 0; start < len(descriptors); {
 		emptyChunk := newDescriptorChunk(state, parent, observation, descriptorSetID,
 			len(ranges), chunkCountHint, start, descriptors[start:start])
-		baseLine, _ := emptyChunk.JSONLine() // values encoded in the inline record
-		baseSize := len(baseLine)
+		baseSize := encodedRecordSize(emptyChunk)
 
 		end := start
 		payloadSize := 0
@@ -1880,8 +1865,7 @@ func packDescriptorChunks(
 }
 
 // jsonValueSize returns the compact encoded size of one JSON value using the
-// same HTML-escaping policy as Record.JSONLine. The value was encoded before
-// in the inline record, so the encode cannot fail.
+// same HTML-escaping policy as Record.JSONLine.
 func jsonValueSize(value any) int {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
@@ -1963,9 +1947,8 @@ func newProcessDiagnosticRecord(state *processRunState, source, class, message s
 // addProcessStatus writes the counters of the run to the status. Each lsof
 // stderr line becomes an issue of kind stderr: the line is kept, so it does
 // not set partial. The full stderr of lsof and of the two ps runs is also
-// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources. A record
-// that cannot be emitted puts the run error under source_errors["output"].
-func addProcessStatus(ctx context.Context, st *collection.Status, state *processRunState, collectErr error) {
+// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources.
+func addProcessStatus(st *collection.Status, state *processRunState) {
 	stats := state.stats
 	eligibleDescriptors := stats.fileDescriptorsListed - stats.socketFDsExcluded
 	for _, counter := range []struct {
@@ -1997,7 +1980,6 @@ func addProcessStatus(ctx context.Context, st *collection.Status, state *process
 		{"orphaned_cwd_count", stats.orphanedCWD},
 		{"parse_errors", stats.parseErrors},
 		{"parse_unparsed_count", stats.parseUnparsed},
-		{"emission_errors", stats.emissionErrors},
 	} {
 		st.Add(counter.name, counter.n)
 	}
@@ -2019,11 +2001,6 @@ func addProcessStatus(ctx context.Context, st *collection.Status, state *process
 			st.Issue(collection.Issue{Kind: "stderr", Path: processLSOFPath, Error: line})
 		}
 	}
-	var sinkErr *collection.SinkError
-	if stats.emissionErrors > 0 && collectErr != nil && ctx.Err() == nil && !errors.As(collectErr, &sinkErr) {
-		st.SourceError(processSourceOutput, collectErr.Error())
-		state.fatalSourceText = ""
-	}
 }
 
 func cloneProcessRecord(record types.Record) types.Record {
@@ -2031,51 +2008,13 @@ func cloneProcessRecord(record types.Record) types.Record {
 	return record
 }
 
-func encodedRecordSize(record types.Record) (int, error) {
-	encoded, err := record.JSONLine()
-	return len(encoded), err
-}
-
-// emitStandaloneRecord emits a record that does not own a descriptor set. A
-// record that cannot be JSON-encoded stops the run with a diagnostic.
-func emitStandaloneRecord(state *processRunState, record types.Record, emit func(types.Record) error) error {
-	if _, err := encodedRecordSize(record); err != nil {
-		return emitUnrepresentableRecord(state, record, err, emit)
-	}
-	return emit(record)
-}
-
-// emitUnrepresentableRecord emits one diagnostic for a record that cannot be
-// JSON-encoded, then returns a hard error. It never substitutes the
-// diagnostic for the missing evidence and continues: callers terminate the
-// run so data loss cannot look complete.
-func emitUnrepresentableRecord(
-	state *processRunState,
-	record types.Record,
-	cause error,
-	emit func(types.Record) error,
-) error {
-	state.stats.emissionErrors++
-	data := map[string]any{"failed_record_kind": record.Data["record_kind"]}
-	problem := errors.Join(
-		fmt.Errorf("process: %v record cannot be emitted losslessly", record.Data["record_kind"]), cause)
-	diag := newProcessDiagnosticRecord(state, processSourceOutput, "record_unrepresentable",
-		"record could not be JSON-encoded; collection stopped before emitting the incomplete record set",
-		victimPID(record), data)
-	diag.Data["record_kind"] = processKindUnrepresentable
-	diag.Data["evidence_partial"] = true
-	emitErr := emit(diag)
-	if emitErr != nil {
-		return errors.Join(problem, emitErr)
-	}
-	return problem
-}
-
-// victimPID returns the process an unrepresentable record was about, or 0
-// when the record carries no PID.
-func victimPID(record types.Record) int {
-	pid, _ := record.Data["process_id"].(int)
-	return pid
+// encodedRecordSize returns the encoded size of a record, which sets the
+// descriptor chunk bounds. Process records hold only strings, integers and
+// booleans from ps and lsof, and times from the ps lstart layout, so the
+// encode cannot fail. The writer encodes the emitted record again.
+func encodedRecordSize(record types.Record) int {
+	encoded, _ := record.JSONLine()
+	return len(encoded)
 }
 
 // newMinimalProcessRecord builds an args-only process record that could not be
