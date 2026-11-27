@@ -4,7 +4,7 @@
 **Evidence type**: Multi-member gzip + binary Disk Log Stream (DLS)<br>
 **Default paths**: `/.fseventsd`, `/System/Volumes/Data/.fseventsd`, and `<local-volume-root>/.fseventsd`<br>
 **Source code**: `internal/modules/filesystem/fsevents.go`<br>
-**Last updated**: 2026-11-22
+**Last updated**: 2026-11-27
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
@@ -14,6 +14,8 @@
 ## Description
 
 ### Evidence context
+
+FSEvents is the macOS log of file and folder changes on each volume. An event shows that a path was created, removed, renamed or modified, or that its permissions, owner or extended attributes changed. The journals keep paths of files that were deleted later, and event identifiers put the changes in order.[^1][^2]
 
 FSEvents journals contain paths, event identifiers and change flags.[^1][^3] They do not identify the user or process, give exact operation times, or prove that a file exists. Changes can be combined, history can be removed, and logging can be disabled.[^1][^2]
 

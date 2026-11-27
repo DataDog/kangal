@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON (`package.json`)<br>
 **Default paths**: `$(npm root -g)`, `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, `/usr/lib/node_modules`, `~/.nvm/versions/node/*/lib/node_modules`, and local project `node_modules` directories<br>
 **Source code**: `internal/modules/packages/npm.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -14,7 +14,7 @@ Installed npm package artifacts contain package names, versions, paths and manif
 
 ### What Kangal collects
 
-Kangal collects package candidates from global roots and structural `node_modules` paths, including nested packages. It also collects the package directories and the dependency links in a pnpm virtual store (`node_modules/.pnpm`). It can read manifests through package-slot symlinks without walking their target subtrees.[^pnpm-layout] Manifest dependency lists do not limit discovery.
+Kangal collects package candidates from global roots and structural `node_modules` paths, including nested packages. It also collects the package directories and the dependency links in a pnpm virtual store (`node_modules/.pnpm`). It can read manifests through package-slot links without walking their target subtrees.[^pnpm-layout] Manifest dependency lists do not limit discovery.
 
 ## Artifacts used
 
@@ -38,256 +38,71 @@ Directory timestamps are approximate indicators and have these limits:[^npm-pack
 Directory creation time is generally more stable than modification time. The
 module uses it when the filesystem reports it as available.
 
-### Shared filesystem discovery
+### Where Kangal searches
 
-`npm_packages` declares `FilesystemInterestNPMManifests`. The orchestrator
-creates one shared Darwin filesystem provider for all selected filesystem
-consumers. It registers one bounded npm queue before execution. `Plan` and
-provider `Prepare` perform no filesystem I/O. Root discovery and walking start
-during source `Run`, after the scheduler admits the complete filesystem cohort.
+Kangal searches these roots:
 
-The source discovers:
+- each home folder in `/Users` except `Shared` and `Guest`, and `/var/root`, when Kangal runs as root;
+- the home of the current user when Kangal does not run as root;
+- the path that `npm root -g` gives;
+- `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules` and `/usr/lib/node_modules`; and
+- the NVM global roots `~/.nvm/versions/node/*/lib/node_modules` below each home.[^nvm-global]
 
-- each eligible user home and `/var/root` when Kangal runs as root;
-- the current user's home for a non-root run;
-- the effective `npm root -g`;
-- `/usr/local/lib/node_modules`, `/opt/homebrew/lib/node_modules`, and
-  `/usr/lib/node_modules`; and
-- NVM global roots below the selected homes.[^nvm-global]
+A missing `npm` command, common root or NVM root is normal. The status record shows other root failures.
 
-It validates final root entries without following symlinks, sorts and
-exact-deduplicates roots, and retains nested explicit npm roots. The parent walk
-treats a nested root as a partition boundary, so the subtree is walked once and
-its candidates retain the explicit npm root. A missing optional common or NVM
-path is normal. Other command, lookup, read, or type failures appear as
-root-discovery issues for the npm route. They do not make an IDE-only route
-partial. The source reads each admitted root with Darwin
-`getattrlistbulk(2)`[^apple-getattrlistbulk]. It uses four directory readers,
-each with a 64 KiB buffer. It caches up to 16 parent directory descriptors. A
-queue holds at most 64 npm candidates. The source routes each match as it finds
-it and keeps no complete path catalog or disk spool.
+Below a home, outside `node_modules`, Kangal does not enter hidden directories except `.config`. It also does not enter `Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Public`, `Downloads`, `__pycache__` or `~/go/pkg`.
 
-The npm interest identifies layout entries instead of matching every file named
-`package.json`:
+### What counts as a package
 
-- the first reachable local `node_modules` directory outside another
-  `node_modules` is a project anchor;
-- an entry directly below `node_modules` is an unscoped package slot; and
-- an entry below one real `@scope` directory is a scoped package slot.
+Kangal does not collect every file named `package.json`. It uses the npm directory layout:[^npm-folders]
 
-The same package-slot rule applies below nested `node_modules` directories on
-real traversed paths. The
-provider uses a real scope directory only for traversal. A direct `@scope`
-entry can be a symlink, file, or other non-directory. Then the provider routes
-that scope container once, but does not enter or resolve it. The child package names are
-therefore unavailable. A future expansion must be an explicit central-provider
-policy, not a private module walk.
+- The first `node_modules` directory in a project is a local project anchor. Kangal reads the project `package.json` next to it.
+- Each entry directly below `node_modules` is a package slot, except a hidden entry (its name starts with `.`).
+- Each entry below a `@scope` directory in `node_modules` is a scoped package slot, except a hidden entry.
+- A `node_modules` directory in a package holds nested packages. The same rules apply to it.
 
-The provider does not route an explicit global root or a nested `node_modules`
-directory as a project anchor. It does not open `package.json` or parse
-dependency declarations. The module validates and parses the manifest after it
-receives the directory candidate.
+The pnpm virtual store is the `.pnpm` directory directly below `node_modules`.[^pnpm-layout] Kangal collects the package slots in `.pnpm/<entry>/node_modules` and in the hoisted `.pnpm/node_modules`. A store entry name is `<name>@<version>`, for example `left-pad@1.3.0`. The pnpm global store is a different directory without a `node_modules` layout.[^pnpm-store] Kangal does not collect it. On this page, "store" means the virtual store.
 
-For home discovery, the npm interest excludes hidden directories except `.config`.
-It also excludes `Library`, `Applications`, `Movies`, `Music`, `Pictures`, `Public`,
-`Downloads`, and `__pycache__`. It also excludes home-relative `go/pkg` trees.
-The `GOPATH` environment variable does not change these exclusions. An explicit root with final path
-component `node_modules` bypasses these home-route exclusions.
-Within an installed package, the walker prunes `.bin` and unrelated package content. It descends only
-where npm layout can lead to another structural package slot.
+### Links and other boundaries
 
-The walker and the module accept `node_modules` and `.pnpm` in any letter case,
-for example `Node_Modules` or `.PNPM`. The default macOS volume ignores letter
-case, so npm and Node use these directories as the usual layout. The records
-keep the names on the disk. On a volume that does not ignore letter case, the
-walker also routes such a directory. This can give extra records, but it does
-not lose evidence.
+Kangal does not walk into a symlink. This table shows how the module records each link and each entry that is not a package directory.
 
-The pnpm virtual store is the `.pnpm` directory directly below a
-`node_modules` directory.[^pnpm-layout] It holds the packages of one project.
-The pnpm global store is a different directory. It holds the package files
-that pnpm links into each virtual store, and it has no `node_modules`
-layout.[^pnpm-store] This module does not collect the global store. In this
-page, "store" means the virtual store.
+| Entry | Result | Partial |
+|---|---|---|
+| Package-slot link | Kangal reads the manifest of the target. It does not walk the target, so packages below the target are not in the output. The record sets `target_packages_unexpanded`. | Yes |
+| Package-slot link to a package in the store of the same project or of a parent project, for example a workspace root | Kangal collects the target and its dependencies from the store. The record sets `target_pnpm_store_path`. A link into the store of a different project is partial. | No |
+| Dependency link in the store to a package of the same store | Kangal writes a compact record with `discovery_role` `pnpm_store_link`. The target package has its own record. | No |
+| Other link in the store, for example a link to a workspace package | Kangal writes a package-slot link record with `pnpm_store_link_retained`. The package-slot link rules apply. | As a package-slot link |
+| Symlinked `node_modules` anchor | Kangal does not follow the link, by design. The record keeps the link, and the metadata of its target when the target exists. It sets `anchor_link_not_followed`. | No |
+| `@scope` entry that is not a directory | Kangal does not open it. One record with `discovery_role` `scope_container` sets `scope_packages_unexpanded`. | Yes |
+| File or other entry that is not a directory in a package slot | It is not a package. Kangal writes an `excluded_entry` record. When the walker observation has an error or is incomplete, Kangal writes a partial `package` record instead. | No, except the `package` record |
 
-The walker enters `.pnpm/<entry>/node_modules` and the hoisted
-`.pnpm/node_modules` in the store. A store entry name is
-`<name>@<version>`, for example `left-pad@1.3.0` or `@scope+tool@1.0.0`. An
-entry name can also have a peer-dependency suffix, for example
-`b@1.0.0_c@2.0.0`. The suffix format can change between pnpm
-versions.[^pnpm-peers] The package slots in these directories are normal
-candidates. The walker prunes all other store content, for example
-`.pnpm/lock.yaml` and hidden directories in the store.
+In the store, pnpm puts the dependencies of a package next to it as links.[^pnpm-layout] Thus, the link `.pnpm/left-pad@1.3.0/node_modules/dep` shows that `left-pad@1.3.0` uses `dep`.
 
-Interest policies remain separate. When `ide_automation` and `npm_packages` run
-together, the IDE rule can prune `node_modules` from the IDE route while the npm
-rule keeps that subtree open. Both modules receive their candidates during the
-same source run.
+### Partial records
 
-### Manifest reading and package classification
+A record sets `evidence_partial` to `true` only when it lost evidence that Kangal can collect:
 
-The shared provider supplies directory metadata only. For a normal directory
-package slot, the module opens the directory without following a link and reads
-its `package.json` relative to that directory. For a local `node_modules`
-anchor, it opens the parent project directory and reads the sibling project manifest. It
-checks stable device and inode identity before it trusts the candidate. It reads
-the manifest with a 64 KiB buffer and retains at most 8 MiB. It computes
-lowercase SHA-1 across the complete byte stream and checks the open descriptors
-again after the read.
+- the walker observation has an error or is incomplete;
+- Kangal cannot open or close the package or project directory, or a `node_modules` anchor is a file or another entry that is not a directory or a symlink;
+- Kangal cannot read or close `package.json`, or the manifest is a symlink or not a regular file;
+- the package or the manifest changed during collection (`integrity_error`);
+- the manifest is truncated (`manifest_truncated`); or
+- the entry is a partial boundary in the table above.
 
-A package manager can represent a package slot as a symlink. The shared walker
-keeps the original link and never enters it. The npm parser can explicitly
-resolve this one link type because it is part of the installed-package layout.
-It tries to validate the resolved package and read that package's manifest
-through the same safe, bounded flow. It does not enumerate the target subtree
-or a nested `node_modules` below that target. Thus, packages reachable only
-through the link target are not collected through this path. The link record
-sets `target_packages_unexpanded=true` and `evidence_partial=true`, whether or
-not target or manifest access succeeds. The output keeps the original candidate
-path, link text, complete walker observation, and available resolved-target
-evidence. An unsafe or unavailable target adds its specific diagnostic; it is
-not silently skipped.
+These conditions do not make a record partial, because the record keeps all the evidence:
 
-A link into a pnpm store is different when the walker collects the target. The
-resolved target must be a package directory in `.pnpm/<entry>/node_modules`.
-The store must be in the same walk root. The link must be in the project that
-owns the store, or in a project below it, for example a workspace package.
-Each directory from the `node_modules` directory that holds the store down to
-the parent of the target must open for reading. The target must be a real
-directory.
+- the directory has no `package.json` (`manifest_absent`);
+- `name` or `version` is not a non-empty string (`missing_identity_fields`). npm requires them only for a published package;[^npm-name-version]
+- the manifest is not valid JSON (`parse_error`). `manifest_raw` keeps the full bytes; and
+- Kangal cannot get the parent name (`installed_by_lookup_error`).
 
-The walker then collects the target and its dependencies from the store. The
-link record sets `target_pnpm_store_path` to the store. It does not set
-`target_packages_unexpanded` or `evidence_partial`. A link into a different
-project's store stays partial.
+### What a record keeps
 
-In the store, pnpm puts the dependencies of a package next to it as links to
-other store entries.[^pnpm-layout] These links show which store package uses
-which store package. For example, the link
-`.pnpm/left-pad@1.3.0/node_modules/dep` shows that `left-pad@1.3.0` uses `dep`.
-When such a link resolves to a package directory of the same store, the module
-writes a compact store link record with `discovery_role="pnpm_store_link"`. The
-walker collects the target directory as its own candidate, so the compact record
-does not read the target manifest and is not partial.
-
-The walker does not follow links, and it must list each directory above the
-target. The module reads the link again with `lstat` and `readlink`. The new
-values must agree with the walker observation. The module then follows the new link text one component at a time from the
-directory of the link, as the kernel does. When the link text goes through a
-symlink, the link does not get a compact record. This rule applies even if the
-text without its `..` components names a store package.
-
-A target slot named `node_modules` in any letter case, for example
-`Node_Modules`, is not a package slot. It is a nested `node_modules` directory.
-Such a link does not get a compact record, and a project link to it stays
-partial. Kangal does not compare other names in the link text with the names on
-the disk. Thus, `resolved_package_path` can have a letter case that is
-different from the name on the disk.
-
-Any other store link gets a package-slot link record with
-`pnpm_store_link_retained=true`. Examples are:
-
-- a link to a workspace package;
-- a link through a linked store entry or a hidden link;
-- a dangling link;
-- a link with an observation error;
-- a link that changed after the walk.
-
-A non-directory direct `@scope` entry is different from a package-slot link.
-The npm parser does not open or resolve it. It emits one durable partial record
-with `discovery_role="scope_container"`, `target_followed=false`, and
-`scope_packages_unexpanded=true`. The record keeps the complete walker
-observation and the link text when the scope container is a symlink. It cannot
-name packages below the blocked container.
-
-A local `node_modules` anchor can be a symlink. For example, a build tool or
-an application can link it to a directory in a different location. Kangal does
-not follow this link. Thus, the packages behind the link are not collected, by
-design. The record sets `anchor_link_not_followed=true` and
-`target_followed=false`. It is not partial, also when the link is dangling.
-
-The module opens the project directory that holds the link. It reads the link
-again with `lstat` and `readlink`, relative to that directory. The new values
-must agree with the walker observation. The record keeps the new link text in
-`symlink_target`. The module reads the sibling project manifest, as for a
-normal anchor.
-
-The module then resolves the link text one time, as the kernel does, and does
-an `lstat` of the result. It does not open or list the target. The record gets
-`resolved_node_modules_path`, `target_exists=true` and `target_file`. A
-dangling link gives `target_exists=false`. Any other resolution failure gives
-`target_resolution_error`. This error does not set `evidence_partial`, because
-the target only describes the link.
-
-A package slot can also hold a file or another entry that is not a directory
-or a symlink, for example `node_modules/notes.txt`. Node can load such a file
-with `require`, but it is not a package. The module does not read the file and
-writes no `package` record for it. It writes an `excluded_entry` record with
-the path, the reason and the complete walker observation. A direct `@scope`
-entry that is not a directory is a blocked scope container, as described
-above. An entry with an observation error keeps its partial `package` record.
-
-The module puts the complete parsed object in `data.manifest`. It also mirrors
-non-conflicting manifest keys at the `data` top level for compatibility.
-Collector-owned top-level keys always win. Thus, a manifest key such as
-`filesystem_observation` or `file` remains available in `data.manifest` (for
-example `data.manifest.file`) but cannot replace the collector's evidence or
-file metadata object. If the collector has no value for a reserved
-diagnostic key, the module does not mirror the source value under that name.
-
-If a present manifest is too large for the retained
-buffer, its complete byte length and SHA-1 remain available. The module does
-not parse an incomplete JSON prefix. Unreadable, non-regular, linked,
-changed, or truncated manifests produce partial records with the
-available raw and metadata evidence. A malformed manifest keeps its full raw
-bytes, so the parse failure alone does not make the record partial.
-
-A directory without `package.json` sets `manifest_absent=true`. This occurs
-only when the open of `package.json` fails because the file does not exist. The
-record keeps the directory evidence, so it is not partial. Other open failures
-are read errors and make the record partial.
-
-npm requires `name` and `version` only for a package that is published.[^npm-name-version]
-A private project can omit them. When `name` or `version` is not a non-empty
-string, the record sets `missing_identity_fields`. The record keeps the full
-parsed manifest, so it is not partial.
-
-When retained manifest bytes are valid UTF-8, `manifest_raw` contains readable
-text and `manifest_raw_encoding` is `utf-8`. When they are not valid UTF-8,
-`manifest_raw` contains base64 and the encoding field is `base64`. When
-present, `manifest_retained_bytes` counts the original retained bytes, not the
-length of their text or base64 representation.
-
-Package and dependency classification comes from the candidate root and npm
-path structure. It does not depend on candidate arrival order. The
-`installed_by` value uses bounded parser context or a safe on-demand read of the
-parent manifest. The parser keeps at most 1,024 parent-name cache entries. A
-decoded parent name can use at most 4 KiB in that attribution cache. If it is
-larger, the parent record still keeps the complete source value in
-`data.manifest`. A child record uses the path-derived parent name, adds
-`installed_by_lookup_error`. The cache reuses both
-successful attribution and diagnostics without another parent read until an
-entry is replaced or evicted. The parent attribution is enrichment, so a
-diagnostic does not make the child partial. The module does not keep a complete package graph, wait
-for the walk to finish, or perform a private recursive scan.
-
-A local project does not need a `name` or a `package.json`. When the parent is
-a project without a non-empty string `name`, or without `package.json`, the
-child uses the project directory name with no `installed_by_lookup_error`. The
-project record keeps `missing_identity_fields` or `manifest_absent`. Thus,
-`installed_by_lookup_failed_count` counts only lookups that failed.
-
-For a package directory in a pnpm store, `is_dependency` is `true` and
-`installed_by` is the name of the project that owns the store. The store links
-next to a store package show which store packages use it. The top-level links
-of a project show its direct dependencies. A store directly below a global root
-gives `is_dependency=false` and an empty `installed_by`.
-
-Every candidate evidence record includes the complete shared observation at
-`data.filesystem_observation`. It contains the root, unresolved candidate path,
-entry type, matched interests, link text, observation error, and all standard
-walker metadata. Every supported metadata key is present. `null` means the
-filesystem did not return the value; numeric zero remains a valid value.
+- **Manifest**: `data.manifest` keeps the complete parsed object. Kangal also copies each manifest key to the `data` top level. It does not copy a key that has the name of a Kangal field, so a manifest cannot add a false Kangal field.
+- **Raw bytes**: `manifest_sha1` is the SHA-1 of the full byte stream, and `manifest_bytes` is its length. When Kangal cannot read or parse the full manifest, `manifest_raw` keeps the bytes as UTF-8 text or base64, and `manifest_raw_encoding` names the encoding.
+- **Parent**: the path, not the dependency lists, identifies the parent. A package below the `node_modules` of a package or project is a dependency. `installed_by` is the `name` in the parent manifest, or the parent name from the path when Kangal cannot get it. For a package in a store, `installed_by` is the project that owns the store. A top-level global package has `is_dependency: false` and an empty `installed_by`.
+- **Walker observation**: `data.filesystem_observation` keeps the complete walker observation of the candidate. `null` means that the filesystem did not return the value. Zero is a valid value.
 
 ## Record kinds
 
@@ -407,16 +222,10 @@ Tool version.
 
 Fields for the indicated record kind.
 
-
-fields are grouped where they share one lifecycle. The `data.name` and similar
-source-field sections describe compatibility mirrors. `data.manifest` is the
-full source object. Kangal keeps other source keys verbatim in this object.
-Kangal also keeps non-conflicting keys verbatim at the `data` top level.
-Each source mirror is omitted when its key is missing from the source.
-A source value can be `null`. The parser does not enforce the npm schema.
-
-Every record kind has these envelope fields. Each section gives the value for
-each record kind.
+`data.manifest` is the full source object. The `data.name` and similar
+source-field sections describe the copies of manifest keys at the `data` top
+level. Kangal omits a copy when the key is not in the source. A source value
+can be `null`. The parser does not enforce the npm schema.
 
 ### `source_path`
 
@@ -516,60 +325,11 @@ read did not reach end-of-file.
 
 **Source:** Module candidate processing
 
-`package` for each candidate evidence record.
+The kind of the record: `package`, `excluded_entry`, `collection_error` or `collection_status`. See [Record kinds](#record-kinds).
 
-`excluded_entry` identifies a protected directory or a non-directory entry in a package slot.
-`collection_error` and `collection_status` identify the diagnostic records.
+Every `package` record has `record_kind`, `discovery_role`, `path_installed`, `filesystem_observation` and `evidence_partial`. Kangal omits other keys when it has no value for them. A source JSON `null` gives `manifest: null`. [Partial records](#partial-records) gives the conditions that set `evidence_partial`.
 
-Every package record has `record_kind`, `discovery_role`, `path_installed`,
-`filesystem_observation`, and `evidence_partial`. Other fields occur only
-when the applicable operation supplies them. Missing optional keys are omitted,
-not set to `null`, except that a source JSON `null` gives `manifest: null`.
-An opened directory supplies `file`. Placeholder records omit it; their
-walker metadata is in `filesystem_observation.metadata`.
-
-**package conditions**
-
-A candidate can produce partial evidence for these conditions:
-
-- the walker observation is incomplete;
-- a package-slot link target subtree is not expanded, and the target is not in a collected pnpm store;
-- a package-slot link is unsafe;
-- a `node_modules` anchor is a file or another entry that is not a directory or a symlink;
-- a direct scope container cannot be expanded;
-- the package or manifest cannot be opened safely;
-- the manifest changes during collection;
-- the read fails, for a reason other than an absent `package.json`; or
-- the manifest exceeds the 8 MiB retained-content limit.
-
-A parent-attribution diagnostic does not make a record partial. Examples are a
-parent name larger than the 4 KiB attribution limit, and a parent read, parse
-or integrity failure. The record adds `installed_by_lookup_error`.
-
-The record keeps the complete walker observation, the original path and the
-available raw or parsed data. It also keeps the applicable diagnostic. It keeps
-the whole-stream SHA-1 when the read completes. A truncated JSON prefix is not parsed as a complete
-manifest. Invalid UTF-8 retained bytes use base64 so JSON output does not
-replace or lose the original byte values.
-
-A blocked scope-container record has no manifest or child package names. It
-sets `evidence_partial=true` and `scope_packages_unexpanded=true`. This is a
-visible coverage boundary, not an empty scope.
-
-A package-slot link record can contain a complete target manifest, but it still
-sets `evidence_partial=true` and `target_packages_unexpanded=true`. The module
-does not list nested package names below the link target. This is a second
-explicit coverage boundary. A link into a collected pnpm store sets
-`target_pnpm_store_path` and is not partial. A compact store link record is
-not partial. A symlinked `node_modules` anchor sets
-`anchor_link_not_followed=true` and is not partial.
-
-**collection_status conditions**
-
-Cancellation and a failed source stage still write the status record. Only an
-output failure stops collection without status. Without status, full coverage
-is not known. Previously emitted records contain evidence. Use this status to
-distinguish a clean empty result from incomplete discovery or parsing.
+Kangal writes the status record also after cancellation or a failed source stage. Only an output failure stops collection without a status record. Then the coverage is not known. Use the status record to tell a clean empty result from incomplete discovery.
 
 ### `data.discovery_role`
 
@@ -679,12 +439,6 @@ On a symlinked `node_modules` anchor, the value is `true` when the link target e
 
 The [file metadata object](../output/record-schema.md#file-metadata-object) of the target of a symlinked `node_modules` anchor, with source `lstat`. Its `path` is `resolved_node_modules_path`. It is present only when the target exists.
 
-### `data.target_resolution_error`
-
-**Source:** Module candidate processing
-
-The module could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result. An example is a link loop. When the resolved target does not exist, the module sets `target_exists` to `false` and does not set this field. The target only describes the link, so this field does not set `evidence_partial`. `anchor_link_resolution_failed_count` in the status record counts these records.
-
 ### `data.target_packages_unexpanded`
 
 **Source:** Module candidate processing
@@ -728,83 +482,11 @@ A link to a workspace package is an example. The record is a normal package-slot
 
 `true` when a non-directory scope container prevents child-package discovery.
 
-### `data.observation_error`
-
-**Source:** Shared walker
-
-Partial metadata error reported by the shared walker.
-
-### `data.open_error`
-
-**Source:** Module candidate processing
-
-Error from an attempt to open a candidate or project directory safely.
-
-### `data.read_error`
-
-**Source:** Module candidate processing
-
-Error from manifest access or reading. A non-regular or linked manifest also sets this field. An absent `package.json` sets `manifest_absent` instead.
-
 ### `data.manifest_absent`
 
 **Source:** Module candidate processing
 
 `true` when the package or project directory has no `package.json`. The record keeps the directory evidence and is not partial.
-
-### `data.close_error`
-
-**Source:** Module candidate processing
-
-Error from closing the opened package or project handle.
-
-### `data.directory_post_stat_error`
-
-**Source:** Module candidate processing
-
-The module could not check the opened directory after the manifest read.
-
-### `data.candidate_post_stat_error`
-
-**Source:** Module candidate processing
-
-The module could not check the candidate after reading. The diagnostic keeps the path and OS error.
-
-### `data.candidate_post_lstat_error`
-
-**Source:** Module candidate processing
-
-The module could not check the candidate without following links after reading. The diagnostic keeps the path and OS error.
-
-### `data.symlink_post_lstat_error`
-
-**Source:** Module candidate processing
-
-The module could not check the candidate package link after reading. The diagnostic keeps the path and OS error.
-
-### `data.symlink_post_readlink_error`
-
-**Source:** Module candidate processing
-
-The module could not read the package link text again. The diagnostic keeps the path and OS error.
-
-### `data.non_regular_reason`
-
-**Source:** Module candidate processing
-
-Reason the candidate could not be used as a directory. A non-regular manifest instead sets `read_error`.
-
-### `data.symlink_resolution_error`
-
-**Source:** Module candidate processing
-
-The module could not read, resolve, or safely validate a package-slot link.
-
-### `data.parse_error`
-
-**Source:** Module candidate processing
-
-The kept full manifest was not valid JSON. The full raw manifest is in `manifest_raw`, so this field alone does not set `evidence_partial`.
 
 ### `data.missing_identity_fields`
 
@@ -812,17 +494,29 @@ The kept full manifest was not valid JSON. The full raw manifest is in `manifest
 
 The identity fields, `name` and/or `version`, that are not a non-empty string in the manifest. npm requires them only for a published package. Kangal keeps parsed source keys in `data.manifest`, so the record is not partial.
 
-### `data.installed_by_lookup_error`
+### Diagnostic fields
 
-**Source:** Module candidate processing
+**Source:** Module candidate processing. `observation_error` also comes from the shared walker.
 
-Parent attribution diagnostic. The child is not partial because of it: the attribution is enrichment. If a valid parent name is not available, `installed_by` uses the path-derived name.
+Each diagnostic field is a text that gives the error. Kangal adds a field only when the condition occurs.
 
-### `data.integrity_error`
-
-**Source:** Module candidate processing
-
-Candidate, target, or manifest identity changed before or during reading.
+| Field | Meaning |
+|---|---|
+| `data.observation_error` | The walker observation has an error, or the module found that it is incomplete. Partial. |
+| `data.open_error` | Kangal could not safely open the package or project directory, or could not read a symlinked `node_modules` anchor. Partial. |
+| `data.non_regular_reason` | Kangal cannot use the candidate as a directory, for example a scope container that is not a directory. A manifest that is not a regular file sets `read_error` instead. Partial. |
+| `data.symlink_resolution_error` | Kangal could not read, resolve or safely validate a package-slot link. Partial. |
+| `data.read_error` | Kangal could not open or read `package.json`, or the manifest is a symlink or not a regular file. An absent `package.json` sets `manifest_absent` instead. Partial. |
+| `data.close_error` | Kangal could not close the package or project directory. Partial. |
+| `data.integrity_error` | The candidate, the link target or the manifest changed before or during the read. For a change found after the manifest read, `integrity_issues` gives each change. Partial. |
+| `data.directory_post_stat_error` | Kangal could not check the opened directory after the manifest read. Also sets `integrity_error`. |
+| `data.candidate_post_stat_error` | Kangal could not check the opened `node_modules` anchor after the manifest read. Also sets `integrity_error`. |
+| `data.candidate_post_lstat_error` | Kangal could not check the candidate path, without following links, after the manifest read. Also sets `integrity_error`. |
+| `data.symlink_post_lstat_error` | Kangal could not check the link after the manifest read. Also sets `integrity_error`. |
+| `data.symlink_post_readlink_error` | Kangal could not read the link text again after the manifest read. Also sets `integrity_error`. |
+| `data.parse_error` | The full manifest is not valid JSON. `manifest_raw` keeps the bytes. Not partial. |
+| `data.installed_by_lookup_error` | Kangal could not get the parent name. `installed_by` then uses the name from the path. Not partial. |
+| `data.target_resolution_error` | Kangal could not resolve the link text of a symlinked `node_modules` anchor, or could not do an `lstat` of the result. A link loop is an example. A dangling link sets `target_exists: false` instead. `anchor_link_resolution_failed_count` counts these records. Not partial. |
 
 ### `data.integrity_issues`
 
@@ -920,13 +614,10 @@ project. It does not depend on a `dependencies` declaration.
 
 **Source:** Derived — candidate root, npm path structure, and parent manifest
 
-After the module opens a package or project directory, this field identifies
-its structural parent package or local project. The module resolves it
-without depending on candidate order, using bounded context or a safe on-demand
-parent-manifest read. The collection-scoped cache holds at most 1,024 entries,
-and each decoded parent name can use at most 4 KiB. A larger name remains
-complete in the parent record's `data.manifest`. The child uses the parent name
-derived from its path and reports `installed_by_lookup_error`.
+After the module opens a package or project directory, this field gives the
+`name` from the manifest of the parent package or local project. When Kangal
+cannot get that name, the field uses the parent name from the path and the
+record adds `installed_by_lookup_error`.
 
 `installed_by` is empty for top-level global packages. For a package directory
 in a pnpm store, `installed_by` is the name of the project that owns the store. When the parent is a project
@@ -1004,9 +695,7 @@ Source directory hints. Kangal keeps the source value without a type check.
 
 ## Example output
 
-This example shows the output structure. No live provenance record is available for this example. Its file objects have the key set of a live run on 2026-11-24.
-A live `collection_status` record from the same run is not available.
-The status example is missing.
+This full `package` record shows the output structure. It is not a copy of a live record. Its file objects have the key set of a live run on 2026-11-24. This page has no status example.
 
 ```json
 {
@@ -1161,7 +850,5 @@ The status example is missing.
 [^npm-dependencies]: [npm Docs: Specifying dependencies and devDependencies](https://docs.npmjs.com/specifying-dependencies-and-devdependencies-in-a-package-json-file/)
 [^pnpm-layout]: [pnpm Docs: Symlinked `node_modules` structure](https://pnpm.io/symlinked-node-modules-structure)
 [^pnpm-store]: [pnpm Docs: Motivation](https://pnpm.io/motivation) — the content-addressable global store and the hard links into each project.
-[^pnpm-peers]: [pnpm Docs: How peers are resolved](https://pnpm.io/how-peers-are-resolved) — store entry names with peer-dependency suffixes.
 [^npm-name-version]: [npm Docs: package.json, `name` and `version`](https://docs.npmjs.com/cli/v11/configuring-npm/package-json#name)
 [^nvm-global]: [nvm README](https://github.com/nvm-sh/nvm) — NVM global package roots below version-specific Node directories.
-[^apple-getattrlistbulk]: [Apple XNU: `getattrlistbulk(2)`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlistbulk.2)
