@@ -60,6 +60,7 @@ func TestOnlyTheDebugLogUsesLogFields(t *testing.T) {
 		filepath.Join("internal", "cli", "debuglog.go"):         true,
 		filepath.Join("internal", "output", "record_chunks.go"): true,
 		filepath.Join("internal", "types", "record.go"):         true,
+		filepath.Join("internal", "types", "record_json.go"):    true,
 	}
 	root := filepath.Join("..", "..")
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

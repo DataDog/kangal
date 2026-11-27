@@ -2,10 +2,12 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 // Package statustest checks the standard collection_status record of a
-// module. Module tests and the registry test use it.
+// module, and that Record.JSONLine encodes each record as
+// types.StdJSONLine does. Module tests and the registry test use it.
 package statustest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +72,8 @@ var (
 )
 
 // Validate checks the records of one module run against the standard status
-// record. It returns every problem it finds, joined.
+// record, and compares JSONLine with StdJSONLine for each record. It returns
+// every problem it finds, joined.
 func Validate(recs []types.Record) error {
 	var errs []error
 	fail := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
@@ -94,6 +97,13 @@ func Validate(recs []types.Record) error {
 	data := st.Data
 
 	for i, rec := range recs {
+		// JSONLine returns StdJSONLine(rec) when it cannot encode a value, so
+		// an error on both sides is the same error.
+		got, gotErr := rec.JSONLine()
+		want, wantErr := types.StdJSONLine(rec)
+		if (gotErr == nil) != (wantErr == nil) || !bytes.Equal(got, want) {
+			fail("record %d JSONLine = %s (error %v), want the StdJSONLine bytes %s (error %v)", i+1, got, gotErr, want, wantErr)
+		}
 		if rec.Module != st.Module {
 			fail("record %d module %q differs from status module %q", i+1, rec.Module, st.Module)
 		}
