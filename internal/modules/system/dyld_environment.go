@@ -25,6 +25,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 )
 
 const (
@@ -936,61 +937,86 @@ func (w *dyldEnvironmentWalk) scanLaunchctlEnvironment(ctx context.Context) erro
 	w.stats.launchctlVariablesChecked = len(variables)
 	w.launchctlScopes = dyldLaunchctlScopeNames(scopes)
 
-	for _, scope := range scopes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	// The launchctl getenv runs of the scopes run workpool.Workers at a time.
+	// Each scope keeps its variable order, and the records and counters keep
+	// the scope order.
+	return workpool.Ordered(ctx, workpool.Workers, scopes, func(ctx context.Context, scope dyldLaunchctlScope) ([]dyldGetenvResult, error) {
+		return w.launchctlScopeValues(ctx, scope, variables)
+	}, func(scope dyldLaunchctlScope, results []dyldGetenvResult) error {
 		w.stats.launchctlScopesChecked++
-		for _, variable := range variables {
-			if err := ctx.Err(); err != nil {
+		for _, result := range results {
+			if err := w.emitGetenvResult(ctx, scope, result); err != nil {
 				return err
 			}
-			w.stats.launchctlGetenvCalls++
-			value, err := w.launchctlGetenv(ctx, scope, variable)
-			if err != nil {
-				if errors.Is(err, errDyldLaunchctlScopeUnavailable) {
-					w.stats.launchctlGUIScopesUnavailable++
-					log.Debug().
-						Err(err).
-						Str("scope", scope.Name).
-						Str("variable", variable).
-						Msg("dyld_environment: launchctl scope unavailable; skipping remaining variables for scope")
-					break
-				}
-				path := "launchctl getenv " + variable
-				if scope.Name != "" {
-					path = "launchctl " + scope.Name + " getenv " + variable
-				}
-				log.Debug().Err(err).Str("scope", scope.Name).Str("variable", variable).Msg("dyld_environment: launchctl getenv failed")
-				if err := w.sourceFailure(ctx, "launchctl", "", path, err); err != nil {
-					return err
-				}
-				continue
-			}
-			if strings.TrimSpace(value) == "" {
-				continue
-			}
-			source := dyldSource{
-				SourceType: dyldSourceLaunchctl,
-				Hostname:   cachedHostname(),
-				Username:   scope.User,
-				EventTime:  w.collectedAt,
-				EventDesc:  "launchctl environment at collection time",
-				Carrier:    scope.carrier(),
-				Home:       scope.Home,
-			}
-			if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
-				Name:      variable,
-				Value:     value,
-				ValueText: value,
-				ValueType: "string",
-				PathRole:  dyldPathRole(variable),
-			}); err != nil {
-				return err
-			}
+		}
+		return nil
+	})
+}
+
+// dyldGetenvResult is the result of one launchctl getenv run.
+type dyldGetenvResult struct {
+	variable string
+	value    string
+	err      error
+}
+
+// launchctlScopeValues runs launchctl getenv for each variable of one scope.
+// It stops after the variable that shows the scope is unavailable.
+func (w *dyldEnvironmentWalk) launchctlScopeValues(ctx context.Context, scope dyldLaunchctlScope, variables []string) ([]dyldGetenvResult, error) {
+	results := make([]dyldGetenvResult, 0, len(variables))
+	for _, variable := range variables {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		value, err := w.launchctlGetenv(ctx, scope, variable)
+		results = append(results, dyldGetenvResult{variable: variable, value: value, err: err})
+		if errors.Is(err, errDyldLaunchctlScopeUnavailable) {
+			break
 		}
 	}
-	return nil
+	return results, nil
+}
+
+// emitGetenvResult records one launchctl getenv result of scope.
+func (w *dyldEnvironmentWalk) emitGetenvResult(ctx context.Context, scope dyldLaunchctlScope, result dyldGetenvResult) error {
+	variable, value, err := result.variable, result.value, result.err
+	w.stats.launchctlGetenvCalls++
+	if err != nil {
+		if errors.Is(err, errDyldLaunchctlScopeUnavailable) {
+			w.stats.launchctlGUIScopesUnavailable++
+			log.Debug().
+				Err(err).
+				Str("scope", scope.Name).
+				Str("variable", variable).
+				Msg("dyld_environment: launchctl scope unavailable; skipping remaining variables for scope")
+			return nil
+		}
+		path := "launchctl getenv " + variable
+		if scope.Name != "" {
+			path = "launchctl " + scope.Name + " getenv " + variable
+		}
+		log.Debug().Err(err).Str("scope", scope.Name).Str("variable", variable).Msg("dyld_environment: launchctl getenv failed")
+		return w.sourceFailure(ctx, "launchctl", "", path, err)
+	}
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	source := dyldSource{
+		SourceType: dyldSourceLaunchctl,
+		Hostname:   cachedHostname(),
+		Username:   scope.User,
+		EventTime:  w.collectedAt,
+		EventDesc:  "launchctl environment at collection time",
+		Carrier:    scope.carrier(),
+		Home:       scope.Home,
+	}
+	return w.emitVariableRecord(ctx, source, dyldVariableMatch{
+		Name:      variable,
+		Value:     value,
+		ValueText: value,
+		ValueType: "string",
+		PathRole:  dyldPathRole(variable),
+	})
 }
 
 func (w *dyldEnvironmentWalk) launchctlGetenv(ctx context.Context, scope dyldLaunchctlScope, variable string) (string, error) {

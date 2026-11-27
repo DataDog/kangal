@@ -253,7 +253,9 @@ func (h *documentPluginTestSHA) Observe(ctx context.Context, path string) (colle
 	if err != nil {
 		return collection.FileReference{}, err
 	}
+	h.mu.Lock()
 	h.ObserveCalls = append(h.ObserveCalls, path)
+	h.mu.Unlock()
 	return collection.FileReference{Path: path, OriginalPath: path, Identity: identity}, nil
 }
 func newDocumentPluginTestHandles() *systemTestEnrichmentHandles {
@@ -590,4 +592,29 @@ func TestSpotlightFailedEnrichmentIsNotPartial(t *testing.T) {
 	if status["enrichment_failed_count"] != 1 || status["evidence_partial_emitted"] != 0 || status["partial"] != false {
 		t.Errorf("status = %#v, want enrichment_failed_count 1 and partial false", status)
 	}
+}
+
+// TestSpotlightKeepsDirectoryOrderWithWorkers checks that the bundles of one
+// directory are checked at the same time and that the records keep the
+// directory order when the checks finish out of order. Quick Look plugins use
+// the same scan.
+func TestSpotlightKeepsDirectoryOrderWithWorkers(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	for i := range 8 {
+		writeDocumentPluginFixture(t, root, fmt.Sprintf("item%d.mdimporter", i), plist.XMLFormat, documentPluginFixtureValues())
+	}
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "local"}}
+	handles := newDocumentPluginTestHandles()
+	var work outOfOrderWork
+	handles.CodeSign.Before = work.delay
+	records, err := collectSystemTestModule(t.Context(), m, handles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, rec := range documentPluginBundles(records) {
+		paths = append(paths, rec.SourcePath)
+	}
+	work.assertOrder(t, paths, readDirOrder(t, root))
 }

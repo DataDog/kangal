@@ -20,6 +20,7 @@ import (
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 )
@@ -203,6 +204,7 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			return err
 		}
 		entries, readErr := readDirectory(dir, 64)
+		var candidates []os.DirEntry
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -213,89 +215,21 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 			}
 			st.Add("candidate_entries_count", 1)
 			found++
-			path := filepath.Join(root.path, entry.Name())
-			log.Debug().Str("module", m.Name()).Str("source_path", path).Msg(m.Name() + ": processing document plugin entry")
-			var stat unix.Stat_t
-			statErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
-			data := map[string]any{"scope": root.scope, "bundle_path": path, "evidence_partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
-			observation := pluginEntryObservation(path, entry.Name())
-			data["source_entry"] = observation
-			recordRoot := root
-			if statErr != nil {
-				// With no stat, the directory listing type is the only
-				// type evidence of the entry.
-				observation["entry_type"] = entry.Type().String()
-				observation["observation_error"] = statErr.Error()
-				pluginEvidenceError(m.Name(), data, statErr)
-			} else {
-				identity := pluginIdentity(stat)
-				observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
-				if recordRoot.username == "" {
-					recordRoot.username = pluginOwnerName(identity.UID)
-				}
-				switch identity.Mode & unix.S_IFMT {
-				case unix.S_IFLNK:
-					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
-					observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
-					// Kangal does not follow a bundle symlink, by design: the
-					// record keeps the link, and the status counts it (R20).
-					st.Add("symlinks_excluded", 1)
-					pluginEvidenceError(m.Name(), data, linkErr)
-				case unix.S_IFDIR:
-					parsed, enrichmentFailed := inspectPluginBundle(ctx, m.Name(), path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
-						result, verifyErr := signing.VerifyAppleBundle(ctx, path)
-						fields["apple_signature"] = map[string]any{"status": result.Status, "diagnostic": result.Diagnostic, "signature_valid": result.SignatureValid, "apple_anchor": result.AppleAnchor, "source": result.Source, "error": result.Error}
-						assessment, assessmentErr := policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
-						fields["notarization"] = notarizationInfoFromResult(assessment, assessmentErr).toMap()
-						// Both checks are enrichment (R20): inspectPluginBundle
-						// keeps each error text without evidence_partial.
-						return errors.Join(serviceResultError(verifyErr, result.Error), serviceResultError(assessmentErr, assessment.Error))
-					})
-					if enrichmentFailed {
-						st.Add("enrichment_failed_count", 1)
-					}
-					for key, value := range parsed {
-						data[key] = value
-					}
-					if values, ok := data["info_plist"].(map[string]any); ok {
-						utis, typeErr := documentPluginTypes(values)
-						data["supported_utis"] = utis
-						pluginEvidenceError(m.Name(), data, typeErr)
-					}
-					if data["enrichment_integrity_valid"] == true {
-						if verification, ok := data["apple_signature"].(map[string]any); ok {
-							verification["association_valid"] = true
-						}
-						if verification, ok := data["apple_signature"].(map[string]any); ok && root.scope == "system" {
-							switch verification["status"] {
-							case "apple":
-								data["system_location_anomaly"] = false
-							case "non_apple":
-								data["system_location_anomaly"] = true
-							}
-						}
-					} else {
-						observedVerification := data["apple_signature"]
-						data["apple_signature"] = map[string]any{"status": "unknown", "signature_valid": nil, "apple_anchor": nil, "association_valid": false, "observed_verification": observedVerification, "source": "bundle/plist/executable integrity check", "error": "bundle/plist/executable generation association could not be verified"}
-					}
-				default:
-					pluginEvidenceError(m.Name(), data, fmt.Errorf("unexpected non-directory bundle: %s", pluginEntryType(identity.Mode)))
-				}
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			event, desc := time.Now().UTC(), "collection time; source modification time unavailable"
-			if statErr == nil {
-				event = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC()
-				desc = "bundle entry modification time; not installation or execution time"
-			} else {
-				st.Add("event_time_fallback_count", 1)
-			}
-			if err := record(recordRoot, path, "bundle", data, event, desc); err != nil {
+			candidates = append(candidates, entry)
+		}
+		// The codesign and spctl runs of one directory batch run
+		// workpool.Workers at a time. The records keep the directory order.
+		err := workpool.Ordered(ctx, workpool.Workers, candidates, func(ctx context.Context, entry os.DirEntry) (documentPluginBundle, error) {
+			return m.observeBundle(ctx, root, dir, entry, sha, signing, policy, st)
+		}, func(entry os.DirEntry, bundle documentPluginBundle) error {
+			if err := record(bundle.root, bundle.path, "bundle", bundle.data, bundle.event, bundle.desc); err != nil {
 				return err
 			}
 			st.Add("bundles_emitted", 1)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
@@ -315,6 +249,100 @@ func (m documentPluginModule) streamRoot(ctx context.Context, root documentPlugi
 		return record(root, root.path, "source_status", map[string]any{"status": "empty", "scope": root.scope}, time.Now().UTC(), "collection time")
 	}
 	return nil
+}
+
+// documentPluginBundle is the bundle record of one matched entry.
+type documentPluginBundle struct {
+	root  documentPluginRoot
+	path  string
+	data  map[string]any
+	event time.Time
+	desc  string
+}
+
+// observeBundle builds the bundle record of one matched entry of dir. It
+// returns an error only for a cancellation.
+func (m documentPluginModule) observeBundle(ctx context.Context, root documentPluginRoot, dir *os.File, entry os.DirEntry, sha collection.SHA1Handle, signing collection.CodeSignHandle, policy collection.NotarizationHandle, st *collection.Status) (documentPluginBundle, error) {
+	path := filepath.Join(root.path, entry.Name())
+	log.Debug().Str("module", m.Name()).Str("source_path", path).Msg(m.Name() + ": processing document plugin entry")
+	var stat unix.Stat_t
+	statErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
+	data := map[string]any{"scope": root.scope, "bundle_path": path, "evidence_partial": false, "errors": []string{}, "apple_signature": nil, "notarization": nil, "system_location_anomaly": nil}
+	observation := pluginEntryObservation(path, entry.Name())
+	data["source_entry"] = observation
+	recordRoot := root
+	if statErr != nil {
+		// With no stat, the directory listing type is the only
+		// type evidence of the entry.
+		observation["entry_type"] = entry.Type().String()
+		observation["observation_error"] = statErr.Error()
+		pluginEvidenceError(m.Name(), data, statErr)
+	} else {
+		identity := pluginIdentity(stat)
+		observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
+		if recordRoot.username == "" {
+			recordRoot.username = pluginOwnerName(identity.UID)
+		}
+		switch identity.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
+			observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
+			// Kangal does not follow a bundle symlink, by design: the
+			// record keeps the link, and the status counts it (R20).
+			st.Add("symlinks_excluded", 1)
+			pluginEvidenceError(m.Name(), data, linkErr)
+		case unix.S_IFDIR:
+			parsed, enrichmentFailed := inspectPluginBundle(ctx, m.Name(), path, identity, sha, signing, func(ctx context.Context, path string, fields map[string]any) error {
+				result, verifyErr := signing.VerifyAppleBundle(ctx, path)
+				fields["apple_signature"] = map[string]any{"status": result.Status, "diagnostic": result.Diagnostic, "signature_valid": result.SignatureValid, "apple_anchor": result.AppleAnchor, "source": result.Source, "error": result.Error}
+				assessment, assessmentErr := policy.AssessBundle(ctx, path, collection.NotarizationAssessmentExecute)
+				fields["notarization"] = notarizationInfoFromResult(assessment, assessmentErr).toMap()
+				// Both checks are enrichment (R20): inspectPluginBundle
+				// keeps each error text without evidence_partial.
+				return errors.Join(serviceResultError(verifyErr, result.Error), serviceResultError(assessmentErr, assessment.Error))
+			})
+			if enrichmentFailed {
+				st.Add("enrichment_failed_count", 1)
+			}
+			for key, value := range parsed {
+				data[key] = value
+			}
+			if values, ok := data["info_plist"].(map[string]any); ok {
+				utis, typeErr := documentPluginTypes(values)
+				data["supported_utis"] = utis
+				pluginEvidenceError(m.Name(), data, typeErr)
+			}
+			if data["enrichment_integrity_valid"] == true {
+				if verification, ok := data["apple_signature"].(map[string]any); ok {
+					verification["association_valid"] = true
+				}
+				if verification, ok := data["apple_signature"].(map[string]any); ok && root.scope == "system" {
+					switch verification["status"] {
+					case "apple":
+						data["system_location_anomaly"] = false
+					case "non_apple":
+						data["system_location_anomaly"] = true
+					}
+				}
+			} else {
+				observedVerification := data["apple_signature"]
+				data["apple_signature"] = map[string]any{"status": "unknown", "signature_valid": nil, "apple_anchor": nil, "association_valid": false, "observed_verification": observedVerification, "source": "bundle/plist/executable integrity check", "error": "bundle/plist/executable generation association could not be verified"}
+			}
+		default:
+			pluginEvidenceError(m.Name(), data, fmt.Errorf("unexpected non-directory bundle: %s", pluginEntryType(identity.Mode)))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return documentPluginBundle{}, err
+	}
+	event, desc := time.Now().UTC(), "collection time; source modification time unavailable"
+	if statErr == nil {
+		event = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC()
+		desc = "bundle entry modification time; not installation or execution time"
+	} else {
+		st.Add("event_time_fallback_count", 1)
+	}
+	return documentPluginBundle{root: recordRoot, path: path, data: data, event: event, desc: desc}, nil
 }
 
 func documentPluginTypes(values map[string]any) ([]string, error) {

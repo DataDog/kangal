@@ -14,11 +14,13 @@ import (
 // Signed preserves the existing Kangal meaning: the inspection found a
 // certificate authority chain. Adhoc reports an ad hoc signature
 // (Signature=adhoc), which uses no signing certificate or authority chain.
+// Unsigned reports that codesign said the target has no signature at all.
 // Error contains a surfaced
 // tool assessment error, when present.
 type CodeSignResult struct {
 	Signed      bool
 	Adhoc       bool
+	Unsigned    bool
 	Authorities []string
 	Identifier  string
 	TeamID      string
@@ -36,7 +38,7 @@ func (r CodeSignResult) Clone() CodeSignResult {
 // accepts a verified regular-file reference. InspectBundle accepts an absolute,
 // canonical bundle path because a bundle is a directory tree and cannot use a
 // regular-file reference. VerifyAppleBundle and VerifyAppleFile run
-// codesign --verify and then codesign --verify -R=anchor apple.
+// codesign --verify -R=anchor apple once.
 type CodeSignHandle interface {
 	Inspect(context.Context, FileReference) (CodeSignResult, error)
 	InspectBundle(context.Context, string) (CodeSignResult, error)
@@ -80,7 +82,8 @@ type NotarizationAssessment uint8
 const (
 	// NotarizationAssessmentExecute requests an executable assessment.
 	NotarizationAssessmentExecute NotarizationAssessment = iota + 1
-	// NotarizationAssessmentKext requests a kernel-extension assessment.
+	// NotarizationAssessmentKext requests a kernel-extension assessment. spctl
+	// has no kext type, so the service runs spctl --type install.
 	NotarizationAssessmentKext
 )
 
@@ -104,6 +107,8 @@ type NotarizationResult struct {
 	AssessmentTarget string
 	Source           string
 	Error            string
+	// Output is the raw spctl output of a kext assessment.
+	Output string
 }
 
 // Clone returns an independent copy of the result.

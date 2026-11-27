@@ -154,6 +154,7 @@ func (s *codeSignService) inspectFileLeader(ctx context.Context, reference colle
 		if joined != nil {
 			result.Error = joined.Error()
 		}
+		result.Unsigned = false
 		return result, joined
 	}
 	return result, commandErr
@@ -192,6 +193,7 @@ func (s *codeSignService) inspectBundleLeader(ctx context.Context, path string, 
 	if validationErr != nil {
 		joined := errors.Join(commandErr, validationErr)
 		result.Error = joined.Error()
+		result.Unsigned = false
 		return result, joined
 	}
 	return result, commandErr
@@ -220,6 +222,7 @@ func (s *codeSignService) runCodeSign(ctx context.Context, path string) (collect
 		return result, joined
 	}
 	assessmentErr := commandAssessmentError("codesign", path, output, err)
+	result.Unsigned = err != nil && appleSignatureDiagnostic(path, output.text) == "code object is not signed at all"
 	if result.Error != "" {
 		assessmentErr = errors.Join(assessmentErr, fmt.Errorf("codesign assessment for %q: %s", path, result.Error))
 	}

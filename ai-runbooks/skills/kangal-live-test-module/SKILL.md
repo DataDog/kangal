@@ -447,7 +447,7 @@ Compare record count and metadata values against kangal's output.
 /usr/sbin/spctl --assess --type execute --verbose=4 --ignore-cache --no-cache <binary_path>
 
 # Kernel-extension bundle assessment
-/usr/sbin/spctl --assess --type kext --verbose=4 --ignore-cache --no-cache <kext_bundle_path>
+/usr/sbin/spctl --assess --type install -vv --ignore-cache --no-cache <kext_bundle_path>
 ```
 
 ### Reporting

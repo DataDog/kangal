@@ -28,6 +28,7 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 )
 
 const (
@@ -187,6 +188,16 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextE
 		return st.Emit(rec)
 	}
 
+	cc := kextCollectCtx{
+		env:          env,
+		loaded:       loaded,
+		kmutilErr:    kmutilErr,
+		userPolicy:   userPolicy,
+		mdmPolicy:    mdmPolicy,
+		sha1:         sha1Handle,
+		codeSign:     codeSignHandle,
+		notarization: notarizationHandle,
+	}
 	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -204,6 +215,7 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextE
 			}
 			continue
 		}
+		var candidates []kextCandidate
 		for _, ent := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -233,32 +245,36 @@ func (km kextModule) collect(ctx context.Context, run *collection.Run, env kextE
 			if canonicalErr != nil {
 				bundleResolutionErr = fmt.Errorf("resolve canonical kext bundle path: %w", canonicalErr)
 			}
-			if _, ok := seen[canon]; ok {
-				log.Debug().Str("path", kextPath).Msg("kernel_extensions: skipping duplicate (symlink to already-seen kext)")
-				if err := st.Excluded("duplicates_excluded", kextPath, "the path resolves to a kext bundle that is already collected: "+canon); err != nil {
-					return err
-				}
-				continue
-			}
+			_, duplicate := seen[canon]
 			seen[canon] = struct{}{}
-
-			log.Debug().Str("path", kextPath).Msg("kernel_extensions: processing kext")
-			called, err := emitKextRecord(ctx, kextPath, canon, bundleResolutionErr, kextCollectCtx{
-				env:          env,
-				loaded:       loaded,
-				kmutilErr:    kmutilErr,
-				userPolicy:   userPolicy,
-				mdmPolicy:    mdmPolicy,
-				sha1:         sha1Handle,
-				codeSign:     codeSignHandle,
-				notarization: notarizationHandle,
-			}, emit)
-			if err != nil {
+			candidates = append(candidates, kextCandidate{path: kextPath, canon: canon, resolutionErr: bundleResolutionErr, duplicate: duplicate})
+		}
+		// The codesign and spctl runs of the kexts in one directory run
+		// workpool.Workers at a time. The records keep the directory order.
+		err = workpool.Ordered(ctx, workpool.Workers, candidates, func(ctx context.Context, c kextCandidate) (types.Record, error) {
+			if c.duplicate {
+				return types.Record{}, nil
+			}
+			log.Debug().Str("path", c.path).Msg("kernel_extensions: processing kext")
+			var rec types.Record
+			_, err := emitKextRecord(ctx, c.path, c.canon, c.resolutionErr, cc, func(r types.Record) error {
+				rec = r
+				return nil
+			})
+			return rec, err
+		}, func(c kextCandidate, rec types.Record) error {
+			if c.duplicate {
+				log.Debug().Str("path", c.path).Msg("kernel_extensions: skipping duplicate (symlink to already-seen kext)")
+				return st.Excluded("duplicates_excluded", c.path, "the path resolves to a kext bundle that is already collected: "+c.canon)
+			}
+			if err := emit(rec); err != nil {
 				return err
 			}
-			if called {
-				counts.kextsEmitted++
-			}
+			counts.kextsEmitted++
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 
@@ -786,6 +802,14 @@ func isKextUUID(s string) bool {
 	return true
 }
 
+// kextCandidate is one .kext entry of a scanned directory. A duplicate
+// resolves to a kext bundle that an earlier entry already collects.
+type kextCandidate struct {
+	path, canon   string
+	resolutionErr error
+	duplicate     bool
+}
+
 // kextCollectCtx holds the shared read-only data built once per Stream call and
 // passed unchanged to every emitKextRecord invocation.
 type kextCollectCtx struct {
@@ -923,7 +947,9 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 	}
 
 	// Bundle-level signing and notarization use the bundle path. Kext
-	// notarization uses the kext assessment type, not the executable type.
+	// notarization uses the kext assessment (spctl --type install), not the
+	// executable type. When the codesign result already gives the answer,
+	// spctl does not run (kextNotarizationFromSigning).
 	var bundleSigning signedInfo
 	var bundleNotarization notarizationInfo
 	if bundleResolutionErr != nil {
@@ -935,15 +961,24 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 			return false, err
 		}
 		bundleSigning = signedInfoFromResult(signingResult, signingErr)
-		notarizationResult, notarizationErr := cc.notarization.AssessBundle(
-			ctx,
-			canonicalBundlePath,
-			collection.NotarizationAssessmentKext,
-		)
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if info, known := kextNotarizationFromSigning(canonicalBundlePath, signingResult); known {
+			bundleNotarization = info
+		} else {
+			notarizationResult, notarizationErr := cc.notarization.AssessBundle(
+				ctx,
+				canonicalBundlePath,
+				collection.NotarizationAssessmentKext,
+			)
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			bundleNotarization = notarizationInfoFromResult(notarizationResult, notarizationErr)
+			if bundleNotarization.AssessmentStatus == "apple_platform" {
+				if err := confirmKextAppleAnchor(ctx, cc.codeSign, canonicalBundlePath, &bundleNotarization); err != nil {
+					return false, err
+				}
+			}
 		}
-		bundleNotarization = notarizationInfoFromResult(notarizationResult, notarizationErr)
 	}
 
 	loadEntry, isLoaded := cc.loaded[bundleID]
@@ -1001,7 +1036,7 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 	// present with stat_error set — the attempted path is still forensically useful.
 	// binary.notarization is omitted: spctl --type execute is incorrect for kext
 	// bundles and reliably returns false for legitimately notarized kexts. Use
-	// data.notarization (--type kext) for authoritative bundle notarization status.
+	// data.notarization (spctl --type install) for the bundle notarization status.
 	if binInfo.Path != "" {
 		bm := binInfo.toMap()
 		delete(bm, "notarization")
@@ -1059,6 +1094,48 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 	}
 	keepPlistBytesForLargeValue(&rec, plistRaw)
 	return true, fn(rec)
+}
+
+// kextNotarizationFromSigning gives the unsigned status when the bundle
+// codesign result found no signature: spctl then reports only "no usable
+// signature". The source is the codesign source, so the record shows that
+// spctl did not run. A signed kext always goes to spctl, and
+// confirmKextAppleAnchor checks an spctl apple_platform verdict.
+func kextNotarizationFromSigning(bundlePath string, signing collection.CodeSignResult) (notarizationInfo, bool) {
+	if !signing.Unsigned {
+		return notarizationInfo{}, false
+	}
+	return notarizationInfo{AssessmentTarget: bundlePath, Source: signing.Source, AssessmentStatus: "unsigned"}, true
+}
+
+// confirmKextAppleAnchor keeps an spctl apple_platform verdict only when
+// codesign --verify -R=anchor apple confirms the Apple anchor. spctl gives
+// that verdict from the origin name alone, and a self-signed certificate can
+// have the name "macOS Software Signing". Otherwise the status is
+// assessment_error, and error has the verification result. It returns an
+// error only for a cancellation.
+func confirmKextAppleAnchor(ctx context.Context, codeSign collection.CodeSignHandle, bundlePath string, info *notarizationInfo) error {
+	verified, err := codeSign.VerifyAppleBundle(ctx, bundlePath)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil && verified.Status == "apple" {
+		return nil
+	}
+	message := fmt.Sprintf("spctl gave origin=macOS Software Signing, but the Apple anchor check (%s) gave status %s", verified.Source, verified.Status)
+	if failure := serviceResultError(err, verified.Error); failure != nil {
+		message += ": " + failure.Error()
+	}
+	if verified.Diagnostic != "" {
+		message += "; codesign output: " + verified.Diagnostic
+	}
+	// Keep an earlier assessment error first, for example a bundle that
+	// changed during the assessment.
+	if info.Error != "" {
+		message = info.Error + "; " + message
+	}
+	info.AssessmentStatus, info.Error = "assessment_error", message
+	return nil
 }
 
 // classifyKextTag returns a classification tag analogous to launchd's classifyTag.

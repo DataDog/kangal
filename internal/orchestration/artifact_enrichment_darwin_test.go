@@ -1551,3 +1551,89 @@ func assertClosedWaiter(t *testing.T, waiter <-chan error) {
 		t.Fatal("waiter remained blocked after Close")
 	}
 }
+
+// TestKextNotarizationInstallAssessment uses the spctl output of macOS 26.
+// spctl has no kext assessment type, so a kext uses the install type.
+func TestKextNotarizationInstallAssessment(t *testing.T) {
+	tests := []struct {
+		name          string
+		output        string
+		exit          int
+		wantStatus    string
+		wantNotarized bool
+		wantSource    string
+		wantErr       bool
+	}{
+		{name: "notarized", output: "%s: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: HighPoint Technologies, Inc (DX6G69M9N2)\n", wantStatus: "notarized", wantNotarized: true, wantSource: "Notarized Developer ID"},
+		{name: "Developer ID not notarized", output: "%s: rejected\nsource=Developer ID\norigin=Developer ID Application: Example (TEAM123456)\n", exit: 3, wantStatus: "not_notarized", wantSource: "Developer ID"},
+		{name: "Apple platform", output: "%s: rejected\norigin=macOS Software Signing\n", exit: 3, wantStatus: "apple_platform"},
+		{name: "unsigned", output: "%s: rejected\nsource=no usable signature\n", exit: 3, wantStatus: "unsigned", wantSource: "no usable signature"},
+		{name: "ad hoc", output: "%s: rejected\n", exit: 3, wantStatus: "assessment_error", wantErr: true},
+		{name: "Developer ID with exit 0", output: "%s: accepted\nsource=Developer ID\n", wantStatus: "indeterminate", wantSource: "Developer ID"},
+		{name: "Apple origin with exit 0", output: "%s: accepted\norigin=macOS Software Signing\n", wantStatus: "indeterminate"},
+		{name: "missing target", output: "%s: No such file or directory\n", exit: 1, wantStatus: "assessment_error", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			service := newNotarizationService(0, newSecurityToolLimiter(1))
+			t.Cleanup(func() { _ = service.Close() })
+			target := enrichmentTestBundleDir(t)
+			output := fmt.Sprintf(test.output, target)
+			var gotArgs []string
+			service.run = func(_ context.Context, _ string, args ...string) (securityCommandOutput, error) {
+				gotArgs = args
+				if test.exit != 0 {
+					return securityCommandOutput{text: output}, testProcessExitError{code: test.exit}
+				}
+				return securityCommandOutput{text: output}, nil
+			}
+			result, err := service.AssessBundle(t.Context(), target, collection.NotarizationAssessmentKext)
+			wantArgs := []string{"--assess", "--type", "install", "-vv", "--ignore-cache", "--no-cache", target}
+			if !reflect.DeepEqual(gotArgs, wantArgs) {
+				t.Fatalf("spctl args = %#v, want %#v", gotArgs, wantArgs)
+			}
+			if result.AssessmentStatus != test.wantStatus || result.Notarized != test.wantNotarized || result.Source != test.wantSource || (err != nil) != test.wantErr {
+				t.Fatalf("result = %#v, error = %v; want status %q notarized %v source %q error %v", result, err, test.wantStatus, test.wantNotarized, test.wantSource, test.wantErr)
+			}
+			if result.Output != output {
+				t.Fatalf("Output = %q, want the raw spctl output %q", result.Output, output)
+			}
+		})
+	}
+}
+
+// TestCodeSignReportsUnsigned checks that only the codesign diagnostic for a
+// target without a signature sets Unsigned.
+func TestCodeSignReportsUnsigned(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		exit   int
+		want   bool
+	}{
+		{name: "not signed", output: "%s: code object is not signed at all\n", exit: 1, want: true},
+		{name: "missing", output: "%s: No such file or directory\n", exit: 1},
+		{name: "signed", output: "Authority=Developer ID Application: Example (TEAM123456)\n"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bundle := enrichmentTestBundleDir(t)
+			service := newCodeSignService(0, newSecurityToolLimiter(1))
+			t.Cleanup(func() { _ = service.Close() })
+			output := test.output
+			if strings.Contains(output, "%s") {
+				output = fmt.Sprintf(output, bundle)
+			}
+			service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
+				if test.exit != 0 {
+					return securityCommandOutput{text: output}, testProcessExitError{code: test.exit}
+				}
+				return securityCommandOutput{text: output}, nil
+			}
+			result, _ := service.InspectBundle(t.Context(), bundle)
+			if result.Unsigned != test.want {
+				t.Fatalf("Unsigned = %v, want %v: %+v", result.Unsigned, test.want, result)
+			}
+		})
+	}
+}

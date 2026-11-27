@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2131,5 +2132,165 @@ func TestKernelExtensionsStatPlaceholderIsEvidencePartial(t *testing.T) {
 	// time is never zero.
 	if rec := got[0]; rec.Hostname != env.hostname || !rec.Collected.Equal(env.collectedAt) || !rec.EventTime.Equal(env.collectedAt) || rec.EventTimeDesc != kextStatPlaceholderEventTimeDesc {
 		t.Errorf("placeholder hostname/collected/event_time/desc = %q/%v/%v/%q, want %q, %v and %q", rec.Hostname, rec.Collected, rec.EventTime, rec.EventTimeDesc, env.hostname, env.collectedAt, kextStatPlaceholderEventTimeDesc)
+	}
+}
+
+// TestKernelExtensionsKeepsDirectoryOrderWithWorkers checks that the kexts
+// of one directory are checked at the same time and that the records keep
+// the directory order when the checks finish out of order.
+func TestKernelExtensionsKeepsDirectoryOrderWithWorkers(t *testing.T) {
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	for i := range 8 {
+		name := fmt.Sprintf("item%d", i)
+		makeKextBundle(t, dir, name, stubInfoPlist("com.example."+name, name, "1.0", ""))
+	}
+	setKextScanDirs(t, []string{dir})
+	var work outOfOrderWork
+	kernelExtensionsTestHandles.CodeSign.Before = work.delay
+
+	recs, err := collectKextTestRecords(t.Context(), t)
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	paths := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		paths = append(paths, rec.SourcePath)
+	}
+	want := make([]string, 8)
+	for i := range want {
+		want[i] = fmt.Sprintf("item%d.kext", i)
+	}
+	work.assertOrder(t, paths, want)
+}
+
+func TestKextNotarizationFromSigning(t *testing.T) {
+	apple := []string{"Software Signing", "Apple Code Signing Certification Authority", "Apple Root CA"}
+	tests := []struct {
+		name    string
+		path    string
+		signing collection.CodeSignResult
+		want    string
+	}{
+		{name: "unsigned", path: "/Library/Extensions/A.kext", signing: collection.CodeSignResult{Unsigned: true, Error: "code object is not signed at all"}, want: "unsigned"},
+		// An Apple leaf name is not proof (codesign --display does not verify
+		// the chain), also in /System/Library/Extensions: spctl runs.
+		{name: "Apple leaf in the system directory", path: "/System/Library/Extensions/A.kext", signing: collection.CodeSignResult{Signed: true, Authorities: apple}},
+		{name: "Apple leaf name in another directory", path: "/Library/Extensions/A.kext", signing: collection.CodeSignResult{Signed: true, Authorities: apple}},
+		{name: "Apple leaf with a codesign error", path: "/System/Library/Extensions/A.kext", signing: collection.CodeSignResult{Signed: true, Authorities: apple, Error: "ambiguous codesign output"}},
+		{name: "Developer ID", path: "/System/Library/Extensions/A.kext", signing: collection.CodeSignResult{Signed: true, Authorities: []string{"Developer ID Application: Example (TEAM123456)", "Developer ID Certification Authority", "Apple Root CA"}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			test.signing.Source = "codesign --display --verbose=4"
+			info, known := kextNotarizationFromSigning(test.path, test.signing)
+			if known != (test.want != "") || info.AssessmentStatus != test.want {
+				t.Fatalf("kextNotarizationFromSigning() = (%+v, %v), want status %q", info, known, test.want)
+			}
+			if known && (info.Source != test.signing.Source || info.Notarized) {
+				t.Fatalf("info = %+v, want the codesign source and notarized false", info)
+			}
+		})
+	}
+}
+
+// TestKernelExtensionsNotarizationSkipsSpctlForUnsigned checks that a kext
+// that codesign reports as unsigned gets no spctl run, and that the record
+// shows the status and the codesign source.
+func TestKernelExtensionsNotarizationSkipsSpctlForUnsigned(t *testing.T) {
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	makeKextBundle(t, dir, "com.example.Unsigned", stubInfoPlist("com.example.Unsigned", "Unsigned", "1.0", ""))
+	setKextScanDirs(t, []string{dir})
+	kernelExtensionsTestHandles.CodeSign.BundleResult = collection.CodeSignResult{Unsigned: true, Source: "codesign --display --verbose=4", Error: "code object is not signed at all"}
+
+	recs, err := collectKextTestRecords(t.Context(), t)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("Stream = %d records, %v", len(recs), err)
+	}
+	if calls := kernelExtensionsTestHandles.Notarization.BundleCalls; len(calls) != 0 {
+		t.Fatalf("spctl calls = %q, want none", calls)
+	}
+	want := map[string]any{"notarized": false, "assessment_status": "unsigned", "source": "codesign --display --verbose=4"}
+	if got := recs[0].Data["notarization"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("notarization = %#v, want %#v", got, want)
+	}
+}
+
+// TestKernelExtensionsNotarizationKeepsSpctlVerdict checks that the record
+// keeps the spctl status and the raw spctl output.
+func TestKernelExtensionsNotarizationKeepsSpctlVerdict(t *testing.T) {
+	dir := t.TempDir()
+	silenceExternalCmds(t)
+	bundle := makeKextBundle(t, dir, "com.example.DeveloperID", stubInfoPlist("com.example.DeveloperID", "DeveloperID", "1.0", ""))
+	setKextScanDirs(t, []string{dir})
+	output := bundle + ": rejected\nsource=Developer ID\norigin=Developer ID Application: Example (TEAM123456)\n"
+	injectKextNotarization(t, collection.NotarizationResult{AssessmentStatus: "not_notarized", AssessmentTarget: bundle, Source: "Developer ID", Output: output}, nil)
+
+	recs, err := collectKextTestRecords(t.Context(), t)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("Stream = %d records, %v", len(recs), err)
+	}
+	want := map[string]any{"notarized": false, "assessment_status": "not_notarized", "source": "Developer ID", "output": output}
+	if got := recs[0].Data["notarization"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("notarization = %#v, want %#v", got, want)
+	}
+	if kinds := kernelExtensionsTestHandles.Notarization.BundleKinds; !slices.Equal(kinds, []collection.NotarizationAssessment{collection.NotarizationAssessmentKext}) {
+		t.Fatalf("assessment kinds = %v, want kext", kinds)
+	}
+}
+
+// TestKernelExtensionsAppleOriginNeedsVerifiedAnchor checks that an spctl
+// apple_platform verdict, which comes only from the origin name, stays only
+// when codesign verifies the Apple anchor. A self-signed certificate can have
+// the name "macOS Software Signing".
+func TestKernelExtensionsAppleOriginNeedsVerifiedAnchor(t *testing.T) {
+	const source = "codesign --verify -R=anchor apple"
+	for _, test := range []struct {
+		name       string
+		spctlErr   string
+		verified   collection.AppleSignatureResult
+		wantStatus string
+		wantError  []string
+	}{
+		{name: "Apple anchor", verified: collection.AppleSignatureResult{Status: "apple", Source: source}, wantStatus: "apple_platform"},
+		{name: "self-signed Apple name", verified: collection.AppleSignatureResult{Status: "non_apple", Source: source, Diagnostic: "test-requirement: code failed to satisfy specified code requirement(s)\n"}, wantStatus: "assessment_error",
+			wantError: []string{"Apple anchor check (" + source + ") gave status non_apple", "codesign output: test-requirement"}},
+		{name: "spctl error is kept", spctlErr: "notarization-bundle-post-command: bundle changed", verified: collection.AppleSignatureResult{Status: "non_apple", Source: source}, wantStatus: "assessment_error",
+			wantError: []string{"notarization-bundle-post-command: bundle changed", "gave status non_apple"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			silenceExternalCmds(t)
+			bundle := makeKextBundle(t, dir, "com.example.Forged", stubInfoPlist("com.example.Forged", "Forged", "1.0", ""))
+			setKextScanDirs(t, []string{dir})
+			output := bundle + ": rejected\norigin=macOS Software Signing\n"
+			injectKextNotarization(t, collection.NotarizationResult{AssessmentStatus: "apple_platform", AssessmentTarget: bundle, Output: output, Error: test.spctlErr}, nil)
+			kernelExtensionsTestHandles.CodeSign.AppleResult = test.verified
+
+			recs, err := collectKextTestRecords(t.Context(), t)
+			if err != nil || len(recs) != 1 {
+				t.Fatalf("Stream = %d records, %v", len(recs), err)
+			}
+			notarization := recs[0].Data["notarization"].(map[string]any)
+			if notarization["assessment_status"] != test.wantStatus || notarization["output"] != output {
+				t.Fatalf("notarization = %#v, want status %q and the spctl output", notarization, test.wantStatus)
+			}
+			errText, _ := notarization["error"].(string)
+			for _, want := range test.wantError {
+				if !strings.Contains(errText, want) {
+					t.Fatalf("error = %q, want text %q", errText, want)
+				}
+			}
+			if test.wantError == nil && errText != "" {
+				t.Fatalf("error = %q, want none", errText)
+			}
+			if calls := kernelExtensionsTestHandles.CodeSign.AppleCalls; len(calls) != 1 || calls[0] != bundle {
+				t.Fatalf("Apple anchor checks = %q, want one for %q", calls, bundle)
+			}
+		})
 	}
 }

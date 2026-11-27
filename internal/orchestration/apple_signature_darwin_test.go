@@ -8,61 +8,80 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/kangal/internal/collection"
 )
 
-func TestVerifyAppleBundleStates(t *testing.T) {
+// TestVerifyAppleSignatureOneRun uses the codesign output of macOS 26: one
+// codesign --verify -R=anchor apple run gives both answers.
+func TestVerifyAppleSignatureOneRun(t *testing.T) {
 	tests := []struct {
-		name, first, second, want string
-		firstErr, secondErr       bool
-		valid, apple              *bool
-		calls                     int
-		wantErr                   bool
+		name, output string
+		exit         int
+		want         string
+		valid, apple *bool
+		wantErr      bool
 	}{
-		{name: "Apple", want: "apple", valid: boolPointer(true), apple: boolPointer(true), calls: 2},
-		{name: "valid non Apple", second: "does not satisfy specified requirement(s)", secondErr: true, want: "non_apple", valid: boolPointer(true), apple: boolPointer(false), calls: 2},
-		{name: "unsigned", first: "code object is not signed at all", firstErr: true, want: "unsigned", valid: boolPointer(false), calls: 1},
-		{name: "invalid", first: "invalid signature (code or signature have been modified)", firstErr: true, want: "invalid", valid: boolPointer(false), calls: 1},
-		{name: "tool error", first: "Permission denied", firstErr: true, want: "unknown", calls: 1, wantErr: true},
-		{name: "anchor error", second: "Permission denied", secondErr: true, want: "unknown", valid: boolPointer(true), calls: 2, wantErr: true},
+		{name: "Apple", want: "apple", valid: boolPointer(true), apple: boolPointer(true)},
+		{name: "valid non Apple on macOS 26", output: "test-requirement: code failed to satisfy specified code requirement(s)\n", exit: 3, want: "non_apple", valid: boolPointer(true), apple: boolPointer(false)},
+		{name: "valid non Apple on earlier macOS", output: "%s: does not satisfy specified requirement(s)\n", exit: 3, want: "non_apple", valid: boolPointer(true), apple: boolPointer(false)},
+		{name: "requirement text with exit 1", output: "test-requirement: code failed to satisfy specified code requirement(s)\n", exit: 1, want: "unknown", wantErr: true},
+		{name: "unsigned", output: "%s: code object is not signed at all\n", exit: 1, want: "unsigned", valid: boolPointer(false)},
+		{name: "invalid", output: "%s: invalid signature (code or signature have been modified)\n", exit: 1, want: "invalid", valid: boolPointer(false)},
+		{name: "tool error", output: "%s: No such file or directory\n", exit: 1, want: "unknown", wantErr: true},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			bundle := enrichmentTestBundleDir(t)
-			service := newCodeSignService(0, newSecurityToolLimiter(1))
-			t.Cleanup(func() { _ = service.Close() })
-			calls := 0
-			service.run = func(_ context.Context, executable string, args ...string) (securityCommandOutput, error) {
-				calls++
-				expected := []string{"--verify", bundle}
-				if calls == 2 {
-					expected = []string{"--verify", "-R=anchor apple", bundle}
+		for _, form := range []string{"file", "bundle"} {
+			t.Run(test.name+" "+form, func(t *testing.T) {
+				service := newCodeSignService(0, newSecurityToolLimiter(1))
+				t.Cleanup(func() { _ = service.Close() })
+				var path string
+				verify := func() (collection.AppleSignatureResult, error) {
+					return service.VerifyAppleBundle(t.Context(), path)
 				}
-				if executable != codeSignExecutable || !reflect.DeepEqual(args, expected) {
-					t.Fatalf("command = %s %#v", executable, args)
+				if form == "file" {
+					reference := enrichmentTestReference(t, []byte("module"))
+					path = reference.Path
+					verify = func() (collection.AppleSignatureResult, error) {
+						return service.VerifyAppleFile(t.Context(), reference)
+					}
+				} else {
+					path = enrichmentTestBundleDir(t)
 				}
-				text, failed := test.first, test.firstErr
-				if calls == 2 {
-					text, failed = test.second, test.secondErr
+				output := test.output
+				if strings.Contains(output, "%s") {
+					output = fmt.Sprintf(output, path)
 				}
-				if text != "" {
-					text = bundle + ": " + text
+				var calls [][]string
+				service.run = func(_ context.Context, executable string, args ...string) (securityCommandOutput, error) {
+					calls = append(calls, args)
+					if test.exit != 0 {
+						return securityCommandOutput{text: output}, testProcessExitError{code: test.exit}
+					}
+					return securityCommandOutput{text: output}, nil
 				}
-				if failed {
-					return securityCommandOutput{text: text}, errors.New("exit status 1")
+				result, err := verify()
+				wantCalls := [][]string{{"--verify", "-R=anchor apple", path}}
+				if !reflect.DeepEqual(calls, wantCalls) {
+					t.Fatalf("codesign calls = %#v, want %#v", calls, wantCalls)
 				}
-				return securityCommandOutput{text: text}, nil
-			}
-			result, err := service.VerifyAppleBundle(t.Context(), bundle)
-			if result.Status != test.want || !reflect.DeepEqual(result.SignatureValid, test.valid) || !reflect.DeepEqual(result.AppleAnchor, test.apple) || calls != test.calls || (err != nil) != test.wantErr {
-				t.Fatalf("result=%+v calls=%d error=%v", result, calls, err)
-			}
-		})
+				if result.Status != test.want || !reflect.DeepEqual(result.SignatureValid, test.valid) || !reflect.DeepEqual(result.AppleAnchor, test.apple) || (err != nil) != test.wantErr {
+					t.Fatalf("result=%+v error=%v", result, err)
+				}
+				if result.Source != "codesign --verify -R=anchor apple" {
+					t.Fatalf("Source = %q", result.Source)
+				}
+				if test.exit != 0 && result.Diagnostic != output {
+					t.Fatalf("Diagnostic = %q, want the codesign output %q", result.Diagnostic, output)
+				}
+			})
+		}
 	}
 }
 
@@ -130,74 +149,22 @@ func TestVerifyAppleBundleRejectsSymlink(t *testing.T) {
 }
 
 func TestVerifyAppleBundleRetainsTruncatedDiagnostic(t *testing.T) {
-	for _, stage := range []int{1, 2} {
-		name := "signature"
-		if stage == 2 {
-			name = "anchor"
-		}
-		t.Run(name, func(t *testing.T) {
-			bundle := enrichmentTestBundleDir(t)
-			service := newCodeSignService(0, newSecurityToolLimiter(1))
-			t.Cleanup(func() { _ = service.Close() })
-			diagnostic := bundle + ": retained diagnostic prefix"
-			commandErr := errors.New("exit status 1")
-			calls := 0
-			service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
-				calls++
-				if calls == stage {
-					return securityCommandOutput{text: diagnostic, truncated: true}, commandErr
-				}
-				return securityCommandOutput{}, nil
-			}
-			result, err := service.VerifyAppleBundle(t.Context(), bundle)
-			if !errors.Is(err, errSecurityToolOutputTruncated) || !errors.Is(err, commandErr) || result.Error == "" || result.Diagnostic != diagnostic {
-				t.Fatalf("truncated diagnostic lost: result=%+v error=%v", result, err)
-			}
-			var valid *bool
-			if stage == 2 {
-				valid = boolPointer(true)
-			}
-			if result.Status != "unknown" || result.AppleAnchor != nil || !reflect.DeepEqual(result.SignatureValid, valid) || calls != stage {
-				t.Fatalf("truncated output classified: result=%+v calls=%d", result, calls)
-			}
-		})
+	bundle := enrichmentTestBundleDir(t)
+	service := newCodeSignService(0, newSecurityToolLimiter(1))
+	t.Cleanup(func() { _ = service.Close() })
+	diagnostic := bundle + ": retained diagnostic prefix"
+	commandErr := testProcessExitError{code: 3}
+	calls := 0
+	service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
+		calls++
+		return securityCommandOutput{text: diagnostic, truncated: true}, commandErr
 	}
-}
-
-func TestVerifyAppleFileStates(t *testing.T) {
-	tests := []struct {
-		name, second, want string
-		secondErr          bool
-		apple              *bool
-	}{
-		{name: "Apple", want: "apple", apple: boolPointer(true)},
-		{name: "self-signed leaf", second: "does not satisfy specified requirement(s)", secondErr: true, want: "non_apple", apple: boolPointer(false)},
+	result, err := service.VerifyAppleBundle(t.Context(), bundle)
+	if !errors.Is(err, errSecurityToolOutputTruncated) || !errors.Is(err, commandErr) || result.Error == "" || result.Diagnostic != diagnostic {
+		t.Fatalf("truncated diagnostic lost: result=%+v error=%v", result, err)
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			reference := enrichmentTestReference(t, []byte("module"))
-			service := newCodeSignService(0, newSecurityToolLimiter(1))
-			t.Cleanup(func() { _ = service.Close() })
-			calls := 0
-			service.run = func(_ context.Context, executable string, args ...string) (securityCommandOutput, error) {
-				calls++
-				expected := []string{"--verify", reference.Path}
-				if calls == 2 {
-					expected = []string{"--verify", "-R=anchor apple", reference.Path}
-				}
-				if executable != codeSignExecutable || !reflect.DeepEqual(args, expected) {
-					t.Fatalf("command = %s %#v", executable, args)
-				}
-				if calls == 2 && test.secondErr {
-					return securityCommandOutput{text: reference.Path + ": " + test.second}, errors.New("exit status 1")
-				}
-				return securityCommandOutput{}, nil
-			}
-			result, err := service.VerifyAppleFile(t.Context(), reference)
-			if err != nil || result.Status != test.want || !reflect.DeepEqual(result.SignatureValid, boolPointer(true)) || !reflect.DeepEqual(result.AppleAnchor, test.apple) || calls != 2 {
-				t.Fatalf("result=%+v calls=%d error=%v", result, calls, err)
-			}
-		})
+	if result.Status != "unknown" || result.AppleAnchor != nil || result.SignatureValid != nil || calls != 1 {
+		t.Fatalf("truncated output classified: result=%+v calls=%d", result, calls)
 	}
 }
 

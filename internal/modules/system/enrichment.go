@@ -66,6 +66,8 @@ type notarizationInfo struct {
 	AssessmentTarget string
 	Source           string
 	Error            string
+	// Output is the raw spctl output. Only a kext assessment keeps it.
+	Output string
 }
 
 func notarizationInfoFromResult(result collection.NotarizationResult, err error) notarizationInfo {
@@ -75,6 +77,7 @@ func notarizationInfoFromResult(result collection.NotarizationResult, err error)
 		AssessmentTarget: result.AssessmentTarget,
 		Source:           result.Source,
 		Error:            result.Error,
+		Output:           result.Output,
 	}
 	if err != nil && info.Error == "" {
 		info.Error = err.Error()
@@ -106,13 +109,17 @@ func (n notarizationInfo) toMap() map[string]any {
 	if n.Error != "" {
 		out["error"] = n.Error
 	}
+	if n.Output != "" {
+		out["output"] = n.Output
+	}
 	return out
 }
 
+// toLegacyMap is the kext form: notarized is always present, and the
+// assessment target is the record path.
 func (n notarizationInfo) toLegacyMap() map[string]any {
 	out := n.toMap()
 	out["notarized"] = n.Notarized
-	delete(out, "assessment_status")
 	delete(out, "assessment_target")
 	return out
 }
