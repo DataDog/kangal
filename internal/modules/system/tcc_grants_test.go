@@ -402,14 +402,14 @@ func TestTCCBlobKeepsAllBytes(t *testing.T) {
 			if _, ok := meta["truncated"]; ok || meta["length"] != tc.size {
 				t.Errorf("tccBlobMeta(%d bytes) length/truncated = %v/%v, want %d and no truncated key", tc.size, meta["length"], meta["truncated"], tc.size)
 			}
-			if value, _ := meta["value"].(string); value != string(data) {
-				t.Errorf("value length = %d, want all %d bytes", len(value), tc.size)
+			if _, ok := meta["value"]; ok {
+				t.Error("value present, want only base64, length and sha256")
 			}
 			if got, _ := meta["base64"].(string); got != base64.StdEncoding.EncodeToString(data) {
 				t.Errorf("base64 length = %d, want the encoding of all %d bytes", len(got), tc.size)
 			}
-			if hex, _ := meta["hex"].(string); len(hex) != 2*tc.size {
-				t.Errorf("hex length = %d, want %d", len(hex), 2*tc.size)
+			if _, ok := meta["hex"]; ok {
+				t.Error("hex present, want only base64, length and sha256")
 			}
 			sum := sha256.Sum256(data)
 			if got, ok := meta["sha256"].(string); !ok || got != hex.EncodeToString(sum[:]) {
@@ -1863,10 +1863,9 @@ func TestTCCInvalidUTF8TextKeepsBytes(t *testing.T) {
 			t.Errorf("%s cell = %#v, want the byte-preserving representation", tc.column, columns[tc.column])
 			continue
 		}
-		gotBytes, hexErr := hex.DecodeString(fmt.Sprint(cell["hex"]))
 		b64Bytes, b64Err := base64.StdEncoding.DecodeString(fmt.Sprint(cell["base64"]))
-		if hexErr != nil || b64Err != nil || string(gotBytes) != string(tc.source) || string(b64Bytes) != string(tc.source) {
-			t.Errorf("%s bytes hex/base64 = %x/%x (errors %v/%v), want %x", tc.column, gotBytes, b64Bytes, hexErr, b64Err, tc.source)
+		if b64Err != nil || string(b64Bytes) != string(tc.source) {
+			t.Errorf("%s bytes base64 = %x (error %v), want %x", tc.column, b64Bytes, b64Err, tc.source)
 		}
 		sum := sha256.Sum256(tc.source)
 		if _, cut := cell["truncated"]; cut || cell["length"] != float64(len(tc.source)) || cell["sha256"] != hex.EncodeToString(sum[:]) {
@@ -3243,8 +3242,8 @@ func TestTCCGrantsDistinctColumnKeys(t *testing.T) {
 					if len(columnNames) != 1 {
 						t.Errorf("len(column_names_base64) = %d, want 1 (only the unusual column's key)", len(columnNames))
 					}
-					if partial := grants[0].Data["evidence_partial"]; partial != true {
-						t.Errorf("evidence_partial = %v, want true while a column name is replaced", partial)
+					if partial, ok := grants[0].Data["evidence_partial"]; ok {
+						t.Errorf("evidence_partial = %v, want absent: column_names_base64 keeps the name whole", partial)
 					}
 				})
 			}

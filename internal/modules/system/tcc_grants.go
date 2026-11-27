@@ -1863,9 +1863,9 @@ func (m tccGrantsModule) emitGrant(
 	}
 	if len(columnNames) > 0 {
 		// A column key stands in for a name that is not valid UTF-8
-		// (OUT-5): the original name is kept here and the row is marked.
+		// (OUT-5): the original name is kept here whole, so the row is not
+		// partial.
 		data["column_names_base64"] = maps.Clone(columnNames)
-		data["evidence_partial"] = true
 	}
 	if outOfRange {
 		// OUT-2: the raw value is kept, so this is a value error that sets
@@ -2077,14 +2077,9 @@ func tccClientLabel(v any) string {
 
 // --- sqlite helpers -------------------------------------------------------------
 
-// sqliteQueryer is the query surface shared by *sql.DB and *sql.Conn.
-type sqliteQueryer interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
 // sqliteTableNames lists every table in the database in sorted order so the
 // analyst sees what exists beyond what the module reads.
-func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
+func sqliteTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -2107,7 +2102,7 @@ func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
 // A mid-iteration failure returns after the rows already emitted; an emit
 // error stops the scan and is returned. Column and table names are
 // validated before use in SQL.
-func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, emit func(row, columnNames, columnValues map[string]any) error) (emitted int, err error) {
+func sqliteDynamicRows(ctx context.Context, db *sql.DB, table string, emit func(row, columnNames, columnValues map[string]any) error) (emitted int, err error) {
 	if !isSafeSQLiteIdentifier(table) {
 		// The name is untrusted and unbounded: quote only its preview.
 		preview, _ := tccPreview(table)
@@ -2257,8 +2252,6 @@ func sqliteNormalizeValue(v any) (normalized any, standIn map[string]any) {
 func tccBlobMeta(data []byte) map[string]any {
 	sum := sha256.Sum256(data)
 	return map[string]any{
-		"value":  string(data),
-		"hex":    fmt.Sprintf("%X", data),
 		"base64": base64.StdEncoding.EncodeToString(data),
 		"length": len(data),
 		"sha256": hex.EncodeToString(sum[:]),
