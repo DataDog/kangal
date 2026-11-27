@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -1393,5 +1394,21 @@ func TestConfigProfilesCancelDuringCommand(t *testing.T) {
 	// R12: no source failure; Finish keeps the custom cause.
 	if got := st.Data["source_errors"]; !reflect.DeepEqual(got, map[string]string{"context": cause.Error()}) {
 		t.Errorf("source_errors = %#v, want only the cancel cause", got)
+	}
+}
+
+func TestEncodePayloadValueKeepsUnencodableValuesAsText(t *testing.T) {
+	far := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	got := encodePayloadValue(map[string]any{"nan": math.NaN(), "inf": math.Inf(1), "far": far, "ok": 1.5, "near": time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)})
+	rec := types.Record{Data: map[string]any{"v": got}}
+	if _, err := rec.JSONLine(); err != nil {
+		t.Fatalf("record with plist stand-ins does not encode: %v", err)
+	}
+	m := got.(map[string]any)
+	if m["nan"] != "NaN" || m["inf"] != "+Inf" || m["far"] != far.Format(time.RFC3339Nano) || m["ok"] != 1.5 {
+		t.Fatalf("encodePayloadValue = %#v", m)
+	}
+	if _, isTime := m["near"].(time.Time); !isTime {
+		t.Fatalf("an in-range date changed type: %T", m["near"])
 	}
 }

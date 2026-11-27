@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -463,10 +464,28 @@ func extractPayloadItems(profile map[string]any, stats *configProfilesStats) (pa
 	return payloadTypes, payloadItems, lost
 }
 
+// encodePayloadValue returns a copy of a decoded plist value that JSON can
+// carry: bytes become base64 text, and a NaN or infinite real or a date
+// outside the years 0-9999 becomes its text, so the record still encodes.
 func encodePayloadValue(v any) any {
 	switch t := v.(type) {
 	case []byte:
 		return base64.StdEncoding.EncodeToString(t)
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return strconv.FormatFloat(t, 'g', -1, 64)
+		}
+		return t
+	case float32:
+		if f := float64(t); math.IsNaN(f) || math.IsInf(f, 0) {
+			return strconv.FormatFloat(f, 'g', -1, 32)
+		}
+		return t
+	case time.Time:
+		if year := t.UTC().Year(); year < 0 || year > 9999 {
+			return t.UTC().Format(time.RFC3339Nano)
+		}
+		return t
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, v := range t {

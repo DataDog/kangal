@@ -131,6 +131,7 @@ The Field reference below describes the fields that this module adds.
 
 - **system_profiler:** `-json` decoded into `map[string]any`; every field preserved verbatim; nested binary base64-encoded.
 - **ioreg:** `-a` XML plist decoded with `howett.net/plist`; `<data>` base64-encoded.
+- In decoded plist values, a NaN or infinite real, or a date outside the years 0-9999, is kept as text (for example `NaN`), so the record encodes.
 - **windowserver plist / device log:** plist decoded with `howett.net/plist`;
   display-history data is normalized into semantic records. The shared provider
   parses each Unified Log NDJSON line once with `json.Number` precision. The module
