@@ -141,7 +141,7 @@ Volume root associated with the store. Use it with `volume_uuid` because event I
 
 Validated string identifying the FSEvents stream. This is the FSEvents UUID, not a claim that it is the filesystem's volume UUID. A changed FSEvents UUID means stored event IDs must not be treated as belonging to the same continuing stream.[^8]
 
-The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` omits it because Kangal could not read the companion file. Do not merge unrelated records merely because both have an empty UUID.
+The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` and `source_error` records do not have it. Do not merge unrelated records merely because both have an empty UUID.
 
 ### `data.no_log`
 
@@ -221,7 +221,7 @@ Journal filename of 16 hexadecimal digits, on page and parser-diagnostic records
 
 **Source gzip member fields**
 
-These fields appear on `gzip_member`. Kangal emits these records only from the event-collection pass. The collection-status `gzip_members` count therefore equals the number of emitted member records when output completes.
+These fields appear on `gzip_member`. Kangal emits these records only from the event-collection pass. The collection-status `gzip_members_emitted` count therefore equals the number of emitted member records when output completes.
 
 ### `data.member_index`
 
@@ -299,17 +299,15 @@ Base64 for the complete optional extra field. It is present when the FEXTRA flag
 
 ### `data.header.name`
 
-**Source:** Source gzip FNAME and FCOMMENT fields
+**Source:** Source gzip FNAME field
 
-Optional gzip header name and comment text.[^9] A name is source-header metadata. It is not the verified journal path.
-
-**DLS page fields**
+Optional gzip header name.[^9] A name is source-header metadata. It is not the verified journal path.
 
 ### `data.header.comment`
 
-**Source:** Source gzip FNAME and FCOMMENT fields
+**Source:** Source gzip FCOMMENT field
 
-Optional gzip header name and comment text.[^9] A name is source-header metadata. It is not the verified journal path.
+Optional gzip header comment text.[^9]
 
 **DLS page fields**
 
@@ -586,7 +584,7 @@ For `unparsed_tail`, the evidence starts immediately after a terminal undersized
 
 **Source:** Raw UUID or malformed/unsupported bytes
 
-Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length). Kangal does not include this field when no bytes are available.
+Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length). Kangal does not include this field when no bytes are available, except after a complete read of an empty UUID file or journal.
 
 ### `data.raw_b64`
 
@@ -720,13 +718,13 @@ Integer count of date anchors retained after per-journal normalization, summed a
 
 **Source:** Derived — evidence limitation
 
-Reminders, present only on `collection_status`, that mtime is not operation time and FSEvents does not identify an actor.
+Reminder, present only on `collection_status`, that the `event_time` of a journal record is the journal mtime, not the operation time.
 
 ### `data.actor_attribution`
 
 **Source:** Derived — evidence limitation
 
-Reminders, present only on `collection_status`, that mtime is not operation time and FSEvents does not identify an actor.
+Reminder, present only on `collection_status`, that FSEvents does not identify an actor.
 
 ### `data.events_emitted`
 
@@ -771,7 +769,7 @@ Present when no events were emitted and errors, malformed records, or unsupporte
 **Source:** Module output
 
 `data.file`, `data.header`, `data.event_flags`, and `data.approximate_time` are objects.
-Their fields and source conditions are listed below. A field for another record kind is not present.
+Their fields and source conditions are listed above. A field for another record kind is not present.
 
 Choose `data.record_kind` before interpreting a field. For example, `data.events` is an integer count on a page record; individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
 
